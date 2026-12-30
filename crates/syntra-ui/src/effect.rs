@@ -108,6 +108,8 @@ pub enum Effect {
     Enqueue { session: SessionId, item: Arc<syntra_core::records::QueueItem>, during: Option<(ConnectionId, NativeId)> },
     Queue { session: SessionId, message: NativeId, action: QueueAction },
     Agent(CommandEnvelope),
+    EndUnconfirmed { session: SessionId, connection: ConnectionId, turn: NativeId },
+    RefreshContext { session: SessionId, connection: ConnectionId },
     Reconnect { session: SessionId },
     Recover { session: SessionId, restart: bool },
     ReleaseSession { session: SessionId },
@@ -117,6 +119,7 @@ pub enum Effect {
     CheckProfile(syntra_core::quota::QuotaScope),
     Maintain { request: u64, target: Target, provider: ProviderKind, install: Option<syntra_core::maintenance::Operation> },
     RefreshSetup { target: Target },
+    RecheckProvider { target: Target, provider: ProviderKind },
     LimitChoice { session: SessionId, generation: NativeId, choice: syntra_core::quota::LimitChoice },
     RefreshQuota { login: Option<u64>, provider: ProviderKind, target: Target, profile: syntra_core::quota::QuotaProfile, request: u64 },
     LoadIndex { session: SessionId, stream: Scope },
@@ -177,6 +180,7 @@ pub struct ForkRequest {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Submission {
+    pub answers: Option<Arc<syntra_core::records::QuestionReply>>,
     pub session: SessionId,
     pub message: NativeId,
     pub draft_revision: u64,
@@ -205,6 +209,7 @@ pub enum FilePreview {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaintenanceFailure {
+    Install(syntra_core::maintenance::InstallError),
     InUse,
     Busy,
     Environment,
@@ -220,6 +225,8 @@ pub enum MaintenanceFailure {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    Inventory { request: u64, inventory: syntra_core::maintenance::Inventory },
+    Installing { request: u64, event: syntra_core::maintenance::InstallProgress },
     ChatRoot { session: SessionId, workspace: WorkspaceId, root: Option<TargetPath> },
     Maintenance { request: u64, result: Result<Box<syntra_core::maintenance::Report>, MaintenanceFailure> },
     Statistics { request: u64, report: Option<Arc<syntra_core::statistics::Report>> },
@@ -242,7 +249,7 @@ pub enum Update {
     Queue { session: SessionId, state: QueueView },
     QueueEditStarted { session: SessionId, item: Arc<syntra_core::records::QueueItem> },
     QueueEditFinished { session: SessionId, message: NativeId, success: bool },
-    QueueRemoved { session: SessionId, item: Arc<syntra_core::records::QueueItem>, index: usize },
+    QueueRemoved { session: SessionId, item: Arc<syntra_core::records::QueueItem>, index: usize, origin: QueueOrigin },
     ApprovalNotSent { session: SessionId, id: syntra_core::ids::ApprovalId },
     SubmissionResult { session: SessionId, message: NativeId, stored: bool },
     AttachmentsChecked { request: u64, available: bool },
@@ -447,7 +454,7 @@ pub enum QueueAction {
     Up,
     Down,
     Reorder(NativeId),
-    Restore(Arc<syntra_core::records::QueueItem>, usize),
+    Restore(Arc<syntra_core::records::QueueItem>, usize, QueueOrigin),
     Edit,
     SaveDraft(Arc<str>, usize),
     Finish(Option<(Arc<str>, usize)>),
@@ -469,6 +476,12 @@ pub enum QueuePause {
     Approval,
     Storage,
     ChangedTurn,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QueueOrigin {
+    Turn(ConnectionId, NativeId),
+    Paused(QueuePause),
 }
 
 #[derive(Clone, Debug, Default)]

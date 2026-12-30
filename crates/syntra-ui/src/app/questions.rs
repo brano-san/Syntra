@@ -11,6 +11,7 @@ pub(super) use draw::draw;
 pub(super) enum Op {
     Choose(usize, usize),
     Navigate(bool),
+    Next(usize),
     Dismiss,
     Reopen(ApprovalId),
     Insert,
@@ -29,6 +30,7 @@ enum Sending {
 struct Input {
     editor: Editor,
     choice: Option<usize>,
+    choices: Vec<usize>,
 }
 
 struct Card {
@@ -44,6 +46,7 @@ struct Card {
 
 impl Card {
     fn new(mut data: QuestionGroup, request: Option<ApprovalId>) -> Self {
+        data.page = data.page.min(data.items.len().saturating_sub(1));
         let mut saved = std::mem::take(&mut data.replies).into_iter();
         let fields = data
             .items
@@ -51,8 +54,11 @@ impl Card {
             .map(|q| {
                 let value = saved.next().unwrap_or_default();
                 let text = if !value.text.is_empty() && value.text.len() <= 16384 && !side::sensitive(&value.text) { value.text } else { String::new() };
-                let choice = value.choice.filter(|i| *i < q.choices.len());
-                Input { editor: Editor::from_draft(Draft { text, cursor: value.cursor, ..Default::default() }), choice }
+                let choice = value.choice.filter(|i| *i < q.choices.len() && !q.multiple);
+                let mut choices: Vec<_> = value.choices.into_iter().filter(|i| q.multiple && *i < q.choices.len()).collect();
+                choices.sort_unstable();
+                choices.dedup();
+                Input { editor: Editor::from_draft(Draft { text, cursor: value.cursor, ..Default::default() }), choice, choices }
             })
             .collect();
         Self { data, request, fields, sending: None, uncertain_message: None, scroll: 0., focus: None, failed: false }
@@ -66,7 +72,7 @@ impl Card {
             .iter()
             .map(|field| {
                 let d = &field.editor.draft;
-                QuestionInput { choice: field.choice, text: if side::sensitive(&d.text) { String::new() } else { d.text.clone() }, cursor: d.cursor }
+                QuestionInput { choice: field.choice, choices: field.choices.clone(), text: if side::sensitive(&d.text) { String::new() } else { d.text.clone() }, cursor: d.cursor }
             })
             .collect();
         data
@@ -79,30 +85,42 @@ impl Card {
         .then_some(id)
     }
 
-    fn value(&self, i: usize, live: bool) -> Option<&str> {
+    fn values(&self, i: usize, live: bool) -> Option<Vec<String>> {
         let q = self.data.items.get(i)?;
         let field = self.fields.get(i)?;
-        if let Some(selected) = field.choice {
-            return Some(q.choices.get(selected)?.label.as_str());
+        let mut values = Vec::new();
+        for j in field.choice.iter().chain(&field.choices) {
+            values.push(q.choices.get(*j)?.label.clone());
         }
-        let text = field.editor.draft.text.trim();
-        (!text.is_empty() && (!live || q.free_text)).then_some(text)
+        let text = &field.editor.draft.text;
+        if field.choice.is_none() && !text.trim().is_empty() && (!live || q.free_text) {
+            values.push(text.clone());
+        }
+        (!values.is_empty()).then_some(values)
     }
 
     fn answers(&self, live: bool) -> Option<Answers> {
         let mut answers = Answers::default();
         for (i, q) in self.data.items.iter().enumerate() {
-            answers.0.insert(q.id.clone(), vec![self.value(i, live)?.to_owned()]);
+            answers.0.insert(q.id.clone(), self.values(i, live)?);
         }
         Some(answers)
     }
 
-    fn follow_up(&self) -> Option<String> {
-        let mut lines = Vec::new();
-        for (i, q) in self.data.items.iter().enumerate() {
-            lines.push(format!("• {} — {}", q.text, self.value(i, false)?));
+    fn follow_up(&self, pairs: &mut Vec<QuestionPair>) -> Option<()> {
+        for (order, q) in self.data.items.iter().enumerate() {
+            let answer = self.values(order, false)?.join(", ");
+            pairs.push(QuestionPair { request: self.data.key.clone(), source: self.data.block, question: q.id.clone(), order, text: q.text.clone(), answer });
         }
-        Some(lines.join("\n"))
+        Some(())
+    }
+
+    fn command(&self, status: &SessionStatus, r: ApprovalId, skip: bool) -> Option<AgentCommand> {
+        let approval = status.approvals.iter().find(|a| a.request.id == r && !a.answered && self.live(status) == Some(r))?;
+        let kind = if skip { ApprovalChoice::Deny } else { ApprovalChoice::Answer };
+        let option = approval.request.options.iter().find(|o| o.kind == kind)?;
+        let answers = if skip { Answers::default() } else { self.answers(true)? };
+        Some(AgentCommand::ResolveApproval { id: r, option: option.id.clone(), answers, note: None })
     }
 
     fn fail(&mut self, uncertain: bool) {
@@ -120,12 +138,14 @@ impl Card {
 pub(super) struct Panel {
     cards: Vec<Card>,
     closed: Vec<NativeId>,
+    dismissed: Vec<BlockId>,
     current: usize,
     area: Rect,
     max_scroll: f32,
     active_field: Option<(BlockId, usize, usize, f32, f32, f32)>,
     step: f32,
     overflow: bool,
+    incomplete: Option<(BlockId, usize)>,
     pub(super) dirty: bool,
 }
 
@@ -148,9 +168,9 @@ fn identity(key: &NativeId, structured: bool, items: &[Question]) -> NativeId {
 impl Panel {
     pub(super) fn restore(saved: Option<&QuestionStack>) -> Self {
         let Some(saved) = saved else { return Self::default() };
-        let mut panel = Self { closed: saved.closed.iter().rev().take(128).rev().cloned().collect(), ..Default::default() };
+        let mut panel = Self { dismissed: saved.dismissed.iter().rev().take(128).rev().copied().collect(), closed: saved.closed.iter().rev().take(128).rev().cloned().collect(), ..Default::default() };
         for group in saved.groups.iter().take(32) {
-            if group.items.is_empty() || group.items.len() > 16 || group.items.iter().any(|q| q.secret) || panel.closed.contains(&group.key) {
+            if group.form || group.items.is_empty() || group.items.len() > 16 || group.items.iter().any(|q| q.secret) || panel.closed.contains(&group.key) {
                 continue;
             }
             panel.cards.push(Card::new(group.clone(), None));
@@ -166,7 +186,7 @@ impl Panel {
         if self.cards.is_empty() && self.closed.is_empty() {
             return None;
         }
-        Some(Arc::new(QuestionStack { groups: self.cards.iter().map(Card::snapshot).collect(), closed: self.closed.clone(), current: self.current }))
+        Some(Arc::new(QuestionStack { dismissed: self.dismissed.clone(), groups: self.cards.iter().map(Card::snapshot).collect(), closed: self.closed.clone(), current: self.current }))
     }
 
     pub(super) fn clearance(&self, k: f32) -> f32 {
@@ -175,6 +195,36 @@ impl Panel {
         } else {
             194. * k
         }
+    }
+
+    fn pages(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.cards.iter().enumerate().flat_map(|(i, card)| (0..card.fields.len()).map(move |j| (i, j)))
+    }
+
+    fn page(&self) -> usize {
+        self.cards.iter().take(self.current).map(|c| c.fields.len()).sum::<usize>() + self.cards.get(self.current).map_or(0, |c| c.data.page)
+    }
+
+    fn navigate(&mut self, index: usize) -> bool {
+        let target = self.pages().nth(index);
+        let Some((i, j)) = target else { return false };
+        if let Some(old) = self.cards.get_mut(self.current) {
+            if old.fields.get(old.data.page).is_some_and(|f| !f.editor.preedit.text.is_empty()) {
+                return false;
+            }
+            old.scroll = 0.;
+        }
+        self.current = i;
+        self.cards[i].data.page = j;
+        self.dirty = true;
+        true
+    }
+
+    fn incomplete(&self, status: &SessionStatus) -> Option<usize> {
+        self.pages().position(|(i, j)| {
+            let c = &self.cards[i];
+            c.sending.is_none() && (c.values(j, c.live(status).is_some()).is_none() || !c.fields[j].editor.preedit.text.is_empty())
+        })
     }
 
     fn remove(&mut self, index: usize) {
@@ -191,7 +241,7 @@ impl Panel {
 
     pub(super) fn receive(&mut self, event: &QuestionChange) {
         match event {
-            QuestionChange::Asked { block, key, request, items } => {
+            QuestionChange::Asked { block, key, request, items, form } => {
                 let key = identity(key, request.is_some(), items);
                 if self.closed.contains(&key) || items.is_empty() || items.iter().any(|q| q.secret) {
                     return;
@@ -208,12 +258,18 @@ impl Panel {
                     self.overflow = true;
                     return;
                 }
-                let data = QuestionGroup { key, block: *block, items: items.clone(), structured: request.is_some(), uncertain: false, replies: vec![] };
+                let data = QuestionGroup { page: 0, form: *form, key, block: *block, items: items.clone(), structured: request.is_some(), uncertain: false, replies: vec![] };
                 self.cards.push(Card::new(data, *request));
                 self.dirty = true;
             }
             QuestionChange::Confirmed(id) | QuestionChange::Failed(id) => {
-                let Some(i) = self.cards.iter().position(|c| c.sending == Some(Sending::Protocol(*id))) else { return };
+                let Some(i) = self.cards.iter().position(|c| c.request == Some(*id)) else { return };
+                if self.cards[i].sending != Some(Sending::Protocol(*id)) {
+                    if self.cards[i].data.form && matches!(event, QuestionChange::Failed(_)) {
+                        self.remove(i);
+                    }
+                    return;
+                }
                 if matches!(event, QuestionChange::Confirmed(_)) {
                     self.remove(i)
                 } else {
@@ -240,30 +296,33 @@ impl Panel {
         }
     }
 
-    fn message(&self, key: &NativeId) -> Option<usize> {
-        self.cards.iter().position(|c| c.uncertain_message.as_ref() == Some(key) || matches!(&c.sending,Some(Sending::Message(m,_)) if m==key))
+    fn matching(&self, key: &NativeId) -> Vec<usize> {
+        self.cards.iter().enumerate().rev().filter_map(|(i, c)| (c.uncertain_message.as_ref() == Some(key) || matches!(&c.sending,Some(Sending::Message(m,_)) if m==key)).then_some(i)).collect()
     }
 
     pub(super) fn stored(&mut self, key: &NativeId, stored: bool) -> bool {
-        let Some(i) = self.message(key) else { return false };
-        if !stored {
-            self.cards[i].fail(false);
-            self.dirty = true;
-        } else if matches!(self.cards[i].sending, Some(Sending::Message(_, true))) {
-            self.remove(i);
+        let matches = self.matching(key);
+        for &i in &matches {
+            if !stored {
+                self.cards[i].fail(false);
+                self.dirty = true;
+            } else if matches!(self.cards[i].sending, Some(Sending::Message(_, true))) {
+                self.remove(i);
+            }
         }
-        true
+        !matches.is_empty()
     }
 
     pub(super) fn delivery(&mut self, key: &NativeId, delivery: Delivery) {
-        let Some(i) = self.message(key) else { return };
-        match delivery {
-            Delivery::Accepted => self.remove(i),
-            Delivery::Rejected | Delivery::Unconfirmed => {
-                self.cards[i].fail(delivery == Delivery::Unconfirmed);
-                self.dirty = true;
+        for i in self.matching(key) {
+            match delivery {
+                Delivery::Accepted => self.remove(i),
+                Delivery::Rejected | Delivery::Unconfirmed => {
+                    self.cards[i].fail(delivery == Delivery::Unconfirmed);
+                    self.dirty = true;
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -293,13 +352,14 @@ impl Panel {
     pub(super) fn edited(&mut self, block: BlockId, i: usize) {
         if let Some(field) = self.cards.get_mut(self.current).filter(|c| c.data.block == block && c.sending.is_none()).and_then(|c| c.fields.get_mut(i)) {
             field.choice = None;
+            self.incomplete = None;
             self.dirty = true;
         }
     }
 
     pub(super) fn wheel(&mut self, x: f32, y: f32, by: f32) -> bool {
         let Some(card) = self.cards.get_mut(self.current).filter(|_| self.area.contains(x, y)) else { return false };
-        for field in &mut card.fields {
+        if let Some(field) = card.fields.get_mut(card.data.page) {
             if field.editor.viewport.contains(x, y) && field.editor.can_scroll(by) {
                 field.editor.scroll(by);
                 return true;
@@ -313,7 +373,7 @@ impl Panel {
 impl App {
     pub(super) fn activate_choice(&mut self, id: SessionId, block: BlockId, i: usize, j: usize) {
         let Some(chat) = self.chats.get(&id) else { return };
-        if chat.questions.cards.get(chat.questions.current).is_some_and(|c| c.data.block == block && c.fields.get(i).is_some_and(|f| f.choice == Some(j))) {
+        if chat.questions.cards.get(chat.questions.current).is_some_and(|c| c.data.block == block && c.fields.get(i).is_some_and(|f| f.choice == Some(j) || f.choices.contains(&j))) {
             self.submit_question(id, block);
         } else {
             self.question_action(id, block, Op::Choose(i, j));
@@ -323,25 +383,96 @@ impl App {
     pub(super) fn submit_question(&mut self, id: SessionId, block: BlockId) {
         let Some(chat) = self.chats.get(&id) else { return };
         let Some(card) = chat.questions.cards.get(chat.questions.current) else { return };
-        let live = card.live(&chat.status);
-        if !card.data.uncertain {
-            self.question_action(id, block, Op::Send(live));
+        let page = chat.questions.page();
+        if page + 1 < chat.questions.pages().count() {
+            self.question_action(id, block, Op::Next(page));
+        } else if !chat.questions.cards.iter().any(|c| c.data.uncertain) {
+            self.question_action(id, block, Op::Send(card.live(&chat.status)));
         }
     }
 
+    fn send_questions(&mut self, id: SessionId, op: Op) {
+        let Some(chat) = self.chats.get_mut(&id) else { return };
+        let panel = &mut chat.questions;
+        let page = panel.page();
+        if page + 1 != panel.pages().count() || panel.cards.iter().any(|c| c.sending.is_some()) {
+            return;
+        }
+        if let Some(missing) = panel.incomplete(&chat.status) {
+            if panel.navigate(missing) {
+                let card = &panel.cards[panel.current];
+                panel.incomplete = Some((card.data.block, card.data.page));
+                self.focused = Some(Action::Question(id, card.data.block, Op::Next(missing)));
+                self.focus = Region::Composer;
+            }
+            return;
+        }
+        let mut pairs = Vec::new();
+        let mut commands = Vec::new();
+        let mut follow = Vec::new();
+        for (index, card) in panel.cards.iter().enumerate() {
+            if let Some(r) = card.live(&chat.status) {
+                let Some(command) = card.command(&chat.status, r, false) else { return };
+                if !self.settings.allows_command(chat.meta.provider, &command) || chat.answered.contains(&r) || !matches!(op, Op::Send(_)) {
+                    return;
+                }
+                commands.push((index, r, command));
+            } else {
+                if card.data.form || card.follow_up(&mut pairs).is_none() {
+                    return;
+                }
+                follow.push(index);
+            }
+        }
+        if !pairs.is_empty() {
+            let reply = Arc::new(QuestionReply { session: id, pairs, delivery: Delivery::Queued });
+            let text = reply.follow_up();
+            if op == Op::Insert {
+                self.append_answer(id, text);
+                return;
+            }
+            if side::sensitive(&text) {
+                self.error(self.lang().t(L::SideSensitive));
+                return;
+            }
+            let queue = op == Op::Queue || !commands.is_empty() || chat.live().is_some() && !chat.can_steer();
+            let mode = if queue { ReplyMode::Queue } else { ReplyMode::Send };
+            if !self.model_available(id) || self.send_answer(id, mode, text, Some(reply)).is_err() {
+                return;
+            }
+            let Some(chat) = self.chats.get_mut(&id) else { return };
+            let Some(message) = chat.pending_reply.clone() else { return };
+            for i in follow {
+                let card = &mut chat.questions.cards[i];
+                card.uncertain_message = None;
+                card.sending = Some(Sending::Message(message.clone(), queue));
+            }
+        }
+        for (index, r, command) in commands {
+            let Some(chat) = self.chats.get_mut(&id) else { return };
+            let card = &mut chat.questions.cards[index];
+            card.uncertain_message = None;
+            card.sending = Some(Sending::Protocol(r));
+            self.route(Effect::Agent(CommandEnvelope { session: id, connection: r.connection, command }));
+        }
+        self.focus_field(Field::Composer(id));
+    }
+
     pub(super) fn question_action(&mut self, id: SessionId, block: BlockId, op: Op) {
-        let Some(chat) = self.chats.get_mut(&id).filter(|c| c.meta.provider == ProviderKind::Codex && c.scope == Scope::Foreground && c.clearing.is_none()) else { return };
+        let Some(chat) = self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground && c.clearing.is_none()) else { return };
         let panel = &mut chat.questions;
         let index = panel.current;
         if let Op::Reopen(r) = op {
-            let Some(p) = chat.status.approvals.iter().find(|a| a.request.id == r && a.block == block && a.request.pinned_question() && !a.answered) else { return };
-            let (Some(key), ApprovalSubject::Questions(items)) = (&p.request.operation, &p.request.subject) else { return };
+            let Some(p) = chat.status.approvals.iter().find(|a| a.worker.is_none() && a.request.id == r && a.block == block && a.request.pinned_question() && !a.answered) else { return };
+            let ApprovalSubject::Questions(items) = &p.request.subject else { return };
+            let key = p.request.question_key();
             if panel.cards.len() >= 32 {
                 return;
             }
-            let token = identity(key, true, items);
+            let token = identity(&key, true, items);
             panel.closed.retain(|k| *k != token);
-            panel.receive(&QuestionChange::Asked { key: key.clone(), block, request: Some(r), items: items.clone().into() });
+            panel.dismissed.retain(|b| *b != block);
+            panel.receive(&QuestionChange::Asked { key, form: !p.request.conversational(), block, request: Some(r), items: items.clone().into() });
             if let Some(i) = panel.cards.iter().position(|card| card.request == Some(r)) {
                 panel.current = i;
                 panel.dirty = true;
@@ -354,10 +485,17 @@ impl App {
         panel.dirty = true;
         let live = card.live(&chat.status);
         match op {
-            Op::Navigate(next) => {
-                panel.current = if next { (index + 1) % panel.cards.len() } else { index.checked_sub(1).unwrap_or(panel.cards.len() - 1) };
+            Op::Navigate(_) | Op::Next(_) => {
+                let page = panel.page();
+                if matches!(op, Op::Next(old) if old != page) {
+                    return;
+                }
+                let destination = if op == Op::Navigate(false) { page.saturating_sub(1) } else { page + 1 };
+                if !panel.navigate(destination) {
+                    return;
+                }
                 let new = &panel.cards[panel.current];
-                self.focused = Some(new.focus.map_or(Action::Question(id, new.data.block, op), |i| Action::Field(Field::Question(id, new.data.block, i))));
+                self.focused = Some(new.focus.filter(|i| *i == new.data.page).map_or(Action::Question(id, new.data.block, Op::Navigate(op != Op::Navigate(false))), |i| Action::Field(Field::Question(id, new.data.block, i))));
                 self.focus = Region::Composer;
             }
             Op::Scroll(down) => {
@@ -370,32 +508,36 @@ impl App {
                 if live.is_none() {
                     self.sidebar_dirty |= chat.notice.dismiss_question(block);
                 }
+                if panel.dismissed.len() >= 128 {
+                    panel.dismissed.remove(0);
+                }
+                panel.dismissed.push(block);
                 panel.remove(index);
                 self.focus_field(Field::Composer(id));
             }
             Op::Choose(i, j) => {
-                if !card.data.items.get(i).is_some_and(|q| j < q.choices.len()) {
+                if card.data.page != i || !card.data.items.get(i).is_some_and(|q| j < q.choices.len()) {
                     return;
                 }
                 let field = &mut card.fields[i];
-                field.choice = Some(j);
+                panel.incomplete = None;
+                if card.data.items[i].multiple {
+                    if let Ok(index) = field.choices.binary_search(&j) {
+                        field.choices.remove(index);
+                    } else {
+                        field.choices.push(j);
+                        field.choices.sort_unstable();
+                    }
+                } else {
+                    field.choice = Some(j);
+                }
                 field.editor.preedit = Default::default();
                 card.focus = None;
                 self.focus = Region::Composer;
                 self.focused = Some(Action::Question(id, block, op));
             }
-            Op::Send(Some(r)) | Op::Skip(r) if live == Some(r) => {
-                let skip = matches!(op, Op::Skip(_));
-                let Some(approval) = chat.status.approvals.iter().find(|a| a.request.id == r) else { return };
-                let Some(option) = approval.request.options.iter().find(|o| o.kind == if skip { ApprovalChoice::Deny } else { ApprovalChoice::Answer }) else { return };
-                let answers = if skip {
-                    Answers::default()
-                } else if let Some(a) = card.answers(true) {
-                    a
-                } else {
-                    return;
-                };
-                let command = AgentCommand::ResolveApproval { id: r, option: option.id.clone(), answers, note: None };
+            Op::Skip(r) if live == Some(r) => {
+                let Some(command) = card.command(&chat.status, r, true) else { return };
                 if !self.settings.allows_command(chat.meta.provider, &command) || chat.answered.contains(&r) {
                     return;
                 }
@@ -404,24 +546,8 @@ impl App {
                 self.route(Effect::Agent(CommandEnvelope { session: id, connection: r.connection, command }));
                 self.focus_field(Field::Composer(id));
             }
-            Op::Insert | Op::Send(None) | Op::Queue if live.is_none() => {
-                let Some(text) = card.follow_up() else { return };
-                if op == Op::Insert {
-                    self.append_answer(id, text);
-                    return;
-                }
-                let mode = if op == Op::Queue { ReplyMode::Queue } else { ReplyMode::Send };
-                if !self.model_available(id) || self.send_answer(id, mode, text).is_err() {
-                    return;
-                }
-                if let Some(chat) = self.chats.get_mut(&id) {
-                    if let Some(message) = chat.pending_reply.clone() {
-                        chat.questions.cards[index].uncertain_message = None;
-                        chat.questions.cards[index].sending = Some(Sending::Message(message, op == Op::Queue));
-                    }
-                }
-                self.focus_field(Field::Composer(id));
-            }
+            Op::Send(expected) if expected == live => self.send_questions(id, op),
+            Op::Insert | Op::Queue if live.is_none() => self.send_questions(id, op),
             _ => {}
         }
     }

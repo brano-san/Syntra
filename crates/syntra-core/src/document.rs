@@ -53,6 +53,7 @@ pub struct Document {
     prompts: Vec<BlockId>,
     loaded: HashMap<u32, Loaded>,
     required: HashMap<u32, u32>,
+    replies: HashMap<BlockId, (BlockId, usize)>,
     bytes: usize,
     clock: u64,
 }
@@ -153,7 +154,20 @@ impl Document {
         current
     }
 
+    pub fn answered_question(&self, source: BlockId) -> Option<&crate::records::QuestionPair> {
+        let &(block, index) = self.replies.get(&source)?;
+        let Body::User { answers: Some(reply), .. } = &self.block(block)?.body else { return None };
+        reply.pairs.get(index).filter(|p| p.source == source)
+    }
+
     fn insert(&mut self, block: Arc<Block>) {
+        if let Body::User { answers: Some(reply), delivery: crate::transcript::Delivery::Accepted, .. } = &block.body {
+            for (index, pair) in reply.pairs.iter().enumerate() {
+                if pair.source < block.id {
+                    self.replies.insert(pair.source, (block.id, index));
+                }
+            }
+        }
         let weight = block.weight();
         self.clock += 1;
         let id = block.id.0;
@@ -291,6 +305,13 @@ impl Document {
     fn forget(&mut self, id: BlockId) {
         if let Some(gone) = self.loaded.remove(&id.0) {
             self.bytes -= gone.weight;
+            if let Body::User { answers: Some(reply), .. } = &gone.block.body {
+                for pair in &reply.pairs {
+                    if self.replies.get(&pair.source).is_some_and(|(owner, _)| *owner == id) {
+                        self.replies.remove(&pair.source);
+                    }
+                }
+            }
         }
     }
 }

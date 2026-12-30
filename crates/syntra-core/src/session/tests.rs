@@ -511,7 +511,7 @@ impl Invariants {
         for p in &status.approvals {
             assert_eq!(Some(p.request.id.connection), status.connection);
             assert!(live.insert(p.request.id) && !s.closed_approvals.contains(&p.request.id));
-            assert!(matches!(&s.transcript().block(p.block).unwrap().body, Body::Approval { request, worker, resolution: None } if request == &p.request && worker == &p.worker));
+            assert!(matches!(&s.transcript().block(p.block).unwrap().body, Body::Approval { answers: None, request, worker, resolution: None } if request == &p.request && worker == &p.worker));
         }
         for w in s.workers().all() {
             let key = (w.id.clone(), w.run);

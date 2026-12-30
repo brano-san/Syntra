@@ -499,23 +499,20 @@ fn fresh_install_is_bound_to_the_selected_target_and_requires_confirmation() {
     let mut a = scene(0);
     let provider = ProviderKind::Claude;
     let target = Target::wsl("guid", "Ubuntu", "dev");
-    let field = Select::Provider(preferences::FieldKind::Installer(provider));
     a.show(Panel::Settings, Rect::default());
     a.category(Page::Providers);
     a.setup.insert((provider, target.clone(), None), ProviderSetup::Foreign { found: "Windows".into() });
     a.setting(Setting::InspectHost(provider, 1));
-    a.take_effects();
-    frame(&mut a, 1280.);
-    a.setting(Setting::Menu(field));
-    frame(&mut a, 1280.);
-    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "npm"));
-    assert!(!a.surface.tree.nodes.iter().any(|n| n.name == "WinGet"));
-    a.setting(Setting::Pick(field, 0));
+    let jobs = a.take_effects();
+    let request = jobs.iter().find_map(|e| if let Effect::Maintain { request, install: Some(Operation::Inspect), .. } = e { Some(*request) } else { None }).unwrap();
+    let inventory = syntra_core::maintenance::Inventory { commands: vec![(Installer::Official, "curl https://claude.ai/install.sh".into()), (Installer::Npm, "npm".into())], ..Default::default() };
+    a.update(Update::Inventory { request, inventory });
+    a.drain();
+    a.setting(Setting::ExpandInstall);
     frame(&mut a, 1280.);
     let p = a.popup.as_ref().unwrap();
     assert!(p.entries.iter().any(|i| i.name.contains("Ubuntu")));
     assert!(p.entries.iter().any(|i| i.detail.contains("claude.ai/install.sh")));
-    assert_eq!(p.entries[p.selected].action, Action::Setting(Setting::Return));
     assert!(a.take_effects().iter().all(|e| !matches!(e, Effect::Maintain { .. })));
     a.targets.retain(Target::is_local);
     a.setting(Setting::ConfirmInstall);
@@ -524,7 +521,7 @@ fn fresh_install_is_bound_to_the_selected_target_and_requires_confirmation() {
     a.setting(Setting::ConfirmInstall);
     a.setting(Setting::ConfirmInstall);
     let effects = a.take_effects();
-    let [Effect::Maintain { request, target: actual, install: Some(Operation::Install(Installer::Official)), .. }] = effects.as_slice() else { panic!("{effects:?}") };
+    let [Effect::Maintain { request, target: actual, install: Some(Operation::Install(Installer::Official, _)), .. }] = effects.as_slice() else { panic!("{effects:?}") };
     assert_eq!(*actual, target);
     assert!(a.maintenance.installing());
     a.setting(Setting::CancelInstall(provider, request + 1));
@@ -536,7 +533,92 @@ fn fresh_install_is_bound_to_the_selected_target_and_requires_confirmation() {
     a.drain();
     frame(&mut a, 410.);
     assert!(!a.maintenance.installing());
-    assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::Setting(Setting::Menu(field))));
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::Setting(Setting::ConfirmInstall)));
+}
+
+#[test]
+fn installer_does_not_invent_steps_before_launch_or_after_failure() {
+    use crate::effect::MaintenanceFailure;
+    use syntra_core::maintenance::{InstallError, InstallProgress, Installer, Inventory, Operation};
+    let mut a = scene(0);
+    let provider = ProviderKind::Claude;
+    let target = Target::wsl("guid", "Ubuntu", "dev");
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Providers);
+    a.setup.insert((provider, target.clone(), None), ProviderSetup::Missing { searched: "CLI".into() });
+    a.setting(Setting::InspectHost(provider, 1));
+    let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, install: Some(Operation::Inspect), .. } = e { Some(request) } else { None }).unwrap();
+    a.update(Update::Inventory { request, inventory: Inventory { commands: vec![(Installer::Official, "install".into())], ..Default::default() } });
+    a.drain();
+    a.setting(Setting::ExpandInstall);
+    a.setting(Setting::InstallLog);
+    for failure in [MaintenanceFailure::InUse, MaintenanceFailure::Busy, MaintenanceFailure::Install(InstallError::Changed), MaintenanceFailure::Install(InstallError::Launch(Some(5)))] {
+        a.setting(Setting::ConfirmInstall);
+        let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, install: Some(Operation::Install(..)), .. } = e { Some(request) } else { None }).unwrap();
+        a.update(Update::Installing { request: request + 1, event: InstallProgress::Started });
+        a.drain();
+        frame(&mut a, 1100.);
+        assert!(a.popup.as_ref().unwrap().entries.iter().any(|e| e.name.starts_with("Preparing…")));
+        a.update(Update::Maintenance { request, result: Err(failure) });
+        a.update(Update::Installing { request, event: InstallProgress::Started });
+        a.drain();
+        frame(&mut a, 1100.);
+        let log = &a.popup.as_ref().unwrap().entries.iter().find(|e| e.detail.starts_with("Preparing\n")).unwrap().detail;
+        assert!(!log.contains("Installer started") && !log.contains("Verifying") && !log.contains("Exit code"));
+        assert_eq!(log.contains("Launch error 5"), matches!(failure, MaintenanceFailure::Install(InstallError::Launch(_))));
+    }
+}
+
+#[test]
+fn installer_waits_for_same_environment_protocol_and_authentication() {
+    use syntra_core::maintenance::{Installer, Inventory, Method, Operation, Report};
+    let provider = ProviderKind::Claude;
+    let target = Target::wsl("guid", "Ubuntu", "dev");
+    for (signed_out, quit) in [(false, false), (true, false), (false, true)] {
+        let mut a = scene(0);
+        a.show(Panel::Settings, Rect::default());
+        a.category(Page::Providers);
+        a.setup.insert((provider, target.clone(), None), ProviderSetup::Missing { searched: "CLI".into() });
+        a.setting(Setting::InspectHost(provider, 1));
+        let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, install: Some(Operation::Inspect), .. } = e { Some(request) } else { None }).unwrap();
+        a.update(Update::Inventory { request, inventory: Inventory { commands: vec![(Installer::Official, "install".into())], ..Default::default() } });
+        a.drain();
+        a.setting(Setting::ExpandInstall);
+        a.setting(Setting::ConfirmInstall);
+        let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, install: Some(Operation::Install(..)), .. } = e { Some(request) } else { None }).unwrap();
+        if quit {
+            let mut cx = Window::default();
+            a.event(Event::CloseRequested, &mut cx);
+            assert!(!a.closing);
+            a.show(Panel::QuitAll, Rect::default());
+            frame(&mut a, 1100.);
+            assert!(a.popup.as_ref().unwrap().entries.iter().any(|e| e.name.contains("external installer")));
+            a.run(Action::QuitAll, Rect::default(), &mut cx);
+            assert!(a.closing);
+            assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Shutdown)));
+            continue;
+        }
+        let report = Report { executable: "/usr/bin/claude".into(), installed: Some("2.0.0".into()), latest: None, method: Method::Other, channel: None, ticket: None, issue: None };
+        a.update(Update::Maintenance { request, result: Ok(Box::new(report)) });
+        a.update(Update::Setup { login: None, provider, target: Target::Local, setup: discovery(provider) });
+        a.drain();
+        assert!(a.maintenance.installing() && a.update_busy());
+        if signed_out {
+            a.update(Update::Setup { login: None, provider, target: target.clone(), setup: ProviderSetup::SignedOut { executable: "/usr/bin/claude".into(), command: "claude auth login".into() } });
+            a.drain();
+            frame(&mut a, 1100.);
+            let p = a.popup.as_ref().unwrap();
+            assert!(p.entries.iter().any(|e| e.detail.contains("CLI installed. Sign in")));
+            assert!(!p.entries.iter().any(|e| e.action == Action::Setting(Setting::ConfirmInstall)));
+        } else {
+            a.maintenance.verification_timeout(Instant::now() + Duration::from_secs(46));
+        }
+        assert!(!a.maintenance.installing());
+        a.update(Update::Setup { login: None, provider, target: target.clone(), setup: discovery(provider) });
+        a.drain();
+        frame(&mut a, 1100.);
+        assert!(a.popup.as_ref().unwrap().entries.iter().any(|e| e.detail.contains("Installed and verified")));
+    }
 }
 
 #[test]

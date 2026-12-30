@@ -408,6 +408,11 @@ impl TranscriptView {
                     self.interact.questions.choose(block, q, None, ctx.status)
                 }
             }
+            Action::Grant(id) => {
+                if self.interact.can_grant && ctx.status.connection == Some(id.connection) {
+                    r.grant = Some(id);
+                }
+            }
             Action::ApprovalMode(id) => {
                 r.approval_mode = ctx.status.connection == Some(id.connection) && ctx.status.approvals.iter().any(|a| a.request.id == id && !a.answered && !matches!(a.request.subject, ApprovalSubject::Questions(_)));
             }
@@ -513,7 +518,7 @@ impl TranscriptView {
                 let targets = self.interact.hits.iter().filter(|h| {
                     h.rect.h > 0.
                         && if answering {
-                            matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..) | Action::ConfirmRule(..) | Action::BackToOptions(..) | Action::ApprovalMode(_) | Action::CopyPreview(..))
+                            matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..) | Action::ConfirmRule(..) | Action::BackToOptions(..) | Action::Grant(_) | Action::ApprovalMode(_) | Action::CopyPreview(..))
                         } else {
                             matches!(
                                 h.action,

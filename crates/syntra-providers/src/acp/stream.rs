@@ -230,7 +230,7 @@ impl AcpAdapter {
             return;
         }
         active.cancelling = true;
-        self.deadline = Some(Instant::now() + Duration::from_secs(15));
+        self.deadline = None;
         out.write_urgent(self.session, Some(turn), encode(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.external}})));
         self.cancel_requests(true, out)
     }

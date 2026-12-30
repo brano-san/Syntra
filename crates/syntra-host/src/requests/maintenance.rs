@@ -3,7 +3,7 @@ use syntra_core::event::ProviderKind;
 use syntra_core::maintenance::{version, Issue, Method, Report, Ticket};
 
 mod install;
-pub(super) use install::install;
+pub(super) use install::{install, inventory};
 mod npm;
 mod source;
 #[cfg(test)]
@@ -149,7 +149,7 @@ pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticke
         return Ok(report);
     }
     let update = match &installation {
-        Installation::Npm(prefix) => npm::command(prefix, &ticket, &prepared),
+        Installation::Npm(prefix) => npm::command(prefix, &ticket, &prepared, stop),
         Installation::Native => {
             let mut command = prepared;
             command.args.push("update".into());

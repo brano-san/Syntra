@@ -63,3 +63,16 @@ fn read_legacy_commands_and_replies_without_inventing_timing_or_streams() {
         assert!(matches!(body(&reply).unwrap(), Body::Assistant { duration_ms: None, text, .. } if text == "Answer"));
     }
 }
+
+#[test]
+fn questions_do_not_change_preexisting_user_or_approval_history() {
+    use syntra_core::event::{ApprovalRequest, ApprovalSubject, ApprovalResolution};
+    use syntra_core::ids::{ApprovalId, ConnectionId, NativeId};
+    let request = ApprovalRequest { id: ApprovalId { connection: ConnectionId(2), serial: 1 }, operation: None, blocking: true, subject: ApprovalSubject::Questions(Vec::new()), reason: None, options: vec![] };
+    for version in 1u8..=5 {
+        let user = encode(&(version, 0u32, "k", "• A — B", Vec::<String>::new(), false, Delivery::Accepted)).unwrap();
+        assert!(matches!(body(&user).unwrap(), Body::User { answers: None, text, .. } if text.as_ref() == "• A — B"));
+        let approval = encode(&(version, 4u32, &request, None::<NativeId>, Some(ApprovalResolution::Answered))).unwrap();
+        assert!(matches!(body(&approval).unwrap(), Body::Approval { answers: None, resolution: Some(ApprovalResolution::Answered), .. }));
+    }
+}

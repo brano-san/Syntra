@@ -80,6 +80,9 @@ impl Sources {
             match name {
                 "codex" => {
                     self.dirs.push(local.join("Programs/OpenAI/Codex/bin"));
+                    for p in ["Programs/OpenAI/Codex/Codex.exe", "Programs/Codex/Codex.exe", "Microsoft/WindowsApps/chatgpt-desktop.exe"] {
+                        self.desktop_path(local.join(p));
+                    }
                     self.files.extend(winget(&local, cwd));
                 }
                 "claude" => {
@@ -146,21 +149,40 @@ impl Sources {
     }
 }
 
+pub(crate) fn inventory(name: &str, home: &str) -> syntra_core::maintenance::Inventory {
+    let home = Path::new(home);
+    let sources = Sources::new(name, &agent_path(), home, home, true);
+    let mut locations = Vec::new();
+    let scope = Scope { project: home.canonicalize().unwrap_or_default(), home: home.canonicalize().unwrap_or_default() };
+    for path in sources.files.into_iter().chain(sources.dirs.into_iter().filter(|dir| scope.allows(dir)).map(|d| d.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }))).filter(|p| Scope::safe_path(p)).take(MAX_DIRS) {
+        let path = if cfg!(windows) && !path.is_file() && path.with_extension("cmd").is_file() { path.with_extension("cmd") } else { path };
+        let found = path.is_file();
+        let text = path.to_string_lossy();
+        if text.len() <= 512 && !text.chars().any(char::is_control) && !locations.iter().any(|(s, _): &(String, bool)| s == &text) {
+            locations.push((text.into_owned(), found));
+        }
+    }
+    locations.sort_by_key(|(_, found)| !found);
+    locations.truncate(64);
+    syntra_core::maintenance::Inventory { desktop: sources.desktop, locations, commands: Vec::new() }
+}
+
 struct Scope {
     project: PathBuf,
     home: PathBuf,
 }
 
 impl Scope {
-    fn allows(&self, path: &Path) -> bool {
-        if !path.is_absolute() || path.ancestors().any(|p| p.ends_with("node_modules/.bin")) {
-            return false;
-        }
+    fn safe_path(path: &Path) -> bool {
         #[cfg(windows)]
         if !matches!(path.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))) {
             return false;
         }
-        path.canonicalize().is_ok_and(|p| !p.starts_with(&self.project) || self.project == self.home && p != self.project && !p.starts_with(self.home.join("node_modules")))
+        path.is_absolute() && !path.ancestors().any(|p| p.ends_with("node_modules/.bin"))
+    }
+
+    fn allows(&self, path: &Path) -> bool {
+        Self::safe_path(path) && path.canonicalize().is_ok_and(|p| !p.starts_with(&self.project) || self.project == self.home && p != self.project && !p.starts_with(self.home.join("node_modules")))
     }
 }
 
@@ -320,7 +342,7 @@ pub(super) fn resolve(name: &str, cwd: &Path, path: &str, default_search: bool, 
         if search.probes >= MAX_CHECKS || Instant::now() >= search.deadline {
             break;
         }
-        if !file.is_absolute() || !file.is_file() {
+        if !Scope::safe_path(&file) || !file.is_file() {
             continue;
         }
         #[cfg(windows)]

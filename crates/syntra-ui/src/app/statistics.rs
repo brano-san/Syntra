@@ -9,6 +9,7 @@ mod tables;
 mod menus;
 mod calendar;
 mod history;
+pub(super) use history::page_numbers;
 mod input;
 #[cfg(test)]
 mod tests;
@@ -59,7 +60,8 @@ pub(super) enum Op {
     History(Option<u64>),
     Straight(bool),
     Year(i32),
-    Skyline,
+    Skyline(bool),
+    Tracked(bool),
     Day(usize),
     Level(usize),
     Plot(usize),
@@ -94,6 +96,9 @@ pub(super) struct Dashboard {
     history_top: f32,
     reveal_page: bool,
     skyline: bool,
+    tracked: bool,
+    calendar: calendar::Cache,
+    day_tip: Option<(Rect, String)>,
     tilt: Tween,
     level: Option<usize>,
     cursor: [usize; 2],
@@ -133,6 +138,8 @@ impl Dashboard {
         self.export = false;
         if let Some(r) = report {
             self.refresh = Some(Instant::now() + if r.indexing { Duration::from_secs(1) } else { Duration::from_millis(r.midnight_ms.max(1000)) });
+            self.tracked &= chart::viewport(&r, true).len() < r.chart.len();
+            self.calendar = calendar::Cache::default();
             self.report = Some(r);
             self.fade = Some(Instant::now());
         }
@@ -191,8 +198,12 @@ impl App {
         if d.busy && matches!(op, Op::Clear | Op::Save(..)) {
             return;
         }
-        if !matches!(op, Op::Filter(..) | Op::Column(..) | Op::Toggle) {
+        if !matches!(op, Op::Filter(..) | Op::Column(..) | Op::Toggle | Op::Skyline(_)) {
             self.focused = None;
+        }
+        if matches!(op, Op::Date(_) | Op::Shift(_) | Op::Day(_) | Op::Reset | Op::Clear) {
+            d.tracked = false;
+            d.cursor = [0; 2];
         }
         let preserve = matches!(op, Op::Reload | Op::Variants | Op::Toggle | Op::Year(..) | Op::Interval(..) | Op::Group(..));
         d.tooltip = None;
@@ -207,6 +218,8 @@ impl App {
             }
             Op::Toggle => {
                 d.open = true;
+                d.tracked = false;
+                d.chart_type = chart::preference(self.settings.statistics_chart, d.metric);
                 d.saved = Some((self.focus, self.focused.take()));
                 self.focus = Region::Document;
                 d.query.range = self.settings.statistics_range.clone();
@@ -223,8 +236,13 @@ impl App {
                 return;
             }
             Op::Year(n) => d.query.calendar_shift = (d.query.calendar_shift + n).clamp(-999, 0),
-            Op::Skyline => {
-                d.skyline ^= true;
+            Op::Tracked(tracked) => {
+                d.tracked = tracked;
+                d.cursor[0] = 0;
+                return;
+            }
+            Op::Skyline(skyline) => {
+                d.skyline = skyline;
                 return;
             }
             Op::Day(i) => {
@@ -287,14 +305,17 @@ impl App {
             }
             Op::Metric(metric) => {
                 d.metric = metric;
-                if !metric.additive() && matches!(d.chart_type, 2 | 4) {
-                    d.chart_type = 0
-                }
+                d.chart_type = chart::preference(self.settings.statistics_chart, d.metric);
                 return;
             }
             Op::Interval(i) => d.query.interval = i,
             Op::Chart(i) => {
+                if i >= 5 || !d.metric.additive() && matches!(i, 2 | 4) {
+                    return;
+                }
                 d.chart_type = i;
+                self.settings.statistics_chart = Some(i as u8);
+                self.save_settings();
                 return;
             }
             Op::Legend(name) => {

@@ -3,7 +3,7 @@ use super::*;
 
 fn ask(block: u32, request: Option<ApprovalId>, description: &str) -> QuestionChange {
     let q = Question { id: "a".into(), header: "Release".into(), text: "Which channel?".into(), multiple: false, free_text: true, secret: false, choices: vec![QuestionChoice { label: "Stable".into(), description: description.into() }] };
-    QuestionChange::Asked { block: BlockId(block), request, key: format!("x{block}/thread/1:t/choice").into(), items: Arc::from([q]) }
+    QuestionChange::Asked { form: false, block: BlockId(block), request, key: format!("x{block}/thread/1:t/choice").into(), items: Arc::from([q]) }
 }
 
 fn lost() -> SessionStatus {
@@ -60,7 +60,7 @@ fn grouped_input_keeps_selection_text_and_cursor_without_reusing_a_live_id() {
     let mut first = items[0].clone();
     first.id = "first".into();
     let mut panel = Panel::default();
-    panel.receive(&QuestionChange::Asked { items: Arc::from([first, items[0].clone()]), key: "group".into(), block: BlockId(1), request: None });
+    panel.receive(&QuestionChange::Asked { form: false, items: Arc::from([first, items[0].clone()]), key: "group".into(), block: BlockId(1), request: None });
     panel.cards[0].fields[0].choice = Some(0);
     assert!(panel.cards[0].answers(true).is_none());
     panel.editor(BlockId(1), 1).unwrap().insert("Two\nlines", false);
@@ -70,4 +70,44 @@ fn grouped_input_keeps_selection_text_and_cursor_without_reusing_a_live_id() {
     assert_eq!(card.fields[1].editor.draft.cursor, 9);
     assert_eq!(card.answers(true).unwrap().0["a"], ["Two\nlines"]);
     assert_eq!(card.answers(true).unwrap().0["first"], ["Stable"]);
+}
+
+#[test]
+fn partial_failures_keep_only_unconfirmed_request_and_no_duplicate_dispatch() {
+    let mut panel = Panel::default();
+    let ids = [1, 2, 3].map(|serial| ApprovalId { connection: ConnectionId(12), serial });
+    for id in ids {
+        panel.receive(&ask(id.serial, Some(id), &id.serial.to_string()));
+    }
+    assert!(panel.navigate(1));
+    panel.receive(&ask(4, None, "additional"));
+    assert_eq!(panel.page(), 1);
+    assert_eq!(panel.pages().count(), 4);
+    let status = SessionStatus::default();
+    assert_eq!(panel.incomplete(&status), Some(0));
+    for (card, id) in panel.cards.iter_mut().zip(ids) {
+        card.sending = Some(Sending::Protocol(id));
+    }
+    panel.receive(&QuestionChange::Confirmed(ids[0]));
+    panel.receive(&QuestionChange::Confirmed(ids[0]));
+    panel.not_sent(ids[1]);
+    panel.receive(&QuestionChange::Confirmed(ids[2]));
+    assert_eq!(panel.cards.len(), 2);
+    assert_eq!(panel.cards[panel.current].request, Some(ids[1]));
+    assert!(panel.cards[panel.current].failed);
+    assert!(panel.cards.iter().all(|c| c.sending.is_none()));
+}
+
+#[test]
+fn batch_followup_matches_all_and_only_the_bound_cards() {
+    let mut panel = Panel::default();
+    let key = NativeId::unique();
+    for i in 0..8 {
+        panel.receive(&ask(i, None, &i.to_string()));
+        panel.cards[i as usize].sending = Some(Sending::Message(key.clone(), false));
+    }
+    panel.receive(&ask(8, None, "new"));
+    panel.delivery(&key, Delivery::Accepted);
+    assert_eq!(panel.cards.len(), 1);
+    assert_eq!(panel.cards[0].data.block, BlockId(8));
 }

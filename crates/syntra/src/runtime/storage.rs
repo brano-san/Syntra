@@ -228,6 +228,9 @@ impl Engine {
         if failed {
             return;
         }
+        if batch.changes.iter().any(|change| matches!(change, syntra_core::session::Change::Status(_))) {
+            self.save_context(id);
+        }
         self.storage.published.insert(id, batch.through);
         if let Some(draft_revision) = draft {
             self.commit_session(id);

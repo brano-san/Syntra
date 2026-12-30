@@ -22,7 +22,7 @@ impl Chat {
     }
     fn unsaved(&self) -> bool {
         let draft = &self.editor.draft;
-        let missing_save = if self.meta.root.path.is_empty() { self.persisted } else { !self.persisted && self.editor.due.is_none() };
+        let missing_save = if self.meta.root.path.is_empty() { self.persisted && !self.detached_copy() } else { !self.persisted && self.editor.due.is_none() };
         !self.editor.preedit.text.is_empty() || self.streams.values().any(|s| s.view.takes_text()) || (missing_save && (!draft.text.is_empty() || !draft.attachments.is_empty()))
     }
 }
@@ -47,6 +47,10 @@ impl App {
         !self.updates.managed && self.settings.auto_updates
     }
 
+    pub fn has_managed_work(&self) -> bool {
+        self.chats.values().any(Chat::running) || self.sides.values().chain(self.parked.values()).any(side::Thread::pending) || self.queue.iter().any(|u| matches!(u, Update::Session(_) | Update::Queue { .. }))
+    }
+
     pub fn update_busy(&self) -> bool {
         self.restart_blocker().is_some()
     }
@@ -65,7 +69,7 @@ impl App {
             || self.utilities.blocks_restart()
             || self.resend.blocks_restart()
             || self.queue.iter().any(|u| matches!(u, Update::Session(_) | Update::Queue { .. } | Update::Loaded(_)))
-            || self.chats.values().any(Chat::running)
+            || self.has_managed_work()
         {
             return Some(if l.0 { "Дождитесь завершения работы агентов, команд и других операций." } else { "Wait for agents, commands and other operations to finish." });
         }

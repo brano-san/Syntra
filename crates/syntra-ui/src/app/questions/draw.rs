@@ -22,10 +22,10 @@ fn lines<'a, B: TextBackend>(ui: &mut Ui<'_, B>, mut text: &'a str, w: f32) -> V
     result
 }
 
-fn rows<'a, B: TextBackend>(ui: &mut Ui<'_, B>, items: &'a [Question], live: bool, w: f32) -> Vec<Row<'a>> {
+fn rows<'a, B: TextBackend>(ui: &mut Ui<'_, B>, items: &'a [Question], page: usize, live: bool, w: f32) -> Vec<Row<'a>> {
     let (k, line) = (ui.scale, ui.line_height(Style::Control));
     let mut rows = Vec::new();
-    for (index, q) in items.iter().enumerate() {
+    for (index, q) in items.iter().enumerate().skip(page).take(1) {
         let text = q.text.as_str();
         let body = lines(ui, text, w - 6. * k);
         let h = line * body.len() as f32 + 8. * k;
@@ -41,7 +41,7 @@ fn rows<'a, B: TextBackend>(ui: &mut Ui<'_, B>, items: &'a [Question], live: boo
             rows.push(Row { index, choice: Some(j), text, lines: body, h });
         }
         if free {
-            rows.push(Row { index, choice: None, text: "", lines: vec![], h: (ui.line_height(Style::Prose) + 14. * k).max(38. * k) });
+            rows.push(Row { index, choice: None, text: "", lines: vec![], h: ui.line_height(Style::Prose) + 14. * k });
         }
     }
     rows
@@ -50,10 +50,13 @@ fn rows<'a, B: TextBackend>(ui: &mut Ui<'_, B>, items: &'a [Question], live: boo
 pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, c: &mut Chat, room: Rect, focus: Option<&Action>, ime: &mut Option<Rect>) -> f32 {
     let panel = &mut c.questions;
     panel.area = Rect::default();
+    if let Some(stream) = c.streams.get_mut(&Scope::Foreground) {
+        stream.view.set_dismissed_questions(&panel.dismissed);
+    }
     let id = c.meta.id;
     let (p, k) = (ui.palette, ui.scale);
     let mut room = room;
-    if let Some(pending) = c.status.approvals.iter().find(|a| !a.answered && a.request.pinned_question() && !panel.cards.iter().any(|q| q.request == Some(a.request.id))) {
+    if let Some(pending) = c.status.approvals.iter().find(|a| a.worker.is_none() && !a.answered && a.request.pinned_question() && !panel.cards.iter().any(|q| q.request == Some(a.request.id))) {
         let r = Rect::new(room.x, room.bottom() - 30. * k, room.w, 28. * k);
         let full = panel.cards.len() >= 32;
         let label = if full { ui.say("Close a question to reopen the active one", "Закройте вопрос, чтобы вернуть активный") } else { ui.say("Reopen live question", "Вернуть активный вопрос") };
@@ -68,7 +71,13 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
         room.h = (room.h - 26. * k).max(0.);
         panel.overflow = panel.cards.len() >= 32;
     }
-    let count = panel.cards.len();
+    let count = panel.pages().count();
+    let page = panel.page();
+    let last = page + 1 == count;
+    let busy = panel.cards.iter().any(|c| c.sending.is_some());
+    let uncertain = panel.cards.iter().any(|c| c.data.uncertain);
+    let all_follow = panel.cards.iter().all(|card| !card.data.form && card.live(&c.status).is_none());
+    let expired = panel.cards.iter().any(|card| card.data.form && card.live(&c.status).is_none());
     let Some(card) = panel.cards.get_mut(panel.current) else { return room.bottom() };
     if room.h < 68. * k || room.w < 90. * k {
         return room.bottom();
@@ -82,7 +91,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
     let foot = 34. * k;
     let reserve = if c.outbox.state.items.is_empty() { 0. } else { 66. * k };
     let max = (room.h * 0.57).clamp(176. * k, 350. * k).min((room.h - reserve - 8. * k).max(122. * k)).min(room.h - 6. * k);
-    let mut rows = rows(ui, &card.data.items, live.is_some(), w);
+    let mut rows = rows(ui, &card.data.items, card.data.page, live.is_some(), w);
     let line = ui.line_height(Style::Prose);
     for row in rows.iter_mut().filter(|row| row.text.is_empty()) {
         let ed = &card.fields[row.index].editor;
@@ -90,7 +99,10 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
         row.h = row.h.max(height + 14. * k).min((max - head - foot - 4. * k).max(row.h));
     }
     let content = rows.iter().map(|r| r.h).sum::<f32>();
-    let title = if sending {
+    let missing = panel.incomplete == Some((block, card.data.page));
+    let title = if missing {
+        ui.say("Answer required", "Заполните ответ")
+    } else if sending {
         ui.say("Sending…", "Отправка…")
     } else if card.data.uncertain {
         ui.say("Unconfirmed · retry may duplicate", "Нет подтверждения · возможен повтор")
@@ -98,16 +110,18 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
         ui.say("Not sent · try again", "Не отправлено · повторите")
     } else if live.is_some() {
         ui.say("Answer requested", "Нужен ответ")
+    } else if card.data.form {
+        ui.say("Form closed", "Форма закрыта")
     } else if card.data.structured {
         ui.say("Request closed · send as follow-up", "Запрос закрыт · ответ отдельным сообщением")
     } else {
         ui.say("Question", "Вопрос")
     };
-    let header = if count > 1 { format!("{} / {count}   {title}", panel.current + 1) } else { title.to_owned() };
+    let header = title.to_owned();
     let height = (head + content + foot + 6. * k).min(max);
     let area = Rect::new(room.x, room.bottom() - height - 5. * k, room.w, height);
     panel.area = area;
-    ui.gfx.dl.round_rect(area, p.raised, 12. * k);
+    ui.gfx.dl.round_rect(area, p.raised.alpha(255), 12. * k);
     ui.gfx.dl.outline(area, p.outline, 12. * k, k);
     let body = Rect::new(area.x + 12. * k, area.y + head, w, (height - head - foot - 4. * k).max(1.));
     let max_scroll = (content - body.h).max(0.);
@@ -142,10 +156,30 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
         let width = (if area.w < 260. * k { 22. } else { 27. }) * k;
         right -= width;
         let r = Rect::new(right, area.y + 2. * k, width, head - 4. * k);
-        sf.button(ui, r, if sending && op == Op::Dismiss { Action::Disabled } else { action(op) }, label, symbol);
+        if let Op::Navigate(next) = op {
+            let enabled = if next { !last } else { page > 0 };
+            if enabled && (ui.hovered(r) || focus == Some(&action(op))) {
+                ui.gfx.dl.round_rect(r, p.hover, 6. * k);
+            }
+            sf.put(r, if enabled { action(op) } else { Action::Disabled }, Role::Button, label);
+            ui.gfx.dl.chevron((r.x + r.w * 0.5, r.y + r.h * 0.5), 8. * k, if next { 0. } else { 180. }, 1.4 * k, if enabled { p.text } else { p.decoration });
+            if next {
+                let counter = format!("{} {} {count}", page + 1, ui.say("of", "из"));
+                let width = ui.measure(&counter, Style::Caption) + 4. * k;
+                right -= width;
+                let label = Rect::new(right, r.y, width, r.h);
+                center(ui, label, &counter, Style::Caption, p.text);
+                sf.put(label, Action::Disabled, Role::Heading, &counter);
+            }
+        } else {
+            sf.button(ui, r, if sending && op == Op::Dismiss { Action::Disabled } else { action(op) }, label, symbol);
+            if op == Op::Dismiss {
+                right -= 6. * k;
+            }
+        }
     }
     let title_rect = Rect::new(body.x, area.y, (right - body.x - 2. * k).max(1.), head);
-    ui.label(title_rect, &header, Style::Caption, if card.failed || card.data.uncertain { p.amber } else { p.secondary });
+    ui.label(title_rect, &header, Style::Caption, if missing || card.failed || card.data.uncertain { p.amber } else { p.secondary });
     if let Some(n) = sf.put(title_rect, Action::Disabled, Role::Heading, &header) {
         n.help = Some(header.clone());
         n.show_help = true;
@@ -167,7 +201,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
         }
         let mut x = r.x + 2. * k;
         if let Some(j) = row.choice {
-            let selected = field.choice == Some(j);
+            let selected = field.choice == Some(j) || field.choices.contains(&j);
             let rect = r.inset(k, 2. * k);
             let choice = action(Op::Choose(row.index, j));
             let hover = ui.hovered(rect) && ui.hovered(body) && !sending;
@@ -196,11 +230,8 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
                 7. * k,
                 k,
             );
-            let dot = Rect::new(rect.x + 9. * k, rect.y + rect.h / 2. - 6. * k, 12. * k, 12. * k);
-            ui.gfx.dl.ring(dot, ink, 1.3 * k);
-            if selected {
-                ui.gfx.dl.circle(dot.inset(3. * k, 3. * k), ink)
-            }
+            let mark = Rect::new(rect.x + 7. * k, rect.y + rect.h / 2. - 8. * k, 16. * k, 16. * k);
+            crate::transcript::icons::Glyph::Choice { multiple: card.data.items[row.index].multiple, selected }.draw(ui, mark, ink, false);
             if let Some(n) = sf.put(rect, if sending { Action::Disabled } else { choice }, Role::ToggleButton, row.text) {
                 n.selected = Some(selected);
                 let desc = &card.data.items[row.index].choices[j].description;
@@ -229,10 +260,17 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
             );
             if let Some(n) = sf.put(bounds, if sending { Action::Disabled } else { Action::Field(f) }, Role::Edit, ui.say("Your answer · Other", "Ваш ответ · Другое")) {
                 field.editor.describe(n, 4096);
-                n.help = Some(ui.say("Enter to submit · Shift+Enter for a new line", "Enter — отправить · Shift+Enter — новая строка").into());
+                n.help = Some(
+                    if last {
+                        ui.say("Enter to submit · Shift+Enter for a new line", "Enter — отправить · Shift+Enter — новая строка")
+                    } else {
+                        ui.say("Enter for next question · Shift+Enter for a new line", "Enter — дальше · Shift+Enter — новая строка")
+                    }
+                    .into(),
+                );
             }
             let hint = ui.say("Other", "Другое");
-            if let Some(caret) = field.editor.draw(ui, bounds.inset(9. * k, 3. * k), active, hint) {
+            if let Some(caret) = field.editor.draw(ui, bounds.inset(9. * k, 5. * k), active, hint) {
                 *ime = Some(caret);
             }
             continue;
@@ -251,21 +289,21 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
         let h = (body.h * body.h / content).max(12. * k).min(body.h);
         ui.gfx.dl.round_rect(Rect::new(area.right() - 9. * k, body.y + (body.h - h) * card.scroll / max_scroll, 3. * k, h), p.decoration, 2. * k);
     }
-    let valid = (0..card.data.items.len()).all(|i| card.value(i, live.is_some()).is_some());
     let mut right = area.right() - 10. * k;
     let short = area.w < 352. * k;
-    let send = if card.data.uncertain {
+    let send = if !last {
+        ui.say("Next", "Далее")
+    } else if uncertain {
         ui.say("Retry", "Повторить")
-    } else if live.is_some() {
-        ui.say("Answer", "Ответить")
     } else {
         ui.say("Send", "Отправить")
     };
-    let mut controls = vec![(Op::Send(live), send, send)];
+    let primary = if last { Op::Send(live) } else { Op::Next(page) };
+    let mut controls = vec![(primary, send, send)];
     if let Some(request) = live {
-        let skip = ui.say("Skip", "Пропустить");
+        let skip = if card.data.items.len() > 1 { ui.say("Skip request", "Пропустить запрос") } else { ui.say("Skip", "Пропустить") };
         controls.push((Op::Skip(request), skip, skip));
-    } else {
+    } else if last && all_follow {
         let queue = ui.say("Queue", "В очередь");
         let insert = ui.say("Insert into composer", "Вставить в поле ввода");
         controls.push((Op::Queue, queue, queue));
@@ -276,9 +314,9 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
         let width = (ui.measure(text, Style::Control) + 20. * k).min(cap);
         right -= width;
         let r = Rect::new(right, area.bottom() - foot, (width - 2. * k).max(1.), foot - 6. * k);
-        let enabled = !sending && (valid || matches!(op, Op::Skip(_)));
+        let enabled = matches!(op, Op::Next(_)) || !busy && (!expired || matches!(op, Op::Skip(_)));
         let a = if enabled { action(op) } else { Action::Disabled };
-        if matches!(op, Op::Send(_)) && enabled {
+        if op == primary && enabled {
             ui.gfx.dl.round_rect(r, if ui.hovered(r) { p.focus } else { p.accent }, 7. * k);
             center(ui, r, text, Style::Control, p.on_accent);
             sf.put(r, a, Role::Button, label);

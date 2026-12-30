@@ -90,9 +90,7 @@ fn draw_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: Icon, x: f32, y: f32, col
             }
         }
         Icon::More(_) => {
-            for dx in [-5., 0., 5.] {
-                dl.circle(rect(dx - 1.3, -1.3, 2.6, 2.6), color)
-            }
+            crate::ui::symbols::Symbol::More.draw(dl, Rect::new(x - 8. * k, y - 8. * k, 16. * k, 16. * k), 16. * k, color);
         }
         Icon::Shield(_) => {
             dl.polyline(&[(0., -6.5), (5.5, -4.5), (5.5, 0.), (4., 3.5), (0., 6.5), (-4., 3.5), (-5.5, 0.), (-5.5, -4.5), (0., -6.5)].map(pt), stroke, color);
@@ -152,18 +150,7 @@ impl Control<'_> {
         let icon = Some(Icon::Context(remaining.map(|(_, percent)| (percent / 100.) as f32)));
         let help = if let (Some((_, free)), Some(ContextUsage { used_tokens, window_tokens: Some(total) })) = (remaining, usage) {
             let used = format_percent(100. - free);
-            let grouped = |value: u64| {
-                let mut out = String::new();
-                let digits = value.to_string();
-                for (i, c) in digits.chars().enumerate() {
-                    if i > 0 && (digits.len() - i).is_multiple_of(3) {
-                        out.push(' ');
-                    }
-                    out.push(c);
-                }
-                out
-            };
-            let counts = format!("{} / {}", grouped(used_tokens), grouped(total));
+            let counts = format!("{} / {}", l.token_count(used_tokens), l.token_count(total));
             if l.0 {
                 format!(
                     "Контекст
@@ -225,19 +212,13 @@ impl Control<'_> {
         };
         let open = if let Some(id) = worker { popup.is_some_and(|pop| matches!(pop.kind, Panel::Workers(s,_)|Panel::Confirm(s,..) if s==id)) } else { matches!(&self.action,Action::Open(panel) if popup.is_some_and(|pop| &pop.kind==panel)) };
         let hovered = !locked && ui.hovered(r);
-        let hover = surface.feedback.hover(ui, r, hovered);
-        let fill = if pressed && work && open {
-            Some(p.pressed)
-        } else if work && open {
-            Some(p.selected)
-        } else if open {
-            Some(p.pressed)
+        if work {
+            surface.disclosure_fill(ui, r.inset(0., 2. * k), open, pressed, hovered, keyboard);
         } else {
-            hover
-        };
-        if let Some(color) = fill {
-            let (margin, radius) = if work { (2. * k, r.h / 2.) } else { (k, 6. * k) };
-            ui.gfx.dl.round_rect(r.inset(0., margin), color, radius)
+            let hover = surface.feedback.hover(ui, r, hovered);
+            if let Some(color) = if open { Some(p.pressed) } else { hover } {
+                ui.gfx.dl.round_rect(r.inset(0., k), color, 6. * k);
+            }
         }
         let color = if matches!(self.icon, Some(Icon::Shield(true) | Icon::More(true))) {
             p.amber
@@ -262,12 +243,13 @@ impl Control<'_> {
             let left = r.x + inset;
             let right = r.right() - inset;
             draw_icon(ui, icon, left + dot / 2., center, ink);
-            ui.gfx.dl.chevron((right - chevron / 2., center), size, surface.worker_motion.angle(id), stroke, p.decoration);
+            disclosure::arrow(ui, right - chevron / 2., center, surface.worker_motion.angle(id));
             let start = (left + dot).round();
             let end = (right - chevron).round();
             work_label(ui, Rect::new(start, center - r.h / 2., end - start, r.h), &self.label, color);
         } else {
-            let mut text = r.inset(5. * k, 0.);
+            let compact_context = matches!(self.icon, Some(Icon::Context(Some(_)))) && !self.label.is_empty() && r.w < ui.measure(&self.label, Style::Control) + 31. * k;
+            let mut text = r.inset(if compact_context { 2. * k } else { 5. * k }, 0.);
             if self.chevron() {
                 if open || hovered || keyboard {
                     ui.gfx.dl.chevron((r.right() - 9. * k, center + k), 7. * k, 90., 1.25 * k, p.decoration);
@@ -276,11 +258,12 @@ impl Control<'_> {
             }
             if let Some(icon) = self.icon {
                 draw_icon(ui, icon, if self.label.is_empty() { r.x + r.w / 2. } else { text.x + 7. * k }, center, color);
-                text.x += 20. * k;
-                text.w -= 20. * k;
+                let gap = if compact_context { 16. } else { 20. } * k;
+                text.x += gap;
+                text.w -= gap;
             }
             if !self.label.is_empty() {
-                ui.label(text, &self.label, Style::Control, color);
+                ui.label(text, &self.label, if compact_context { Style::Caption } else { Style::Control }, color);
             }
         }
         if let Some(node) = surface.put(r, self.action, Role::Button, &self.name) {
@@ -339,7 +322,15 @@ impl<'a> Footer<'a> {
             Target::Local => Cow::Borrowed(l.t(L::Local)),
             t => Cow::Owned(l.target(t)),
         };
-        let permission = l.permission(next.permissions);
+        let current_mode = if c.status.turn.is_some() || !c.status.approvals.is_empty() { applied.permissions } else { next.permissions };
+        let permission = l.permission(current_mode);
+        let mode_name = if let Some((_, _, mode)) = c.changing_mode {
+            Some(format!("{permission} · {} {}", if l.0 { "ожидается" } else { "pending" }, l.permission(mode)))
+        } else if current_mode != next.permissions {
+            Some(format!("{permission} · {} {}", if l.0 { "далее" } else { "next" }, l.permission(next.permissions)))
+        } else {
+            None
+        };
         let select = |sel, icon, key, label: Cow<'a, str>, long: Option<&str>, current: Option<&str>| {
             let locked = c.scope != Scope::Foreground || c.started && matches!(sel, Selector::Project | Selector::Target);
             let value = long.unwrap_or(&label);
@@ -395,7 +386,7 @@ impl<'a> Footer<'a> {
         let pending = running.map(|(name, level)| combined(&name, &level)).filter(|now| *now != value);
         let mut right = vec![
             select(Selector::Effort, Icon::Model(c.meta.provider), L::Model, value.into(), None, pending.as_deref()),
-            select(Selector::Permission, Icon::Shield(next.permissions == PermissionMode::Full), L::Permissions, permission.into(), None, (applied.permissions != next.permissions).then_some(l.permission(applied.permissions))),
+            select(Selector::Permission, Icon::Shield(current_mode == PermissionMode::Full), L::Permissions, mode_name.clone().map_or_else(|| permission.into(), Cow::Owned), mode_name.as_deref(), None),
         ];
         if c.scope == Scope::Foreground && app.settings.enabled(c.meta.provider) {
             let usage = c.context_usage(models);
@@ -463,7 +454,7 @@ impl<'a> Footer<'a> {
             row.left[0].icon_only(k);
             row.left[1].icon_only(k);
             for control in row.right.iter_mut().skip(1) {
-                if matches!(control.icon, Some(Icon::Context(_))) && r.w >= 260. * k {
+                if matches!(control.icon, Some(Icon::Context(Some(_)))) || matches!(control.icon, Some(Icon::Context(None))) && r.w >= 260. * k {
                     control.measure(ui);
                 } else {
                     control.icon_only(k);
@@ -479,7 +470,7 @@ impl<'a> Footer<'a> {
                 control.measure(ui);
             }
         }
-        let full = c.meta.settings.permissions == PermissionMode::Full;
+        let full = if c.status.turn.is_some() { c.applied().permissions } else { c.meta.settings.permissions } == PermissionMode::Full;
         let settings = ui.say("Chat settings", "Параметры чата");
         let more =
             |only: bool| Control { visible: true, icon: Some(Icon::More(only && full && show.permissions)), label: Cow::Borrowed(""), name: settings.to_owned(), action: Action::Open(Panel::Select(c.meta.id, Selector::Composer)), help: None, width: (26. * k).min(r.w) };
@@ -588,31 +579,23 @@ impl<'a> Footer<'a> {
                     }
                     if row.mode == More {
                         row.left.clear();
-                        row.right = vec![more(true)];
+                        row.right.retain(|c| c.visible && matches!(c.icon, Some(Icon::Context(_))));
+                        if width(&row.right) + 26. * k > r.w {
+                            row.right.clear();
+                        }
+                        row.right.push(more(true));
                         Menu
                     } else {
                         row.left.drain(..2);
                         row.left.insert(0, more(false));
-                        if row.right.len() == 3 && r.w < 260. * k {
-                            row.right[1].icon_only(k);
+                        if let Some(context) = row.right.iter_mut().find(|c| c.visible && matches!(c.icon, Some(Icon::Context(Some(_))))) {
+                            context.width = ui.measure(&context.label, Style::Caption).ceil() + 21. * k;
                         }
                         More
                     }
                 }
                 Menu => break,
             };
-        }
-        if row.mode >= Context && row.mode < More && show.context && r.w >= 300. * k {
-            let left = if narrow { width(&row.left[..2]) + reserve.max(row.left.get(2).map_or(0., |c| c.width)) } else { width(&row.left) };
-            let spare = r.w - left - width(&row.right) - 3. * k;
-            if let Some(context) = row.right.iter_mut().find(|c| c.label.is_empty() && matches!(c.icon, Some(Icon::Context(Some(_))))) {
-                let usage = c.context_usage(models::catalogue(&app.setup, &c.meta));
-                let mut detailed = Control::context(c.meta.id, l, usage);
-                detailed.measure(ui);
-                if detailed.width - context.width <= spare {
-                    *context = detailed;
-                }
-            }
         }
         row
     }

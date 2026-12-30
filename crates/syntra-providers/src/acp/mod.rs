@@ -426,6 +426,12 @@ impl Adapter for AcpAdapter {
         let detail = crate::diagnostic::exit(self.agent.label(), code, crate::diagnostic::cause(stderr_tail));
         self.disconnect(DisconnectReason::ProcessExited, &detail, out)
     }
+    fn retry_interrupt(&mut self, session: SessionId, turn: &NativeId) {
+        if let Some(active) = self.turn.as_mut().filter(|t| self.session == session && t.id == *turn) {
+            active.cancelling = false;
+        }
+    }
+
     fn response_deadline(&self) -> Option<Instant> {
         self.deadline
     }

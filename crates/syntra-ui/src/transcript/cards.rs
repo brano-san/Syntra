@@ -215,7 +215,7 @@ impl Questions {
 }
 
 fn ready(status: &SessionStatus, request: &ApprovalRequest, block: BlockId) -> bool {
-    !request.pinned_question() && status.connection == Some(request.id.connection) && status.approvals.iter().any(|p| p.block == block && !p.answered && p.request == *request)
+    status.connection == Some(request.id.connection) && status.approvals.iter().any(|p| p.block == block && !p.answered && (p.worker.is_some() || !request.pinned_question()) && p.request == *request)
 }
 
 pub(super) fn restates(proposal: &str, steps: &[PlanStep]) -> bool {
@@ -349,12 +349,56 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         }
     }
 
+    fn answer_cards(&mut self, reply: &syntra_core::records::QuestionReply) {
+        let p = self.ui.palette;
+        let gap = self.px(10.);
+        let inset = self.px(8.);
+        let width = (self.w - gap * 2.).max(1.);
+        let mut offset = 0;
+        for (index, pair) in reply.pairs.iter().enumerate() {
+            if index != 0 {
+                self.y += inset;
+            }
+            let top = self.y;
+            self.y += gap;
+            self.plain(&pair.text, TextRole::Prose, p.text, gap, width, offset);
+            offset += pair.text.len() + 1;
+            self.y += inset;
+            let row = self.y;
+            let bg = self.scene.items.len();
+            self.item(self.rect(0.), Draw::Fill(p.input, self.px(7.)), None);
+            self.y += inset;
+            let confirmed = matches!(reply.delivery, Delivery::Accepted | Delivery::Sent);
+            let mark = if confirmed { self.px(22.) } else { 0. };
+            self.plain(&pair.answer, TextRole::Prose, p.text, gap + inset, (width - inset * 2. - mark).max(1.), offset);
+            offset += pair.answer.len() + 1;
+            self.y += inset;
+            let height = self.y - row;
+            self.scene.items[bg].rect = Rect::new(gap, row, width, height);
+            if confirmed {
+                self.item(Rect::new(gap + width - inset - self.px(16.), row, self.px(16.), height), Draw::Glyph(icons::Glyph::Confirmed, p.green), None);
+            }
+            self.y += gap;
+            self.item(Rect::new(1., top, (self.w - 2.).max(1.), self.y - top), Draw::Border(p.outline, self.px(11.)), None);
+        }
+        let (state, color) = match reply.delivery {
+            Delivery::Accepted => return,
+            Delivery::Sent => (self.say("Sent", "Отправлено"), p.secondary),
+            Delivery::Queued => (self.say("Waiting to send", "Ожидает отправки"), p.secondary),
+            Delivery::Rejected => (self.say("Not sent", "Не отправлено"), p.red),
+            Delivery::Unconfirmed => (self.say("Delivery unconfirmed", "Доставка не подтверждена"), p.amber),
+        };
+        self.label(self.rect(22.), state, TextRole::Caption, color);
+        self.y += self.px(22.);
+    }
+
     pub fn card(&mut self, body: &Body) {
         let p = self.ui.palette;
         let block = self.block.id;
         let role = TextRole::Control;
         let gap = self.px(10.);
         match body {
+            Body::User { answers: Some(reply), .. } | Body::Approval { answers: Some(reply), .. } => self.answer_cards(reply),
             Body::User { text, attachments, delivery, .. } => {
                 let max = self.w * if self.w < self.px(340.) { 0.94 } else { 0.85 };
                 let pad = self.px(12.).min(max * 0.18);
@@ -500,9 +544,11 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     self.plain(text, TextRole::Prose, p.text, 0., self.w, offset)
                 }
             }
-            Body::Approval { request, worker, resolution } => {
+            Body::Approval { request, worker, resolution, .. } => {
                 let enabled = resolution.is_none() && ready(self.context.status, request, block) && !self.interact.questions.sent.contains_key(&block);
+                let dismissed = worker.is_none() && self.interact.dismissed_questions.contains(&block);
                 let title = match resolution {
+                    Some(ApprovalResolution::Withdrawn) | None if dismissed => self.say("Question dismissed", "Вопрос скрыт"),
                     Some(ApprovalResolution::Allowed) => self.say("Allowed on this PC", "Разрешено на ПК"),
                     Some(ApprovalResolution::Denied) if matches!(request.subject, ApprovalSubject::Questions(_)) => self.say("Question skipped", "Вопрос пропущен"),
                     Some(ApprovalResolution::Denied) => self.say("Denied on this PC", "Отклонено на ПК"),
@@ -522,7 +568,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 };
                 let width = (self.w - 2. * gap).max(1.);
                 let toggle = Expanded::new(block, None);
-                if resolution.is_some() {
+                let compact = resolution.is_some() || worker.is_none() && request.pinned_question();
+                if compact {
                     let expanded = self.state.expanded.contains(&toggle);
                     let subject = match &request.subject {
                         ApprovalSubject::Command { command, .. } => Some(command.as_str()),
@@ -591,7 +638,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                         let question = pick(&item.text, self.ui.russian);
                         self.plain(&question, TextRole::Prose, p.text, gap, width, offset);
                         offset += question.len() + 1;
-                        if request.pinned_question() {
+                        if request.pinned_question() && worker.is_none() {
                             for choice in &item.choices {
                                 let label = if choice.description.is_empty() { format!("• {}", choice.label) } else { format!("• {} — {}", choice.label, choice.description) };
                                 self.descriptive_text(&label, TextRole::Control, p.secondary, gap, width);
@@ -639,7 +686,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     self.options(request);
                 }
                 self.y += gap;
-                if resolution.is_none() {
+                if !compact {
                     self.scene.items[0].rect.h = self.y;
                 }
             }
@@ -657,14 +704,13 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let form = &self.interact.questions;
         for (i, choice) in item.choices.iter().enumerate() {
             let on = form.chosen.get(&key).is_some_and(|v| v.contains(&i));
-            let mark = if on { "✓" } else { "○" };
             let label = pick(&choice.label, self.ui.russian);
             let detail = pick(&choice.description, self.ui.russian);
             let start = self.y + self.px(4.);
             self.y = start + self.px(5.);
             let bg = self.scene.items.len();
             self.item(self.rect(0.), Draw::Fill(if on { p.selection } else { p.input }, self.px(6.)), None);
-            self.label(Rect::new(gap * 2., self.y, gap * 2., self.ui.line_height(role)), mark, role, if on { p.blue } else { p.secondary });
+            self.item(Rect::new(gap * 2., self.y, gap * 2., self.ui.line_height(role)), Draw::Glyph(icons::Glyph::Choice { multiple: item.multiple, selected: on }, if on { p.blue } else { p.secondary }), None);
             self.control_text(&label, role, p.text, gap * 4., width - gap * 4.);
             if !detail.is_empty() {
                 self.control_text(&detail, TextRole::Caption, if on { p.text } else { p.secondary }, gap * 4., width - gap * 4.);
@@ -675,7 +721,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             if on {
                 self.item(rect, Draw::Border(p.blue, self.px(6.)), None);
             }
-            self.item(rect, Draw::Target(format!("{mark} {label}"), Some(detail.into_owned()), Some(on)), Some(Action::Choice(block, q, i)));
+            self.item(rect, Draw::Target(label.into_owned(), Some(detail.into_owned()), Some(on)), Some(Action::Choice(block, q, i)));
         }
         if item.free_text {
             let text = form.input.get(&key).map_or("", |e| e.draft.text.as_str());
@@ -698,7 +744,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             if item.secret {
                 self.control_text(&value, role, if text.is_empty() { p.secondary } else { p.text }, 2. * gap, width - 2. * gap);
             } else {
-                self.y += self.ui.line_height(TextRole::Prose) * 2.;
+                let line = self.ui.line_height(TextRole::Prose);
+                self.y += form.input.get(&key).map_or(line, |ed| ed.measure(self.ui, (width - 2. * gap).max(1.), 3. * line, &mut None).0);
             }
             self.y += self.px(6.);
             let rect = Rect::new(gap, start, width, self.y - start);
@@ -838,6 +885,17 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     p.input
                 };
                 actions.push((name, valid.then_some(Action::Reply(block, request.id, i)), bg));
+                let status = self.context.status;
+                if self.interact.can_grant
+                    && opt.kind == ApprovalChoice::AllowOnce
+                    && opt.detail.is_none()
+                    && matches!(request.subject, ApprovalSubject::Command { .. } | ApprovalSubject::Tool { .. } | ApprovalSubject::Edit { .. })
+                    && status.approvals.iter().any(|a| a.request.id == request.id && a.worker.is_none() && !a.answered)
+                    && status.turn.as_ref().is_some_and(|t| !t.interrupting)
+                    && !status.applied.as_ref().or_else(|| status.ready.as_ref().map(|r| &r.settings)).is_some_and(|s| s.permissions == syntra_core::command::PermissionMode::Full)
+                {
+                    actions.push((self.say("Grant full access", "Предоставить полный доступ").to_owned(), Some(Action::Grant(request.id)), p.input));
+                }
             }
         }
         let count = actions.len();
@@ -847,7 +905,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let mut widths: Vec<_> = actions.iter().map(|(name, ..)| self.ui.measure(name, role).ceil() + 1. + 2. * pad).collect();
         let total = widths.iter().sum::<f32>() + gap * (count - 1) as f32;
         if total > available {
-            if count > 2 && count.is_multiple_of(2) && available >= self.px(238.) {
+            if count > 2 && (count.is_multiple_of(2) || actions.iter().any(|(_, a, _)| matches!(a, Some(Action::Grant(_))))) && available >= self.px(192.) {
                 let left = widths.iter().step_by(2).copied().fold(0., f32::max);
                 let right = widths.iter().skip(1).step_by(2).copied().fold(0., f32::max);
                 let usable = available - gap;

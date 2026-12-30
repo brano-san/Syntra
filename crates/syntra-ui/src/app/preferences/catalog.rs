@@ -5,13 +5,16 @@ impl App {
         let query = self.preferences.font_search.as_ref().map_or(&p.editor, |s| &s.editor).draft.text.trim().to_lowercase();
         if !matches!(self.preferences.route, Route::Root) || self.preferences.page == Page::Accounts {
             let mut rows = self.options(self.preferences.page);
-            if !query.is_empty() && !matches!(self.preferences.route, Route::Confirm(_) | Route::Install(..)) {
+            if !query.is_empty() && !matches!(self.preferences.route, Route::Confirm(_)) {
                 rows.retain(|i| matches!(i.action, A::Setting(Setting::Return)) || format!("{} {} {}", i.name, i.detail, i.value.as_deref().unwrap_or_default()).to_lowercase().contains(&query));
                 if rows.iter().all(|i| matches!(i.action, A::Setting(Setting::Return))) {
                     rows.push(Item::new(self.lang().t(L::Empty), A::Disabled));
                 }
             }
             return rows;
+        }
+        if query.is_empty() && self.preferences.page == Page::Import {
+            return Vec::new();
         }
         if query.is_empty() {
             return self.options(self.preferences.page);
@@ -85,6 +88,13 @@ impl App {
                     v.restore_workspace,
                     Setting::Restore,
                 ),
+                switch(
+                    say("Continue running chats after closing Syntra", "Продолжать работу чатов после закрытия Syntra"),
+                    say("Reopen Syntra to return to active chats. Work stops at sign-out or shutdown.", "Откройте Syntra снова, чтобы вернуться к активным чатам. При выходе из системы или выключении работа прекращается."),
+                    v.continue_in_background,
+                    Setting::ContinueInBackground,
+                ),
+                Item::new(say("Stop all and quit…", "Остановить всё и выйти…"), A::Setting(Setting::QuitAll)).value(say("Confirm…", "Подтвердить…")),
                 Item::new(t(L::Phone), A::Open(Panel::Phone)).value(self.phone_label()).help(say("Read-only status on Android over a private network", "Только чтение статусов на Android по локальной сети")),
                 Item::new(Page::Shortcuts.label(l), A::Setting(Setting::Page(Page::Shortcuts))).value(say("Customize", "Настроить")).help(say("Change key bindings or restore the defaults", "Изменить сочетания или вернуть исходные")),
             ],
@@ -195,6 +205,7 @@ impl App {
                 switch(say("Recent chats", "Недавние чаты"), say("Show recently opened conversations in the sidebar", "Показать недавно открытые чаты в боковой панели"), v.sidebar.recent, Setting::Recent),
             ],
             Page::Providers => self.provider_rows(),
+            Page::Import => vec![Item::new(say("Import conversations", "Импорт чатов"), A::OpenImport(None)).value(Page::Import.label(l))],
             Page::Accounts => self.account_settings(),
             Page::Permissions => vec![self.access_item()],
             Page::Hosts => self.environments(),

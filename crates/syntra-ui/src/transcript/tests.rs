@@ -484,7 +484,7 @@ fn long_code_line() {
 #[test]
 fn approval_once_and_stale() {
     let req = pending();
-    let mut t = Test::new(vec![block(0, Body::Approval { request: req.clone(), worker: None, resolution: None })]);
+    let mut t = Test::new(vec![block(0, Body::Approval { answers: None, request: req.clone(), worker: None, resolution: None })]);
     t.status.connection = Some(req.id.connection);
     t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false });
     t.frame();
@@ -507,10 +507,10 @@ fn rendered() {
     last.result.changes.push(FileChange { path: "src/lib.rs".into(), kind: ChangeKind::Modify, moved_to: None, added: 1, removed: 1, diff: Some("@@ -1 +1 @@\n-let x = 0;\n+let x = 1;".into()) });
     for (w, ru) in [(720, false), (300, true)] {
         let mut t = Test::new(vec![
-            block(0, Body::User { key: "q".into(), text: "Can you verify the latest changes?".into(), attachments: vec![], delivery: Delivery::Accepted, steering: false }),
+            block(0, Body::User { answers: None, key: "q".into(), text: "Can you verify the latest changes?".into(), attachments: vec![], delivery: Delivery::Accepted, steering: false }),
             prose(1, "## Review\n\nSee **the results** in [the report](docs/test.md).\n\n- [x] Run tests\n- [ ] Check formatting\n\n| Module | Result |\n|---|---|\n| UI | Passed |\n\n```rust\nfn main() {\n    let x = 10;\n}\n```"),
             block(2, Body::Work(g.clone())),
-            block(3, Body::Approval { request: req.clone(), worker: None, resolution: None }),
+            block(3, Body::Approval { answers: None, request: req.clone(), worker: None, resolution: None }),
         ]);
         t.area = Rect::new(0., 0., w as f32, 920.);
         t.ru = ru;
@@ -620,7 +620,7 @@ fn keyboard_questions_require_explicit_submission_and_reject_stale_actions() {
     request.subject = ApprovalSubject::Questions(vec![Question { id: "pick".into(), header: String::new(), text: "Continue?".into(), choices, multiple: false, free_text: false, secret: false }]);
     request.options = vec![ApprovalOption { id: "submit".into(), kind: ApprovalChoice::Answer, detail: None }];
     for reconnect in [false, true] {
-        let mut t = Test::new(vec![block(0, Body::Approval { request: request.clone(), worker: None, resolution: None })]);
+        let mut t = Test::new(vec![block(0, Body::Approval { answers: None, request: request.clone(), worker: None, resolution: None })]);
         t.frame();
         assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Reply(..))));
         t.status.connection = Some(request.id.connection);
@@ -662,7 +662,7 @@ fn questions_mask_secret_and_use_only_offered_option() {
     let question = Question { id: "a".into(), header: "Pick".into(), text: "Select one".into(), choices: vec![QuestionChoice { label: "First".into(), description: String::new() }], multiple: true, free_text: true, secret: true };
     req.subject = ApprovalSubject::Questions(vec![question]);
     req.options = vec![ApprovalOption { id: "submit-42".into(), kind: ApprovalChoice::Answer, detail: None }];
-    let mut t = Test::new(vec![block(0, Body::Approval { request: req.clone(), worker: None, resolution: None })]);
+    let mut t = Test::new(vec![block(0, Body::Approval { answers: None, request: req.clone(), worker: None, resolution: None })]);
     t.status.connection = Some(req.id.connection);
     t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false });
     t.frame();
@@ -838,7 +838,7 @@ fn million_word_scroll_cost() {
 }
 
 fn interactive(request: ApprovalRequest) -> Test {
-    let mut t = Test::new(vec![block(0, Body::Approval { request: request.clone(), worker: None, resolution: None })]);
+    let mut t = Test::new(vec![block(0, Body::Approval { answers: None, request: request.clone(), worker: None, resolution: None })]);
     t.status.connection = Some(request.id.connection);
     t.status.approvals.push(syntra_core::session::PendingApproval { request, block: BlockId(0), answered: false, worker: None });
     t
@@ -915,7 +915,7 @@ fn options_wrap_preserve_order_and_decisions_reopen() {
     t.frame();
     assert!(t.contains("Allow rule git --version"));
     assert!(t.out.is_empty());
-    let mut t = Test::new(vec![block(0, Body::Approval { request: req, worker: None, resolution: Some(ApprovalResolution::Allowed) })]);
+    let mut t = Test::new(vec![block(0, Body::Approval { answers: None, request: req, worker: None, resolution: Some(ApprovalResolution::Allowed) })]);
     t.frame();
     assert!(t.contains("Allowed on this PC · cargo fmt --all --check"));
     assert!(!t.contains("/work/syntra"));
@@ -939,7 +939,7 @@ fn keyboard_focus_only_and_question_choice_includes_description() {
     assert!(t.contains("Your answer"));
     t.click(item.bounds.x + 30., item.bounds.bottom() - 6., 1);
     t.frame();
-    assert!(t.contains("✓ English"));
+    assert!(t.view.interact.nodes.iter().any(|n| n.name == "English" && n.selected == Some(true)));
     let has_focus = |t: &Test| t.gfx.dl.instances.iter().any(|i| i.color == DARK.focus.0 && i.border == 1.);
     assert!(!has_focus(&t));
     t.event(press(Key::Down));
@@ -947,7 +947,7 @@ fn keyboard_focus_only_and_question_choice_includes_description() {
     assert!(has_focus(&t));
     t.event(press(Key::Right));
     t.frame();
-    assert!(t.contains("✓ English"));
+    assert!(t.view.interact.nodes.iter().any(|n| n.name == "English" && n.selected == Some(true)));
     t.event(press(Key::Tab));
     t.event(Event::Text("Italian".into()));
     t.frame();
@@ -1280,7 +1280,7 @@ fn extreme_aspect_ratio_previews_have_reachable_targets() {
 
 #[test]
 fn rejected_messages_offer_explicit_retry() {
-    let mut t = Test::new(vec![block(0, Body::User { key: "m".into(), text: "Save".into(), attachments: vec![], steering: false, delivery: Delivery::Rejected })]);
+    let mut t = Test::new(vec![block(0, Body::User { answers: None, key: "m".into(), text: "Save".into(), attachments: vec![], steering: false, delivery: Delivery::Rejected })]);
     t.frame();
     assert!(t.contains("Not sent"));
     assert!(t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Retry(_))));
@@ -1288,7 +1288,7 @@ fn rejected_messages_offer_explicit_retry() {
 
 #[test]
 fn retry_stays_next_to_the_right_aligned_message_when_it_wraps() {
-    let mut t = Test::new(vec![block(0, Body::User { key: "m".into(), text: "Повтор".into(), attachments: vec![], steering: false, delivery: Delivery::Unconfirmed })]);
+    let mut t = Test::new(vec![block(0, Body::User { answers: None, key: "m".into(), text: "Повтор".into(), attachments: vec![], steering: false, delivery: Delivery::Unconfirmed })]);
     t.ru = true;
     t.area.w = 235.;
     t.frame();
@@ -1505,7 +1505,7 @@ fn permission_release_cannot_answer_a_replacement_request() {
     let mut next = req;
     next.id.serial += 1;
     t.status.approvals[0].request = next.clone();
-    let b = Arc::new(Block { id: BlockId(0), at_ms: 0, revision: 2, body: Body::Approval { request: next, worker: None, resolution: None } });
+    let b = Arc::new(Block { id: BlockId(0), at_ms: 0, revision: 2, body: Body::Approval { answers: None, request: next, worker: None, resolution: None } });
     let change = t.doc.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&b), block: b });
     t.view.sync(change, &t.doc);
     t.frame();
@@ -2066,7 +2066,7 @@ fn work_thumbnail_error_has_a_collapsed_localized_reason_and_retry() {
 #[test]
 fn expanded_prompt_keeps_every_visible_page_during_reversals_and_drag() {
     let source = "Inspect each frame before drawing.\nCheck the next line too.\n".repeat(12_000);
-    let mut t = Test::new(vec![block(0, Body::User { key: "q".into(), text: source.into(), attachments: vec![], delivery: Delivery::Accepted, steering: false }), prose(1, "Done")]);
+    let mut t = Test::new(vec![block(0, Body::User { answers: None, key: "q".into(), text: source.into(), attachments: vec![], delivery: Delivery::Accepted, steering: false }), prose(1, "Done")]);
     t.view.state.expanded.push(Expanded::new(BlockId(0), None));
     sweep_large_text(t);
 }
@@ -2140,7 +2140,7 @@ fn unread_badge_counts_assistant_messages_once_and_ignores_tools() {
 #[test]
 fn search_last_page_keeps_text_above_the_match_after_clamping() {
     let source = "a\n".repeat(10 * 1024 + 8) + "needle";
-    let mut t = Test::new(vec![block(0, Body::User { key: "q".into(), text: source.into(), attachments: vec![], delivery: Delivery::Accepted, steering: false })]);
+    let mut t = Test::new(vec![block(0, Body::User { answers: None, key: "q".into(), text: source.into(), attachments: vec![], delivery: Delivery::Accepted, steering: false })]);
     t.view.reveal(BlockId(0));
     t.view.find_prompt(BlockId(0), "needle".into());
     let stats = t.frame();
@@ -2151,7 +2151,7 @@ fn search_last_page_keeps_text_above_the_match_after_clamping() {
 #[test]
 fn upward_wheel_keeps_dense_page_boundaries_continuous() {
     let source = "a\n".repeat(10 * 1024);
-    let mut t = Test::new(vec![block(0, Body::User { key: "dense".into(), text: source.into(), attachments: vec![], delivery: Delivery::Accepted, steering: false })]);
+    let mut t = Test::new(vec![block(0, Body::User { answers: None, key: "dense".into(), text: source.into(), attachments: vec![], delivery: Delivery::Accepted, steering: false })]);
     t.view.state.expanded.push(Expanded::new(BlockId(0), None));
     t.frame();
     let mut previous = None;
@@ -2188,4 +2188,29 @@ fn nested_horizontal_wheel_reverses_and_precision_deltas_are_direct() {
     assert!((t.view.interact.pan[&key].0 - initial - 14.25).abs() < 0.1);
     assert!(t.view.scroll.horizontal.is_none());
     assert_eq!(t.view.scroll.motion, 0.);
+}
+
+#[test]
+fn answered_question_preserves_context_selection_and_unrelated_legacy_bubbles() {
+    use syntra_core::records::{QuestionPair, QuestionReply};
+    let answer = "  Сохранить\n  отступы  ";
+    let q = QuestionPair { request: "request".into(), source: BlockId(0), question: "language".into(), order: 0, text: "Which language?".into(), answer: answer.into() };
+    assert_eq!(q.surrounding_text("Overview\nWhich language?\n- English\n- Spanish"), "Overview");
+    assert_eq!(q.surrounding_text("Overview\nWhich language?\nRelated text"), "Overview\nWhich language?\nRelated text");
+    let reply = Arc::new(QuestionReply { session: SessionId(33), pairs: vec![q], delivery: Delivery::Accepted });
+    let text: Arc<str> = reply.follow_up().into();
+    let user = |id, answers| block(id, Body::User { key: format!("msg-{id}").into(), answers, text: text.clone(), attachments: vec![], steering: false, delivery: Delivery::Accepted });
+    let source = prose(0, "Overview\nWhich language?\n- English\n- Spanish");
+    let b = user(1, Some(reply));
+    let regular = user(2, None);
+    let mut t = Test::new(vec![source, b.clone(), regular.clone()]);
+    t.ru = true;
+    t.frame();
+    assert!(t.doc.answered_question(BlockId(0)).is_some());
+    let mut copy = String::new();
+    copy::copy_text(&[b], copy::first(BlockId(1)), copy::last(BlockId(1)), &mut copy, true, "", None);
+    assert_eq!(copy, format!("Which language?\n{answer}"));
+    copy.clear();
+    copy::copy_text(&[regular], copy::first(BlockId(2)), copy::last(BlockId(2)), &mut copy, true, "", None);
+    assert_eq!(copy, text.as_ref());
 }

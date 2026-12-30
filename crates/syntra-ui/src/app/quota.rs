@@ -599,7 +599,7 @@ impl App {
         let centered = 2. * area.right() - self.size.w;
         let available = if centered >= 48. * k { centered.min(area.w) } else { area.w };
         let drag = (available - 48. * k).clamp(0., 64. * k);
-        let r = Rect::new(area.right() - available, area.y, available, area.h).inset(drag * 0.5, 4. * k);
+        let r = Rect::new(area.right() - available, area.y, available, area.h).inset(drag * 0.5, 3. * k);
         let l = Lang(ui.russian);
         let p = ui.palette;
         let now = ui.now_ms;

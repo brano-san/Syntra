@@ -70,13 +70,16 @@ struct Local {
 pub(crate) struct Installation(Option<Local>);
 
 impl Installation {
-    pub(crate) fn open() -> Result<Self, Failure> {
+    pub(crate) fn open(before_relaunch: impl FnOnce()) -> Result<Self, Failure> {
         let exe = std::env::current_exe().and_then(fs::canonicalize).map_err(io)?;
         let token = std::env::var(TOKEN).ok().and_then(|t| u128::from_str_radix(&t, 16).ok());
-        Self::at(exe, token, launch)
+        Self::at(exe, token, |path, id| {
+            before_relaunch();
+            launch(path, id)
+        })
     }
 
-    fn at(exe: PathBuf, token: Option<u128>, start: Start) -> Result<Self, Failure> {
+    fn at(exe: PathBuf, token: Option<u128>, start: impl FnOnce(&Path, Option<u128>) -> Result<Child, Failure>) -> Result<Self, Failure> {
         if !files::unmanaged(&exe) {
             return Ok(Self(None));
         }

@@ -32,6 +32,72 @@ fn done(index: usize) -> Value {
 }
 
 #[test]
+fn terminal_result_with_orphaned_notifications_does_not_leave_a_live_turn() {
+    let (mut a, mut s) = live();
+    feed(&mut a, &mut s, 12, agent(1));
+    feed(&mut a, &mut s, 13, done(1));
+    feed(&mut a, &mut s, 14, assistant("answer", json!([{"type":"text","text":"Done"}])));
+    assert!(a.response_deadline().is_none());
+    feed(&mut a, &mut s, 15, completed(0));
+    let deadline = a.response_deadline().unwrap();
+    let mut out = Outbox::default();
+    a.expire_response(deadline, &mut out);
+    for event in out.events {
+        s.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: 3015, scope: event.scope, event: event.event });
+    }
+    assert_eq!(s.status().last_outcome, Some(TurnOutcome::Completed));
+    assert_eq!(s.workers().active().agents, 0);
+    feed(&mut a, &mut s, 3016, assistant("late", json!([{"type":"text","text":"Late"}])));
+    feed(&mut a, &mut s, 3017, completed(0));
+    assert_eq!(s.status().finished_turns, 1);
+    assert!(a.is_idle() && s.status().turn.is_none());
+}
+
+#[test]
+fn read_only_context_coalesces_retries_once_and_drops_stale_responses() {
+    let mut a = initialized();
+    let mut out = Outbox::default();
+    assert!(a.refresh_context(SESSION, &mut out));
+    assert!(a.refresh_context(SESSION, &mut out));
+    assert_eq!(out.lines.len(), 1);
+    let first = parsed(&out.lines[0]);
+    assert_eq!(first["request"]["subtype"], "get_context_usage");
+    let deadline = a.response_deadline().unwrap();
+    reply(&mut a, &first["request_id"], json!({"maxTokens":100}));
+    a.expire_response(deadline, &mut out);
+    assert_eq!(out.lines.len(), 2);
+    let second = parsed(&out.lines[1]);
+    let valid = json!({"maxTokens":100,"totalTokens":15,"apiUsage":{"input_tokens":8000}});
+    let answer = reply(&mut a, &second["request_id"], valid.clone());
+    assert!(answer.events.iter().any(|ev| matches!(ev.event, AgentEvent::Context(ContextUsage { used_tokens: 15, window_tokens: Some(100) }))));
+    assert!(a.response_deadline().is_none());
+    assert!(a.refresh_context(SESSION, &mut out));
+    let old = parsed(&out.lines[2]);
+    cmd(&mut a, send("new", Default::default()));
+    assert!(reply(&mut a, &old["request_id"], valid).events.is_empty());
+    assert!(a.response_deadline().is_none());
+    assert!(!a.refresh_context(SESSION, &mut out));
+}
+
+#[test]
+fn retry_is_explicit_and_late_interrupt_ack_does_not_end_the_new_attempt() {
+    let (mut a, mut s) = live();
+    let turn = s.status().turn.as_ref().unwrap().id.clone();
+    let interrupt = AgentCommand::Interrupt { turn: turn.clone() };
+    let first = parsed(&cmd(&mut a, interrupt.clone()).lines[0]);
+    let mut probe = Outbox::default();
+    a.probe_turn(SESSION, &turn, &mut probe);
+    assert_eq!(parsed(&probe.lines[0])["request"]["subtype"], "get_status");
+    assert!(cmd(&mut a, interrupt.clone()).lines.is_empty());
+    a.retry_interrupt(SESSION, &turn);
+    assert_eq!(cmd(&mut a, interrupt).lines.len(), 1);
+    assert!(reply(&mut a, &first["request_id"], json!({})).events.is_empty());
+    feed(&mut a, &mut s, 12000, completed(0));
+    assert_eq!(s.status().last_outcome, Some(TurnOutcome::Completed));
+    assert!(a.is_idle());
+}
+
+#[test]
 fn fifty_concurrent_agents_keep_one_parent_turn_and_all_parent_commentary() {
     let (mut a, mut s) = live();
     for i in 0..50 {
@@ -282,4 +348,61 @@ fn completed_followup_without_started_confirms_once_after_result() {
     assert!(matches!(&out.events[0].event, AgentEvent::MessageAccepted {key} if *key==message));
     assert!(input(&mut a, event).events.is_empty());
     assert!(a.response_deadline().is_none() && a.is_idle());
+}
+
+#[test]
+fn delayed_worker_result_cannot_complete_a_subsequent_user_turn() {
+    for snapshot in [false, true] {
+        let (mut a, mut s) = live();
+        feed(&mut a, &mut s, 12, agent(1));
+        feed(&mut a, &mut s, 15, completed(0));
+        let mut out = Outbox::default();
+        a.expire_response(a.response_deadline().unwrap(), &mut out);
+        for event in out.events {
+            s.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: 3015, scope: event.scope, event: event.event });
+        }
+        assert_eq!(s.status().finished_turns, 1);
+        assert_eq!(s.workers().active().agents, 1);
+        if snapshot {
+            feed(&mut a, &mut s, 4000, json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}));
+            assert_eq!(s.workers().active().agents, 0);
+        }
+        s.queue_message(4500, "next".into(), "second".into(), vec![], false);
+        assert_eq!(cmd(&mut a, send("next", Default::default())).lines.len(), 1);
+        feed(&mut a, &mut s, 5000, json!({"type":"system","subtype":"init"}));
+        feed(&mut a, &mut s, 5001, assistant("next-answer", json!([{"type":"text","text":"Second started"}])));
+        let active = s.status().turn.clone();
+        assert!(active.is_some());
+        feed(&mut a, &mut s, 9000, done(1));
+        feed(&mut a, &mut s, 9001, json!({"type":"system","subtype":"init"}));
+        let mut result = completed(1);
+        result["origin"] = json!({"kind":"task-notification","runId":"r1"});
+        feed(&mut a, &mut s, 9003, result);
+        assert_eq!(s.status().turn, active);
+        assert_eq!(s.status().finished_turns, 1);
+        feed(&mut a, &mut s, 9004, completed(2));
+        assert_eq!(s.status().finished_turns, 2);
+        assert_eq!(s.workers().active().agents, 0);
+    }
+}
+
+#[test]
+fn lost_mode_acknowledgement_ignores_late_grant_and_rechecks_before_sending() {
+    let (mut a, mut s) = live();
+    let turn = a.turn(&Scope::Foreground).unwrap().clone();
+    let grant = cmd(&mut a, AgentCommand::ChangePermission { turn, mode: PermissionMode::Full, request: 52 });
+    let id = parsed(&grant.lines[0])["request_id"].clone();
+    let mut out = Outbox::default();
+    a.expire_response(a.response_deadline().unwrap(), &mut out);
+    assert!(matches!(out.events.last().unwrap().event, AgentEvent::CommandResult { request: 52, rows: None }));
+    assert!(reply(&mut a, &id, json!({"mode":"bypassPermissions"})).events.is_empty());
+    assert_eq!(a.applied.permissions, PermissionMode::Ask);
+    feed(&mut a, &mut s, 12000, completed(0));
+    let next = cmd(&mut a, send("next", Default::default()));
+    let line = parsed(&next.lines[0]);
+    assert_eq!(line["request"]["subtype"], "set_permission_mode");
+    assert_eq!(line["request"]["mode"], "default");
+    assert_eq!(next.lines.len(), 1);
+    let response = reply(&mut a, &line["request_id"], json!({"mode":"default"}));
+    assert_eq!(parsed(&response.lines[0])["type"], "user");
 }

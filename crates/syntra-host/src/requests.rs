@@ -58,7 +58,10 @@ impl Pool {
             let tx = tx.clone();
             std::thread::Builder::new().name("host-request".into()).spawn(move || {
                 for task in rx {
-                    let result = run(task.request, &task.stop, task.chunks, &files, &changes, &usage);
+                    let mut progress = |event| {
+                        let _ = tx.send((task.id, Ok(Reply::InstallProgress(event))));
+                    };
+                    let result = run(task.request, &task.stop, task.chunks, &files, &changes, &usage, &mut progress);
                     if tx.send((task.id, result)).is_err() {
                         break;
                     }
@@ -69,7 +72,7 @@ impl Pool {
     }
     pub fn submit(&mut self, id: RequestId, request: Request) -> Result<(), HostError> {
         let write = matches!(request, Request::Write { .. });
-        let installing = matches!(request, Request::Install { .. } | Request::Maintenance { install: Some(_), .. });
+        let installing = matches!(request, Request::ReviewedInstall { .. } | Request::Install { .. } | Request::Maintenance { install: Some(_), .. });
         if installing && self.pending.values().any(|p| p.installing) {
             return Err(HostError::new(HostErrorKind::TooLarge, "CLI installation still active"));
         }
@@ -126,12 +129,14 @@ fn check(stop: &AtomicBool) -> Result<(), HostError> {
     }
 }
 
-fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, files: &files::Cache, changes: &changes::Cache, usage: &crate::usage::Registry) -> Result<Reply, HostError> {
+fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, files: &files::Cache, changes: &changes::Cache, usage: &crate::usage::Registry, progress: &mut dyn FnMut(syntra_core::maintenance::InstallProgress)) -> Result<Reply, HostError> {
     check(stop)?;
     let result = match request {
         Request::ProcessUsage => Reply::ProcessUsage(usage.snapshot(stop)),
         Request::Resolve { mut launch } => Reply::Resolved { executable: resolve::prepare(&mut launch)?, version: None },
-        Request::Install { provider, installer } => Reply::Maintenance(Box::new(maintenance::install(provider, installer, stop)?)),
+        Request::InspectInstall(provider) => Reply::Inventory(maintenance::inventory(provider, stop)?),
+        Request::ReviewedInstall { provider, installer, preview } => maintenance::install(provider, installer, Some(&preview), stop, progress)?,
+        Request::Install { provider, installer } => maintenance::install(provider, installer, None, stop, &mut |_| {})?,
         Request::Maintenance { launch, provider, install } => Reply::Maintenance(Box::new(maintenance::run(launch, provider, install.as_deref(), stop)?)),
         Request::ReadImage { root, path, live, at_ms, offset, expected } => image::read(&root, &path, live, at_ms, offset, expected)?,
         Request::Stat { path, base } => {

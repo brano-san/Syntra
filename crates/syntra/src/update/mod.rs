@@ -215,8 +215,8 @@ impl Port {
 }
 
 impl Updater {
-    pub fn start() -> Result<(Self, Port), Failure> {
-        let install = Installation::open()?;
+    pub fn start(before_relaunch: impl FnOnce()) -> Result<(Self, Port), Failure> {
+        let install = Installation::open(before_relaunch)?;
         let control = Arc::new(Control::default());
         let (requests, rx) = bounded(4);
         let (tx, events) = bounded(1);

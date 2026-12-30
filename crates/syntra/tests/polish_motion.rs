@@ -10,6 +10,42 @@ use syntra_gfx::text::{Gfx, TextBackend};
 
 static WORKSHOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[test]
+#[ignore = "native renderer settings capture"]
+fn settings_motion() {
+    let _guard = WORKSHOP.lock().unwrap();
+    let shop = Workshop::new();
+    let mut s = shop.start(false, 1280, 900, 1.);
+    s.event(Event::ReducedMotion(false));
+    s.click(Role::Button, "Settings");
+    s.click(Role::Tab, "Chat");
+    std::thread::sleep(Duration::from_millis(250));
+    s.settle();
+    s.shot("settings-chat");
+    for (name, control) in [("font-cold", "Reading font"), ("line-height", "Line height"), ("font-warm", "Reading font")] {
+        s.click(Role::MenuItem, control);
+        record(&mut s, name, 12, 0);
+        if control == "Reading font" {
+            s.wait("font enumeration", |tree| has(tree, Role::Edit, "Search installed fonts") && !has(tree, Role::Text, "Loading fonts"));
+        }
+        s.key(Key::Escape, Mods::NONE);
+        record(&mut s, &format!("{name}-close"), 3, 0);
+    }
+    s.event(Event::ReducedMotion(true));
+    s.click(Role::Tab, "Providers");
+    s.click(Role::MenuItem, "Claude Code");
+    s.shot("settings-navigation");
+    s.key(Key::Escape, Mods::NONE);
+    s.key(Key::Escape, Mods::NONE);
+    s.click(Role::Button, "Process usage");
+    s.shot("settings-process");
+    if let Some(node) = s.find(Role::Button, "About measurements") {
+        s.hit(node.bounds);
+        s.shot("settings-process-help");
+    }
+    s.close();
+}
+
 struct At<'a>(&'a mut syntra::shell::Shell, Instant);
 
 impl Application for At<'_> {

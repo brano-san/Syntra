@@ -169,7 +169,7 @@ impl App {
             return;
         }
         let Some(c) = self.chats.get_mut(&id) else { return };
-        let submission = Submission { session: id, message: NativeId::unique(), draft_revision: review.revision, text: review.text.clone(), attachments: Vec::new(), settings: review.settings.clone(), steer: None };
+        let submission = Submission { answers: None, session: id, message: NativeId::unique(), draft_revision: review.revision, text: review.text.clone(), attachments: Vec::new(), settings: review.settings.clone(), steer: None };
         c.outbox.awaiting_slash = true;
         c.follow_on_submit();
         c.pending = Some(submission.clone());

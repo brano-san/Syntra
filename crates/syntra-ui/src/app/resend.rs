@@ -104,7 +104,7 @@ impl App {
         if self.resend.last.is_some_and(|(s, b, when)| s == id && b == block && when.elapsed() < Duration::from_secs(1)) {
             return;
         }
-        let Some(Body::User { text, attachments, delivery, steering, .. }) = chat.current().and_then(|s| s.document.block(block)).map(|b| &b.body) else { return };
+        let Some(Body::User { text, attachments, delivery, steering, answers, .. }) = chat.current().and_then(|s| s.document.block(block)).map(|b| &b.body) else { return };
         if !matches!(delivery, Delivery::Rejected | Delivery::Accepted | Delivery::Unconfirmed) || *steering && *delivery == Delivery::Accepted {
             return;
         }
@@ -139,7 +139,19 @@ impl App {
             self.show(Panel::Select(id, Selector::Permission), Rect::default());
             return;
         }
-        let submission = Submission { session: id, message: native(), draft_revision: 0, text: text.clone(), attachments: attachments.clone(), settings: chat.next_settings(models::catalogue(&self.setup, &chat.meta)), steer: None };
+        let submission = Submission {
+            answers: answers.clone().map(|mut reply| {
+                Arc::make_mut(&mut reply).delivery = Delivery::Queued;
+                reply
+            }),
+            session: id,
+            message: native(),
+            draft_revision: 0,
+            text: text.clone(),
+            attachments: attachments.clone(),
+            settings: chat.next_settings(models::catalogue(&self.setup, &chat.meta)),
+            steer: None,
+        };
         let connection = chat.status.connection;
         let turn = chat.status.turn.as_ref().map(|t| t.id.clone());
         let root = chat.meta.root.clone();
@@ -197,7 +209,7 @@ impl App {
             self.route(Effect::Submit(submission));
             return;
         }
-        let item = Arc::new(QueueItem { message: submission.message, draft: Draft { text: submission.text.to_string(), attachments: submission.attachments, ..Default::default() } });
+        let item = Arc::new(QueueItem { answers: submission.answers, message: submission.message, draft: Draft { text: submission.text.to_string(), attachments: submission.attachments, ..Default::default() } });
         c.outbox.adding = Some(item.clone());
         self.effects.push(Effect::Enqueue { session, item, during: c.live() });
     }

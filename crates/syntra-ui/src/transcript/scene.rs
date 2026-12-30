@@ -24,6 +24,7 @@ pub(super) enum Action {
     BackToOptions(BlockId, ApprovalId),
     CopyPreview(Region, usize),
     ApprovalMode(ApprovalId),
+    Grant(ApprovalId),
     Choice(BlockId, usize, usize),
     Edit(BlockId, usize),
     CopyPath(String),
@@ -74,11 +75,13 @@ pub(super) enum Draw {
     Prompt(bool, f32),
     Fade(f32),
     TurnSummary(String, bool),
+    ChangeSummary(String),
     Area,
     Text(Leaf, Rc<Laid>),
     Control(Rc<Laid>),
     Target(String, Option<String>, Option<bool>),
     Label(String, TextRole, Color),
+    Signed(String, Color),
     Time(i64),
     Description(String),
     Fill(Color, f32),
@@ -116,6 +119,7 @@ pub(super) struct Builder<'a, 'd, 'g, B: TextBackend> {
     pub context: &'a DocContext<'d>,
     pub block: &'d Block,
     pub meta: syntra_core::document::BlockMeta,
+    pub answered: Option<&'d syntra_core::records::QuestionPair>,
     pub state: &'a ViewState,
     pub session: SessionId,
     pub interact: &'a Interactions,
@@ -189,7 +193,20 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                     self.markdown(&plan, text);
                 }
             }
+            Body::Approval { resolution: Some(ApprovalResolution::Withdrawn), answers: None, .. } if self.answered.is_some() => {
+                self.scene.height = self.px(1.);
+                return;
+            }
             Body::Assistant { text, complete, .. } => {
+                if self.interact.dismissed_questions.contains(&self.block.id) {
+                    self.label(self.rect(22.), self.say("Question dismissed", "Вопрос скрыт"), TextRole::Caption, p.secondary);
+                    self.y += self.px(22.);
+                }
+                let text = self.answered.map_or(text.as_str(), |q| q.surrounding_text(text));
+                if text.is_empty() && self.answered.is_some() {
+                    self.scene.height = self.px(1.);
+                    return;
+                }
                 let text = self.cache.assistant(text, self.interact.codex, !complete, self.ui.russian);
                 if text.len() > 65536 && !self.cache.large_table(text) {
                     if let Some(f) = code::large_fence(text, self.meta.lines) {

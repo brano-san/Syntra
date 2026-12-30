@@ -1,5 +1,5 @@
 use super::*;
-use syntra_core::maintenance::Installer;
+use syntra_core::maintenance::{Installer, Inventory, InstallError, InstallProgress};
 
 fn missing() -> HostError {
     HostError::new(HostErrorKind::NotFound, "installer unavailable")
@@ -9,11 +9,11 @@ fn unavailable() -> HostError {
     HostError::new(HostErrorKind::Unsupported, "unsupported installation")
 }
 
-fn command(launch: &Launch, provider: ProviderKind, installer: Installer) -> Result<(String, Launch), HostError> {
+fn command(launch: &Launch, provider: ProviderKind, installer: Installer, stop: &AtomicBool) -> Result<(String, Launch), HostError> {
     let text = installer.command(provider, cfg!(windows)).ok_or_else(unavailable)?;
     let mut command = launch.clone();
     if installer == Installer::Npm {
-        return npm::initial(provider, launch).ok_or_else(missing);
+        return npm::initial(provider, launch, stop).ok_or_else(missing);
     }
     #[cfg(windows)]
     {
@@ -56,7 +56,48 @@ fn verified(mut report: Report) -> Result<Report, HostError> {
     Ok(report)
 }
 
-pub(in crate::requests) fn install(provider: ProviderKind, installer: Installer, stop: &AtomicBool) -> Result<Report, HostError> {
+fn preview(exe: &str, launch: &Launch) -> String {
+    let quote = |text: &str| {
+        if cfg!(windows) {
+            format!("'{}'", text.replace('\'', "''"))
+        } else {
+            format!("'{}'", text.replace('\'', "'\\''"))
+        }
+    };
+    let args = std::iter::once(exe).chain(launch.args.iter().map(String::as_str)).map(quote).collect::<Vec<_>>().join(" ");
+    if cfg!(windows) {
+        format!("& {args}")
+    } else {
+        args
+    }
+}
+
+pub(in crate::requests) fn inventory(provider: ProviderKind, stop: &AtomicBool) -> Result<Inventory, HostError> {
+    check(stop)?;
+    let home = resolve::facts();
+    let name = match provider {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+        ProviderKind::Acp(agent) => agent.program(),
+    };
+    let mut result = resolve::inventory(name, &home.home);
+    if home.uid == Some(0) || provider.is_acp() {
+        return Ok(result);
+    }
+    let launch = Launch { program: Program::Named(name.into()), cwd: home.home, env: vec![("PATH".into(), Some(resolve::agent_path()))], args: vec![] };
+    for installer in Installer::ALL {
+        check(stop)?;
+        if let Ok((exe, command)) = command(&launch, provider, installer, stop) {
+            let text = preview(&exe, &command);
+            if text.len() <= 8192 && !text.chars().any(char::is_control) {
+                result.commands.push((installer, text));
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub(in crate::requests) fn install(provider: ProviderKind, installer: Installer, expected: Option<&str>, stop: &AtomicBool, progress: &mut dyn FnMut(InstallProgress)) -> Result<Reply, HostError> {
     check(stop)?;
     let home = resolve::facts();
     if !Path::new(&home.home).is_absolute() || !Path::new(&home.home).is_dir() || home.uid == Some(0) {
@@ -70,13 +111,19 @@ pub(in crate::requests) fn install(provider: ProviderKind, installer: Installer,
     let launch = Launch { program: Program::Named(name.into()), args: vec![], env: vec![], cwd: home.home };
     let mut resolved = launch.clone();
     absent(&mut resolved)?;
-    let (exe, operation) = command(&resolved, provider, installer)?;
+    let (exe, operation) = command(&resolved, provider, installer, stop)?;
     check(stop)?;
     absent(&mut launch.clone())?;
-    process::isolated(&exe, &operation, MAX_CHUNK, Duration::from_secs(180), stop).map_err(|e| if e.kind == HostErrorKind::TooLarge { HostError::new(HostErrorKind::Io, "installer output exceeded limit") } else { e })?;
+    if expected.is_some_and(|text| text != preview(&exe, &operation)) {
+        return Ok(Reply::InstallFailed(InstallError::Changed));
+    }
+    if let Err(failure) = process::installer(&exe, &operation, Duration::from_secs(180), stop, progress) {
+        check(stop)?;
+        return Ok(Reply::InstallFailed(failure));
+    }
     check(stop)?;
     let (report, _, _) = inspect(launch, provider, stop).map_err(|e| if e.kind == HostErrorKind::Cancelled { e } else { HostError::new(HostErrorKind::Io, "CLI not found after install") })?;
-    verified(report)
+    Ok(Reply::Maintenance(Box::new(verified(report)?)))
 }
 
 #[cfg(test)]

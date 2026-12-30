@@ -68,7 +68,9 @@ fn two_providers_queue_and_restart() {
         enqueue(&mut s, 3, name);
     }
     s.say(3, "Run the tests");
-    s.wait("scrollable", |t| has(t, Role::Button, "Later messages"));
+    s.wait("latest submission is visible", |t| has(t, Role::Button, "Edit queued message · 4"));
+    s.click(Role::Button, "Earlier messages");
+    s.wait("scroll back", |t| has(t, Role::Button, "Later messages"));
     s.click(Role::Button, "Later messages");
     s.wait("scroll", |t| has(t, Role::Button, "Edit queued message · 4"));
     s.click(Role::Button, "Stop");

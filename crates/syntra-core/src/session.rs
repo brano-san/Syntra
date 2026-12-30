@@ -26,7 +26,9 @@ pub struct SessionStatus {
     pub async_questions: Option<(BlockId, Arc<[Question]>)>,
     pub reply_question: Option<BlockId>,
     pub compacting: bool,
+    pub stop_unconfirmed: bool,
     pub context: Option<ContextUsage>,
+    pub measured_model: Option<String>,
     pub turn_files: Option<Arc<TurnFiles>>,
     pub finished_turns: u32,
     pub worker_history: HashMap<NativeId, (u32, WorkerHistory)>,
@@ -156,7 +158,7 @@ impl SessionStatus {
     pub fn activity(&self) -> Activity {
         if self.approvals.iter().any(|pending| !pending.answered) {
             Activity::NeedsAnswer
-        } else if self.turn.is_some() {
+        } else if self.turn.is_some() || self.compacting {
             Activity::Running
         } else {
             Activity::Quiet
@@ -185,7 +187,7 @@ pub struct TurnRecord {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum QuestionChange {
-    Asked { block: BlockId, key: NativeId, request: Option<ApprovalId>, items: Arc<[Question]> },
+    Asked { block: BlockId, key: NativeId, request: Option<ApprovalId>, items: Arc<[Question]>, form: bool },
     Confirmed(ApprovalId),
     Failed(ApprovalId),
 }
@@ -415,9 +417,31 @@ impl SessionState {
         self.revision
     }
 
+    pub fn stop_unconfirmed(&mut self, turn: &NativeId) {
+        if self.status.turn.as_ref().is_some_and(|t| t.id == *turn && t.interrupting) && !self.status.stop_unconfirmed {
+            self.status.stop_unconfirmed = true;
+            self.changed_status();
+        }
+    }
+
+    pub fn question_message(&mut self, message: &NativeId, answers: Arc<crate::records::QuestionReply>) {
+        if self.id == answers.session {
+            self.main.transcript.question_message(message, answers);
+        }
+    }
+
+    pub fn question_reply(&mut self, id: ApprovalId, answers: &crate::command::Answers) {
+        if let Some(p) = self.status.approvals.iter().find(|p| p.request.id == id && !p.answered) {
+            if let Some(reply) = crate::records::QuestionReply::from_request(self.id, p.block, &p.request, answers) {
+                self.main.transcript.question_reply(p.block, reply)
+            }
+        }
+    }
+
     pub fn interrupting(&mut self, turn: &NativeId) -> bool {
         let Some(current) = self.status.turn.as_mut().filter(|current| current.id == *turn) else { return false };
         current.interrupting = true;
+        self.status.stop_unconfirmed = false;
         self.status.compacting = false;
         self.changed_status();
         true
@@ -446,7 +470,7 @@ impl SessionState {
         }
         match event {
             AgentEvent::Compacting(compacting) => {
-                if foreground && self.status.turn.as_ref().is_some_and(|t| !t.interrupting) {
+                if foreground && self.status.turn.as_ref().is_none_or(|t| !t.interrupting) {
                     self.status_dirty |= self.status.compacting != compacting;
                     self.status.compacting = compacting;
                 }
@@ -454,15 +478,17 @@ impl SessionState {
             AgentEvent::AsyncQuestions { key, turn, questions } => {
                 if foreground && self.main.turn.as_ref() == Some(&turn) && !questions.is_empty() {
                     if let Some(id) = self.main.transcript.message_id(&key) {
-                        self.questions.push(QuestionChange::Asked { block: id, key, request: None, items: questions.clone() });
+                        self.questions.push(QuestionChange::Asked { block: id, key, request: None, items: questions.clone(), form: false });
                         self.status.async_questions = Some((id, questions));
                         self.status_dirty = true;
                     }
                 }
             }
             AgentEvent::Ready(ready) if foreground => {
-                self.status.effective_model = None;
-                self.status.context = None;
+                if self.status.ready.as_ref().is_none_or(|prior| prior.external_id != ready.external_id) || self.status.applied.as_ref().is_none_or(|s| s.model != ready.settings.model) {
+                    self.status.effective_model = None;
+                    self.status.context = None;
+                }
                 self.status.link = Link::Ready;
                 self.status.applied = Some(ready.settings.clone());
                 self.status.ready = Some(ready);
@@ -474,7 +500,9 @@ impl SessionState {
                     self.reported_model = Some(id.clone());
                 }
                 if foreground && self.status.effective_model.as_ref() != Some(&id) {
-                    self.status.context = None;
+                    if self.status.effective_model.as_ref().or_else(|| self.status.applied.as_ref()?.model.as_ref()) != Some(&id) {
+                        self.status.context = None;
+                    }
                     self.status.effective_model = Some(id);
                     self.status_dirty = true;
                 }
@@ -492,8 +520,10 @@ impl SessionState {
                     self.status_dirty |= self.status.context.take().is_some();
                 }
             }
-            AgentEvent::Context(context) if foreground => {
+            AgentEvent::Context(mut context) if foreground => {
+                context.window_tokens = context.window_tokens.filter(|w| *w > 0).or_else(|| self.status.context?.window_tokens);
                 self.status_dirty |= self.status.context != Some(context);
+                self.status.measured_model.clone_from(&self.status.effective_model);
                 self.status.context = Some(context);
             }
             AgentEvent::Disconnected { reason, detail, resumable } if foreground => self.disconnected(at_ms, reason, detail, resumable),
@@ -731,6 +761,7 @@ impl SessionState {
         }
         if owner.is_none() {
             for (id, _) in self.input_receipts.drain() {
+                self.main.transcript.question_delivery(id, Delivery::Unconfirmed);
                 self.questions.push(QuestionChange::Failed(id));
             }
             let after_failure = self.status.failure.is_some() && self.status.turn.as_ref().is_some_and(|t| matches!(t.origin, TurnOrigin::Worker { .. }));
@@ -776,6 +807,7 @@ impl SessionState {
             }
             self.status.compacting = false;
             self.status.turn = None;
+            self.status.stop_unconfirmed = false;
             self.status_dirty = true;
             if after_failure || outcome != TurnOutcome::Completed {
                 self.status.async_questions = None;
@@ -807,8 +839,8 @@ impl SessionState {
             self.main.transcript.request_interval(at_ms, true);
         }
         if worker.is_none() && request.pinned_question() {
-            if let (Some(key), ApprovalSubject::Questions(items)) = (&request.operation, &request.subject) {
-                self.questions.push(QuestionChange::Asked { block, key: key.clone(), request: Some(request.id), items: items.clone().into() });
+            if let ApprovalSubject::Questions(items) = &request.subject {
+                self.questions.push(QuestionChange::Asked { block, key: request.question_key(), request: Some(request.id), items: items.clone().into(), form: !request.conversational() });
             }
         }
         self.status.approvals.push(PendingApproval { request, worker, block, answered: false });
@@ -821,8 +853,8 @@ impl SessionState {
         }
         if resolution != ApprovalResolution::Withdrawn && self.status.approvals.iter().any(|p| p.request.id == id && p.answered) {
             self.unwritten_replies.insert(id);
-            if self.status.approvals.iter().any(|a| a.request.id == id && a.request.pinned_question()) {
-                self.input_receipts.insert(id, false);
+            if let Some(a) = self.status.approvals.iter().find(|a| a.request.id == id && matches!(a.request.subject, ApprovalSubject::Questions(_))) {
+                self.input_receipts.insert(id, !a.request.options.iter().any(|o| o.id == "codex-input"));
             }
         }
         if resolution == ApprovalResolution::Withdrawn {
@@ -847,6 +879,7 @@ impl SessionState {
     fn finish_input(&mut self, id: ApprovalId) {
         if !self.unwritten_replies.contains(&id) && self.input_receipts.get(&id) == Some(&true) {
             self.input_receipts.remove(&id);
+            self.main.transcript.question_delivery(id, Delivery::Accepted);
             self.questions.push(QuestionChange::Confirmed(id));
             self.revision += 1;
         }
@@ -940,6 +973,7 @@ impl SessionState {
         self.status.link = if quiet { Link::Idle } else { Link::Lost { reason, detail, resumable } };
         self.status.compacting = false;
         self.status.connection = None;
+        self.status.stop_unconfirmed = false;
         self.status.last_finished_turn = None;
         self.status.turn_files = None;
         self.edits = Edits::default();

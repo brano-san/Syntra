@@ -74,7 +74,7 @@ fn existing_chats_learn_owner_and_resume_once_when_it_matches() {
 fn invalidated_account_stops_queue_and_ignores_late_completion() {
     let (mut e, log, conn) = connected(None, false);
     event(&mut e, A, AgentEvent::TurnStarted { turn: "old".into(), origin: TurnOrigin::Unknown });
-    let item = Arc::new(QueueItem { message: "next".into(), draft: Draft { text: "waiting".into(), revision: 1, ..Default::default() } });
+    let item = Arc::new(QueueItem { answers: None, message: "next".into(), draft: Draft { text: "waiting".into(), revision: 1, ..Default::default() } });
     e.enqueue(A, item.clone(), Some((conn, "old".into())));
     ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(_), .. }))));
     input(&mut e, conn, json!({"method":"account/updated","params":{"authMode":"chatgpt"}}));

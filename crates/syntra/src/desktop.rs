@@ -164,6 +164,10 @@ impl WorkPort for Desktop {
         self.hosts.request(target, request, cancel)
     }
 
+    fn request_progress(&self, target: &Target, request: Request, cancel: &Cancellation, progress: &mut dyn FnMut(syntra_core::maintenance::InstallProgress)) -> Result<Reply> {
+        self.hosts.request_progress(target, request, cancel, progress)
+    }
+
     fn upload(&self, root: &TargetPath, name: &str, bytes: Vec<u8>, cancel: &Cancellation) -> Result<TargetPath> {
         if bytes.len() > 64 << 20 {
             return Err(Error::TooLarge);

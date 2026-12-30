@@ -1,6 +1,6 @@
 use super::*;
 use crate::effect::MaintenanceFailure;
-use syntra_core::maintenance::{Installer, Issue, Method, Operation, Report, Ticket};
+use syntra_core::maintenance::{Installer, Inventory, Issue, Method, Operation, Report, Ticket, InstallError, InstallCause, InstallProgress, desktop_url};
 
 #[derive(Default)]
 pub(in crate::app) struct Applications(HashMap<(ProviderKind, Target), Entry>);
@@ -8,6 +8,20 @@ pub(in crate::app) struct Applications(HashMap<(ProviderKind, Target), Entry>);
 #[derive(Default)]
 struct Entry {
     pending: Option<(u64, bool)>,
+    inventory: Option<Inventory>,
+    expanded: bool,
+    choice: Option<Installer>,
+    website: bool,
+    waiting: bool,
+    browser: bool,
+    details: bool,
+    logs: bool,
+    inspecting: bool,
+    events: Vec<InstallProgress>,
+    verifying: bool,
+    began: Option<Instant>,
+    elapsed: Duration,
+    last: Option<(i64, ProviderSetup)>,
     report: Option<Box<Report>>,
     failure: Option<MaintenanceFailure>,
     updated: bool,
@@ -16,23 +30,108 @@ struct Entry {
     checked: Option<Instant>,
 }
 
+fn progress_text(event: InstallProgress, ru: bool) -> String {
+    use InstallProgress::*;
+    let say = |en: &'static str, text: &'static str| if ru { text } else { en };
+    match event {
+        Started => say("Installer started", "Установщик запущен"),
+        Downloading => say("Downloading package", "Загрузка пакета"),
+        CheckingPackage => say("Checking package", "Проверка пакета"),
+        Extracting => say("Unpacking files", "Распаковка файлов"),
+        Applying => say("Installing package", "Установка пакета"),
+        Installed => say("Installer reports completion", "Установщик сообщил о завершении"),
+        Diagnostic(InstallCause::Network) => say("Network error", "Ошибка сети"),
+        Diagnostic(InstallCause::Elevation) => say("Administrator approval required", "Нужны права администратора"),
+        Diagnostic(InstallCause::Tool) => say("Prerequisite missing", "Отсутствует необходимая утилита"),
+        Diagnostic(InstallCause::Cancelled) => say("Installation cancelled", "Установка отменена"),
+        Diagnostic(InstallCause::Unknown) => say("Installer error", "Ошибка установщика"),
+        Exit(Some(code)) => return format!("{} {code}", say("Exit code", "Код завершения")),
+        Exit(None) => say("No exit code", "Нет кода завершения"),
+    }
+    .into()
+}
+
 impl Applications {
+    pub(in crate::app) fn last_setup(&self, provider: ProviderKind, target: &Target) -> Option<&ProviderSetup> {
+        self.0.get(&(provider, target.clone()))?.last.as_ref().map(|(_, setup)| setup)
+    }
+
+    pub(in crate::app) fn verification_timeout(&mut self, now: Instant) {
+        for entry in self.0.values_mut().filter(|e| e.verifying) {
+            if entry.checked.is_some_and(|then| now.saturating_duration_since(then) >= Duration::from_secs(45)) {
+                entry.verifying = false;
+                entry.failure = Some(MaintenanceFailure::Verification);
+                entry.elapsed = entry.began.map(|start| start.elapsed()).unwrap_or_default();
+            }
+        }
+    }
+
     pub(super) fn expire(&mut self) {
         self.0.retain(|_, entry| entry.pending.is_some() || entry.checked.is_some_and(|then| then.elapsed() < Duration::from_secs(24 * 3600)));
     }
 
+    pub(in crate::app) fn progress(&mut self, request: u64, event: InstallProgress) {
+        if let Some(entry) = self.0.values_mut().find(|e| e.pending == Some((request, true)) && e.installer.is_some()) {
+            if entry.events.len() < InstallProgress::LIMIT && !entry.events.contains(&event) {
+                entry.events.push(event);
+            }
+        }
+    }
+
+    pub(in crate::app) fn inventory(&mut self, request: u64, inventory: Inventory) {
+        let Some(entry) = self.0.values_mut().find(|e| e.pending == Some((request, false)) && e.inspecting) else { return };
+        entry.inspecting = false;
+        entry.pending = None;
+        entry.checked = Some(Instant::now());
+        if entry.installer.is_none() && entry.report.is_none() {
+            entry.failure = None;
+        }
+        if entry.choice.is_none_or(|c| !inventory.commands.iter().any(|(m, _)| *m == c)) {
+            entry.choice = inventory.commands.first().map(|(m, _)| *m);
+        }
+        entry.inventory = Some(inventory);
+    }
+
+    pub(in crate::app) fn observed(&mut self, provider: ProviderKind, target: &Target, setup: &ProviderSetup) {
+        if matches!(setup, ProviderSetup::Checking | ProviderSetup::Unknown) {
+            return;
+        }
+        let entry = self.0.entry((provider, target.clone())).or_default();
+        entry.last = Some((now_ms(), setup.clone()));
+        entry.checked = Some(Instant::now());
+        if entry.verifying || (entry.installer.is_some() && entry.failure == Some(MaintenanceFailure::Verification) && matches!(setup, ProviderSetup::Ready { .. })) {
+            entry.verifying = false;
+            entry.updated = matches!(setup, ProviderSetup::Ready { .. });
+            entry.failure = (!entry.updated).then_some(MaintenanceFailure::Verification);
+            entry.elapsed = entry.began.map(|start| start.elapsed()).unwrap_or_default();
+        }
+        if matches!(setup, ProviderSetup::Ready { .. } | ProviderSetup::SignedOut { .. }) {
+            entry.waiting = false;
+        } else {
+            entry.updated = false;
+        }
+    }
+
     pub(in crate::app) fn installing(&self) -> bool {
-        self.0.values().any(|e| e.pending.is_some_and(|(_, install)| install))
+        self.0.values().any(|e| e.verifying || e.pending.is_some_and(|(_, install)| install))
     }
 
     pub(in crate::app) fn finished(&mut self, request: u64, result: Result<Box<Report>, MaintenanceFailure>) {
         let Some(entry) = self.0.values_mut().find(|e| e.pending.is_some_and(|(id, _)| id == request)) else { return };
         let installing = entry.pending.take().is_some_and(|(_, install)| install);
         entry.cancelling = false;
+        if std::mem::take(&mut entry.inspecting) {
+            entry.inventory = None;
+            entry.failure = result.err();
+            entry.checked = Some(Instant::now());
+            return;
+        }
+        entry.elapsed = entry.began.map(|start| start.elapsed()).unwrap_or_default();
         entry.checked = Some(Instant::now());
         match result {
             Ok(report) => {
-                entry.updated = installing && report.issue.is_none();
+                entry.verifying = entry.installer.is_some() && installing && report.issue.is_none();
+                entry.updated = !entry.verifying && installing && report.issue.is_none();
                 entry.report = Some(report);
                 entry.failure = None;
             }
@@ -45,12 +144,8 @@ impl Applications {
         }
     }
 
-    pub(super) fn problem(&self, provider: ProviderKind, target: &Target) -> bool {
-        self.0.get(&(provider, target.clone())).is_some_and(|entry| entry.failure.is_some())
-    }
-
     pub(super) fn provider_busy(&self, provider: ProviderKind) -> bool {
-        self.0.iter().any(|((p, _), entry)| *p == provider && entry.pending.is_some_and(|(_, install)| install))
+        self.0.iter().any(|((p, _), entry)| *p == provider && (entry.verifying || entry.pending.is_some_and(|(_, install)| install)))
     }
 
     pub(super) fn ticket(&self, provider: ProviderKind, target: &Target) -> Option<&Ticket> {
@@ -64,14 +159,18 @@ impl Applications {
 
 impl App {
     pub(super) fn can_install(&self, provider: ProviderKind, target: &Target) -> bool {
-        if provider.is_acp() || !self.settings.enabled(provider) || !target.is_local() && !self.targets.contains(target) {
+        if provider.is_acp() || !self.settings.enabled(provider) || !target.is_local() && !self.targets.contains(target) || self.settings.provider_path(provider, target).is_some() {
             return false;
         }
         let entry = self.maintenance.0.get(&(provider, target.clone()));
-        if entry.is_some_and(|e| e.pending.is_some() || e.updated) {
+        if entry.is_some_and(|e| e.pending.is_some() || e.verifying || e.updated) {
             return false;
         }
-        matches!(self.setup.get(&(provider, target.clone(), None)), Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Foreign { .. })) || entry.is_some_and(|e| e.failure == Some(MaintenanceFailure::Missing))
+        match self.setup.get(&(provider, target.clone(), None)) {
+            Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Foreign { .. }) => true,
+            Some(ProviderSetup::Unknown) | None => entry.is_some_and(|e| matches!(e.failure, Some(MaintenanceFailure::Missing))),
+            _ => false,
+        }
     }
 
     pub(super) fn install_target(&self, target: &Target) -> String {
@@ -82,46 +181,114 @@ impl App {
         }
     }
 
-    pub(super) fn installation_rows(&self, provider: ProviderKind, target: &Target, installer: Installer) -> Vec<Item> {
-        let l = self.lang();
-        let say = |en, ru| if l.0 { ru } else { en };
-        let windows = cfg!(windows) && target.is_local();
-        let mut rows = vec![Item::new(l.t(L::Cancel), A::Setting(Setting::Return))];
-        let command = installer.command(provider, windows);
-        if self.settings_target() != *target || !self.can_install(provider, target) || command.is_none() {
-            rows.push(Item::new(say("Environment or CLI changed. Check again.", "Среда или CLI изменились. Повторите проверку."), A::Disabled));
-            return rows;
-        }
-        let requirements = match installer {
-            Installer::Official if windows => say("PowerShell downloads and runs the provider’s installation script.", "PowerShell скачает и запустит скрипт установки провайдера."),
-            Installer::Official => say("Requires bash and curl. Downloads and runs the provider’s installation script.", "Нужны bash и curl. Скрипт провайдера будет скачан и запущен."),
-            Installer::WinGet => {
-                say("Requires App Installer. If agreements or permissions are required, run the command manually in this environment.", "Нужен Установщик приложений. Если требуется согласие с условиями или разрешение, запустите команду вручную в этой среде.")
-            }
-            Installer::Npm => {
-                say("Requires Node.js 18+, npm below 12 and optional dependencies. Uses the public npm registry and a per-user prefix.", "Нужны Node.js 18+, npm ниже 12 и дополнительные зависимости. Используются публичный реестр npm и каталог пользователя.")
-            }
-        };
-        let mut text = command.unwrap_or_default().to_owned();
-        if installer == Installer::Npm {
-            text.push_str(if windows { r#" --prefix "$env:APPDATA\npm""# } else { " --prefix ~/.local" });
-            if provider == ProviderKind::Codex {
-                text.push_str(" --ignore-scripts");
+    pub(super) fn inspect_installers(&mut self) {
+        if let Route::Provider(provider) = self.preferences.route {
+            if self.settings.enabled(provider) {
+                self.maintain_provider(provider, Some(Operation::Inspect));
             }
         }
-        rows.push(Item::new(format!("{} · {}", provider.display_name(), self.install_target(target)), A::Disabled).help(requirements).decor(Decor::Footnote));
-        rows.push(Item::new(say("Command", "Команда"), A::Disabled).help(text).decor(Decor::Footnote));
-        rows.push(Item::new(say("Install and verify CLI", "Установить и проверить CLI"), A::Setting(Setting::ConfirmInstall)).value(say("Install", "Установить")));
-        rows
     }
 
-    pub(super) fn confirm_install(&mut self) {
-        let Route::Install(provider, ref target, installer) = self.preferences.route else { return };
-        if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) || !self.installation_rows(provider, target, installer).iter().any(|i| i.action == A::Setting(Setting::ConfirmInstall)) {
+    pub(in crate::app) fn recheck_provider(&mut self, provider: ProviderKind, target: Target) {
+        if !self.settings.enabled(provider) || !self.targets.contains(&target) || self.installation.get(&(provider, target.clone())).is_some_and(Option::is_some) {
             return;
         }
-        self.maintain_provider(provider, Some(Operation::Install(installer)));
-        self.settings_back();
+        self.installation.insert((provider, target.clone()), Some(Instant::now() + Duration::from_secs(45)));
+        self.effects.push(Effect::RecheckProvider { provider, target: target.clone() });
+        if self.settings_target() == target && matches!(self.preferences.route, Route::Provider(p) if p==provider) {
+            self.inspect_installers();
+        }
+    }
+
+    pub(in crate::app) fn installer_return(&mut self) {
+        let mut returning = Vec::new();
+        for ((provider, target), entry) in &mut self.maintenance.0 {
+            if std::mem::take(&mut entry.browser) {
+                returning.push((*provider, target.clone()));
+            }
+        }
+        for (provider, target) in returning {
+            self.recheck_provider(provider, target);
+        }
+    }
+
+    pub(in crate::app) fn provider_action(&mut self, provider: ProviderKind, website: bool, cx: &mut dyn WindowCx) {
+        if !matches!(self.preferences.route,Route::Provider(p) if p==provider) || !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
+            return;
+        }
+        let target = self.settings_target();
+        if !target.is_local() || !self.settings.enabled(provider) || self.maintenance.provider_busy(provider) {
+            return;
+        }
+        if website {
+            let Some(url) = desktop_url(provider) else { return };
+            let Some(entry) = self.maintenance.0.get_mut(&(provider, target)).filter(|e| e.expanded && e.website && !e.browser) else { return };
+            if cx.open_url(url) {
+                entry.browser = true;
+                entry.waiting = true;
+            } else {
+                self.error(if self.lang().0 { "Не удалось открыть сайт. Проверьте браузер по умолчанию." } else { "Could not open the official site. Check your default browser." });
+            }
+        } else if let Some(id) = self.request(Request::Program(provider, target)) {
+            cx.pick_file(id, if self.lang().0 { "Выберите исполняемый файл" } else { "Choose executable" }, if cfg!(windows) { &["exe", "cmd"] } else { &[] });
+        }
+    }
+
+    pub(in crate::app) fn provider_path(&mut self, provider: ProviderKind, target: Target, path: Option<&std::path::Path>) {
+        if !matches!(self.preferences.route,Route::Provider(p) if p==provider) || !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) || self.settings_target() != target || !target.is_local() || self.maintenance.provider_busy(provider) {
+            return;
+        }
+        if path.is_some_and(|p| !p.is_absolute() || p.to_str().is_none_or(|s| s.len() > 8192 || s.chars().any(char::is_control))) {
+            self.error(if self.lang().0 { "Укажите полный путь к программе." } else { "Choose an absolute executable path." });
+            return;
+        }
+        self.settings.provider_paths.retain(|(p, t, _)| *p != provider || *t != target);
+        if let Some(path) = path {
+            self.settings.provider_paths.push((provider, target.clone(), path.to_string_lossy().into_owned()));
+        }
+        self.save_settings();
+        self.installation.remove(&(provider, target.clone()));
+        self.maintenance.0.remove(&(provider, target.clone()));
+        self.recheck_provider(provider, target);
+    }
+
+    pub(super) fn installer_setting(&mut self, s: Setting) {
+        let Route::Provider(provider) = self.preferences.route else { return };
+        if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
+            return;
+        }
+        let target = self.settings_target();
+        let entry = self.maintenance.0.entry((provider, target.clone())).or_default();
+        match s {
+            Setting::ExpandInstall => entry.expanded = true,
+            Setting::SelectInstaller(method) if entry.expanded && entry.pending.is_none() && !entry.verifying => {
+                if let Some(m) = method {
+                    if !entry.inventory.as_ref().is_some_and(|i| i.commands.iter().any(|(k, _)| *k == m)) {
+                        return;
+                    }
+                    entry.choice = Some(m);
+                } else if !target.is_local() {
+                    return;
+                }
+                entry.website = method.is_none();
+            }
+            Setting::DismissInstall => {
+                entry.expanded = false;
+                entry.waiting = false;
+                entry.browser = false;
+            }
+            Setting::ProviderDiagnostics => entry.details = !entry.details,
+            Setting::InstallLog => entry.logs = !entry.logs,
+            Setting::ClearProgram => self.provider_path(provider, target, None),
+            Setting::CheckProvider => self.recheck_provider(provider, target),
+            Setting::ConfirmInstall if entry.expanded && !entry.website => {
+                let Some((method, preview)) = entry.inventory.as_ref().and_then(|i| i.commands.iter().find(|(k, _)| Some(*k) == entry.choice)).cloned() else { return };
+                if self.can_install(provider, &target) {
+                    self.maintain_provider(provider, Some(Operation::Install(method, preview)));
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn cancel_install(&mut self, provider: ProviderKind, request: u64) {
@@ -140,21 +307,247 @@ impl App {
         }
         match &install {
             Some(Operation::Update(ticket)) if self.maintenance.ticket(provider, &target) != Some(ticket) => return,
-            Some(Operation::Install(_)) if !self.can_install(provider, &target) => return,
+            Some(Operation::Install(..)) if !self.can_install(provider, &target) => return,
             Some(Operation::Cancel) => return,
             _ => {}
         }
         self.maintenance.0.retain(|(_, t), e| e.pending.is_some() || self.targets.contains(t) || t.is_local());
         let entry = self.maintenance.0.entry((provider, target.clone())).or_default();
-        if entry.pending.is_some() {
+        if entry.pending.is_some() || entry.verifying {
             return;
         }
         let request = token();
-        entry.pending = Some((request, install.is_some()));
+        entry.inspecting = matches!(install, Some(Operation::Inspect));
+        entry.pending = Some((request, !entry.inspecting && install.is_some()));
+        if entry.inspecting {
+            self.effects.push(Effect::Maintain { request, target, provider, install });
+            return;
+        }
+        entry.began = Some(Instant::now());
+        entry.events.clear();
+        entry.verifying = false;
         entry.failure = None;
-        entry.installer = if let Some(Operation::Install(installer)) = install { Some(installer) } else { None };
+        entry.installer = if let Some(Operation::Install(installer, _)) = install { Some(installer) } else { None };
         entry.updated = false;
         self.effects.push(Effect::Maintain { request, target, provider, install });
+    }
+
+    pub(super) fn provider_status(&self, provider: ProviderKind, target: &Target) -> Vec<Item> {
+        let l = self.lang();
+        let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
+        let empty = Entry::default();
+        let key = (provider, target.clone());
+        let entry = self.maintenance.0.get(&key).unwrap_or(&empty);
+        let pending = self.installation.get(&key).is_some_and(Option::is_some);
+        let setup = self.setup.get(&(provider, target.clone(), None));
+        let busy = pending || matches!(setup, Some(ProviderSetup::Checking));
+        let previous = entry.last.as_ref().map(|(_, result)| result);
+        let result = if busy { previous.or(setup) } else { setup };
+        let time = entry
+            .last
+            .as_ref()
+            .map(|(at, _)| {
+                let sec = at.saturating_add(self.utc_offset_ms).div_euclid(1000).rem_euclid(86400);
+                format!("{:02}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60)
+            })
+            .unwrap_or_else(|| "—".into());
+        let (mut title, mut reason) = match result {
+            Some(ProviderSetup::Ready { .. }) if provider.is_acp() => (l.t(L::Ready), say("Protocol ready", "Протокол готов").into()),
+            Some(ProviderSetup::Ready { version, .. }) => (l.t(L::Ready), format!("{} · {}", say("Protocol ready · Signed in", "Протокол готов · Вход выполнен"), version.as_deref().unwrap_or("—"))),
+            Some(ProviderSetup::SignedOut { .. }) => (l.t(L::SignedOut), say("CLI found. Sign in, then check again.", "CLI найден. Войдите в аккаунт и проверьте снова.").into()),
+            Some(ProviderSetup::Incompatible { reason }) => (l.t(L::IncompatibleCli), l.pick(reason).into_owned()),
+            Some(ProviderSetup::Desktop { reason }) => (l.t(L::DesktopDetected), l.pick(reason).into_owned()),
+            Some(ProviderSetup::Foreign { found }) => (l.t(L::Foreign), l.pick(found).into_owned()),
+            Some(ProviderSetup::Failed { reason }) => (l.t(L::CheckFailed), l.pick(reason).into_owned()),
+            Some(ProviderSetup::Missing { searched }) => (l.t(L::Missing), l.pick(searched).into_owned()),
+            Some(ProviderSetup::Checking) => (l.t(L::Checking), String::new()),
+            _ => (l.t(L::NoData), String::new()),
+        };
+        if !busy && (self.installation.contains_key(&key) || matches!(self.hosts.get(target), Some(HostStatus::Lost { .. } | HostStatus::Idle))) {
+            title = l.t(L::CheckFailed);
+            reason = self.provider_summary(target, provider).0;
+        }
+        let recheck = say("Check again", "Проверить снова");
+        let action = if busy || entry.pending.is_some() || !self.settings.enabled(provider) || entry.verifying { A::Disabled } else { A::Setting(Setting::CheckProvider) };
+        let heading = match (provider, result) {
+            (ProviderKind::Acp(agent), None | Some(ProviderSetup::Unknown)) if self.settings.enabled(provider) => {
+                reason = say("Checks CLI and models. May create an empty session.", "Проверка CLI и моделей может создать пустую сессию.").into();
+                format!("{} · {}", l.t(L::Setup), agent.program())
+            }
+            _ => format!("{title} · {time}"),
+        };
+        let mut rows = vec![Item::new(heading, action).value(if busy { l.t(L::Checking) } else { recheck }).help(reason).decor(Decor::ProviderStatus(matches!(result, Some(ProviderSetup::Ready { .. })) && title == l.t(L::Ready)))];
+        let exe = match result {
+            Some(ProviderSetup::Ready { executable, .. } | ProviderSetup::SignedOut { executable, .. }) => Some(executable.as_str()),
+            _ => None,
+        };
+        let explicit = self.settings.provider_path(provider, target);
+        if let Some(path) = explicit.or(exe) {
+            let label = if explicit.is_some() { say("Selected executable", "Выбранный файл") } else { say("Executable", "Исполняемый файл") };
+            let mut item = Item::new(label, A::Disabled).help(path);
+            if explicit.is_some() && self.settings.enabled(provider) {
+                item.action = A::Setting(Setting::ClearProgram);
+                item = item.value(say("Use automatic detection", "Искать автоматически"));
+            }
+            rows.push(item);
+        }
+        if let Some(info) = entry.inventory.as_ref() {
+            let present = if info.desktop { say("Detected", "Найдено") } else { say("Not found", "Не найдено") };
+            let name = match provider {
+                ProviderKind::Claude => format!("Claude Desktop · {present}"),
+                ProviderKind::Codex => format!("Codex · ChatGPT Desktop · {present}"),
+                ProviderKind::Acp(agent) => format!("ACP · {}", agent.program()),
+            };
+            rows.push(Item::new(name, A::Setting(Setting::ProviderDiagnostics)).value(if entry.details { say("Hide details", "Скрыть сведения") } else { say("Checked locations", "Где искали") }));
+            if entry.details {
+                let paths = info.locations.iter().map(|(path, found)| format!("{}  {path}", if *found { "✓" } else { "—" })).collect::<Vec<_>>().join("\n");
+                rows.push(Item::new(say("Candidates · ✓ file found", "Кандидаты · ✓ найден файл"), A::Disabled).help(paths).decor(Decor::Footnote));
+            }
+        }
+        rows
+    }
+
+    pub(super) fn installation_rows(&self, provider: ProviderKind, target: &Target) -> Vec<Item> {
+        let l = self.lang();
+        let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
+        let empty = Entry::default();
+        let entry = self.maintenance.0.get(&(provider, target.clone())).unwrap_or(&empty);
+        let mut rows = Vec::new();
+        let busy = entry.pending.is_some_and(|(_, install)| install) || entry.verifying;
+        if !entry.expanded {
+            if self.can_install(provider, target) {
+                rows.push(Item::new(format!("{} {}", say("Install", "Установить"), provider.display_name()), A::Setting(Setting::ExpandInstall)).value(say("Install", "Установить")));
+            } else if !entry.inspecting {
+                rows.push(self.application_row(provider, target));
+            }
+            if target.is_local() && !busy {
+                rows.push(Item::new(say("Choose executable…", "Выбрать исполняемый файл…"), A::ConfigureProvider(provider, false)).value(say("Browse…", "Обзор…")));
+            }
+            return rows;
+        }
+        let windows = cfg!(windows) && target.is_local();
+        let mut selected = None;
+        for method in Installer::ALL {
+            if method.command(provider, windows).is_none() {
+                continue;
+            }
+            let (name, requirement) = match method {
+                Installer::Official if windows => (say("Official installer", "Официальный установщик"), say("PowerShell · Download and run the vendor’s CLI installer", "PowerShell · Загрузить и запустить установщик CLI разработчика")),
+                Installer::Official => (say("Official installer", "Официальный установщик"), say("bash + curl · Install the vendor’s CLI for this user", "bash и curl · Установить CLI разработчика для текущего пользователя")),
+                Installer::WinGet => ("WinGet", say("App Installer · Install the CLI package from WinGet", "Установщик приложений · Получить пакет CLI из WinGet")),
+                Installer::Npm => ("npm", say("Node.js 18+, npm < 12 · Install in the user prefix with the public registry", "Node.js 18+, npm < 12 · Установить для пользователя из публичного реестра")),
+            };
+            let preview = entry.inventory.as_ref().and_then(|i| i.commands.iter().find(|(k, _)| *k == method));
+            let checked = !entry.website && entry.choice == Some(method);
+            if checked {
+                selected = preview;
+            }
+            let action = if preview.is_some() && !busy && !entry.inspecting { A::Setting(Setting::SelectInstaller(Some(method))) } else { A::Disabled };
+            let description = if preview.is_none() { format!("{} · {requirement}", say("Unavailable", "Недоступно")) } else { requirement.to_owned() };
+            let mut row = Item::new(name, action).help(description).decor(Decor::InstallRadio);
+            row.checked = Some(checked);
+            rows.push(row);
+        }
+        let website = desktop_url(provider).filter(|_| target.is_local());
+        let mut row = Item::new(say("Desktop app · Official website", "Приложение · Официальный сайт"), if website.is_some() && !busy { A::Setting(Setting::SelectInstaller(None)) } else { A::Disabled })
+            .help(if target.is_local() {
+                say("Opens the vendor’s website. CLI availability is checked separately.", "Откроется сайт разработчика. Доступность CLI проверяется отдельно.")
+            } else {
+                say("Host only · Switch to Local", "Только на основном компьютере · Выберите локальную среду")
+            })
+            .decor(Decor::InstallRadio);
+        row.checked = Some(entry.website);
+        rows.push(row);
+        if busy || entry.installer.is_some() {
+            let elapsed = if busy { entry.began.map(|start| start.elapsed()).unwrap_or_default() } else { entry.elapsed };
+            let needs_login = entry.failure == Some(MaintenanceFailure::Verification) && matches!(entry.last.as_ref(), Some((_, ProviderSetup::SignedOut { .. })));
+            let last = entry.events.last().copied();
+            let success = matches!(last, Some(InstallProgress::Exit(Some(0))));
+            let stage = if entry.cancelling {
+                say("Cancelling…", "Остановка…")
+            } else if entry.verifying {
+                say("Verifying protocol…", "Проверка протокола…")
+            } else if busy && success {
+                say("Verifying CLI…", "Проверка CLI…")
+            } else if busy && last.is_some() {
+                say("Installing…", "Установка…")
+            } else if busy {
+                say("Preparing…", "Подготовка…")
+            } else if needs_login {
+                l.t(L::SignedOut)
+            } else if entry.updated {
+                l.t(L::Ready)
+            } else {
+                l.t(L::CheckFailed)
+            };
+            let detail = if needs_login {
+                say("CLI installed. Sign in, then check again.", "CLI установлен. Войдите в аккаунт и проверьте снова.").into()
+            } else if let Some(error) = entry.failure {
+                let status = self.application_row(provider, target).detail;
+                let code = match error {
+                    MaintenanceFailure::Install(InstallError::Launch(code)) => format!("{} {}", say("Launch error", "Ошибка запуска"), code.map_or_else(|| "—".into(), |v| v.to_string())),
+                    MaintenanceFailure::Install(InstallError::Failed { code: Some(code), .. }) => progress_text(InstallProgress::Exit(Some(code)), l.0),
+                    MaintenanceFailure::Verification => say("Verification failed", "Проверка не пройдена").into(),
+                    _ => String::new(),
+                };
+                if code.is_empty() {
+                    status
+                } else {
+                    format!("{code} · {status}")
+                }
+            } else if entry.updated || entry.verifying {
+                let version = entry.report.as_ref().and_then(|r| r.installed.as_deref()).unwrap_or("—");
+                if let Some(exit @ InstallProgress::Exit(_)) = last {
+                    format!("{} · {version}", progress_text(exit, l.0))
+                } else {
+                    version.into()
+                }
+            } else if let Some(event) = last {
+                progress_text(event, l.0)
+            } else {
+                self.install_target(target)
+            };
+            let heading = format!("{stage} · {:.1} {}", elapsed.as_secs_f32(), say("s", "с"));
+            rows.push(Item::new(heading, A::Setting(Setting::InstallLog)).help(&detail).value(if entry.logs { say("Hide log", "Скрыть журнал") } else { say("Show log", "Показать журнал") }));
+            if entry.logs {
+                let mut log = vec![say("Preparing", "Подготовка").to_owned()];
+                log.extend(entry.events.iter().map(|event| progress_text(*event, l.0)));
+                if success {
+                    log.push(say("Verifying", "Проверка").into());
+                }
+                if !busy {
+                    log.push(format!("{stage} · {detail}"));
+                }
+                rows.push(Item::new(self.install_target(target), A::Disabled).help(log.join("\n")).decor(Decor::Footnote));
+            }
+        }
+        if busy {
+            if let Some((request, true)) = entry.pending {
+                rows.push(Item::new(l.t(L::Cancel), if entry.cancelling { A::Disabled } else { A::Setting(Setting::CancelInstall(provider, request)) }).value(l.t(L::Cancel)));
+            }
+            return rows;
+        }
+        if entry.waiting {
+            rows.push(Item::new(say("Waiting for installation", "Ожидание установки"), A::Disabled).help(say("Return here after installation to check the CLI.", "После установки вернитесь для проверки CLI.")));
+        }
+        if entry.website {
+            if let Some(url) = website {
+                let title = say("Open official website ↗", "Открыть официальный сайт ↗");
+                rows.push(Item::new(title, A::ConfigureProvider(provider, true)).value(title).help(url));
+            }
+        } else if let Some((_, preview)) = selected.filter(|_| self.can_install(provider, target)) {
+            let role = if windows { "PowerShell" } else { "bash" };
+            rows.push(Item::new(format!("{} · {role}", self.install_target(target)), A::CopyCommand(preview.clone())).help(preview).value(l.t(L::Copy)).decor(Decor::InstallCommand));
+            let title = if entry.failure.is_some() { say("Retry and verify", "Повторить и проверить") } else { say("Install and verify", "Установить и проверить") };
+            rows.push(Item::new(title, A::Setting(Setting::ConfirmInstall)).value(title));
+        } else if entry.updated {
+            rows.push(self.application_row(provider, target));
+        }
+        rows.push(Item::new(if entry.updated { say("Done", "Готово") } else { l.t(L::Cancel) }, A::Setting(Setting::DismissInstall)).value(if entry.updated { say("Done", "Готово") } else { l.t(L::Cancel) }));
+        if target.is_local() {
+            rows.push(Item::new(say("Choose executable…", "Выбрать исполняемый файл…"), A::ConfigureProvider(provider, false)).value(say("Browse…", "Обзор…")));
+        }
+        rows
     }
 
     pub(super) fn application_row(&self, provider: ProviderKind, target: &Target) -> Item {
@@ -188,8 +581,14 @@ impl App {
             }
         }
         if let Some((request, install)) = entry.pending {
-            if entry.installer.is_some() {
-                let title = if entry.cancelling { say("Stopping…", "Остановка…") } else { say("Installing and checking CLI…", "Установка и проверка CLI…") };
+            if entry.installer.is_some() && !entry.inspecting {
+                let title = if entry.cancelling {
+                    say("Stopping…", "Остановка…")
+                } else if entry.events.is_empty() {
+                    say("Preparing…", "Подготовка…")
+                } else {
+                    say("Installing and checking CLI…", "Установка и проверка CLI…")
+                };
                 let help = say("Cancellation may leave files or external installers running. Recheck before retrying.", "При отмене могут остаться файлы или внешний установщик. Проверьте CLI перед повтором.");
                 let action = if entry.cancelling { A::Disabled } else { A::Setting(Setting::CancelInstall(provider, request)) };
                 return Item::new(title, action).help(format!("{} · {help}", self.install_target(target))).value(l.t(L::Cancel));
@@ -212,6 +611,16 @@ impl App {
         let status = if let Some(error) = entry.failure {
             use MaintenanceFailure::*;
             match error {
+                Install(InstallError::Launch(_)) => say("Could not launch installer. Check permissions and the executable.", "Не удалось запустить установщик. Проверьте права и путь."),
+                Install(InstallError::Changed) => say("Installer changed. Check again before installing.", "Установщик изменился. Перед установкой проверьте снова."),
+                Install(InstallError::TimedOut) => say("Installer timed out. Check network and permissions.", "Истекло время установки. Проверьте сеть и права."),
+                Install(InstallError::Failed { cause, .. }) => match cause {
+                    InstallCause::Network => say("Network error. Check connection and proxy.", "Ошибка сети. Проверьте соединение и прокси."),
+                    InstallCause::Elevation => say("Administrator approval required. Run the reviewed command manually.", "Нужны права администратора. Выполните проверенную команду вручную."),
+                    InstallCause::Cancelled => say("Installation cancelled.", "Установка отменена."),
+                    InstallCause::Tool => say("Required tool missing. Choose another method.", "Утилита не найдена. Выберите другой способ."),
+                    InstallCause::Unknown => say("Installer exited with an error. Check logs or choose another method.", "Установщик завершился с ошибкой. Проверьте журнал или выберите другой способ."),
+                },
                 InUse => say("Provider in use. Close active sessions first.", "Провайдер используется. Завершите активные сеансы."),
                 Busy => say("Another operation is in progress. Try again shortly.", "Идёт другая операция. Повторите позже."),
                 Environment => say("Check the environment connection", "Проверьте подключение к среде"),

@@ -2,6 +2,7 @@ pub mod ports;
 pub mod metrics;
 mod storage;
 mod recovery;
+mod lifecycle;
 mod review;
 mod fork;
 mod import;
@@ -217,6 +218,8 @@ struct Pending {
 }
 
 struct Session {
+    stop: Option<lifecycle::Stop>,
+    refresh_context: bool,
     last_review: u64,
     edit_preview: Option<(ConnectionId, NativeId, String, syntra_core::git::EditVersion)>,
     suggested_turn: Option<(ConnectionId, u32)>,
@@ -245,6 +248,8 @@ impl Session {
         let through = resume.through;
         let bound = meta.external_id.is_some() && meta.facts.is_some();
         Self {
+            stop: None,
+            refresh_context: false,
             last_review: 0,
             edit_preview: None,
             suggested_turn: None,
@@ -495,6 +500,7 @@ impl Engine {
             .chain(self.reviews.values().filter_map(|r| r.deadline))
             .chain(self.sides.values().map(|s| s.deadline))
             .chain(self.storage.due)
+            .chain(self.lifecycle_deadline())
             .chain(self.idle_deadline())
             .chain(self.quota_deadline())
             .chain(self.continuation_deadline())
@@ -522,6 +528,7 @@ impl Engine {
             }
             return;
         }
+        self.tick_lifecycle();
         self.publish(false);
         self.tick_phone();
         if self.storage.due.is_some_and(|due| due <= self.now) {
@@ -615,6 +622,7 @@ impl Engine {
             Effect::PrepareCodex { target } => self.prepare_codex(target),
             Effect::ReleasePreparedCodex { target } => self.release_prepared_codex(&target),
             Effect::RefreshSetup { target } => self.setup(target),
+            Effect::RecheckProvider { provider, target } => self.recheck_provider(QuotaScope { provider, target, login: None }),
             Effect::CheckProfile(scope) => self.check_profile(scope),
             Effect::RefreshQuota { login, target, provider, profile, request } => self.check_usage(QuotaScope { login, provider, target }, profile, request),
             Effect::Submit(sub) => self.direct_submit(sub, None),
@@ -625,6 +633,8 @@ impl Engine {
                 self.failure(Some(session), syntra_core::phrase!("The message queue cannot be changed here. Open the chat and use its queue controls.", "Очередь сообщений нельзя изменить здесь. Откройте очередь в самом чате."))
             }
             Effect::Agent(cmd) => self.command(cmd),
+            Effect::EndUnconfirmed { session, connection, turn } => self.end_unconfirmed(session, connection, turn),
+            Effect::RefreshContext { session, connection } => self.refresh_context(session, connection, true),
             Effect::Maintain { .. } | Effect::Utility { .. } | Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } | Effect::ListFonts(_) => self.job(effect),
             Effect::CancelGallery { key, close } => {
                 self.pool.cancel_gallery(key, close);

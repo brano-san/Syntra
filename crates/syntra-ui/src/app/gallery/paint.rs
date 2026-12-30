@@ -46,10 +46,7 @@ impl Viewer {
                 ui.gfx.dl.polyline(&[point(-7., 3.), point(-7., 7.), point(7., 7.), point(7., 3.)], stroke, color);
             }
             Control::More => {
-                for dx in [-5., 0., 5.] {
-                    let (x, y) = point(dx - 1.25, -1.25);
-                    ui.gfx.dl.circle(Rect::new(x, y, 2.5 * k, 2.5 * k), color);
-                }
+                crate::ui::symbols::Symbol::More.draw(&mut ui.gfx.dl, Rect::new(x - 8. * k, y - 8. * k, 16. * k, 16. * k), 16. * k, color);
             }
             Control::Minus | Control::Plus => {
                 use crate::transcript::icons::Glyph;

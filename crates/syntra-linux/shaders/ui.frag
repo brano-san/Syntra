@@ -27,6 +27,15 @@ void main() {
         vec4 texel = textureLod(source, uv, 0.);
         if (kind == 3u) texel.rgb *= texel.a;
         pixel = texel * color.a;
+    } else if (kind == 8u) {
+        float t = clamp((localPos.y - uv.x) / max(uv.y - uv.x, 0.001), 0., 1.);
+        float coverage = clamp(min(localPos.y - uv.x, uv.y - localPos.y) + 0.5, 0., 1.);
+        pixel = color * (coverage * mix(params.x, params.y, t));
+    } else if (kind == 9u) {
+        vec2 delta = extent - uv;
+        vec2 offset = localPos - uv;
+        float t = clamp(dot(offset, delta) / max(dot(delta, delta), 0.000001), 0., 1.);
+        pixel = color * clamp(params.x + 0.5 - length(offset - t * delta), 0., 1.);
     } else {
         vec2 bounds = extent * 0.5;
         float border = params.y;

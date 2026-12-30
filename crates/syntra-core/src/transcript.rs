@@ -1,4 +1,5 @@
 use crate::command::Attachment;
+use crate::records::QuestionReply;
 use crate::document::BlockMeta;
 use crate::event::*;
 use crate::failure::{CYBER_WARNING, CYBER_BLOCKED, CYBER_RESOLVED};
@@ -31,6 +32,7 @@ pub enum Body {
         attachments: Vec<Attachment>,
         steering: bool,
         delivery: Delivery,
+        answers: Option<Arc<QuestionReply>>,
     },
     Assistant {
         key: NativeId,
@@ -51,6 +53,7 @@ pub enum Body {
         request: ApprovalRequest,
         worker: Option<NativeId>,
         resolution: Option<ApprovalResolution>,
+        answers: Option<Arc<QuestionReply>>,
     },
     Image {
         key: NativeId,
@@ -380,7 +383,7 @@ impl Block {
         match &self.body {
             Body::Assistant { complete, .. } => *complete,
             Body::Work(group) => group.is_settled(),
-            Body::Approval { resolution, .. } => resolution.is_some(),
+            Body::Approval { resolution, answers, .. } => resolution.is_some() && answers.as_ref().is_none_or(|a| a.delivery != Delivery::Queued),
             Body::User { delivery, .. } => !matches!(delivery, Delivery::Queued | Delivery::Sent),
             _ => true,
         }
@@ -393,7 +396,7 @@ impl Block {
     pub fn weight(&self) -> usize {
         size_of::<Self>()
             + match &self.body {
-                Body::User { text, attachments, .. } => text.len() + attachments.len() * size_of::<Attachment>(),
+                Body::User { text, attachments, answers, .. } => answers.as_deref().map_or(0, QuestionReply::weight) + text.len() + attachments.len() * size_of::<Attachment>(),
                 Body::Assistant { text, summary, .. } => text.capacity() + summary.as_deref().map_or(0, TurnSummary::weight),
                 Body::Work(group) => {
                     group.operations.iter().map(|record| record.weight()).sum::<usize>()
@@ -403,7 +406,7 @@ impl Block {
                         + group.order.capacity() * size_of::<WorkItem>()
                 }
                 Body::Plan { steps, proposal, .. } => steps.iter().map(|step| step.text.len() + size_of::<PlanStep>()).sum::<usize>() + proposal.as_ref().map_or(0, |text| text.len()),
-                Body::Approval { .. } => 1024,
+                Body::Approval { answers, .. } => 1024 + answers.as_deref().map_or(0, QuestionReply::weight),
                 Body::Image { image: ImageSource::Encoded { bytes, .. }, .. } => bytes.len(),
                 Body::Image { image: ImageSource::Stored { key, path, .. }, alt, .. } => alt.len() + key.as_str().len() + path.as_ref().map_or(0, String::len),
                 Body::Image { alt, .. } => alt.len(),
@@ -773,7 +776,7 @@ impl Transcript {
             return;
         }
         let at = slot(Domain::Message, &key);
-        let id = self.append(at_ms, Body::User { key, text, attachments, steering, delivery });
+        let id = self.append(at_ms, Body::User { answers: None, key, text, attachments, steering, delivery });
         self.index.insert(at, id);
     }
 
@@ -781,11 +784,47 @@ impl Transcript {
         self.known(Domain::Message, key)
     }
 
+    pub(crate) fn question_message(&mut self, message: &NativeId, reply: Arc<QuestionReply>) {
+        let Some(id) = self.known(Domain::Message, message) else { return };
+        self.change(id, |body| match body {
+            Body::User { answers, text, delivery: Delivery::Queued, .. } if !reply.pairs.is_empty() && reply.follow_up() == text.as_ref() => {
+                *answers = Some(reply);
+                true
+            }
+            _ => false,
+        });
+    }
+
+    pub(crate) fn question_reply(&mut self, id: BlockId, reply: Arc<QuestionReply>) {
+        self.change(id, |body| match body {
+            Body::Approval { answers, resolution: None, .. } => {
+                *answers = Some(reply);
+                true
+            }
+            _ => false,
+        });
+    }
+
+    pub(crate) fn question_delivery(&mut self, approval: ApprovalId, delivery: Delivery) {
+        let Some(id) = self.known(Domain::Approval, approval) else { return };
+        self.change(id, |body| match body {
+            Body::Approval { answers: Some(reply), request, .. } => {
+                let local = !request.options.iter().any(|o| o.id == "codex-input");
+                Arc::make_mut(reply).delivery = if local && delivery == Delivery::Accepted { Delivery::Sent } else { delivery };
+                true
+            }
+            _ => false,
+        });
+    }
+
     pub fn delivered(&mut self, key: &NativeId, next: Delivery) {
         let Some(id) = self.known(Domain::Message, key) else { return };
         self.change(id, |body| match body {
-            Body::User { delivery, .. } if next.follows(*delivery) => {
+            Body::User { delivery, answers, .. } if next.follows(*delivery) => {
                 *delivery = next;
+                if let Some(reply) = answers {
+                    Arc::make_mut(reply).delivery = next;
+                }
                 true
             }
             _ => false,
@@ -1150,7 +1189,7 @@ impl Transcript {
             return None;
         }
         let at = slot(Domain::Approval, request.id);
-        let id = self.append(at_ms, Body::Approval { request, worker, resolution: None });
+        let id = self.append(at_ms, Body::Approval { answers: None, request, worker, resolution: None });
         self.index.insert(at, id);
         Some(id)
     }
@@ -1158,7 +1197,10 @@ impl Transcript {
     pub fn approval_resolved(&mut self, approval: ApprovalId, outcome: ApprovalResolution) {
         let Some(id) = self.known(Domain::Approval, approval) else { return };
         self.change(id, |body| match body {
-            Body::Approval { resolution, .. } if resolution.is_none() || outcome == ApprovalResolution::Withdrawn => {
+            Body::Approval { resolution, answers, .. } if resolution.is_none() || outcome == ApprovalResolution::Withdrawn => {
+                if let Some(reply) = answers.as_mut().filter(|_| outcome == ApprovalResolution::Withdrawn) {
+                    Arc::make_mut(reply).delivery = Delivery::Rejected;
+                }
                 *resolution = Some(outcome);
                 true
             }
@@ -1298,7 +1340,14 @@ pub fn settle_body(body: &mut Body, foreground: OperationStatus, background: Opt
             *resolution = Some(ApprovalResolution::Withdrawn);
             true
         }
-        Body::User { delivery: delivery @ (Delivery::Queued | Delivery::Sent), .. } if background.is_some() => {
+        Body::Approval { answers: Some(reply), .. } if reply.delivery == Delivery::Queued && background.is_some() => {
+            Arc::make_mut(reply).delivery = Delivery::Unconfirmed;
+            true
+        }
+        Body::User { delivery: delivery @ (Delivery::Queued | Delivery::Sent), answers, .. } if background.is_some() => {
+            if let Some(reply) = answers {
+                Arc::make_mut(reply).delivery = Delivery::Unconfirmed;
+            }
             *delivery = Delivery::Unconfirmed;
             true
         }

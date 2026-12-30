@@ -148,7 +148,13 @@ fn recovers_both_sides_of_publication_and_retains_confirmed_binary() {
     assert!(!path.exists());
     assert!(!ticket.backup(f.root()).exists());
     let ticket = f.interrupt();
-    assert!(matches!(Installation::at(f.exe.clone(), None, probe), Err(Failure::Restart)));
+    let mut released = false;
+    let recovery = Installation::at(f.exe.clone(), None, |path, id| {
+        released = true;
+        probe(path, id)
+    });
+    assert!(matches!(recovery, Err(Failure::Restart)));
+    assert!(released);
     assert_eq!(fs::read(&f.exe).unwrap(), OLD);
     assert!(f.exe.with_extension("relaunched").is_file());
     assert!(!ticket.backup(f.root()).exists());
@@ -262,7 +268,7 @@ fn replacement_process() {
     assert_eq!(exe.file_stem().unwrap(), "syntra");
     assert_eq!(std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>(), [exe.parent().unwrap()]);
     assert!(!exe.with_file_name(format!("gh{}", std::env::consts::EXE_SUFFIX)).exists());
-    let install = Installation::open().unwrap();
+    let install = Installation::open(|| {}).unwrap();
     if std::env::var_os(TOKEN).is_some() {
         install.confirm();
         return;

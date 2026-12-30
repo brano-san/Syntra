@@ -171,8 +171,15 @@ impl WindowCx for Context<'_> {
             if IsIconic(self.0.hwnd).as_bool() {
                 let _ = ShowWindow(self.0.hwnd, SW_RESTORE);
             }
+            if !IsWindowVisible(self.0.hwnd).as_bool() {
+                let _ = ShowWindow(self.0.hwnd, SW_SHOW);
+            }
             let _ = SetForegroundWindow(self.0.hwnd);
         }
+    }
+
+    fn background_indicator(&mut self, tooltip: Option<&str>) {
+        crate::window::tray::set(self.0.hwnd, tooltip);
     }
 
     fn attention(&mut self) {

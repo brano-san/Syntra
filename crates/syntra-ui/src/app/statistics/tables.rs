@@ -66,7 +66,7 @@ impl App {
             let bar = (w - label - 125. * k).max(0.);
             let track = Rect::new(x + label, pos + 10. * k, bar, 6. * k);
             ui.gfx.dl.round_rect(track, p.hover, 3. * k);
-            ui.gfx.dl.round_rect(Rect::new(track.x, track.y, bar * fraction as f32, track.h), chart::tint(key, p), 3. * k);
+            ui.gfx.dl.round_rect(Rect::new(track.x, track.y, bar * fraction as f32, track.h), chart::tint(r, d, key, p), 3. * k);
             if total > 0. && value.is_some() {
                 number(ui, Rect::new(track.right(), pos, 50. * k, row.h), &format!("{:.0}%", 100. * fraction), p.secondary);
             }
@@ -74,10 +74,10 @@ impl App {
             self.surface.put(row, Action::Stats(Op::Filter(d, key.into())), Role::Button, &name);
             pos += 27. * k;
         }
-        pos + 18. * k
+        pos
     }
 
-    fn stats_table<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: &Report, area: Rect, mut y: f32, projects: bool) -> f32 {
+    pub(super) fn stats_table<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: &Report, area: Rect, mut y: f32, projects: bool) -> f32 {
         let (k, p, ru) = (ui.scale, ui.palette, ui.russian);
         let x = area.x;
         let w = area.w;
@@ -95,7 +95,7 @@ impl App {
         let fields = names.into_iter().enumerate().filter(|(i, _)| projects || !self.stats.columns.contains(i)).collect::<Vec<_>>();
         let name_w = (w * 0.32).min(if self.stats.query.split_models && !projects { 335. } else { 248. } * k).max((124. * k).min(w * 0.52));
         let cell = ((w - name_w) / fields.len().max(1) as f32).clamp(99. * k, 142. * k);
-        let max = (cell * fields.len() as f32 + name_w - w).max(0.);
+        let max = (99. * k * fields.len() as f32 + name_w - w).max(0.);
         self.stats.pan_max[id] = max;
         self.stats.pan[id] = self.stats.pan[id].min(max);
         let title = if projects { ui.say("Projects", "Проекты") } else { ui.say("Model comparison", "Сравнение моделей") };
@@ -106,10 +106,10 @@ impl App {
         }
         let mut right = area.right();
         if !projects {
-            self.stats_button(ui, Rect::new(right - 108. * k, y, 108. * k, 28. * k), Op::Menu(Menu::Columns), ui.say("Columns ⌄", "Столбцы ⌄"));
-            right -= 114. * k;
-            self.stats_button(ui, Rect::new(right - 126. * k, y, 126. * k, 28. * k), Op::Variants, if self.stats.query.split_models { ui.say("Join variants", "Объединить") } else { ui.say("Effort + Fast", "Усилие + Fast") });
-            right -= 132. * k;
+            self.stats_button(ui, Rect::new(right - 116. * k, y, 116. * k, 30. * k), Op::Menu(Menu::Columns), ui.say("Columns", "Столбцы"));
+            right -= 122. * k;
+            self.stats_button(ui, Rect::new(right - 118. * k, y, 118. * k, 30. * k), Op::Variants, if self.stats.query.split_models { ui.say("Join variants", "Объединить") } else { ui.say("Effort + Fast", "Усилие + Fast") });
+            right -= 124. * k;
         }
         if max > 0. {
             if right < x + 62. * k {
@@ -139,7 +139,7 @@ impl App {
         let h = 32. * k;
         let bottom = y + (n + 1) as f32 * h;
         self.stats.tables[id] = Rect::new(x, y, w, bottom - y);
-        let fixed = y.max(area.y).min(bottom - h);
+        let fixed = y.max(area.y).min((bottom - 2. * h).max(y));
         for j in (1..=n).chain(std::iter::once(0)) {
             let top = if j == 0 { fixed } else { y + j as f32 * h };
             if top + h < area.y || top > area.bottom() {
@@ -181,7 +181,14 @@ impl App {
                 if ui.hovered(row) {
                     self.stats.tooltip = None;
                 }
-                if projects { ui.say("Project", "Проект") } else { ui.say("Provider / model", "Провайдер / модель") }.to_string()
+                if projects {
+                    ui.say("Project", "Проект")
+                } else if name_w < 150. * k {
+                    dimension(Dim::Model, ru)
+                } else {
+                    ui.say("Provider / model", "Провайдер / модель")
+                }
+                .to_string()
             };
             let inset = if projects && j > 0 { 26. } else { 5. } * k;
             ui.label(Rect::new(x + inset, top, (name_w - inset * 2.).max(0.), h), &label, Style::Control, p.text);
@@ -232,22 +239,27 @@ impl App {
             self.stats.tracks[id] = Rect::new(x + name_w, bottom, w - name_w, 14. * k);
             self.stats.paint_bar(ui, id + 1);
         }
-        y = bottom + 16. * k;
+        y = bottom + if max > 0. || items.len() > 7 { 16. * k } else { 0. };
         if items.len() > 7 {
             self.stats_button(ui, Rect::new(x, y, 126. * k, 26. * k), Op::More(projects), if n == items.len() { ui.say("Show less", "Свернуть") } else { ui.say("Show all", "Показать все") });
             y += 32. * k;
         }
-        y + 8. * k
+        y
     }
 
-    pub(super) fn stats_tables<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: &Report, area: Rect, mut y: f32) -> f32 {
-        let (k, p, ru) = (ui.scale, ui.palette, ui.russian);
+    pub(super) fn stats_distribution<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: &Report, area: Rect, y: f32) -> f32 {
+        let k = ui.scale;
         let (x, w) = (area.x, area.w);
-        let two = w > 740. * k;
+        let two = self.stats.area.w >= 800. * k;
         let col = if two { (w - 30. * k) / 2. } else { w };
         let a = self.distribution(ui, r, Dim::Provider, x, y, col);
-        let b = self.distribution(ui, r, Dim::Model, if two { x + col + 30. * k } else { x }, if two { y } else { a }, col);
-        y = self.stats_table(ui, r, area, a.max(b) + 6. * k, false);
+        let b = self.distribution(ui, r, Dim::Model, if two { x + col + 30. * k } else { x }, if two { y } else { a + 16. * k }, col);
+        a.max(b)
+    }
+    pub(super) fn stats_tokens<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: &Report, area: Rect, mut y: f32) -> f32 {
+        let (k, p, ru) = (ui.scale, ui.palette, ui.russian);
+        let (x, w) = (area.x, area.w);
+        let two = self.stats.area.w >= 800. * k;
         self.stats_heading(ui, Rect::new(x, y, w, 28. * k), ui.say("Tokens and cache", "Токены и кеш"));
         y += 30. * k;
         let fields = [
@@ -261,11 +273,11 @@ impl App {
         let slot = w / cols as f32;
         for (i, (label, m, v)) in fields.into_iter().enumerate() {
             let left = x + (i % cols) as f32 * slot;
-            let top = y + (i / cols) as f32 * 46. * k;
+            let top = y + (i / cols) as f32 * 53. * k;
             ui.label(Rect::new(left, top, slot, 20. * k), label, Style::Control, p.secondary);
-            ui.label(Rect::new(left, top + 20. * k, slot, 22. * k), &display(m, v, ru, false), Style::Strong, p.text);
+            Self::stats_type(ui, Rect::new(left, top + 20. * k, slot, 26. * k), &display(m, v, ru, false), true);
         }
-        y += 46. * k * fields.len().div_ceil(cols) as f32;
+        y += 53. * k * fields.len().div_ceil(cols) as f32;
         let hint = ui.say("Hit rate uses only inputs with known cache reads.", "Доля попаданий учитывает только вход с известным кешем.");
         ui.label(Rect::new(x, y, w, 22. * k), hint, Style::Control, p.secondary);
         y = self.stats_cache(ui, r, area, y + 28. * k);
@@ -275,10 +287,10 @@ impl App {
         let slot = w / cols as f32;
         for (i, m) in [Metric::Tools, Metric::Waiting, Metric::Agents, Metric::Duration].into_iter().enumerate() {
             let left = x + (i % cols) as f32 * slot;
-            let top = y + (i / cols) as f32 * 46. * k;
+            let top = y + (i / cols) as f32 * 53. * k;
             ui.label(Rect::new(left, top, slot, 20. * k), metric(m, ru), Style::Control, p.secondary);
-            ui.label(Rect::new(left, top + 20. * k, slot, 22. * k), &display(m, r.total.value(m), ru, false), Style::Strong, p.text);
+            Self::stats_type(ui, Rect::new(left, top + 20. * k, slot, 26. * k), &display(m, r.total.value(m), ru, false), true);
         }
-        self.stats_table(ui, r, area, y + 46. * k * (4 / cols) as f32 + 16. * k, true)
+        y + 53. * k * (4 / cols) as f32
     }
 }

@@ -1,7 +1,7 @@
 use super::*;
 use tables::number;
 
-pub(super) fn page_numbers(page: usize, last: usize) -> Vec<Option<usize>> {
+pub(in crate::app) fn page_numbers(page: usize, last: usize) -> Vec<Option<usize>> {
     let mut result = Vec::new();
     let first = page.saturating_sub(1).min(last.saturating_sub(3)).max(1);
     result.push(Some(0));
@@ -31,8 +31,8 @@ impl App {
         let mut left = area.x;
         ui.label(Rect::new(left, y, area.w, 28. * k), &visible, Style::Control, p.secondary);
         left += ui.measure(&visible, Style::Control) + 14. * k;
-        self.stats_button(ui, Rect::new(left, y, 66. * k, 28. * k), Op::Menu(Menu::Size), &format!("{limit}  ⌄"));
-        left += 76. * k;
+        self.stats_button(ui, Rect::new(left, y, 74. * k, 30. * k), Op::Menu(Menu::Size), &limit.to_string());
+        left += 84. * k;
         if last == 0 {
             return y + 34. * k;
         }
@@ -77,7 +77,7 @@ impl App {
     pub(super) fn stats_history<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: &Report, area: Rect, mut y: f32) -> f32 {
         let (p, k, ru) = (ui.palette, ui.scale, ui.russian);
         let (x, w) = (area.x, area.w);
-        self.stats.history_top = (y + self.stats.scroll - area.y).max(0.);
+        self.stats.history_top = (y + self.stats.scroll - area.y - 16. * k).max(0.);
         let chat = self.stats.query.history_chat;
         if let Some(id) = chat {
             self.stats_button(ui, Rect::new(x, y, 104. * k, 28. * k), Op::History(None), ui.say("‹   Chats", "‹   Чаты"));
@@ -89,7 +89,7 @@ impl App {
         y += 34. * k;
         if self.stats.loading && !self.stats.busy {
             ui.label(Rect::new(x, y, w, 28. * k), ui.say("Updating…", "Обновление…"), Style::Control, p.secondary);
-            return (y + 30. * k).max(area.bottom() + self.stats.max - self.stats.scroll - 20. * k);
+            return (y + 30. * k).max(area.bottom() + self.stats.max - self.stats.scroll - 32. * k);
         }
         if r.history_count == 0 {
             ui.label(Rect::new(x, y, w, 28. * k), ui.say("No matching turns", "Нет подходящих ходов"), Style::Control, p.secondary);
@@ -100,14 +100,16 @@ impl App {
         let header = Rect::new(x, y, w, 30. * k);
         ui.gfx.dl.rect(header, p.input);
         let row_h = if wide { 36. } else { 57. } * k;
-        let col = |start: f32, end: f32, y: f32| Rect::new(x + start * w + 6. * k, y, w * (end - start) - 12. * k, 30. * k);
+        let pad = if wide { 6. } else { 2. } * k;
+        let col = |start: f32, end: f32, y: f32| Rect::new(x + start * w + pad, y, w * (end - start) - 2. * pad, 30. * k);
         if chat.is_none() {
+            let tokens_start = if wide { 0.81 } else { 0.68 };
             ui.label(col(0., 0.4, y), dimension(Dim::Conversation, ru), Style::Control, p.secondary);
             if wide {
                 ui.label(col(0.4, 0.68, y), ui.say("Latest turn", "Последний ход"), Style::Control, p.secondary);
             }
-            number(ui, col(if wide { 0.68 } else { 0.4 }, 0.81, y), metric(Metric::Turns, ru), p.secondary);
-            number(ui, col(0.81, 1., y), metric(Metric::Tokens, ru), p.secondary);
+            number(ui, col(if wide { 0.68 } else { 0.4 }, tokens_start, y), metric(Metric::Turns, ru), p.secondary);
+            number(ui, col(tokens_start, 1., y), metric(Metric::Tokens, ru), p.secondary);
             y += 30. * k;
             for summary in &r.chats {
                 let row = Rect::new(x, y, w, row_h);
@@ -125,18 +127,20 @@ impl App {
                 ui.label(col(0., if wide { 0.4 } else { 1. }, row.y), &format!("›   {name}"), Style::Control, p.text);
                 let top = row.y + if wide { 0. } else { 24. * k };
                 ui.label(col(if wide { 0.4 } else { 0. }, if wide { 0.68 } else { 0.51 }, top), time, Style::Control, p.secondary);
-                number(ui, col(if wide { 0.68 } else { 0.51 }, 0.81, top), &summary.turns.to_string(), p.text);
-                number(ui, col(0.81, 1., top), &display(Metric::Tokens, summary.tokens.map(|n| n as f64), ru, false), p.text);
+                number(ui, col(if wide { 0.68 } else { 0.51 }, tokens_start, top), &summary.turns.to_string(), p.text);
+                number(ui, col(tokens_start, 1., top), &display(Metric::Tokens, summary.tokens.map(|n| n as f64), ru, false), p.text);
                 self.surface.put(row, action, Role::Button, &name);
                 ui.gfx.dl.rect(Rect::new(x, y - k, w, k), p.border);
             }
         } else {
-            ui.label(col(0., 0.3, y), ui.say("Turn time", "Время хода"), Style::Control, p.secondary);
+            let button_start = if wide { 0.85 } else { (1. - 88. * k / w).max(0.55) };
+            let time_end = if wide { 0.7 } else { (button_start - 76. * k / w).max(0.28) };
+            ui.label(col(0., if wide { 0.3 } else { time_end }, y), ui.say("Turn time", "Время хода"), Style::Control, p.secondary);
             if wide {
                 ui.label(col(0.3, 0.54, y), dimension(Dim::Model, ru), Style::Control, p.secondary);
                 ui.label(col(0.54, 0.7, y), dimension(Dim::Status, ru), Style::Control, p.secondary);
             }
-            number(ui, col(if wide { 0.7 } else { 0.31 }, if wide { 0.85 } else { 0.7 }, y), metric(Metric::Tokens, ru), p.secondary);
+            number(ui, col(time_end, button_start, y), metric(Metric::Tokens, ru), p.secondary);
             y += 30. * k;
             for (i, e) in r.history.iter().enumerate() {
                 let row = Rect::new(x, y, w, row_h);
@@ -152,12 +156,13 @@ impl App {
                     ui.gfx.dl.rect(row, p.hover);
                     self.stats.tooltip = Some(format!("{text}\n{}  ·  {}", e.provider.label(), e.environment));
                 }
-                ui.label(col(0., if wide { 0.3 } else { 0.45 }, row.y), e.date.get(..19).unwrap_or(&e.date), Style::Control, p.text);
+                let time = if time_end * w < 132. * k { e.date.get(11..19) } else { e.date.get(..19) }.unwrap_or(&e.date);
+                ui.label(col(0., if wide { 0.3 } else { time_end }, row.y), time, Style::Control, p.text);
                 let top = row.y + if wide { 0. } else { 24. * k };
                 ui.label(col(if wide { 0.3 } else { 0. }, if wide { 0.54 } else { 0.58 }, top), &model, Style::Control, p.secondary);
                 ui.label(col(if wide { 0.54 } else { 0.58 }, if wide { 0.7 } else { 1. }, top), &status, Style::Control, if e.status == "failed" { p.red } else { p.secondary });
                 let tokens = e.summary.usage.filter(|u| !u.partial).and_then(|u| u.token_count()).map(|n| n as f64);
-                number(ui, col(if wide { 0.7 } else { 0.45 }, if wide { 0.85 } else { 0.7 }, row.y), &display(Metric::Tokens, tokens, ru, false), p.text);
+                number(ui, col(time_end, button_start, row.y), &display(Metric::Tokens, tokens, ru, false), p.text);
                 self.surface.put(row, action, Role::Button, &text);
                 if e.activity_known {
                     self.stats_button(ui, Rect::new(area.right() - 85. * k, row.y + 2. * k, 81. * k, 28. * k), Op::Detail(i), ui.say("Metrics", "Метрики"));

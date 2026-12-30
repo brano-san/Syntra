@@ -143,7 +143,8 @@ SlashLocal:"Local workspaces","Локальные рабочие папки";
 SlashUnknownFolder:"Enter a unique workspace path on this target or use /cd to choose one","Укажите однозначный путь к папке в этой среде или выберите её через /cd";
 SlashNoFolders:"No workspaces on this target","В этой среде нет рабочих папок";
 SlashLogin:"Sign-in instructions for this target","Как войти в этой среде";
-SlashContext:"Context usage [all]","Использование контекста [all]";
+SlashContext:"Context usage","Использование контекста";
+ChatContext:"This chat’s context","Контекст этого чата";
 SlashTokens:"Context tokens","Токены контекста";
 SlashRecap:"Activity and recent messages","Состояние и последние сообщения";
 SlashYou:"You","Вы";
@@ -469,6 +470,18 @@ impl Lang {
             (2..=4, r) if !(12..=14).contains(&r) => 1,
             _ => 2,
         }
+    }
+
+    pub fn token_count(self, value: u64) -> String {
+        let digits = value.to_string();
+        let mut out = String::new();
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                out.push(if self.0 { '\u{a0}' } else { ',' });
+            }
+            out.push(c);
+        }
+        out
     }
 
     pub fn decimal(self, value: f64) -> String {

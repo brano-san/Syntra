@@ -166,7 +166,7 @@ impl Totals {
             Agents => self.agents?,
             Tools => self.tool_ms?,
             Waiting => self.wait_ms?,
-            Hit => return ratio(self.cached?, self.cache_base?),
+            Hit => return ratio(self.cached?, self.cache_base?).map(|v| v.clamp(0., 100.)),
             Errors => return ratio(self.failures, self.outcomes),
             Duration => return if self.timed == 0 { None } else { Some(self.milliseconds as f64 / self.timed as f64) },
         } as f64)

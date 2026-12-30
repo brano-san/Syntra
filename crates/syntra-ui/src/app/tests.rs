@@ -48,7 +48,7 @@ use syntra_gfx::testing::TestText;
 use syntra_gfx::shell::Placement;
 use std::path::Path;
 #[derive(Default)]
-struct Window {
+pub(super) struct Window {
     placement: Option<Placement>,
     frames: usize,
     quit: usize,

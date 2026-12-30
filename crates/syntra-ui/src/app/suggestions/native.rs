@@ -228,9 +228,15 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
             let usage = c.context_usage(models::catalogue(&app.setup, &c.meta));
             rows.push(context_row(usage, l));
             if let Some((left, percent)) = usage.and_then(ContextUsage::remaining) {
-                rows.push(Item::new(t(L::Left), Action::Disabled).value(&format!("{left} · {percent:.1}%")));
+                let percent = format!("{percent:.1}%");
+                let percent = if l.0 { percent.replace('.', ",") } else { percent };
+                rows.push(Item::new(t(L::Left), Action::Disabled).value(&format!("{} · {percent}", l.token_count(left))));
+            } else {
+                rows.push(Item::new(t(L::Refresh), Action::RefreshContext(id, c.status.connection)));
             }
-            rows.push(Item::new(t(L::SessionInfo), Action::Open(Panel::Commands(id, Listing::Status))));
+            if usage.and_then(ContextUsage::remaining).is_some() {
+                rows.push(Item::new(t(L::SessionInfo), Action::Open(Panel::Commands(id, Listing::Status))));
+            }
         }
         Report::Agents => {
             for w in c.workers.all().iter().filter(|w| w.kind == WorkerKind::Agent) {
@@ -329,8 +335,8 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
 pub(super) fn context_row(usage: Option<ContextUsage>, l: Lang) -> Item {
     let item = Item::new(l.t(L::SlashTokens), Action::Disabled);
     match usage {
-        Some(ContextUsage { used_tokens, window_tokens: Some(window) }) if window > 0 => item.value(&format!("{used_tokens} / {window}")),
-        Some(usage) => item.value(&usage.used_tokens.to_string()),
+        Some(ContextUsage { used_tokens, window_tokens: Some(window) }) if window > 0 => item.value(&format!("{} / {}", l.token_count(used_tokens), l.token_count(window))),
+        Some(usage) => item.value(&l.token_count(usage.used_tokens)),
         None => item.value(l.t(L::NoData)),
     }
 }

@@ -20,18 +20,46 @@ struct Row {
     position: Tween,
     opacity: Tween,
     line: String,
+    truncated: bool,
     last: f32,
 }
 
 impl Motion {
+    pub(super) fn truncated(&self, key: &NativeId) -> bool {
+        self.rows.iter().any(|r| r.message == *key && r.truncated)
+    }
+
     fn sync(&mut self, items: &[Arc<QueueItem>]) {
         for item in items {
             if !self.rows.iter().any(|r| r.message == item.message) {
-                self.rows.push(Row { message: item.message.clone(), position: Tween::default(), opacity: Tween::default(), line: String::new(), last: 0. });
+                self.rows.push(Row { message: item.message.clone(), position: Tween::default(), opacity: Tween::default(), line: String::new(), truncated: false, last: 0. });
             }
         }
         if self.rows.len() > 8 {
             self.rows.retain(|r| items.iter().any(|i| i.message == r.message));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Controls<'a> {
+    pressed: Option<&'a Action>,
+    focus: Option<&'a Action>,
+}
+
+impl Controls<'_> {
+    fn highlight<B: TextBackend>(&self, ui: &mut Ui<'_, B>, r: Rect, action: &Action, hot: bool) {
+        let k = ui.scale;
+        let p = ui.palette;
+        let outline = r.inset(k, 2. * k);
+        if self.pressed == Some(action) && hot {
+            ui.gfx.dl.round_rect(outline, p.pressed, 5. * k);
+            ui.gfx.dl.outline(outline, p.accent, 5. * k, k);
+        } else if hot || self.focus == Some(action) {
+            ui.gfx.dl.round_rect(outline, p.selected, 5. * k);
+        }
+        if self.focus == Some(action) {
+            ui.gfx.dl.outline(outline, p.focus, 5. * k, k);
         }
     }
 }
@@ -99,7 +127,7 @@ fn editor<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Cha
     bounds.y
 }
 
-fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Chat, enabled: bool, r: Rect) {
+fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Chat, enabled: bool, r: Rect, controls: Controls<'_>) {
     let q = &c.outbox;
     let count = q.state.items.len();
     let (p, k, l) = (ui.palette, ui.scale, Lang(ui.russian));
@@ -112,6 +140,9 @@ fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Ch
         end -= w;
         let b = Rect::new(end, r.y, w, r.h);
         let action = if q.state.busy { Action::Disabled } else { Action::QueueUndo(id, item.message.clone()) };
+        if !q.state.busy {
+            controls.highlight(ui, b, &action, ui.hovered(b));
+        }
         surface.button(ui, b, action, name, short);
     }
     if count == 0 {
@@ -182,13 +213,15 @@ struct Item<'a> {
     index: usize,
     busy: bool,
     hot: bool,
+    controls: Controls<'a>,
+    truncated: &'a mut bool,
     steer: Option<&'a (ConnectionId, NativeId)>,
     text: &'a str,
     flight: Option<&'a crate::transcript::Flight>,
 }
 
 fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data: Item<'_>) -> Option<usize> {
-    let Item { id, item, index, busy, hot, steer, text, flight } = data;
+    let Item { id, item, index, busy, hot, steer, text, flight, controls, truncated } = data;
     let (p, k, l) = (ui.palette, ui.scale, Lang(ui.russian));
     let key = item.message.clone();
     let name = format!("{} · {text}", index + 1);
@@ -230,9 +263,13 @@ fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data:
         paint::center(ui, Rect::new(grip.right(), r.y, index_w, r.h), &(index + 1).to_string(), Style::Caption, p.secondary);
     }
     let label = Rect::new(grip.right() + k + index_w, r.y, (right - grip.right() - index_w - 3. * k).max(0.), r.h);
+    *truncated = item.draft.text != text || ui.measure(text, Style::Control) > label.w;
     if !busy {
         let area = Rect::new(grip.right(), r.y, (edit.right() - grip.right()).max(0.), r.h);
-        if let Some(node) = surface.put(area, Action::Queue(id, key.clone(), QueueAction::Edit), Role::Button, &format!("{} · {name}", l.t(L::QueueEdit))) {
+        let edit_action = Action::Queue(id, key.clone(), QueueAction::Edit);
+        let editing = ui.hovered(area) && !files.is_some_and(|rect| ui.hovered(rect)) && !now.is_some_and(|rect| ui.hovered(rect));
+        controls.highlight(ui, edit, &edit_action, editing);
+        if let Some(node) = surface.put(area, edit_action, Role::Button, &format!("{} · {name}", l.t(L::QueueEdit))) {
             node.show_help = true;
             node.help = Some(ui.say("Edit · Alt+↑/↓ to move · Delete to remove", "Изменить · Alt+↑/↓ — переместить · Delete — удалить").into());
         }
@@ -241,7 +278,12 @@ fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data:
         }
         if let (Some(b), Some((conn, turn))) = (now, steer) {
             let help = ui.say("Send now · Steer the active turn without stopping it", "Отправить сейчас · Уточнить текущий ход без остановки");
-            control(ui, surface, b, Action::Queue(id, key.clone(), QueueAction::Steer(*conn, turn.clone())), help);
+            let action = Action::Queue(id, key.clone(), QueueAction::Steer(*conn, turn.clone()));
+            controls.highlight(ui, b, &action, ui.hovered(b));
+            if let Some(node) = surface.put(b, action, Role::Button, help) {
+                node.show_help = true;
+                node.help = Some(help.into());
+            }
             let xy = |(dx, dy): (f32, f32)| (b.x + b.w / 2. + dx * k, y + dy * k);
             ui.gfx.dl.polyline(&[(-5., 5.), (5., -5.)].map(xy), 1.7 * k, p.blue);
             ui.gfx.dl.polyline(&[(-4., -5.), (5., -5.), (5., 4.)].map(xy), 1.7 * k, p.blue);
@@ -249,7 +291,12 @@ fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data:
         let x = edit.x + edit.w / 2.;
         ui.gfx.dl.polyline(&[(-5.5, 5.5), (-4.5, 2.), (3.5, -6.), (6., -3.5), (-2., 4.5), (-5.5, 5.5)].map(|(dx, dy)| (x + dx * k, y + dy * k)), 1.3 * k, ink);
         let help = l.t(L::QueueRemove);
-        control(ui, surface, remove, Action::Queue(id, key, QueueAction::Remove), &format!("{help} · {name}"));
+        let action = Action::Queue(id, key, QueueAction::Remove);
+        controls.highlight(ui, remove, &action, ui.hovered(remove));
+        if let Some(node) = surface.put(remove, action, Role::Button, &format!("{help} · {name}")) {
+            node.show_help = true;
+            node.help = Some(help.into());
+        }
         let x = remove.x + remove.w / 2.;
         for dy in [-4.5, 4.5] {
             ui.gfx.dl.polyline(&[(x - 4.5 * k, y - dy * k), (x + 4.5 * k, y + dy * k)], 1.5 * k, if ui.hovered(remove) { p.red } else { ink });
@@ -257,7 +304,7 @@ fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data:
     }
     if label.w > 1. {
         let first = ui.gfx.dl.instances.len();
-        let ellipsis = ui.measure(text, Style::Control) > label.w;
+        let ellipsis = *truncated && ui.measure(text, Style::Control) > label.w;
         if ellipsis {
             let width = ui.measure("…", Style::Control);
             let len = ui.gfx.hit(text, ui.style(Style::Control), (label.w - width).max(0.)).min(text.len());
@@ -269,10 +316,9 @@ fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data:
         } else {
             ui.label(label, text, Style::Control, p.text);
         }
-        if let Some((f, source)) = flight.and_then(|f| Some((f, f.source?))) {
-            let t = f.progress(ui.now);
-            ui.animate();
-            ui.gfx.dl.shift(first, ((source.x - label.x) * (1. - t)).round(), ((source.y - label.y) * (1. - t)).round());
+        if let Some(f) = flight {
+            let text_area = Rect::new(label.x, label.y + (label.h - ui.line_height(Style::Control)) * 0.5, label.w, label.h);
+            f.show(ui, first..ui.gfx.dl.instances.len(), text_area);
             return Some(first);
         }
     }
@@ -284,7 +330,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
     let id = c.meta.id;
     let q = &mut c.outbox;
     let count = q.state.items.len();
-    if let Some((_, _, until)) = &q.removed {
+    if let Some((_, _, until, _)) = &q.removed {
         if *until <= ui.now {
             q.removed = None
         } else {
@@ -300,6 +346,13 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
     let previous = q.visible;
     let reserve = if c.editor.expanded { 24. } else { 94. } * k;
     q.visible = if q.collapsed { 0 } else { (((r.h - header - reserve) / h).round() as usize).clamp(1, 3).min(count) };
+    let previous_offset = q.offset;
+    if let Some(position) = q.reveal.as_ref().and_then(|key| q.state.items.iter().position(|i| &i.message == key)) {
+        if q.visible > 0 {
+            q.offset = q.offset.min(position).max((position + 1).saturating_sub(q.visible));
+        }
+        q.reveal = None;
+    }
     q.offset = q.offset.min(count.saturating_sub(q.visible.max(1)));
     let dragging = match ctx.capture {
         Some(Capture::Queue(s, key)) if *s == id => Some(key),
@@ -322,7 +375,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
         q.drag_scroll = None
     }
     let target = if shown { header + q.visible as f32 * h + 24. * k } else { 0. };
-    let animate = q.motion.initialized;
+    let animate = q.motion.initialized && !c.streams.get(&Scope::Foreground).is_some_and(|s| s.view.flights.iter().any(|f| f.queued));
     let height = q.motion.height.step(ui, target, 160, animate);
     q.motion.initialized = true;
     if !shown && height == 0. {
@@ -344,8 +397,15 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
     let before = surface.clip;
     let visible = Rect::new(r.x, y, r.w, (r.bottom() - y).max(0.));
     surface.clip(Some(before.map_or(visible, |clip| overlap(clip, visible))));
+    let controls = Controls {
+        pressed: match ctx.capture {
+            Some(Capture::QueueButton(action)) => Some(action),
+            _ => None,
+        },
+        focus: ctx.focus,
+    };
     if shown {
-        heading_row(ui, surface, c, ctx.enabled, Rect::new(r.x, y, r.w, header))
+        heading_row(ui, surface, c, ctx.enabled, Rect::new(r.x, y, r.w, header), controls)
     }
     let q = &mut c.outbox;
     let drop = ui.pointer.and_then(|(x, y)| q.drop_index(x, y)).filter(|_| dragging.is_some());
@@ -357,7 +417,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
         if let Some(i) = pos {
             track.last = i as f32;
         }
-        let at = track.position.step(ui, track.last, 160, opacity > 0. && pos.is_some() && previous > 0);
+        let at = track.position.step(ui, track.last, 160, opacity > 0. && pos.is_some() && previous > 0 && previous_offset == q.offset);
         let sy = q.area.y + at * h;
         let first = ui.gfx.dl.instances.len();
         if let Some(i) = pos {
@@ -370,7 +430,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
                 ui.gfx.dl.round_rect(bounds.inset(k, k), p.drop, 6. * k)
             }
             let flight = c.streams.get(&Scope::Foreground).and_then(|s| s.view.flights.iter().find(|f| f.queued && f.message == item.message));
-            let flying = row(ui, surface, bounds, Item { flight, id, item, index: q.offset + i, busy: q.state.busy, hot, steer: ctx.steer.as_ref(), text: &track.line });
+            let flying = row(ui, surface, bounds, Item { controls, truncated: &mut track.truncated, flight, id, item, index: q.offset + i, busy: q.state.busy, hot, steer: ctx.steer.as_ref(), text: &track.line });
             if let Some(first) = flying {
                 if let Some(s) = c.streams.get_mut(&Scope::Foreground) {
                     s.view.airborne.extend(ui.gfx.dl.instances.drain(first..));

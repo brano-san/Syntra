@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 pub const MAGIC: [u8; 4] = *b"SYNT";
 pub const OLDEST_VERSION: u16 = 1;
-pub const NEWEST_VERSION: u16 = 9;
+pub const NEWEST_VERSION: u16 = 10;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const STDOUT_WINDOW: u32 = 960 << 10;
@@ -102,6 +102,8 @@ pub enum Request {
     Maintenance { launch: Launch, provider: syntra_core::event::ProviderKind, install: Option<Box<syntra_core::maintenance::Ticket>> },
     ProcessUsage,
     Install { provider: syntra_core::event::ProviderKind, installer: syntra_core::maintenance::Installer },
+    InspectInstall(syntra_core::event::ProviderKind),
+    ReviewedInstall { provider: syntra_core::event::ProviderKind, installer: syntra_core::maintenance::Installer, preview: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -120,6 +122,9 @@ pub enum Reply {
     ImageBytes { bytes: Payload, stamp: ImageStamp },
     Maintenance(Box<syntra_core::maintenance::Report>),
     ProcessUsage(crate::usage::Snapshot),
+    Inventory(syntra_core::maintenance::Inventory),
+    InstallFailed(syntra_core::maintenance::InstallError),
+    InstallProgress(syntra_core::maintenance::InstallProgress),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

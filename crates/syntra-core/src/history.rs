@@ -15,6 +15,7 @@ pub struct Preview {
     pub model: Option<String>,
     pub date: Option<String>,
     pub at_ms: i64,
+    pub last_activity_ms: i64,
     pub count: Option<u32>,
     pub size: u64,
     pub damaged: bool,
@@ -30,12 +31,14 @@ pub struct Lineage {
     pub outcome: Option<crate::event::WorkerStatus>,
 }
 
-pub const PAGE: usize = 8;
+pub const PAGE: usize = 20;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listing {
     pub rows: Vec<Arc<Preview>>,
     pub unreadable: u32,
+    pub unavailable: u32,
+    pub oversized: u32,
     pub truncated: bool,
 }
 

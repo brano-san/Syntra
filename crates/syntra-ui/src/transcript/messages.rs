@@ -98,8 +98,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let available = (self.w - x - tools).max(0.);
             let muted = self.ui.palette.secondary;
             let arrow = if summary.is_some() { self.px(18.) } else { 0. };
-            let text = [line, label].into_iter().find(|line| self.ui.measure(line, TextRole::Caption) + arrow + 2. <= available).unwrap_or(time);
-            let width = (self.ui.measure(&text, TextRole::Caption) + 2. + arrow).ceil().min(available);
+            let text = [line, label].into_iter().find(|line| self.ui.change_width(line, TextRole::Caption) + arrow + 2. <= available).unwrap_or(time);
+            let width = (self.ui.change_width(&text, TextRole::Caption) + 2. + arrow).ceil().min(available);
             let area = Rect::new(x, self.y, width, h);
             if summary.is_some() {
                 self.item(area, Draw::TurnSummary(text, self.interact.turn_details == Some(self.block.id)), Some(Action::TurnDetails(self.block.id)));
@@ -145,10 +145,11 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         if stats.commands > 0 {
             lines.push(format!("{} {} · {} {} · {} {}", self.say("Commands", "Команд"), stats.commands, self.say("Succeeded", "Успешно"), stats.succeeded, self.say("Errors", "Ошибок"), stats.failed));
         }
+        let mut changes = None;
         if let Some(n) = stats.files {
-            let mut text = format!("{} {n}", self.say("Modified files", "Изменено файлов"));
+            let text = format!("{} {n}", self.say("Modified files", "Изменено файлов"));
             if stats.added > 0 || stats.removed > 0 {
-                let _ = write!(text, " · +{} −{} ({})", stats.added, stats.removed, self.say("sum of edits", "сумма правок"));
+                changes = Some((lines.len(), format!("+{} −{}", stats.added, stats.removed), self.say("sum of edits", "сумма правок")));
             }
             lines.push(text);
         }
@@ -165,8 +166,23 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         }
         let pad = self.px(12.);
         let y = self.y;
-        for text in lines {
-            self.descriptive_text(&text, TextRole::Caption, self.ui.palette.secondary, pad, (self.w - pad).max(1.));
+        let w = (self.w - pad).max(1.);
+        for (index, text) in lines.into_iter().enumerate() {
+            let Some((_, pair, note)) = changes.as_ref().filter(|(at, ..)| *at == index) else {
+                self.descriptive_text(&text, TextRole::Caption, self.ui.palette.secondary, pad, w);
+                continue;
+            };
+            let full = format!("{text} · {pair} ({note})");
+            let h = self.ui.line_height(TextRole::Caption).max(self.ui.line_height(TextRole::Code));
+            let wrap = self.ui.change_width(&full, TextRole::Caption) > w;
+            if wrap {
+                self.descriptive_text(&text, TextRole::Caption, self.ui.palette.secondary, pad, w);
+            }
+            self.item(Rect::new(pad, self.y, w, h), Draw::ChangeSummary(if wrap { pair.clone() } else { full }), None);
+            self.y += h;
+            if wrap {
+                self.descriptive_text(&format!("({note})"), TextRole::Caption, self.ui.palette.secondary, pad, w);
+            }
         }
         self.item(Rect::new(0., y, self.px(1.), self.y - y), Draw::Fill(self.ui.palette.border, 0.), None);
     }

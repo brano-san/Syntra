@@ -103,7 +103,20 @@ impl Format {
         };
         Parser {
             format: self,
-            preview: Preview { lineage: Default::default(), provider, file, title: String::new(), date: None, at_ms: 0, count: Some(0), model: None, size, damaged: false, source: HistorySource { session: "".into(), directory: String::new(), profile, agent: None } },
+            preview: Preview {
+                lineage: Default::default(),
+                provider,
+                file,
+                title: String::new(),
+                date: None,
+                at_ms: 0,
+                last_activity_ms: 0,
+                count: Some(0),
+                model: None,
+                size,
+                damaged: false,
+                source: HistorySource { session: "".into(), directory: String::new(), profile, agent: None },
+            },
             records: Vec::new(),
             seen: HashSet::new(),
             lines: 0,
@@ -229,6 +242,24 @@ pub struct Parser {
 }
 
 impl Parser {
+    fn activity(&mut self, raw: &Value) -> i64 {
+        let at = match self.format {
+            Format::Kimi => raw["time"].as_i64().filter(|n| (1..=253402300799999).contains(n)),
+            Format::Codex => field(raw, "timestamp").or_else(|| field(&raw["payload"], "timestamp")).and_then(timestamp),
+            _ => field(raw, "timestamp").and_then(timestamp),
+        }
+        .unwrap_or_default();
+        self.preview.last_activity_ms = self.preview.last_activity_ms.max(at);
+        at
+    }
+
+    pub fn observe_tail(&mut self, line: &[u8]) -> bool {
+        if line.len() > LINE_LIMIT {
+            return false;
+        }
+        serde_json::from_slice::<Value>(line).is_ok_and(|raw| self.activity(&raw) > 0)
+    }
+
     pub fn line(&mut self, line: &[u8]) -> Result<(), Issue> {
         self.lines += 1;
         if line.len() > LINE_LIMIT || self.lines > 1_000_000 || self.seen.len() > MAX_RECORDS {
@@ -241,6 +272,7 @@ impl Parser {
             self.warnings += 1;
             return Ok(());
         };
+        let at = self.activity(&raw);
         let kind = field(&raw, "type").unwrap_or_default();
         if self.preview.provider.is_acp() {
             return self.agent_line(kind, &raw);
@@ -284,15 +316,10 @@ impl Parser {
                     field(v, "agent_name").or_else(|| field(v, "agentName")).or_else(|| field(&v["source"]["subagent"]["thread_spawn"], "agent_nickname")).or_else(|| field(v, "agent_role")).or_else(|| field(v, "agentId")).and_then(|s| redaction::title(&visible(s)));
             }
         }
-        if let Some(date) = field(&raw, "timestamp").or_else(|| field(v, "timestamp")) {
-            if let Some(at) = timestamp(date) {
-                if self.preview.at_ms == 0 {
-                    self.preview.at_ms = at;
-                    self.preview.date = date.get(..10).map(str::to_owned);
-                }
-            }
+        if self.preview.at_ms == 0 && at != 0 {
+            self.preview.at_ms = at;
+            self.preview.date = field(&raw, "timestamp").or_else(|| field(v, "timestamp")).and_then(|date| date.get(..10)).map(str::to_owned);
         }
-        let at = field(&raw, "timestamp").or_else(|| field(v, "timestamp")).and_then(timestamp).unwrap_or_default();
         if let Some(title) = field(v, "customTitle").or_else(|| field(v, "thread_name")).or_else(|| (!codex).then(|| field(v, "summary")).flatten()).and_then(|s| redaction::title(&visible(s))) {
             self.preview.title = title;
         }
@@ -569,16 +596,7 @@ impl Parser {
             self.finish_agent()?;
         }
         self.preview.damaged = self.warnings > 0;
-        if self.preview.title.is_empty() {
-            self.preview.title = self
-                .records
-                .iter()
-                .find_map(|(_, r)| match r {
-                    Record::Assistant { text, .. } => redaction::title(text),
-                    _ => None,
-                })
-                .unwrap_or_else(|| format!("{} · {}", self.preview.provider.label(), self.preview.source.session.as_str().chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<String>()));
-        }
+        self.preview.last_activity_ms = self.preview.last_activity_ms.max(self.preview.at_ms);
         Ok(())
     }
 

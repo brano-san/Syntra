@@ -20,8 +20,8 @@ fn browse(s: &mut Stage) {
     s.press(point, MouseButton::Right);
     s.release(point, MouseButton::Right);
     s.click(Role::MenuItem, "Import conversations");
-    s.click(Role::MenuItem, "Codex");
-    s.wait_text("Conversations · 3 / 3");
+    s.import_provider("Codex");
+    s.wait_text("3 available");
 }
 
 #[test]
@@ -63,12 +63,12 @@ fn grouped_codex_import_is_read_only_recoverable_and_idempotent_after_restart() 
     }
     let mut s = shop.start(false, 1600, 1200, 1.);
     browse(&mut s);
-    s.wait_text("Agents 1");
-    s.wait_text("Fork of");
-    assert!(!has(&s.tree(), Role::MenuItem, "Private worker prompt"));
-    s.click(Role::MenuItem, "Select filtered");
+    s.wait_text("1 agent");
+    s.wait_text("Fork");
+    assert!(!has(&s.tree(), Role::ListItem, "Private worker prompt"));
+    s.click(Role::Button, "Select all matching");
     s.shot("history-lineage");
-    s.click(Role::MenuItem, "Import selected");
+    s.click(Role::Button, "Import selected");
     s.wait_text("3 imported");
     s.key(Key::Escape, Mods::NONE);
     s = s.restart(false, 1.);
@@ -104,11 +104,12 @@ fn grouped_codex_import_is_read_only_recoverable_and_idempotent_after_restart() 
     s.wait_text("Keep local changes");
     browse(&mut s);
     s.text("Review password");
-    s.click(Role::MenuItem, "Select filtered");
-    s.click(Role::MenuItem, "Import selected");
-    s.wait_text("1 duplicates");
-    s.click(Role::MenuItem, "Recover a separate copy");
-    s.click(Role::MenuItem, "Import selected");
+    s.click(Role::Button, "Select all matching");
+    s.click(Role::Button, "Import selected");
+    s.wait_text("1 already present");
+    s.click(Role::ListItem, "Review password");
+    s.click(Role::Button, "Recover a separate copy");
+    s.click(Role::Button, "Import selected");
     s.wait_text("1 imported");
     s.key(Key::Escape, Mods::NONE);
     s.close();

@@ -91,6 +91,8 @@ enum Control {
     Usage(i64),
     Remote(u64),
     Interrupt(NativeId),
+    Probe,
+    Context,
     Stop(WorkerRun),
 }
 
@@ -119,6 +121,7 @@ pub struct ClaudeAdapter {
     applied: ProviderSettings,
     default_efforts: HashMap<String, String>,
     mode_unconfirmed: bool,
+    mode_deadline: Option<(std::time::Instant, String)>,
     initialized: bool,
     started: bool,
     prompt_suggestions: bool,
@@ -142,6 +145,8 @@ pub struct ClaudeAdapter {
     sent: Option<NativeId>,
     live_input: Option<(NativeId, NativeId)>,
     input_deadline: Option<std::time::Instant>,
+    context_deadline: Option<(std::time::Instant, bool)>,
+    result_deadline: Option<std::time::Instant>,
     commands: Vec<String>,
     slash_result: bool,
     slash_messages: VecDeque<NativeId>,
@@ -190,6 +195,7 @@ impl ClaudeAdapter {
             applied,
             default_efforts: HashMap::new(),
             mode_unconfirmed: false,
+            mode_deadline: None,
             initialized: false,
             started: false,
             prompt_suggestions: false,
@@ -213,6 +219,8 @@ impl ClaudeAdapter {
             sent: None,
             live_input: None,
             input_deadline: None,
+            context_deadline: None,
+            result_deadline: None,
             commands: Vec::new(),
             slash_result: false,
             slash_messages: VecDeque::new(),
@@ -314,6 +322,7 @@ impl ClaudeAdapter {
                 Some(phrase!("Claude Code does not support read-only mode for this request. The message was not sent.", "Claude Code не поддерживает режим только для чтения для этого запроса. Сообщение не отправлено.")),
             );
         } else {
+            self.discard_context();
             self.suggestion_turn = None;
             self.pending = Some(pending);
             self.advance(out);
@@ -616,7 +625,9 @@ impl Adapter for ClaudeAdapter {
                     self.reject(out, None, RejectReason::Busy, None)
                 } else {
                     self.suggestion_turn = None;
+                    self.discard_context();
                     self.compacting = true;
+                    self.emit(out, AgentEvent::Compacting(true));
                     out.write_slash(session, None, "compact", user_line("/compact"))
                 }
             }
@@ -661,11 +672,66 @@ impl Adapter for ClaudeAdapter {
         self.disconnect(out, stderr_tail, DisconnectReason::ProcessExited, detail)
     }
 
+    fn refresh_context(&mut self, session: SessionId, out: &mut Outbox) -> bool {
+        if self.session != session || self.asks_only || self.closed || !self.initialized || self.signed_out || self.busy() {
+            return false;
+        }
+        if self.context_deadline.is_none() {
+            self.read_context(false, out);
+        }
+        true
+    }
+
+    fn probe_turn(&mut self, session: SessionId, turn: &NativeId, out: &mut Outbox) {
+        if self.session == session && self.turn(&Scope::Foreground) == Some(turn) && !self.closed {
+            if self.parent.paused {
+                self.end(&Scope::Foreground, TurnOutcome::Completed, out);
+            } else if !self.requests.values().any(|r| matches!(r, Control::Probe)) {
+                self.control(out, Control::Probe, json!({"subtype":"get_status"}));
+            }
+        }
+    }
+
+    fn retry_interrupt(&mut self, session: SessionId, turn: &NativeId) {
+        if self.session == session && self.interrupt.as_ref() == Some(turn) {
+            self.interrupt = None;
+            self.requests.retain(|_, r| !matches!(r, Control::Interrupt(_) | Control::Probe));
+        }
+    }
+
     fn response_deadline(&self) -> Option<std::time::Instant> {
-        self.input_deadline
+        self.input_deadline.into_iter().chain(self.mode_deadline.as_ref().map(|(at, _)| *at)).chain(self.result_deadline).chain(self.context_deadline.map(|(at, _)| at)).min()
     }
 
     fn expire_response(&mut self, now: std::time::Instant, out: &mut Outbox) {
+        if self.mode_deadline.as_ref().is_some_and(|(at, _)| now >= *at) {
+            let control = self.mode_deadline.take().and_then(|(_, id)| self.requests.remove(&id));
+            match control {
+                Some(Control::LiveMode(_, request)) => {
+                    self.mode_unconfirmed = true;
+                    self.emit(out, AgentEvent::CommandResult { request, rows: None });
+                }
+                Some(Control::Mode(_)) => {
+                    self.mode_unconfirmed = true;
+                    if let Some(p) = self.pending.take() {
+                        self.reject(out, Some(p.key), RejectReason::Unconfirmed, Some(phrase!("Claude Code did not confirm the permission mode. The message was not sent.", "Claude Code не подтвердил режим разрешений. Сообщение не отправлено.")));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.result_deadline.is_some_and(|at| now >= at) {
+            self.result_deadline = None;
+            if self.parent.paused {
+                self.end(&Scope::Foreground, TurnOutcome::Completed, out);
+            }
+        }
+        if let Some((_, retry)) = self.context_deadline.filter(|(at, _)| now >= *at) {
+            self.discard_context();
+            if !retry && !self.busy() && !self.closed && !self.signed_out {
+                self.read_context(true, out);
+            }
+        }
         if self.input_deadline.is_some_and(|end| now >= end) {
             self.input_deadline = None;
             if let Some((message, _)) = self.live_input.take() {

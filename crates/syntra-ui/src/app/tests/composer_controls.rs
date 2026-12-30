@@ -190,15 +190,16 @@ fn footer_waits_for_spare_room_before_restoring_labels() {
     let mut gfx = Gfx::new(TestText, 1024);
     let mut layout = |width| {
         a.frame(&mut gfx, info(width, 720.));
-        a.chats[&id].footer_mode
+        (a.chats[&id].footer_mode, button(&a, &Action::Field(Field::Composer(id))).w)
     };
-    let full = layout(800.);
-    let threshold = (225..800).rev().find(|width| layout(*width as f32) != full).unwrap() as f32;
-    let compact = layout(threshold);
+    let full = layout(800.).0;
+    let threshold = (225..800).rev().find(|width| layout(*width as f32).0 != full).unwrap() as f32;
+    let (compact, available) = layout(threshold);
     for dx in [1., 0., 1., 0., 1.] {
-        assert_eq!(layout(threshold + dx), compact);
+        assert_eq!(layout(threshold + dx).0, compact);
     }
-    assert_eq!(layout(threshold + 9.), full);
+    let restored = (1..20).map(|growth| layout(threshold + growth as f32)).find(|(_, width)| *width >= available + 7.).unwrap();
+    assert_eq!(restored.0, full);
 }
 
 #[test]
@@ -699,4 +700,67 @@ fn slash_suggestions_follow_deletion_and_caret_without_refocusing() {
     assert!(a.suggestions.is_none());
     key(&mut a, &mut cx, Key::End, Mods::CTRL);
     assert!(a.suggestions.is_some());
+}
+
+#[test]
+fn waiting_dots_stagger_inside_a_stable_disabled_button_and_settle() {
+    let mut a = scene(0);
+    let id = a.current().unwrap();
+    a.chats.get_mut(&id).unwrap().attaching = 1;
+    let mut gfx = Gfx::new(TestText, 1024);
+    let start = Instant::now();
+    let mut bounds = None;
+    for ms in [0, 180, 300, 420, 600, 960, 1140] {
+        a.settings.reduce_motion = ms == 1140;
+        a.frame(&mut gfx, FrameInfo { now: start + Duration::from_millis(ms), ..info(720., 720.) });
+        let name = a.lang().t(L::Attaching);
+        let mut nodes = a.surface.tree.nodes.iter().filter(|n| n.role == Role::Button && n.name == name);
+        let r = nodes.next().unwrap().bounds;
+        assert!(nodes.next().is_none());
+        assert_eq!(r, *bounds.get_or_insert(r));
+        let dots = gfx.dl.instances.iter().filter(|i| i.rect[2] == 3. && i.rect[3] == 3. && r.contains(i.rect[0], i.rect[1])).collect::<Vec<_>>();
+        assert_eq!(dots.len(), 3);
+        for (i, dot) in dots.iter().enumerate() {
+            let rise = r.y + r.h * 0.5 - dot.rect[1] - 1.5;
+            if ms == 180 + i as u64 * 120 {
+                assert_eq!(rise, 3.);
+            } else if ms >= 600 || ms == 0 {
+                assert_eq!(rise, 0.);
+            }
+            assert!((0. ..=3.).contains(&rise));
+        }
+    }
+    a.settings.reduce_motion = false;
+    frame(&mut a, 720.);
+    assert!(a.chats[&id].wait_since.is_some());
+    a.chats.get_mut(&id).unwrap().attaching = 0;
+    frame(&mut a, 720.);
+    assert!(a.chats[&id].wait_since.is_none());
+}
+
+#[test]
+fn wrapped_and_scrolled_cyrillic_paste_keeps_symmetric_insets() {
+    for width in [320., 460., 1280.] {
+        let mut a = scene(1);
+        let id = a.current().unwrap();
+        a.settings.reduce_motion = true;
+        a.settings.sidebar_open = false;
+        let editor = &mut a.chats.get_mut(&id).unwrap().editor;
+        editor.insert(&"Привет".repeat(900), false);
+        editor.select_all();
+        for expanded in [false, true] {
+            let editor = &mut a.chats.get_mut(&id).unwrap().editor;
+            if expanded {
+                editor.toggle_expansion();
+            }
+            editor.scroll(-72.);
+            frame(&mut a, width);
+            let area = button(&a, &Action::Field(Field::Composer(id)));
+            let view = a.chats[&id].editor.viewport;
+            assert_eq!(view.x - area.x, 14.);
+            assert_eq!(area.right() - view.right(), 14.);
+            assert!(view.bottom() <= button(&a, &Action::Attach(id)).y);
+            assert!(a.chats[&id].editor.can_scroll(72.) || a.chats[&id].editor.can_scroll(-72.));
+        }
+    }
 }

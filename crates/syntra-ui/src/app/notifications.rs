@@ -191,7 +191,7 @@ impl App {
         if self.gallery.visible() {
             self.close_gallery(cx);
         }
-        if self.popup.as_ref().is_some_and(|p| p.confirmation() || matches!(p.kind, Panel::Import | Panel::Confirm(..)) || p.editable() && !p.editor.draft.text.is_empty()) {
+        if self.popup.as_ref().is_some_and(|p| p.confirmation() || matches!(p.kind, Panel::Confirm(..)) || p.editable() && !p.editor.draft.text.is_empty()) {
             self.desktop.deferred = Some(dest);
             self.error(if self.lang().0 { "Переход к чату после закрытия диалога." } else { "The chat will open when this dialog closes." });
             return;

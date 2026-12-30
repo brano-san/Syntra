@@ -24,9 +24,9 @@ pub(super) fn reply(request: Request, fixture: Option<&Result<Vec<u8>>>, growing
             let name = if folder { "-project" } else { FILE };
             Reply::Entries { entries: vec![DirEntry { name: name.into(), directory: folder, size: content.len() as u64 }], truncated: false }
         }
-        Request::Read { path, offset, .. } if path == file => {
+        Request::Read { path, offset, limit } if path == file => {
             let start = offset as usize;
-            Reply::Bytes { bytes: Payload(content[start..(start + 57).min(content.len())].to_vec()), total: content.len() as u64 + u64::from(growing) }
+            Reply::Bytes { bytes: Payload(content[start..(start + 57.min(limit as usize)).min(content.len())].to_vec()), total: content.len() as u64 + u64::from(growing) }
         }
         other => panic!("unexpected history access: {other:?}"),
     })
@@ -281,4 +281,29 @@ fn failed_storage_operations_retain_the_action_and_safe_reason_in_both_languages
         let local = pick(message, russian);
         assert!(local.contains(action) && local.contains(reason), "{local}");
     }
+}
+
+#[test]
+fn import_last_activity_reads_only_metadata_from_the_tail_of_a_partial_preview() {
+    let (_, log) = engine();
+    let wsl = Target::wsl("fixture-history", "Test", "mock");
+    let roots = import::Roots::new(TargetPath { target: wsl, path: "/home/mock".into() }, ProviderKind::Claude).unwrap();
+    let mut bytes = CLAUDE.to_vec();
+    bytes.extend_from_slice(b"\n");
+    bytes.extend(std::iter::repeat_n(b' ', 600_000));
+    bytes.extend_from_slice(
+        br#"
+{"type":"assistant","sessionId":"12345678-1000-4000-8000-000000000001","uuid":"last","timestamp":"2026-01-03T10:00:00.123Z","message":{"role":"assistant","content":"Tail answer"}}
+"#,
+    );
+    *log.history_file.lock().unwrap() = Some(Ok(bytes));
+    let cancel = Cancellation::default();
+    let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+    let row = &listing.rows[0];
+    assert_eq!(row.count, None);
+    assert_eq!(row.at_ms, 1767261600123);
+    assert_eq!(row.last_activity_ms, 1767434400123);
+    let (archive, _) = roots.load(log.as_ref(), &cancel, row).unwrap();
+    assert_eq!(archive.preview.at_ms, row.at_ms);
+    assert_eq!(archive.preview.last_activity_ms, row.last_activity_ms);
 }

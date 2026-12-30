@@ -19,9 +19,18 @@ fn install_fixture() -> std::io::Result<()> {
     if !env::args().skip(1).eq(command) || !root.file_name().is_some_and(|name| name.to_string_lossy().starts_with("syntra-stage-")) || executable.canonicalize()? != root.join("Microsoft/WindowsApps/winget.exe").canonicalize()? {
         return Err(io::Error::other("expected an isolated installation test"));
     }
+    eprintln!("Downloading package fixture-private-value");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    while root.join("wait-for-download-status").try_exists()? {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::other("installation fixture status not observed"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
     let links = root.join("Microsoft/WinGet/Links");
     fs::create_dir_all(&links)?;
     let mut output = fs::File::create_new(links.join("claude.exe"))?;
     io::copy(&mut fs::File::open(executable)?, &mut output)?;
+    println!("Successfully installed");
     Ok(())
 }

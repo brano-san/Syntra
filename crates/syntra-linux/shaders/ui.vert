@@ -21,9 +21,10 @@ void main() {
     localPos = corner * rect.zw;
     vec2 p = rect.xy + localPos;
     gl_Position = vec4(p / viewport * vec2(2., -2.) + vec2(-1., 1.), 0., 1.);
-    uv = mix(texBounds.xy, texBounds.zw, corner);
+    uv = mix(texBounds.xy, texBounds.zw, mode == 8u ? corner.xx : corner);
+    if (mode == 9u) uv = texBounds.xy;
     color = vec4(tint.rgb * tint.a, tint.a);
-    extent = rect.zw;
+    extent = mode == 9u ? texBounds.zw : rect.zw;
     clipRect = clipBounds;
     params = shape;
     kind = mode;

@@ -9,6 +9,7 @@ pub(super) struct Registry {
     operations: HashMap<Arc<str>, NativeId>,
     recent: VecDeque<(Arc<str>, NativeId)>,
     current: HashMap<NativeId, String>,
+    children: HashMap<NativeId, u32>,
     previous: VecDeque<(NativeId, String)>,
     notified: HashMap<NativeId, u32>,
     foreground: HashSet<NativeId>,
@@ -17,7 +18,21 @@ pub(super) struct Registry {
 
 impl Registry {
     pub fn running_agents(&self) -> bool {
-        self.rows.running(WorkerKind::Agent).any(|w| w.parent.is_none())
+        self.rows.running(WorkerKind::Agent).any(|w| w.parent.is_none() && self.children.get(&w.id) == Some(&w.run))
+    }
+
+    pub fn end_parent(&mut self) {
+        self.children.clear();
+    }
+
+    pub fn prior_run(&self, run: &str) -> bool {
+        self.previous.iter().any(|(_, id)| id == run) || self.current.iter().any(|(id, token)| token == run && !self.children.contains_key(id))
+    }
+
+    fn track_child(&mut self, w: &Worker) {
+        if self.rows.get(&w.id).is_none_or(|old| old.run != w.run) && self.children.len() < LIMIT {
+            self.children.insert(w.id.clone(), w.run);
+        }
     }
 
     pub fn run_id(&self, id: &NativeId) -> Option<&str> {
@@ -227,6 +242,7 @@ impl ClaudeAdapter {
         if self.workers.rows.get(&w.id).is_some_and(|old| old.run < w.run) {
             self.end(&scope, TurnOutcome::Unknown, out);
         }
+        self.workers.track_child(&w);
         if self.workers.rows.upsert(w.clone()) {
             self.emit(out, AgentEvent::WorkerUpserted(w.clone()));
             if terminal(w.status) {
@@ -277,6 +293,7 @@ impl ClaudeAdapter {
         }
         let run = f.run_id.or(f.patch["run_id"].as_str());
         let Some(mut w) = self.workers.row(now, id.clone(), run, f.task_type) else { return };
+        self.workers.track_child(&w);
         let next = f.patch["status"].as_str().or(f.status.as_str()).and_then(status);
         let active = next == Some(WorkerStatus::Running) || next.is_none() && matches!(subtype, "task_started" | "task_progress");
         if w.kind == WorkerKind::Agent && active && matches!(w.status, WorkerStatus::Idle | WorkerStatus::Paused | WorkerStatus::Lost) {
@@ -351,7 +368,9 @@ impl ClaudeAdapter {
         }
         if subtype == "task_notification" && w.status != WorkerStatus::Stopped && w.parent.is_none() && self.workers.notified.insert(id.clone(), w.run) != Some(w.run) && !foreground {
             if w.kind == WorkerKind::Agent && self.turn(&Scope::Foreground).is_some() {
-                self.parent.notify(self.workers.run_id(&id));
+                if self.workers.children.get(&id) == Some(&w.run) {
+                    self.parent.notify(self.workers.run_id(&id));
+                }
             } else {
                 self.notification = Some(id)
             }
@@ -409,6 +428,7 @@ impl ClaudeAdapter {
             if let Scope::Worker(parent) = self.workers.scope(self.connection, t["parent_tool_use_id"].as_str(), None) {
                 row.parent = Some(parent)
             }
+            self.workers.track_child(&row);
             rows.push(row);
         }
         for id in &self.workers.foreground {

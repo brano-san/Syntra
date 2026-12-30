@@ -38,6 +38,7 @@ pub(crate) struct Editor {
     run: Run,
     stops: Vec<(usize, Rect)>,
     pub(crate) viewport: Rect,
+    pub(crate) glyphs: Range<usize>,
     scroll: f32,
     maximum: f32,
     reveal: bool,
@@ -332,10 +333,11 @@ impl Editor {
     }
 
     pub fn draw<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str) -> Option<Rect> {
-        self.draw_measured(ui, area, focus, hint, None)
+        self.draw_measured(ui, area, focus, hint, None, 0.)
     }
 
-    pub fn draw_measured<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str, measured: Option<&TextLayout>) -> Option<Rect> {
+    pub fn draw_measured<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str, measured: Option<&TextLayout>, tail: f32) -> Option<Rect> {
+        self.glyphs = 0..0;
         let role = TextRole::Prose;
         let composing = focus && !self.preedit.text.is_empty();
         if self.reveal || composing {
@@ -428,7 +430,8 @@ impl Editor {
         self.viewport = area;
         self.scroll = self.scroll.clamp(0., self.maximum);
         let y = area.y - self.scroll;
-        let absolute = |r: Rect| Rect::new(area.x + r.x, y + r.y, r.w, r.h);
+        let last = p.lines().len().saturating_sub(1);
+        let absolute = |r: Rect| Rect::new(area.x + r.x + if r.y >= last as f32 * h { tail } else { 0. }, y + r.y, r.w, r.h);
         let first = ui.gfx.dl.instances.len();
         if focus && !composing {
             for r in p.selection(sel) {
@@ -437,7 +440,15 @@ impl Editor {
         }
         let top = (self.scroll / h) as usize;
         let bottom = ((area.bottom() - y) / h).ceil() as usize;
-        p.draw(ui.gfx, &text, &spans, area.x, y, top..bottom.min(p.lines().len()));
+        let start = ui.gfx.dl.instances.len();
+        let rows = top..bottom.min(p.lines().len());
+        if tail > 0. && rows.contains(&last) {
+            p.draw(ui.gfx, &text, &spans, area.x, y, top..last);
+            p.draw(ui.gfx, &text, &spans, area.x + tail, y, last..last + 1);
+        } else {
+            p.draw(ui.gfx, &text, &spans, area.x, y, rows);
+        }
+        self.glyphs = start..ui.gfx.dl.instances.len();
         self.stops.clear();
         for row in top..(top + (area.h / h).ceil() as usize + 2).min(p.lines().len()) {
             let start = self.stops.len();

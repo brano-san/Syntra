@@ -23,13 +23,14 @@ fn codex_two_live_questions_choices_and_custom_answers() {
     s.hit(field.bounds);
     s.text("Only documentation");
     s.shot("codex-live-questions");
-    let submit = s.in_pane(0, Role::Button, "Answer");
+    let submit = s.in_pane(0, Role::Button, "Send");
     s.hit(submit.bounds);
     s.wait("answer on its own request", |t| nodes(t, Role::Text).iter().any(|n| n.name.starts_with("Answered:") && shows(n, choice) && shows(n, "access")));
     assert!(!has(&s.tree(), Role::ToggleButton, choice));
-    let submit = s.in_pane(1, Role::Button, "Answer");
+    let submit = s.in_pane(1, Role::Button, "Send");
     s.hit(submit.bounds);
     s.wait("free response delivered", |t| nodes(t, Role::Text).iter().any(|n| n.name.starts_with("Answered:") && shows(n, "Only documentation") && shows(n, "comment")) && !has(t, Role::Button, "Stop"));
+    s.shot("codex-answers");
     let mut s = s.restart(false, 1.);
     s.wait_text("Only documentation");
     assert!(!has(&s.tree(), Role::ToggleButton, choice));

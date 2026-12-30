@@ -19,6 +19,7 @@ fn cli_versions_are_localized_and_retained_when_leaving_settings() {
         s.wait("provider availability", |tree| tree.nodes.iter().any(|n| n.name == "Codex" && n.value.as_deref() == Some(status)));
         s.shot(&format!("provider-states-{locale}"));
         s.click(Role::MenuItem, "Codex");
+        s.wait("package manager ready", |tree| has(tree, Role::MenuItem, name));
         s.click(Role::MenuItem, name);
         s.click(Role::Tab, general);
         s.click(Role::Tab, providers);

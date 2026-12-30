@@ -35,6 +35,7 @@ struct Log {
     wakes: AtomicUsize,
     refresh: AtomicUsize,
     refresh_connections: Mutex<Vec<ConnectionId>>,
+    turn_probes: Mutex<Vec<(SessionId, NativeId)>>,
     hold_refresh: AtomicBool,
     limit_account: AtomicUsize,
     pages: AtomicUsize,
@@ -208,6 +209,9 @@ impl Adapter for Fake {
             _ => {}
         }
     }
+    fn probe_turn(&mut self, session: SessionId, turn: &NativeId, _: &mut Outbox) {
+        self.log.turn_probes.lock().unwrap().push((session, turn.clone()));
+    }
     fn refresh_account(&mut self, now: i64, out: &mut Outbox) {
         self.log.refresh_connections.lock().unwrap().push(self.id);
         self.log.refresh.fetch_add(1, Ordering::Relaxed);
@@ -258,7 +262,7 @@ fn open(e: &mut Engine, id: SessionId, provider: ProviderKind) {
 }
 
 fn submit(id: SessionId) -> Submission {
-    Submission { session: id, message: "msg".into(), draft_revision: 5, text: "hello".into(), attachments: Vec::new(), settings: Default::default(), steer: None }
+    Submission { answers: None, session: id, message: "msg".into(), draft_revision: 5, text: "hello".into(), attachments: Vec::new(), settings: Default::default(), steer: None }
 }
 
 fn facts() -> TargetFacts {
@@ -347,6 +351,8 @@ fn event(e: &mut Engine, id: SessionId, event: AgentEvent) {
     out.emit(id, Scope::Foreground, event);
     e.route(e.sessions[&id].connection().unwrap(), out);
 }
+
+mod lifecycle;
 
 fn advance(e: &mut Engine, ms: u64) {
     e.now += Duration::from_millis(ms);
@@ -1610,7 +1616,7 @@ fn review_explicit_submit_after_host_loss_sends_once_after_new_commit() {
         e.submit(submit(A));
         let late = log.ticket(|w| matches!(w, Write::Submit { .. }));
         e.host_event(HostEvent::Lost { generation, reason: "lost".into() });
-        e.submit(Submission { message: "new".into(), ..submit(A) });
+        e.submit(Submission { answers: None, message: "new".into(), ..submit(A) });
         let conn = e.sessions[&A].connection().unwrap();
         assert_ne!(old, conn);
         assert!(e.queues[&A].validating());

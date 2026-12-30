@@ -5,6 +5,14 @@ use std::io::{self, Read};
 use std::env;
 
 mod discovery;
+pub(crate) use discovery::inventory;
+
+pub(crate) fn agent_path() -> String {
+    #[cfg(unix)]
+    return linux::login_path(true);
+    #[cfg(windows)]
+    std::env::var("PATH").unwrap_or_default()
+}
 #[cfg(windows)]
 mod registry;
 

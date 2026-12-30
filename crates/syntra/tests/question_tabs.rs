@@ -23,7 +23,7 @@ fn pending_question_survives_tab_switch_and_only_clears_after_an_answer() {
     s.click(Role::Edit, "Your answer");
     s.text("French");
     s.node(Role::Tab, label);
-    s.click(Role::Button, "Answer");
+    s.click(Role::Button, "Send");
     s.wait("provider accepted the answer", |t| nodes(t, Role::Text).iter().any(|n| n.name.starts_with("Answered:") && shows(n, "French")));
     assert!(!has(&s.tree(), Role::Tab, label));
     assert!(!has(&s.tree(), Role::TreeItem, label));

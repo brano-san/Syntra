@@ -7,7 +7,7 @@ impl Popup {
     }
 }
 
-fn refresh<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, check: Option<quota::Check>) {
+pub(super) fn refresh<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, check: Option<quota::Check>) {
     let k = ui.scale;
     let x = r.x + r.w / 2.;
     let y = r.y + r.h / 2.;
@@ -68,7 +68,7 @@ impl Surface {
                 ui.gfx.dl.chevron((r.x + 13. * k, r.y + r.h / 2.), 8. * k, if open { 90. } else { 0. }, 1.3 * k, p.secondary);
                 ui.label(Rect::new(r.x + 26. * k, r.y, r.w - 32. * k, r.h), name, Style::Control, p.secondary);
             }
-            Decor::Plain => return false,
+            Decor::Plain | Decor::InstallRadio | Decor::InstallCommand | Decor::ProviderStatus(_) => return false,
             Decor::Process(resources) => process_usage::row(ui, r, name, *resources, item.value.is_none()),
             Decor::Header(title) | Decor::Usage(_, title) => {
                 let icon = matches!(item.decor, Decor::Usage(..));
@@ -179,8 +179,8 @@ impl Surface {
                     center(ui, Rect::new(text.right(), r.y, 2. * cell, r.h), ui.say("Binary", "Двоичный"), Style::Caption, p.secondary);
                 } else {
                     for (i, value, color) in [(0., format!("+{additions}"), p.green), (1., format!("−{deletions}"), p.red)] {
-                        let width = (ui.measure(&value, Style::Code) + k).min(cell);
-                        ui.label(Rect::new(text.right() + (i + 1.) * cell - width, r.y, width, r.h), &value, Style::Code, color);
+                        let width = (ui.signed_width(&value) + k).min(cell);
+                        ui.signed_count(Rect::new(text.right() + (i + 1.) * cell - width, r.y, width, r.h), &value, color);
                     }
                 }
                 if enabled {
@@ -222,13 +222,13 @@ impl Surface {
                 hot(r, ui);
                 let area = r.inset(10. * k, 0.);
                 let value = item.value.as_deref().unwrap_or_default();
-                let width = ui.measure(value, Style::Code).ceil().min(area.w * 0.66);
+                let width = ui.change_width(value, Style::Code).ceil().min(area.w * 0.66);
                 let label = Rect::new(area.x, area.y, (area.w - width - 8. * k).max(0.), area.h);
                 let text = middle(ui, name, label.w, Style::Control);
-                ui.label(label, &text, Style::Control, p.secondary);
+                ui.change_label(label, &text, Style::Control, p.secondary);
                 let right = Rect::new(area.right() - width, area.y, width + 1., area.h);
                 let text = middle(ui, value, right.w, Style::Code);
-                ui.label(right, &text, Style::Code, p.text);
+                ui.change_label(right, &text, Style::Code, p.text);
             }
             Decor::Diagnostic | Decor::Command => {
                 hot(r, ui);

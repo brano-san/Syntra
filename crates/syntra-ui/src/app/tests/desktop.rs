@@ -3,6 +3,224 @@ use super::super::accounts::Edit;
 use preferences::{Page, Select};
 
 #[test]
+fn background_preference_defaults_on_and_respects_the_saved_switch() {
+    let mut a = scene(0);
+    a.settings = serde_json::from_str("{}").unwrap();
+    assert!(a.settings.continue_in_background);
+    a.show(Panel::Settings, Rect::default());
+    a.setting(Setting::ContinueInBackground);
+    let saved = a.take_effects().into_iter().find_map(|e| if let Effect::SaveSettings(saved) = e { Some(saved) } else { None }).unwrap();
+    let loaded: Settings = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(!loaded.continue_in_background);
+    a.setting(Setting::QuitAll);
+    assert_eq!(a.popup.as_ref().unwrap().kind, Panel::QuitAll);
+    assert!(!a.closing);
+}
+
+#[test]
+fn numbered_shortcuts_preserve_drafts_and_reveal_visual_positions_in_the_focused_pane() {
+    let mut a = scene(0);
+    let mut w = Window::default();
+    a.settings.reduce_motion = true;
+    let left = a.layout.focused();
+    let left_tab = a.active();
+    frame(&mut a, 1280.);
+    key(&mut a, &mut w, Key::Char('d'), Mods::CTRL);
+    let pane = a.layout.focused();
+    assert_ne!(pane, left);
+    let initial = a.active();
+    let id = a.current().unwrap();
+    a.event(Event::Text("draft".into()), &mut w);
+    a.chats.get_mut(&id).unwrap().editor.select_all();
+    key(&mut a, &mut w, Key::Char('9'), Mods::CTRL);
+    assert_eq!(a.active(), initial);
+    for _ in 1..11 {
+        key(&mut a, &mut w, Key::Char('t'), Mods::CTRL);
+    }
+    let last = a.active();
+    frame(&mut a, 1280.);
+    a.event(Event::Preedit(Preedit { text: "かな".into(), cursor: None }), &mut w);
+    key(&mut a, &mut w, Key::Char('1'), Mods::CTRL);
+    assert_eq!(a.active(), last);
+    a.event(Event::Preedit(Preedit::default()), &mut w);
+    a.show(Panel::Settings, Rect::default());
+    key(&mut a, &mut w, Key::Char('1'), Mods::CTRL);
+    assert_eq!(a.active(), last);
+    key(&mut a, &mut w, Key::Escape, Mods::NONE);
+    a.focus = Region::Document;
+    key(&mut a, &mut w, Key::Char('1'), Mods::CTRL);
+    assert_eq!(a.field(), Some(Field::Composer(id)));
+    assert_eq!(a.chats[&id].editor.draft.text, "draft");
+    assert_eq!(a.chats[&id].editor.selection(), 0..5);
+    frame(&mut a, 1280.);
+    assert_eq!(a.rails[&pane].offset, 0.);
+    let mut gfx = Gfx::new(TestText, 65536);
+    a.frame(&mut gfx, FrameInfo { scale: 2., ..info(1480., 1080.) });
+    assert_eq!(a.rails[&pane].offset, 0.);
+    frame(&mut a, 1280.);
+    let first = initial.unwrap();
+    a.layout.move_tab(first, Destination::Strip { pane, index: 9 }).unwrap();
+    key(&mut a, &mut w, Key::Char('9'), Mods::CTRL);
+    assert_eq!(a.active(), initial);
+    frame(&mut a, 1280.);
+    assert!(a.rails[&pane].offset > 0.);
+    assert!(button(&a, &Action::Tab(first)).w > 60.);
+    a.settings.shortcuts.insert("tab_1".into(), "F4".into());
+    key(&mut a, &mut w, Key::Char('1'), Mods::CTRL);
+    assert_eq!(a.active(), initial);
+    key(&mut a, &mut w, Key::F(4), Mods::NONE);
+    assert_eq!(a.active(), Some(a.layout.pane(pane).unwrap().tabs[0].id));
+    assert_eq!(a.layout.pane(left).unwrap().active, left_tab);
+}
+
+#[test]
+fn settings_history_restores_search_and_selection_without_replaying_edits() {
+    let alt = Mods { alt: true, ..Mods::NONE };
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(0);
+        let mut w = Window::default();
+        a.settings.language = language;
+        let original = a.active();
+        a.setting(Setting::Inspect(ProviderKind::Codex));
+        frame(&mut a, 1280.);
+        let back = button(&a, &Action::Setting(Setting::History(true)));
+        assert_eq!((back.w, back.h), (28., 28.));
+        let next = a.surface.tree.nodes.iter().find(|node| node.bounds.x == back.right() + 4. && node.bounds.y == back.y && node.role == Role::Button).unwrap();
+        assert!(!next.enabled);
+        assert!(!a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::Setting(Setting::Return)));
+        key(&mut a, &mut w, Key::Left, alt);
+        assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::Setting(Setting::Catalog)));
+        assert!(!a.settings_history(true));
+        key(&mut a, &mut w, Key::Right, alt);
+        assert!(!a.settings_history(false));
+        a.category(Page::Appearance);
+        a.category(Page::Appearance);
+        let before = a.settings.appearance.compact;
+        a.setting(Setting::Compact);
+        a.setting(Setting::Menu(Select::Theme));
+        key(&mut a, &mut w, Key::Left, alt);
+        key(&mut a, &mut w, Key::Escape, Mods::NONE);
+        assert!(a.settings_history(true));
+        assert!(!a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::Setting(Setting::Compact)));
+        assert_ne!(a.settings.appearance.compact, before);
+        a.category(Page::Chat);
+        assert!(!a.settings_history(false));
+        a.event(Event::Text("Codex".into()), &mut w);
+        frame(&mut a, 1280.);
+        let p = a.popup.as_mut().unwrap();
+        p.scroll = 28.;
+        p.selected = p.entries.iter().rposition(|i| i.action != Action::Disabled).unwrap();
+        let focused = p.entries[p.selected].action.clone();
+        a.category(Page::Shortcuts);
+        key(&mut a, &mut w, Key::Left, alt);
+        let p = a.popup.as_ref().unwrap();
+        assert_eq!(p.editor.draft.text, "Codex");
+        assert_eq!(p.entries[p.selected].action, focused);
+        assert_eq!(p.scroll, 28.);
+        assert!(a.preferences.query);
+        assert_eq!(a.active(), original);
+        assert!(a.past.is_empty() && a.future.is_empty());
+        a.show(Panel::Settings, Rect::default());
+        assert!(!a.settings_history(true));
+        assert!(!a.settings_history(false));
+    }
+}
+
+#[test]
+fn nested_settings_history_tracks_provider_environment_and_account_confirmations() {
+    let mut a = scene(1);
+    let mut w = Window::default();
+    let id = a.current().unwrap();
+    let scope = a.chats[&id].meta.quota_scope();
+    let other = Target::wsl("guid", "Ubuntu", "test");
+    a.targets = vec![Target::Local, other];
+    a.manage_providers();
+    a.setting(Setting::Catalog);
+    a.setting(Setting::InspectHost(ProviderKind::Codex, 1));
+    let wsl = |a: &App| a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::Setting(Setting::Menu(Select::Provider(preferences::FieldKind::Environment))) && i.value.as_ref().is_some_and(|s| s.contains("Ubuntu")));
+    assert!(wsl(&a));
+    assert!(a.settings_history(true));
+    assert!(!wsl(&a));
+    assert!(a.settings_history(false));
+    assert!(wsl(&a));
+    a.run(Action::Open(Panel::Accounts(Some(id))), Rect::default(), &mut w);
+    a.run(Action::Open(Panel::Login(scope.clone())), Rect::default(), &mut w);
+    a.run(Action::Account(Edit::Confirm(scope.clone())), Rect::default(), &mut w);
+    assert!(a.removal_allowed(&scope));
+    for _ in 0..3 {
+        assert!(a.settings_history(true));
+    }
+    assert!(wsl(&a));
+    for _ in 0..3 {
+        assert!(a.settings_history(false));
+    }
+    assert!(a.removal_allowed(&scope));
+    assert!(a.settings.hidden_logins.is_empty());
+}
+
+#[test]
+fn font_popup_only_fades_the_list_and_owns_its_scrollbar() {
+    let mut a = scene(0);
+    let mut w = Window::default();
+    let mut gfx = Gfx::new(TestText, 65536);
+    let start = Instant::now();
+    let draw = |a: &mut App, g: &mut Gfx<TestText>, ms| a.frame(g, FrameInfo { now: start + Duration::from_millis(ms), ..info(1280., 720.) });
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Chat);
+    draw(&mut a, &mut gfx, 0);
+    draw(&mut a, &mut gfx, 400);
+    let panel = a.popup.as_ref().unwrap().field;
+    let background = gfx.dl.instances.iter().find(|i| i.rect[2] == 1160. && i.rect[3] == 688.).copied().unwrap();
+    for (index, kind) in [Select::Font, Select::Line, Select::Font].into_iter().enumerate() {
+        let base = 450 + index as u64 * 300;
+        a.setting(Setting::Menu(kind));
+        if index == 0 {
+            let request = a.take_effects().into_iter().find_map(|effect| if let Effect::ListFonts(id) = effect { Some(id) } else { None }).unwrap();
+            a.receive_fonts(request, (1..=4096).map(|i| format!("Fixture {i:04}")).collect());
+        }
+        for ms in [0, 16, 48, 96, 142] {
+            draw(&mut a, &mut gfx, base + ms);
+            assert_eq!(a.popup_animation_key(a.popup.as_ref().unwrap()), panel);
+            assert!(gfx.dl.instances.contains(&background));
+        }
+        if index != 2 {
+            key(&mut a, &mut w, Key::Escape, Mods::NONE);
+            draw(&mut a, &mut gfx, base + 170);
+            assert!(gfx.dl.instances.contains(&background));
+        }
+    }
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ListFonts(_))));
+    let track = a.surface.tree.nodes.iter().find(|n| n.name == "Scroll list").unwrap().bounds;
+    let first = button(&a, &Action::Setting(Setting::Pick(Select::Font, 0)));
+    assert!(first.right() < track.x);
+    let x = track.x + track.w * 0.5;
+    let press = |y| Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE };
+    a.event(press(track.y + 6.), &mut w);
+    assert!(w.captured);
+    a.event(Event::MouseMove { x: first.x, y: track.bottom() + 80., mods: Mods::NONE }, &mut w);
+    draw(&mut a, &mut gfx, 1300);
+    let last = button(&a, &Action::Setting(Setting::Pick(Select::Font, 4096)));
+    a.event(Event::MouseUp { x: last.x + 8., y: last.y + 4., button: MouseButton::Left, mods: Mods::NONE }, &mut w);
+    assert!(!w.captured);
+    assert!(a.settings.appearance.reading_family.is_empty());
+    a.event(press(track.y), &mut w);
+    a.event(Event::MouseUp { x, y: track.y, button: MouseButton::Left, mods: Mods::NONE }, &mut w);
+    draw(&mut a, &mut gfx, 1400);
+    assert_eq!(button(&a, &Action::Setting(Setting::Pick(Select::Font, 0))), first);
+    for _ in 0..4 {
+        a.event(Event::Wheel { x, y: track.y, dx: 0., dy: -9., precise: true, mods: Mods::NONE }, &mut w);
+    }
+    draw(&mut a, &mut gfx, 1500);
+    assert_eq!(button(&a, &Action::Setting(Setting::Pick(Select::Font, 1))), first);
+    a.event(Event::Text("4096".into()), &mut w);
+    key(&mut a, &mut w, Key::Enter, Mods::NONE);
+    assert_eq!(a.settings.appearance.reading_family, "Fixture 4096");
+    a.setting(Setting::Menu(Select::Font));
+    draw(&mut a, &mut gfx, 1600);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "Fixture 4096" && n.selected == Some(true)));
+}
+
+#[test]
 fn settings_retains_focus_selection_query_and_scroll_while_switching_apps() {
     let mut a = scene(0);
     let mut cx = Window::default();

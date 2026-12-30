@@ -407,7 +407,7 @@ impl Claude {
     fn snapshot(&self) -> io::Result<()> {
         self.system(json!({"subtype":"background_tasks_changed","tasks":self.workers.iter().map(|w|&w.entry).collect::<Vec<_>>()}))
     }
-    fn spawn(&mut self, agent: bool, parent: Option<String>) -> io::Result<String> {
+    fn spawn(&mut self, agent: bool, parent: Option<String>, duration: Duration) -> io::Result<String> {
         let task = format!("{}{}", if agent { "a" } else { "b" }, id());
         let run = id();
         let kind = if agent { "local_agent" } else { "local_bash" };
@@ -444,7 +444,7 @@ impl Claude {
             started["prompt"] = json!(desc);
             started["spawn_depth"] = json!(if parent.is_some() { 2 } else { 1 });
         }
-        let due = Instant::now() + if parent.is_some() { Duration::from_secs(2) } else { WORK_TIME };
+        let due = Instant::now() + duration;
         self.workers.push(Worker { entry, tool: tool.clone(), due, parent });
         self.snapshot()?;
         self.system(started)?;
@@ -613,23 +613,34 @@ impl Claude {
                 }
             }
             "approve-powershell" => self.ask_command(),
+            "question-pages" => self.ask_tool(
+                "AskUserQuestion",
+                json!({"questions":[
+                    {"header":"Language","question":QUESTION,"multiSelect":false,"options":options()},
+                    {"header":"Scope","question":"Which platforms?","multiSelect":true,"options":[{"label":"Windows"},{"label":"Linux"}]},
+                    {"header":"Details","question":"Any extra details?","multiSelect":false,"options":[]}
+                ]}),
+                json!([]),
+                "Report settings",
+            ),
             "approve" | "question" => self.ask(op == "question"),
             "approve-live" => {
                 self.check_next_tool = true;
                 self.ask(false)
             }
             "agents" | "tasks" | "nested" => {
+                let (arg, duration) = arg.strip_suffix(" quick").map_or((arg, WORK_TIME), |arg| (arg, Duration::from_secs(2)));
                 let (primary, tasks) = arg.split_once(" tasks ").filter(|_| op == "agents").map_or((arg, 0), |(n, tasks)| (n, count(tasks)));
                 let requested = if op == "nested" { 2 } else { count(primary) + tasks };
                 if requested > 256usize.saturating_sub(self.workers.len()) {
                     return self.finish("Lab supports 256 concurrent workers", Some("error"));
                 }
                 if op == "nested" {
-                    let parent = self.spawn(true, None)?;
-                    self.spawn(true, Some(parent))?;
+                    let parent = self.spawn(true, None, duration)?;
+                    self.spawn(true, Some(parent), Duration::from_secs(2))?;
                 } else {
                     for index in 0..requested {
-                        self.spawn(op == "agents" && index < requested - tasks, None)?;
+                        self.spawn(op == "agents" && index < requested - tasks, None, duration)?;
                     }
                 }
                 self.answer("started")

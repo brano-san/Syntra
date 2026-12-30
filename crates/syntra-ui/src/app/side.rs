@@ -51,6 +51,10 @@ impl Thread {
     pub(super) fn link_at(&self, x: f32, y: f32) -> bool {
         self.visible && self.stream.bounds.contains(x, y) && self.stream.view.link_at(x, y)
     }
+    pub(super) fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub(super) fn blocks_restart(&self) -> bool {
         self.pending.is_some() || !self.editor.preedit.text.is_empty() || !self.editor.draft.text.is_empty() || !self.editor.draft.attachments.is_empty()
     }
@@ -87,7 +91,7 @@ impl Thread {
         let mut blocks = Vec::new();
         let mut push = |question: &str, answer: &str, complete: bool| {
             let id = BlockId(blocks.len() as u32);
-            let body = Body::User { key: format!("side-q-{}", id.0).into(), text: question.into(), attachments: Vec::new(), steering: false, delivery: Delivery::Sent };
+            let body = Body::User { answers: None, key: format!("side-q-{}", id.0).into(), text: question.into(), attachments: Vec::new(), steering: false, delivery: Delivery::Sent };
             blocks.push(Arc::new(Block { id, revision: self.revision, at_ms: 0, body }));
             if !answer.is_empty() {
                 let id = BlockId(blocks.len() as u32);
@@ -135,12 +139,7 @@ impl Thread {
     }
 }
 
-pub(super) fn sensitive(text: &str) -> bool {
-    text.lines().any(|line| {
-        let lower = line.to_lowercase();
-        ["authorization:", "api_key", "api-key", "sk-", "password", "secret", "token=", "token:", "private key", "ghp_", "bearer ", "пароль", "cookie:"].iter().any(|key| lower.contains(key))
-    })
-}
+pub(super) use syntra_core::records::sensitive;
 
 fn context(doc: &Document) -> String {
     let mut parts = Vec::new();

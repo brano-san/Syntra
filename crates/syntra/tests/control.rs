@@ -40,10 +40,11 @@ fn approval_and_recovery() {
     s.text("Italian");
     s.node(Role::Tab, " · Needs an answer");
     s.shot("question");
-    s.click(Role::Button, "Answer");
+    let submit = s.in_pane(1, Role::Button, "Send");
+    s.hit(submit.bounds);
     s.wait("free response received", |t| nodes(t, Role::Text).iter().any(|n| n.name.starts_with("Answered:") && shows(n, "Italian")) && !has(t, Role::Button, "Stop"));
     assert!(!has(&s.tree(), Role::Tab, " · Needs an answer"));
-    s.wait_text("Reply accepted on this PC");
+    assert!(nodes(&s.tree(), Role::Text).iter().any(|n| n.name == "Italian"));
     s.shot("approval-replies");
     s.say(1, "slow 20");
     s.wait_text("streaming");
@@ -88,7 +89,7 @@ fn claude_receives_live_input_without_stopping_or_replaying_the_turn() {
     s.event(Event::Preedit(Preedit { text: "私".into(), cursor: None }));
     s.text("私");
     s.shot("claude-other");
-    s.click(Role::Button, "Answer");
+    s.click(Role::Button, "Send");
     s.wait("custom response", |t| nodes(t, Role::Text).iter().any(|n| n.name.starts_with("Answered:") && shows(n, "私тест")) && !has(t, Role::Button, "Stop"));
     s.say(0, "slow 20");
     s.wait_text("streaming");

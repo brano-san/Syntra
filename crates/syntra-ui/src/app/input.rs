@@ -169,6 +169,9 @@ impl App {
     }
     pub(super) fn field(&self) -> Option<Field> {
         if let Some(p) = &self.popup {
+            if self.import_active() && !self.preferences.query {
+                return self.importing.field();
+            }
             return p.editable().then_some(Field::Dialog(p.field));
         }
         if self.stats.open {
@@ -196,11 +199,16 @@ impl App {
             Field::Queue(id, generation) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).and_then(|c| c.outbox.editor(generation)),
             Field::Side(id) => self.sides.get_mut(&id).filter(|s| s.visible).map(|s| &mut s.editor),
             Field::Composer(id) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).map(|c| &mut c.editor),
+            Field::Dialog(id) if self.import_active() && self.importing.owns(id) => Some(self.importing.editor(id)),
             Field::Dialog(id) => self.popup.as_mut().filter(|p| p.field == id).map(|p| &mut p.editor),
         }
     }
     pub(super) fn focus_field(&mut self, f: Field) {
         if let Field::Dialog(field) = f {
+            if self.import_active() {
+                self.preferences.query = !self.importing.owns(field);
+                self.importing.focus_field(field);
+            }
             if let Some(p) = self.popup.as_mut().filter(|p| p.field == field && matches!(p.kind, Panel::Workers(..))) {
                 p.worker_list.focus_search();
             }
@@ -325,6 +333,10 @@ impl App {
             self.suggest(id, inserted);
         }
         if let Field::Dialog(id) = f {
+            if self.import_active() && self.importing.owns(id) {
+                self.import_edited(id);
+                return;
+            }
             if let Some(p) = self.popup.as_mut().filter(|p| p.field == id) {
                 if p.viewer.is_some() {
                     return;
@@ -340,10 +352,6 @@ impl App {
                 p.filters.open = None;
                 if p.kind == Panel::Palette {
                     p.entries.clear();
-                }
-                if p.kind == Panel::Import {
-                    self.importing.filter(p);
-                    return;
                 }
                 if p.kind == Panel::Settings {
                     self.settings_search();
@@ -451,6 +459,9 @@ impl App {
                 self.focus_field(Field::Composer(id));
                 return;
             }
+        }
+        if self.process_tip_key(k, repeat) {
+            return;
         }
         if self.suggestion_key(k, m, repeat, cx) {
             return;
@@ -604,9 +615,6 @@ impl App {
             if self.capture.is_some() {
                 self.cancel(cx);
                 return;
-            }
-            if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) {
-                self.close_import();
             }
             if self.resume_settings() || self.tuning_back() {
                 return;
@@ -843,9 +851,20 @@ impl App {
                 Char('f') => self.current().map(|s| Action::Open(Panel::Find(s))),
                 Char('l') => self.current().map(|s| Action::Field(Field::Composer(s))),
                 Char('\\') | Char('|') | Char('d') => Some(Action::Split(if m.shift { Side::Bottom } else { Side::Right })),
-                Char(n @ '1'..='9') => {
-                    if self.layout.jump_to_tab(n as usize - '1' as usize).is_ok() {
-                        self.changed_layout(old)
+                Char(n @ '1'..='9') if m == Mods::CTRL => {
+                    if repeat || self.capture.is_some() || self.field().and_then(|f| self.editor(f)).is_some_and(|e| !e.preedit.text.is_empty()) {
+                        return;
+                    }
+                    if let Ok(tab) = self.layout.jump_to_tab(n as usize - '1' as usize) {
+                        if let Some(rail) = self.rails.get_mut(&pane) {
+                            rail.shown = None;
+                        }
+                        if old != Some(tab) {
+                            self.changed_layout(old);
+                        }
+                        if let Some(id) = self.current() {
+                            self.focus_field(Field::Composer(id));
+                        }
                     }
                     return;
                 }
@@ -1014,6 +1033,14 @@ impl App {
         if let Some(worker) = response.worker.take() {
             self.run(Action::Stream(id, Some(worker)), Rect::default(), cx);
         }
+        if let Some(approval) = response.grant {
+            if let Some(turn) = self.chats.get(&id).and_then(|c| {
+                let turn = &c.status.turn.as_ref()?.id;
+                c.grant_option(approval, turn).map(|_| turn.clone())
+            }) {
+                self.show(Panel::Grant(id, approval, turn), Rect::default());
+            }
+        }
         if response.approval_mode {
             self.run(Action::ApprovalMode(id), hit.map_or(Rect::default(), |(_, rect)| rect), cx);
         }
@@ -1040,7 +1067,7 @@ impl App {
         }
         redraw
     }
-    pub(super) fn send_answer(&mut self, id: SessionId, mode: crate::transcript::ReplyMode, text: String) -> Result<(), String> {
+    pub(super) fn send_answer(&mut self, id: SessionId, mode: crate::transcript::ReplyMode, text: String, answers: Option<Arc<QuestionReply>>) -> Result<(), String> {
         let Some(c) = self.chats.get_mut(&id) else { return Err(text) };
         let queue = mode == crate::transcript::ReplyMode::Queue;
         if c.scope != Scope::Foreground
@@ -1055,7 +1082,7 @@ impl App {
             || c.clearing.is_some()
             || c.meta.archived
             || c.meta.history.issue.is_some()
-            || !c.status.approvals.is_empty()
+            || c.status.approvals.iter().any(|p| !queue || !p.request.pinned_question() || p.worker.is_some())
             || !queue && if c.live().is_some() { !c.can_steer() } else { !c.outbox.state.items.is_empty() }
         {
             self.error(if self.lang().0 { "Сейчас отправить нельзя. Ответ сохранён." } else { "Cannot send now. Your answer has been kept." });
@@ -1069,11 +1096,11 @@ impl App {
         let message = NativeId::unique();
         c.pending_reply = Some(message.clone());
         if queue {
-            let item = Arc::new(QueueItem { message, draft: Draft { text, ..Default::default() } });
+            let item = Arc::new(QueueItem { answers, message, draft: Draft { text, ..Default::default() } });
             c.outbox.adding = Some(item.clone());
             self.effects.push(Effect::Enqueue { session: id, item, during: c.live() });
         } else {
-            let submission = Submission { session: id, message, draft_revision: 0, text: text.into(), attachments: vec![], settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer: c.live() };
+            let submission = Submission { answers, session: id, message, draft_revision: 0, text: text.into(), attachments: vec![], settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer: c.live() };
             c.follow_on_submit();
             c.pending = Some(submission.clone());
             self.effects.push(Effect::Submit(submission));
@@ -1151,6 +1178,9 @@ impl App {
     }
     fn down(&mut self, e: &Event, cx: &mut dyn WindowCx) {
         let Event::MouseDown { x, y, button, clicks, mods } = *e else { return };
+        if clicks > 1 && self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::FullAccess(_) | Panel::FullDefault | Panel::Grant(..) | Panel::QuitAll)) {
+            return;
+        }
         self.tabbed = false;
         self.pointer = Some((x, y));
         if let Some(stream) = self.current().and_then(|id| self.chats.get_mut(&id)).and_then(Chat::current_mut) {
@@ -1160,6 +1190,10 @@ impl App {
         }
         self.copied = None;
         let owner = self.popup.as_ref().map(|p| p.field);
+        if button == MouseButton::Left && self.grab_choice_scrollbar(x, y) {
+            cx.capture_pointer(true);
+            return;
+        }
         if let Some(ratio) = self.surface.feedback.grab(x, y, owner).filter(|_| button == MouseButton::Left) {
             let offset = self.popup.as_ref().map_or(self.side_scroll, |p| p.viewer.as_ref().map_or(p.scroll, |v| v.source_offset()));
             self.capture = Some(Capture::Scroll { owner, start: y, offset, ratio });
@@ -1169,6 +1203,8 @@ impl App {
         if matches!(button, MouseButton::Back | MouseButton::Forward) {
             if self.popup.is_none() {
                 self.run(Action::Back(button == MouseButton::Back), Rect::default(), cx);
+            } else {
+                self.settings_history(button == MouseButton::Back);
             }
             return;
         }
@@ -1323,6 +1359,11 @@ impl App {
                 self.focused = Some(Action::Doc(id));
                 self.doc_event(id, e, cx);
             }
+            Action::Queue(_, _, QueueAction::Steer(..) | QueueAction::Edit | QueueAction::Remove) | Action::QueueUndo(..) => {
+                if clicks == 1 {
+                    self.capture = Some(Capture::QueueButton(Box::new(a)));
+                }
+            }
             Action::Delete(_) | Action::DeleteProject(_) | Action::Clear(..) if self.popup.as_ref().is_some_and(Popup::confirmation) => {
                 if let Some(field) = owner.filter(|_| clicks == 1) {
                     self.capture = Some(Capture::Confirm(field, Box::new(a)));
@@ -1350,11 +1391,12 @@ impl App {
         let (ox, oy) = self.pointer.replace((x, y)).unwrap_or((x, y));
         let p = Point { x, y };
         match &mut self.capture {
-            Some(Capture::WorkerStop(..) | Capture::Confirm(..)) => {}
+            Some(Capture::WorkerStop(..) | Capture::Confirm(..) | Capture::QueueButton(..)) => {}
             Some(Capture::Queue(id, _)) => {
                 let over = self.chats.get(id).is_some_and(|c| c.outbox.drop_index(x, y).is_some());
                 cx.set_cursor(if over { CursorIcon::Grabbing } else { CursorIcon::NotAllowed });
             }
+            Some(Capture::ChoiceScroll(grip)) => self.preferences.move_choice_scrollbar(y, *grip),
             Some(Capture::Scroll { owner, start, offset, ratio }) => {
                 let value = (*offset + (y - *start) * *ratio).max(0.);
                 if let Some(field) = owner {
@@ -1464,6 +1506,13 @@ impl App {
         }
         self.pointer = self.size.contains(x, y).then_some((x, y));
         match self.capture.take() {
+            Some(Capture::QueueButton(action)) => {
+                if self.popup.is_none() {
+                    if let Some((hit, rect, _)) = self.surface.at(x, y).filter(|(hit, _, _)| hit == action.as_ref()) {
+                        self.run(hit, rect, cx);
+                    }
+                }
+            }
             Some(Capture::Confirm(field, action)) => {
                 if let Some((hit, rect, _)) = self.surface.at(x, y).filter(|(hit, _, _)| hit.same_confirmation(&action) && self.popup.as_ref().is_some_and(|p| p.field == field && p.confirmation())) {
                     self.run(hit, rect, cx);
@@ -1514,6 +1563,9 @@ impl App {
         if matches!(e, Event::Focus(false) | Event::Visible(false) | Event::CloseRequested | Event::SessionEnding) {
             self.remember_window(cx);
         }
+        if matches!(e, Event::Focus(true)) {
+            self.installer_return();
+        }
         if matches!(e, Event::Focus(true) | Event::Visible(true)) {
             self.image_files.invalidate();
         }
@@ -1539,6 +1591,7 @@ impl App {
             }
         }
         self.attention.event(&e);
+        self.process_tip_event(&e);
         self.flush_window(cx);
         if self.closing {
             return;
@@ -1605,6 +1658,10 @@ impl App {
                 }
             }
         }
+        if self.provider_selection(&e, cx) {
+            cx.request_frame();
+            return;
+        }
         if self.popup.as_ref().is_some_and(|p| p.viewer.is_some()) && self.viewer_event(&e, cx) {
             cx.request_frame();
             return;
@@ -1639,7 +1696,7 @@ impl App {
                 let by = -(if dy != 0. { dy } else { dx }) * if precise { 1. } else { 34. * self.scale };
                 if let Some((Action::Side(id, side::Op::Body), ..)) = self.surface.at(x, y) {
                     self.side_event(id, &e, cx);
-                } else if self.settings_wheel(by) || self.suggestion_wheel(x, y, by) {
+                } else if self.import_wheel(by) || self.settings_wheel(by) || self.suggestion_wheel(x, y, by) {
                     cx.request_frame();
                 } else if let Some(p) = &mut self.popup {
                     if p.worker_list.menu.is_some() {
@@ -1780,6 +1837,7 @@ impl App {
             Event::Picked { token, paths } => {
                 if let Some(path) = paths.first() {
                     match self.requests.remove(&token) {
+                        Some(Request::Program(provider, target)) => self.provider_path(provider, target, Some(path)),
                         Some(Request::Folder(project, session)) => self.add_folder(project, session, path.to_string_lossy().into_owned()),
                         Some(Request::Stats(data)) => self.stats_request(syntra_core::statistics::Task::Export(path.clone(), data)),
                         Some(Request::Export(chat)) => self.start_export(token, chat, path.clone()),
@@ -1822,6 +1880,11 @@ impl App {
                             }
                         }
                         _ => {
+                            if let Some(pop) = self.popup.as_mut().filter(|p| p.kind == Panel::ProcessUsage) {
+                                pop.process_info = if a == Action::ProcessInfo { process_usage::Info::Focus } else { process_usage::Info::Dismissed };
+                                cx.request_frame();
+                                return;
+                            }
                             if let Some(pop) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort) | Panel::Workers(..) | Panel::AllWorkers { .. } | Panel::WorkLimit | Panel::WorkOptions | Panel::Working(_))) {
                                 if let Some(index) = pop.entries.iter().position(|i| i.action == a && a != Action::Disabled) {
                                     pop.selected = index;

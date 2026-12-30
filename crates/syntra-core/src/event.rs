@@ -406,7 +406,16 @@ pub struct ApprovalRequest {
 
 impl ApprovalRequest {
     pub fn pinned_question(&self) -> bool {
-        matches!(&self.subject, ApprovalSubject::Questions(items) if !items.is_empty() && items.iter().all(|q| !q.secret)) && self.options.iter().any(|o| o.kind == ApprovalChoice::Answer && o.id == "codex-input")
+        matches!(&self.subject, ApprovalSubject::Questions(items) if !items.is_empty() && items.len() <= 16 && items.iter().all(|q| !q.secret && q.choices.len() <= 64))
+            && self.options.iter().any(|o| o.kind == ApprovalChoice::Answer && matches!(o.id.as_str(), "codex-input" | "claude-input" | "accept"))
+    }
+
+    pub fn question_key(&self) -> NativeId {
+        self.operation.clone().unwrap_or_else(|| format!("request-{}-{}", self.id.connection.0, self.id.serial).into())
+    }
+
+    pub fn conversational(&self) -> bool {
+        self.options.iter().any(|o| o.kind == ApprovalChoice::Answer && matches!(o.id.as_str(), "codex-input" | "claude-input"))
     }
 }
 
@@ -608,4 +617,5 @@ pub enum DisconnectReason {
     AccountMismatch,
     MissingHistory,
     HistoryUnverified,
+    StopUnconfirmed,
 }

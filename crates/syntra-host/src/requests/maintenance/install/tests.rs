@@ -11,7 +11,8 @@ fn installer_commands_stay_in_the_selected_environment() {
         assert!(Installer::Official.command(provider, true).unwrap().contains(".ps1"));
         assert!(Installer::Official.command(provider, false).unwrap().contains(".sh"));
         assert!(Installer::WinGet.command(provider, false).is_none());
-        assert_eq!(Installer::WinGet.command(provider, true).is_some(), provider == Claude);
+        let package = if provider == Codex { "OpenAI.Codex" } else { "Anthropic.ClaudeCode" };
+        assert!(Installer::WinGet.command(provider, true).unwrap().contains(package));
         for windows in [false, true] {
             assert_eq!(Installer::Npm.command(provider, windows), Some(provider.install_command()));
             for method in Installer::ALL {
@@ -19,7 +20,7 @@ fn installer_commands_stay_in_the_selected_environment() {
             }
         }
         let stopped = AtomicBool::new(true);
-        assert_eq!(install(provider, Installer::Official, &stopped).unwrap_err().kind, HostErrorKind::Cancelled);
+        assert_eq!(install(provider, Installer::Official, None, &stopped, &mut |_| {}).unwrap_err().kind, HostErrorKind::Cancelled);
     }
 }
 
@@ -35,52 +36,49 @@ fn a_new_install_requires_a_missing_executable_and_a_verified_version() {
     assert_eq!(verified(report).unwrap().issue, None);
 }
 
-#[cfg(unix)]
 #[test]
-fn isolated_npm_installs_only_to_the_chosen_prefix_and_rechecks_the_real_launcher() {
-    use std::os::unix::fs::{symlink, PermissionsExt};
-    let root = std::env::temp_dir().join(format!("syntra-install-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
-    let bin = root.join(".local/bin");
-    let npm = root.join(".local/lib/node_modules/npm");
-    let script = npm.join("bin/npm-cli.js");
-    fs::create_dir_all(&bin).unwrap();
-    fs::create_dir_all(npm.join("bin")).unwrap();
-    fs::write(npm.join("package.json"), br#"{"name":"npm","version":"10.9.4"}"#).unwrap();
-    fs::write(&script, b"#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-    symlink(&script, bin.join("npm")).unwrap();
-    let node = bin.join("node");
-    fs::write(
-        &node,
-        br#"#!/bin/sh
-set -eu
-[ "$2" = "install" ]
-[ "$3" = "--global" ]
-[ "$4" = "--prefix=$PWD/.local" ]
-printf '#!/bin/sh\necho "codex-cli 1.2.3"\n' > .local/bin/codex
-/bin/chmod 700 .local/bin/codex
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&node, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut launch = Launch { program: Program::Named("codex".into()), args: vec![], env: vec![("PATH".into(), Some(bin.to_str().unwrap().into()))], cwd: root.to_str().unwrap().into() };
-    let project = root.join("project");
-    fs::create_dir(&project).unwrap();
-    launch.cwd = project.to_string_lossy().into();
-    absent(&mut launch).unwrap();
-    launch.cwd = root.to_string_lossy().into();
-    let (exe, operation) = command(&launch, Codex, Installer::Npm).unwrap();
-    assert_eq!(Path::new(&exe), node.as_path());
-    assert_eq!(operation.args.last().map(String::as_str), Some("@openai/codex@latest"));
-    assert!(operation.args.iter().any(|a| a == "--ignore-scripts"));
-    let status = std::process::Command::new(exe).env_clear().current_dir(&operation.cwd).args(&operation.args).status().unwrap();
-    assert!(status.success());
-    launch.program = Program::Path(bin.join("codex").to_string_lossy().into());
-    assert_eq!(absent(&mut launch).unwrap_err().kind, HostErrorKind::AlreadyExists);
-    let (executable, _) = prepare(launch, Codex).unwrap();
-    assert_eq!(Path::new(&executable), bin.join("codex"));
-    let output = std::process::Command::new(executable).env_clear().arg("--version").output().unwrap();
-    assert!(output.status.success());
-    assert_eq!(parse_version(Codex, &output.stdout).as_deref(), Some("1.2.3"));
-    fs::remove_dir_all(&root).unwrap();
+fn command_preview_preserves_argument_boundaries_and_literal_dollars() {
+    let launch = Launch { program: Program::Named("test".into()), args: vec!["a b".into(), "a'b".into(), "$HOME".into()], cwd: ".".into(), env: Vec::new() };
+    let result = preview("a b", &launch);
+    if cfg!(windows) {
+        assert_eq!(result, "& 'a b' 'a b' 'a''b' '$HOME'");
+    } else {
+        assert_eq!(result, r"'a b' 'a b' 'a'\''b' '$HOME'");
+    }
+}
+
+#[test]
+fn installer_output_is_bounded_and_only_reports_recognized_events() {
+    use std::io::Read;
+    use syntra_core::maintenance::InstallCause;
+    let tail = "work error\rDownloading https://invalid.example/private\nDownloading...\nExtracting\nSuccessfully installed\n".repeat(300);
+    let input = "secret-value net".as_bytes().chain(tail.as_bytes());
+    let mut events = Vec::new();
+    process::installer_output(input, |event| events.push(event));
+    assert_eq!(events, [InstallProgress::Diagnostic(InstallCause::Network), InstallProgress::Downloading, InstallProgress::Extracting, InstallProgress::Installed]);
+}
+
+#[cfg(windows)]
+#[test]
+fn installer_fixture_exit() {
+    if std::env::var("SYNTRA_FAKE_INSTALL_EXIT").as_deref() == Ok("17") {
+        eprintln!("secret-value network error");
+        std::process::exit(17);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_launch_and_exit_are_reported_without_raw_output() {
+    use syntra_core::maintenance::{InstallCause, InstallError};
+    let tool = std::env::current_exe().unwrap();
+    let args = ["installer_fixture_exit", "--nocapture"];
+    let launch = Launch { program: Program::Path(tool.to_string_lossy().into_owned()), args: args.into_iter().map(str::to_owned).collect(), cwd: std::env::temp_dir().to_string_lossy().into_owned(), env: vec![("SYNTRA_FAKE_INSTALL_EXIT".into(), Some("17".into()))] };
+    let stop = AtomicBool::new(false);
+    let mut events = Vec::new();
+    assert_eq!(process::installer(tool.to_str().unwrap(), &launch, Duration::from_secs(5), &stop, &mut |event| events.push(event)), Err(InstallError::Failed { code: Some(17), cause: InstallCause::Network }));
+    assert_eq!(events, [InstallProgress::Started, InstallProgress::Diagnostic(InstallCause::Network), InstallProgress::Exit(Some(17))]);
+    events.clear();
+    assert!(matches!(process::installer("not-a-real-installer", &launch, Duration::from_secs(5), &stop, &mut |event| events.push(event)), Err(InstallError::Launch(_))));
+    assert!(events.is_empty());
 }

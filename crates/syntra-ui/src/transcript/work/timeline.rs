@@ -357,7 +357,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             tail.push((format!("−{}", section.removed), p.red));
         }
         let room = (self.w - start - self.px(20.)).max(0.);
-        let mut suffix = tail.iter().map(|(s, _)| self.ui.measure(s, role) + gap).sum::<f32>();
+        let mut suffix = tail.iter().map(|(s, _)| self.ui.signed_width(s) + gap).sum::<f32>();
         let mut labels = section.labels.clone();
         let line = activity::AgentLine::new(self.ui, agents, room - suffix);
         if !agents.is_empty() {
@@ -408,9 +408,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 x += gap;
             }
             let remaining = (start + room - x).max(0.);
-            let text = truncate(self.ui, text, remaining);
-            let w = self.ui.measure(&text, role).min(remaining);
-            self.label(Rect::new(x, self.y, w + 1., row.h), text, role, c);
+            let w = self.ui.signed_width(&text).min(remaining);
+            self.item(Rect::new(x, self.y, w + 1., row.h), Draw::Signed(text, c), None);
             x += w;
         }
         self.item(Rect::new(x + gap, self.y, self.px(12.), row.h), Draw::Disclosure(expanded, fraction, p.secondary), None);

@@ -177,7 +177,7 @@ impl Engine {
             return;
         }
         let prompt = (valid && !session.draft.text.is_empty())
-            .then(|| Box::new(Submission { session: id, message: NativeId::unique(), draft_revision: session.draft.revision, text: session.draft.text.as_str().into(), attachments: vec![], settings: session.meta.settings.clone(), steer: None }));
+            .then(|| Box::new(Submission { answers: None, session: id, message: NativeId::unique(), draft_revision: session.draft.revision, text: session.draft.text.as_str().into(), attachments: vec![], settings: session.meta.settings.clone(), steer: None }));
         self.emit(Update::Forked { parent, revision, created: Some(session), background, prompt: prompt.clone() });
         if !valid {
             self.failure(Some(id), syntra_core::phrase!("Source chat changed. The copy is saved but disconnected.", "Исходный чат изменился. Копия сохранена без подключения."));

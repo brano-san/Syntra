@@ -43,7 +43,7 @@ fn keyboard_reaches_last_page_and_edits_by_id() {
     let mut a = scene(3);
     let id = a.current().unwrap();
     let mut cx = Window::default();
-    let state = QueueView { items: (0..5).map(|i| Arc::new(QueueItem { message: i.to_string().into(), draft: Draft { text: format!("visible {i}\nhidden line"), ..Draft::default() } })).collect(), ..Default::default() };
+    let state = QueueView { items: (0..5).map(|i| Arc::new(QueueItem { answers: None, message: i.to_string().into(), draft: Draft { text: format!("visible {i}\nhidden line"), ..Draft::default() } })).collect(), ..Default::default() };
     a.update(Update::Queue { session: id, state });
     frame(&mut a, 1280.);
     for _ in 0..2 {
@@ -101,7 +101,7 @@ fn review_take_then_type_and_close_preserves_both_parts() {
     let mut a = scene(1);
     let id = a.current().unwrap();
     let mut cx = Window::default();
-    let item = Arc::new(QueueItem { message: "one".into(), draft: Draft { text: "queued".into(), ..Default::default() } });
+    let item = Arc::new(QueueItem { answers: None, message: "one".into(), draft: Draft { text: "queued".into(), ..Default::default() } });
     a.chats.get_mut(&id).unwrap().outbox.state.items.push(item.clone());
     a.queue_action(id, item.message.clone(), QueueAction::Take(1));
     a.event(Event::Text("next".into()), &mut cx);
@@ -118,7 +118,7 @@ fn pending_take_ignores_unrelated_failures_and_unlocks_on_matching_refusal() {
     let mut a = scene(1);
     let id = a.current().unwrap();
     let mut cx = Window::default();
-    let item = Arc::new(QueueItem { message: "one".into(), draft: Draft { text: "queued".into(), ..Default::default() } });
+    let item = Arc::new(QueueItem { answers: None, message: "one".into(), draft: Draft { text: "queued".into(), ..Default::default() } });
     a.chats.get_mut(&id).unwrap().outbox.state.items.push(item.clone());
     a.queue_action(id, item.message.clone(), QueueAction::Take(1));
     a.event(Event::Text("next".into()), &mut cx);
@@ -140,7 +140,7 @@ fn take_with_attachments_has_the_same_draft_before_and_after_ack() {
     let id = a.current().unwrap();
     let file = Attachment { source: a.chats[&id].meta.root.clone(), image: false, media_type: "text/plain".into() };
     let draft = Draft { text: "из очереди".into(), attachments: vec![file.clone()], ..Default::default() };
-    let item = Arc::new(QueueItem { message: "one".into(), draft: draft.clone() });
+    let item = Arc::new(QueueItem { answers: None, message: "one".into(), draft: draft.clone() });
     a.chats.get_mut(&id).unwrap().outbox.state.items.push(item.clone());
     a.queue_action(id, item.message.clone(), QueueAction::Take(1));
     let edit = &mut a.chats.get_mut(&id).unwrap().editor;
@@ -163,7 +163,7 @@ fn review_take_with_nonempty_draft_is_declined() {
     let mut a = scene(1);
     let id = a.current().unwrap();
     let mut cx = Window::default();
-    let item = Arc::new(QueueItem { message: "one".into(), draft: Draft { text: "queued".into(), ..Default::default() } });
+    let item = Arc::new(QueueItem { answers: None, message: "one".into(), draft: Draft { text: "queued".into(), ..Default::default() } });
     a.chats.get_mut(&id).unwrap().outbox.state.items.push(item.clone());
     a.event(Event::Text("keep".into()), &mut cx);
     a.queue_action(id, item.message.clone(), QueueAction::Take(2));
@@ -359,10 +359,10 @@ fn replies_are_separate_from_composer_and_restored_once_on_failure() {
         let c = a.chats.get_mut(&id).unwrap();
         c.status.turn = None;
         c.editor.insert("draft", false);
-        a.send_answer(id, mode, "Italian".into()).unwrap();
+        a.send_answer(id, mode, "Italian".into(), None).unwrap();
         let message = a.chats[&id].pending_reply.clone().unwrap();
         assert_eq!(a.chats[&id].editor.draft.text, "draft");
-        assert!(a.send_answer(id, mode, "French".into()).is_err());
+        assert!(a.send_answer(id, mode, "French".into(), None).is_err());
         for _ in 0..2 {
             a.update(Update::SubmissionResult { session: id, message: message.clone(), stored: false });
             a.drain();
@@ -377,7 +377,7 @@ fn live_queue_follows_the_bound_session_during_catalog_refresh() {
     let id = a.current().unwrap();
     let c = a.chats.get_mut(&id).unwrap();
     let provider = c.meta.provider;
-    c.outbox.state.items.push(Arc::new(QueueItem { message: "queued".into(), draft: Draft { text: "next".into(), ..Default::default() } }));
+    c.outbox.state.items.push(Arc::new(QueueItem { answers: None, message: "queued".into(), draft: Draft { text: "next".into(), ..Default::default() } }));
     c.status.applied = Some(c.meta.settings.clone());
     let live = c.live().unwrap();
     let facts = syntra_core::target::TargetFacts { os: "linux".into(), registration: None, distro: None, user: "dev".into(), uid: Some(1000), home: "/home/dev".into(), helper_version: "1".into() };

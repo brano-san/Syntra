@@ -17,6 +17,7 @@ pub(super) fn group(listing: &mut Listing) {
             continue;
         }
         first.lineage.parent = first.lineage.parent.take().or(row.lineage.parent);
+        first.last_activity_ms = first.last_activity_ms.max(row.last_activity_ms);
         first.lineage.segments.push((row.file, row.size));
         if first.count == Some(0) && row.count != Some(0) {
             first.title = row.title;
@@ -44,13 +45,20 @@ pub(super) fn group(listing: &mut Listing) {
     for (_, root, id) in children {
         if let Some(child) = groups.remove(&id) {
             if let Some(row) = groups.get_mut(&root) {
+                row.last_activity_ms = row.last_activity_ms.max(child.last_activity_ms);
                 row.lineage.agents.push(child);
             } else {
                 groups.insert(id, child);
             }
         }
     }
-    listing.rows.extend(groups.into_values().filter(|row| row.count != Some(0) || !row.lineage.agents.is_empty()).map(Arc::new));
+    for row in groups.into_values() {
+        if row.count != Some(0) || !row.lineage.agents.is_empty() {
+            listing.rows.push(Arc::new(row));
+        } else if row.damaged {
+            listing.unreadable += 1;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -73,6 +81,7 @@ struct Seen {
 impl Seen {
     fn merge(&mut self, data: &mut Archive, mut segment: Archive, file: usize) {
         let mut occurrences = HashMap::<[u8; 32], usize>::new();
+        data.preview.last_activity_ms = data.preview.last_activity_ms.max(segment.preview.last_activity_ms);
         data.warnings += segment.warnings;
         if data.preview.count == Some(0) && segment.preview.count != Some(0) {
             data.preview.title = segment.preview.title;
@@ -192,6 +201,7 @@ impl Roots {
                 return Err(Error::InvalidData);
             }
             let child = self.load_thread(port, cancel, agent, &mut budget)?;
+            archive.preview.last_activity_ms = archive.preview.last_activity_ms.max(child.preview.last_activity_ms);
             archive.warnings += child.warnings;
             archive.agents.push(child);
         }

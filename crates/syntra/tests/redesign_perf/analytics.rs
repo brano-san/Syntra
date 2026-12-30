@@ -170,7 +170,12 @@ fn interactive_dashboard() {
     drop(store);
     std::fs::remove_file(path).unwrap();
     let report = Arc::new(report);
-    for (w, h, dpi, lang) in [(1440, 940, 1., Language::Russian), (1120, 830, 1.25, Language::English), (900, 850, 1.5, Language::Russian)] {
+    let recording = env::var_os("SYNTRA_CALENDAR_CLIP").is_some();
+    let mut cases = vec![(1440, 940, 1., Language::Russian), (1120, 830, 1.25, Language::English), (900, 850, 1.5, Language::Russian)];
+    if recording {
+        cases.push((2400, 1680, 2., Language::English));
+    }
+    for (w, h, dpi, lang) in cases {
         let case = if w == 900 { Case::One } else { Case::Four };
         let (mut scene, updates) = fixture::workspace_at(case, lang, 5000);
         let mut desk = stage::Desk::default();
@@ -196,6 +201,38 @@ fn interactive_dashboard() {
         }
         times.sort_by(f64::total_cmp);
         println!("dashboard {w} p50={:.3} p95={:.3}", times[29], times[56]);
+        if recording {
+            let mut sparse = (*report).clone();
+            let len = sparse.chart.len();
+            for (i, b) in sparse.chart.iter_mut().enumerate() {
+                b.tracked = i + 5 >= len;
+                if !b.tracked || i + 3 == len {
+                    b.series.clear();
+                    b.totals = Totals::default();
+                }
+            }
+            sparse.first = sparse.chart[len - 5].label.clone();
+            scene.0.update(Update::Statistics { request, report: Some(Arc::new(sparse)) });
+            frame(&mut scene, &mut screen);
+            if matches!(w, 900 | 1120) {
+                scene.event(Event::Wheel { x: 620., y: 370., dx: 0., dy: if w == 900 { -7.5 } else { -6. }, precise: false, mods: Mods::NONE }, &mut desk);
+                frame(&mut scene, &mut screen);
+            }
+            let zoom = scene.accessibility().unwrap().nodes.iter().find(|n| matches!(n.name.as_str(), "Tracked dates" | "Дни наблюдения")).unwrap().id;
+            scene.event(Event::A11yInvoke(zoom), &mut desk);
+            frame(&mut scene, &mut screen);
+            let full = scene.accessibility().unwrap().nodes.iter().find(|n| matches!(n.name.as_str(), "Full range" | "Весь период")).unwrap().id;
+            capture(&mut screen, &format!("dashboard-{w}-sparse"), w, h);
+            scene.event(Event::A11yInvoke(full), &mut desk);
+            frame(&mut scene, &mut screen);
+            if matches!(w, 900 | 1120) {
+                scene.event(Event::Key { key: Key::Home, mods: Mods::NONE, pressed: true, repeat: false }, &mut desk);
+                frame(&mut scene, &mut screen);
+            }
+            assert!(!scene.0.take_effects().iter().any(|e| matches!(e, Effect::Statistics { .. })));
+            scene.0.update(Update::Statistics { request, report: Some(report.clone()) });
+            frame(&mut scene, &mut screen);
+        }
         for (i, dy) in [0., -7.5, -8., -6., -6.].into_iter().enumerate() {
             if dy != 0. {
                 scene.event(Event::Wheel { x: w as f32 * 0.7, y: 370., dx: 0., dy, precise: false, mods: Mods::NONE }, &mut desk);
@@ -245,6 +282,25 @@ fn interactive_dashboard() {
                 }
                 if i == 20 {
                     capture(&mut screen, "dashboard-skyline", w, h);
+                    if recording {
+                        let mut sparse = (*report).clone();
+                        sparse.today = sparse.days.last_key_value().unwrap().0.clone();
+                        sparse.first = sparse.days.keys().rev().nth(4).unwrap().clone();
+                        for (index, day) in sparse.days.values_mut().rev().enumerate() {
+                            *day = if index < 4 { Totals { turns: 100, timed: 1, milliseconds: 23_374_001 + index as u64 * 1000, tokens: Some(1_234_567), ..Default::default() } } else { Totals::default() };
+                        }
+                        scene.0.update(Update::Statistics { request, report: Some(Arc::new(sparse)) });
+                        frame(&mut scene, &mut screen);
+                        let cell = scene.accessibility().unwrap().nodes.iter().find(|n| n.name.contains("6 ч 29 мин 34 с")).unwrap().bounds;
+                        for (face, x, y) in [("top", 0.5, cell.w * 0.25), ("front", 0.25, cell.h * 0.5), ("side", 0.75, cell.h * 0.5)] {
+                            scene.event(Event::MouseMove { x: cell.x + x * cell.w, y: cell.y + y, mods }, &mut desk);
+                            frame(&mut scene, &mut screen);
+                            capture(&mut screen, &format!("skyline-{face}"), w, h);
+                        }
+                        scene.event(Event::MouseMove { x: 30., y: 100., mods }, &mut desk);
+                        scene.0.update(Update::Statistics { request, report: Some(report.clone()) });
+                        frame(&mut scene, &mut screen);
+                    }
                 }
             }
             let mut action = |label: &str| {

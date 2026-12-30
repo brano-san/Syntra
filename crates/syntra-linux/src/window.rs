@@ -345,6 +345,9 @@ impl WindowCx for Cx<'_> {
     }
 
     fn activate(&mut self) {
+        self.state.visible = true;
+        self.state.minimized = false;
+        self.state.occluded = false;
         self.state.window.set_visible(true);
         self.state.window.set_minimized(false);
         self.state.window.focus_window();

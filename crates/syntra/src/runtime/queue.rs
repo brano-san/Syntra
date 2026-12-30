@@ -1,5 +1,6 @@
 use super::*;
 use syntra_core::phrase;
+use syntra_ui::effect::QueueOrigin;
 use syntra_core::records::{Draft, QueueDraft, QueueEdit, QueueItem, MAX_QUEUE_ITEMS, MAX_QUEUE_TEXT};
 
 const ARCHIVED: &str = phrase!("Restore the chat from the archive before sending messages.", "Верните чат из архива, чтобы отправлять сообщения.");
@@ -167,7 +168,7 @@ impl Engine {
             return;
         }
         let draft = Draft { revision: sub.draft_revision, text: sub.text.to_string(), cursor: sub.text.len(), attachments: sub.attachments, ..Default::default() };
-        let item = Arc::new(QueueItem { message: sub.message, draft });
+        let item = Arc::new(QueueItem { answers: sub.answers, message: sub.message, draft });
         self.queues.insert(id, Queue { gate: Gate::Validating(conn), ..Queue::restored(Vec::new()) });
         self.change_queue(id, QueueEdit::Add(item));
     }
@@ -224,16 +225,35 @@ impl Engine {
     }
 
     pub(super) fn queue_action(&mut self, id: SessionId, message: NativeId, action: QueueAction) {
-        if let QueueAction::Restore(item, index) = action {
+        if let QueueAction::Restore(item, index, origin) = action {
             let Some(meta) = self.sessions.get(&id).map(|s| &s.meta).or_else(|| self.saved.get(&id).map(|s| &s.0)) else { return };
             if item.message != message || meta.archived || item.draft.attachments.iter().any(|a| a.source.target != meta.root.target) {
                 self.failure(Some(id), QUEUE_CHANGED);
                 return;
             }
-            let q = self.queues.entry(id).or_insert_with(|| Queue { gate: Gate::Paused(QueuePause::ChangedTurn), ..Queue::restored(Vec::new()) });
-            if q.busy() || q.items.iter().any(|i| i.message == message) {
+            let gate = match (origin, self.sessions.get(&id)) {
+                (QueueOrigin::Paused(reason), _) => Gate::Paused(reason),
+                (QueueOrigin::Turn(conn, turn), Some(session)) if session.connection() == Some(conn) && session.during(&turn) => {
+                    let status = session.state.status();
+                    if status.turn.as_ref().is_none_or(|t| t.interrupting) {
+                        Gate::Paused(QueuePause::Stop)
+                    } else if status.link != Link::Ready || session.replacing || session.failed || !session.bound || session.meta.history.issue.is_some() {
+                        Gate::Paused(QueuePause::Connection)
+                    } else if !settings_applied(session) || !self.settings.enabled(session.meta.provider) {
+                        Gate::Paused(QueuePause::Settings)
+                    } else {
+                        Gate::Turn(conn, turn)
+                    }
+                }
+                _ => Gate::Paused(QueuePause::ChangedTurn),
+            };
+            let q = self.queues.entry(id).or_insert_with(|| Queue::restored(Vec::new()));
+            if q.busy() || q.hold.is_some() || q.items.len() >= MAX_QUEUE_ITEMS || q.items.iter().any(|i| i.message == message) {
                 self.failure(Some(id), QUEUE_BUSY);
                 return;
+            }
+            if q.items.is_empty() || matches!(gate, Gate::Paused(_)) && !matches!(q.gate, Gate::Paused(_)) {
+                q.gate = gate;
             }
             self.change_queue(id, QueueEdit::Restore { item, index });
             return;
@@ -317,7 +337,16 @@ impl Engine {
                     return;
                 }
                 let item = &q.items[index];
-                let sub = Submission { session: id, message: message.clone(), draft_revision: 0, text: item.draft.text.as_str().into(), attachments: item.draft.attachments.clone(), settings: s.meta.settings.clone(), steer: Some((connection, turn)) };
+                let sub = Submission {
+                    answers: item.answers.clone(),
+                    session: id,
+                    message: message.clone(),
+                    draft_revision: 0,
+                    text: item.draft.text.as_str().into(),
+                    attachments: item.draft.attachments.clone(),
+                    settings: s.meta.settings.clone(),
+                    steer: Some((connection, turn)),
+                };
                 if let Some(q) = self.queues.get_mut(&id) {
                     q.sending = Some(message);
                 }
@@ -386,9 +415,7 @@ impl Engine {
                     q.hold = None;
                     if let Some((text, cursor)) = replacement {
                         if let Some(item) = q.items.iter_mut().find(|i| i.message == message) {
-                            let draft = &mut Arc::make_mut(item).draft;
-                            draft.text = text.to_string();
-                            draft.cursor = cursor;
+                            Arc::make_mut(item).edit_text(&text, cursor);
                         }
                     }
                 }
@@ -400,7 +427,12 @@ impl Engine {
                     q.items.insert(j, item);
                 }
             }
-            QueueEdit::Restore { item, index } if success => q.items.insert(index.min(q.items.len()), item),
+            QueueEdit::Restore { item, index } if success => {
+                if !matches!(q.gate, Gate::Turn(..) | Gate::Paused(_)) {
+                    q.gate = Gate::Paused(QueuePause::ChangedTurn);
+                }
+                q.items.insert(index.min(q.items.len()), item);
+            }
             QueueEdit::Add(item) => {
                 if success {
                     q.items.push(item.clone());
@@ -426,7 +458,12 @@ impl Engine {
             QueueEdit::Remove(message) if success => {
                 if let Some(index) = q.items.iter().position(|i| i.message == message) {
                     let item = q.items.remove(index);
-                    self.emit(Update::QueueRemoved { session: id, item, index });
+                    let origin = match &q.gate {
+                        Gate::Turn(connection, turn) => QueueOrigin::Turn(*connection, turn.clone()),
+                        Gate::Paused(reason) => QueueOrigin::Paused(*reason),
+                        _ => QueueOrigin::Paused(QueuePause::ChangedTurn),
+                    };
+                    self.emit(Update::QueueRemoved { session: id, item, index, origin });
                 }
             }
             _ => {}
@@ -583,7 +620,7 @@ impl Engine {
             return;
         }
         let Some(item) = q.items.first() else { return };
-        let sub = Submission { session: id, message: item.message.clone(), draft_revision: 0, text: item.draft.text.as_str().into(), attachments: item.draft.attachments.clone(), settings: s.meta.settings.clone(), steer: None };
+        let sub = Submission { answers: item.answers.clone(), session: id, message: item.message.clone(), draft_revision: 0, text: item.draft.text.as_str().into(), attachments: item.draft.attachments.clone(), settings: s.meta.settings.clone(), steer: None };
         q.sending = Some(sub.message.clone());
         q.gate = Gate::Starting(conn, sub.message.clone());
         self.show_queue(id);

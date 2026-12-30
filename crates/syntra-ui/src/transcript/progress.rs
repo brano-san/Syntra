@@ -14,6 +14,7 @@ enum Stage {
     Permission,
     Question,
     Stopping,
+    StopUnconfirmed,
     Succeeded,
     Failed,
     Cancelled,
@@ -169,7 +170,7 @@ impl SidebarOperation {
 impl Stage {
     fn current(doc: &Document, status: &SessionStatus, turn: &Turn, now_ms: i64) -> Self {
         if turn.interrupting {
-            return Self::Stopping;
+            return if status.stop_unconfirmed { Self::StopUnconfirmed } else { Self::Stopping };
         }
         if let Some(pending) = status.approvals.iter().find(|p| !p.answered) {
             return if matches!(pending.request.subject, ApprovalSubject::Questions(_)) { Self::Question } else { Self::Permission };
@@ -248,6 +249,7 @@ impl Stage {
             Self::Agents => ("Waiting for agents", "Жду агентов"),
             Self::Question => ("Waiting for an answer", "Жду ответа"),
             Self::Permission => ("Waiting for approval", "Жду разрешения"),
+            Self::StopUnconfirmed => ("Stop unconfirmed", "Остановка не подтверждена"),
             Self::Stopping => ("Stopping", "Останавливаю работу"),
             Self::Succeeded => ("Action completed", "Действие выполнено"),
             Self::Failed => ("Action failed", "Ошибка действия"),
@@ -263,7 +265,7 @@ impl Stage {
     fn color(self, p: crate::theme::Palette) -> Color {
         match self {
             Self::Agents | Self::Permission | Self::Question => p.amber,
-            Self::Cancelled | Self::Stopping => p.neutral,
+            Self::Cancelled | Self::Stopping | Self::StopUnconfirmed => p.neutral,
             Self::Succeeded => p.green,
             Self::Failed => p.secondary,
             _ => p.blue,
@@ -271,7 +273,7 @@ impl Stage {
     }
 
     fn immediate(self) -> bool {
-        matches!(self, Self::Permission | Self::Question | Self::Stopping | Self::Sleep | Self::Compacting)
+        matches!(self, Self::Permission | Self::Question | Self::Stopping | Self::StopUnconfirmed | Self::Sleep | Self::Compacting)
     }
 }
 
@@ -365,7 +367,7 @@ impl TranscriptView {
         };
         let title = if state.shown == Stage::Sleep {
             ui.say("Elapsed this turn", "Весь ход")
-        } else if matches!(state.shown, Stage::Agents | Stage::Permission | Stage::Question | Stage::Stopping) {
+        } else if matches!(state.shown, Stage::Agents | Stage::Permission | Stage::Question | Stage::Stopping | Stage::StopUnconfirmed) {
             ui.say("Turn", "Ход")
         } else {
             ui.say("Working", "Работаю")

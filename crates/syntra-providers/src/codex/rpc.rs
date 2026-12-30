@@ -233,6 +233,7 @@ pub(super) enum Pending {
     Start(SessionId, NativeId),
     Steer(SessionId, NativeId, NativeId),
     Interrupt(SessionId, NativeId),
+    Probe(SessionId, NativeId, NativeId),
     Compact(SessionId),
     List(SessionId, NativeId),
     Stop(SessionId, NativeId, NativeId, u32),
@@ -252,6 +253,7 @@ impl Pending {
             | Self::Latest(id, _)
             | Self::Start(id, ..)
             | Self::Steer(id, ..)
+            | Self::Probe(id, ..)
             | Self::Interrupt(id, _)
             | Self::Compact(id)
             | Self::List(id, _)
@@ -528,6 +530,13 @@ impl CodexAdapter {
                     );
                 }
             }
+            Pending::Probe(session, thread, turn) => {
+                if self.streams.get(&thread.0).is_some_and(|s| s.route.session == session && s.active.as_ref() == Some(&turn)) {
+                    if let Some(terminal) = array(&result, "data").iter().find(|t| string(t, "id") == Some(turn.as_str()) && matches!(string(t, "status"), Some("completed" | "failed" | "interrupted"))) {
+                        self.end(now, thread.as_str(), terminal, out);
+                    }
+                }
+            }
             Pending::Interrupt(..) | Pending::Compact(_) | Pending::Unsubscribe(_) => {}
         }
     }
@@ -595,7 +604,9 @@ impl CodexAdapter {
                 }
                 reject(out, s, message_key(&command), RejectReason::Refused, Some(detail(SETTINGS_REJECTED)));
             }
+            Pending::Probe(..) => {}
             Pending::Compact(s) => {
+                out.emit(s, Scope::Foreground, AgentEvent::Compacting(false));
                 if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
                     stream.compacting = false;
                 }

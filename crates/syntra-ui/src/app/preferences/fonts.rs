@@ -31,6 +31,9 @@ pub(super) fn system(l: Lang) -> &'static str {
 }
 
 pub(super) fn preview_style(item: &Item) -> Style {
+    if matches!(item.decor, Decor::InstallCommand) {
+        return Style::Code;
+    }
     match item.action {
         A::Setting(Setting::Menu(Select::CodeFont)) => Style::Code,
         A::Setting(Setting::Menu(Select::Font)) => Style::Prose,
@@ -44,11 +47,19 @@ pub(super) struct Search {
     pub(super) matches: Vec<usize>,
     pub(super) field: u64,
     selected: usize,
+    pub(super) query_focus: bool,
     scroll: f32,
     query: String,
 }
 
 impl App {
+    pub(in crate::app) fn popup_animation_key(&self, popup: &Popup) -> u64 {
+        match (&popup.kind, &self.preferences.font_search) {
+            (Panel::Settings, Some(search)) => search.field,
+            _ => popup.field,
+        }
+    }
+
     pub(super) fn font_button(&self, role: Select) -> Item {
         let l = self.lang();
         let (family, index) = role.family(&self.settings);
@@ -84,23 +95,31 @@ impl App {
             self.effects.push(Effect::ListFonts(request));
         }
         let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings) else { return };
-        self.preferences.font_search = Some(Search { editor: std::mem::replace(&mut p.editor, Editor::from_draft(Draft::default())), field: std::mem::replace(&mut p.field, token()), selected: p.selected, scroll: p.scroll, matches: Vec::new(), query: String::new() });
+        self.preferences.font_search = Some(Search {
+            editor: std::mem::replace(&mut p.editor, Editor::from_draft(Draft::default())),
+            field: std::mem::replace(&mut p.field, token()),
+            selected: p.selected,
+            scroll: p.scroll,
+            query_focus: self.preferences.query,
+            matches: Vec::new(),
+            query: String::new(),
+        });
         self.preferences.query = true;
         self.preferences.menu = Some((role, 0));
-        p.reveal = true;
+        p.reveal = false;
         self.filter_fonts();
     }
 
     pub(super) fn close_fonts(&mut self) {
         let Some(search) = self.preferences.font_search.take() else { return };
         self.preferences.menu = None;
-        self.preferences.query = false;
+        self.preferences.query = search.query_focus;
         if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings) {
             p.field = search.field;
             p.editor = search.editor;
             p.selected = search.selected;
             p.scroll = search.scroll;
-            p.reveal = true;
+            p.reveal = false;
         }
     }
 
@@ -109,6 +128,7 @@ impl App {
             return;
         }
         self.preferences.font_request = None;
+        self.preferences.font_index = families.iter().map(|name| name.to_lowercase()).collect();
         self.preferences.font_names = families;
         self.filter_fonts();
     }
@@ -119,17 +139,21 @@ impl App {
         let (Some(search), Some(p), Some((role, cursor))) = (&mut state.font_search, self.popup.as_mut(), state.menu.as_mut()) else { return };
         p.selected = search.selected;
         p.scroll = search.scroll;
-        p.reveal = true;
+        p.reveal = false;
         let query = p.editor.draft.text.trim().to_lowercase();
         let (family, _) = role.family(&self.settings);
         let legacy = *role == Select::Font && self.settings.appearance.reading_font != 0;
         let selected = if family.is_empty() && !legacy { Some(0) } else { state.font_names.iter().position(|v| v == family).map(|i| i + 1) };
         let old_len = search.matches.len();
         search.matches.clear();
-        search.matches.extend(std::iter::once(system(l)).chain(state.font_names.iter().map(String::as_str)).enumerate().filter_map(|(i, v)| (query.is_empty() || v.to_lowercase().contains(&query)).then_some(i)));
+        if system(l).to_lowercase().contains(&query) {
+            search.matches.push(0);
+        }
+        search.matches.extend(state.font_index.iter().enumerate().filter_map(|(i, name)| (query.is_empty() || name.contains(&query)).then_some(i + 1)));
         state.selected = search.matches.iter().position(|&i| Some(i) == selected);
         if search.query != query || old_len != search.matches.len() {
-            *cursor = 0;
+            *cursor = if query.is_empty() { state.selected.unwrap_or_default() } else { 0 };
+            state.choice_scroll = None;
         }
         search.query = query;
     }

@@ -151,6 +151,7 @@ pub struct Response {
     pub retry: Option<BlockId>,
     pub(crate) edit_prompt: Option<BlockId>,
     pub(crate) approval_mode: bool,
+    pub(crate) grant: Option<ApprovalId>,
     pub(crate) metrics: Option<(BlockId, Arc<syntra_core::transcript::TurnSummary>)>,
     pub(crate) content: Option<Content>,
     pub gallery: Option<GalleryImage>,
@@ -210,7 +211,9 @@ type Region = (BlockId, Leaf, usize);
 
 #[derive(Default)]
 struct Interactions {
+    dismissed_questions: Vec<BlockId>,
     codex: bool,
+    can_grant: bool,
     disclosure: Option<(Expanded, Instant)>,
     prompt_motion: Option<prompts::Motion>,
     prompt_search: Option<prompts::Search>,
@@ -246,20 +249,8 @@ pub(crate) enum ReplyMode {
     Queue,
 }
 
-pub(crate) struct Flight {
-    pub message: syntra_core::ids::NativeId,
-    pub source: Option<Rect>,
-    pub queued: bool,
-    pub start: std::time::Instant,
-}
-
-impl Flight {
-    pub fn progress(&self, now: std::time::Instant) -> f32 {
-        let duration = if self.source.is_some() { 0.335 } else { 0.16 };
-        let t = (now.saturating_duration_since(self.start).as_secs_f32() / duration).min(1.);
-        1. - (1. - t).powi(3)
-    }
-}
+mod delivery;
+pub(crate) use delivery::Flight;
 
 pub struct TranscriptView {
     pub(crate) flights: Vec<Flight>,
@@ -287,21 +278,32 @@ pub struct TranscriptView {
 }
 
 impl TranscriptView {
-    pub(crate) fn animate_submission(&mut self, message: syntra_core::ids::NativeId, source: Option<Rect>, queued: bool) {
-        self.flights.retain(|f| f.message != message);
-        if self.flights.len() >= 8 {
-            self.flights.remove(0);
+    pub(crate) fn animate_submission(&mut self, message: syntra_core::ids::NativeId, revision: u64, source: Rect, queued: bool) {
+        self.flights.clear();
+        self.idle = None;
+        self.flights.push(Flight::new(message, revision, source, queued));
+    }
+
+    pub(crate) fn set_dismissed_questions(&mut self, dismissed: &[BlockId]) {
+        if self.interact.dismissed_questions != dismissed {
+            for id in self.interact.dismissed_questions.iter().chain(dismissed) {
+                self.scroll.invalidate(*id);
+            }
+            self.interact.dismissed_questions.clear();
+            self.interact.dismissed_questions.extend_from_slice(dismissed);
+            self.idle = None;
         }
-        self.flights.push(Flight { message, source, queued, start: std::time::Instant::now() });
     }
 
     pub fn set_provider(&mut self, provider: ProviderKind) -> bool {
         let codex = provider == ProviderKind::Codex;
-        if self.interact.codex == codex {
+        let can_grant = provider.supports_permission(syntra_core::command::PermissionMode::Full);
+        if self.interact.codex == codex && self.interact.can_grant == can_grant {
             return false;
         }
         self.release_layout();
         self.interact.codex = codex;
+        self.interact.can_grant = can_grant;
         true
     }
 
@@ -376,6 +378,12 @@ impl TranscriptView {
                 self.interact.loading.retain(|(b, ..)| *b != id);
                 self.interact.pages.retain(|(b, _), _| *b != id);
                 if let Some(b) = document.block(id) {
+                    if let Body::User { answers: Some(reply), .. } = &b.body {
+                        for pair in &reply.pairs {
+                            cache::discard(self.id, pair.source);
+                            self.scroll.invalidate(pair.source);
+                        }
+                    }
                     if matches!(b.body, Body::Approval { resolution: Some(_), .. }) {
                         self.interact.questions.clear(id)
                     }
@@ -437,6 +445,8 @@ impl TranscriptView {
     }
     pub fn release_layout(&mut self) {
         self.idle = None;
+        self.flights.clear();
+        self.airborne.clear();
         cache::release(self.id);
         self.heights = heights::Heights::default();
         self.metrics = [0.; 7];
@@ -444,11 +454,20 @@ impl TranscriptView {
         self.scroll.clear_layout();
         self.navigator = navigator::Navigator::default();
         let questions = std::mem::take(&mut self.interact.questions);
-        self.interact = Interactions { codex: self.interact.codex, questions, ..Interactions::default() };
+        self.interact = Interactions { codex: self.interact.codex, can_grant: self.interact.can_grant, questions, ..Interactions::default() };
     }
 
     pub fn heap_bytes(&self) -> usize {
-        self.idle.as_ref().map_or(0, frame::Idle::bytes) + self.heights.bytes() + self.navigator.bytes() + self.scroll.bytes() + cache::bytes(self.id) + self.interact.bytes() + self.state.expanded.capacity() * size_of::<Expanded>() + self.requests.capacity() * 8
+        let animation = self.flights.iter().map(Flight::bytes).sum::<usize>() + self.airborne.capacity() * size_of::<syntra_gfx::render::Instance>();
+        animation
+            + self.idle.as_ref().map_or(0, frame::Idle::bytes)
+            + self.heights.bytes()
+            + self.navigator.bytes()
+            + self.scroll.bytes()
+            + cache::bytes(self.id)
+            + self.interact.bytes()
+            + self.state.expanded.capacity() * size_of::<Expanded>()
+            + self.requests.capacity() * 8
     }
 
     pub(crate) fn nodes(&self) -> &[Node] {

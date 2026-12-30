@@ -240,6 +240,54 @@ fn process_usage_keeps_caption_hits_and_details_at_all_scales() {
 }
 
 #[test]
+fn process_usage_info_handles_hover_focus_click_and_escape_without_moving_rows() {
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(0);
+        let mut cx = Window::default();
+        a.settings.language = language;
+        let zero = Resources { cpu_percent: Some(0), ram_mb: Some(0) };
+        a.set_process_usage(Some(ProcessUsage { total: zero, syntra: Resources::default(), agents: Vec::new(), partial: false }));
+        a.show(Panel::ProcessUsage, Rect::default());
+        frame(&mut a, 1280.);
+        let info_button = button(&a, &Action::ProcessInfo);
+        assert_eq!((info_button.w, info_button.h), (24., 24.));
+        let expanded = |a: &App| a.surface.tree.nodes.iter().find(|n| n.bounds == info_button && n.role == Role::Button).unwrap().expanded.unwrap();
+        assert!(!expanded(&a));
+        let p = a.popup.as_ref().unwrap();
+        assert_eq!(p.entries.len(), 3);
+        assert!(p.entries[1].value.as_ref().unwrap().contains('—'));
+        assert!(p.entries[2].value.as_ref().unwrap().contains("0%"));
+        let total = p.entries[2].name.clone();
+        let bounds = |a: &App| a.surface.tree.nodes.iter().find(|n| n.name == total && n.value.is_some()).unwrap().bounds;
+        let initial = bounds(&a);
+        let (x, y) = (info_button.x + 10., info_button.y + 10.);
+        a.event(Event::MouseMove { x, y, mods: Mods::NONE }, &mut cx);
+        let start = a.hover_since;
+        let mut g = Gfx::new(TestText, 65536);
+        for ms in [349, 350] {
+            a.frame(&mut g, FrameInfo { now: start + Duration::from_millis(ms), ..info(1280., 720.) });
+            assert_eq!(expanded(&a), ms == 350);
+        }
+        a.event(Event::MouseLeave, &mut cx);
+        frame(&mut a, 1280.);
+        assert!(!expanded(&a));
+        key(&mut a, &mut cx, Key::Tab, Mods::NONE);
+        frame(&mut a, 1280.);
+        assert!(expanded(&a));
+        key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+        frame(&mut a, 1280.);
+        assert!(!expanded(&a));
+        click(&mut a, &mut cx, Action::ProcessInfo);
+        assert!(expanded(&a));
+        click(&mut a, &mut cx, Action::ProcessInfo);
+        assert!(!expanded(&a));
+        assert_eq!(bounds(&a), initial);
+        key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+        assert!(a.popup.is_none());
+    }
+}
+
+#[test]
 fn process_usage_appearance_setting_survives_reload_independently_of_quota() {
     let mut a = scene(0);
     a.settings = serde_json::from_str("{}").unwrap();

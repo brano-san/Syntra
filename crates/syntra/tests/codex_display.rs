@@ -16,7 +16,7 @@ fn codex_display_and_presets_work_inside_the_chat() {
     assert!(context.name.ends_with("100% free"));
     s.shot("codex-context");
     s.hit(context.bounds);
-    s.wait("context report", |t| t.nodes.iter().any(|n| n.name == "Context tokens" && n.value.as_deref() == Some("15 / 258400")));
+    s.wait("context report", |t| t.nodes.iter().any(|n| n.name == "Context tokens" && n.value.as_deref() == Some("15 / 258,400")));
     s.shot("codex-context-report");
     s.key(Key::Escape, Mods::NONE);
     s.say(0, "edit");

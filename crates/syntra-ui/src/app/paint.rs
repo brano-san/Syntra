@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::symbols::{self, Symbol};
 mod side_panel;
 mod pane_tools;
 use std::hash::{Hash, Hasher, DefaultHasher};
@@ -143,13 +144,44 @@ impl Surface {
         self.tree.nodes.push(n);
         self.tree.nodes.last_mut()
     }
+    pub(super) fn navigation_button<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, action: Action, label: L, shortcut: Option<&str>) {
+        let p = ui.palette;
+        let k = ui.scale;
+        let enabled = action != Action::Disabled;
+        let text = Lang(ui.russian).t(label);
+        let hot = ui.hovered(r);
+        if let Some(color) = self.feedback.hover(ui, r, enabled && hot) {
+            ui.gfx.dl.round_rect(r.inset(k, k), color, 5. * k);
+        }
+        let ink = if !enabled {
+            p.decoration
+        } else if hot {
+            p.text
+        } else {
+            p.secondary
+        };
+        let direction = if label == L::Back { -1. } else { 1. };
+        let point = |(x, y): (f32, f32)| (r.x + r.w * 0.5 + x * direction * k, r.y + r.h * 0.5 + y * k);
+        ui.gfx.dl.polyline(&[(-6., 0.), (6., 0.)].map(point), 1.5 * k, ink);
+        ui.gfx.dl.polyline(&[(1., -5.), (6., 0.), (1., 5.)].map(point), 1.5 * k, ink);
+        if let Some(node) = self.put(r, action, Role::Button, text) {
+            node.show_help = true;
+            node.help = Some(shortcut.map_or_else(|| text.to_owned(), |keys| format!("{text} · {keys}")));
+        }
+    }
+
     pub(super) fn button<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, a: Action, name: &str, text: &str) {
         let p = ui.palette;
         if let Some(hover) = self.feedback.hover(ui, r, ui.hovered(r) && a != Action::Disabled) {
             ui.gfx.dl.round_rect(r.inset(1., 2.), hover, 5. * ui.scale)
         }
         let color = if a == Action::Disabled { p.secondary } else { p.text };
-        center(ui, r, text, Style::Control, color);
+        match (&a, text) {
+            (Action::Close(_), _) => Symbol::Close.draw(&mut ui.gfx.dl, r, 12. * ui.scale, color),
+            (_, "＋" | "+") => Symbol::Plus.draw(&mut ui.gfx.dl, r, 16. * ui.scale, color),
+            (_, "…") => Symbol::More.draw(&mut ui.gfx.dl, r, 16. * ui.scale, color),
+            _ => center(ui, r, text, Style::Control, color),
+        }
         if let Some(n) = self.put(r, a, Role::Button, name) {
             if !name.is_empty() && (text.is_empty() || text.chars().all(|c| !c.is_alphanumeric()) || ui.hovered(r) && ui.measure(text, Style::Control) > r.w) {
                 n.show_help = true;
@@ -164,6 +196,7 @@ impl App {
         self.drain();
         self.resume_notification();
         self.usage_tick(info.now);
+        self.maintenance.verification_timeout(info.now);
         let k = info.scale.max(0.5);
         self.scale = k;
         let (w, h) = (info.width, info.height);
@@ -216,6 +249,25 @@ impl App {
         p.tabs = p.tabs.alpha(opacity(look.background));
         self.refresh_docs |= gfx.atlas_reset || gfx.cache_bytes() == 0;
         let show_panes = self.held.is_none() && !self.stats.open;
+        for (id, revision, range) in self.surface.composer_paints.drain(..) {
+            let Some(chat) = self.chats.get_mut(&id) else { continue };
+            let Some(stream) = chat.streams.get_mut(&Scope::Foreground) else { continue };
+            if stream.view.flights.is_empty() {
+                continue;
+            }
+            let active = self
+                .layout
+                .session_tab(id)
+                .or_else(|| self.fresh.iter().find_map(|(&t, &s)| (s == id).then_some(t)))
+                .is_some_and(|tab| self.layout.home(tab).is_some_and(|pane| self.zoomed.is_none_or(|zoom| zoom == pane) && self.layout.pane(pane).is_ok_and(|pane| pane.active == Some(tab))));
+            if !active || !show_panes || self.navigation.hidden || gfx.atlas_reset || chat.scope != Scope::Foreground {
+                stream.view.flights.clear();
+            } else if let Some(glyphs) = gfx.dl.instances.get(range) {
+                for f in &mut stream.view.flights {
+                    f.capture(revision, glyphs, info.now);
+                }
+            }
+        }
         if show_panes {
             self.splits.capture(gfx, &self.layout, self.zoomed);
         } else {
@@ -366,18 +418,7 @@ impl App {
                     }
                 }
             } else {
-                surface.button(&mut ui, r, if unavailable { Action::Disabled } else { a }, l.t(hint), "");
-                let ink = if unavailable {
-                    p.decoration
-                } else if ui.hovered(r) {
-                    p.text
-                } else {
-                    p.secondary
-                };
-                let direction = if hint == L::Back { -1. } else { 1. };
-                let point = |(x, y): (f32, f32)| (r.x + (16. + x * direction) * k, r.y + (16. + y) * k);
-                ui.gfx.dl.polyline(&[(-6., 0.), (6., 0.)].map(point), 1.5 * k, ink);
-                ui.gfx.dl.polyline(&[(1., -5.), (6., 0.), (1., 5.)].map(point), 1.5 * k, ink);
+                surface.navigation_button(&mut ui, r, if unavailable { Action::Disabled } else { a }, hint, None);
             }
         }
         let left = if controls_right < 395. * k { 74. } else { 138. } * k;
@@ -476,7 +517,7 @@ impl App {
                     }
                 }
                 let first = ui.gfx.dl.instances.len();
-                self.tabs(&mut ui, id, r);
+                self.tabs(&mut ui, id, visible);
                 self.surface.parent = id.0;
                 if let Some(s) = session {
                     let body = self.split_side(s, Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), k * ui.text_scale.max(1.));
@@ -536,7 +577,7 @@ impl App {
             self.popup = None;
             self.link_source = None
         }
-        if let Some(field) = self.popup.as_ref().map(|p| p.field) {
+        if let Some(field) = self.popup.as_ref().map(|p| self.popup_animation_key(p)) {
             if let Some(mut parent) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::TableCopy(_))).and_then(|p| p.link_parent.take()) {
                 self.draw_preview(&mut ui, &mut parent, &mut ime);
                 if let Some(p) = &mut self.popup {
@@ -546,7 +587,11 @@ impl App {
             let first = ui.gfx.dl.instances.len();
             ui.pointer = self.pointer;
             self.draw_popup(&mut ui, &mut ime);
-            if !self.popup.as_ref().is_some_and(|p| p.confirmation() || matches!(p.kind, Panel::Link(..) | Panel::Workers(..) | Panel::Confirm(..) | Panel::Select(_, Selector::Model | Selector::Effort))) {
+            if !self
+                .popup
+                .as_ref()
+                .is_some_and(|p| p.confirmation() || matches!(p.kind, Panel::Commands(_, suggestions::Listing::Native(suggestions::Report::Context)) | Panel::Link(..) | Panel::Workers(..) | Panel::Confirm(..) | Panel::Select(_, Selector::Model | Selector::Effort)))
+            {
                 self.transitions.popup(&mut ui, field, first);
             }
         }
@@ -680,7 +725,9 @@ impl App {
         let k = ui.scale;
         let p = ui.palette;
         let desired = if let Some(pop) = &self.popup {
-            if let Some(op) = pop.worker_list.control(pop.field) {
+            if pop.kind == Panel::ProcessUsage && pop.process_info.focused() {
+                Some(Action::ProcessInfo)
+            } else if let Some(op) = pop.worker_list.control(pop.field) {
                 Some(op)
             } else if pop.kind == Panel::Settings && self.settings_focus().is_some() {
                 self.settings_focus()
@@ -707,6 +754,9 @@ impl App {
         }
         if self.popup.as_ref().is_some_and(|pop| matches!(pop.kind, Panel::Workers(..) | Panel::Confirm(..))) {
             self.worker_tip(ui);
+            return;
+        }
+        if self.process_tip(ui) {
             return;
         }
         if self.draw_attachment_preview(ui) {
@@ -756,7 +806,7 @@ impl App {
         self.anchored_tip(ui, msg, x, y, bottom);
     }
 
-    fn anchored_tip<B: TextBackend>(&self, ui: &mut Ui<'_, B>, msg: &str, x: f32, y: f32, bottom: f32) {
+    pub(super) fn anchored_tip<B: TextBackend>(&self, ui: &mut Ui<'_, B>, msg: &str, x: f32, y: f32, bottom: f32) {
         let (p, k) = (ui.palette, ui.scale);
         let mut wrapped = Vec::new();
         for line in msg.lines().take(8) {
@@ -796,11 +846,11 @@ impl App {
         let l = self.lang();
         let p = ui.palette;
         let h = 34. * k;
-        let strip = Rect::new(r.x, r.y, r.w, h);
+        let strip = Rect::new(r.x, r.y, r.w, h.min(r.h));
         ui.gfx.dl.rect(strip, p.tabs);
         self.surface.group(Role::TabList, l.t(L::Tabs), strip, Region::Tabs, id.0 ^ 0x4000000000000000);
         let count = pane.tabs.len().max(1) as f32;
-        let zoom_width = if self.layout.focus_history().len() > 1 { 34. * k } else { 0. };
+        let zoom_width = if self.layout.focus_history().len() > 1 { (34. * k).min(strip.w) } else { 0. };
         let request = self.zoomed.and_then(|_| {
             let current = self.current();
             let chat = self.navigation.work_groups().filter(|(group, _)| matches!(group, navigation::WorkGroup::Permission | navigation::WorkGroup::Answer)).flat_map(|(_, ids)| ids).find_map(|&id| self.chats.get(&id).filter(|_| Some(id) != current))?;
@@ -818,17 +868,17 @@ impl App {
         });
         let prompt_width = request.as_ref().map_or(0., |v| v.3);
         let available = r.w - zoom_width - prompt_width;
-        let over = count > 1. && count * 128. * k > available - 36. * k;
+        let over = count > 1. && available > 114. * k && count * 128. * k > available - 36. * k;
         let room = (available - if over { 84. * k } else { 36. * k }).max(1.);
         let cap = if let [tab] = pane.tabs.as_slice() {
             let chat = self.session(tab.id).and_then(|id| self.chats.get(&id));
             let title = chat.map_or(l.t(L::New).into(), |c| self.codex_tab_title(c, l));
             let preferred = ui.measure(&title, Style::Control).ceil() + if tab.pinned { 91. } else { 77. } * k;
-            preferred.clamp(220. * k, 380. * k).min((room - 28. * k).max(220. * k))
+            preferred.clamp(220. * k, 380. * k)
         } else {
             220. * k
         };
-        let tw = (room / count).clamp(128. * k, cap).min(room);
+        let tw = if over { (128. * k).min(room) } else { (room / count).min(cap) };
         let rail = self.rails.entry(id).or_default();
         rail.max = (count * tw - room).max(0.);
         if pane.active != rail.shown || rail.strip.w != strip.w {
@@ -846,7 +896,7 @@ impl App {
         self.surface.clip(Some(viewport));
         let first = ui.gfx.dl.instances.len();
         let dragging = matches!(&self.capture, Some(Capture::Drag(d)) if d.moving && !matches!(d.origin, Action::Expand(_)));
-        let (selection, end) = rail.animate(ui, pane, viewport, tw, dragging, &mut self.surface);
+        let (selection, end) = rail.animate(ui, pane, viewport, tw, dragging || self.splits.column.is_some(), &mut self.surface);
         if let Some(tile) = selection.map(|r| r.inset(2. * k, 3. * k)) {
             ui.gfx.dl.round_rect(tile, p.selected, 6. * k);
             if self.layout.focused() == id && self.solved.panes.len() > 1 {
@@ -869,7 +919,7 @@ impl App {
             let mut x = tab.x + 10. * k;
             if let Some(c) = chat.filter(|c| c.meta.project.0 != 0 || c.meta.projectless()) {
                 if self.settings.project_icons && tab.w >= 80. * k {
-                    let art = Rect::new(x, r.y + 9. * k, 16. * k, 16. * k);
+                    let art = Rect::new(x, tab.y + (tab.h - 16. * k) * 0.5, 16. * k, 16. * k);
                     if c.meta.projectless() {
                         sidebar::chat_icon(ui, art);
                     } else {
@@ -924,7 +974,7 @@ impl App {
                 }
             }
             if close && tab.w >= 28. * k {
-                self.surface.button(ui, Rect::new(tab.right() - 24. * k, r.y + 7. * k, 20. * k, 20. * k), Action::Close(t.id), l.t(L::CloseTab), "×")
+                self.surface.button(ui, Rect::new(tab.right() - 24. * k, tab.y + (tab.h - 20. * k) * 0.5, 20. * k, 20. * k), Action::Close(t.id), l.t(L::CloseTab), "×")
             }
         }
         ui.gfx.dl.confine(first, viewport);
@@ -938,20 +988,23 @@ impl App {
             }
         }
         let (action, label) = if self.settings.preferred_provider().is_some() { (Action::New(id), L::New) } else { (Action::ManageProviders, L::EnableProvider) };
-        self.surface.button(ui, Rect::new(x, r.y, 36. * k, h), action, l.t(label), "＋");
+        let plus = Rect::new(x, r.y, (36. * k).min((r.right() - zoom_width - prompt_width - x).max(0.)), h);
+        if plus.w >= 16. * k {
+            self.surface.button(ui, plus, action, l.t(label), "＋");
+        }
         if let Some((session, label, name, width, text)) = request {
             let area = Rect::new(r.right() - zoom_width - width, r.y, width, h);
             self.surface.button(ui, area, Action::Working(session), &name, "");
             prompt_label(ui, area.inset(7. * k, 0.), label, &text);
         }
-        if zoom_width > 0. {
+        if zoom_width >= 20. * k {
             let area = Rect::new(r.right() - zoom_width, r.y, zoom_width, h);
             let zoomed = self.zoomed.is_some();
             self.surface.button(ui, area, Action::ZoomPane(id), l.t(if zoomed { L::RestorePanes } else { L::ZoomPane }), "");
             let edge = if zoomed { 2. } else { 7. };
             let end = 9. - edge;
             for (dx, dy) in [(-k, -k), (k, -k), (k, k), (-k, k)] {
-                let pt = |x: f32, y: f32| (area.x + 17. * k + x * dx, area.y + 17. * k + y * dy);
+                let pt = |x: f32, y: f32| (area.x + area.w * 0.5 + x * dx, area.y + area.h * 0.5 + y * dy);
                 ui.gfx.dl.polyline(&[pt(edge, end), pt(edge, edge), pt(end, edge)], 1.4 * k, p.secondary);
             }
         }
@@ -1106,10 +1159,7 @@ fn sidebar_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: L, x: f32, y: f32) {
             dl.outline(rect(-8., -7., 16., 14.), color, 2.5 * k, stroke);
             dl.polyline(&[(x - 2.5 * k, y - 6.5 * k), (x - 2.5 * k, y + 6.5 * k)], stroke, color);
         }
-        L::New | L::EnableProvider => {
-            dl.round_rect(rect(-6., -0.7, 12., 1.4), color, k);
-            dl.round_rect(rect(-0.7, -6., 1.4, 12.), color, k)
-        }
+        L::New | L::EnableProvider => Symbol::Plus.draw(dl, rect(-8., -8., 16., 16.), 16. * k, color),
         L::Search => {
             dl.ring(rect(-7., -7., 11., 11.), color, stroke);
             dl.polyline(&[(x + 2.25 * k, y + 2.25 * k), (x + 6. * k, y + 6. * k)], stroke, color)

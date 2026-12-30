@@ -663,6 +663,12 @@ impl Engine {
     }
 
     pub(super) fn completed(&mut self, job: Completed) {
+        if let Ok(Output { update: Some(Update::Installing { request, event }), .. }) = &job.result {
+            if matches!(self.pool.pending.get(&job.id), Some((Key::Maintenance(id), cancel, _)) if id == request && cancel.check().is_ok()) {
+                self.emit(Update::Installing { request: *request, event: *event });
+            }
+            return;
+        }
         let Some((key, cancel, _)) = self.pool.pending.remove(&job.id) else { return };
         self.pool.utilities.remove(&job.id);
         if let Some((scope, install)) = self.pool.maintenance.remove(&job.id) {
@@ -1092,7 +1098,10 @@ impl Job {
                 Update::ImportListing { request, listing }
             }
             Effect::ImportOne { request, entry, project, workspace } => {
-                let (archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider)?.for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
+                let (mut archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider)?.for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
+                if archive.preview.title.is_empty() {
+                    archive.preview.title.clone_from(&entry.title);
+                }
                 return Ok(Output { archive: Some(Box::new(import::Imported { request, project, workspace, archive, stamp })), ..Output::default() });
             }
             Effect::WatchGit { roots, include_untracked } => {

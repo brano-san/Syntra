@@ -128,7 +128,6 @@ impl Window {
 }
 
 pub(super) fn year(now: &Zoned, shift: i32) -> Result<(Date, Date)> {
-    let edge = now.date().tomorrow().map_err(invalid)?;
-    let end = shift.clamp(-999, 0);
-    Ok((edge.checked_add((end - 1).years()).map_err(invalid)?, edge.checked_add(end.years()).map_err(invalid)?))
+    let start = now.date().first_of_year().checked_add(shift.clamp(-999, 0).years()).map_err(invalid)?;
+    Ok((start, start.checked_add(1.year()).map_err(invalid)?))
 }

@@ -300,14 +300,16 @@ fn feedback31_35() {
     scene.event(Event::Key { key: syntra_gfx::input::Key::Escape, mods: Mods::NONE, pressed: true, repeat: false }, &mut stage::Desk::default());
     click(&mut scene, &mut screen, Role::TreeItem, "Приложение", MouseButton::Right);
     click(&mut scene, &mut screen, Role::MenuItem, "Импортировать чаты", MouseButton::Left);
+    click(&mut scene, &mut screen, Role::Button, "Локально · Подключено", MouseButton::Left);
     click(&mut scene, &mut screen, Role::MenuItem, "WSL · dev@Ubuntu", MouseButton::Left);
+    click(&mut scene, &mut screen, Role::Button, "Claude Code", MouseButton::Left);
     click(&mut scene, &mut screen, Role::MenuItem, "Codex", MouseButton::Left);
     let request = scene
         .0
         .take_effects()
         .into_iter()
         .find_map(|effect| match effect {
-            Effect::BrowseImport { request, target, .. } if target == linux => Some(request),
+            Effect::BrowseImport { request, target, provider: ProviderKind::Codex } if target == linux => Some(request),
             _ => None,
         })
         .unwrap();
@@ -323,14 +325,15 @@ fn feedback31_35() {
             model: None,
             date: Some("2026-12-28".into()),
             at_ms: now,
+            last_activity_ms: now,
             count: Some(12),
             damaged: false,
         }));
     }
     scene.0.update(Update::ImportListing { request, listing });
-    click(&mut scene, &mut screen, Role::MenuItem, "Проверить сборку для Linux", MouseButton::Left);
+    click(&mut scene, &mut screen, Role::ToggleButton, "Проверить сборку для Linux", MouseButton::Left);
     let tree = pair_shot(&mut screen, &mut scene, "feedback35-wsl");
-    assert!(tree.nodes.iter().any(|n| n.name == "Импортировать выбранные" && n.value.as_deref() == Some("1")));
+    assert!(tree.nodes.iter().any(|n| n.name == "Импортировать выбранные (1)"));
     assert!(!scene.0.take_effects().iter().any(|e| matches!(e, Effect::ImportOne { .. })));
 }
 

@@ -142,12 +142,18 @@ fn create_bound(db: &Connection, m: SessionMeta, inherited: bool) -> Result<()> 
     let project = (!m.projectless()).then_some(m.project.0);
     if !inherited && m.history.review.is_none() {
         if let Some(id) = project {
+            if m.history.source.is_some() && !db.prepare_cached("SELECT 1 FROM projects WHERE id=? AND NOT archived")?.exists([id])? {
+                return Err(Error::Missing);
+            }
             let root = db.query_row("SELECT root FROM workspaces WHERE id=? AND project=? AND project NOT IN removed_projects", (m.workspace.0, id), |r| r.get::<_, Vec<u8>>(0)).optional()?.ok_or(Error::Missing)?;
             if decode::<TargetPath>(&root)? != m.root {
                 return Err(Error::AlreadyBound);
             }
-        } else if !m.isolated_root() || db.prepare_cached("SELECT 1 FROM workspaces WHERE id=?")?.exists([m.workspace.0])? {
-            return Err(Error::AlreadyBound);
+        } else {
+            let detached = m.project.0 == 0 && m.root.path.is_empty() && m.history.source.is_some() && m.history.import_stamp.is_some() && m.external_id.is_none();
+            if !detached && !m.isolated_root() || db.prepare_cached("SELECT 1 FROM workspaces WHERE id=?")?.exists([m.workspace.0])? {
+                return Err(Error::AlreadyBound);
+            }
         }
     }
     if let Some(facts) = m.facts.as_ref() {

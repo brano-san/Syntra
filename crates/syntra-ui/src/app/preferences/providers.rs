@@ -1,11 +1,10 @@
 use super::*;
-use syntra_core::maintenance::{Installer, Operation};
+use syntra_core::maintenance::Operation;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::app) enum FieldKind {
     Preferred,
     Application(ProviderKind),
-    Installer(ProviderKind),
     Environment,
     Access,
     Model(ProviderKind),
@@ -15,7 +14,6 @@ pub(in crate::app) enum FieldKind {
 #[derive(Clone, PartialEq)]
 pub(super) enum Value {
     Preferred(ProviderKind),
-    NewInstall(Target, Installer),
     Install(Target, Box<syntra_core::maintenance::Ticket>),
     Check,
     NoAction,
@@ -49,24 +47,6 @@ impl App {
         let l = self.lang();
         let mut choices = Vec::new();
         let current = match field {
-            FieldKind::Installer(p) => {
-                let target = self.settings_target();
-                let windows = cfg!(windows) && target.is_local();
-                if self.can_install(p, &target) {
-                    for installer in Installer::ALL {
-                        if installer.command(p, windows).is_some() {
-                            let name = match installer {
-                                Installer::Official if l.0 => "Официальный установщик",
-                                Installer::Official => "Official installer",
-                                Installer::Npm => "npm",
-                                Installer::WinGet => "WinGet",
-                            };
-                            choices.push((name.into(), Value::NewInstall(target.clone(), installer)));
-                        }
-                    }
-                }
-                Value::NoAction
-            }
             FieldKind::Application(p) => {
                 let target = self.settings_target();
                 if let Some(ticket) = self.maintenance.ticket(p, &target) {
@@ -144,9 +124,9 @@ impl App {
         match (field, value) {
             (FieldKind::Application(p), Value::Check) => return self.maintain_provider(p, None),
             (FieldKind::Application(p), Value::Install(_, ticket)) => return self.maintain_provider(p, Some(Operation::Update(ticket))),
-            (FieldKind::Installer(p), Value::NewInstall(target, installer)) => return self.settings_route(Page::Providers, Route::Install(p, target, installer)),
             (FieldKind::Environment, Value::Environment(target)) => {
                 self.preferences.environment = Some(target);
+                self.inspect_installers();
                 return;
             }
             (FieldKind::Preferred, Value::Preferred(provider)) => self.settings.preferred = provider,
@@ -230,17 +210,12 @@ impl App {
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
         let target = self.settings_target();
         let mut rows = Vec::new();
-        if let Route::Install(p, target, installer) = &self.preferences.route {
-            return self.installation_rows(*p, target, *installer);
-        }
         let selected = match self.preferences.route {
             Route::Provider(p) => Some(p),
             _ => None,
         };
         let catalog = matches!(self.preferences.route, Route::Catalog);
-        if selected.is_some() || catalog {
-            rows.push(Item::new(l.t(L::Back), A::Setting(Setting::Return)).value(l.t(L::Providers)));
-        } else {
+        if selected.is_none() && !catalog {
             let preferred = self.settings.preferred_provider();
             if let Some(p) = preferred {
                 let hint = if p == self.settings.preferred {
@@ -254,7 +229,7 @@ impl App {
             }
             rows.push(Item::new(l.t(L::Accounts), Action::Open(Panel::Accounts(None))).help(say("CLI profiles, sign-in and defaults", "Профили CLI, вход и выбор по умолчанию")));
         }
-        if self.targets.len() > 1 || !target.is_local() {
+        if selected.is_some() || self.targets.len() > 1 || !target.is_local() {
             rows.push(picker(
                 FieldKind::Environment,
                 say("Check availability in", "Проверить доступность в среде"),
@@ -288,6 +263,7 @@ impl App {
                 rows.push(Item::new(name, A::Setting(Setting::Inspect(p))).help(detail).value(if on { &status } else { say("Set up", "Настроить") }));
                 continue;
             }
+            rows.extend(self.provider_status(p, &target));
             if let ProviderKind::Acp(a) = p {
                 let text = say("Install and sign in to this CLI in the selected environment. CLI charges may apply.", "Установите CLI и войдите в выбранной среде. Возможны расходы по тарифу CLI.");
                 rows.push(Item::new(integration, A::Disabled).help(format!("{text} {} {}", a.program(), a.args().join(" "))));
@@ -302,12 +278,10 @@ impl App {
             if !on {
                 continue;
             }
-            if let ProviderKind::Acp(agent) = p {
-                let (summary, diag) = self.provider_summary(&target, p);
-                let scope = QuotaScope { provider: p, target: target.clone(), login: None };
-                let action = if matches!(self.setup.get(&(p, target.clone(), None)), Some(ProviderSetup::Checking)) { A::Disabled } else { A::LoginRefresh(scope) };
-                let help = diag.unwrap_or_else(|| say("Checks CLI and models. May create an empty session.", "Проверка CLI и моделей может создать пустую сессию.").into());
-                rows.push(Item::new(format!("{} · {}", l.t(L::Setup), agent.program()), action).value(&summary).help(help));
+            if p.is_acp() {
+                if target.is_local() {
+                    rows.push(Item::new(say("Choose executable…", "Выбрать исполняемый файл…"), A::ConfigureProvider(p, false)).value(say("Browse…", "Обзор…")));
+                }
                 if let Some(ProviderSetup::SignedOut { executable, command }) = self.setup.get(&(p, target.clone(), None)) {
                     rows.push(self.login_item(&target, p, executable, command));
                 }
@@ -315,23 +289,9 @@ impl App {
                     continue;
                 }
             } else {
-                if self.can_install(p, &target) {
-                    let label = say("Install", "Установить");
-                    let detail = say("Choose a method and review the command before installing.", "Выберите способ и проверьте команду перед установкой.");
-                    rows.push(picker(FieldKind::Installer(p), format!("{label} {}", p.display_name()), label, format!("{} · {detail}", self.install_target(&target))));
-                    if self.maintenance.problem(p, &target) {
-                        rows.push(self.application_row(p, &target));
-                    }
-                } else {
-                    rows.push(self.application_row(p, &target));
-                }
-                match self.setup.get(&(p, target.clone(), None)) {
-                    Some(ProviderSetup::SignedOut { executable, command }) => rows.push(self.login_item(&target, p, executable, command)),
-                    Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Incompatible { .. } | ProviderSetup::Foreign { .. } | ProviderSetup::Failed { .. }) if !self.maintenance.provider_busy(p) => {
-                        let (summary, detail) = self.provider_summary(&target, p);
-                        rows.push(Item::new(l.t(L::Setup), A::Check(target.clone())).value(&summary).help(detail.unwrap_or_else(|| l.target(&target))));
-                    }
-                    _ => {}
+                rows.extend(self.installation_rows(p, &target));
+                if let Some(ProviderSetup::SignedOut { executable, command }) = self.setup.get(&(p, target.clone(), None)) {
+                    rows.push(self.login_item(&target, p, executable, command));
                 }
             }
             let catalogue = self.settings_models(p);
@@ -357,22 +317,7 @@ impl App {
         if catalog || selected.is_some() {
             return rows;
         }
-        if self.settings.enabled_providers().any(ProviderKind::has_local_history) {
-            rows.push(Item::new(say("Import conversations", "Импортировать чаты"), A::OpenImport(None)).value(say("Import", "Импорт")));
-        }
         rows.push(Item::new(Page::Hosts.label(l), A::Setting(Setting::Page(Page::Hosts))).help(say("Check installations and manage sign-in for each environment", "Проверить установку и вход отдельно для каждой среды")).value(say("Manage", "Управление")));
         rows
-    }
-
-    pub(in crate::app) fn settings_wheel(&mut self, by: f32) -> bool {
-        if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
-            return false;
-        }
-        let Some((kind, n)) = self.preferences.menu else { return false };
-        let key = if by < 0. { Key::Up } else { Key::Down };
-        if n > 0 || by > 0. {
-            self.settings_key(key, Mods::NONE, false);
-        }
-        self.preferences.menu.is_some_and(|(active, _)| active == kind)
     }
 }

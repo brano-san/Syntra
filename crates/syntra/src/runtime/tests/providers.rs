@@ -187,7 +187,7 @@ fn cancel_deferred_install_is_request_and_target_specific() {
     use syntra_ui::effect::MaintenanceFailure;
     let (mut e, log) = engine();
     let effect = |request, target, operation| Effect::Maintain { request, target, provider: ProviderKind::Codex, install: Some(operation) };
-    e.effect(effect(500, Target::Local, Operation::Install(Installer::Official)));
+    e.effect(effect(500, Target::Local, Operation::Install(Installer::Official, "preview".into())));
     e.effect(effect(500, Target::wsl("guid", "Ubuntu", "dev"), Operation::Cancel));
     e.effect(effect(501, Target::Local, Operation::Cancel));
     assert!(log.ui.lock().unwrap().iter().all(|u| !matches!(u, Update::Maintenance { .. })));

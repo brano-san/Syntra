@@ -147,7 +147,7 @@ fn typing_preedit_attachment_dismissal_and_queued_messages_suppress_delayed_sugg
                 key(&mut a, &mut cx, Key::Escape, Mods::NONE);
             }
             _ => {
-                let item = Arc::new(QueueItem { message: "next".into(), draft: Draft::default() });
+                let item = Arc::new(QueueItem { answers: None, message: "next".into(), draft: Draft::default() });
                 a.update(Update::Queue { session: id, state: QueueView { items: vec![item], ..Default::default() } });
                 a.update(Update::Queue { session: id, state: QueueView::default() });
             }

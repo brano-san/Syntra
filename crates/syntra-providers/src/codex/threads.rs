@@ -60,6 +60,7 @@ pub(super) struct Stream {
     pub unknown_turn: bool,
     pub compacting: bool,
     last_boundary: Option<NativeId>,
+    last_context_turn: Option<NativeId>,
     retried: Option<NativeId>,
     pub preparing: Option<ProviderSettings>,
     pub closed: VecDeque<NativeId>,
@@ -88,6 +89,7 @@ impl Stream {
             settings,
             compacting: false,
             last_boundary: None,
+            last_context_turn: None,
             retried: None,
             preparing: None,
             active: None,
@@ -115,6 +117,7 @@ impl Stream {
             return;
         }
         self.last_boundary = Some(turn.into());
+        self.last_context_turn = None;
         let automatic = !self.compacting && self.active.is_some();
         self.compacting = false;
         self.route.emit(out, AgentEvent::HistoryBoundary { compacted: true, automatic });
@@ -384,6 +387,7 @@ impl CodexAdapter {
             AgentCommand::Compact => {
                 if let Some(stream) = self.streams.get_mut(&thread.0) {
                     stream.compacting = true;
+                    stream.route.emit(out, AgentEvent::Compacting(true));
                 }
                 self.call(Pending::Compact(session), "thread/compact/start", json!({"threadId":thread}), out)
             }
@@ -441,6 +445,7 @@ impl CodexAdapter {
         stream.compacting = false;
         stream.preparing = None;
         stream.active = Some(turn.clone());
+        stream.last_context_turn = None;
         stream.failed = None;
         stream.reported = None;
         stream.warned = None;
@@ -528,6 +533,8 @@ impl CodexAdapter {
             quota = stream.child_owner == self.owner_epoch && account::exhausted(message);
             stream.reported = Some(message.clone());
         }
+        stream.last_context_turn = (stream.last_boundary.as_ref() != Some(&turn)).then(|| turn.clone());
+        self.pending.retain(|_, p| !matches!(p, Pending::Interrupt(id, t) | Pending::Probe(id, _, t) if *id == stream.route.session && *t == turn));
         stream.remember_end(turn.clone());
         self.approvals.end(thread, &turn, out);
         stream.agent_ended(now, &outcome, out);
@@ -708,12 +715,16 @@ impl CodexAdapter {
                 }
             }
             "thread/tokenUsage/updated" => {
-                if stream.active.as_ref().map(NativeId::as_str) != Some(turn) {
+                let current = stream.active.as_ref().map(NativeId::as_str) == Some(turn);
+                let late = stream.active.is_none() && !stream.busy() && stream.last_context_turn.as_ref().map(NativeId::as_str) == Some(turn);
+                if !current && !late {
                     self.diagnostics.dropped += 1;
                     return;
                 }
                 let usage = &params["tokenUsage"];
-                stream.usage.observe(usage);
+                if current {
+                    stream.usage.observe(usage);
+                }
                 let model = stream.routed_model.as_deref().or(stream.settings.model.as_deref()).filter(|id| !id.is_empty() && *id != "default");
                 let reported = string(usage, "model").or_else(|| string(&params, "model")).filter(|m| !m.is_empty() && *m != "default");
                 if let Some(id) = reported.filter(|id| id.len() <= 256 && !id.chars().any(char::is_control)) {
@@ -724,8 +735,6 @@ impl CodexAdapter {
                 if let Some(used_tokens) = usage["last"]["totalTokens"].as_u64().filter(|_| reported.is_none() || model.is_none() || reported == model) {
                     let window_tokens = usage["modelContextWindow"].as_u64().filter(|n| *n > 0);
                     route.emit(out, AgentEvent::Context(ContextUsage { used_tokens, window_tokens }));
-                } else {
-                    route.emit(out, AgentEvent::ContextUnavailable);
                 }
             }
             "turn/plan/updated" => {

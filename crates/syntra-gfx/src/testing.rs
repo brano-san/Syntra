@@ -143,6 +143,19 @@ impl Canvas {
                 let (dx, dy) = (px - x, py - y);
                 let mut src = Color(i.color).to_f32();
                 match i.kind {
+                    kind::BAND => {
+                        let [a, b, c, d] = i.uv;
+                        let top = a + (c - a) * dx / w;
+                        let bottom = b + (d - b) * dx / w;
+                        let ratio = ((dy - top) / (bottom - top).max(0.001)).clamp(0., 1.);
+                        src[3] *= ((dy - top).min(bottom - dy) + 0.5).clamp(0., 1.) * (i.radius + (i.border - i.radius) * ratio);
+                    }
+                    kind::SEGMENT => {
+                        let [a, b, c, d] = i.uv;
+                        let (u, v) = (c - a, d - b);
+                        let q = (((dx - a) * u + (dy - b) * v) / (u * u + v * v).max(0.000001)).clamp(0., 1.);
+                        src[3] *= (i.radius + 0.5 - (dx - a - u * q).hypot(dy - b - v * q)).clamp(0., 1.);
+                    }
                     kind::SOLID | kind::SHADOW => {
                         let blur = if i.kind == kind::SHADOW { i.border } else { 0. };
                         let radius = i.radius.min(w.min(h) * 0.5 - blur);

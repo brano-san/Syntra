@@ -42,7 +42,7 @@ fn actions_and_images_survive_restart_and_agent_links_open_the_child() {
     s.hit(after);
     s.wait("image viewer", |tree| has(tree, Role::Dialog, "Image viewer") && has(tree, Role::Image, "after.png"));
     s.key(Key::Escape, Mods::NONE);
-    s.say(0, "agents 2");
+    s.say(0, "agents 2 quick");
     s.wait_text("2 agents · 0 tasks");
     s.wait_text("Agents · 2/2 done");
     s.click(Role::ToggleButton, "Agents · 2/2 done");

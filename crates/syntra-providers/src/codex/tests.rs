@@ -19,6 +19,14 @@ fn new_chat() -> SessionSpec {
     spec(Open::New { wanted: "ignored".into() })
 }
 
+#[test]
+fn detached_server_uses_target_home_and_attached_server_keeps_project_directory() {
+    let mut adapter = CodexAdapter::new(CONN, Target::Local);
+    assert!(adapter.launch().cwd.is_empty());
+    adapter.attach(SID, new_chat(), &mut Outbox::default());
+    assert_eq!(adapter.launch().cwd, "/project");
+}
+
 fn parse(line: &crate::Line) -> Value {
     serde_json::from_slice(&line.bytes).unwrap()
 }
@@ -1944,6 +1952,34 @@ fn current_usage_reports_effective_model_only_for_complete_request_counters() {
 }
 
 #[test]
+fn context_can_arrive_after_turn_completion_but_cannot_replace_the_following_turn() {
+    let (mut a, mut o) = ready();
+    let reading = |turn, used| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":turn,"tokenUsage":{"last":{"totalTokens":used},"modelContextWindow":100}}});
+    feed(&mut a, &mut o, turn("main", "prior", "inProgress"));
+    feed(&mut a, &mut o, turn("main", "prior", "completed"));
+    feed(&mut a, &mut o, reading("prior", 43));
+    feed(&mut a, &mut o, turn("main", "next", "inProgress"));
+    feed(&mut a, &mut o, reading("prior", 81));
+    assert_eq!(apply(o).status().context, Some(ContextUsage { used_tokens: 43, window_tokens: Some(100) }));
+}
+
+#[test]
+fn read_only_turn_probe_requires_an_exact_match_and_only_emits_one_terminal() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "current", "inProgress"));
+    for id in ["old", "current"] {
+        a.probe_turn(SID, &"current".into(), &mut o);
+        let rpc = parse(o.lines.last().unwrap());
+        assert_eq!(rpc["method"], "thread/turns/list");
+        assert_eq!(rpc["params"]["threadId"], "main");
+        feed(&mut a, &mut o, json!({"id":rpc["id"],"result":{"data":[{"id":id,"status":"completed"}]}}));
+        assert_eq!(o.events.iter().filter(|e| matches!(e.event, AgentEvent::TurnEnded { .. })).count(), usize::from(id == "current"));
+    }
+    feed(&mut a, &mut o, turn("main", "current", "completed"));
+    assert_eq!(apply(o).status().finished_turns, 1);
+}
+
+#[test]
 fn context_accepts_only_the_current_turn_and_model_without_session_totals() {
     let (mut a, mut o) = ready();
     feed(&mut a, &mut o, turn("main", "current", "inProgress"));
@@ -1958,7 +1994,7 @@ fn context_accepts_only_the_current_turn_and_model_without_session_totals() {
     let mut o = Outbox::default();
     feed(&mut a, &mut o, update("current", "m", 100));
     feed(&mut a, &mut o, update("current", "wrong", 200));
-    assert!(apply(o).status().context.is_none());
+    assert_eq!(apply(o).status().context, Some(ContextUsage { used_tokens: 82, window_tokens: Some(100) }));
 }
 
 #[test]

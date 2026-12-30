@@ -97,7 +97,7 @@ pub(super) fn prefix(provider: ProviderKind, path: &Path, installed: &str, launc
     Some(prefix.to_owned())
 }
 
-fn tools(launch: &Launch) -> Option<(String, PathBuf)> {
+fn tools(launch: &Launch, stop: &AtomicBool) -> Option<(String, PathBuf)> {
     let mut node = launch.clone();
     node.program = Program::Named("node".into());
     let resolved = resolve::prepare(&mut node).ok();
@@ -122,10 +122,16 @@ fn tools(launch: &Launch) -> Option<(String, PathBuf)> {
     if pkg.name != "npm" || version(&pkg.version)?[0] >= 12 {
         return None;
     }
+    let probe = Launch { program: Program::Path(exe.clone()), cwd: launch.cwd.clone(), args: vec!["--version".into()], env: vec![] };
+    let output = process::isolated(&exe, &probe, 128, Duration::from_secs(3), stop).ok()?;
+    let node_version = std::str::from_utf8(&output).ok()?.trim().strip_prefix('v')?;
+    if version(node_version)?[0] < 18 {
+        return None;
+    }
     Some((exe, cli))
 }
 
-pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch) -> Option<(String, Launch)> {
+pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch, stop: &AtomicBool) -> Option<(String, Launch)> {
     if prefix.metadata().ok()?.permissions().readonly() {
         return None;
     }
@@ -137,10 +143,10 @@ pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch) -> Option
             return None;
         }
     }
-    install_command(prefix, ticket.provider, &ticket.latest, launch)
+    install_command(prefix, ticket.provider, &ticket.latest, launch, stop)
 }
 
-pub(super) fn initial(provider: ProviderKind, launch: &Launch) -> Option<(String, Launch)> {
+pub(super) fn initial(provider: ProviderKind, launch: &Launch, stop: &AtomicBool) -> Option<(String, Launch)> {
     #[cfg(windows)]
     let (prefix, modules) = (PathBuf::from(std::env::var_os("APPDATA")?).join("npm"), "node_modules");
     #[cfg(unix)]
@@ -148,11 +154,11 @@ pub(super) fn initial(provider: ProviderKind, launch: &Launch) -> Option<(String
     if prefix.join(modules).join(package(provider)?.0).try_exists().ok()? {
         return None;
     }
-    install_command(&prefix, provider, "latest", launch)
+    install_command(&prefix, provider, "latest", launch, stop)
 }
 
-fn install_command(prefix: &Path, provider: ProviderKind, release: &str, launch: &Launch) -> Option<(String, Launch)> {
-    let (node, cli) = tools(launch)?;
+fn install_command(prefix: &Path, provider: ProviderKind, release: &str, launch: &Launch, stop: &AtomicBool) -> Option<(String, Launch)> {
+    let (node, cli) = tools(launch, stop)?;
     let (name, _, _) = package(provider)?;
     let home = Path::new(&launch.cwd);
     if !prefix.is_absolute() || prefix.parent().is_none() || home.join(".npmrc").try_exists().ok()? || std::env::var_os("NPM_CONFIG_REGISTRY").is_some() {

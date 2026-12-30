@@ -165,7 +165,13 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
         }
         let model = e.key(Dimension::Model);
         if r.distribution.len() < 2048 || r.distribution.contains_key(&model) {
-            aggregate::record(&mut r.distribution.entry(model.clone()).or_default().totals, &e);
+            let group = r.distribution.entry(model.clone()).or_default();
+            if group.totals.turns == 0 {
+                group.provider = e.provider.label().to_owned();
+            } else if group.provider != e.provider.label() {
+                group.provider.clear();
+            }
+            aggregate::record(&mut group.totals, &e);
         } else {
             r.incomplete = true;
         }

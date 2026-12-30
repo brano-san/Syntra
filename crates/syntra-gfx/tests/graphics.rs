@@ -211,3 +211,22 @@ fn oversized_shape_displaces_cache_and_counts_until_released() {
     g.measure(&"x".repeat(256), style);
     assert_eq!(g.cache_bytes(), 0);
 }
+
+#[test]
+fn fractional_paths_keep_round_caps_and_vertical_fill_opacity() {
+    let mut dl = DrawList::default();
+    let mut canvas = Canvas::new(24, 24);
+    let ink = Color::rgb(0x7090ff);
+    dl.band((1.25, 8., 24.), (22.75, 8., 24.), ink, [0.18, 0.02]);
+    dl.stroke_path(&[(3.5, 2.25), (18.5, 2.25), (18.5, 6.5)], 2., ink);
+    assert_eq!(dl.instances.len(), 3);
+    canvas.draw(&dl);
+    let alpha = |x: usize, y: usize| canvas.rgba[(y * 24 + x) * 4 + 3];
+    assert_eq!(alpha(3, 2), 255);
+    assert_eq!(alpha(3, 3), 64);
+    assert!((1..255).contains(&alpha(2, 2)));
+    assert_eq!(alpha(18, 2), 255);
+    assert_eq!(alpha(3, 8), 45);
+    assert_eq!(alpha(3, 23), 6);
+    assert_eq!(alpha(23, 16), 0);
+}

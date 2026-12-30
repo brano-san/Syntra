@@ -121,6 +121,8 @@ impl App {
             _ => None,
         };
         let mut popup = Popup {
+            provider_text: Default::default(),
+            process_info: Default::default(),
             link_parent: None,
             link_text: None,
             viewer,
@@ -171,6 +173,10 @@ impl App {
         if matches!(popup.kind, Panel::TurnUsage(_, _, turn_usage::Report::Detailed(..))) {
             popup.reveal = false;
         }
+        if let Panel::Commands(id, suggestions::Listing::Native(suggestions::Report::Context)) = popup.kind {
+            self.focus = Region::Composer;
+            self.focused = Some(suggestions::Report::Context.open(id));
+        }
         self.popup = Some(popup);
     }
     pub(super) fn refresh_choices(&mut self) {
@@ -180,6 +186,9 @@ impl App {
                 return;
             }
             let next = self.entries(&p);
+            if matches!(p.kind, Panel::Grant(..)) && next.is_empty() {
+                return;
+            }
             p.retain_confirmation(&next);
             p.entries = next;
             if p.entries.get(p.selected).is_none_or(|item| item.action == A::Disabled) {
@@ -238,7 +247,6 @@ impl App {
             Panel::ClaudeExtra(id, view) => return self.claude_entries(id, view, p.field),
             Panel::CodexExtra(id, kind) => return self.codex_extra_items(id, kind),
             Panel::Commands(id, kind) => return self.command_entries(id, kind),
-            Panel::Import => return self.import_rows(),
             Panel::Resend(id, block, queue) => {
                 let hint = if queue {
                     if l.0 {
@@ -378,15 +386,91 @@ impl App {
                 rows.push(row(L::Cancel, A::Dismiss));
                 rows.push(Item::new(if l.0 { "Включить для новых чатов" } else { "Enable for new chats" }, A::ConfirmDefaultAccess));
             }
+            Panel::Grant(id, approval, ref turn) => {
+                if let Some(chat) = self.chats.get(&id).filter(|c| c.grant_option(approval, turn).is_some()) {
+                    rows.push(Item::new(format!("{} · {}", chat.meta.provider.label(), chat.title(l)), A::Disabled).decor(Decor::Heading));
+                    rows.push(row(L::FullWarning, A::Disabled));
+                    rows.push(row(L::FullScope, A::Disabled));
+                    let live = chat.meta.provider == ProviderKind::Claude;
+                    let description = match (live, l.0) {
+                        (true, true) => "Только этот чат, до смены режима. После подтверждения Claude Code текущий запрос будет разрешён один раз.",
+                        (true, false) => "Only this chat, until you change the mode. After Claude Code confirms the change, this request will be allowed once.",
+                        (false, true) => "Только этот чат, со следующего хода до смены режима. Для текущей команды отдельно выберите «Разрешить один раз» или «Отклонить».",
+                        (false, false) => "Only this chat, from the next turn until you change the mode. Choose Allow once or Deny separately for this command.",
+                    };
+                    rows.push(Item::new(description, A::Disabled));
+                    rows.push(row(L::Cancel, A::Dismiss));
+                    rows.push(Item::new(
+                        match (live, l.0) {
+                            (true, true) => "Включить и разрешить команду",
+                            (true, false) => "Enable and allow command",
+                            (false, true) => "Включить со следующего хода",
+                            (false, false) => "Enable from next turn",
+                        },
+                        A::Grant(id, approval, turn.clone()),
+                    ));
+                }
+            }
             Panel::FullAccess(id) => {
                 if let Some(chat) = self.chats.get(&id) {
                     rows.push(Item::new(format!("{} · {}", chat.meta.provider.label(), l.target(&chat.meta.root.target)), A::Disabled).decor(Decor::Heading));
                     rows.push(row(L::FullWarning, A::Disabled));
                     rows.push(row(L::FullScope, A::Disabled));
-                    rows.push(row(L::Cancel, A::Dismiss));
                     let live = chat.live().filter(|_| chat.meta.provider == ProviderKind::Claude);
+                    let deferred = chat.status.turn.is_some() && live.is_none();
+                    rows.push(Item::new(
+                        match (deferred, l.0) {
+                            (true, true) => "Только этот чат, со следующего хода до смены режима.",
+                            (true, false) => "Only this chat, from the next turn until you change the mode.",
+                            (false, true) => "Только этот чат, до смены режима.",
+                            (false, false) => "Only this chat, until you change the mode.",
+                        },
+                        A::Disabled,
+                    ));
+                    if !chat.status.approvals.is_empty() {
+                        rows.push(Item::new(if l.0 { "Текущий запрос требует отдельного ответа." } else { "Answer the pending request separately." }, A::Disabled));
+                    }
+                    rows.push(row(L::Cancel, A::Dismiss));
                     rows.push(row(L::EnableFull, live.map_or(A::Pick(id, Choice::Permission(PermissionMode::Full)), |(conn, turn)| A::LiveMode(id, conn, turn, PermissionMode::Full))));
                 }
+            }
+            Panel::EndUnconfirmed(id, connection, ref turn) => {
+                if let Some(chat) = self.chats.get(&id).filter(|c| c.status.stop_unconfirmed && c.live().is_some_and(|(conn, current)| conn == connection && current == *turn)) {
+                    rows.push(Item::new(format!("{} · {}", chat.meta.provider.label(), chat.title(l)), A::Disabled).decor(Decor::Heading));
+                    let scope = match (chat.meta.provider == ProviderKind::Codex, l.0) {
+                        (true, true) => "Отсоединится только этот чат. Общий процесс останется запущенным. Старая работа может продолжиться. Для продолжения потребуется новая ветка.",
+                        (true, false) => "Only this chat will disconnect. The shared process will stay open. Old work may still run. Continue in a new thread.",
+                        (false, true) => "Syntra завершит выделенный процесс этого чата и его задачи. Остальные чаты продолжат работу.",
+                        (false, false) => "Syntra will terminate this chat’s dedicated process and its tasks. Other chats will keep running.",
+                    };
+                    rows.push(Item::new(scope, A::Disabled));
+                    rows.push(Item::new(if l.0 { "История и черновик сохранятся. Очередь останется на паузе." } else { "History and drafts will be preserved. The queue will stay paused." }, A::Disabled));
+                    rows.push(row(L::Cancel, A::Dismiss));
+                    rows.push(Item::new(if l.0 { "Остановить сеанс" } else { "Stop session" }, A::EndUnconfirmed(id, connection, turn.clone())));
+                }
+            }
+            Panel::QuitAll => {
+                rows.push(Item::new(if l.0 { "Все активные чаты Syntra" } else { "All active Syntra chats" }, A::Disabled).decor(Decor::Heading));
+                rows.push(Item::new(
+                    if l.0 {
+                        "Syntra остановит свои сеансы и команды во всех проектах. История сохранится. Незавершённые действия не будут отправлены повторно."
+                    } else {
+                        "Syntra will stop its sessions and commands across all projects. History will be saved. Unfinished actions won’t be sent again."
+                    },
+                    A::Disabled,
+                ));
+                if self.maintenance.installing() {
+                    rows.push(Item::new(
+                        if l.0 {
+                            "Syntra отменит установку провайдера. Внешний установщик может продолжить работу. При следующем запуске проверьте состояние CLI."
+                        } else {
+                            "Syntra will cancel the provider installation. An external installer may keep running. Check the CLI on the next launch."
+                        },
+                        A::Disabled,
+                    ));
+                }
+                rows.push(row(L::Cancel, A::Dismiss));
+                rows.push(Item::new(if l.0 { "Остановить всё и выйти" } else { "Stop all and quit" }, A::QuitAll));
             }
             Panel::Clear(id) => {
                 if let Some(c) = self.chats.get(&id) {
@@ -648,7 +732,7 @@ impl App {
                                 rows.push(row(L::Choose, A::Disabled));
                             }
                             for project in self.projects.iter().filter(|pr| !pr.archived && (selector == Selector::Project || pr.id == m.project)) {
-                                for w in &project.workspaces {
+                                for w in project.workspaces.iter().filter(|w| !c.detached_copy() || w.root.target == m.root.target) {
                                     let mut title = format!("{} · {}", project.name, l.target(&w.root.target));
                                     if self.projects.iter().filter(|pr| pr.name == project.name).flat_map(|pr| &pr.workspaces).filter(|other| other.root.target == w.root.target).nth(1).is_some() {
                                         title.push_str(&format!(" · #{} · {}", project.order, w.root.path));
@@ -658,10 +742,10 @@ impl App {
                                     rows.push(item);
                                 }
                             }
-                            if selector == Selector::Project {
+                            if selector == Selector::Project && (!c.detached_copy() || m.root.target.is_local()) {
                                 let mut item =
                                     row(L::Projectless, A::Pick(id, Choice::Projectless)).tip(if l.0 { "Отдельная локальная папка. Разрешения будут сброшены." } else { "Separate local folder. Permissions will be reset." });
-                                item.checked = Some(m.projectless());
+                                item.checked = Some(m.projectless() && !c.detached_copy());
                                 rows.push(item);
                             }
                             rows.push(row(L::AddFolder, A::Add((selector == Selector::Target && m.project.0 != 0 && !m.projectless()).then_some(m.project))))
@@ -684,17 +768,23 @@ impl App {
                                     rows.push(Item::new(if l.0 { "Текущий запрос требует отдельного ответа" } else { "Answer the pending request separately" }, A::Disabled).decor(Decor::Diagnostic));
                                 }
                             }
-                            if applied != m.settings.permissions {
+                            let effective = if c.status.turn.is_some() || !c.status.approvals.is_empty() { applied } else { m.settings.permissions };
+                            if let Some((_, _, requested)) = c.changing_mode {
+                                rows.push(Item::new(format!("{} · {}", if l.0 { "Ожидает подтверждения" } else { "Awaiting confirmation" }, l.permission(requested)), A::Disabled).decor(Decor::Diagnostic));
+                            } else if effective != m.settings.permissions {
+                                rows.push(Item::new(format!("{} · {}", if l.0 { "Следующий ход" } else { "Next turn" }, l.permission(m.settings.permissions)), A::Disabled).decor(Decor::Diagnostic));
+                            }
+                            if applied != m.settings.permissions || c.changing_mode.is_some() {
                                 rows.push(Item::new(format!("{} · {}", t(L::Applied), l.permission(applied)), A::Disabled).decor(Decor::Diagnostic));
                             }
                             for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::ReadOnly, PermissionMode::Full] {
                                 if !m.provider.supports_permission(mode) {
                                     continue;
                                 }
-                                let active = mode == if live.is_some() { applied } else { m.settings.permissions };
+                                let active = mode == effective;
                                 let action = match mode {
                                     _ if c.changing_mode.is_some() => A::Disabled,
-                                    PermissionMode::Full if !active => A::Open(Panel::FullAccess(id)),
+                                    PermissionMode::Full if !active || m.settings.permissions != mode => A::Open(Panel::FullAccess(id)),
                                     PermissionMode::Full => A::Dismiss,
                                     _ => live.clone().map_or(A::Pick(id, Choice::Permission(mode)), |(conn, turn)| A::LiveMode(id, conn, turn, mode)),
                                 };
@@ -726,7 +816,15 @@ impl App {
                     if !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. }) {
                         for option in &a.request.options {
                             if matches!(option.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAndStop) && option.detail.is_none() {
-                                rows.push(Item::new(l.approval_button(option), A::Answer(id, approval, option.id.clone())))
+                                rows.push(Item::new(l.approval_button(option), A::Answer(id, approval, option.id.clone())));
+                                if option.kind == ApprovalChoice::AllowOnce {
+                                    if let Some(turn) = self.chats.get(&id).and_then(|chat| {
+                                        let turn = &chat.status.turn.as_ref()?.id;
+                                        (chat.applied().permissions != PermissionMode::Full && chat.grant_option(approval, turn).is_some()).then_some(turn)
+                                    }) {
+                                        rows.push(Item::new(if l.0 { "Предоставить полный доступ" } else { "Grant full access" }, A::Open(Panel::Grant(id, approval, turn.clone()))));
+                                    }
+                                }
                             }
                         }
                     }
@@ -748,6 +846,9 @@ impl App {
         self.preferences.blur = ui.gfx.supports_blur && ui.gfx.supports_transparency;
         self.preferences.regional_blur = ui.gfx.supports_regional_blur && ui.gfx.supports_transparency;
         if matches!(pop.kind, Panel::Settings | Panel::Setup(_)) {
+            if self.maintenance.installing() {
+                ui.wake_in(Duration::from_secs(1));
+            }
             self.installation.retain(|(p, t), deadline| {
                 if let Some(at) = *deadline {
                     if at <= ui.now {
@@ -868,6 +969,11 @@ impl App {
             self.popup = Some(pop);
             return;
         }
+        pop.provider_text.clear_bounds();
+        if self.provider_dialog(ui, &mut pop) {
+            self.popup = Some(pop);
+            return;
+        }
         if pop.kind == Panel::Settings {
             self.draw_settings(ui, &mut pop, ime);
             self.popup = Some(pop);
@@ -883,13 +989,26 @@ impl App {
             self.popup = Some(pop);
             return;
         }
+        let context_pane = if let Panel::Commands(id, suggestions::Listing::Native(suggestions::Report::Context)) = pop.kind {
+            let action = suggestions::Report::Context.open(id);
+            let Some(hit) = self.surface.hits.iter().find(|h| self.surface.actions[h.action].1 == action) else {
+                self.focused = None;
+                return;
+            };
+            pop.anchor = hit.area;
+            let Some((_, area)) = self.solved.panes.iter().find(|(pane, area)| self.layout.pane(*pane).ok().and_then(|p| p.active).and_then(|t| self.session(t)) == Some(id) && rect(*area).contains(hit.area.x + hit.area.w * 0.5, hit.area.y + hit.area.h * 0.5)) else {
+                return;
+            };
+            Some(rect(*area).inset(8. * k, 8. * k))
+        } else {
+            None
+        };
         let editable = pop.editable();
         let (title, width, center) = match pop.kind {
             Panel::TableCopy(_) => (L::Copy, 258., false),
             Panel::Stats(_) => (L::Statistics, 278., false),
             Panel::CodexExtra(_, kind) => (kind, 540., true),
             Panel::Utility(ref d) => (d.title, 560., true),
-            Panel::Import => (L::Import, 680., true),
             Panel::Recover(_) => (L::Recover, 560., true),
             Panel::Export(_) => (L::SaveChat, 520., true),
             Panel::Context(_) if pop.context.as_ref().is_some_and(recovery::Review::imported) => (L::ImportContext, 620., true),
@@ -902,6 +1021,7 @@ impl App {
             Panel::Compare(..) => (L::CompareHistory, 680., true),
             Panel::Setup(_) => (L::Setup, 540., true),
             Panel::ClaudeExtra(_, view) => (view.label(), 560., true),
+            Panel::Commands(..) if context_pane.is_some() => (L::ChatContext, 320., false),
             Panel::Commands(_, kind) => (
                 match kind {
                     suggestions::Listing::External(_) => L::ExternalCommand,
@@ -941,7 +1061,7 @@ impl App {
             Panel::Select(..) => (L::Settings, 320., false),
             _ => (L::Settings, 240., false),
         };
-        let width = (width * k).min((self.size.w - 16. * k).max(1.));
+        let width = (width * k).min(context_pane.map_or(self.size.w - 16. * k, |pane| pane.w).max(1.));
         if pop.reveal && matches!(&pop.kind, Panel::Diff(view) if view.title() == L::ReviewEdits) {
             self.wrap_edit_rows(ui, &mut pop, width);
         }
@@ -949,26 +1069,31 @@ impl App {
             Panel::Select(id, Selector::Model | Selector::Effort) => self.chats.get(&id),
             _ => None,
         };
-        let history_field = editable && matches!(pop.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_));
+        let history_field = editable && matches!(pop.kind, Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_));
         let filter_height = if pop.kind == Panel::Palette { 32. * k } else { 0. };
         let qr_size = if pop.kind == Panel::Phone && matches!(self.phone, PhoneStatus::Pairing { .. }) { (self.size.h - 178. * k).clamp(0., 320. * k).min((width - 28. * k).max(0.)) } else { 0. };
         let header = if history_field {
-            if pop.kind == Panel::Import {
-                88. * k
-            } else {
-                (6. * ui.line_height(Style::Prose) + 70. * k).min((self.size.h - 300. * k).max(142. * k))
-            }
+            (6. * ui.line_height(Style::Prose) + 70. * k).min((self.size.h - 300. * k).max(142. * k))
         } else if providers.is_some() {
             42. * k
         } else if editable {
             54. * k + filter_height
-        } else if center || matches!(pop.kind, Panel::Quota | Panel::ProcessUsage | Panel::Approval(..) | Panel::TurnUsage(..)) {
+        } else if context_pane.is_some() || center || matches!(pop.kind, Panel::Quota | Panel::ProcessUsage | Panel::Approval(..) | Panel::TurnUsage(..)) {
             42. * k + qr_size
         } else {
             6. * k
         };
         let metrics = matches!(pop.kind, Panel::TurnUsage(_, _, turn_usage::Report::Detailed(..)));
-        let line = if metrics {
+        let stacked_context = context_pane.is_some()
+            && pop.entries.iter().any(|item| {
+                item.value.as_ref().is_some_and(|v| {
+                    let value = ui.measure(v, Style::Control);
+                    value > (width - 32. * k) * 0.48 || value + ui.measure(&item.name, Style::Control) + 52. * k > width
+                })
+            });
+        let line = if stacked_context {
+            48. * k * ui.text_scale.max(1.)
+        } else if metrics {
             25. * k
         } else if pop.kind == Panel::Quota && self.size.h < 840. * k {
             30. * k * ui.text_scale.max(1.)
@@ -1002,8 +1127,11 @@ impl App {
         if matches!(pop.kind, Panel::SharedFolder(_)) && anchor.y.max(self.size.h - anchor.bottom()) < rows_h + header + 16. * k {
             anchor = Rect::default();
         }
-        let above = anchor.y - 10. * k;
-        let below = self.size.h - anchor.bottom() - 10. * k;
+        let above = context_pane.map_or(anchor.y - 10. * k, |pane| anchor.y - 6. * k - pane.y);
+        let below = context_pane.map_or(self.size.h - anchor.bottom() - 10. * k, |pane| pane.bottom() - anchor.bottom() - 6. * k);
+        if context_pane.is_some() && above.max(below) < header + line + 6. * k {
+            return;
+        }
         let prefer_up = if providers.is_some() || matches!(pop.kind, Panel::Select(_, Selector::Permission)) { above >= below } else { matches!(pop.kind, Panel::Select(..)) && (above >= header + line + 6. * k || above >= below) };
         let max = if center || metrics || anchor == Rect::default() {
             self.size.h - 24. * k
@@ -1015,7 +1143,10 @@ impl App {
         let available = ((max - header - 6. * k) / line).floor().max(1.) * line;
         let body = if providers.is_some() { 360. * k } else { rows_h };
         let h = body.min(available).min(if center || metrics || pop.kind == Panel::Quota { rows_h } else { 360. * k }) + header + 6. * k;
-        let (x, y) = if matches!(pop.kind, Panel::TableCopy(_)) {
+        let (x, y) = if let Some(pane) = context_pane {
+            let x = (anchor.right() - width).clamp(pane.x, (pane.right() - width).max(pane.x));
+            (x, if above >= h { anchor.y - h - 6. * k } else { anchor.bottom() + 6. * k })
+        } else if matches!(pop.kind, Panel::TableCopy(_)) {
             (anchor.right() - width, anchor.bottom() + 4. * k)
         } else if matches!(pop.kind, Panel::Link(..)) && (anchor != Rect::default() || pop.link_text.is_some()) {
             let gap = 8. * k;
@@ -1060,7 +1191,11 @@ impl App {
         sf.hits.set_layer(3);
         sf.group(if center { Role::Dialog } else { Role::Menu }, l.t(title), r, Region::Menu, pop.field);
         sf.put(self.size, A::Dismiss, Role::Pane, l.t(L::Close));
+        let first = ui.gfx.dl.instances.len();
         ui.gfx.dl.shadow(r, p.shadow, 12. * k, 16. * k);
+        if let Some(pane) = context_pane {
+            ui.gfx.dl.confine(first, pane.inset(-8. * k, -8. * k));
+        }
         ui.gfx.dl.round_rect(r, p.input, 12. * k);
         ui.gfx.dl.outline(r, p.border, 12. * k, k);
         if matches!(pop.kind,Panel::ProjectIcons(id) if self.icon_drop == Some(id)) {
@@ -1122,7 +1257,6 @@ impl App {
             ui.gfx.dl.round_rect(field, p.background, 6. * k);
             ui.gfx.dl.outline(field, p.focus, 6. * k, k);
             let hint = match &pop.kind {
-                Panel::Import => ui.say("Search by title, project or date", "Поиск по названию, проекту или дате"),
                 Panel::Stats(m) => m.hint(ui.russian),
                 _ => l.t(title),
             };
@@ -1159,6 +1293,8 @@ impl App {
                 }
             }
             sf.button(ui, Rect::new(r.right() - 36. * k, r.y + 6. * k, 30. * k, 30. * k), A::Dismiss, l.t(L::Close), "×");
+        } else if pop.kind == Panel::ProcessUsage {
+            process_usage::header(ui, sf, Rect { h: header, ..r }, pop.process_info);
         } else if header > 10. * k {
             phone::draw(ui, &self.phone, Rect::new(r.x + (r.w - qr_size) * 0.5, r.y + 42. * k, qr_size, qr_size));
             ui.label(Rect::new(r.x + 16. * k, r.y, r.w - 52. * k, header - qr_size), l.t(title), Style::Strong, p.text);
@@ -1207,7 +1343,7 @@ impl App {
             }
             let enabled = item.action != A::Disabled;
             let setup_button = matches!(pop.kind, Panel::Setup(_)) && (enabled || item.name == l.t(L::Checking));
-            if setup_button || matches!(item.action, A::Import(import::Choice::Import) | A::Recover(_, true) | A::AddContext(..) | A::CreateBranch(..) | A::Worktree(_, worktrees::Step::Connect) | A::Diff(_, diff::Step::Insert)) {
+            if setup_button || matches!(item.action, A::Recover(_, true) | A::AddContext(..) | A::CreateBranch(..) | A::Worktree(_, worktrees::Step::Connect) | A::Diff(_, diff::Step::Insert)) {
                 let button = rr.inset(6. * k, if setup_button { 5. } else { 1. } * k);
                 let label = if let Some(value) = &item.value { format!("{} · {value}", item.name) } else { item.name.clone() };
                 let width = (ui.measure(&label, Style::Control) + 32. * k).min(button.w);
@@ -1271,9 +1407,6 @@ impl App {
             let mut text = Rect::new(rr.x + indent, rr.y, rr.w - indent - 8. * k, rr.h);
             if let Some(checked) = item.checked {
                 text.w -= 24. * k;
-                if matches!(item.action, A::Import(import::Choice::Select(_))) {
-                    ui.gfx.dl.outline(Rect::new(rr.right() - 27. * k, rr.y + 6. * k, 18. * k, 18. * k), if checked { p.accent } else { p.decoration }, 4. * k, 1.4 * k);
-                }
                 if checked {
                     ui.gfx.dl.check(Rect::new(rr.right() - 25. * k, rr.y + rr.h / 2. - 7. * k, 14. * k, 14. * k), p.accent)
                 }
@@ -1299,6 +1432,9 @@ impl App {
                     let short = rows::middle(ui, value, width - 8. * k, Style::Caption);
                     ui.label(Rect::new(text.right() - width + 8. * k, text.y, width - 8. * k, text.h), &short, Style::Caption, p.secondary);
                 }
+            } else if stacked_context && item.value.is_some() {
+                ui.label(Rect { h: text.h * 0.5, ..text }, &item.name, Style::Caption, p.secondary);
+                ui.label(Rect { y: text.y + text.h * 0.5, h: text.h * 0.5, ..text }, item.value.as_deref().unwrap_or_default(), Style::Control, p.text);
             } else if let Some(value) = &item.value {
                 let vw = ui.measure(value, Style::Control).min(text.w * 0.48);
                 ui.label(Rect::new(text.x, text.y, text.w - vw - 12. * k, text.h), &item.name, Style::Control, color);
@@ -1312,7 +1448,7 @@ impl App {
             if let Some(n) = sf.put(rr, item.action.clone(), if enabled { Role::MenuItem } else { Role::Text }, &item.name) {
                 n.selected = item.checked.or(Some(i == pop.selected));
                 n.value.clone_from(&item.value);
-                if !item.detail.is_empty() && item.detail != item.name && !matches!(item.action, A::Import(import::Choice::Destinations)) {
+                if !item.detail.is_empty() && item.detail != item.name {
                     n.help = Some(item.detail.clone());
                     n.show_help = item.tip;
                 }

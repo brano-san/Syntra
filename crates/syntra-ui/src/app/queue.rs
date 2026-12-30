@@ -12,11 +12,12 @@ pub(super) struct PanelState {
     pub adding: Option<Arc<QueueItem>>,
     pub taking: Option<(Arc<QueueItem>, u64)>,
     offset: usize,
+    reveal: Option<NativeId>,
     visible: usize,
     area: Rect,
     collapsed: bool,
     editing: Option<Editing>,
-    removed: Option<(Arc<QueueItem>, usize, Instant)>,
+    removed: Option<(Arc<QueueItem>, usize, Instant, QueueOrigin)>,
     preview: Option<preview::Preview>,
     motion: draw::Motion,
     drag_scroll: Option<Instant>,
@@ -77,7 +78,7 @@ impl PanelState {
     }
 
     pub(super) fn save_due(&mut self, session: SessionId, now: Instant, force: bool, effects: &mut Vec<Effect>) -> Option<Duration> {
-        if self.removed.as_ref().is_some_and(|(_, _, until)| *until <= now) {
+        if self.removed.as_ref().is_some_and(|(_, _, until, _)| *until <= now) {
             self.removed = None;
         }
         let edit = self.editing.as_mut().filter(|e| !e.saving)?;
@@ -97,13 +98,13 @@ impl PanelState {
         }
     }
 
-    pub(super) fn removed(&mut self, item: Arc<QueueItem>, index: usize) {
-        self.removed = Some((item, index, Instant::now() + Duration::from_secs(8)));
+    pub(super) fn removed(&mut self, item: Arc<QueueItem>, index: usize, origin: QueueOrigin) {
+        self.removed = Some((item, index, Instant::now() + Duration::from_secs(8), origin));
     }
 
     pub(super) fn undo(&self, message: &NativeId) -> Option<QueueAction> {
-        let (item, index, until) = self.removed.as_ref()?;
-        (item.message == *message && *until > Instant::now() && !self.state.busy).then(|| QueueAction::Restore(item.clone(), *index))
+        let (item, index, until, origin) = self.removed.as_ref()?;
+        (item.message == *message && *until > Instant::now() && !self.state.busy).then(|| QueueAction::Restore(item.clone(), *index, origin.clone()))
     }
 
     pub(super) fn update(&mut self, state: QueueView) {
@@ -188,11 +189,15 @@ impl Chat {
                 }
             }
         }
-        let queued = self.outbox.adding.as_ref().is_some_and(|item| item.message == message && item.draft.revision != 0);
-        let sent = self.pending.as_ref().is_some_and(|p| p.message == message && p.draft_revision != 0);
-        if stored && (queued || sent) && !self.outbox.awaiting_slash && self.editor.viewport.w > 0. {
+        let revision = self.editor.draft.revision;
+        let queued = self.outbox.adding.as_ref().is_some_and(|item| item.message == message && item.draft.revision == revision);
+        let sent = self.pending.as_ref().is_some_and(|p| p.message == message && p.draft_revision == revision);
+        if stored && revision != 0 && (queued || sent) && !self.outbox.awaiting_slash && self.editor.viewport.w > 0. {
             if let Some(stream) = self.streams.get_mut(&Scope::Foreground) {
-                stream.view.animate_submission(message.clone(), Some(self.editor.viewport), queued);
+                if queued && !self.outbox.collapsed {
+                    self.outbox.reveal = Some(message.clone());
+                }
+                stream.view.animate_submission(message.clone(), self.editor.draft.revision, self.editor.viewport, queued);
                 stream.draw.clear();
             }
         }

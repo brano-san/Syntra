@@ -244,6 +244,7 @@ pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, ou
         let text_range = selection(Leaf::Text);
         let plain = |out: &mut String, s: &str| write(out, cut(s, 0, &text_range), "\n");
         match &block.body {
+            Body::User { answers: Some(reply), .. } | Body::Approval { answers: Some(reply), .. } => plain(out, &reply.copy_text()),
             Body::User { text, .. } => plain(out, text),
             Body::Assistant { text, complete, .. } if activity.is_some_and(|view| view.codex) => markdown_text(&Markdown::codex_localized(text, !complete, ru), text, text_range, out),
             Body::Assistant { text, .. } => markdown_text(&Markdown::parse(text), text, text_range, out),

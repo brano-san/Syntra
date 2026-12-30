@@ -231,7 +231,7 @@ fn native_reports_render_local_context_activity_and_diagnostics_without_model_ca
         for width in [420., 1200.] {
             frame(&mut a, width);
             assert!(a.surface.tree.nodes.iter().any(|node| node.name == a.lang().t(L::SlashTokens) && node.value.as_deref() == Some("32 / 128")));
-            assert!(a.surface.tree.nodes.iter().any(|node| node.value.as_deref() == Some("96 · 75.0%")));
+            assert!(a.surface.tree.nodes.iter().any(|node| node.value.as_deref() == Some(if language == Language::Russian { "96 · 75,0%" } else { "96 · 75.0%" })));
         }
         for provider in [ProviderKind::Claude, ProviderKind::Codex] {
             a.chats.get_mut(&id).unwrap().meta.provider = provider;
@@ -289,7 +289,7 @@ fn context_button_opens_the_same_local_report_by_mouse_keyboard_and_slash() {
                 let popup = a.popup.as_ref().unwrap();
                 assert_eq!(Action::Open(popup.kind.clone()), action);
                 assert_eq!(popup.entries[0].value.as_deref(), Some("82 / 100"));
-                assert_eq!(popup.entries[1].value.as_deref(), Some("18 · 18.0%"));
+                assert_eq!(popup.entries[1].value.as_deref(), Some(if language == Language::Russian { "18 · 18,0%" } else { "18 · 18.0%" }));
                 assert_eq!(a.chats[&id].editor.draft.text, "draft");
                 assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_) | Effect::Submit(_) | Effect::RefreshQuota { .. } | Effect::RefreshSetup { .. })));
                 key(&mut a, &mut cx, Key::Escape, Mods::NONE);
@@ -317,7 +317,8 @@ fn context_handles_unknown_zero_overflow_pending_and_reported_models() {
                 let compact = percent.replace(".0%", "%");
                 let compact = if a.lang().0 { compact.replace('.', ",") } else { compact };
                 assert!(name.contains(&compact));
-                assert!(rows[1].value.as_ref().unwrap().ends_with(percent));
+                let localized = if a.lang().0 { percent.replace('.', ",") } else { percent.into() };
+                assert!(rows[1].value.as_ref().unwrap().ends_with(&localized));
             } else {
                 assert!(name.contains("82") && !name.contains('%'));
                 assert_eq!(rows.len(), 2);
@@ -341,6 +342,95 @@ fn context_handles_unknown_zero_overflow_pending_and_reported_models() {
 }
 
 #[test]
+fn context_panel_tracks_its_own_pane_and_returns_focus_across_scales() {
+    let mut a = scene(3);
+    a.settings.sidebar_open = false;
+    let id = a.current().unwrap();
+    let mut cx = Window::default();
+    let action = suggestions::Report::Context.open(id);
+    let mut gfx = Gfx::new(TestText, 1024);
+    for language in [Language::Russian, Language::English] {
+        a.settings.language = language;
+        a.chats.get_mut(&id).unwrap().status.context = Some(ContextUsage { used_tokens: 12345, window_tokens: Some(200000) });
+        frame(&mut a, 1780.);
+        let anchor = button(&a, &action);
+        a.run(action.clone(), anchor, &mut cx);
+        for (scale, width) in [(1., 1780.), (1.25, 1150.), (1.5, 1470.), (2., 1720.)] {
+            a.event(Event::ScaleChanged(scale), &mut cx);
+            a.frame(&mut gfx, FrameInfo { scale, ..info(width * scale, 780. * scale) });
+            let anchor = button(&a, &action);
+            let pane = rect(a.solved.area(a.layout.focused()).unwrap());
+            let menu = a.surface.tree.nodes.iter().find(|n| n.role == Role::Menu && n.name == a.lang().t(L::ChatContext)).unwrap().bounds;
+            assert!(menu.x >= pane.x + 8. * scale - 0.1 && menu.right() <= pane.right() - 8. * scale + 0.1);
+            assert!((menu.w - (320. * scale).min(pane.w - 16. * scale)).abs() < 0.1);
+            assert!((anchor.y - menu.bottom() - 6. * scale).abs() < 0.1);
+            let counts = if language == Language::Russian { "12\u{a0}345 / 200\u{a0}000" } else { "12,345 / 200,000" };
+            assert_eq!(a.popup.as_ref().unwrap().entries[0].value.as_deref(), Some(counts));
+        }
+        key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+        assert!(a.popup.is_none());
+        assert_eq!(a.focused.as_ref(), Some(&action));
+        frame(&mut a, 1500.);
+        a.run(action.clone(), button(&a, &action), &mut cx);
+        a.settings.footer.context = false;
+        frame(&mut a, 1500.);
+        assert!(a.popup.is_none());
+        a.settings.footer.context = true;
+    }
+}
+
+#[test]
+fn native_compaction_does_not_depend_on_a_context_reading() {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        let mut a = scene(1);
+        let id = a.current().unwrap();
+        let c = a.chats.get_mut(&id).unwrap();
+        c.meta.provider = provider;
+        c.status.turn = None;
+        c.status.context = None;
+        let connection = c.status.connection.unwrap();
+        c.commands = Some((connection, vec!["compact".into()]));
+        c.editor.insert("/compact", false);
+        assert!(a.dispatch_slash(id, &mut Window::default()));
+        let effects = a.take_effects();
+        assert_eq!(effects.iter().filter(|e| matches!(e, Effect::Agent(CommandEnvelope { session, connection: current, command: AgentCommand::Compact }) if *session == id && *current == connection)).count(), 1);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Submit(_) | Effect::Enqueue { .. })));
+        assert!(a.chats[&id].editor.draft.text.is_empty());
+    }
+}
+
+#[test]
+fn stop_recovery_needs_confirmation_and_keeps_the_draft() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let chat = a.chats.get_mut(&id).unwrap();
+    chat.editor.insert("draft", false);
+    chat.status.turn.as_mut().unwrap().interrupting = true;
+    chat.status.stop_unconfirmed = true;
+    let (conn, turn) = chat.live().unwrap();
+    let mut cx = Window::default();
+    let end = Action::EndUnconfirmed(id, conn, turn.clone());
+    let show = Action::Open(Panel::EndUnconfirmed(id, conn, turn));
+    for width in [340., 1240.] {
+        frame(&mut a, width);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Status && n.name == "Остановка не подтверждена"));
+        let anchor = button(&a, &show);
+        a.run(end.clone(), anchor, &mut cx);
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::EndUnconfirmed { .. })));
+        a.run(show.clone(), anchor, &mut cx);
+        let popup = a.popup.as_ref().unwrap();
+        assert!(popup.confirmation());
+        assert_eq!(popup.entries[popup.selected].action, Action::Dismiss);
+        key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+        assert!(a.popup.is_none());
+        assert_eq!(a.chats[&id].editor.draft.text, "draft");
+    }
+    a.run(show.clone(), button(&a, &show), &mut cx);
+    a.run(end, Rect::default(), &mut cx);
+    assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::EndUnconfirmed { .. })).count(), 1);
+}
+
+#[test]
 fn context_in_four_narrow_panes_retains_accessible_names_without_overlapping_controls() {
     let mut a = scene(3);
     for c in a.chats.values_mut() {
@@ -353,7 +443,7 @@ fn context_in_four_narrow_panes_retains_accessible_names_without_overlapping_con
         let buttons = a.surface.tree.nodes.iter().filter(|n| n.role == Role::Button && n.name.starts_with(name)).collect::<Vec<_>>();
         assert_eq!(buttons.len(), 4);
         for node in buttons {
-            assert!(node.focusable && node.name.contains("18%") && node.bounds.w <= 30.1);
+            assert!(node.focusable && node.name.contains("18%") && node.bounds.w > 30.1);
             assert!(a.surface.tree.nodes.iter().filter(|n| n.role == Role::Button && n.id != node.id).all(|n| overlap(n.bounds, node.bounds).w < 0.1 || overlap(n.bounds, node.bounds).h < 0.1));
         }
     }

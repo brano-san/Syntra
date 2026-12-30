@@ -69,9 +69,7 @@ impl App {
                     dl.polyline(&[(2.5, 2.5), (6.5, 6.5)].map(pt), stroke, c)
                 }
                 _ => {
-                    for dx in [-5., 0., 5.] {
-                        dl.circle(Rect::new(x + (dx - 1.25) * k, y - 1.25 * k, 2.5 * k, 2.5 * k), c)
-                    }
+                    crate::ui::symbols::Symbol::More.draw(dl, Rect::new(x - 8. * k, y - 8. * k, 16. * k, 16. * k), 16. * k, c);
                 }
             }
         }

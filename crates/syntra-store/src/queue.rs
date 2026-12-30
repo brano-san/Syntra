@@ -3,6 +3,12 @@ use syntra_core::session::{Batch, Change};
 use syntra_core::transcript::{Body, Patch};
 use syntra_core::records::QueueDraft;
 
+fn decode_item(bytes: &[u8]) -> Result<QueueItem> {
+    let ((message, draft), rest) = postcard::take_from_bytes(bytes)?;
+    let answers = if rest.is_empty() { None } else { decode(rest)? };
+    Ok(QueueItem { message, draft, answers })
+}
+
 pub fn load_edit(db: &Connection, id: SessionId) -> Result<Option<QueueDraft>> {
     let data: Option<Vec<u8>> = db.prepare_cached("SELECT data FROM queue_edit WHERE session=?")?.query_row([id.0], |r| r.get(0)).optional()?;
     data.map(|bytes| decode(&bytes)).transpose()
@@ -32,7 +38,7 @@ pub fn load(db: &Connection, id: SessionId) -> Result<Vec<Arc<QueueItem>>> {
     let mut items = Vec::new();
     let mut bytes = 0;
     while let Some(row) = rows.next()? {
-        let item: QueueItem = decode(row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidData)?)?;
+        let item: QueueItem = decode_item(row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidData)?)?;
         bytes += item.draft.text.len();
         if items.len() >= MAX_QUEUE_ITEMS || bytes > MAX_QUEUE_TEXT {
             return Err(Error::TooLarge);
@@ -94,7 +100,7 @@ pub fn edit(db: &Connection, meta: &SessionMeta, edit: QueueEdit) -> Result<()> 
             }
             if let Some((text, cursor)) = replacement {
                 let data: Vec<u8> = db.query_row("SELECT data FROM message_queue WHERE session=? AND message=?", key, |r| r.get(0))?;
-                let mut item: QueueItem = decode(&data)?;
+                let mut item: QueueItem = decode_item(&data)?;
                 let other: usize = db.query_row("SELECT coalesce(sum(bytes),0) FROM message_queue WHERE session=? AND message<>?", key, |r| r.get(0))?;
                 if other + text.len() > MAX_QUEUE_TEXT {
                     return Err(Error::TooLarge);
@@ -102,8 +108,7 @@ pub fn edit(db: &Connection, meta: &SessionMeta, edit: QueueEdit) -> Result<()> 
                 if !text.is_char_boundary(cursor) || text.trim().is_empty() && item.draft.attachments.is_empty() {
                     return Err(Error::InvalidData);
                 }
-                item.draft.text = text.to_string();
-                item.draft.cursor = cursor;
+                item.edit_text(&text, cursor);
                 db.execute("UPDATE message_queue SET bytes=?,data=? WHERE session=? AND message=?", (text.len(), encode(&item)?, id.0, message.as_str()))?;
             }
             Ok(())
@@ -119,7 +124,7 @@ pub fn edit(db: &Connection, meta: &SessionMeta, edit: QueueEdit) -> Result<()> 
         }
         QueueEdit::Take { message, revision } => {
             let data: Vec<u8> = db.query_row("SELECT data FROM message_queue WHERE session=? AND message=?", (id.0, message.as_str()), |r| r.get(0))?;
-            let mut draft = decode::<QueueItem>(&data)?.draft;
+            let mut draft = decode_item(&data)?.draft;
             if db.prepare_cached("SELECT 1 FROM drafts WHERE session=? AND revision>=?")?.exists((id.0, revision))? {
                 return Err(Error::InvalidData);
             }
@@ -135,7 +140,7 @@ pub fn consume(db: &Connection, batch: &Batch) -> Result<bool> {
     let id = batch.session.0;
     let data: Option<Vec<u8>> = db.query_row("SELECT data FROM message_queue WHERE session=? AND message=?", (id, message), |r| r.get(0)).optional()?;
     let Some(data) = data else { return Ok(false) };
-    let item: QueueItem = decode(&data)?;
+    let item: QueueItem = decode_item(&data)?;
     let steering = batch
         .changes
         .iter()

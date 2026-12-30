@@ -204,7 +204,7 @@ impl Adapter for CodexAdapter {
         self.connection
     }
     fn launch(&self) -> LaunchPlan {
-        LaunchPlan { program: "codex".into(), args: vec!["app-server".into()], env: Vec::new(), cwd: self.sessions.values().next().map_or_else(|| ".".into(), |s| s.spec.cwd.path.to_string()) }
+        LaunchPlan { program: "codex".into(), args: vec!["app-server".into()], env: Vec::new(), cwd: self.sessions.values().next().map_or_else(String::new, |s| s.spec.cwd.path.to_string()) }
     }
 
     fn started(&mut self, _now_ms: i64, out: &mut Outbox) {
@@ -260,6 +260,18 @@ impl Adapter for CodexAdapter {
         for thread in threads {
             self.unsubscribe(session, &thread, out);
         }
+    }
+
+    fn probe_turn(&mut self, session: SessionId, turn: &NativeId, out: &mut Outbox) {
+        let Some(thread) = self.sessions.get(&session).and_then(|s| s.thread.clone()) else { return };
+        if self.streams.get(&thread.0).is_some_and(|s| s.active.as_ref() == Some(turn)) {
+            let params = json!({"threadId":thread,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"});
+            self.call(Pending::Probe(session, thread, turn.clone()), "thread/turns/list", params, out);
+        }
+    }
+
+    fn retry_interrupt(&mut self, session: SessionId, turn: &NativeId) {
+        self.pending.retain(|_, p| !matches!(p, Pending::Interrupt(id, t) | Pending::Probe(id, _, t) if *id == session && t == turn));
     }
 
     fn discard(&mut self, line: &crate::Line) {

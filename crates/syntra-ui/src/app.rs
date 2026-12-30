@@ -35,6 +35,7 @@ mod recovery;
 mod transfer;
 mod export;
 mod statistics;
+mod disclosure;
 mod comparison;
 mod fork;
 mod turn_usage;
@@ -147,6 +148,7 @@ enum Choice {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Panel {
+    QuitAll,
     TableCopy(u64),
     Stats(statistics::Menu),
     MoveChat(SessionId),
@@ -169,7 +171,6 @@ enum Panel {
     Turn(Arc<fork::Review>),
     TurnUsage(SessionId, BlockId, turn_usage::Report),
     Compare(SessionId, QuotaProfile),
-    Import,
     Find(SessionId),
     Settings,
     Changes(TargetPath),
@@ -188,11 +189,13 @@ enum Panel {
     Accounts(Option<SessionId>),
     Login(QuotaScope),
     RenameLogin(QuotaScope),
+    EndUnconfirmed(SessionId, ConnectionId, NativeId),
     Clear(SessionId),
     Delete(SessionId),
     DeleteProject(ProjectId),
     Select(SessionId, Selector),
     FullAccess(SessionId),
+    Grant(SessionId, ApprovalId, NativeId),
     FullDefault,
     Workers(SessionId, Option<WorkerKind>),
     Quota,
@@ -209,6 +212,9 @@ enum Panel {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
+    ConfigureProvider(ProviderKind, bool),
+    ProcessInfo,
+    QuitAll,
     MoveChat(SessionId, ProjectId),
     Unassigned,
     Stats(statistics::Op),
@@ -277,6 +283,7 @@ enum Action {
     Save,
     Pick(SessionId, Choice),
     ApprovalMode(SessionId),
+    Grant(SessionId, ApprovalId, NativeId),
     LiveMode(SessionId, ConnectionId, NativeId, PermissionMode),
     Provider(SessionId, ProviderKind),
     Setting(Setting),
@@ -322,6 +329,8 @@ enum Action {
     Side(SessionId, side::Op),
     Submit(SessionId, Option<(ConnectionId, NativeId)>),
     Stop(SessionId, ConnectionId, NativeId),
+    EndUnconfirmed(SessionId, ConnectionId, NativeId),
+    RefreshContext(SessionId, Option<ConnectionId>),
     Stream(SessionId, Option<NativeId>),
     StopVisible(SessionId, ConnectionId, WorkerKind, WorkerRun),
     ReadVisible(SessionId, ConnectionId, WorkerRun),
@@ -351,6 +360,9 @@ enum Decor {
         reading: Reading,
         reset: String,
     },
+    InstallRadio,
+    ProviderStatus(bool),
+    InstallCommand,
     Footnote,
     Worker {
         state: WorkerStatus,
@@ -404,6 +416,8 @@ impl Item {
     }
 }
 struct Popup {
+    provider_text: availability::ProviderText,
+    process_info: process_usage::Info,
     link_parent: Option<Box<Popup>>,
     link_text: Option<String>,
     viewer: Option<Box<viewer::Viewer>>,
@@ -430,7 +444,7 @@ impl Popup {
             || self.viewer.as_ref().is_some_and(|v| v.find)
             || matches!(&self.kind,Panel::Turn(r) if r.editable())
             || matches!(&self.kind,Panel::Utility(d) if d.input)
-            || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
+            || matches!(self.kind, Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
     }
 }
 enum PrimaryTarget {
@@ -439,6 +453,7 @@ enum PrimaryTarget {
 }
 
 enum Request {
+    Program(ProviderKind, Target),
     Stats(syntra_core::statistics::Dataset),
     Export(ExportChat),
     Clipboard(Field),
@@ -463,6 +478,8 @@ enum Capture {
     Confirm(u64, Box<Action>),
     WorkerStop(u64, Box<Action>),
     Queue(SessionId, NativeId),
+    QueueButton(Box<Action>),
+    ChoiceScroll(f32),
     Scroll { owner: Option<u64>, start: f32, offset: f32, ratio: f32 },
     SideResize(SessionId),
     SideDoc(SessionId),
@@ -488,11 +505,13 @@ struct Rail {
 struct Surface {
     worker_space: HashMap<SessionId, Rect>,
     worker_motion: workers::Motion,
+    disclosures: disclosure::Transitions,
     feedback: motion::Feedback,
     hits: HitMap<usize>,
     actions: Vec<(u64, Action, Region)>,
     tree: Tree,
     node_names: Vec<String>,
+    composer_paints: Vec<(SessionId, u64, Range<usize>)>,
     composer_layout: Option<syntra_gfx::paragraph::TextLayout>,
     parent: u64,
     region: Option<Region>,
@@ -559,6 +578,7 @@ struct Chat {
     editor: Editor,
     footer_mode: composer::FooterMode,
     composer_expansion: motion::Tween,
+    wait_since: Option<Instant>,
     pending_workspace: Option<WorkspaceId>,
     prompt_suggestion: Option<composer::PromptSuggestion>,
     held_prompt: Option<(u64, ConnectionId, NativeId, String)>,
@@ -572,6 +592,7 @@ struct Chat {
     weight: usize,
     answered: HashSet<ApprovalId>,
     interrupt: Option<(ConnectionId, NativeId)>,
+    grant_after_ack: Option<(ApprovalId, NativeId)>,
     changing_mode: Option<(ConnectionId, u64, PermissionMode)>,
     fork_revision: Option<u64>,
     pending: Option<Submission>,
@@ -597,6 +618,22 @@ impl Chat {
     }
     fn live(&self) -> Option<(ConnectionId, NativeId)> {
         Some((self.status.connection?, self.status.turn.as_ref()?.id.clone()))
+    }
+    fn grant_option(&self, id: ApprovalId, turn: &NativeId) -> Option<String> {
+        if self.status.connection != Some(id.connection)
+            || self.status.link != Link::Ready
+            || !self.meta.provider.supports_permission(PermissionMode::Full)
+            || self.changing_mode.is_some()
+            || self.interrupt.is_some()
+            || self.answered.contains(&id)
+            || !self.status.turn.as_ref().is_some_and(|t| t.id == *turn && !t.interrupting)
+        {
+            return None;
+        }
+        let approval = self.status.approvals.iter().find(|a| a.request.id == id && !a.answered && a.worker.is_none() && matches!(a.request.subject, ApprovalSubject::Command { .. } | ApprovalSubject::Tool { .. } | ApprovalSubject::Edit { .. }))?;
+        let mut options = approval.request.options.iter().filter(|o| o.kind == ApprovalChoice::AllowOnce && o.detail.is_none());
+        let option = options.next()?;
+        options.next().is_none().then(|| option.id.clone())
     }
     fn can_steer(&self) -> bool {
         self.status.link == Link::Ready && self.status.ready.as_ref().is_some_and(|r| r.capabilities.steer) && self.status.approvals.is_empty() && self.interrupt.is_none() && self.status.turn.as_ref().is_some_and(|t| !t.interrupting)

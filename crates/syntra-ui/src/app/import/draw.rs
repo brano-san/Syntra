@@ -1,0 +1,791 @@
+use super::*;
+use super::Destination as D;
+use paint::{ButtonTone, dialog_button, center};
+use super::Choice as C;
+struct OptionRow(String, String, Choice);
+struct Details {
+    rows: Vec<(String, Color)>,
+    height: f32,
+    recover: bool,
+}
+fn bytes(size: u64, ru: bool) -> String {
+    match size {
+        0 => "—".into(),
+        1..=1023 => format!("{size} {}", if ru { "Б" } else { "B" }),
+        _ => {
+            let mb = size >= 1 << 20;
+            let n = size as f64 / if mb { 1048576. } else { 1024. };
+            let unit = match (ru, mb) {
+                (true, true) => "МБ",
+                (false, true) => "MB",
+                (true, false) => "КБ",
+                _ => "KB",
+            };
+            let label = format!("{n:.1} {unit}");
+            if ru {
+                label.replace('.', ",")
+            } else {
+                label
+            }
+        }
+    }
+}
+impl App {
+    pub(in crate::app) fn import_focus(&self) -> Option<Action> {
+        self.importing.focus.clone()
+    }
+    fn destination_label(&self, d: D) -> String {
+        let l = self.lang();
+        match d {
+            D::Automatic => if l.0 { "Автоматически по папке" } else { "Automatic by folder" }.into(),
+            D::None => l.t(L::NoProject).to_owned(),
+            D::Folder(id, _) => self.projects.iter().find(|p| p.id == id && !p.archived).map_or_else(|| if l.0 { "Замените проект" } else { "Replace project" }.into(), |p| if p.name.is_empty() { self.project_label(p) } else { p.name.clone() }),
+        }
+    }
+    fn destination_counts(&self) -> HashMap<D, usize> {
+        let mut counts = HashMap::new();
+        for &i in &self.importing.selected {
+            *counts.entry(self.importing.destination(i)).or_default() += 1;
+        }
+        counts
+    }
+    fn import_options(&self, m: Menu) -> Vec<OptionRow> {
+        let s = &self.importing;
+        let l = self.lang();
+        let say = |en, ru| if l.0 { ru } else { en };
+        let mut out = Vec::new();
+        match m {
+            Menu::Source => {
+                for target in &self.targets {
+                    let state = if target.is_local() || matches!(self.hosts.get(target), Some(HostStatus::Ready(_))) {
+                        say("Connected", "Подключено")
+                    } else if matches!(self.hosts.get(target), Some(HostStatus::Connecting)) {
+                        say("Connecting…", "Подключение…")
+                    } else {
+                        say("Disconnected", "Нет подключения")
+                    };
+                    out.push(OptionRow(l.target(target), state.into(), C::Source(target.clone())));
+                }
+            }
+            Menu::Provider => {
+                for p in self.settings.enabled_providers().filter(|p| p.has_local_history()) {
+                    out.push(OptionRow(p.display_name().into(), String::new(), C::Provider(p)));
+                }
+            }
+            Menu::Sort => {
+                for (old, name) in [(false, say("Latest first", "Сначала новые")), (true, say("Oldest first", "Сначала старые"))] {
+                    out.push(OptionRow(name.into(), String::new(), C::Sort(old)));
+                }
+            }
+            Menu::Destination(i) => {
+                let q = s.filter.text().to_lowercase();
+                let mut add = |d, detail: String| {
+                    let name = self.destination_label(d);
+                    if q.is_empty() || name.to_lowercase().contains(&q) || detail.to_lowercase().contains(&q) {
+                        out.push(OptionRow(name, detail, C::Set(i, d)));
+                    }
+                };
+                add(D::Automatic, String::new());
+                add(D::None, String::new());
+                for p in self.projects.iter().filter(|p| !p.archived) {
+                    for w in p.workspaces.iter().filter(|w| &w.root.target == s.target() && !w.root.path.is_empty()) {
+                        add(D::Folder(p.id, w.id), format!("{} · {}", l.target(&w.root.target), w.root.path));
+                    }
+                }
+            }
+            Menu::Breakdown => {
+                for (d, count) in self.destination_counts() {
+                    out.push(OptionRow(format!("{} · {count}", self.destination_label(d)), String::new(), C::Close));
+                }
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            Menu::Results => {
+                for id in &s.added {
+                    if let Some(c) = self.chats.get(id) {
+                        out.push(OptionRow(c.title(l).into(), String::new(), C::Open(*id)));
+                    }
+                }
+            }
+        }
+        out
+    }
+    pub(in crate::app) fn import_key(&mut self, k: Key, m: Mods, repeat: bool) -> bool {
+        if !self.import_active() || self.preferences.query || m.alt || m.ctrl && matches!(k, Key::PageUp | Key::PageDown) {
+            return false;
+        }
+        if let Some(menu) = self.importing.menu {
+            match k {
+                Key::Escape => self.choose_import(C::Close),
+                Key::Down | Key::Up | Key::Tab | Key::Enter => {
+                    let options = self.import_options(menu);
+                    let n = options.len().max(1);
+                    let at = self.importing.cursor.min(n - 1);
+                    if k == Key::Enter {
+                        if !repeat {
+                            if let Some(row) = options.get(at) {
+                                self.choose_import(row.2.clone());
+                            }
+                        }
+                    } else {
+                        self.importing.cursor = (at + if k == Key::Up || m.shift { n - 1 } else { 1 }) % n;
+                    }
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        let s = &mut self.importing;
+        let field = s.field();
+        match k {
+            Key::Char('f') if m.ctrl => {
+                s.focus_field(s.search.id);
+                s.search.editor.select_all();
+            }
+            Key::Escape if !s.search.text().is_empty() => self.choose_import(C::ClearSearch),
+            Key::PageUp | Key::PageDown => {
+                s.position(s.page.saturating_add_signed(if k == Key::PageUp { -1 } else { 1 }));
+                s.focus_field(s.search.id);
+            }
+            Key::Tab | Key::Down | Key::Up if !s.order.is_empty() => {
+                let back = m.shift || k == Key::Up;
+                let n = s.order.len();
+                let at = s.order.iter().position(|a| Some(a) == s.focus.as_ref()).unwrap_or_default();
+                s.focus = Some(s.order[(at + if back { n - 1 } else { 1 }) % n].clone());
+                if let Some(A::Import(C::Expand(i) | C::Select(i) | C::Menu(Menu::Destination(Some(i))))) = s.focus {
+                    s.reveal = Some(i);
+                }
+                self.tabbed = true;
+            }
+            Key::Enter if field == Some(Field::Dialog(s.jump.id)) => {
+                if let Ok(n) = s.jump.text().parse::<usize>() {
+                    s.position(n.saturating_sub(1));
+                }
+                s.focus_field(s.search.id);
+            }
+            Key::Space if field.is_some() => return false,
+            Key::Enter | Key::Space => {
+                if !repeat {
+                    if let Some(A::Import(c)) = s.focus.clone() {
+                        self.choose_import(c);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+    fn import_field<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, id: u64, hint: &str, ime: &mut Option<Rect>) {
+        let (p, k) = (ui.palette, ui.scale);
+        let s = &mut self.importing;
+        let f = Field::Dialog(id);
+        let active = !self.preferences.query && s.field() == Some(f);
+        s.order.push(A::Field(f));
+        ui.gfx.dl.round_rect(r, p.input, 7. * k);
+        ui.gfx.dl.outline(r, if active { p.focus } else { p.outline }, 7. * k, k);
+        let e = s.editor(id);
+        let caret = e.draw(ui, r.inset(8. * k, 5. * k), active, hint);
+        if active {
+            *ime = caret;
+        }
+        if let Some(n) = self.surface.put(r, A::Field(f), Role::Edit, hint) {
+            e.describe(n, usize::MAX);
+        }
+    }
+    fn import_button<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, c: Choice, label: &str, enabled: bool) {
+        let k = ui.scale;
+        let a = if enabled { A::Import(c.clone()) } else { A::Disabled };
+        if enabled {
+            self.importing.order.push(a.clone());
+        }
+        let focused = self.importing.focus.as_ref() == Some(&a) && self.tabbed;
+        let pressed = self.attention.pressed.is_some_and(|(x, y)| r.contains(x, y)) && ui.hovered(r);
+        let tone = if !enabled {
+            ButtonTone::Busy
+        } else if pressed {
+            ButtonTone::Warning(ui.palette.accent)
+        } else if c == C::Import {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Secondary
+        };
+        let icon = matches!(c, C::Refresh | C::Import | C::Retry | C::Clear | C::ClearSearch | C::SelectAll | C::Details);
+        dialog_button(ui, r, if icon { "" } else { label }, tone, focused);
+        if icon {
+            let paint = if enabled && c == C::Import && !pressed {
+                ui.palette.on_accent
+            } else if enabled {
+                ui.palette.text
+            } else {
+                ui.palette.secondary
+            };
+            let icon = Rect::new(r.x + if label.is_empty() { (r.w - 16. * k) / 2. } else { 12. * k }, r.y + (r.h - 16. * k) / 2., 16. * k, 16. * k);
+            match c {
+                C::Refresh | C::Retry => rows::refresh(ui, icon, self.importing.request.zip(self.importing.since).map(|(r, t)| quota::Check::Pending(r, t))),
+                C::Clear | C::ClearSearch => crate::ui::symbols::Symbol::Close.draw(&mut ui.gfx.dl, icon, 16. * k, paint),
+                C::Details => crate::ui::symbols::disclosure(&mut ui.gfx.dl, icon.x + 8. * k, icon.y + 8. * k, k, if self.importing.details { 270. } else { 90. }, paint),
+                C::Import => {
+                    let x = icon.x;
+                    let y = icon.y;
+                    ui.gfx.dl.polyline(&[(x + 8. * k, y + k), (x + 8. * k, y + 11. * k)], 1.5 * k, paint);
+                    ui.gfx.dl.chevron((x + 8. * k, y + 9. * k), 9. * k, 90., 1.5 * k, paint);
+                    ui.gfx.dl.rect(Rect::new(x + k, y + 14. * k, 14. * k, 1.5 * k), paint);
+                }
+                _ => ui.gfx.dl.check(icon, paint),
+            }
+            ui.label(Rect::new(icon.right() + 6. * k, r.y, (r.w - 42. * k).max(0.), r.h), label, Style::Control, paint);
+        }
+        let name = if c == C::ClearSearch {
+            ui.say("Clear search", "Очистить поиск")
+        } else if c == C::Refresh && label.is_empty() {
+            self.lang().t(L::Refresh)
+        } else {
+            label
+        };
+        self.surface.put(r, a, Role::Button, name);
+    }
+    fn import_dropdown<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, m: Menu, name: &str, icon: Option<D>) {
+        let k = ui.scale;
+        let enabled = self.importing.current.is_none() && (!matches!(m, Menu::Destination(_)) || self.importing.request.is_none());
+        let action = if enabled { A::Import(C::Menu(m)) } else { A::Disabled };
+        let open = self.importing.menu == Some(m);
+        if open {
+            self.importing.anchor = Some(r);
+        }
+        let leading = icon.is_some() || m == Menu::Provider;
+        if enabled {
+            self.importing.order.push(action.clone());
+        }
+        self.dropdown_icon_button(ui, r, action, name, open, leading);
+        ui.gfx.dl.outline(r, ui.palette.outline, 6. * k, k);
+        if let Some(dest) = icon {
+            self.icon(ui, if let D::Folder(id, _) = dest { id } else { ProjectId(0) }, Rect::new(r.x + 9. * k, r.y + r.h / 2. - 8. * k, 16. * k, 16. * k));
+        } else if m == Menu::Provider {
+            if let Some(p) = self.importing.provider {
+                composer::provider(ui, p, r.x + 17. * k, r.y + r.h / 2.);
+            }
+        }
+    }
+    fn import_menu<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, view: Rect, ime: &mut Option<Rect>) {
+        let (Some(m), Some(a)) = (self.importing.menu, self.importing.anchor) else { return };
+        let (p, k) = (ui.palette, ui.scale);
+        let options = self.import_options(m);
+        let search = matches!(m, Menu::Destination(_));
+        let head = if search { 42. * k } else { 0. };
+        let step = if matches!(m, Menu::Destination(_) | Menu::Source) { 48. } else { 34. } * k * ui.text_scale.max(1.);
+        let above = a.y - view.y > view.bottom() - a.bottom();
+        let space = if above { a.y - view.y } else { view.bottom() - a.bottom() };
+        let n = (((space - head - 18. * k) / step) as usize).max(1).min(options.len().max(1)).min(9);
+        let h = step * n as f32 + head + 12. * k;
+        let w = a.w.max(if search { 440. * k } else { 230. * k }).min(view.w);
+        let r = Rect::new(a.x.min(view.right() - w).max(view.x), if above { a.y - h - 4. * k } else { a.bottom() + 4. * k }, w, h);
+        let s = &mut self.importing;
+        s.cursor = s.cursor.min(options.len().saturating_sub(1));
+        s.offset = s.offset.min(s.cursor).max((s.cursor + 1).saturating_sub(n));
+        let (cursor, offset) = (s.cursor, s.offset);
+        self.surface.put(view, A::Import(C::Close), Role::Pane, ui.say("Dismiss list", "Закрыть список"));
+        ui.gfx.dl.shadow(r, p.shadow, 9. * k, 12. * k);
+        ui.gfx.dl.round_rect(r, p.raised, 9. * k);
+        ui.gfx.dl.outline(r, p.outline, 9. * k, k);
+        if search {
+            self.import_field(ui, Rect::new(r.x + 6. * k, r.y + 6. * k, w - 12. * k, 32. * k), self.importing.filter.id, ui.say("Search projects", "Поиск проектов"), ime);
+        }
+        if options.is_empty() {
+            center(ui, Rect::new(r.x, r.y + head, w, step), ui.say("No matches", "Ничего не найдено"), Style::Control, p.secondary);
+        }
+        for (i, OptionRow(name, detail, c)) in options.into_iter().enumerate().skip(offset).take(n) {
+            let row = Rect::new(r.x + 6. * k, r.y + head + 6. * k + (i - offset) as f32 * step, w - 12. * k, step);
+            if i == cursor || ui.hovered(row) {
+                ui.gfx.dl.round_rect(row, if ui.hovered(row) { p.hover } else { p.selected }, 6. * k);
+            }
+            let mut x = row.x + 10. * k;
+            match &c {
+                C::Set(_, D::Folder(id, _)) => {
+                    self.icon(ui, *id, Rect::new(x, row.y + step / 2. - 8. * k, 16. * k, 16. * k));
+                    x += 24. * k;
+                }
+                C::Provider(provider) => {
+                    composer::provider(ui, *provider, x + 8. * k, row.y + step / 2.);
+                    x += 24. * k;
+                }
+                _ => {}
+            }
+            let w = row.right() - x - 8. * k;
+            ui.label(Rect::new(x, row.y, w, if detail.is_empty() { step } else { step * 0.55 }), &name, Style::Control, p.text);
+            if !detail.is_empty() {
+                let value = rows::middle(ui, &detail, w, Style::Caption);
+                ui.label(Rect::new(x, row.y + step * 0.48, w, step * 0.47), &value, Style::Caption, p.secondary);
+            }
+            if let Some(node) = self.surface.put(row, A::Import(c), Role::MenuItem, &name) {
+                node.value = Some(detail);
+                node.selected = Some(i == cursor);
+            }
+        }
+    }
+}
+
+impl App {
+    fn import_text<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, name: &str, color: Color) {
+        ui.label(r, name, Style::Caption, color);
+        self.surface.put(r, A::Disabled, Role::Text, name);
+    }
+    fn import_check<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, choice: Choice, name: &str, on: bool) {
+        let (p, k) = (ui.palette, ui.scale);
+        let b = Rect::new(r.x + (r.w - 16. * k) / 2., r.y + (r.h - 16. * k) / 2., 16. * k, 16. * k);
+        if on {
+            ui.gfx.dl.round_rect(b, p.accent, 4. * k);
+            ui.gfx.dl.check(b.inset(2. * k, 2. * k), p.on_accent);
+        } else {
+            ui.gfx.dl.outline(b, p.decoration, 4. * k, 1.3 * k);
+        }
+        let action = if self.importing.request.is_none() && self.importing.failed.is_none() {
+            self.importing.order.push(A::Import(choice.clone()));
+            A::Import(choice)
+        } else {
+            A::Disabled
+        };
+        if let Some(n) = self.surface.put(r, action, Role::ToggleButton, name) {
+            n.selected = Some(on);
+        }
+    }
+    pub(in crate::app) fn draw_import<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, ime: &mut Option<Rect>) {
+        let (p, k, l) = (ui.palette, ui.scale, self.lang());
+        let say = |en, ru| if l.0 { ru } else { en };
+        let narrow = r.w < 670. * k * ui.text_scale.max(1.);
+        let short = r.h < 600. * k;
+        let gap = if short { 6. } else { 16. } * k;
+        self.importing.order.clear();
+        self.importing.anchor = None;
+        let x = r.x;
+        let w = r.w;
+        let b = 32. * k;
+        let s = &self.importing;
+        let running = s.current.is_some();
+        let loading = s.request.is_some() && !running;
+        let offline = !self.targets.contains(s.target()) || !s.target().is_local() && !matches!(self.hosts.get(s.target()), Some(HostStatus::Ready(_)));
+        let warning = s.listing.unreadable > 0 || s.listing.truncated;
+        let details = s.details && warning;
+        let mut summary = if loading {
+            say("Scanning…", "Поиск…").into()
+        } else if s.provider.is_none() {
+            say("Enable a provider", "Включите провайдера").into()
+        } else if offline {
+            say("Disconnected", "Нет подключения").into()
+        } else if let Some(error) = &s.failed {
+            l.pick(error).into_owned()
+        } else {
+            format!("{} {}", s.listing.rows.len(), say("available", "доступно"))
+        };
+        if warning {
+            summary.push_str(&format!(" · {} {}", s.listing.unreadable, say("unreadable", "не прочитано")));
+        }
+        let stack = narrow && !short;
+        let source_h = if short {
+            82.
+        } else if stack {
+            158.
+        } else {
+            124.
+        } * k
+            + if details { 24. * k } else { 0. };
+        let panel = Rect::new(x, r.y, w, source_h);
+        ui.gfx.dl.round_rect(panel, p.raised, 10. * k);
+        ui.gfx.dl.outline(panel, p.border, 10. * k, k);
+        let mut y = panel.y + 4. * k;
+        let head = say("Source", "Источник");
+        ui.label(Rect::new(x + 12. * k, y, 82. * k, 28. * k), head, Style::Strong, p.text);
+        let detail_width = if warning { 122. * k } else { 0. };
+        self.import_text(ui, Rect::new(x + 98. * k, y, w - 110. * k - detail_width, 28. * k), &summary, if warning || offline { p.amber } else { p.secondary });
+        if warning {
+            self.import_button(ui, Rect::new(panel.right() - detail_width, y, detail_width - 8. * k, b), C::Details, say("Details", "Подробнее"), true);
+        }
+        y += if short { 30. } else { 34. } * k;
+        if details {
+            let z = &self.importing.listing;
+            let info = format!(
+                "{} · {} {} · {} {} · {} {}",
+                if z.truncated { say("Limit reached", "Достигнут лимит") } else { say("Skipped", "Пропущено") },
+                z.unavailable,
+                say("inaccessible", "недоступно"),
+                z.oversized,
+                say("too large", "слишком больших"),
+                z.unreadable.saturating_sub(z.unavailable + z.oversized),
+                say("invalid or incomplete", "повреждено")
+            );
+            self.import_text(ui, Rect::new(x + 12. * k, y, w - 24. * k, 22. * k), &info, p.amber);
+            y += 24. * k;
+        }
+        let refresh = if offline {
+            say("Connect", "Подключить")
+        } else if self.importing.failed.is_some() {
+            say("Retry", "Повторить")
+        } else {
+            l.t(L::Refresh)
+        };
+        let rw = if short && narrow { b } else { ui.measure(refresh, Style::Control) + 46. * k };
+        let cw = if stack { w - 24. * k } else { (w - 40. * k - rw) * 0.52 };
+        let mut first = Rect::new(x + 12. * k, y + if !short && !stack { 18. * k } else { 0. }, cw, b);
+        let mut second = Rect::new(if stack { x + 12. * k } else { first.right() + 8. * k }, first.y + if stack { 40. * k } else { 0. }, if stack { w - 32. * k - rw } else { w - 40. * k - rw - cw }, b);
+        if stack {
+            let env = say("Environment", "Среда");
+            let provider = say("Provider", "Провайдер");
+            let label_width = ui.measure(env, Style::Caption).max(ui.measure(provider, Style::Caption)) + 8. * k;
+            for (field, name) in [(&mut first, env), (&mut second, provider)] {
+                ui.label(Rect { w: label_width, ..*field }, name, Style::Caption, p.secondary);
+                field.x += label_width;
+                field.w -= label_width;
+            }
+        } else if !short {
+            ui.label(Rect::new(first.x, y, cw, 16. * k), say("Environment", "Среда"), Style::Caption, p.secondary);
+            ui.label(Rect::new(second.x, y, second.w, 16. * k), say("Provider", "Провайдер"), Style::Caption, p.secondary);
+        }
+        let environment = format!("{} · {}", l.target(self.importing.target()), if offline { say("Offline", "Не в сети") } else { say("Connected", "Подключено") });
+        self.import_dropdown(ui, first, Menu::Source, &environment, None);
+        self.import_dropdown(ui, second, Menu::Provider, self.importing.provider.map_or("—", |p| p.display_name()), None);
+        self.import_button(ui, Rect::new(panel.right() - 12. * k - rw, second.y, rw, b), C::Refresh, if rw == b { "" } else { refresh }, !running && !loading && self.importing.provider.is_some());
+        if !short {
+            let info = if self.importing.provider.is_some_and(ProviderKind::is_acp) {
+                say("Only local CLI messages are available, without tools or attachments.", "Только локальные реплики CLI, без инструментов и вложений.")
+            } else {
+                say("Cloud chats without local CLI history are unavailable.", "Облачные чаты без локальной истории CLI недоступны.")
+            };
+            self.import_text(ui, Rect::new(x + 12. * k, second.bottom() + 3. * k, w - 24. * k, 24. * k), info, p.secondary);
+        }
+        y = panel.bottom() + gap;
+        let count = self.importing.matches.len();
+        let n = self.importing.selected.len();
+        let sort = if self.importing.oldest { say("Oldest first", "Сначала старые") } else { say("Latest first", "Сначала новые") };
+        let sw = (ui.measure(sort, Style::Control) + 48. * k).min(w * 0.36);
+        let results = count.to_string();
+        let total_width = ui.measure(&results, Style::Control) + 20. * k;
+        let active = !self.importing.search.text().is_empty();
+        let clear = if active { b + 4. * k } else { 0. };
+        let field = Rect::new(x, y, (w - sw - total_width - clear - 8. * k).max(k), b);
+        self.import_field(ui, field, self.importing.search.id, say("Search by title, project or date", "Поиск по названию, проекту или дате"), ime);
+        if active {
+            self.import_button(ui, Rect::new(field.right() + 4. * k, y, b, b), C::ClearSearch, "", true);
+        }
+        center(ui, Rect::new(field.right() + clear, y, total_width, b), &results, Style::Control, p.secondary);
+        self.import_dropdown(ui, Rect::new(r.right() - sw, y, sw, b), Menu::Sort, sort, None);
+        y += b + 8. * k;
+        let all = format!("{} ({count})", say("Select all matching", "Выбрать все совпадения"));
+        let clear = say("Clear selection", "Снять выделение");
+        let aw = (ui.measure(&all, Style::Control) + 46. * k).min(w * 0.54);
+        let cw = (ui.measure(clear, Style::Control) + 46. * k).min(w - aw - 8. * k);
+        self.import_button(ui, Rect::new(x, y, aw, b), C::SelectAll, &all, count > 0 && !running);
+        self.import_button(ui, Rect::new(x + aw + 8. * k, y, cw, b), C::Clear, clear, n > 0 && !running);
+        if self.importing.hidden > 0 {
+            let msg = format!("{} {}", self.importing.hidden, say("hidden by filters", "скрыто фильтром"));
+            let start = x + aw + cw + 16. * k;
+            self.import_text(ui, Rect::new(start, y, r.right() - start, b), &msg, p.amber);
+        }
+        y += b + 6. * k;
+        let footer = self.import_footer(ui, r, n, running, offline, short);
+        let paged = count > PAGE;
+        let pager_y = footer - gap - if paged { b } else { 0. };
+        if paged {
+            self.import_pager(ui, Rect::new(x, pager_y, w, b), ime);
+        }
+        let area = Rect::new(x, y, w, (pager_y - y - 4. * k).max(0.));
+        if area.h > 0. {
+            if count == 0 {
+                let empty = if loading || offline || self.importing.failed.is_some() {
+                    summary.as_str()
+                } else if active {
+                    say("No conversations match your search", "Нет чатов по вашему запросу")
+                } else {
+                    say("No local conversations found", "Локальные чаты не найдены")
+                };
+                self.import_text(ui, area, empty, p.secondary);
+            } else {
+                self.import_table(ui, area, narrow);
+            }
+        }
+        self.import_menu(ui, r, ime);
+    }
+    fn import_pager<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, ime: &mut Option<Rect>) {
+        let (p, k) = (ui.palette, ui.scale);
+        let s = &self.importing;
+        let page = s.page;
+        let last = s.last();
+        let count = s.matches.len();
+        let range = format!("{}–{} / {count}", page * PAGE + 1, ((page + 1) * PAGE).min(count));
+        let rw = ui.measure(&range, Style::Caption) + 10. * k;
+        ui.label(Rect { w: rw, ..r }, &range, Style::Caption, p.secondary);
+        let mut pages = statistics::page_numbers(page, last);
+        if r.w - rw - 58. * k < (pages.len() + 4) as f32 * 32. * k {
+            pages = vec![Some(page)];
+        }
+        let mut x = r.x + rw;
+        let cell = ((r.w - rw - 56. * k) / (pages.len() + 4) as f32).min(36. * k);
+        for (text, idx) in [("«".to_owned(), Some(0)), ("‹".to_owned(), Some(page.saturating_sub(1)))]
+            .into_iter()
+            .chain(pages.into_iter().map(|n| (n.map_or_else(|| "…".into(), |v| (v + 1).to_string()), n)))
+            .chain([("›".to_owned(), Some((page + 1).min(last))), ("»".to_owned(), Some(last))])
+        {
+            let b = Rect::new(x, r.y, cell - 3. * k, r.h);
+            if let Some(i) = idx.filter(|i| *i != page) {
+                self.import_button(ui, b, C::Page(i), &text, true);
+            } else {
+                center(ui, b, &text, Style::Control, if text.starts_with(|c: char| c.is_ascii_digit()) { p.accent } else { p.secondary });
+            }
+            x += cell;
+        }
+        self.import_field(ui, Rect::new(r.right() - 54. * k, r.y, 54. * k, r.h), self.importing.jump.id, ui.say("Page", "Стр."), ime);
+    }
+    fn import_footer<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, n: usize, running: bool, offline: bool, short: bool) -> f32 {
+        let (p, k, l) = (ui.palette, ui.scale, self.lang());
+        let say = |en, ru| if l.0 { ru } else { en };
+        let s = &self.importing;
+        let done = s.total > 0 && !running;
+        let counts = self.destination_counts();
+        let hidden = s.hidden;
+        let manual = s.batch != D::Automatic || s.selected.iter().any(|i| s.manual.get(i).is_some_and(|d| *d != D::Automatic));
+        let single = if counts.len() == 1 { counts.keys().copied().next().unwrap_or_default() } else { s.batch };
+        let name = if counts.len() > 1 {
+            if manual {
+                say("Mixed destinations", "Смешанные назначения").into()
+            } else {
+                format!(
+                    "{} · {} {}",
+                    say("By folder", "По папкам"),
+                    counts.len(),
+                    say(
+                        "destinations",
+                        match (counts.len() % 100, counts.len() % 10) {
+                            (11..=14, _) => "назначений",
+                            (_, 1) => "назначение",
+                            (_, 2..=4) => "назначения",
+                            _ => "назначений",
+                        }
+                    )
+                )
+            }
+        } else {
+            self.destination_label(single)
+        };
+        let errors = s.errors.len();
+        let valid = !offline && s.provider.is_some_and(|provider| self.settings.enabled(provider)) && s.failed.is_none() && !s.blocks_restart();
+        let compact = r.w < 640. * k * ui.text_scale.max(1.) || done && errors > 0 && r.w < 810. * k;
+        let b = 32. * k;
+        let mut y = r.bottom()
+            - if short { 58. * k } else { 82. * k }
+            - if done {
+                if compact {
+                    68. * k
+                } else {
+                    42. * k
+                }
+            } else {
+                0.
+            }
+            - if compact && !short { 36. * k } else { 0. };
+        let top = y;
+        ui.gfx.dl.rect(Rect::new(r.x, y, r.w, k), p.border);
+        if done {
+            let mut report = format!("{} {} · {} {} · {} {}", s.added.len(), say("imported", "добавлено"), s.skipped, say("already present", "уже есть"), errors, say("failed", "ошибок"));
+            if s.warnings > 0 {
+                report.push_str(&format!(" · {} {}", s.warnings, say("warnings", "предупреждений")));
+            }
+            let added = s.added.len();
+            let id = s.added.first().copied();
+            let cancelled = s.cancelled;
+            let name = if cancelled { format!("{} · {report}", say("Cancelled", "Отменено")) } else { report };
+            self.import_text(ui, Rect::new(r.x, y, r.w, 30. * k), &name, if errors > 0 { p.amber } else { p.green });
+            if compact {
+                y += 30. * k;
+            }
+            let mut end = r.right();
+            if errors != 0 {
+                let retry = say("Retry failed", "Повторить ошибки");
+                let w = ui.measure(retry, Style::Control) + 46. * k;
+                end -= w;
+                self.import_button(ui, Rect::new(end, y + 3. * k, w, b), C::Retry, retry, valid);
+                end -= 8. * k;
+            }
+            if let Some(id) = id {
+                let open = say("Open imported chats", "Открыть добавленные чаты");
+                let w = (ui.measure(open, Style::Control) + 48. * k).min(end - r.x);
+                let area = Rect::new(end - w, y + 3. * k, w, b);
+                if added == 1 {
+                    self.import_button(ui, area, C::Open(id), open, true);
+                } else {
+                    self.import_dropdown(ui, area, Menu::Results, open, None);
+                }
+            }
+            y += 38. * k;
+        }
+        let title = say("Destination project", "Проект назначения");
+        let primary =
+            if running { format!("{} {}/{}", say("Importing", "Импорт"), self.importing.total - self.importing.remaining.len() - 1, self.importing.total) } else { format!("{} ({n})", say("Import selected", "Импортировать выбранные")) };
+        let primary_w = (ui.measure(&primary, Style::Control) + 48. * k).min(r.w * if compact { 0.66 } else { 0.48 });
+        let selected = if compact && hidden > 0 { format!("{n} · {} {hidden}", say("hidden", "скрыто")) } else { format!("{} {n}", say("Selected", "Выбрано")) };
+        let selected_w = ui.measure(&selected, Style::Caption) + 14. * k;
+        let left = if compact && !short { r.w } else { r.w - primary_w - if compact { 8. * k } else { selected_w + 18. * k } };
+        let label = if !manual && single != D::Automatic { format!("{title} · {}", say("Auto", "Авто")) } else { title.to_string() };
+        ui.label(Rect::new(r.x, y + 2. * k, left, 20. * k), &label, Style::Caption, p.secondary);
+        let mut area = Rect::new(r.x, y + 23. * k, left, b);
+        if counts.len() > 1 {
+            let w = (left * 0.34).min(134. * k);
+            area.w -= w + 8. * k;
+            self.import_dropdown(ui, Rect::new(area.right() + 8. * k, area.y, w, b), Menu::Breakdown, say("Details", "Состав"), None);
+        }
+        self.import_dropdown(ui, area, Menu::Destination(None), &name, (counts.len() <= 1 && single != D::Automatic).then_some(single));
+        let right = Rect::new(r.right() - primary_w, area.y + if compact && !short { 39. * k } else { 0. }, primary_w, b);
+        if running {
+            self.import_text(ui, Rect { w: right.w * 0.56, ..right }, &primary, p.text);
+            self.import_button(ui, Rect::new(right.x + right.w * 0.56, right.y, right.w * 0.44, b), C::Cancel, l.t(L::Cancel), true);
+        } else {
+            if !compact || !short {
+                self.import_text(ui, Rect::new(right.x - selected_w, right.y, selected_w, b), &selected, p.secondary);
+            }
+            self.import_button(ui, right, C::Import, &primary, valid && n > 0);
+        }
+        if !short {
+            self.import_text(ui, Rect::new(r.x, r.bottom() - 21. * k, r.w, 21. * k), say("Local read-only copies. Originals stay unchanged.", "Локальные копии для чтения. Оригиналы не изменятся."), p.secondary);
+        }
+        top
+    }
+    fn import_table<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, narrow: bool) {
+        let (p, k, l) = (ui.palette, ui.scale, self.lang());
+        let say = |en, ru| if l.0 { ru } else { en };
+        let check = 36. * k;
+        let date = if narrow { 0. } else { 160. * k };
+        let size = if narrow { 0. } else { 82. * k };
+        let project = (r.w * if narrow { 0.43 } else { 0.25 }).min(240. * k);
+        let px = r.right() - size - date - project;
+        let tw = px - r.x - check - 8. * k;
+        let bar = Rect { h: 30. * k, ..r };
+        let rows = self.importing.visible().to_vec();
+        let all = rows.iter().all(|i| self.importing.selected.contains(i));
+        self.import_check(ui, Rect { w: check, ..bar }, C::SelectPage, say("Select page", "Выбрать страницу"), all);
+        for (x, w, label) in [(r.x + check, tw, say("Conversation", "Чат")), (px, project, say("Project", "Проект")), (px + project, date, say("Last activity", "Активность")), (r.right() - size, size, say("Size", "Размер"))] {
+            if w > 0. {
+                ui.label(Rect::new(x, bar.y, w, bar.h), label, Style::Caption, p.secondary);
+            }
+        }
+        ui.gfx.dl.rect(Rect::new(r.x, bar.bottom() - k, r.w, k), p.border);
+        let area = Rect::new(r.x, bar.bottom(), r.w, (r.h - bar.h).max(0.));
+        let height = if narrow { 56. } else { 48. } * k * ui.text_scale.max(1.);
+        let details = self.importing.expanded.filter(|i| rows.contains(i)).map(|i| self.import_details(ui, i, r.w - check));
+        let extra = details.as_ref().map_or(0., |d| d.height);
+        let total = rows.len() as f32 * height + extra;
+        let s = &mut self.importing;
+        if let Some(i) = s.reveal.take() {
+            if let Some(idx) = rows.iter().position(|&id| id == i) {
+                let y = idx as f32 * height + if rows[..idx].iter().any(|&v| Some(v) == s.expanded) { extra } else { 0. };
+                s.scroll = s.scroll.max(y + height + if s.expanded == Some(i) { extra } else { 0. } - area.h).min(y);
+            }
+        }
+        s.scroll = s.scroll.clamp(0., (total - area.h).max(0.));
+        let mut y = area.y - s.scroll;
+        self.surface.clip(Some(area));
+        let start = ui.gfx.dl.instances.len();
+        for i in rows {
+            let s = &self.importing;
+            let e = s.listing.rows[i].clone();
+            let selected = s.selected.contains(&i);
+            let expanded = s.expanded == Some(i);
+            let d = s.destination(i);
+            let issue = !s.valid(d, &self.projects);
+            let hint = if issue {
+                Some(say("Choose another project", "Выберите другой проект").to_string())
+            } else if let Some(msg) = s.errors.get(&i) {
+                Some(l.pick(msg).into_owned())
+            } else if s.ambiguous.contains(&i) && !s.manual.contains_key(&i) && s.batch == D::Automatic {
+                Some(say("Several matches · choose project", "Несколько совпадений · выберите проект").into())
+            } else if s.existing.contains_key(&i) || s.results.contains_key(&i) {
+                Some(say("Already present", "Уже есть").into())
+            } else if e.lineage.forked_from.is_some() {
+                Some(say("Fork", "Ветка").into())
+            } else if !e.lineage.agents.is_empty() {
+                Some(format!("{} {}", e.lineage.agents.len(), say("agents", "агентов")))
+            } else {
+                None
+            };
+            let row = Rect::new(r.x, y, r.w, height);
+            if selected || ui.hovered(row) {
+                ui.gfx.dl.round_rect(row, if selected { p.accent.alpha(32) } else { p.hover }, 6. * k);
+            }
+            self.import_check(ui, Rect { w: check, ..row }, C::Select(i), &e.title, selected);
+            let title = Rect::new(r.x + check, y, tw, height);
+            let multi = narrow || hint.is_some();
+            ui.label(Rect { h: if multi { height * 0.56 } else { height }, ..title }, &e.title, Style::Control, p.text);
+            let stamp = e.date.as_deref().unwrap_or("—");
+            let amount = bytes(e.size, l.0);
+            if multi {
+                self.import_text(ui, Rect::new(title.x, y + height * 0.48, tw, height * 0.46), &hint.unwrap_or_else(|| format!("{stamp} · {amount}")), if issue || self.importing.errors.contains_key(&i) { p.amber } else { p.secondary });
+            }
+            let action = A::Import(C::Expand(i));
+            self.importing.order.push(action.clone());
+            if let Some(n) = self.surface.put(title, action, Role::ListItem, &e.title) {
+                n.expanded = Some(expanded);
+                n.selected = Some(selected);
+            }
+            let name = self.destination_label(d);
+            self.import_dropdown(ui, Rect::new(px, y + height / 2. - 16. * k, project - 8. * k, 32. * k), Menu::Destination(Some(i)), &name, Some(d));
+            if !narrow {
+                ui.label(Rect::new(px + project, y, date, height), stamp, Style::Caption, p.secondary);
+                ui.label(Rect::new(r.right() - size, y, size, height), &amount, Style::Caption, p.secondary);
+            }
+            y += height;
+            if let Some(details) = details.as_ref().filter(|_| expanded) {
+                for (line, color) in &details.rows {
+                    self.import_text(ui, Rect::new(title.x, y, r.right() - title.x, ui.line_height(Style::Caption)), line, *color);
+                    y += ui.line_height(Style::Caption);
+                }
+                if details.recover {
+                    let on = self.importing.recovery.contains(&i);
+                    self.import_button(ui, Rect::new(title.x, y, (282. * k).min(r.right() - title.x), 32. * k), C::Recover(i), if on { say("Cancel recovery", "Отменить восстановление") } else { say("Recover a separate copy", "Восстановить отдельную копию") }, true);
+                    y += 36. * k;
+                }
+                y += 6. * k;
+            }
+            ui.gfx.dl.rect(Rect::new(r.x, y - k, r.w, k), p.border);
+        }
+        self.surface.clip(None);
+        ui.gfx.dl.confine(start, area);
+        if total > area.h {
+            let h = (area.h * area.h / total).max(14. * k).min(area.h);
+            ui.gfx.dl.round_rect(Rect::new(r.right() + 4. * k, area.y + (area.h - h) * self.importing.scroll / (total - area.h), 3. * k, h), p.outline, 2. * k);
+        }
+    }
+    fn import_details<B: TextBackend>(&self, ui: &mut Ui<'_, B>, i: usize, width: f32) -> Details {
+        let (p, k) = (ui.palette, ui.scale);
+        let s = &self.importing;
+        let e = &s.listing.rows[i];
+        let mut rows = Vec::new();
+        let mut wrap = |mut text: &str, color| {
+            while !text.is_empty() {
+                let (line, rest) = paint::wrap_line(ui, text, width, Style::Caption);
+                rows.push((line.to_owned(), color));
+                if rest.len() >= text.len() {
+                    break;
+                }
+                text = rest;
+            }
+        };
+        let say = |en, ru| if self.lang().0 { ru } else { en };
+        wrap(&e.title, p.text);
+        wrap(&format!("{} · {}", say("Original folder", "Исходная папка"), if e.source.directory.is_empty() { "—" } else { &e.source.directory }), p.secondary);
+        wrap(&e.file.path, p.secondary);
+        wrap(&format!("{} · {} {}", e.source.session.as_str(), e.count.map_or_else(|| "—".into(), |n| n.to_string()), say("messages", "сообщений")), p.secondary);
+        if let Some(id) = &e.lineage.forked_from {
+            wrap(&format!("{} · {}", say("Fork of", "Ветка чата"), id.as_str()), p.secondary);
+        }
+        for agent in &e.lineage.agents {
+            wrap(&format!("{} · {}", agent.source.agent.as_deref().unwrap_or(say("Agent", "Агент")), agent.source.session.as_str()), p.secondary);
+        }
+        if let Some(error) = s.errors.get(&i) {
+            wrap(&self.lang().pick(error), p.amber);
+        }
+        if e.damaged || s.results.get(&i).is_some_and(|(_, n)| *n > 0) {
+            wrap(say("Some records or attachments were unavailable.", "Некоторые записи или вложения недоступны."), p.amber);
+        }
+        let recover = s.existing.get(&i) == Some(&false);
+        if recover {
+            wrap(say("Recovery preserves local edits and reads only the remaining CLI history.", "Восстановление сохранит правки и прочитает только оставшуюся историю CLI."), p.secondary);
+        }
+        let height = rows.len() as f32 * ui.line_height(Style::Caption) + if recover { 42. * k } else { 6. * k };
+        Details { rows, height, recover }
+    }
+}

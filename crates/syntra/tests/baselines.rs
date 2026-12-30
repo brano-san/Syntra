@@ -118,7 +118,7 @@ fn screens_match_the_recorded_pictures() {
     s.select(1, "Codex");
     s.say(1, "mixed");
     s.say(2, "question");
-    s.wait("answers", |t| nodes(t, Role::Button).iter().filter(|n| n.name == "Copy").count() >= 2 && count(t, Role::Button, "Stop") == 1 && has(t, Role::Button, "Answer"));
+    s.wait("answers", |t| nodes(t, Role::Button).iter().filter(|n| n.name == "Copy").count() >= 2 && count(t, Role::Button, "Stop") == 1 && has(t, Role::Button, "Send"));
     check(&mut s, "four-panes", &mut failures);
     s.event(Event::ThemeChanged { dark: false });
     s.settle();

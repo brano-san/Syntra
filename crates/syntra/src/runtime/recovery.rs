@@ -13,6 +13,9 @@ impl Engine {
             return;
         }
         let Some(key) = s.meta.external_id.clone() else { return };
+        if !restart && s.meta.history.issue == Some(DisconnectReason::StopUnconfirmed) {
+            return;
+        }
         if restart {
             if s.meta.history.issue == Some(DisconnectReason::AccountMismatch) {
                 return;
@@ -43,7 +46,7 @@ impl Engine {
                 _ => DisconnectReason::HistoryUnverified,
             };
         }
-        if matches!(reason, DisconnectReason::HistoryUnverified | DisconnectReason::MissingHistory | DisconnectReason::AccountMismatch) && s.meta.external_id.is_some() && !s.replacing {
+        if matches!(reason, DisconnectReason::StopUnconfirmed | DisconnectReason::HistoryUnverified | DisconnectReason::MissingHistory | DisconnectReason::AccountMismatch) && s.meta.external_id.is_some() && !s.replacing {
             Arc::make_mut(&mut s.meta.history).issue = Some(reason);
             self.save_history(id);
         }
@@ -81,6 +84,7 @@ impl Engine {
         history.previous.push((expected.clone(), history.account));
         history.account = current;
         history.issue = None;
+        history.context = None;
         meta.facts = self.facts.get(&meta.root.target).cloned().map(Arc::new);
         meta.external_id = Some(ready.external_id.clone());
         slot.binding = meta.external_id.clone();

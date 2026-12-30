@@ -87,6 +87,95 @@ pub type MessageId = NativeId;
 pub struct QueueItem {
     pub message: MessageId,
     pub draft: Draft,
+    pub answers: Option<Arc<QuestionReply>>,
+}
+
+impl QueueItem {
+    pub fn edit_text(&mut self, text: &str, cursor: usize) {
+        if self.draft.text != text {
+            self.answers = None;
+            self.draft.text = text.to_string();
+        }
+        self.draft.cursor = cursor;
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuestionReply {
+    pub session: SessionId,
+    pub pairs: Vec<QuestionPair>,
+    pub delivery: crate::transcript::Delivery,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuestionPair {
+    pub request: NativeId,
+    pub source: BlockId,
+    pub question: String,
+    pub order: usize,
+    pub text: String,
+    pub answer: String,
+}
+
+impl QuestionPair {
+    pub fn surrounding_text<'a>(&self, text: &'a str) -> &'a str {
+        let trimmed = text.trim_end();
+        let Some((prefix, suffix)) = trimmed.rsplit_once(&self.text) else { return text };
+        if !prefix.lines().next_back().is_none_or(|line| line.trim().is_empty()) && !prefix.ends_with('\n') {
+            return text;
+        }
+        if suffix.is_empty() || crate::session::asks_for_choice(trimmed) && suffix.lines().filter(|s| !s.trim().is_empty()).all(|s| ["- ", "* ", "• ", "+ "].iter().any(|marker| s.trim().starts_with(marker))) {
+            prefix.trim_end()
+        } else {
+            text
+        }
+    }
+}
+
+pub fn sensitive(text: &str) -> bool {
+    text.lines().any(|line| {
+        let lower = line.to_lowercase();
+        ["authorization:", "api_key", "api-key", "sk-", "password", "secret", "token=", "token:", "private key", "ghp_", "bearer ", "пароль", "cookie:"].iter().any(|key| lower.contains(key))
+    })
+}
+
+impl std::fmt::Debug for QuestionReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuestionReply").field("count", &self.pairs.len()).field("delivery", &self.delivery).finish_non_exhaustive()
+    }
+}
+
+impl QuestionReply {
+    pub fn from_request(session: SessionId, source: BlockId, request: &crate::event::ApprovalRequest, answers: &crate::command::Answers) -> Option<Arc<Self>> {
+        let crate::event::ApprovalSubject::Questions(items) = &request.subject else { return None };
+        if items.is_empty() || items.len() > 16 || items.iter().any(|q| q.secret || sensitive(&q.text)) {
+            return None;
+        }
+        let mut pairs = Vec::with_capacity(items.len());
+        let mut budget = 256 * 1024usize;
+        for (order, q) in items.iter().enumerate() {
+            let values = answers.0.get(&q.id)?;
+            if values.is_empty() || values.iter().any(|v| sensitive(v)) {
+                return None;
+            }
+            let answer = values.join(", ");
+            budget = budget.checked_sub(q.text.len() + answer.len() + q.id.len())?;
+            pairs.push(QuestionPair { request: request.question_key(), source, question: q.id.clone(), order, text: q.text.clone(), answer });
+        }
+        Some(Arc::new(Self { session, pairs, delivery: crate::transcript::Delivery::Queued }))
+    }
+
+    pub fn copy_text(&self) -> String {
+        self.pairs.iter().flat_map(|q| [q.text.as_str(), q.answer.as_str()]).collect::<Vec<_>>().join("\n")
+    }
+
+    pub fn follow_up(&self) -> String {
+        self.pairs.iter().map(|q| format!("• {} — {}", q.text, q.answer)).collect::<Vec<_>>().join("\n")
+    }
+
+    pub(crate) fn weight(&self) -> usize {
+        size_of::<Self>() + self.pairs.iter().map(|p| size_of::<QuestionPair>() + p.request.as_str().len() + p.question.len() + p.text.len() + p.answer.len()).sum::<usize>()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,6 +229,8 @@ pub enum WorkResult {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuestionStack {
+    #[serde(default)]
+    pub dismissed: Vec<BlockId>,
     pub current: usize,
     pub groups: Vec<QuestionGroup>,
     pub closed: Vec<NativeId>,
@@ -147,6 +238,10 @@ pub struct QuestionStack {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuestionGroup {
+    #[serde(default)]
+    pub page: usize,
+    #[serde(default)]
+    pub form: bool,
     pub key: NativeId,
     pub block: BlockId,
     pub structured: bool,
@@ -157,6 +252,8 @@ pub struct QuestionGroup {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuestionInput {
+    #[serde(default)]
+    pub choices: Vec<usize>,
     pub choice: Option<usize>,
     pub text: String,
     pub cursor: usize,
@@ -351,6 +448,8 @@ pub struct Settings {
     pub quota_pins: Vec<crate::quota::QuotaPin>,
     pub table_zoom: i16,
     pub statistics_straight: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statistics_chart: Option<u8>,
     pub statistics_range: crate::statistics::Range,
     pub sidebar: SidebarPreferences,
     pub activity_detail: ActivityDetail,
@@ -369,6 +468,8 @@ pub struct Settings {
     pub acp: std::collections::BTreeSet<crate::event::AcpAgent>,
     pub codex: bool,
     pub codex_ui: CodexUi,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_import_provider: Option<ProviderKind>,
     pub preferred: ProviderKind,
     pub provider_defaults: std::collections::BTreeMap<ProviderKind, ProviderDefaults>,
     pub project_models: Vec<ProjectModel>,
@@ -395,6 +496,9 @@ pub struct Settings {
     pub project_icons: bool,
     pub always_close: bool,
     pub restore_workspace: bool,
+    pub continue_in_background: bool,
+    #[serde(default)]
+    pub provider_paths: Vec<(ProviderKind, crate::target::Target, String)>,
     pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
@@ -444,6 +548,7 @@ impl Default for Settings {
             quota_pins: Vec::new(),
             table_zoom: 100,
             statistics_straight: false,
+            statistics_chart: None,
             statistics_range: Default::default(),
             sidebar: SidebarPreferences::default(),
             activity_detail: ActivityDetail::Standard,
@@ -461,8 +566,10 @@ impl Default for Settings {
             acp: Default::default(),
             codex: true,
             codex_ui: CodexUi::default(),
+            last_import_provider: None,
             preferred: ProviderKind::Claude,
             provider_defaults: Default::default(),
+            provider_paths: Vec::new(),
             project_models: Vec::new(),
             default_access: DefaultAccess::Ask,
             reduce_motion: false,
@@ -486,6 +593,7 @@ impl Default for Settings {
             project_icons: true,
             always_close: false,
             restore_workspace: true,
+            continue_in_background: cfg!(any(windows, target_os = "linux")),
             shortcuts: Default::default(),
         }
     }
@@ -574,6 +682,10 @@ impl Appearance {
 }
 
 impl Settings {
+    pub fn provider_path(&self, provider: ProviderKind, target: &crate::target::Target) -> Option<&str> {
+        self.provider_paths.iter().find(|(p, t, _)| *p == provider && t == target).map(|(_, _, path)| path.as_str())
+    }
+
     pub const REFRESH_INTERVALS: [u8; 4] = [5, 15, 30, 60];
 
     pub fn refresh_interval(&self) -> u8 {
@@ -630,6 +742,14 @@ impl Language {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedContext {
+    pub external: NativeId,
+    pub model: Option<String>,
+    pub effective_model: Option<String>,
+    pub usage: crate::event::ContextUsage,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionHistory {
@@ -641,6 +761,8 @@ pub struct SessionHistory {
     pub branch: Option<BranchPoint>,
     pub account: Option<u64>,
     pub issue: Option<crate::event::DisconnectReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<SavedContext>,
     pub previous: Vec<(NativeId, Option<u64>)>,
     pub source: Option<HistorySource>,
     #[serde(skip_serializing_if = "Option::is_none")]

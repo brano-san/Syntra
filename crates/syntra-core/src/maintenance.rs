@@ -63,7 +63,8 @@ pub fn version(text: &str) -> Option<[u32; 3]> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Operation {
-    Install(Installer),
+    Inspect,
+    Install(Installer, String),
     Update(Box<Ticket>),
     Cancel,
 }
@@ -76,7 +77,7 @@ pub enum Installer {
 }
 
 impl Installer {
-    pub const ALL: [Self; 3] = [Self::Official, Self::Npm, Self::WinGet];
+    pub const ALL: [Self; 3] = [Self::Official, Self::WinGet, Self::Npm];
 
     pub fn command(self, provider: ProviderKind, windows: bool) -> Option<&'static str> {
         match (self, provider, windows) {
@@ -84,9 +85,59 @@ impl Installer {
             (Self::Official, ProviderKind::Claude, true) => Some("irm https://claude.ai/install.ps1 | iex"),
             (Self::Official, ProviderKind::Codex, false) => Some("curl -q -fsSL --proto =https https://chatgpt.com/codex/install.sh | sh"),
             (Self::Official, ProviderKind::Claude, false) => Some("curl -q -fsSL --proto =https https://claude.ai/install.sh | bash"),
+            (Self::WinGet, ProviderKind::Codex, true) => Some("winget install --id OpenAI.Codex --exact --source winget --no-upgrade --disable-interactivity"),
             (Self::WinGet, ProviderKind::Claude, true) => Some("winget install --id Anthropic.ClaudeCode --exact --source winget --no-upgrade --disable-interactivity"),
             (Self::Npm, ProviderKind::Claude | ProviderKind::Codex, _) => Some(provider.install_command()),
             _ => None,
         }
     }
+}
+
+pub fn desktop_url(provider: ProviderKind) -> Option<&'static str> {
+    match provider {
+        ProviderKind::Claude => Some("https://claude.com/download"),
+        ProviderKind::Codex => Some("https://developers.openai.com/codex/app/"),
+        ProviderKind::Acp(_) => None,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inventory {
+    pub desktop: bool,
+    pub locations: Vec<(String, bool)>,
+    pub commands: Vec<(Installer, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InstallProgress {
+    Started,
+    Downloading,
+    CheckingPackage,
+    Extracting,
+    Applying,
+    Installed,
+    Diagnostic(InstallCause),
+    Exit(Option<i32>),
+}
+
+impl InstallProgress {
+    pub const LIMIT: usize = 12;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InstallError {
+    Launch(Option<i32>),
+    Failed { code: Option<i32>, cause: InstallCause },
+    TimedOut,
+    Changed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InstallCause {
+    #[default]
+    Unknown,
+    Network,
+    Elevation,
+    Cancelled,
+    Tool,
 }

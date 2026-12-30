@@ -168,6 +168,9 @@ pub trait WorkPort: Send + Sync {
         Err(Error::Unsupported)
     }
     fn request(&self, target: &Target, request: Request, cancel: &Cancellation) -> Result<Reply>;
+    fn request_progress(&self, target: &Target, request: Request, cancel: &Cancellation, _: &mut dyn FnMut(syntra_core::maintenance::InstallProgress)) -> Result<Reply> {
+        self.request(target, request, cancel)
+    }
     fn upload(&self, root: &TargetPath, name: &str, bytes: Vec<u8>, cancel: &Cancellation) -> Result<TargetPath>;
     fn read(&self, effect: Effect, cancel: &Cancellation) -> Result<Update>;
     fn page(&self, session: SessionId, stream: &Scope, range: Range<u32>, cancel: &Cancellation) -> Result<Vec<Arc<Block>>>;

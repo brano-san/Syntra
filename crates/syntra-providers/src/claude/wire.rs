@@ -66,7 +66,7 @@ pub(super) struct Frame<'a> {
 pub(super) struct Parent {
     user: bool,
     slash: bool,
-    paused: bool,
+    pub(super) paused: bool,
     resumed: bool,
     pending: VecDeque<Option<String>>,
     usage: Option<TurnUsage>,
@@ -131,6 +131,7 @@ struct Part<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
     id: Option<&'a str>,
+    usage: Value,
     #[serde(borrow)]
     text: Cow<'a, str>,
 }
@@ -297,6 +298,9 @@ impl ClaudeAdapter {
         if scope == Scope::Foreground && matches!((f.kind, f.subtype), ("stream_event" | "assistant" | "result", _) | ("system", "api_retry")) && f.session_id.is_some_and(|id| !id.is_empty() && id != self.external.as_str()) {
             return;
         }
+        if scope == Scope::Foreground && self.awaiting_input() && matches!(f.kind, "assistant" | "stream_event") {
+            return;
+        }
         if f.uuid.is_some_and(|uuid| !self.new_uuid(uuid)) {
             return;
         }
@@ -426,7 +430,12 @@ impl ClaudeAdapter {
                     self.recovered(&scope, f.session_id, out);
                 }
                 if let Some(stream) = self.streams.get_mut(&scope) {
-                    stream.assistant_tokens = message_tokens(&f.message["usage"]);
+                    if let Some(used_tokens) = message_tokens(&f.message["usage"]) {
+                        stream.assistant_tokens = Some(used_tokens);
+                        if scope == Scope::Foreground {
+                            self.emit(out, AgentEvent::Context(ContextUsage { used_tokens, window_tokens: None }));
+                        }
+                    }
                 }
                 for block in items(&f.message["content"]) {
                     self.block(now, &scope, id, block, out)
@@ -458,6 +467,7 @@ impl ClaudeAdapter {
         if self.turn(scope).is_some() {
             if *scope == Scope::Foreground && std::mem::take(&mut self.parent.paused) {
                 self.parent.resumed = true;
+                self.result_deadline = None;
             }
             return;
         }
@@ -466,6 +476,7 @@ impl ClaudeAdapter {
         let origin = match scope {
             Scope::Worker(id) => TurnOrigin::Worker { id: id.clone() },
             Scope::Foreground => {
+                self.discard_context();
                 self.compacting = false;
                 if let Some(pending) = self.pending.take() {
                     self.reject(out, Some(pending.key), RejectReason::Busy, None);
@@ -499,11 +510,13 @@ impl ClaudeAdapter {
             }
             self.user_turn_ended |= self.parent.user;
             self.parent = Parent::default();
+            self.workers.end_parent();
         }
         self.close_segment(scope, out);
         if scope == &Scope::Foreground {
             self.interrupt = None;
-            self.requests.retain(|_, r| !matches!(r, Control::Interrupt(_)));
+            self.result_deadline = None;
+            self.requests.retain(|_, r| !matches!(r, Control::Interrupt(_) | Control::Probe));
         } else {
             self.streams.remove(scope);
         }
@@ -533,7 +546,7 @@ impl ClaudeAdapter {
 
     pub(super) fn finish_wait(&mut self, out: &mut Outbox) {
         if self.parent.paused && self.parent.pending.is_empty() && !self.workers.running_agents() {
-            self.end(&Scope::Foreground, if self.interrupt.is_some() { TurnOutcome::Interrupted } else { TurnOutcome::Completed }, out);
+            self.end(&Scope::Foreground, TurnOutcome::Completed, out);
         }
     }
 
@@ -563,6 +576,10 @@ impl ClaudeAdapter {
             return;
         }
         if e.kind == "message_start" {
+            if let Some(used_tokens) = message_tokens(&e.message.usage).filter(|n| *n > 0) {
+                stream.assistant_tokens = Some(used_tokens);
+                out.emit(self.session, scope.clone(), AgentEvent::Context(ContextUsage { used_tokens, window_tokens: None }));
+            }
             stream.current = Some(id.clone())
         }
         if stream.messages.len() >= LIMIT && !stream.messages.contains_key(&id) {
@@ -689,6 +706,9 @@ impl ClaudeAdapter {
             if self.awaiting_input() {
                 return;
             }
+            if (self.parent.user || self.sent.is_some()) && f.origin["kind"] == "task-notification" && f.origin["runId"].as_str().is_some_and(|run| self.workers.prior_run(run)) {
+                return;
+            }
             if let Some(index) = f.result_index {
                 if self.result_index.is_some_and(|last| last >= index) {
                     return;
@@ -709,7 +729,7 @@ impl ClaudeAdapter {
                 let model = stream.model.as_deref().or_else(|| self.applied.model.as_deref().filter(|s| *s != "default"));
                 let window_tokens = context_window(&f.models, model);
                 out.emit(self.session, scope.clone(), AgentEvent::Context(ContextUsage { used_tokens, window_tokens }));
-            } else if scope == Scope::Foreground && f.subtype == "success" {
+            } else if scope == Scope::Foreground && stream.compacted && f.subtype == "success" {
                 self.emit(out, AgentEvent::ContextUnavailable);
             }
         }
@@ -776,6 +796,7 @@ impl ClaudeAdapter {
             }
             if !self.parent.pending.is_empty() || self.workers.running_agents() {
                 self.close_segment(&scope, out);
+                self.result_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
                 self.parent.paused = true;
                 self.parent.resumed = false;
                 return;

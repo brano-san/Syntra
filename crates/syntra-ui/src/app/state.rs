@@ -35,6 +35,13 @@ impl Chat {
         let outbox = queue::PanelState::restored(s.draft.queued_edit.take());
         let clear_failed = s.draft.requires_fresh_context && (s.blocks != 0 || s.meta.external_id.is_some() || s.meta.history.forked_from.is_some());
         s.draft.requires_fresh_context = clear_failed;
+        let mut status = SessionStatus::default();
+        if let Some(saved) = s.meta.history.context.as_ref().filter(|c| s.meta.history.issue.is_none() && s.meta.external_id.as_ref() == Some(&c.external) && s.meta.settings.model == c.model) {
+            status.context = Some(saved.usage);
+            status.applied = Some(s.meta.settings.clone());
+            status.effective_model = saved.effective_model.clone();
+            status.measured_model = saved.effective_model.clone();
+        }
         Self {
             clearing: None,
             clear_failed,
@@ -48,7 +55,7 @@ impl Chat {
             meta: s.meta,
             revision: s.revision,
             blocks: s.blocks,
-            status: SessionStatus::default(),
+            status,
             operation: None,
             provisional: false,
             title_excerpt: None,
@@ -72,6 +79,7 @@ impl Chat {
             editor: Editor::from_draft(s.draft),
             footer_mode: Default::default(),
             composer_expansion: Default::default(),
+            wait_since: None,
             pending_workspace: None,
             prompt_suggestion: None,
             held_prompt: None,
@@ -85,6 +93,7 @@ impl Chat {
             answered: HashSet::new(),
             interrupt: None,
             changing_mode: None,
+            grant_after_ack: None,
             fork_revision: None,
             pending: None,
             pending_reply: None,
@@ -236,11 +245,7 @@ impl Chat {
                         s.view.sync(applied, &s.document);
                     }
                 }
-                Change::Question(event) => {
-                    if self.meta.provider == ProviderKind::Codex {
-                        self.questions.receive(event);
-                    }
-                }
+                Change::Question(event) => self.questions.receive(event),
                 Change::Turn(_) => {}
                 Change::Workers(w) => {
                     notify |= self.status.failure.is_none() && attention::worker_completed(&self.workers, w, prefs);
@@ -285,10 +290,11 @@ impl Chat {
                     self.status.clone_from(st);
                     if self.changing_mode.is_some_and(|(connection, _, _)| Some(connection) != st.connection || st.link != Link::Ready) {
                         self.changing_mode = None;
+                        self.grant_after_ack = None;
                     }
                     self.opened |= self.status.connection.is_some();
                     self.answered.clear();
-                    if self.interrupt != self.live() {
+                    if st.stop_unconfirmed || self.interrupt != self.live() {
                         self.interrupt = None
                     }
                     if self.status.turn.is_some() {
@@ -371,6 +377,8 @@ impl App {
                 | Update::PromptSuggestion { .. }
         );
         match u {
+            Update::Inventory { request, inventory } => self.maintenance.inventory(request, inventory),
+            Update::Installing { request, event } => self.maintenance.progress(request, event),
             Update::Maintenance { request, result } => self.maintenance.finished(request, result),
             Update::Phone(state) => self.phone = state,
             Update::Exported { request, result } => self.finish_export(request, result),
@@ -476,9 +484,9 @@ impl App {
                     }
                 }
             }
-            Update::QueueRemoved { session, item, index } => {
+            Update::QueueRemoved { session, item, index, origin } => {
                 if let Some(c) = self.chat_for_update(session) {
-                    c.outbox.removed(item, index);
+                    c.outbox.removed(item, index, origin);
                 }
             }
             Update::Queue { session, state } => {
@@ -487,15 +495,8 @@ impl App {
                     if !state.items.is_empty() || state.busy {
                         c.prompt_suggestion = None;
                     }
-                    if c.outbox.state.busy && state.items.len() < c.outbox.state.items.len() {
-                        if let Some(stream) = c.streams.get_mut(&Scope::Foreground) {
-                            for item in &c.outbox.state.items {
-                                if !state.items.iter().any(|next| next.message == item.message) {
-                                    stream.view.animate_submission(item.message.clone(), None, false);
-                                    stream.draw.clear();
-                                }
-                            }
-                        }
+                    if let Some(stream) = c.streams.get_mut(&Scope::Foreground) {
+                        stream.view.flights.retain(|f| !f.queued || state.items.iter().any(|next| next.message == f.message));
                     }
                     c.outbox.update(state);
                 }
@@ -613,6 +614,7 @@ impl App {
             Update::CommandResult { session, connection, request, rows } => {
                 if let Some(chat) = self.chats.get_mut(&session).filter(|c| c.changing_mode.is_some_and(|(conn, token, _)| conn == connection && token == request)) {
                     if let Some((_, _, mode)) = chat.changing_mode.take() {
+                        let grant = chat.grant_after_ack.take();
                         if chat.status.connection != Some(connection) || rows.is_none() {
                             self.error(if self.lang().0 {
                                 "Claude Code не подтвердил смену режима. Проверьте ограничения и текущий режим."
@@ -623,7 +625,11 @@ impl App {
                             chat.inherited_access = false;
                             let mut settings = chat.meta.settings.clone();
                             settings.permissions = mode;
+                            let answer = grant.and_then(|(id, turn)| chat.grant_option(id, &turn).map(|option| (id, option)));
                             self.edit_meta(session, SessionEdit::Settings(settings));
+                            if let Some((id, option)) = answer {
+                                self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::ResolveApproval { id, option, answers: Answers::default(), note: None } }));
+                            }
                         }
                     }
                     return;
@@ -778,14 +784,10 @@ impl App {
                 let root = self.projects.iter().find(|p| p.id == project).and_then(|p| p.workspaces.iter().find(|w| w.id == workspace)).map(|w| &w.root);
                 let pending = self.folders.iter().position(|f| f.project.is_none_or(|p| p == project) && root == Some(&f.root));
                 if let Some(PendingFolder { project: parent, session, .. }) = pending.and_then(|i| self.folders.remove(i)) {
-                    if let Some(id) = session.filter(|id| self.chats.get(id).is_some_and(|c| !c.started)) {
+                    if let Some(id) = session.filter(|id| self.chats.get(id).is_some_and(|c| !c.started || c.detached_copy())) {
                         self.choose(id, Choice::Workspace(project, workspace));
                     } else if parent.is_none() && session.is_none() {
-                        if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) {
-                            self.import_folder_added(project, workspace);
-                        } else {
-                            self.new_in(project, workspace);
-                        }
+                        self.new_in(project, workspace);
                     }
                 }
             }
@@ -823,6 +825,7 @@ impl App {
             Update::Setup { provider, .. } if !self.settings.enabled(provider) => {}
             Update::Setup { login, provider, target, setup } => {
                 if login.is_none() && !matches!(setup, ProviderSetup::Checking) {
+                    self.maintenance.observed(provider, &target, &setup);
                     self.installation.remove(&(provider, target.clone()));
                 }
                 let online = !matches!(self.hosts.get(&target), Some(HostStatus::Lost { .. } | HostStatus::Idle));
@@ -1138,7 +1141,7 @@ impl App {
         }
         let mut changed = false;
         for id in due {
-            if self.chats[&id].meta.root.path.is_empty() {
+            if self.chats[&id].meta.root.path.is_empty() && !self.chats[&id].persisted {
                 changed = true;
             } else if self.chats[&id].persisted {
                 self.effects.push(self.chats[&id].save_draft())

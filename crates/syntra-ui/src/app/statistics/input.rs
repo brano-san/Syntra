@@ -78,6 +78,12 @@ impl App {
                     cx.capture_pointer(true);
                     return true;
                 }
+                if d.calendar.clip.contains(x, y) && matches!(self.surface.at(x, y), Some((Action::Stats(Op::Day(_)), ..))) {
+                    if let Some(i) = d.calendar.pick(x, y) {
+                        self.stats_action(Op::Day(i), Rect::default(), cx);
+                    }
+                    return true;
+                }
                 false
             }
             Event::MouseMove { x, y, .. } if d.drag.is_some() => {
@@ -144,10 +150,14 @@ impl App {
                                 let last = d.report.as_ref().map_or(0, |r| r.days.len().saturating_sub(1));
                                 let next = i.saturating_add_signed(if back { -steps } else { steps }).min(last);
                                 self.focused = Some(Action::Stats(Op::Day(next)));
+                                if let Some(bounds) = d.calendar.bounds(next) {
+                                    let offset = (bounds.y - d.track.y).min(0.) + (bounds.bottom() - d.track.bottom()).max(0.);
+                                    d.scroll = (d.scroll + offset).clamp(0., d.max);
+                                }
                                 return true;
                             }
                             if let Some(Action::Stats(Op::Plot(i))) = self.focused {
-                                let last = d.report.as_ref().map_or(0, |r| r.chart.len().saturating_sub(1));
+                                let last = d.report.as_ref().map_or(0, |r| chart::viewport(r, i == 0 && d.tracked).len().saturating_sub(1));
                                 d.cursor[i] = d.cursor[i].saturating_add_signed(if back { -1 } else { 1 }).min(last);
                                 return true;
                             }

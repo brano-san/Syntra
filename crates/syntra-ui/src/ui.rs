@@ -1,4 +1,5 @@
 use crate::theme::Palette;
+pub(crate) mod symbols;
 use syntra_gfx::render::{Color, Rect};
 use syntra_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
 use std::time::Instant;
@@ -122,10 +123,11 @@ impl<B: TextBackend> Ui<'_, B> {
 
     pub(crate) fn reading_column(&self, area: Rect) -> Rect {
         let rail = self.prompt_rail(area);
-        let left = rail.inset + rail.length + rail.gap;
-        let right = (12. + ((area.w / self.scale - 400.) / 20.).clamp(0., 12.)) * self.scale;
-        let width = (area.w - left - right).clamp(1., self.reading_width * self.scale);
-        Rect::new((area.x + left.max((area.w - width) / 2.)).round(), area.y, width, area.h)
+        let left = rail.inset + rail.length;
+        let right = 6. * self.scale;
+        let usable = (area.w - left - right).max(1.);
+        let width = (usable - 2. * rail.gap).clamp(1., self.reading_width * self.scale);
+        Rect::new((area.x + left + (usable - width) * 0.5).round(), area.y, width, area.h)
     }
 
     pub fn wake_in(&mut self, delay: std::time::Duration) {

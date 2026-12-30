@@ -82,6 +82,7 @@ struct Frame<'a, 'b, 'c, B: TextBackend> {
     stats: FrameStats,
     search: Search,
     column: Rect,
+    first: usize,
     out: &'a mut Vec<Effect>,
 }
 
@@ -100,6 +101,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             ui: self.ui,
             block,
             meta: self.doc.metas()[i],
+            answered: self.doc.answered_question(id),
             state: &view.state,
             cache: &mut cache,
             stats: &mut self.stats,
@@ -275,21 +277,19 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             (Leaf::Operation { index, .. }, Some(Body::Work(g))) => g.operations.get(index as usize).and_then(|op| op.operation.cwd.clone()),
             _ => None,
         };
-        let flight = self
-            .doc
-            .block(id)
-            .and_then(|block| {
-                let Body::User { key, delivery, .. } = &block.body else { return None };
+        let flight = if view.following() && !view.flights.is_empty() {
+            self.doc.block(id).and_then(|block| {
+                let Body::User { key, delivery, answers: None, .. } = &block.body else { return None };
                 if matches!(delivery, syntra_core::transcript::Delivery::Rejected | syntra_core::transcript::Delivery::Unconfirmed) {
                     return None;
                 }
-                let f = view.flights.iter().find(|f| !f.queued && f.message == *key)?;
-                let target = b.scene.items.first()?.rect;
-                let t = f.progress(self.ui.now);
-                let offset = f.source.map(|source| (source.x - (x + target.x + self.ui.px(12.)), source.y - (y + target.y + self.ui.px(8.))));
-                Some((target.bottom(), t, offset))
+                let index = view.flights.iter().position(|f| !f.queued && f.message == *key)?;
+                let target = b.scene.items.get(1)?.rect;
+                Some((index, self.ui.gfx.dl.instances.len() - self.first, shift(target, x, y)))
             })
-            .filter(|_| view.following());
+        } else {
+            None
+        };
         let activity_selection = b.scene.work_selection;
         for (i, item) in b.scene.items.into_iter().enumerate() {
             if item.clip.is_some_and(|clip| clip.h <= 0. || item.rect.y >= clip.bottom() || item.rect.bottom() <= clip.y) {
@@ -382,9 +382,15 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                         let c = if ui.hovered(visible) { p.text } else { p.secondary };
                         let arrow = ui.px(18.);
                         let label = Rect::new(rect.x, rect.y, (rect.w - arrow).max(0.), rect.h);
-                        ui.label(label, &name, TextRole::Caption, c);
+                        ui.change_label(label, &name, TextRole::Caption, c);
                         ui.gfx.dl.chevron((rect.right() - arrow / 2., rect.y + rect.h / 2.), ui.px(8.), if open { 90. } else { 0. }, ui.px(1.), c);
                     }
+                }
+                Draw::ChangeSummary(text) => {
+                    if on {
+                        ui.change_label(rect, &text, TextRole::Caption, p.secondary);
+                    }
+                    name = text;
                 }
                 Draw::Time(ms) => {
                     name = view.interact.node_name(key);
@@ -394,6 +400,12 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                         ui.label(rect, &name, TextRole::Caption, p.secondary);
                     }
                     help = Some(date);
+                }
+                Draw::Signed(s, color) => {
+                    if on {
+                        ui.signed_count(rect, &s, color);
+                    }
+                    name = s;
                 }
                 Draw::Label(s, font, color) => {
                     if on {
@@ -640,25 +652,9 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                 }
                 view.interact.hits.push(Hit { rect: visible, action, id: key })
             }
-            if let Some((bottom, t, offset)) = flight {
-                ui.animate();
-                let dl = &mut ui.gfx.dl;
-                if item.rect.y >= bottom {
-                    dl.fade(first, ((t - 0.65) / 0.35).clamp(0., 1.));
-                } else if let Some((dx, dy)) = offset {
-                    if view.airborne.len() + dl.instances.len() - first > 16384 {
-                        continue;
-                    }
-                    if i == 0 && shape {
-                        dl.fade(first, t);
-                    }
-                    dl.shift(first, (dx * (1. - t)).round(), (dy * (1. - t)).round());
-                    view.airborne.extend(dl.instances.drain(first..));
-                } else {
-                    dl.fade(first, t);
-                    dl.shift(first, 0., (8. * ui.scale * (1. - t)).round());
-                }
-            }
+        }
+        if let Some((index, start, target)) = flight {
+            view.flights[index].target = Some((start..self.ui.gfx.dl.instances.len() - self.first, target));
         }
         for bar in b.scene.bars {
             let mut thumb = shift(bar.thumb, x, y);
@@ -805,7 +801,10 @@ impl TranscriptView {
         it.written_nodes = 0;
         it.bars.clear();
         let first = ui.gfx.dl.instances.len();
-        let mut frame = Frame { ui, area, column, doc, ctx: context, out, stats: FrameStats::default(), search: Search::new(context.find) };
+        for f in &mut self.flights {
+            f.target = None;
+        }
+        let mut frame = Frame { first, ui, area, column, doc, ctx: context, out, stats: FrameStats::default(), search: Search::new(context.find) };
         let diagnostics = syntra_gfx::diagnostics::active().then(|| (Instant::now(), frame.ui.gfx.glyph_entries(), self.scroll.direction));
         let list = frame.arrange(self);
         for b in list {

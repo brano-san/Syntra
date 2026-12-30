@@ -694,7 +694,7 @@ fn deleted_chat_refuses_late_work_and_is_erased_after_the_next_open() {
     run(db.create_session(SessionMeta { id: other, ..meta() }));
     let alias = if cfg!(windows) { shared.to_str().unwrap().to_uppercase().into() } else { shared.clone() };
     run(db.save_draft(other, Draft { revision: 7, attachments: vec![file(alias)], ..Default::default() }));
-    let item = QueueItem { message: "next".into(), draft: Draft { revision: 80, attachments: vec![file(queued.clone())], ..Default::default() } };
+    let item = QueueItem { answers: None, message: "next".into(), draft: Draft { revision: 80, attachments: vec![file(queued.clone())], ..Default::default() } };
     run(db.edit_session(S, SessionEdit::Queue(QueueEdit::Add(Arc::new(item)))));
     run(db.save_draft(S, Draft { revision: 90, attachments: vec![file(drafted.clone())], ..Default::default() }));
     let t = db.delete_session(S, 100).unwrap();
@@ -741,7 +741,7 @@ fn v4_files_without_proof_of_ownership_are_retained_when_the_project_is_removed(
     let mut s = state();
     s.queue_message(1, "first".into(), "first".into(), vec![paste()], false);
     commit(&db, &mut s);
-    let item = QueueItem { message: "next".into(), draft: Draft { revision: 8, attachments: vec![paste()], ..Default::default() } };
+    let item = QueueItem { answers: None, message: "next".into(), draft: Draft { revision: 8, attachments: vec![paste()], ..Default::default() } };
     run(db.edit_session(S, SessionEdit::Queue(QueueEdit::Add(Arc::new(item)))));
     run(db.save_draft(S, Draft { revision: 9, attachments: vec![paste()], ..Default::default() }));
     drop(db);
@@ -777,7 +777,7 @@ fn v4_files_without_proof_of_ownership_are_retained_when_the_project_is_removed(
 fn rejected_delete_preserves_the_queue_and_draft() {
     let tmp = Temp::new();
     let db = tmp.setup();
-    let item = QueueItem { message: "next".into(), draft: Draft { revision: 8, text: "queued".into(), ..Default::default() } };
+    let item = QueueItem { answers: None, message: "next".into(), draft: Draft { revision: 8, text: "queued".into(), ..Default::default() } };
     run(db.edit_session(S, SessionEdit::Queue(QueueEdit::Add(Arc::new(item)))));
     run(db.save_draft(S, Draft { revision: 9, text: "still editing".into(), ..Default::default() }));
     let before = run(db.load(S)).draft;
@@ -1132,7 +1132,7 @@ fn randomized_session_store_roundtrip() {
                 if !unconfirmed {
                     send(&mut s, MAIN, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message: key.clone() } });
                 }
-                expected[0].push(Body::User { key, text: "question".into(), attachments: vec![], steering: false, delivery: if unconfirmed { Delivery::Unconfirmed } else { Delivery::Accepted } });
+                expected[0].push(Body::User { answers: None, key, text: "question".into(), attachments: vec![], steering: false, delivery: if unconfirmed { Delivery::Unconfirmed } else { Delivery::Accepted } });
                 if unconfirmed {
                     break;
                 }
@@ -1576,7 +1576,7 @@ fn membership_migration_preserves_related_records_and_search_index() {
     let db = temp.setup();
     run(db.bind_external(S, "original".into(), None));
     run(db.commit(vec![batch(0, 3, "migratedhistory")], |_, _| {}));
-    let item = QueueItem { message: "pending".into(), draft: Draft { revision: 5, text: "in queue".into(), ..Default::default() } };
+    let item = QueueItem { answers: None, message: "pending".into(), draft: Draft { revision: 5, text: "in queue".into(), ..Default::default() } };
     run(db.edit_session(S, SessionEdit::Queue(QueueEdit::Add(Arc::new(item)))));
     run(db.save_draft(S, Draft { revision: 6, text: "draft".into(), ..Default::default() }));
     let before = run(db.load(S));

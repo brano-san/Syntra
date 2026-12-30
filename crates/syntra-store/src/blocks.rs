@@ -13,7 +13,7 @@ use OperationField::{Diff, Input, Output};
 mod tests;
 pub(super) mod turns;
 
-const BODY_VERSION: u8 = 5;
+const BODY_VERSION: u8 = 6;
 const BASE: i64 = -1;
 const KINDS: [BlockKind; 8] = [BlockKind::User, BlockKind::Assistant, BlockKind::Work, BlockKind::Plan, BlockKind::Approval, BlockKind::Image, BlockKind::Notice, BlockKind::Boundary];
 
@@ -109,6 +109,21 @@ pub fn historical_summary(db: &Connection, session: SessionId, turn: &syntra_cor
 
 pub fn body(bytes: &[u8]) -> Result<Body> {
     let (&version, data) = bytes.split_first().ok_or(Error::InvalidData)?;
+    if (1..=5).contains(&version) {
+        let (kind, fields) = postcard::take_from_bytes::<u32>(data)?;
+        match KINDS.get(kind as usize) {
+            Some(BlockKind::User) => {
+                let (key, text, attachments, steering, delivery) = decode(fields)?;
+                return Ok(Body::User { key, text, attachments, steering, delivery, answers: None });
+            }
+            Some(BlockKind::Approval) => {
+                let (request, worker, resolution) = decode(fields)?;
+                return Ok(Body::Approval { request, worker, resolution, answers: None });
+            }
+            _ if version == 5 => return decode(data),
+            _ => {}
+        }
+    }
     if version == 4 {
         let (kind, fields) = postcard::take_from_bytes::<u32>(data)?;
         if matches!(KINDS.get(kind as usize), Some(BlockKind::Assistant)) {

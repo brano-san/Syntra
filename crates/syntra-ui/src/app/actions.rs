@@ -127,7 +127,7 @@ impl App {
         let mut inherited_access = c.inherited_access;
         match choice {
             Choice::Projectless => {
-                if !c.started && !binding.projectless() && c.pending_workspace.is_none() {
+                if (!c.started && !binding.projectless() || c.detached_copy() && binding.root.target.is_local()) && c.pending_workspace.is_none() {
                     let workspace = WorkspaceId::fresh();
                     c.pending_workspace = Some(workspace);
                     self.effects.push(Effect::PrepareChat { session: id, workspace });
@@ -250,7 +250,11 @@ impl App {
                 self.error(self.lang().t(L::WaitAttachments));
                 return;
             }
-            if c.started {
+            if c.detached_copy() && binding.root.target == c.meta.root.target && binding.provider == c.meta.provider && !binding.root.path.is_empty() {
+                binding.clear_context();
+                settings.permissions = PermissionMode::Ask;
+                inherited_access = false;
+            } else if c.started {
                 self.error(self.lang().t(L::ChatLocked));
                 return;
             }
@@ -361,7 +365,7 @@ impl App {
         }
         c.follow_on_submit();
         if steer.is_none() && (c.status.turn.is_some() || !c.outbox.state.items.is_empty()) {
-            let item = Arc::new(QueueItem { message: NativeId::unique(), draft: c.editor.draft.clone() });
+            let item = Arc::new(QueueItem { answers: None, message: NativeId::unique(), draft: c.editor.draft.clone() });
             c.outbox.adding = Some(item.clone());
             self.effects.push(Effect::Enqueue { session: id, item, during: c.live() });
             return;
@@ -370,7 +374,7 @@ impl App {
             self.effects.push(Effect::SaveDraft { session: id, draft: c.editor.draft.clone() });
         }
         let d = &c.editor.draft;
-        let p = Submission { session: id, message: NativeId::unique(), draft_revision: d.revision, text: d.text.as_str().into(), attachments: d.attachments.clone(), settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer };
+        let p = Submission { answers: None, session: id, message: NativeId::unique(), draft_revision: d.revision, text: d.text.as_str().into(), attachments: d.attachments.clone(), settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer };
         if c.clearing.is_some() {
             c.pending = Some(p);
             return;
@@ -411,7 +415,7 @@ impl App {
                         }
                     }
                     AgentCommand::Interrupt { turn } => {
-                        if c.scope != Scope::Foreground || !c.status.turn.as_ref().is_some_and(|t| t.id == *turn && !t.interrupting) || c.interrupt.is_some() || !c.status.ready.as_ref().is_some_and(|r| r.capabilities.interrupt) {
+                        if c.scope != Scope::Foreground || !c.status.turn.as_ref().is_some_and(|t| t.id == *turn && (!t.interrupting || c.status.stop_unconfirmed)) || c.interrupt.is_some() || !c.status.ready.as_ref().is_some_and(|r| r.capabilities.interrupt) {
                             return;
                         }
                         c.interrupt = Some((connection, turn.clone()))
@@ -579,6 +583,43 @@ impl App {
         }
     }
 
+    pub(super) fn confirm_quit_all(&mut self) {
+        self.show(Panel::QuitAll, Rect::default());
+    }
+
+    pub fn background_unavailable(&mut self) {
+        self.confirm_quit_all();
+        self.error(if self.lang().0 {
+            "Фоновый режим недоступен. Не удалось открыть защищённый канал возврата. Оставьте окно открытым или остановите все сеансы."
+        } else {
+            "Background work is unavailable because the private activation channel could not be opened. Keep this window open or stop all sessions."
+        });
+    }
+
+    pub fn background_enabled(&self) -> bool {
+        self.settings.continue_in_background && !self.closing && !self.maintenance.installing()
+    }
+
+    pub fn detach_window(&mut self) {
+        self.save_due(Instant::now(), true);
+        self.save_layout();
+        if self.settings.notifications.desktop {
+            let ru = self.lang().0;
+            self.desktop.push(notifications::Request::Show(notifications::Alert {
+                destination: None,
+                title: if ru { "Syntra работает в фоне" } else { "Syntra is running in the background" }.into(),
+                body: if ru {
+                    "Откройте Syntra, чтобы вернуться к чатам. Завершить все сеансы можно в Настройки → Общие."
+                } else {
+                    "Open Syntra to return to your chats. To stop all sessions, go to Settings → General."
+                }
+                .into(),
+                sound: false,
+                quiet: self.settings.notifications.quiet,
+            }));
+        }
+    }
+
     pub(super) fn shutdown(&mut self) {
         if self.maintenance.installing() {
             self.error(if self.lang().0 { "Обновление провайдера ещё идёт. Дождитесь завершения перед выходом." } else { "A provider update is in progress. Wait for it to finish before closing Syntra." });
@@ -680,15 +721,14 @@ impl App {
                 return;
             }
         }
-        if matches!(a, A::StopGroup(..) | A::Clear(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..) | A::CopyLocation | A::CopyLink | A::Visit) && !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
+        if matches!(a, A::Grant(..) | A::QuitAll | A::StopGroup(..) | A::EndUnconfirmed(..) | A::Clear(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..) | A::CopyLocation | A::CopyLink | A::Visit)
+            && !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a))
+        {
             return;
         }
         if matches!(a, A::Resource(..) | A::Visit | A::CopyLocation | A::CopyLink) {
             self.resource_action(a, cx);
             return;
-        }
-        if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) && matches!(a, A::Dismiss | A::Reveal(..)) {
-            self.close_import();
         }
         if let A::Recover(id, restart) = a {
             self.recover(id, restart);
@@ -729,18 +769,22 @@ impl App {
         if !matches!(
             a,
             A::Phone(_)
+                | A::ProcessInfo
                 | A::Filter(_)
                 | A::RunCodex(..)
                 | A::RunSeparateReview(..)
+                | A::OpenImport(_)
                 | A::Import(_)
                 | A::CopyCommand(_)
                 | A::Provider(..)
+                | A::ConfigureProvider(..)
                 | A::Setting(_)
                 | A::Connect(_)
                 | A::Check(_)
                 | A::ProfileQuota(_)
                 | A::PinQuota(_)
                 | A::LoginRefresh(_)
+                | A::RefreshContext(..)
                 | A::Refresh(..)
                 | A::RefreshGroup(_)
                 | A::QuotaReminder(..)
@@ -857,6 +901,25 @@ impl App {
             }
             A::Open(p) => self.show(p, anchor),
             A::ApprovalMode(id) => self.show(Panel::Select(id, Selector::Permission), anchor),
+            A::Grant(session, approval, turn) => {
+                let Some(chat) = self.chats.get_mut(&session) else { return };
+                if !self.settings.enabled(chat.meta.provider) || chat.grant_option(approval, &turn).is_none() {
+                    self.error(if self.lang().0 { "Запрос больше не активен." } else { "This request is no longer active." });
+                    return;
+                }
+                let mode = PermissionMode::Full;
+                match chat.meta.provider {
+                    ProviderKind::Claude => {
+                        let request = token();
+                        let connection = approval.connection;
+                        chat.grant_after_ack = Some((approval, turn.clone()));
+                        chat.changing_mode = Some((connection, request, mode));
+                        self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::ChangePermission { turn, mode, request } }));
+                    }
+                    ProviderKind::Codex => self.choose(session, Choice::Permission(mode)),
+                    _ => {}
+                }
+            }
             A::LiveMode(session, connection, turn, mode) => {
                 let Some(chat) = self.chats.get_mut(&session) else { return };
                 if chat.meta.provider != ProviderKind::Claude || !self.settings.enabled(chat.meta.provider) || !chat.meta.provider.supports_permission(mode) || chat.live() != Some((connection, turn.clone())) || chat.changing_mode.is_some() || chat.interrupt.is_some() {
@@ -972,6 +1035,7 @@ impl App {
                 }
             }
             A::Clear(session, revision, connection, turn) => self.begin_clear(session, revision, connection, turn),
+            A::QuitAll => self.finish_shutdown(),
             A::Delete(session) => {
                 if self.chats.get(&session).is_some_and(|c| c.clearing.is_some()) {
                     return;
@@ -1044,6 +1108,7 @@ impl App {
                     self.effects.push(Effect::CancelExport(key));
                 }
             }
+            A::ConfigureProvider(provider, website) => self.provider_action(provider, website, cx),
             A::Setting(s) => self.setting(s),
             A::ManageProviders => self.manage_providers(),
             A::ConfirmDefaultAccess => {
@@ -1051,7 +1116,7 @@ impl App {
                 self.save_settings();
                 if !self.resume_settings() {
                     self.show(Panel::Settings, Rect::default());
-                    self.category(preferences::Page::Permissions);
+                    self.start_category(preferences::Page::Permissions);
                 }
             }
             A::Connect(target) => self.effects.push(Effect::ConnectTarget { target }),
@@ -1102,13 +1167,6 @@ impl App {
             }
             A::CreateBranch(..) | A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunSlash(_) | A::RunRemote(_) | A::Worktree(..) | A::Diff(..) => {}
             A::OpenImport(project) => self.open_import(project),
-            A::Import(import::Choice::Add) => {
-                if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) && !self.importing.blocks_restart() {
-                    if let Some(t) = self.request(Request::Folder(None, None)) {
-                        cx.pick_files(t, l.t(L::AddFolder), true)
-                    }
-                }
-            }
             A::Import(choice) => self.choose_import(choice),
             A::Reconnect(session) => {
                 if self.model_available(session) {
@@ -1140,6 +1198,20 @@ impl App {
                 }
             }
             A::SendShared(review) => self.run(A::Submit(review.session, None), r, cx),
+            A::EndUnconfirmed(session, connection, turn) => self.effects.push(Effect::EndUnconfirmed { session, connection, turn }),
+            A::RefreshContext(session, Some(connection)) => self.effects.push(Effect::RefreshContext { session, connection }),
+            A::RefreshContext(session, None) => {
+                let Some(c) = self.chats.get_mut(&session).filter(|c| c.status.connection.is_none()) else { return };
+                if let Some(external) = c.meta.external_id.clone().filter(|_| c.meta.provider == ProviderKind::Claude && c.meta.history.issue.is_none() && !c.meta.archived) {
+                    if !c.opened {
+                        self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open: Open::Resume(external) });
+                        c.opened = true;
+                    }
+                    self.effects.push(Effect::Reconnect { session });
+                } else {
+                    self.error(if l.0 { "Обновление контекста доступно после подключения к чату." } else { "Connect to the chat before refreshing context." });
+                }
+            }
             A::Stop(session, connection, turn) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::Interrupt { turn } })),
             A::StopGroup(session, connection, kind, confirmed) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::StopWorkers { kind, confirmed } })),
             A::Answer(session, id, option) => self.route(Effect::Agent(CommandEnvelope { session, connection: id.connection, command: AgentCommand::ResolveApproval { id, option, answers: Answers::default(), note: None } })),
@@ -1175,6 +1247,7 @@ impl App {
                 self.doc_event(id, &Event::A11yInvoke(node), cx);
             }
             A::Doc(_) => self.focus = Region::Document,
+            A::ProcessInfo => self.toggle_process_tip(),
             A::Dismiss | A::Disabled | A::Window(_) | A::Divider(..) | A::Resize => {}
         }
     }

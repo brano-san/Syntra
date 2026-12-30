@@ -218,7 +218,7 @@ fn silent_setup_and_configuration_expire_once_without_prompt_or_retry() {
 }
 
 #[test]
-fn only_interruption_limits_a_running_prompt_or_pending_approval() {
+fn missing_cancel_preserves_the_running_prompt_until_an_explicit_retry_or_result() {
     for completes in [false, true] {
         let mut a = active();
         assert_eq!(a.response_deadline(), None);
@@ -228,18 +228,16 @@ fn only_interruption_limits_a_running_prompt_or_pending_approval() {
         let mut out = Outbox::default();
         a.expire_response(Instant::now() + Duration::from_secs(86400), &mut out);
         assert!(out.events.is_empty() && out.lines.is_empty());
-        command(&mut a, AgentCommand::Interrupt { turn });
-        let deadline = a.response_deadline().unwrap();
+        command(&mut a, AgentCommand::Interrupt { turn: turn.clone() });
         if completes {
             result(&mut a, json!({"stopReason":"cancelled"}));
         }
-        a.expire_response(deadline, &mut out);
-        assert_eq!(out.events.is_empty(), completes);
+        a.expire_response(Instant::now() + Duration::from_secs(20), &mut out);
+        assert!(out.events.is_empty() && out.lines.is_empty());
         assert_eq!(a.response_deadline(), None);
-        assert!(out.lines.is_empty());
-        if !completes {
-            assert!(out.events.iter().any(|r| matches!(r.event, AgentEvent::TurnEnded { outcome: TurnOutcome::Unknown, .. })));
-        }
+        a.retry_interrupt(a.session, &turn);
+        let retried = command(&mut a, AgentCommand::Interrupt { turn });
+        assert_eq!(retried.lines.len(), usize::from(!completes));
     }
 }
 

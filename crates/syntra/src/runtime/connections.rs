@@ -245,7 +245,7 @@ impl Engine {
             }
             return;
         }
-        self.start_process(scope, None, true);
+        self.start_process(scope, None, true, false);
     }
 
     pub(super) fn release_prepared_codex(&mut self, target: &Target) {
@@ -268,10 +268,18 @@ impl Engine {
     }
 
     pub(super) fn start(&mut self, scope: QuotaScope, session: Option<SessionId>) {
-        self.start_process(scope, session, false);
+        self.start_process(scope, session, false, false);
     }
 
-    fn start_process(&mut self, scope: QuotaScope, session: Option<SessionId>, prepare: bool) {
+    pub(super) fn recheck_provider(&mut self, scope: QuotaScope) {
+        if self.updating(scope.provider, &scope.target) {
+            self.emit(Update::Setup { login: scope.login, provider: scope.provider, target: scope.target, setup: ProviderSetup::Failed { reason: maintenance_message().into() } });
+            return;
+        }
+        self.start_process(scope, None, false, true);
+    }
+
+    fn start_process(&mut self, scope: QuotaScope, session: Option<SessionId>, prepare: bool, fresh: bool) {
         if self.closing.is_some() || !self.settings.enabled(scope.provider) {
             return;
         }
@@ -287,7 +295,8 @@ impl Engine {
             }
             return;
         }
-        let shared = self.processes.iter().find(|(_, p)| scope.provider == ProviderKind::Codex && p.scope == scope).map(|(c, _)| *c);
+        let isolated = session.and_then(|id| self.sessions.get(&id)).is_some_and(|s| s.meta.history.issue == Some(DisconnectReason::StopUnconfirmed));
+        let shared = self.processes.iter().find(|(_, p)| !isolated && !fresh && scope.provider == ProviderKind::Codex && p.scope == scope && p.catalog_owner).map(|(c, _)| *c);
         let conn = shared.unwrap_or_else(ConnectionId::fresh);
         let spec = session.and_then(|id| {
             self.sessions.get_mut(&id).map(|slot| {
@@ -375,8 +384,15 @@ impl Engine {
         true
     }
 
+    pub(super) fn apply_provider_override(&self, scope: &QuotaScope, launch: &mut syntra_providers::LaunchPlan) {
+        if let Some(path) = self.settings.provider_path(scope.provider, &scope.target) {
+            launch.env.push((format!("SYNTRA_{}_PATH", launch.program.to_ascii_uppercase().replace('-', "_")), Some(path.to_owned())));
+        }
+    }
+
     pub(super) fn profile_launch(&self, p: &Process) -> Option<syntra_providers::LaunchPlan> {
         let mut launch = p.adapter.launch();
+        self.apply_provider_override(&p.scope, &mut launch);
         if p.scope.login.is_some() {
             if !self.settings.accepts_login(&p.scope) {
                 return None;
@@ -506,7 +522,7 @@ impl Engine {
                     }
                 });
             }
-            if p.members.is_empty() {
+            if p.members.is_empty() && reason != DisconnectReason::StopUnconfirmed {
                 self.stop(conn, reason, String::new());
             } else if p.executable.is_some() {
                 self.call(conn, |a, out| a.detach(id, out));
@@ -520,6 +536,8 @@ impl Engine {
         let reason = if self.closing.is_some() && reason == DisconnectReason::ProcessExited { DisconnectReason::Requested } else { self.history_lost(id, conn, reason) };
         let detail = self.local(&detail);
         let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
+        slot.stop = None;
+        slot.refresh_context = false;
         slot.replacing = false;
         let validating = self.queues.get(&id).is_some_and(queue::Queue::validating);
         let unsent = slot.pending.take().map(|p| p.submission.message).or_else(|| slot.waiting.take().filter(|key| unwritten.contains(&(id, key.clone()))));

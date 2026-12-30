@@ -46,7 +46,7 @@ impl Motion {
         }
         let open = id.is_some();
         let target = f32::from(open);
-        self.turn = self.angle.follow(ui, target, 180);
+        self.turn = disclosure::turn(ui, &mut self.angle, open);
         self.progress = self.visibility.step(ui, target, if open { 165 } else { 135 }, true);
         if !open && self.turn == 0. {
             self.owner = None;

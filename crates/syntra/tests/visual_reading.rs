@@ -48,7 +48,7 @@ fn prose(text: impl Into<String>) -> Body {
 }
 
 fn user(text: &str, delivery: Delivery) -> Body {
-    Body::User { key: NativeId::unique(), text: text.into(), attachments: vec![], steering: false, delivery }
+    Body::User { answers: None, key: NativeId::unique(), text: text.into(), attachments: vec![], steering: false, delivery }
 }
 
 fn article() -> Vec<Body> {
@@ -152,7 +152,7 @@ fn details() -> Body {
 
 fn approval(subject: ApprovalSubject, kinds: Vec<ApprovalChoice>, resolution: Option<ApprovalResolution>) -> Body {
     let options = kinds.into_iter().enumerate().map(|(i, kind)| ApprovalOption { id: i.to_string(), kind, detail: None }).collect();
-    Body::Approval { worker: None, resolution, request: ApprovalRequest { id: ApprovalId { connection: ConnectionId(2), serial: 1 }, operation: None, subject, reason: None, blocking: true, options } }
+    Body::Approval { answers: None, worker: None, resolution, request: ApprovalRequest { id: ApprovalId { connection: ConnectionId(2), serial: 1 }, operation: None, subject, reason: None, blocking: true, options } }
 }
 
 fn questions(answered: bool) -> Body {
@@ -558,6 +558,29 @@ fn terminal_quota_error_surface(stage: &mut Stage) {
         stage.resize(w, 720, 1.);
         render(stage, vec![page(Vec::new())], ru, ru, name, (w, 720));
     }
+}
+
+#[test]
+#[ignore = "native signed counters across four device scales"]
+fn signed_geometry() {
+    let _shop = Workshop::new();
+    let mut stage = Stage::open(false, 1280, 720, 1.);
+    let mut group = WorkGroup::default();
+    for (name, added, removed) in [("index.rs", 0, 0), ("memo.rs", 7, 1), ("driver.rs", 1247, 324)] {
+        let mut op = operation(OperationKind::Edit, OperationStatus::Succeeded);
+        Arc::make_mut(&mut op).result.changes.push(FileChange { kind: ChangeKind::Modify, path: name.into(), moved_to: None, added, removed, diff: None });
+        group.operations.push(op);
+        group.order.push(WorkItem::Operation);
+    }
+    for dpi in [100, 125, 150, 200] {
+        let size = (1120 * dpi / 100, 700 * dpi / 100);
+        stage.resize(size.0, size.1, dpi as f32 / 100.);
+        let mut content = open(Body::Work(group.clone()), &[0, 1, 2]);
+        content.detail = ActivityDetail::Detailed;
+        content.blocks.push(Body::Assistant { key: NativeId::unique(), text: "Changes complete.".into(), complete: true, summary: Some(Arc::new(TurnSummary { files: Some(3), added: 1254, removed: 325, ..Default::default() })), duration_ms: Some(1600) });
+        render(&mut stage, vec![content], false, true, &format!("counts-{dpi}"), size);
+    }
+    stage.close();
 }
 
 #[test]
