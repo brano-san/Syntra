@@ -19,6 +19,7 @@ const DIRECTIVES: &[(&str, Kind)] = &[
 const GENUI: &str = "\u{e200}genui\u{e202}";
 const GENUI_END: char = '\u{e201}';
 const MAX_LINE: usize = 4096;
+const MAX_REFERENCE: usize = 32 << 10;
 const MAX_ACTIVITIES: usize = 256;
 const MAX_ATTRIBUTES: usize = 32;
 
@@ -30,6 +31,14 @@ fn interrupted_reference(ru: bool) -> &'static str {
     } else {
         "Content not received"
     }
+}
+
+type Fields = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
+
+fn private_end(window: &str) -> Option<usize> {
+    let body = window.split('\u{e200}').next()?.split("\n\n").next()?;
+    let at = body.rfind("jawbone_id")?;
+    Some(at + body[at..].find('\n').unwrap_or(body.len() - at))
 }
 
 fn automation_reference(body: &str, ru: bool) -> Option<&'static str> {
@@ -319,27 +328,36 @@ impl Presentation {
                 continue;
             }
             let start = self.line_start + at + GENUI.len();
-            let limit = text.floor_char_boundary((start + MAX_LINE).min(text.len()));
+            let limit = text.floor_char_boundary((start + MAX_REFERENCE).min(text.len()));
+            let window = &text[start..limit];
             let whole = limit == text.len();
-            let mut values = serde_json::Deserializer::from_str(&text[start..limit]).into_iter::<serde_json::Value>();
-            return match values.next() {
-                Some(Ok(serde_json::Value::Object(_))) => {
+            let mut values = serde_json::Deserializer::from_str(window).into_iter::<Fields>();
+            let open = match values.next() {
+                Some(Ok(_)) => {
                     let stop = start + values.byte_offset();
                     let rest = text[stop..limit].trim_start();
-                    if stop <= end {
-                        Break::Line
-                    } else if rest.starts_with(GENUI_END) {
+                    return if rest.starts_with(GENUI_END) {
                         Break::Inside(limit - rest.len() + GENUI_END.len_utf8())
                     } else if rest.is_empty() && whole && streaming {
                         Break::Held
+                    } else if stop <= end {
+                        Break::Line
                     } else {
                         Break::Inside(stop)
-                    }
+                    };
                 }
-                Some(Err(error)) if !error.is_eof() => Break::Line,
-                Some(Err(_)) | None if whole && streaming => Break::Held,
-                Some(Err(_)) | None if whole => Break::Inside(text.len()),
-                _ => Break::Line,
+                value => value.is_none_or(|value| value.is_err_and(|error| error.is_eof())),
+            };
+            let closed = window.find(GENUI_END).filter(|&size| !window[..size].contains('\u{e200}')).map(|size| start + size);
+            let closed = closed.or_else(|| {
+                let from = limit.max(self.scanned);
+                text[from..].find(GENUI_END).filter(|_| open && !whole).map(|size| from + size)
+            });
+            return match closed {
+                Some(at) => Break::Inside(at + GENUI_END.len_utf8()),
+                None if open && whole && streaming => Break::Held,
+                None if open => Break::Inside(text.len()),
+                None => private_end(window).map(|size| start + size).filter(|stop| *stop > end).map_or(Break::Line, Break::Inside),
             };
         }
         Break::Line
@@ -374,10 +392,13 @@ impl Presentation {
                 self.visible_end = start;
                 return;
             } else {
-                let bounded = &payload[..payload.floor_char_boundary(MAX_LINE.min(payload.len()))];
-                let mut values = serde_json::Deserializer::from_str(bounded).into_iter::<serde_json::Value>();
+                let bounded = &payload[..payload.floor_char_boundary(MAX_REFERENCE.min(payload.len()))];
+                let mut values = serde_json::Deserializer::from_str(bounded).into_iter::<Fields>();
                 let len = match values.next() {
-                    Some(Ok(serde_json::Value::Object(_))) => values.byte_offset(),
+                    Some(Ok(_)) => {
+                        interrupted = last && payload[values.byte_offset()..].trim().is_empty();
+                        values.byte_offset()
+                    }
                     value => {
                         interrupted = last && value.is_none_or(|value| value.is_err_and(|error| error.is_eof()));
                         payload.len()

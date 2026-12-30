@@ -222,13 +222,10 @@ fn feedback02_long_stream_retains_inline_automation_and_unterminated_json_preser
 
 #[test]
 fn interrupted_reference_never_leaves_markup_at_any_cut() {
-    for body in ["{\"display_automation\":{\"jawbone_id\":\"private-id\"}}", "{\n  \"display_automation\": {\n    \"jawbone_id\": \"private-id\"\n  }\n}", "{\"chart\":[1,2]}"] {
+    for body in ["{\"display_automation\":{\"jawbone_id\":\"private-id\"}}", "{\n  \"display_automation\": {\n    \"jawbone_id\": \"private-id\"\n  }\n}", "{\"chart\":[1,2]}", "{\n\"chart\":[1,2]\n}"] {
         let reference = format!("\u{e200}genui\u{e202}{body}");
         for (cut, c) in reference.char_indices() {
             let end = cut + c.len_utf8();
-            if end == reference.len() && body.contains("chart") {
-                continue;
-            }
             let text = format!("Готово: {}", &reference[..end]);
             for ru in [false, true] {
                 let visible = readable_localized(&text, ru);
@@ -286,4 +283,39 @@ fn multiline_reference_search_is_bounded_and_keeps_following_text() {
     assert_eq!(view.activities, parse(&long, false).activities);
     let fenced = "```\n\u{e200}genui\u{e202}{\n\"display_automation\":1\n}\u{e201}\n```\nNext";
     assert_eq!(readable(fenced), fenced);
+}
+
+#[test]
+fn oversized_multiline_reference_never_shows_its_identifier() {
+    for size in [MAX_LINE, 3 * MAX_REFERENCE] {
+        for tail in ["}\u{e201}\nNext", "}\n\u{e201}\nNext", ""] {
+            let source = format!("Before\n\u{e200}genui\u{e202}{{\n\"note\":\"{}\",\n\"jawbone_id\":\"private-id\"\n{tail}", "a".repeat(size));
+            let expected = parse(&source, false);
+            let visible = readable(&source);
+            assert!(!visible.contains("private-id") && !visible.contains("jawbone_id") && !visible.contains(['\u{e200}', '\u{e201}']), "{size} {tail:?}");
+            assert!(visible.starts_with("Before\n") && visible.ends_with(if tail.is_empty() { "unavailable" } else { "Next" }), "{size} {tail:?}");
+            let mut view = Presentation::default();
+            for end in (1..source.len()).filter(|&i| source.is_char_boundary(i)).step_by(911) {
+                view.append(&source[..end], true);
+                assert!(view.activities.is_empty() && view.visible_end <= "Before\n".len());
+            }
+            view.append(&source, false);
+            assert_eq!(view.activities, expected.activities);
+        }
+    }
+}
+
+#[test]
+fn closing_marker_on_its_own_line_belongs_to_the_reference() {
+    for line in ["\n", "\r\n", "\n\n"] {
+        let known = format!("\u{e200}genui\u{e202}{{\"jawbone_id\":\"private-id\"}}{line}\u{e201} after\nNext");
+        assert_eq!(readable(&known), "Automation · details unavailable after\nNext");
+        for (cut, _) in known.char_indices() {
+            let mut view = parse(&known[..cut], true);
+            view.append(&known, false);
+            assert_eq!(view.activities, parse(&known, false).activities);
+        }
+    }
+    let invalid = "\u{e200}genui\u{e202}{\n'type': 1,\n'jawbone_id': 'private-id'\nprose";
+    assert!(!readable(invalid).contains("private-id") && readable(invalid).ends_with("\nprose"));
 }
