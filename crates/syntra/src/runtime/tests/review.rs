@@ -213,7 +213,12 @@ fn separate_review_is_rechecked_before_writing_after_provider_is_disabled() {
 
 #[test]
 fn chosen_target_reaches_only_the_separate_thread() {
-    for (args, target) in [("--base main", json!({"type":"baseBranch","branch":"main"})), ("--commit 1234567abc", json!({"type":"commit","sha":"1234567abc"}))] {
+    for (args, target) in [
+        ("--base main", json!({"type":"baseBranch","branch":"main"})),
+        ("--commit 1234567abc", json!({"type":"commit","sha":"1234567abc"})),
+        ("--base task-42", json!({"type":"baseBranch","branch":"task-42"})),
+        ("--base fix/password-reset", json!({"type":"baseBranch","branch":"fix/password-reset"})),
+    ] {
         let (mut e, log, conn) = sessions("syntra/0.177.4 (test)");
         let mut call = review(&e, A, 1);
         if let Effect::ReviewSession { args: chosen, .. } = &mut call {
@@ -237,7 +242,7 @@ fn chosen_target_reaches_only_the_separate_thread() {
 
 #[test]
 fn separate_review_refuses_custom_instructions_and_unknown_options() {
-    for args in ["check the parser", "--base ", "--commit main", "--unknown"] {
+    for args in ["check the parser", "--base ", "--base main task", "--base --all", "--commit main", "--unknown"] {
         let (mut e, log, conn) = sessions("syntra/0.177.4 (test)");
         let mut call = review(&e, A, 1);
         if let Effect::ReviewSession { args: chosen, .. } = &mut call {
