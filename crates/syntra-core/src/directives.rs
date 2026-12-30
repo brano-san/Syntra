@@ -328,17 +328,15 @@ impl Presentation {
                 continue;
             }
             let start = self.line_start + at + GENUI.len();
-            let limit = text.floor_char_boundary((start + MAX_REFERENCE).min(text.len()));
-            let window = &text[start..limit];
-            let whole = limit == text.len();
-            let mut values = serde_json::Deserializer::from_str(window).into_iter::<Fields>();
+            let body = &text[start..];
+            let mut values = serde_json::Deserializer::from_str(body).into_iter::<Fields>();
             let open = match values.next() {
                 Some(Ok(_)) => {
                     let stop = start + values.byte_offset();
-                    let rest = text[stop..limit].trim_start();
+                    let rest = text[stop..].trim_start();
                     return if rest.starts_with(GENUI_END) {
-                        Break::Inside(limit - rest.len() + GENUI_END.len_utf8())
-                    } else if rest.is_empty() && whole && streaming {
+                        Break::Inside(text.len() - rest.len() + GENUI_END.len_utf8())
+                    } else if rest.is_empty() && streaming {
                         Break::Held
                     } else if stop <= end {
                         Break::Line
@@ -348,14 +346,11 @@ impl Presentation {
                 }
                 value => value.is_none_or(|value| value.is_err_and(|error| error.is_eof())),
             };
-            let closed = window.find(GENUI_END).filter(|&size| !window[..size].contains('\u{e200}')).map(|size| start + size);
-            let closed = closed.or_else(|| {
-                let from = limit.max(self.scanned);
-                text[from..].find(GENUI_END).filter(|_| open && !whole).map(|size| from + size)
-            });
+            let window = if open { body } else { &body[..body.floor_char_boundary(MAX_REFERENCE.min(body.len()))] };
+            let closed = window.find(GENUI_END).filter(|&size| !window[..size].contains('\u{e200}'));
             return match closed {
-                Some(at) => Break::Inside(at + GENUI_END.len_utf8()),
-                None if open && whole && streaming => Break::Held,
+                Some(size) => Break::Inside(start + size + GENUI_END.len_utf8()),
+                None if open && streaming => Break::Held,
                 None if open => Break::Inside(text.len()),
                 None => private_end(window).map(|size| start + size).filter(|stop| *stop > end).map_or(Break::Line, Break::Inside),
             };
@@ -392,8 +387,7 @@ impl Presentation {
                 self.visible_end = start;
                 return;
             } else {
-                let bounded = &payload[..payload.floor_char_boundary(MAX_REFERENCE.min(payload.len()))];
-                let mut values = serde_json::Deserializer::from_str(bounded).into_iter::<Fields>();
+                let mut values = serde_json::Deserializer::from_str(payload).into_iter::<Fields>();
                 let len = match values.next() {
                     Some(Ok(_)) => {
                         interrupted = last && payload[values.byte_offset()..].trim().is_empty();

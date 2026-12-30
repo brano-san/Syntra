@@ -319,3 +319,22 @@ fn closing_marker_on_its_own_line_belongs_to_the_reference() {
     let invalid = "\u{e200}genui\u{e202}{\n'type': 1,\n'jawbone_id': 'private-id'\nprose";
     assert!(!readable(invalid).contains("private-id") && readable(invalid).ends_with("\nprose"));
 }
+
+#[test]
+fn text_after_a_long_unclosed_reference_is_kept() {
+    for size in [10, MAX_LINE, 3 * MAX_REFERENCE] {
+        for (line, tail) in [("", "\n\nNext paragraph"), ("\n", "\n\nNext paragraph\nand more"), ("\n", " same line\nNext"), ("", " same line")] {
+            let source = format!("Before\n\u{e200}genui\u{e202}{{{line}\"note\":\"{}\",{line}\"jawbone_id\":\"private-id\"{line}}}{tail}", "a".repeat(size));
+            let visible = readable(&source);
+            assert!(visible.starts_with("Before\n") && visible.ends_with(tail), "{size} {tail:?}");
+            assert!(!visible.contains("private-id") && !visible.contains('\u{e200}') && visible.len() < 200, "{size} {tail:?}");
+            let mut view = Presentation::default();
+            for end in (1..source.len()).filter(|&i| source.is_char_boundary(i)).step_by(911) {
+                view.append(&source[..end], true);
+            }
+            view.append(&source, true);
+            view.append(&source, false);
+            assert_eq!(view.activities, parse(&source, false).activities);
+        }
+    }
+}
