@@ -521,3 +521,33 @@ fn a_draft_for_another_account_names_it_before_sending_and_leaves_the_source_alo
         assert!(a.surface.tree.nodes.iter().any(|node| node.role == Role::Button && node.name == "Account · Work"), "{width}");
     }
 }
+
+#[test]
+fn a_chat_without_a_project_offers_a_draft_for_another_account() {
+    let (mut a, id) = imported();
+    let mut cx = Window::default();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.provider = ProviderKind::Claude;
+    c.meta.external_id = Some("original".into());
+    c.meta.project = ProjectId(0);
+    c.meta.workspace = WorkspaceId(77);
+    c.meta.root = TargetPath { target: Target::Local, path: std::path::Path::new("base").join("chats").join("77").to_string_lossy().into_owned().into() };
+    let source = c.meta.clone();
+    let scope = QuotaScope { login: Some(71), provider: ProviderKind::Claude, target: Target::Local };
+    a.settings.logins.push(SavedLogin { scope: scope.clone(), name: "Work".into(), preferred: false });
+    a.setup.insert((ProviderKind::Claude, Target::Local, Some(71)), model_setup("Recipient"));
+    frame(&mut a, 1280.);
+    let confirm = reviewed_transfer_to(&mut a, id, scope.clone(), &mut cx);
+    a.run(confirm, Rect::default(), &mut cx);
+    let new = a.current().unwrap();
+    assert_ne!(new, id);
+    let meta = &a.chats[&new].meta;
+    assert_eq!(meta.quota_scope(), scope);
+    assert!(meta.projectless() && meta.isolated_root());
+    assert_eq!((&meta.root, meta.workspace), (&source.root, source.workspace));
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Submit(s) if s.session == new)));
+    a.chats.get_mut(&id).unwrap().meta.project = ProjectId(500);
+    assert!(a.transfer_recipient(id, &scope).is_none());
+}

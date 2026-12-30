@@ -59,7 +59,9 @@ impl App {
         if self.current() != Some(id) || !c.started || c.scope != Scope::Foreground || c.meta.archived || c.meta.history.issue == Some(DisconnectReason::AccountMismatch) || !self.settings.enabled(provider) || !self.targets.contains(target) {
             return None;
         }
-        self.projects.iter().find(|p| p.id == c.meta.project && !p.archived)?.workspaces.iter().find(|w| w.id == c.meta.workspace && w.root == c.meta.root)?;
+        if !(c.meta.projectless() && c.meta.isolated_root()) {
+            self.projects.iter().find(|p| p.id == c.meta.project && !p.archived)?.workspaces.iter().find(|w| w.id == c.meta.workspace && w.root == c.meta.root)?;
+        }
         let models = match self.setup.get(&(provider, target.clone(), scope.login)) {
             Some(ProviderSetup::Ready { models, .. }) => models.as_slice(),
             _ => &[],
