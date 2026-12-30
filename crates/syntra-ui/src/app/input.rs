@@ -891,6 +891,7 @@ impl App {
             Some(Capture::Divider(drag)) if self.layout == drag.last => {
                 self.layout = drag.initial;
                 self.splits.manual = true;
+                self.save_layout();
             }
             _ => {}
         }
@@ -1179,14 +1180,17 @@ impl App {
             Action::Divider(i, _) => {
                 if let Some(d) = self.solved.dividers.get(i).cloned() {
                     let min = MinSize { w: MIN.w * self.scale, h: MIN.h * self.scale };
+                    let initial = self.layout.clone();
+                    let mut animation_frame = None;
                     if let Some(target) = self.layout.solve(self.space, min, self.scale).dividers.get(i) {
                         let delta = if d.axis == Axis::Horizontal { d.area.x - target.area.x } else { d.area.y - target.area.y };
                         if delta != 0. {
                             let _ = self.layout.resize_divider(&d.path, d.index, delta, self.space, min, self.scale);
+                            animation_frame = Some(self.layout.clone());
                         }
                     }
                     self.splits.manual = true;
-                    self.capture = Some(Capture::Divider(Box::new(DividerDrag { divider: d, start: Point { x, y }, initial: self.layout.clone(), last: self.layout.clone() })));
+                    self.capture = Some(Capture::Divider(Box::new(DividerDrag { divider: d, start: Point { x, y }, initial, animation_frame, last: self.layout.clone() })));
                 }
             }
             Action::QueueHandle(id, message) => {
@@ -1301,7 +1305,7 @@ impl App {
                 let d = &drag.divider;
                 self.splits.manual = true;
                 let delta = if d.axis == Axis::Horizontal { x - drag.start.x } else { y - drag.start.y };
-                self.layout.clone_from(&drag.initial);
+                self.layout.clone_from(drag.animation_frame.as_ref().unwrap_or(&drag.initial));
                 let _ = self.layout.resize_divider(&d.path, d.index, delta, self.space, MinSize { w: MIN.w * self.scale, h: MIN.h * self.scale }, self.scale);
                 drag.last.clone_from(&self.layout);
             }

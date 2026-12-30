@@ -381,6 +381,24 @@ fn feedback29_long_and_unnamed_chat_notifications_keep_their_destinations() {
 }
 
 #[test]
+fn notification_details_toggle_keeps_the_status_visible() {
+    for (lang, label, heading) in [(Language::English, "Details and duration", "Work stopped"), (Language::Russian, "Подробности и время работы", "Работа остановлена")] {
+        let (mut app, _, _) = live();
+        app.settings.language = lang;
+        app.show(Panel::Settings, Rect::default());
+        app.category(preferences::Page::Alerts);
+        let rows = &app.popup.as_ref().unwrap().entries;
+        let setting = rows.iter().find(|i| i.action == Action::Setting(Setting::NotifyPreviews)).unwrap();
+        let russian = app.lang().0;
+        assert_eq!(Kind::Failure.text(russian, false), heading);
+        assert!(Kind::Failure.text(russian, true).starts_with(&format!("{heading}\n")));
+        let reply = Kind::Reply(72_000);
+        assert_eq!(reply.text(russian, true), format!("{} · {}", reply.text(russian, false), crate::duration::elapsed(72_000, russian)));
+        assert_eq!(setting.name, label);
+    }
+}
+
+#[test]
 fn old_profiles_keep_their_choice_and_title_and_detail_toggles_are_independent() {
     let (mut app, _, _) = live();
     assert!(app.settings.notifications.show_titles());

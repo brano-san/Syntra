@@ -193,7 +193,7 @@ impl App {
             Some(ProviderSetup::SignedOut { executable, command }) => {
                 let login = self.login_item(target, provider, executable, command);
                 if target.is_local() {
-                    rows.push(row(L::Login, Action::Disabled));
+                    rows.push(row(L::LoginThenCheck, Action::Disabled));
                 } else if login.action != Action::Disabled {
                     rows.push(row(L::PowerShellLogin, Action::Disabled));
                 }

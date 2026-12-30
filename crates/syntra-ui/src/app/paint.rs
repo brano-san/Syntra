@@ -1181,7 +1181,7 @@ fn reserve_status<B: TextBackend>(ui: &mut Ui<'_, B>, title: &mut Rect, state: O
     }
 }
 
-fn tinted_text(p: crate::theme::Palette, color: Color) -> Color {
+pub(super) fn tinted_text(p: crate::theme::Palette, color: Color) -> Color {
     if p.dark {
         color
     } else {

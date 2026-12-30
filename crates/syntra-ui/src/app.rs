@@ -458,6 +458,7 @@ struct DividerDrag {
     divider: Divider,
     start: Point,
     initial: Layout,
+    animation_frame: Option<Layout>,
     last: Layout,
 }
 enum Capture {

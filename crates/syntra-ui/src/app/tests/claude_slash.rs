@@ -24,7 +24,8 @@ fn review() -> (App, SessionId, Action) {
 #[test]
 fn command_refusal_reports_the_specific_blocker_and_preserves_input() {
     for russian in [false, true] {
-        for (case, en, ru) in [(0, "connection changed", "Подключение"), (1, "command list", "список команд"), (2, "message queue", "очередь сообщений"), (3, "selecting or pasting", "выбор или вставку")] {
+        for (case, en, ru) in [(0, "connection changed", "Подключение"), (1, "command list", "список команд"), (2, "message queue", "очередь сообщений"), (3, "selecting or pasting", "выбор или вставку"), (4, "Sign-in required", "Требуется вход")]
+        {
             let (mut a, id, _) = review();
             a.popup = None;
             a.settings.language = if russian { Language::Russian } else { Language::English };
@@ -34,7 +35,10 @@ fn command_refusal_reports_the_specific_blocker_and_preserves_input() {
                 0 => chat.status.connection = Some(ConnectionId::fresh()),
                 1 => chat.commands = None,
                 2 => chat.outbox.state.busy = true,
-                _ => chat.attaching = 1,
+                3 => chat.attaching = 1,
+                _ => {
+                    a.setup.insert((ProviderKind::Claude, chat.meta.root.target.clone(), None), ProviderSetup::SignedOut { executable: "cli".into(), command: "claude auth login".into() });
+                }
             }
             a.confirm_slash(id, conn, "orchard:check", &mut Window::default());
             let text = &a.toast.as_ref().unwrap().0;

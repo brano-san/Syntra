@@ -77,6 +77,69 @@ fn closing_a_tab_prunes_the_current_history_entry_in_both_directions() {
 }
 
 #[test]
+fn cancelling_divider_mid_animation_restores_the_split_target() {
+    for movement in [0., -50.] {
+        let mut a = scene(1);
+        a.motion = true;
+        a.settings.reduce_motion = false;
+        let mut cx = Window::default();
+        let mut gfx = Gfx::new(TestText, 1024);
+        let base = info(1800., 900.);
+        a.frame(&mut gfx, base);
+        key(&mut a, &mut cx, Key::Char('d'), Mods::CTRL);
+        let target = a.layout.clone();
+        for ms in [1, 60] {
+            a.frame(&mut gfx, FrameInfo { now: base.now + Duration::from_millis(ms), ..base });
+        }
+        let r = button(&a, &Action::Divider(0, Axis::Horizontal));
+        let (x, y) = (r.x + r.w * 0.5, r.y + 120.);
+        a.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
+        assert!(matches!(a.capture, Some(Capture::Divider(_))));
+        assert_ne!(a.layout, target);
+        if movement != 0. {
+            a.event(Event::MouseMove { x: x + movement, y, mods: Mods::NONE }, &mut cx);
+            a.frame(&mut gfx, FrameInfo { now: base.now + Duration::from_millis(75), ..base });
+            let moved = button(&a, &Action::Divider(0, Axis::Horizontal));
+            assert!((moved.x - r.x - movement).abs() <= 1.);
+        }
+        key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+        a.frame(&mut gfx, FrameInfo { now: base.now + Duration::from_millis(300), ..base });
+        assert_eq!(a.layout, target);
+        assert!((a.solved.panes[0].1.w - a.solved.panes[1].1.w).abs() <= 1.);
+    }
+}
+
+#[test]
+fn cancelling_divider_replaces_the_autosaved_layout_and_preserves_the_draft() {
+    for cancel in [Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true, repeat: false }, Event::CaptureLost, Event::Focus(false)] {
+        let mut a = App::new(false);
+        a.settings.reduce_motion = true;
+        let mut cx = Window::default();
+        frame(&mut a, 1800.);
+        key(&mut a, &mut cx, Key::Char('d'), Mods::CTRL);
+        frame(&mut a, 1800.);
+        let initial = a.layout.clone();
+        a.event(Event::Text("keep the draft".into()), &mut cx);
+        a.take_effects();
+        let r = a.solved.dividers[0].area;
+        let (x, y) = (r.x, r.y + 120.);
+        a.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
+        a.event(Event::MouseMove { x: x + 120., y, mods: Mods::NONE }, &mut cx);
+        assert_ne!(a.layout, initial);
+        a.save_due(Instant::now() + Duration::from_secs(2), false);
+        let saved = |a: &mut App| a.take_effects().into_iter().find_map(|e| if let Effect::SaveLayout(l) = e { Some(l) } else { None });
+        let mut intermediate = saved(&mut a).unwrap();
+        assert_eq!(intermediate.take_drafts()[0].draft.text, "keep the draft");
+        assert_eq!(intermediate, a.layout);
+        a.event(cancel, &mut cx);
+        assert_eq!(a.layout, initial);
+        let mut restored = saved(&mut a).expect("cancellation must persist the restored layout");
+        assert_eq!(restored.take_drafts()[0].draft.text, "keep the draft");
+        assert_eq!(restored, initial);
+    }
+}
+
+#[test]
 fn divider_drag_recovers_all_columns_after_overshoot_and_cancel() {
     for index in [2, 3] {
         let mut a = scene(index);

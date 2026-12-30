@@ -18,19 +18,28 @@ fn invoke_with(app: &mut App, command: &str, cx: &mut Window) {
 #[test]
 fn slash_choices_open_the_requested_settings_page() {
     use preferences::Page;
-    for (command, page) in [("/theme", Page::Appearance), ("/notifications", Page::Alerts), ("/doctor", Page::Hosts), ("/checkup", Page::Hosts), ("/config", Page::General)] {
-        let mut a = scene(1);
-        let mut cx = Window::default();
-        let id = a.current().unwrap();
-        a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
-        frame(&mut a, 1280.);
-        a.event(Event::Text(command.into()), &mut cx);
-        assert!(a.suggestions.is_some(), "{command}");
-        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
-        frame(&mut a, 1280.);
-        assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Settings);
-        let tab = button(&a, &Action::Setting(Setting::Page(page)));
-        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Tab && n.bounds == tab && n.selected == Some(true)), "{command}");
+    for language in [Language::Russian, Language::English] {
+        for (command, page) in [("/theme", Page::Appearance), ("/notifications", Page::Alerts), ("/doctor", Page::Hosts), ("/checkup", Page::Hosts), ("/config", Page::General)] {
+            let mut a = scene(1);
+            a.settings.language = language;
+            let mut cx = Window::default();
+            let id = a.current().unwrap();
+            a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
+            frame(&mut a, 1280.);
+            a.event(Event::Text(command.into()), &mut cx);
+            assert!(a.suggestions.is_some(), "{command}");
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+            frame(&mut a, 1280.);
+            assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Settings);
+            let tab = button(&a, &Action::Setting(Setting::Page(page)));
+            let selected = a.surface.tree.nodes.iter().find(|n| n.role == Role::Tab && n.bounds == tab).unwrap();
+            assert_eq!(selected.selected, Some(true), "{command}");
+            if page == Page::Hosts && language == Language::English {
+                let registry = include_str!("../../../../../docs/providers/slash-commands.tsv");
+                let row = registry.lines().map(|line| line.split('\t').collect::<Vec<_>>()).find(|r| r[0] == "claude" && r[5] == command).unwrap();
+                assert_eq!(row[6], selected.name, "{command}");
+            }
+        }
     }
 }
 
