@@ -159,6 +159,58 @@ fn a_passing_write_error_keeps_the_same_file() {
 }
 
 #[test]
+fn suppressed_events_are_reported_after_the_log_is_reopened() {
+    let dir = folder("logs-suppressed");
+    let mut log = Recovering::open(dir.clone());
+    let line = Line { code: "window.focus", ..Line::default() };
+    let start = Instant::now();
+    for _ in 0..200 {
+        log.record(line, start);
+    }
+    let journal = log.journal.as_mut().unwrap();
+    let old = journal.path.clone();
+    let skipped = journal.suppressed;
+    assert!(skipped > 0);
+    journal.file = File::open(&old).unwrap();
+    let block = dir.join(".rotation");
+    fs::remove_file(&block).unwrap();
+    fs::create_dir(&block).unwrap();
+    for attempt in [start + Duration::from_secs(1), start + RETRY * 2, start + RETRY * 3] {
+        assert!(!log.record(line, attempt));
+    }
+    fs::remove_dir(&block).unwrap();
+    assert!(log.record(line, start + RETRY * 4));
+    let new = files(&dir).unwrap().into_iter().find(|path| *path != old).unwrap();
+    assert!(fs::read_to_string(new).unwrap().contains(&format!("journal.suppressed suppressed={skipped}\n")));
+    drop(log);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_rotation_is_not_followed_by_a_second_open() {
+    let dir = folder("logs-rotation");
+    let mut log = Recovering::open(dir.clone());
+    let line = Line { code: "app.start", ..Line::default() };
+    let journal = log.journal.as_mut().unwrap();
+    let old = journal.path.clone();
+    journal.bytes = LIMIT;
+    let block = dir.join(".rotation");
+    fs::remove_file(&block).unwrap();
+    fs::create_dir(&block).unwrap();
+    let start = Instant::now();
+    for attempt in [start, start + RETRY, start + RETRY * 2] {
+        assert!(!log.record(line, attempt));
+        assert_eq!(log.journal.as_ref().map(|journal| &journal.path), Some(&old));
+    }
+    fs::remove_dir(&block).unwrap();
+    assert!(log.record(line, start + RETRY * 3));
+    assert_ne!(log.journal.as_ref().unwrap().path, old);
+    assert_eq!(files(&dir).unwrap().len(), 2);
+    drop(log);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_log_that_cannot_be_locked_is_not_left_behind() {
     let dir = folder("logs-lease");
     fs::create_dir_all(&dir).unwrap();

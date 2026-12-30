@@ -223,6 +223,7 @@ impl Hosts {
     }
 
     fn launch(&self, generation: ConnectionId, connection: ConnectionId, provider: ProviderKind, plan: LaunchPlan) -> Result<()> {
+        syntra_gfx::diagnostics::event_on_host("provider.launch", connection.0, generation.0);
         let mut links = held(&self.0.links);
         let link = links.get_mut(&generation).ok_or(Error::Closed)?;
         let handle = link.handle.as_ref().ok_or(Error::Closed)?;

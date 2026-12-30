@@ -32,19 +32,21 @@ pub(super) struct Journal {
     bytes: u64,
     burst: (Instant, u32),
     suppressed: u64,
+    rotated: bool,
 }
 
 pub(super) struct Recovering {
     folder: PathBuf,
     journal: Option<Journal>,
     retry: Option<Instant>,
+    suppressed: u64,
 }
 
 impl Recovering {
     pub(super) fn open(folder: PathBuf) -> Self {
         let journal = Journal::open(&folder).ok();
         let retry = journal.is_none().then(|| Instant::now() + RETRY);
-        Self { folder, journal, retry }
+        Self { folder, journal, retry, suppressed: 0 }
     }
 
     pub(super) fn failed(&self) -> bool {
@@ -56,9 +58,13 @@ impl Recovering {
             return false;
         }
         let mut result = self.journal.as_mut().and_then(|journal| journal.event(line, now).ok());
-        if result.is_none() && (self.retry.is_some() || self.journal.is_none()) {
-            self.journal = None;
-            self.journal = Journal::open(&self.folder).ok();
+        let rotated = self.journal.as_ref().is_some_and(|journal| journal.rotated);
+        if result.is_none() && !rotated && (self.retry.is_some() || self.journal.is_none()) {
+            self.suppressed += self.journal.take().map_or(0, |journal| journal.suppressed);
+            if let Ok(mut journal) = Journal::open(&self.folder) {
+                journal.suppressed = std::mem::take(&mut self.suppressed);
+                self.journal = Some(journal);
+            }
             result = self.journal.as_mut().and_then(|journal| journal.event(line, now).ok());
         }
         self.retry = result.is_none().then(|| now + RETRY);
@@ -132,7 +138,7 @@ impl Journal {
         let key = path.with_extension("lease");
         let opened = guard(&key).and_then(move |lease| {
             lease.try_lock()?;
-            let mut journal = Self { path, file, lease, bytes: 0, burst: (Instant::now(), 0), suppressed: 0 };
+            let mut journal = Self { path, file, lease, bytes: 0, burst: (Instant::now(), 0), suppressed: 0, rotated: false };
             let build = if cfg!(debug_assertions) { "debug" } else { "release" };
             journal.write(&format!("{ts} INFO app app.build version={} platform={} arch={} build={build}\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH))?;
             Ok(journal)
@@ -149,8 +155,9 @@ impl Journal {
             self.file.flush()?;
             let folder = self.path.parent().ok_or(io::ErrorKind::NotFound)?;
             let _ = self.lease.unlock();
+            self.rotated = true;
             match Self::open(folder) {
-                Ok(next) => *self = Self { burst: self.burst, suppressed: self.suppressed, ..next },
+                Ok(next) => *self = Self { burst: self.burst, suppressed: self.suppressed, rotated: true, ..next },
                 Err(error) => {
                     let _ = self.lease.try_lock();
                     return Err(error);
@@ -172,6 +179,7 @@ impl Journal {
 
     pub(super) fn event(&mut self, line: Line, at: Instant) -> io::Result<bool> {
         let Line { code, warning, id, host, elapsed, threshold, size } = line;
+        self.rotated = false;
         if at.saturating_duration_since(self.burst.0) >= Duration::from_secs(1) || code == "app.shutdown" {
             if self.suppressed > 0 {
                 self.append(&format!("{} WARN journal journal.suppressed suppressed={}\n", now(), self.suppressed))?;

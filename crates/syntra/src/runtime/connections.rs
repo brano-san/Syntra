@@ -436,7 +436,6 @@ impl Engine {
                 launch.args.push("--no-session-persistence".into());
             }
         }
-        syntra_gfx::diagnostics::event_on_host("provider.launch", conn.0, generation.0);
         if let Err(e) = self.ports.host.send(HostCommand::Spawn { generation, connection: conn, provider: p.scope.provider, launch }) {
             self.stop(conn, DisconnectReason::ProcessExited, e.context(phrase!("Could not start the provider CLI.", "Не удалось запустить CLI провайдера.")).to_string());
         }

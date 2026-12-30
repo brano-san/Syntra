@@ -2,6 +2,7 @@
 mod stage;
 
 use stage::*;
+use syntra_gfx::a11y::Role;
 use syntra_gfx::diagnostics::Recorder;
 
 fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
@@ -16,6 +17,8 @@ fn the_log_links_each_provider_process_to_its_host() {
     let mut s = shop.start(false, 1440, 900, 1.);
     s.say(0, "text ready");
     s.answer("ready");
+    s.say(0, "/btw What is the project?");
+    s.wait("side answer", |tree| has(tree, Role::Button, "Insert last answer"));
     s.close();
     recorder.finish();
     let path = std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().path()).find(|path| path.extension().is_some_and(|extension| extension == "log")).unwrap();
@@ -25,6 +28,7 @@ fn the_log_links_each_provider_process_to_its_host() {
     let launches: Vec<_> = events("provider.launch").into_iter().map(|line| (field(line, "id").unwrap(), field(line, "host").unwrap())).collect();
     let spawned = events("provider.spawned");
     assert!(!spawned.is_empty() && !hosts.is_empty(), "{text}");
+    assert!(launches.iter().any(|launch| !spawned.iter().any(|line| field(line, "id") == Some(launch.0))), "the side question process is missing: {text}");
     for line in spawned.into_iter().chain(events("provider.exited")) {
         let id = field(line, "id").unwrap();
         let host = launches.iter().find(|launch| launch.0 == id).unwrap_or_else(|| panic!("{text}")).1;
