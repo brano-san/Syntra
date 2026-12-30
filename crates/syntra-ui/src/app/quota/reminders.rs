@@ -29,7 +29,11 @@ pub(in crate::app) struct Reminders {
 
 impl App {
     fn valid_reset(&self, key: &Reset) -> bool {
-        self.settings.enabled(key.scope.provider) && !matches!(self.setup.get(&(key.scope.provider, key.scope.target.clone(), key.scope.login)), Some(ProviderSetup::SignedOut { .. })) && key.current(&self.quota).is_some()
+        self.settings.enabled(key.scope.provider)
+            && self.settings.accepts_login(&key.scope)
+            && !self.settings.hidden_logins.contains(&key.scope)
+            && !matches!(self.setup.get(&(key.scope.provider, key.scope.target.clone(), key.scope.login)), Some(ProviderSetup::SignedOut { .. }))
+            && key.current(&self.quota).is_some()
     }
 
     pub(super) fn reminder_row(&self, e: &QuotaEntry, m: &Measured, detail: String, now: i64, failed: bool) -> Item {

@@ -109,6 +109,20 @@ fn stale_and_undated_windows_cannot_start_a_reminder() {
     }
 }
 
+#[test]
+fn removing_a_profile_deletes_its_reminders() {
+    let (mut app, key) = schedule();
+    app.settings.logins.push(syntra_core::quota::SavedLogin { scope: key.scope.clone(), name: "Team".into(), preferred: false });
+    app.edit_account(accounts::Edit::Confirm(key.scope.clone()));
+    app.edit_account(accounts::Edit::Remove(key.scope.clone()));
+    assert_eq!(app.settings.hidden_logins, [key.scope.clone()]);
+    assert!(app.resets.pending.is_empty());
+    app.settings.hidden_logins.clear();
+    app.attention.event(&Event::Focus(false));
+    app.remind_resets(12_000);
+    assert!(alerts(&mut app).is_empty());
+}
+
 fn alerts(app: &mut App) -> Vec<notifications::Alert> {
     std::iter::from_fn(|| app.next_notification()).filter_map(|request| if let notifications::Request::Show(alert) = request { Some(alert) } else { None }).collect()
 }
@@ -140,13 +154,14 @@ fn a_background_window_sends_one_system_notification_per_deadline() {
 
 #[test]
 fn disabled_provider_changed_profile_and_disabled_notifications_send_nothing() {
-    for case in 0..3 {
-        let (mut app, _) = schedule();
+    for case in 0..4 {
+        let (mut app, key) = schedule();
         app.attention.event(&Event::Focus(false));
         match case {
             0 => app.settings.codex = false,
             1 => app.replace_quota(cache("second", 31, Some(10_000))),
-            _ => app.settings.notifications.desktop = false,
+            2 => app.settings.notifications.desktop = false,
+            _ => app.settings.hidden_logins.push(key.scope.clone()),
         }
         app.remind_resets(12_000);
         assert!(alerts(&mut app).is_empty(), "{case}");

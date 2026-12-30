@@ -216,6 +216,7 @@ impl App {
                     login.preferred = false;
                 }
                 self.settings.hidden_logins.push(scope);
+                self.prune_reminders();
                 self.limits_bar = None;
                 self.save_settings();
                 self.return_to_accounts();
