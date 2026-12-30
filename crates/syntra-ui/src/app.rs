@@ -306,7 +306,7 @@ enum Action {
     QueueFiles(SessionId, NativeId),
     QueueFold(SessionId),
     QueueUndo(SessionId, NativeId),
-    QueueFinish(SessionId, bool),
+    QueueFinish(SessionId, u64, bool),
     ScrollQueue(SessionId, bool),
     Field(Field),
     Complete(u64, usize),

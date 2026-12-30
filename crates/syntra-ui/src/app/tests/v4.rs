@@ -41,8 +41,8 @@ fn side_question_preserves_parent_and_excludes_partial_or_foreign_content() {
     for id in ids {
         a.side_action(id, Op::Close);
         assert!(a.open_side(id, "follow-up"));
-        assert!(a.take_effects().iter().any(|e| matches!(e,Effect::SideAsk{prompt,..}if prompt.contains("reply"))));
-        a.side_action(id, Op::Stop);
+        let request = a.take_effects().iter().find_map(|e| if let Effect::SideAsk { prompt, request, .. } = e { prompt.contains("reply").then_some(*request) } else { None }).unwrap();
+        a.side_action(id, Op::Stop(request));
         assert_eq!(a.sides[&id].editor.draft.text, "follow-up");
         assert_eq!(a.chats[&id].editor.draft.text, "draft");
         assert_eq!(a.chats[&id].current().unwrap().document.len(), 3);

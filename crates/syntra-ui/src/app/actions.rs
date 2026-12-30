@@ -1070,7 +1070,11 @@ impl App {
                     self.effects.push(Effect::Queue { session: id, message, action });
                 }
             }
-            A::QueueFinish(id, save) => self.finish_queue_edit(id, save),
+            A::QueueFinish(id, generation, save) => {
+                if self.chats.get(&id).is_some_and(|c| c.outbox.active(generation)) {
+                    self.finish_queue_edit(id, save)
+                }
+            }
             A::ScrollQueue(id, down) => {
                 if let Some(c) = self.chats.get_mut(&id) {
                     c.outbox.scroll(down);

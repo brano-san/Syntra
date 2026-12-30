@@ -387,7 +387,9 @@ fn update(hub: &mut Hub, next: Option<Win>) {
             if description(was) != spoken {
                 enqueue(hub, Ev::object(at.clone(), "PropertyChange", "accessible-description", 0, V::S(spoken)));
             }
-            for (name, old, new) in [("selected", selection_state(was), selection_state(n)), ("checked", checked(was), checked(n)), ("expanded", was.expanded, n.expanded), ("enabled", Some(was.enabled), Some(n.enabled))] {
+            for (name, old, new) in
+                [("selected", selection_state(was), selection_state(n)), ("checked", checked(was), checked(n)), ("expanded", was.expanded, n.expanded), ("enabled", Some(was.enabled), Some(n.enabled)), ("editable", Some(!was.read_only), Some(!n.read_only))]
+            {
                 if old != new {
                     enqueue(hub, state_event(at.clone(), name, new == Some(true)));
                 }
@@ -438,6 +440,9 @@ fn role(t: &Tree, k: usize) -> (u32, &'static str) {
     }
 }
 
+fn writable(n: &Node) -> bool {
+    n.role == Role::Edit && n.enabled && !n.read_only
+}
 fn states(t: &Tree, k: usize, active: bool) -> [u32; 2] {
     let n = &t.nodes[k];
     let mut bits = 1u64 << 25 | 1 << 30;
@@ -453,7 +458,7 @@ fn states(t: &Tree, k: usize, active: bool) -> [u32; 2] {
     if t.focus == Some(n.id) {
         bits |= 1 << 12;
     }
-    if n.role == Role::Edit {
+    if n.role == Role::Edit && !n.read_only {
         bits |= 1 << 7;
     }
     if let Some(on) = checked(n) {
@@ -737,7 +742,7 @@ fn node_call(v: View, iface: &str, member: &str, args: &[Arg], act: &dyn Fn(Wind
             vec![V::B(ok)]
         }
         (EDITABLE, "SetTextContents") if n.role == Role::Edit => {
-            let ok = n.enabled && matches!(args.first(), Some(Arg::S(_)));
+            let ok = writable(n) && matches!(args.first(), Some(Arg::S(_)));
             if ok {
                 act(v.win.id, Event::A11ySetValue { id: n.id, value: word(args.first()).into() });
             }

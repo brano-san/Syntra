@@ -225,6 +225,7 @@ struct Interactions {
     hover: Option<u64>,
     hint: Option<(u64, Instant)>,
     keyboard: Option<Action>,
+    assisted: Option<u64>,
     pan: HashMap<Region, (f32, f32)>,
     diffs: HashSet<Region>,
     folded_files: HashSet<(BlockId, Leaf)>,
@@ -244,6 +245,7 @@ pub struct TranscriptView {
     session: SessionId,
     id: u64,
     provider: Option<ProviderKind>,
+    file: bool,
     state: ViewState,
     heights: heights::Heights,
     metrics: [f32; 7],
@@ -298,6 +300,7 @@ impl TranscriptView {
             session,
             id: next(),
             provider: None,
+            file: false,
             state: view,
             heights: heights::Heights::default(),
             metrics: [0.; 7],
@@ -317,6 +320,12 @@ impl TranscriptView {
             queued: None,
             interact: Interactions::default(),
         }
+    }
+
+    pub(crate) fn of_file(session: SessionId, view: ViewState) -> Self {
+        let mut it = Self::new(session, view);
+        it.file = true;
+        it
     }
 
     fn scope(&self) -> Scope {

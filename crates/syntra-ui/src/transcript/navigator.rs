@@ -337,7 +337,7 @@ impl TranscriptView {
         node.focusable = true;
         node.selected = selected;
         self.interact.write_node(node);
-        self.interact.hits.push(Hit { rect, action: Action::Navigate(command), id });
+        self.interact.hits.push(Hit { rect, reach: rect, action: Action::Navigate(command), id });
     }
 
     fn excerpt(&mut self, doc: &Document, i: usize, out: &mut Vec<Effect>, russian: bool, status: &SessionStatus) -> (String, String) {

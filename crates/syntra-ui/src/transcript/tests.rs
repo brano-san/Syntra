@@ -2131,3 +2131,55 @@ fn accessibility_focus_scrolls_only_to_reach_hidden_nodes() {
     t.frame();
     assert!((find(&t, 18).bounds.y - t.area.y).abs() < 1.);
 }
+
+#[test]
+fn accessibility_focus_scrolls_a_partly_hidden_button_into_full_view() {
+    let mut t = Test::new((0..60).map(|i| prose(i, "One line of text")).collect());
+    t.view.reveal(BlockId(20));
+    t.frame();
+    let buttons = |t: &Test| t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::CopyMessage(_)) && h.rect.h > 0.).map(|h| (h.id, h.rect)).collect::<Vec<_>>();
+    for below in [true, false] {
+        t.view.reveal(BlockId(20));
+        t.frame();
+        let whole: Vec<_> = buttons(&t).into_iter().filter(|(_, r)| r.y > t.area.y && r.bottom() < t.area.bottom()).collect();
+        let (id, now) = if below { whole[whole.len() - 1] } else { whole[0] };
+        let half = now.h / 2.;
+        let shift = if below { now.bottom() - t.area.bottom() - half } else { now.y - t.area.y + half };
+        t.event(Event::Wheel { x: 300., y: 200., dx: 0., dy: -shift / 66., precise: true, mods: Mods::NONE });
+        t.frame();
+        let cut = t.view.nodes().iter().find(|n| n.id == id).unwrap().bounds;
+        assert!((cut.h - half).abs() < 1., "{cut:?} of {now:?}");
+        t.event(Event::A11yFocus(id));
+        t.frame();
+        let shown = t.view.nodes().iter().find(|n| n.id == id).unwrap().bounds;
+        assert!((shown.h - now.h).abs() < 0.1, "{shown:?} of {now:?}");
+        assert!((if below { shown.bottom() - t.area.bottom() } else { shown.y - t.area.y }).abs() < 1.);
+    }
+}
+
+#[test]
+fn a_reply_id_never_reaches_another_reply_that_took_its_place() {
+    let mut t = Test::new(vec![]);
+    let show = |t: &mut Test, serial: u32, kinds: [ApprovalChoice; 2]| {
+        let mut request = pending();
+        request.id.serial = serial;
+        request.options = kinds.into_iter().map(|kind| ApprovalOption { id: format!("{kind:?}"), kind, detail: None }).collect();
+        let shown = block(0, Body::Approval { request: request.clone(), worker: None, resolution: None });
+        t.doc = Document::new(vec![BlockMeta::of(&shown)]);
+        t.doc.supply([shown]);
+        t.view.sync(Applied::Changed(BlockId(0)), &t.doc);
+        t.status.connection = Some(request.id.connection);
+        t.status.approvals = vec![syntra_core::session::PendingApproval { request, worker: None, block: BlockId(0), answered: false }];
+        t.frame();
+        t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::Reply(..))).map(|h| h.id).collect::<Vec<_>>()
+    };
+    let old = show(&mut t, 1, [ApprovalChoice::Deny, ApprovalChoice::AllowOnce]);
+    let new = show(&mut t, 2, [ApprovalChoice::AllowOnce, ApprovalChoice::Deny]);
+    assert_eq!((old.len(), new.len()), (2, 2));
+    for id in old {
+        t.event(Event::A11yInvoke(id));
+        assert!(t.out.is_empty());
+    }
+    t.event(Event::A11yInvoke(new[0]));
+    assert_eq!(t.out.len(), 1);
+}

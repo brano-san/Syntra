@@ -176,6 +176,12 @@ impl TranscriptView {
     pub(crate) fn control_bounds(&self, key: u64) -> Option<Rect> {
         self.interact.hits.iter().find(|h| h.id == key).map(|h| h.rect)
     }
+    pub(crate) fn focused_node(&self) -> Option<u64> {
+        let assisted = self.interact.assisted;
+        let Some(action) = &self.interact.keyboard else { return assisted.filter(|id| self.interact.nodes.iter().any(|n| n.id == *id)) };
+        let mut hits = self.interact.hits.iter().filter(|h| &h.action == action);
+        hits.clone().find(|h| Some(h.id) == assisted).or_else(|| hits.next()).map(|h| h.id)
+    }
     pub(crate) fn scroll_thumbs(&self) -> impl Iterator<Item = Rect> + '_ {
         self.interact.bars.iter().map(|b| b.thumb)
     }
@@ -483,6 +489,7 @@ impl TranscriptView {
                     let reverse = matches!(key, Key::Up | Key::Left) || key == Key::Tab && mods.shift;
                     let index = if reverse { (current.unwrap_or(0) + count - 1) % count } else { current.map_or(0, |i| (i + 1) % count) };
                     self.interact.keyboard = targets.clone().nth(index).map(|h| h.action.clone());
+                    self.interact.assisted = None;
                     self.interact.questions.blur();
                     if let Some(Action::Edit(id, q)) = self.interact.keyboard {
                         self.interact.questions.focus_edit(id, q);
@@ -506,7 +513,8 @@ impl TranscriptView {
                 }
             }
             if key == Key::Escape {
-                self.interact.keyboard = None
+                self.interact.keyboard = None;
+                self.interact.assisted = None
             }
         }
         if self.interact.questions.handle(event, doc, ctx.status) {
@@ -540,6 +548,7 @@ impl TranscriptView {
                 self.scroll.motion = 0.;
                 self.interact.hint = None;
                 self.interact.keyboard = None;
+                self.interact.assisted = None;
                 self.interact.questions.blur();
                 self.interact.drag = None;
                 self.interact.pressed = None;
@@ -646,10 +655,13 @@ impl TranscriptView {
             }
             Event::A11yReveal(id) | Event::A11yFocus(id) => {
                 let Some(node) = self.interact.nodes.iter().find(|n| n.id == id) else { return r };
+                let hit = self.interact.hits.iter().find(|h| h.id == id);
+                let bounds = hit.map_or(node.bounds, |h| h.reach);
                 if matches!(event, Event::A11yFocus(_)) {
-                    self.interact.keyboard = self.interact.hits.iter().find(|h| h.id == id).map(|h| h.action.clone());
+                    self.interact.keyboard = hit.map(|h| h.action.clone());
+                    self.interact.assisted = Some(id);
                 }
-                let (above, below) = (node.bounds.y - area.y, node.bounds.bottom() - area.bottom());
+                let (above, below) = (bounds.y - area.y, bounds.bottom() - area.bottom());
                 let shift = if above < 0. && below > 0. {
                     0.
                 } else if above < 0. {

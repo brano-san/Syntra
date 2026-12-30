@@ -57,6 +57,7 @@ pub struct Node {
     pub bounds: Rect,
     pub focusable: bool,
     pub enabled: bool,
+    pub read_only: bool,
     pub selected: Option<bool>,
     pub mark: Option<Mark>,
     pub expanded: Option<bool>,
@@ -69,7 +70,7 @@ impl Node {
     }
 
     pub fn new(id: u64, parent: Option<u64>, role: Role, name: impl Into<String>, bounds: Rect) -> Self {
-        Self { id, parent, role, name: name.into(), value: None, text_selection: None, help: None, show_help: false, bounds, focusable: false, enabled: true, selected: None, mark: None, expanded: None, position: None }
+        Self { id, parent, role, name: name.into(), value: None, text_selection: None, help: None, show_help: false, bounds, focusable: false, enabled: true, read_only: false, selected: None, mark: None, expanded: None, position: None }
     }
 }
 

@@ -162,3 +162,33 @@ fn a_ticking_clock_next_to_the_status_is_not_a_live_region_change() {
     assert_eq!(live(&start, &next), 0);
     assert_eq!(live(&next, &frame("Stopping", "3s")), 1);
 }
+
+#[test]
+fn a_read_only_field_refuses_a_new_value_at_once() -> Result<()> {
+    let r = Rect::new(1., 2., 120., 20.);
+    let mut tree = Tree { nodes: vec![Node::new(1, None, Role::Window, "Window", r), Node::new(2, Some(1), Role::Edit, "Prompt", r)], focus: None };
+    // SAFETY: The STA owns the message-only window and all providers are released before teardown.
+    unsafe {
+        OleInitialize(None)?;
+        let hwnd = CreateWindowExW(Default::default(), w!("STATIC"), None, WS_CHILD, 0, 0, 20, 20, Some(HWND_MESSAGE), None, None, None)?;
+        let a = Access::new(hwnd, tree.clone()).unwrap();
+        let element: IRawElementProviderSimple = Element { hub: a.hub.clone(), id: 2 }.into();
+        let value: IValueProvider = element.GetPatternProvider(UIA_ValuePatternId)?.cast()?;
+        assert!(!value.IsReadOnly()?.as_bool());
+        for (enabled, read_only) in [(true, true), (false, false)] {
+            (tree.nodes[1].enabled, tree.nodes[1].read_only) = (enabled, read_only);
+            a.update(|_| Some(tree.clone()));
+            assert!(value.IsReadOnly()?.as_bool());
+            assert!(value.SetValue(w!("text")).is_err());
+            assert_eq!(a.next_event(), None);
+        }
+        (tree.nodes[1].enabled, tree.nodes[1].read_only) = (true, false);
+        a.update(|_| Some(tree));
+        value.SetValue(w!("text"))?;
+        assert_eq!(a.next_event(), Some(Event::A11ySetValue { id: 2, value: "text".into() }));
+        drop((value, element, a));
+        DestroyWindow(hwnd)?;
+        OleUninitialize();
+    }
+    Ok(())
+}

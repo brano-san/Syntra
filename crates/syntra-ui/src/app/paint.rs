@@ -1,7 +1,15 @@
 use super::*;
 mod side_panel;
 mod pane_tools;
+use std::fmt::Write;
 use std::hash::{Hash, Hasher, DefaultHasher};
+struct Identity<'a>(&'a mut DefaultHasher);
+impl Write for Identity<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0.write(text.as_bytes());
+        Ok(())
+    }
+}
 pub(super) fn center<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, text: &str, role: Style, color: Color) {
     let w = ui.measure(text, role);
     ui.label(Rect::new(r.x + (r.w - w).max(0.) * 0.5, r.y, r.w, r.h), text, role, color);
@@ -113,7 +121,7 @@ impl Surface {
             }
             Action::QueueHandle(id, message) | Action::QueueFiles(id, message) | Action::QueueUndo(id, message) => (id, message).hash(&mut hasher),
             Action::Latest(id) | Action::QueueFold(id) => id.hash(&mut hasher),
-            Action::QueueFinish(id, save) => (id, save).hash(&mut hasher),
+            Action::QueueFinish(id, generation, save) => (id, generation, save).hash(&mut hasher),
             Action::Submit(id, steer) => (id, steer).hash(&mut hasher),
             Action::Phone(request) => request.hash(&mut hasher),
             Action::SendShared(review) => review.hash(&mut hasher),
@@ -124,6 +132,7 @@ impl Surface {
             Action::Disabled if self.region == Some(Region::Sidebar) && role == Role::Pane => name.hash(&mut hasher),
             _ => {
                 name.hash(&mut hasher);
+                let _ = write!(Identity(&mut hasher), "{a:?}");
                 let repeats = self.repeated_names.entry(hasher.clone().finish()).or_default();
                 repeats.hash(&mut hasher);
                 *repeats += 1;
@@ -697,7 +706,8 @@ impl App {
             }
         }
         if self.popup.is_none() {
-            if let Some(node) = self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).and_then(|s| s.view.focused_prompt()) {
+            let reading = !self.stats.open && self.focus == Region::Document && matches!(self.focused, None | Some(Action::Doc(_)));
+            if let Some(node) = self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).and_then(|s| s.view.focused_prompt().or_else(|| s.view.focused_node().filter(|_| reading))) {
                 self.surface.tree.focus = Some(node);
             }
         }

@@ -2,6 +2,7 @@ use super::*;
 use super::super::statistics::{Menu, Op};
 use preferences::{Page, Select};
 use syntra_core::statistics::{Dimension, Report, Totals};
+use syntra_core::session::Turn;
 use syntra_gfx::a11y::Mark;
 
 fn named(a: &App, role: Role, name: &str) -> Node {
@@ -238,4 +239,214 @@ fn space_that_opens_the_statistics_search_keeps_the_previous_query() {
     type_key(&mut a, &mut cx, Key::Space, " ");
     frame(&mut a, 1280.);
     assert_eq!(named(&a, Role::Edit, "Поиск").value.as_deref(), Some("atlas"));
+}
+
+fn invoke(a: &mut App, cx: &mut Window, id: u64) -> Vec<Effect> {
+    a.take_effects();
+    a.event(Event::A11yInvoke(id), cx);
+    a.take_effects()
+}
+
+fn action_id(a: &App, action: &Action) -> u64 {
+    a.surface.actions.iter().find(|(_, shown, _)| shown == action).unwrap_or_else(|| panic!("{action:?} is not shown")).0
+}
+
+#[test]
+fn a_permission_item_of_an_earlier_turn_never_changes_a_newer_one() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    let begin = |a: &mut App, turn: &str| {
+        let connection = ConnectionId::fresh();
+        let chat = a.chats.get_mut(&id).unwrap();
+        chat.meta.provider = ProviderKind::Claude;
+        chat.status.connection = Some(connection);
+        chat.status.turn = Some(Turn { id: turn.into(), ..chat.status.turn.clone().unwrap() });
+        frame(a, 1280.);
+        Action::LiveMode(id, connection, turn.into(), PermissionMode::AcceptEdits)
+    };
+    a.show(Panel::Select(id, Selector::Permission), Rect::new(400., 400., 20., 20.));
+    let first = begin(&mut a, "first");
+    let old = action_id(&a, &first);
+    let second = begin(&mut a, "second");
+    let new = action_id(&a, &second);
+    assert_ne!(old, new);
+    let changes = |effects: Vec<Effect>| effects.iter().filter(|e| matches!(e, Effect::Agent(CommandEnvelope { command: AgentCommand::ChangePermission { .. }, .. }))).count();
+    assert_eq!(changes(invoke(&mut a, &mut cx, old)), 0);
+    assert!(a.chats[&id].changing_mode.is_none());
+    assert_eq!(changes(invoke(&mut a, &mut cx, new)), 1);
+}
+
+#[test]
+fn repeating_the_call_that_opened_a_provider_card_does_not_disable_the_provider() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Providers);
+    frame(&mut a, 1280.);
+    let card = action_id(&a, &Action::Setting(Setting::Inspect(ProviderKind::Claude)));
+    invoke(&mut a, &mut cx, card);
+    frame(&mut a, 1280.);
+    let switch = action_id(&a, &Action::Setting(Setting::Provider(ProviderKind::Claude)));
+    assert_ne!(card, switch);
+    invoke(&mut a, &mut cx, card);
+    assert!(a.settings.enabled(ProviderKind::Claude));
+    invoke(&mut a, &mut cx, switch);
+    assert!(!a.settings.enabled(ProviderKind::Claude));
+}
+
+#[test]
+fn controls_with_one_name_and_different_targets_have_different_ids() {
+    let id = SessionId(1);
+    let (first, second) = (ConnectionId::fresh(), ConnectionId::fresh());
+    let run = |n: u32| WorkerRun { id: "worker".into(), run: n };
+    let confirm = |connection| Action::Open(Panel::Confirm(id, connection, WorkerKind::Task, vec![run(1)]));
+    let groups: Vec<Vec<Action>> = vec![
+        [(first, "a", PermissionMode::Ask), (second, "a", PermissionMode::Ask), (first, "b", PermissionMode::Ask), (first, "a", PermissionMode::Plan)].map(|(c, turn, mode)| Action::LiveMode(id, c, turn.into(), mode)).into(),
+        [(first, 1), (second, 1), (first, 2)].map(|(c, n)| Action::StopVisible(id, c, WorkerKind::Task, run(n))).into(),
+        [(first, 1), (second, 1), (first, 2)].map(|(c, n)| Action::ReadVisible(id, c, run(n))).into(),
+        [(1, Some(first), None), (2, Some(first), None), (1, Some(second), None), (1, Some(first), Some("a"))].map(|(revision, c, turn)| Action::Clear(id, revision, c, turn.map(NativeId::from))).into(),
+        [(first, true), (second, true), (first, false)].map(|(c, on)| Action::ApplySandbox(id, c, on)).into(),
+        [("a", LimitChoice::Resume), ("b", LimitChoice::Resume), ("a", LimitChoice::Schedule)].map(|(turn, choice)| Action::LimitChoice(id, turn.into(), choice)).into(),
+        [first, second].map(confirm).into(),
+        [1, 2].map(|request| Action::Side(id, side::Op::Stop(request))).into(),
+        [(1, true), (2, true), (1, false)].map(|(generation, save)| Action::QueueFinish(id, generation, save)).into(),
+        [1, 2].map(|revision| Action::Side(id, side::Op::Insert(revision))).into(),
+        [1, 2].map(Action::RunSlash).into(),
+        [SessionId(1), SessionId(2)].map(Action::Delete).into(),
+        [Setting::Inspect(ProviderKind::Claude), Setting::Provider(ProviderKind::Claude), Setting::CheckVersion(ProviderKind::Claude)].map(Action::Setting).into(),
+    ];
+    for group in groups {
+        let mut surface = Surface { parent: 7, ..Default::default() };
+        let mut only = |action: &Action| {
+            surface.actions.clear();
+            surface.repeated_names.clear();
+            surface.put(Rect::new(0., 0., 10., 10.), action.clone(), Role::MenuItem, "Name").unwrap().id
+        };
+        let ids: HashSet<_> = group.iter().map(&mut only).collect();
+        assert_eq!(ids.len(), group.len(), "{group:?}");
+        assert_eq!(only(&group[0]), only(&group[0].clone()));
+    }
+}
+
+#[test]
+fn a_side_question_is_not_stopped_through_the_button_of_an_earlier_one() {
+    let mut a = scene(2);
+    let id = *a.chats.iter().find(|(_, c)| c.status.connection.is_some()).unwrap().0;
+    a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
+    assert!(a.open_side(id, "Question"));
+    let asked = |a: &mut App| a.take_effects().iter().find_map(|e| if let Effect::SideAsk { request, .. } = e { Some(*request) } else { None }).unwrap();
+    let first = asked(&mut a);
+    a.side_action(id, side::Op::Stop(first));
+    assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::SideCancel { request, .. } if *request == first)).count(), 1);
+    a.side_action(id, side::Op::Send);
+    let second = asked(&mut a);
+    a.side_action(id, side::Op::Stop(first));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SideCancel { .. })));
+    a.side_action(id, side::Op::Stop(second));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SideCancel { .. })));
+}
+
+#[test]
+fn assistive_focus_on_a_message_button_is_reported_on_that_button() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    frame(&mut a, 1280.);
+    let feed = action_id(&a, &Action::Doc(id));
+    let copy = named(&a, Role::Button, "Копировать сообщение").id;
+    a.event(Event::A11yFocus(copy), &mut cx);
+    for _ in 0..2 {
+        frame(&mut a, 1280.);
+        assert_eq!(a.surface.tree.focus, Some(copy));
+    }
+    let message = a.surface.tree.nodes.iter().find(|n| n.role == Role::ListItem && n.focusable && a.doc_nodes.contains_key(&n.id)).unwrap().id;
+    a.event(Event::A11yFocus(message), &mut cx);
+    frame(&mut a, 1280.);
+    assert_eq!(a.surface.tree.focus, Some(message));
+    a.event(Event::A11yFocus(copy), &mut cx);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    frame(&mut a, 1280.);
+    assert_eq!(a.surface.tree.focus, Some(feed));
+    a.event(Event::A11yFocus(copy), &mut cx);
+    a.focus_field(Field::Composer(id));
+    frame(&mut a, 1280.);
+    assert_eq!(a.surface.tree.focus, Some(action_id(&a, &Action::Field(Field::Composer(id)))));
+}
+
+#[test]
+fn work_filters_expose_checked_state_apart_from_the_cursor() {
+    use workers::Op;
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.chats.get_mut(&id).unwrap().workers = Workers::restore(vec![worker("busy", "build", WorkerKind::Agent, None)]);
+    a.show(Panel::Workers(id, None), Rect::default());
+    frame(&mut a, 1100.);
+    a.run(Action::WorkerControl(Op::Filter), Rect::default(), &mut cx);
+    let marks = |a: &mut App| {
+        frame(a, 1100.);
+        let shown = a.surface.actions.iter().filter(|(_, act, _)| matches!(act, Action::WorkerControl(Op::Type(_) | Op::Status(_) | Op::Reset)));
+        shown.map(|(id, act, _)| (act.clone(), a.surface.tree.nodes.iter().find(|n| n.id == *id).map(|n| (n.mark, n.selected)).unwrap())).collect::<Vec<_>>()
+    };
+    let shown = marks(&mut a);
+    type State = (Option<Mark>, Option<bool>);
+    let of = |rows: &[(Action, State)], op: Op| rows.iter().find(|(act, _)| *act == Action::WorkerControl(op.clone())).unwrap().1;
+    assert_eq!(of(&shown, Op::Type(None)), (Some(Mark::Choice(true)), Some(true)));
+    assert_eq!(of(&shown, Op::Type(Some(WorkerKind::Agent))), (Some(Mark::Choice(false)), Some(false)));
+    assert_eq!(of(&shown, Op::Status(None)), (Some(Mark::Toggle(true)), Some(false)));
+    assert_eq!(of(&shown, Op::Reset), (None, Some(false)));
+    let Some(Action::WorkerControl(state)) = shown.iter().map(|(act, _)| act.clone()).find(|act| matches!(act, Action::WorkerControl(Op::Status(Some(_))))) else { panic!("{shown:?}") };
+    assert_eq!(of(&shown, state.clone()).0, Some(Mark::Toggle(false)));
+    a.run(Action::WorkerControl(state.clone()), Rect::default(), &mut cx);
+    let shown = marks(&mut a);
+    assert_eq!(of(&shown, state).0, Some(Mark::Toggle(true)));
+    assert_eq!(of(&shown, Op::Status(None)).0, Some(Mark::Toggle(false)));
+}
+
+#[test]
+fn only_a_draft_that_is_too_long_is_read_only() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    a.insert(Field::Composer(id), "short", false);
+    frame(&mut a, 1280.);
+    let field = action_id(&a, &Action::Field(Field::Composer(id)));
+    let locked = |a: &App| a.surface.tree.nodes.iter().find(|n| n.id == field).unwrap().read_only;
+    assert!(!locked(&a));
+    a.insert(Field::Composer(id), &"z".repeat(composer::EXPOSED_DRAFT), false);
+    frame(&mut a, 1280.);
+    assert!(locked(&a));
+}
+
+#[test]
+fn a_file_preview_is_announced_as_a_document() {
+    let mut a = scene(1);
+    a.show(Panel::Preview(71, TargetPath { target: Target::Local, path: "D:/Projects/Syntra/readme.md".into() }, None), Rect::default());
+    a.popup.as_mut().unwrap().viewer.as_mut().unwrap().loaded(71, FilePreview::Text { text: "# Intro".into(), truncated: false });
+    frame(&mut a, 1280.);
+    let last = a.surface.tree.nodes.iter().rfind(|n| n.role == Role::ListItem).unwrap();
+    assert_eq!(last.name, "Документ");
+}
+
+#[test]
+fn a_save_button_of_a_finished_queue_edit_does_not_save_the_next_one() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    let edit = |a: &mut App, message: &str| {
+        let item = syntra_core::records::QueueItem { message: message.into(), draft: Draft { text: message.into(), ..Default::default() } };
+        a.update(Update::QueueEditStarted { session: id, item: Arc::new(item) });
+        frame(a, 1280.);
+        a.surface.actions.iter().find(|(_, act, _)| matches!(act, Action::QueueFinish(_, _, true))).unwrap().clone()
+    };
+    let first = edit(&mut a, "first");
+    a.update(Update::QueueEditFinished { session: id, message: "first".into(), success: true });
+    let second = edit(&mut a, "second");
+    let finished = |effects: Vec<Effect>| effects.iter().any(|e| matches!(e, Effect::Queue { action: QueueAction::Finish(_), .. }));
+    assert_ne!(first.0, second.0);
+    assert!(!finished(invoke(&mut a, &mut cx, first.0)));
+    a.take_effects();
+    a.run(first.1, Rect::default(), &mut cx);
+    assert!(!finished(a.take_effects()));
+    assert!(finished(invoke(&mut a, &mut cx, second.0)));
 }

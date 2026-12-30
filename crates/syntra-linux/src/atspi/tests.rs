@@ -129,3 +129,22 @@ fn marked_menu_items_report_checked_state_and_value_with_help() {
     }
     assert!(hub.events.contains(&Ev::object(Ref::Node(1, 2), "PropertyChange", "accessible-description", 0, V::S("On · Reduces spacing".into()))));
 }
+
+#[test]
+fn a_read_only_field_refuses_a_new_value_at_once() {
+    let frame = |read_only| {
+        let mut edit = node(2, Some(1), Role::Edit);
+        edit.read_only = read_only;
+        Win::build(Tree { nodes: vec![node(1, None, Role::Window), edit], focus: None }, (0, 0), true)
+    };
+    for read_only in [true, false] {
+        let mut hub = Hub { windows: Vec::new(), events: Vec::new() };
+        update(&mut hub, frame(read_only));
+        let events = RefCell::new(Vec::new());
+        let mut app_id = 0;
+        let mut answer = Answer { hub: &hub, parent: &Ref::Null, app_id: &mut app_id, act: &|_, e| events.borrow_mut().push(e) };
+        assert_eq!(answer.call(&Ref::Node(1, 2).path(), EDITABLE, "SetTextContents", &[Arg::S("text".into())]), Ok(vec![V::B(!read_only)]));
+        assert_eq!(events.into_inner().len(), usize::from(!read_only));
+        assert_eq!(node_info(locate(&hub, &Ref::Node(1, 2)).unwrap()).states[0] & (1 << 7) == 0, read_only);
+    }
+}

@@ -62,6 +62,9 @@ fn chosen(n: &Node) -> Option<bool> {
 fn valued(n: &Node) -> bool {
     n.role == Role::Edit || n.role == Role::MenuItem && n.value.is_some() && toggled(n).is_none()
 }
+fn writable(n: &Node) -> bool {
+    n.role == Role::Edit && n.enabled && !n.read_only
+}
 fn container(role: Role) -> bool {
     matches!(role, Role::TabList | Role::Tree | Role::List)
 }
@@ -182,6 +185,9 @@ fn changes(old: &View, new: &View, mut notify: impl FnMut(u64, Change)) {
         }
         if o.enabled != n.enabled {
             property(UIA_IsEnabledPropertyId, flag(o.enabled), flag(n.enabled));
+        }
+        if o.read_only != n.read_only {
+            property(UIA_ValueIsReadOnlyPropertyId, flag(o.read_only), flag(n.read_only));
         }
         if o.focusable != n.focusable {
             property(UIA_IsKeyboardFocusablePropertyId, flag(o.focusable), flag(n.focusable));
@@ -509,7 +515,7 @@ impl IValueProvider_Impl for Element_Impl {
         if value.is_null() {
             return Err(E_POINTER.into());
         }
-        if self.with(|t, k| t.nodes[k].role != Role::Edit)? {
+        if !self.with(|t, k| writable(&t.nodes[k]))? {
             return Err(Error::from_hresult(HRESULT(UIA_E_INVALIDOPERATION as i32)));
         }
         // SAFETY: UIA supplies a NUL terminated UTF-16 value during this call.
@@ -522,7 +528,7 @@ impl IValueProvider_Impl for Element_Impl {
     }
 
     fn IsReadOnly(&self) -> Result<BOOL> {
-        Ok(self.with(|t, k| t.nodes[k].role != Role::Edit || !t.nodes[k].enabled)?.into())
+        Ok((!self.with(|t, k| writable(&t.nodes[k]))?).into())
     }
 }
 
