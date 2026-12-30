@@ -690,7 +690,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 pick(&copy::changed_file(&FileChange { path: work::relative(&change.path, &self.context.root.path).into(), moved_to: change.moved_to.as_ref().map(|to| work::relative(to, &self.context.root.path).into()), diff: None, ..change.clone() }), self.ui.russian)
                     .into_owned();
             let row = self.rect(24.);
-            self.item(Rect::new(left, row.y, full - 2. * left, row.h), Draw::Label(shown, TextRole::Control, p.text), Some(Action::Link(change.path.clone(), None)));
+            self.item(Rect::new(left, row.y, full - 2. * left, row.h), Draw::Label(visible_controls(shown), TextRole::Control, p.text), Some(Action::Link(change.path.clone(), None)));
             self.y += row.h;
             offset += named.len() + 1;
             let Some(diff) = &change.diff else { continue };

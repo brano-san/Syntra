@@ -2,11 +2,13 @@ use super::*;
 
 const SNAPSHOT_LIMIT: usize = 256 << 10;
 const PATH_PREVIEW: usize = 32;
+pub(super) const HIDDEN_TEXT: &str = phrase!("Tool description hidden because it may contain credentials.", "Описание инструмента скрыто, так как может содержать данные входа.");
+pub(super) const LARGE_TEXT: &str = phrase!("Tool description hidden because it is too large.", "Описание инструмента скрыто из-за большого размера.");
 const TRUNCATED: &str = phrase!("Tool output truncated.", "Вывод инструмента сокращён.");
 
 #[derive(PartialEq)]
 pub(super) enum Source {
-    Update { redacted_input: bool, redacted_locations: bool },
+    Update { redacted_input: bool },
     Permission,
 }
 
@@ -17,10 +19,12 @@ pub(super) struct Tool {
     pub denied: bool,
     pub invalid_diff: bool,
     pub incomplete_input: bool,
-    pub incomplete_locations: bool,
+    pub hidden_paths: usize,
     pub additional_paths: Vec<String>,
+    pub source_title: Option<String>,
     pub reviewed_title: bool,
-    pub reviewed_text: Vec<String>,
+    pub description: Option<String>,
+    pub reviewed_text: bool,
     requested_diff: Vec<Value>,
     snapshot: Option<Arc<str>>,
     output_reset: bool,
@@ -65,6 +69,9 @@ fn locations(v: &Value) -> impl Iterator<Item = &str> {
 }
 
 fn directory(raw: &Value, root: &str, old: Option<&Operation>) -> Option<String> {
+    if raw.is_null() {
+        return old.map_or_else(|| Some(root.into()), |op| op.cwd.clone());
+    }
     let mut directory = None;
     for value in DIRECTORIES.iter().filter_map(|&key| raw.get(key)).filter(|v| !v.is_null() && *v != "") {
         let path = location(value.as_str()?)?;
@@ -91,7 +98,7 @@ fn directory(raw: &Value, root: &str, old: Option<&Operation>) -> Option<String>
         }
         directory.get_or_insert(path);
     }
-    directory.or_else(|| old.and_then(|op| op.cwd.clone())).or_else(|| (old.is_none() || !raw.is_null()).then(|| root.to_owned()))
+    Some(directory.unwrap_or_else(|| root.to_owned()))
 }
 
 fn operation(agent: AcpAgent, v: &Value, cwd: &str, old: Option<&Operation>) -> Operation {
@@ -175,8 +182,25 @@ pub(super) fn changes(v: &Value) -> Vec<FileChange> {
     items(&v["content"]).iter().filter(|part| part["type"] == "diff").filter_map(|part| change(part, v["kind"] == "delete")).take(128).collect()
 }
 
-pub(super) fn content_text(v: &Value) -> impl Iterator<Item = &str> {
+fn content_text(v: &Value) -> impl Iterator<Item = &str> {
     items(&v["content"]).iter().filter(|p| p["type"] == "content" && p["content"]["type"] == "text").filter_map(|p| p["content"]["text"].as_str())
+}
+
+fn description(v: &Value) -> Option<String> {
+    let mut text = String::new();
+    for part in content_text(v) {
+        if text.len() + part.len() + 1 > SNAPSHOT_LIMIT {
+            return Some(LARGE_TEXT.into());
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(part);
+    }
+    if credentials(&text) {
+        return Some(HIDDEN_TEXT.into());
+    }
+    (!text.trim().is_empty()).then_some(text)
 }
 
 fn output(v: &Value) -> Option<Arc<str>> {
@@ -277,10 +301,12 @@ impl AcpAdapter {
                     denied: false,
                     invalid_diff: false,
                     incomplete_input: false,
-                    incomplete_locations: false,
+                    hidden_paths: 0,
                     additional_paths: vec![],
+                    source_title: None,
                     reviewed_title: false,
-                    reviewed_text: vec![],
+                    description: None,
+                    reviewed_text: false,
                     requested_diff: vec![],
                     exit_code: None,
                     duration_ms: None,
@@ -297,21 +323,33 @@ impl AcpAdapter {
         let op = operation(self.agent, v, &self.spec.cwd.path, Some(&tool.operation));
         let mut changed = op.input != tool.operation.input || op.cwd != tool.operation.cwd || op.kind != tool.operation.kind || op.paths != tool.operation.paths;
         if !v["rawInput"].is_null() {
-            tool.incomplete_input = op.input.is_none() || matches!(source, Source::Update { redacted_input: true, .. });
+            tool.incomplete_input = op.input.is_none() || matches!(source, Source::Update { redacted_input: true });
         }
         if !v["locations"].is_null() {
-            if !tool.additional_paths.is_empty() || items(&v["locations"]).len() > PATH_PREVIEW {
-                let extra = || locations(v).skip(PATH_PREVIEW);
-                if tool.additional_paths.iter().map(String::as_str).ne(extra()) {
-                    changed = true;
-                    tool.additional_paths = if permission { extra().map(str::to_owned).collect() } else { Vec::new() };
-                }
-            }
-            tool.incomplete_locations = matches!(source, Source::Update { redacted_locations: true, .. }) || v["locations"].as_array().is_none_or(|locations| locations.len() != op.paths.len() + tool.additional_paths.len());
+            let mut size = 0;
+            let extra: Vec<_> = locations(v)
+                .skip(PATH_PREVIEW)
+                .take_while(|path| {
+                    size += path.len() + std::mem::size_of::<String>();
+                    size <= SNAPSHOT_LIMIT
+                })
+                .map(str::to_owned)
+                .collect();
+            let hidden = v["locations"].as_array().map_or(1, |paths| paths.len() - op.paths.len() - extra.len());
+            changed |= tool.additional_paths != extra || tool.hidden_paths != hidden;
+            tool.additional_paths = extra;
+            tool.hidden_paths = hidden;
         }
-        changed |= tool.reviewed_title && (op.title != tool.operation.title || v["title"] == "");
-        if permission || v.get("content").is_some() && (tool.reviewed_title || !tool.reviewed_text.is_empty()) {
-            changed |= tool.reviewed_text.iter().map(String::as_str).ne(content_text(v));
+        if !v["title"].is_null() {
+            let title = identifier(field(v, "title")).map(str::to_owned);
+            changed |= tool.reviewed_title && title != tool.source_title;
+            tool.source_title = title;
+        }
+        changed |= tool.reviewed_title && op.title != tool.operation.title;
+        if !v["content"].is_null() {
+            let text = description(v);
+            changed |= (permission || tool.reviewed_title || tool.reviewed_text) && text != tool.description;
+            tool.description = text;
         }
         if op != tool.operation {
             tool.operation = op.clone();
@@ -333,7 +371,7 @@ impl AcpAdapter {
                 tool.changes = parsed;
             }
         }
-        let revoke = changed || tool.invalid_diff || tool.incomplete_input || !v["locations"].is_null() && tool.incomplete_locations;
+        let revoke = changed || tool.invalid_diff || tool.incomplete_input;
         if permission {
             let valid = !tool.invalid_diff && !tool.incomplete_input;
             if revoke {

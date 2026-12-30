@@ -479,6 +479,31 @@ fn acp_opt_in_keeps_stored_effort_and_uses_conservative_access() {
 }
 
 #[test]
+fn followup_acp_popup_separates_tool_details() {
+    let mut a = scene(3);
+    let chat = a.chats.values_mut().find(|c| !c.status.approvals.is_empty()).unwrap();
+    chat.meta.provider = ProviderKind::Acp(syntra_core::event::AcpAgent::Qwen);
+    let id = chat.meta.id;
+    let request = &mut chat.status.approvals[0].request;
+    let approval = request.id;
+    request.subject = ApprovalSubject::Tool { name: "Delete".into(), input: "{\"recursive\":true}\na.txt\nb.txt\nRemove files".into() };
+    a.show(Panel::Approval(id, approval), Rect::default());
+    frame(&mut a, 850.);
+    let entries = &a.popup.as_ref().unwrap().entries;
+    for (i, s) in ["Delete", "{\"recursive\":true}", "a.txt", "b.txt", "Remove files"].into_iter().enumerate() {
+        assert_eq!(entries[i].name, s);
+        assert!(matches!(entries[i].action, Action::Reveal(..) | Action::Disabled));
+    }
+    let subject = &mut a.chats.get_mut(&id).unwrap().status.approvals[0].request.subject;
+    *subject = ApprovalSubject::Tool { name: "Delete".into(), input: (0..40).map(|i| format!("f{i}.txt")).collect::<Vec<_>>().join("\n") };
+    a.show(Panel::Approval(id, approval), Rect::default());
+    frame(&mut a, 850.);
+    let entries = &a.popup.as_ref().unwrap().entries;
+    assert!(matches!(entries[33].action, Action::Reveal(..)));
+    assert!(!entries.iter().any(|entry| matches!(entry.action, Action::Answer(..))));
+}
+
+#[test]
 fn review_acp_popup_separates_command_details() {
     let mut a = scene(3);
     let chat = a.chats.values_mut().find(|c| !c.status.approvals.is_empty()).unwrap();

@@ -585,7 +585,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                 role = if matches!(action, Some(Action::Edit(..))) { Role::Edit } else { Role::Button }
             }
             if let Some(Action::Link(path, _)) = &action {
-                help.get_or_insert_with(|| path.clone());
+                help.get_or_insert_with(|| visible_controls(path.clone()));
             }
             if !name.is_empty() || action.is_some() {
                 let mut node = Node::new(key, Some(parent), role, name, if on && action.is_some() { visible } else { rect });

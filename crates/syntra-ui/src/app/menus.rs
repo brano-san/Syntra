@@ -703,9 +703,11 @@ impl App {
             }
             Panel::Approval(id, approval) => {
                 if let Some(a) = self.chats.get(&id).and_then(|c| c.status.approvals.iter().find(|a| a.request.id == approval && !a.answered && !c.answered.contains(&approval))) {
+                    let acp = self.chats.get(&id).is_some_and(|chat| chat.meta.provider.is_acp());
                     let desc = match &a.request.subject {
                         ApprovalSubject::Command { command, .. } => command.clone(),
                         ApprovalSubject::Edit { changes } => changes.iter().map(|v| v.path.as_str()).collect::<Vec<_>>().join(", "),
+                        ApprovalSubject::Tool { name, .. } if acp => l.pick(name).into_owned(),
                         ApprovalSubject::Tool { name, input } => format!("{} · {}", l.pick(name), l.pick(input)),
                         ApprovalSubject::Questions(_) => t(L::Review).into(),
                     };
@@ -713,6 +715,20 @@ impl App {
                     if let ApprovalSubject::Command { cwd, extra, .. } = &a.request.subject {
                         for line in cwd.iter().chain(extra) {
                             rows.push(Item::new(crate::transcript::visible_controls(l.pick(line).into_owned()), A::Reveal(id, Some(a.block))));
+                        }
+                    }
+                    let mut full_review = false;
+                    if let ApprovalSubject::Tool { input, .. } = &a.request.subject {
+                        if acp {
+                            let input = l.pick(input);
+                            let mut lines = input.lines();
+                            for line in lines.by_ref().take(32) {
+                                rows.push(Item::new(crate::transcript::visible_controls(line.to_owned()), A::Reveal(id, Some(a.block))));
+                            }
+                            if lines.next().is_some() {
+                                full_review = true;
+                                rows.push(Item::new(t(L::Review), A::Reveal(id, Some(a.block))));
+                            }
                         }
                     }
                     if !matches!(a.request.subject, ApprovalSubject::Questions(_)) {
@@ -723,7 +739,7 @@ impl App {
                     if let Some(reason) = &a.request.reason {
                         rows.push(Item::new(crate::transcript::visible_controls(l.pick(reason).into_owned()), A::Disabled))
                     }
-                    if !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. }) {
+                    if !full_review && !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. }) {
                         for option in &a.request.options {
                             if option.kind != ApprovalChoice::Answer {
                                 rows.push(Item::new(l.option(option), A::Answer(id, approval, option.id.clone())))

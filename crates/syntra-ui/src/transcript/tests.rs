@@ -482,6 +482,18 @@ fn long_code_line() {
 }
 
 #[test]
+fn followup_acp_file_label_marks_direction_controls() {
+    let path = "src/\u{202e}txt.rs";
+    let mut req = pending();
+    req.subject = ApprovalSubject::Edit { changes: vec![FileChange { path: path.into(), kind: ChangeKind::Add, moved_to: None, added: 1, removed: 0, diff: Some("+a\n".into()) }] };
+    let mut t = interactive(req);
+    t.frame();
+    assert!(t.contains("src/⟨U+202E⟩txt.rs"));
+    assert!(t.view.interact.nodes.iter().any(|n| n.help.as_deref() == Some("src/⟨U+202E⟩txt.rs")));
+    assert!(t.view.interact.hits.iter().any(|h| matches!(&h.action,Action::Link(s,_) if s==path)));
+}
+
+#[test]
 fn review_acp_diff_marks_direction_controls() {
     let mut req = pending();
     req.subject = ApprovalSubject::Edit { changes: vec![FileChange { path: "index.rs".into(), kind: ChangeKind::Add, moved_to: None, added: 1, removed: 0, diff: Some("@@ -0,0 +1 @@\n+echo \u{202e}olleh\u{202c}\n".into()) }] };

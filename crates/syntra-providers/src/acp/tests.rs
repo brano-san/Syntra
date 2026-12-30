@@ -724,7 +724,7 @@ fn command_approval_shows_directory_and_all_extra_arguments() {
     }
     let mut a = active();
     update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"exec","kind":"execute","rawInput":{"workdir":"subdir","command":"cargo test"}}));
-    let out = frame(&mut a, permission(json!(2)));
+    let out = frame(&mut a, review_request(json!({"title":"Build"})));
     assert!(matches!(&question(&out).subject, ApprovalSubject::Command {cwd,..} if cwd.as_deref()==Some("C:/work tree/subdir")));
 }
 
@@ -733,6 +733,145 @@ fn review_request(mut tool: Value) -> Value {
     tool["toolCallId"] = json!("exec");
     req["params"]["toolCall"] = tool;
     req
+}
+
+#[test]
+fn followup_acp_source_title_protects_every_profile() {
+    let open: Value = serde_json::from_str(include_str!("../../fixtures/acp/fake-new.jsonl").lines().nth(1).unwrap()).unwrap();
+    for &agent in AcpAgent::ALL {
+        let (mut a, _) = ready(agent, open["result"].clone());
+        let sent = command(&mut a, send(Some("ollama/test")));
+        a.written(sent.lines[0].message.as_ref().unwrap(), &mut Outbox::default());
+        let meta = json!({"effect_kind":"skill","skill_name":"deploy"});
+        let mut req = review_request(json!({"title":"make clean","_meta":meta}));
+        let out = frame(&mut a, req.clone());
+        assert!(matches!(&question(&out).subject, ApprovalSubject::Tool{input,..} if input=="make clean"));
+        let first = question(&out).id;
+        req["id"] = json!(2);
+        let pending = question(&frame(&mut a, req)).id;
+        command(&mut a, answer(first, "ok"));
+        let mut patch = json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","title":"make clean","_meta":meta});
+        assert!(update(&mut a, patch.clone()).withdrawn.is_empty());
+        patch["title"] = json!("rm -rf /srv");
+        let out = update(&mut a, patch);
+        assert!(out.withdrawn.contains(&ReplyKey::Acp(json!(1))), "{agent:?}");
+        assert!(out.events.iter().any(|e| matches!(e.event,AgentEvent::ApprovalResolved{id,resolution:ApprovalResolution::Withdrawn} if id==pending)));
+        assert!(command(&mut a, answer(pending, "ok")).lines.is_empty());
+    }
+}
+
+fn many_targets() -> Value {
+    json!((0..40).map(|i| json!({"path":format!("f{i}.txt")})).collect::<Vec<_>>())
+}
+
+#[test]
+fn followup_acp_prior_targets_are_complete() {
+    let mut a = active();
+    update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"exec","kind":"delete","locations":many_targets()}));
+    let out = frame(&mut a, review_request(json!({"rawInput":{"recursive":true}})));
+    let ApprovalSubject::Tool { input, .. } = &question(&out).subject else { panic!() };
+    for i in 0..40 {
+        assert!(input.lines().any(|path| path == format!("f{i}.txt")), "{i}");
+    }
+}
+
+#[test]
+fn followup_acp_flags_cannot_authorize_missing_targets() {
+    for raw in [json!({}), json!({"recursive":true}), json!({"path":"  "}), json!({"paths":[]}), json!({"description":"Delete","force":true})] {
+        for kind in ["delete", "edit", "move"] {
+            let req = review_request(json!({"kind":kind,"rawInput":raw,"locations":[{"path":"a"},{"path":"/srv/sk-learn"}]}));
+            let out = frame(&mut active(), req);
+            assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalRequested(_))), "{kind} {raw}");
+            assert_eq!(wire(&out)["result"]["outcome"]["optionId"], "no");
+        }
+    }
+}
+
+#[test]
+fn followup_acp_explicit_target_counts_hidden_paths() {
+    for (kind, raw) in [("read", json!({"path":"a"})), ("execute", json!({"command":"make"})), ("fetch", json!({"url":"https://example.test/"}))] {
+        let req = review_request(json!({"kind":kind,"rawInput":raw,"locations":[{"path":"a"},{"path":"/srv/sk-learn"},{"path":"x".repeat(8193)}]}));
+        let out = frame(&mut active(), req);
+        let shown = match &question(&out).subject {
+            ApprovalSubject::Tool { input, .. } => input.clone(),
+            ApprovalSubject::Command { extra, .. } => extra.join("\n"),
+            _ => panic!(),
+        };
+        assert!(phrase::pick(&shown, false).contains("hidden: 2") && phrase::pick(&shown, true).contains("Скрыто путей инструмента: 2"));
+        assert!(!shown.contains("sk-learn"));
+    }
+}
+
+#[test]
+fn followup_acp_replacing_input_resets_directory() {
+    for raw in [json!({"command":"make clean"}), json!({"command":"make clean","directory":""}), Value::Null] {
+        let mut a = active();
+        update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"exec","kind":"execute","rawInput":{"command":"make","cwd":"/a"}}));
+        let out = frame(&mut a, review_request(json!({"title":"Build","rawInput":raw})));
+        let ApprovalSubject::Command { cwd, .. } = &question(&out).subject else { panic!() };
+        assert_eq!(cwd.as_deref(), Some(if raw.is_null() { "/a" } else { "C:/work tree" }));
+    }
+}
+
+#[test]
+fn followup_acp_null_content_keeps_consent() {
+    let mut a = active();
+    let req = review_request(json!({"title":"Shell","content":[{"type":"content","content":{"type":"text","text":"make"}}]}));
+    let id = question(&frame(&mut a, req)).id;
+    let out = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","content":null}));
+    assert!(out.lines.is_empty());
+    assert_eq!(wire(&command(&mut a, answer(id, "ok")))["result"]["outcome"]["optionId"], "ok");
+}
+
+#[test]
+fn followup_acp_repeated_targets_keep_consent() {
+    let mut a = active();
+    let mut patch = json!({"sessionUpdate":"tool_call","toolCallId":"exec","locations":many_targets()});
+    update(&mut a, patch.clone());
+    let id = question(&frame(&mut a, review_request(json!({"rawInput":{"path":"a"}})))).id;
+    command(&mut a, answer(id, "ok"));
+    patch["sessionUpdate"] = json!("tool_call_update");
+    assert!(update(&mut a, patch.clone()).withdrawn.is_empty());
+    patch["locations"][39]["path"] = json!("new.txt");
+    assert!(update(&mut a, patch).withdrawn.contains(&ReplyKey::Acp(json!(1))));
+}
+
+#[test]
+fn followup_acp_sensitive_explanation_is_hidden() {
+    let req = review_request(json!({"kind":"execute","rawInput":{"command":"make"},"content":[{"type":"content","content":{"type":"text","text":"Asks for password: on first run"}}]}));
+    let out = frame(&mut active(), req);
+    let ApprovalSubject::Command { command, extra, .. } = &question(&out).subject else { panic!() };
+    assert_eq!(command, "make");
+    assert!(extra.iter().any(|s| s.contains("hidden") && !s.contains("password")));
+}
+
+#[test]
+fn followup_acp_oversize_uses_one_time_denial() {
+    let req = review_request(json!({"kind":"edit","content":[{"type":"diff","path":"a","newText":"x".repeat(256<<10)}]}));
+    let out = frame(&mut active(), req);
+    assert_eq!(wire(&out)["result"]["outcome"]["optionId"], "no");
+    assert!(out.events.iter().any(|r| matches!(r.event, AgentEvent::Notice { severity: Severity::Warning, .. })));
+}
+
+#[test]
+fn followup_acp_prior_text_is_shown_and_protected() {
+    let mut a = active();
+    update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"exec","title":"Shell","content":[{"type":"content","content":{"type":"text","text":"rm -rf /w"}}]}));
+    let out = frame(&mut a, review_request(json!({"title":"Shell"})));
+    let request = question(&out);
+    assert!(matches!(&request.subject, ApprovalSubject::Tool{input,..} if input.contains("rm -rf /w")));
+    command(&mut a, answer(request.id, "ok"));
+    let changed = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","content":[]}));
+    assert!(changed.withdrawn.contains(&ReplyKey::Acp(json!(1))));
+}
+
+#[test]
+fn followup_acp_edit_discloses_raw_input() {
+    let req = review_request(json!({"title":"Edit","kind":"edit","rawInput":{"path":"b.txt","mode":"0777"},"content":[{"type":"diff","path":"a.txt","newText":"ok"}]}));
+    let out = frame(&mut active(), req);
+    let request = question(&out);
+    assert!(matches!(&request.subject,ApprovalSubject::Edit{changes} if changes[0].path=="a.txt"));
+    assert!(request.reason.as_deref().is_some_and(|s| s.contains("b.txt") && s.contains("0777")));
 }
 
 #[test]
