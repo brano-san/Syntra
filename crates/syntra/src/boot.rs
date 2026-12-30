@@ -156,7 +156,12 @@ fn catalog_notice(stored: &syntra_store::Snapshot) -> Option<String> {
         ));
     }
     if stored.unreadable_entries > 0 {
-        notices.push(format!("{} {}. {}", phrase!("Unreadable catalog entries", "Нечитаемых записей каталога"), stored.unreadable_entries, phrase!("Syntra kept the originals in the database.", "Исходные записи сохранены в базе.")));
+        notices.push(format!(
+            "{} {}. {}",
+            phrase!("Unreadable catalog entries", "Нечитаемых записей каталога"),
+            stored.unreadable_entries,
+            phrase!("Before replacing a damaged entry, Syntra saves the original in a separate syntra.db.catalog.N file.", "Перед заменой повреждённой записи Syntra сохранит оригинал в отдельном файле syntra.db.catalog.N.")
+        ));
     }
     if stored.recovered_settings {
         notices.push(phrase!("Some settings could not be read. Syntra will save the original data in syntra.db.settings.N before replacing it.", "Часть настроек не удалось прочитать. Перед заменой Syntra сохранит исходные данные в файле syntra.db.settings.N.").into());

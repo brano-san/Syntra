@@ -320,6 +320,7 @@ impl Store {
         self.transaction(true, move |db| {
             let mut statement = db.prepare_cached("UPDATE projects SET ordinal=? WHERE id=?")?;
             for (index, id) in ids.iter().enumerate() {
+                catalog::preserve_project(db, *id, true)?;
                 if statement.execute((index as i64 + 1, id.0))? == 0 {
                     return Err(Error::Missing);
                 }
@@ -455,10 +456,7 @@ impl Store {
         })
     }
     pub fn save_quota(&self, v: QuotaCache) -> Result<Ticket<()>> {
-        self.action(move |db| {
-            db.execute("INSERT INTO quota_observations VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [to_record(&v)?])?;
-            Ok(())
-        })
+        self.action(move |db| catalog::quota(db, v))
     }
     pub fn clear_session(&self, s: SessionId, expected: u64) -> Result<Ticket<()>> {
         self.transaction(true, move |db| {

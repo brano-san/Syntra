@@ -10,6 +10,9 @@ fn catalog_reports_record_recovery_once() {
     let message = catalog_notice(&snapshot).unwrap();
     assert!(syntra_core::phrase::pick(&message, false).contains("5."));
     assert!(syntra_core::phrase::pick(&message, true).contains("5."));
+    for russian in [false, true] {
+        assert!(syntra_core::phrase::pick(&message, russian).contains("syntra.db.catalog.N"));
+    }
     snapshot.unreadable_sessions = vec![SessionId(1), SessionId(2)];
     let message = catalog_notice(&snapshot).unwrap();
     assert!(syntra_core::phrase::pick(&message, false).contains("2."));

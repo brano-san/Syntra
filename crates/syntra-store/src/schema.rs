@@ -167,12 +167,12 @@ fn discard_pending(database: &Path) -> Result<()> {
     Ok(())
 }
 
-fn backup(db: &Connection, path: &Path) -> Result<()> {
-    let destination = unique(path, "backup")?;
+fn write_copy(path: &Path, tag: &str, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let destination = unique(path, tag)?;
     let temporary = suffix(path, &format!(".pending.{}", syntra_core::ids::NativeId::unique().as_str()));
     private_options().create_new(true).open(&temporary)?;
     let result = (|| {
-        db.execute("VACUUM INTO ?", [temporary.to_str().ok_or(Error::InvalidData)?])?;
+        write(&temporary)?;
         fs::rename(&temporary, destination)?;
         Ok(())
     })();
@@ -180,6 +180,24 @@ fn backup(db: &Connection, path: &Path) -> Result<()> {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+fn backup(db: &Connection, path: &Path) -> Result<()> {
+    write_copy(path, "backup", |temporary| {
+        db.execute("VACUUM INTO ?", [temporary.to_str().ok_or(Error::InvalidData)?])?;
+        Ok(())
+    })
+}
+
+pub fn preserve_catalog(db: &Connection, row: &rusqlite::Row<'_>, create: &str) -> Result<()> {
+    let path = Path::new(db.path().filter(|path| !path.is_empty()).ok_or(Error::InvalidData)?);
+    let fields = (0..row.as_ref().column_count()).map(|index| row.get_ref(index).map(rusqlite::types::ToSqlOutput::Borrowed)).collect::<rusqlite::Result<Vec<_>>>()?;
+    write_copy(path, "catalog", |temporary| {
+        let copy = Connection::open_with_flags(temporary, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        copy.pragma_update(None, "synchronous", "FULL")?;
+        copy.execute(create, rusqlite::params_from_iter(fields))?;
+        Ok(())
+    })
 }
 
 pub fn preserve_settings(db: &Connection, data: &[u8]) -> Result<()> {

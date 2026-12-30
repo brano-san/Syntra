@@ -128,6 +128,164 @@ fn malformed_catalog_entries_leave_chats_and_original_bytes_intact() {
 }
 
 #[test]
+fn damaged_catalog_rows_are_copied_once_before_replacement() {
+    let temp = Temp::new();
+    drop(temp.setup());
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    sql.execute_batch(
+        r#"UPDATE projects SET name=x'00ff',collapsed='bad',archived=x'fe',ordinal=31;
+         INSERT INTO layouts VALUES(9,'broken');
+         INSERT INTO layouts VALUES(10,CAST('{"version":999}' AS BLOB));
+         INSERT INTO quota_observations VALUES(1,x'ff00');"#,
+    )
+    .unwrap();
+    drop(sql);
+    for pass in 0..2 {
+        let (db, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+        let mut project = snapshot.projects[0].clone();
+        assert_eq!(project.name, "#1");
+        assert_eq!(project.order, 31);
+        if pass == 0 {
+            assert_eq!(snapshot.unreadable_entries, 4);
+            assert!(!temp.0.join("db.catalog.0").exists());
+        } else {
+            assert_eq!(snapshot.unreadable_entries, 0);
+            assert!(project.collapsed);
+            assert_eq!(snapshot.layouts.len(), 2);
+        }
+        project.collapsed = true;
+        run(db.edit_project(project));
+        run(db.save_layout(WindowId(9), Layout::new()));
+        run(db.save_layout(WindowId(10), Layout::new()));
+        run(db.save_quota(Default::default()));
+    }
+    for (number, query) in [
+        "SELECT id=1 AND name=x'00ff' AND collapsed='bad' AND archived=x'fe' AND ordinal=31 AND icon_revision=0 FROM projects",
+        "SELECT window=9 AND data='broken' FROM layouts",
+        r#"SELECT window=10 AND data=CAST('{"version":999}' AS BLOB) FROM layouts"#,
+        "SELECT id=1 AND data=x'ff00' FROM quota_observations",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = temp.0.join(format!("db.catalog.{number}"));
+        assert!(path.exists(), "missing copy {number}");
+        let copy = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert!(copy.query_row(query, [], |row| row.get::<_, bool>(0)).unwrap());
+        assert_eq!(copy.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table'", [], |row| row.get::<_, usize>(0)).unwrap(), 1);
+    }
+    assert!(!temp.0.join("db.catalog.4").exists());
+    assert!(backups(&temp.path()).unwrap().is_empty());
+}
+
+#[test]
+fn damaged_catalog_order_is_copied_before_reordering_projects() {
+    let temp = Temp::new();
+    drop(temp.setup());
+    rusqlite::Connection::open(temp.path()).unwrap().execute("UPDATE projects SET ordinal='bad'", []).unwrap();
+    let db = temp.open();
+    run(db.order_projects(vec![ProjectId(1)]));
+    run(db.order_projects(vec![ProjectId(1)]));
+    assert_eq!(run(db.snapshot()).projects[0].order, 1);
+    let copy = rusqlite::Connection::open_with_flags(temp.0.join("db.catalog.0"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert!(copy.query_row("SELECT id=1 AND ordinal='bad' FROM projects", [], |row| row.get::<_, bool>(0)).unwrap());
+    assert!(!temp.0.join("db.catalog.1").exists());
+}
+
+fn local_facts() -> TargetFacts {
+    TargetFacts { os: "linux".into(), registration: None, distro: None, user: "dev".into(), uid: Some(1), home: "/home/dev".into(), helper_version: "1".into() }
+}
+
+#[test]
+fn damaged_catalog_facts_allow_contact_creation_and_binding_after_backup() {
+    let mut failures = Vec::new();
+    for action in ["contact", "create", "bind"] {
+        let temp = Temp::new();
+        let db = temp.setup();
+        let facts = local_facts();
+        run(db.contact(Target::Local, facts.clone()));
+        drop(db);
+        let damage = if action == "bind" { "'broken'" } else { "x'ff'" };
+        rusqlite::Connection::open(temp.path()).unwrap().execute(&format!("UPDATE targets SET facts={damage}"), []).unwrap();
+        for pass in 0..2 {
+            let (db, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+            if pass == 0 {
+                assert!(snapshot.targets.is_empty());
+                assert!(!temp.0.join("db.catalog.0").exists());
+            }
+            let ticket = match action {
+                "contact" => db.contact(Target::Local, facts.clone()),
+                "create" => db.create_session(SessionMeta { id: SessionId(4 + pass), facts: Some(Arc::new(facts.clone())), ..meta() }),
+                _ => db.bind_external(S, "external".into(), facts.clone()),
+            };
+            if let Err(error) = ticket.unwrap().wait() {
+                failures.push((action, pass, error));
+                continue;
+            }
+            let snapshot = run(db.snapshot());
+            assert_eq!(snapshot.targets, [(Target::Local, facts.clone())]);
+            assert_eq!(snapshot.unreadable_entries, 0);
+            if action == "bind" {
+                assert_eq!(run(db.load(S)).meta.external_id, Some("external".into()));
+            }
+            assert!(matches!(db.contact(Target::Local, TargetFacts { uid: Some(2), ..facts.clone() }).unwrap().wait(), Err(Error::TargetMismatch(TargetMismatch::User))));
+            let copy = rusqlite::Connection::open_with_flags(temp.0.join("db.catalog.0"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert!(copy.query_row(&format!("SELECT identity=x'' AND target=x'00' AND facts={damage} FROM targets"), [], |row| row.get::<_, bool>(0)).unwrap());
+            assert!(!temp.0.join("db.catalog.1").exists());
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn damaged_catalog_facts_do_not_override_a_known_chat_binding() {
+    let temp = Temp::new();
+    let db = temp.setup();
+    let facts = local_facts();
+    run(db.bind_external(S, "existing".into(), facts.clone()));
+    drop(db);
+    rusqlite::Connection::open(temp.path()).unwrap().execute("UPDATE targets SET facts=x'ff'", []).unwrap();
+    let db = temp.open();
+    let changed = TargetFacts { uid: Some(2), ..facts.clone() };
+    assert!(matches!(db.bind_external(S, "existing".into(), changed).unwrap().wait(), Err(Error::TargetMismatch(TargetMismatch::User))));
+    assert!(!temp.0.join("db.catalog.0").exists());
+    run(db.bind_external(S, "existing".into(), facts.clone()));
+    assert_eq!(run(db.snapshot()).targets, [(Target::Local, facts)]);
+}
+
+#[test]
+fn damaged_catalog_facts_still_require_the_requested_wsl_registration() {
+    let temp = Temp::new();
+    let target = Target::wsl("guid", "Example", "dev");
+    let facts = TargetFacts { registration: Some("guid".into()), distro: Some("Example".into()), ..local_facts() };
+    run(temp.open().contact(target.clone(), facts.clone()));
+    rusqlite::Connection::open(temp.path()).unwrap().execute("UPDATE targets SET facts=x'ff'", []).unwrap();
+    let db = temp.open();
+    let wrong = TargetFacts { registration: Some("other".into()), ..facts.clone() };
+    assert!(matches!(db.contact(target.clone(), wrong).unwrap().wait(), Err(Error::TargetMismatch(TargetMismatch::Registration))));
+    assert!(!temp.0.join("db.catalog.0").exists());
+    run(db.contact(target.clone(), facts.clone()));
+    assert_eq!(run(db.snapshot()).targets, [(target, facts)]);
+}
+
+#[test]
+fn damaged_catalog_target_preserves_readable_identity_checks() {
+    let temp = Temp::new();
+    let db = temp.setup();
+    let facts = local_facts();
+    run(db.contact(Target::Local, facts.clone()));
+    drop(db);
+    rusqlite::Connection::open(temp.path()).unwrap().execute("UPDATE targets SET target=x'ff'", []).unwrap();
+    let db = temp.open();
+    assert!(matches!(db.contact(Target::Local, TargetFacts { home: "/other".into(), ..facts.clone() }).unwrap().wait(), Err(Error::TargetMismatch(TargetMismatch::Home))));
+    assert!(!temp.0.join("db.catalog.0").exists());
+    run(db.contact(Target::Local, facts.clone()));
+    assert_eq!(run(db.snapshot()).targets, [(Target::Local, facts)]);
+    let copy = rusqlite::Connection::open_with_flags(temp.0.join("db.catalog.0"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert!(copy.query_row("SELECT target=x'ff' FROM targets", [], |row| row.get::<_, bool>(0)).unwrap());
+}
+
+#[test]
 fn malformed_legacy_records_do_not_block_migrations_or_repeat_backups() {
     let mut failures = Vec::new();
     for (field, damage, preserved) in [
@@ -915,7 +1073,7 @@ fn catalog_roundtrip_and_first_contact() {
     let db = tmp.setup();
     assert!(matches!(Store::open(tmp.path()), Err(Error::Locked)));
     assert!(db.create_session(meta()).unwrap().wait().is_err());
-    let facts = TargetFacts { os: "linux".into(), registration: None, distro: None, user: "dev".into(), uid: Some(1), home: "/home/dev".into(), helper_version: "1".into() };
+    let facts = local_facts();
     run(db.bind_external(S, "external".into(), facts.clone()));
     let other = SessionMeta { id: SessionId(4), ..meta() };
     run(db.create_session(other));

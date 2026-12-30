@@ -36,4 +36,23 @@ fn history_backups_are_visible_in_native_settings() {
     s.key(Key::Escape, Mods::NONE);
     s.key(Key::Escape, Mods::NONE);
     s.close();
+
+    let database = data.join("syntra.db");
+    let layout = syntra_core::layout::Layout::new();
+    let original = serde_json::to_vec(&layout).unwrap();
+    let store = syntra_store::Store::open(&database).unwrap();
+    store.save_layout(syntra_core::ids::WindowId(1), layout).unwrap().wait().unwrap();
+    drop(store);
+    let mut bytes = std::fs::read(&database).unwrap();
+    let at = bytes.windows(original.len()).position(|entry| entry == original).unwrap();
+    bytes[at] = b'!';
+    std::fs::write(&database, bytes).unwrap();
+    let mut recovered = Stage::open(true, 640, 720, 1.);
+    recovered.event(Event::ReducedMotion(true));
+    recovered.wait("catalog recovery notice", |tree| has(tree, Role::Alert, "syntra.db.catalog.N"));
+    recovered.shot("catalog-recovery");
+    recovered.key(Key::Char('t'), Mods::CTRL);
+    recovered.close();
+    assert!(data.join("syntra.db.catalog.0").is_file());
+    assert!(!data.join("syntra.db.catalog.1").exists());
 }

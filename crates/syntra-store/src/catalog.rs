@@ -6,6 +6,7 @@ use syntra_core::{
     event::Scope,
 };
 use rusqlite::params;
+use syntra_core::quota::QuotaCache;
 
 fn identity(target: &Target) -> Result<Vec<u8>> {
     match target {
@@ -15,14 +16,37 @@ fn identity(target: &Target) -> Result<Vec<u8>> {
 }
 pub fn contact(db: &Connection, target: &Target, facts: &TargetFacts) -> Result<()> {
     let key = identity(target)?;
-    let bound = db.query_row("SELECT facts FROM targets WHERE identity=?", [&key], |r| r.get::<_, Vec<u8>>(0)).optional()?;
-    let bound: Option<TargetFacts> = bound.as_deref().map(decode).transpose()?;
+    let mut statement = db.prepare_cached("SELECT identity,target,facts FROM targets WHERE identity=?")?;
+    let mut rows = statement.query([&key])?;
+    let row = rows.next()?;
+    let bound = row.map(|r| r.get_ref(2)).transpose()?.and_then(|value| value.as_blob().ok()).and_then(|data| decode::<TargetFacts>(data).ok());
     target.accepts(bound.as_ref(), facts).map_err(Error::TargetMismatch)?;
-    db.execute("INSERT INTO targets VALUES(?,?,?) ON CONFLICT(identity) DO UPDATE SET target=excluded.target", (&key, encode(target)?, encode(facts)?))?;
+    if let Some(row) = row {
+        let stored = row.get_ref(1)?.as_blob().ok().and_then(|data| decode::<Target>(data).ok());
+        if bound.is_none() || stored.is_none() {
+            schema::preserve_catalog(db, row, "CREATE TABLE targets AS SELECT ? AS identity, ? AS target, ? AS facts")?;
+        }
+    }
+    drop(rows);
+    db.execute("INSERT INTO targets VALUES(?,?,?) ON CONFLICT(identity) DO UPDATE SET target=excluded.target,facts=excluded.facts", (&key, encode(target)?, encode(bound.as_ref().unwrap_or(facts))?))?;
+    Ok(())
+}
+
+pub fn preserve_project(db: &Connection, id: ProjectId, order_only: bool) -> Result<()> {
+    let mut statement = db.prepare_cached("SELECT id,name,collapsed,archived,ordinal,icon_revision FROM projects WHERE id=?")?;
+    let mut rows = statement.query([id.0])?;
+    let Some(row) = rows.next()? else { return Ok(()) };
+    let bad_order = row.get_ref(4)?.as_i64().is_err();
+    if bad_order || !order_only && (row.get_ref(1)?.as_str().is_err() || row.get_ref(2)?.as_i64().is_err() || row.get_ref(3)?.as_i64().is_err()) {
+        schema::preserve_catalog(db, row, "CREATE TABLE projects AS SELECT ? AS id, ? AS name, ? AS collapsed, ? AS archived, ? AS ordinal, ? AS icon_revision")?;
+    }
     Ok(())
 }
 
 pub fn project(db: &Connection, p: Project, new: bool) -> Result<()> {
+    if !new {
+        preserve_project(db, p.id, false)?;
+    }
     let sql = if new { "INSERT INTO projects(id,name,collapsed,archived,ordinal) VALUES(?1,?2,?3,?4,?5)" } else { "UPDATE projects SET name=?2,collapsed=?3,archived=?4,ordinal=?5 WHERE id=?1" };
     if db.execute(sql, (p.id.0, p.name, p.collapsed, p.archived, p.order))? == 0 {
         return Err(Error::Missing);
@@ -201,6 +225,7 @@ pub fn bind(db: &Connection, id: SessionId, external: NativeId, facts: Option<Ta
         return Err(Error::AlreadyBound);
     }
     if let Some(facts) = facts {
+        m.root.target.accepts(m.facts.as_deref(), &facts).map_err(Error::TargetMismatch)?;
         contact(db, &m.root.target, &facts)?;
         m.facts.get_or_insert_with(|| Arc::new(facts));
     }
@@ -269,9 +294,27 @@ fn highest(n: &Node) -> u64 {
     }
 }
 pub fn layout(db: &Connection, window: WindowId, l: Layout) -> Result<()> {
+    preserve_json::<Layout>(db, window.0, "SELECT window,data FROM layouts WHERE window=?", "CREATE TABLE layouts AS SELECT ? AS window, ? AS data")?;
     let id = l.closed().iter().map(|c| c.pane.0.max(tab(&c.tab))).fold(window.0.max(highest(l.root())), u64::max);
     high(db, id)?;
     db.execute("INSERT INTO layouts VALUES(?,?) ON CONFLICT(window) DO UPDATE SET data=excluded.data", (window.0, to_record(&l)?))?;
+    Ok(())
+}
+
+fn preserve_json<T: DeserializeOwned>(db: &Connection, id: u64, query: &str, create: &str) -> Result<()> {
+    let mut statement = db.prepare_cached(query)?;
+    let mut rows = statement.query([id])?;
+    if let Some(row) = rows.next()? {
+        if !row.get_ref(1)?.as_blob().is_ok_and(|data| from_record::<T>(data).is_ok()) {
+            schema::preserve_catalog(db, row, create)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn quota(db: &Connection, quota: QuotaCache) -> Result<()> {
+    preserve_json::<QuotaCache>(db, 1, "SELECT id,data FROM quota_observations WHERE id=?", "CREATE TABLE quota_observations AS SELECT ? AS id, ? AS data")?;
+    db.execute("INSERT INTO quota_observations VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [to_record(&quota)?])?;
     Ok(())
 }
 
@@ -377,9 +420,24 @@ pub fn snapshot(db: &Connection) -> Result<Snapshot> {
     while let Some(row) = rows.next()? {
         let Some(id) = entry(&mut out, || Ok(ProjectId(row.get(0)?)))? else { continue };
         let workspaces = workspaces.remove(&id).unwrap_or_default();
-        let name = entry(&mut out, || Ok(row.get(1)?))?.unwrap_or_else(|| format!("#{}", id.0));
-        let (collapsed, archived, order, icon_revision) = entry(&mut out, || Ok((row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))?.unwrap_or_default();
-        out.projects.push(Project { id, name, collapsed, archived, order, icon_revision, has_icon: row.get(6)?, workspaces });
+        let name = readable(row.get(1).map_err(Error::from))?;
+        let collapsed = readable(row.get(2).map_err(Error::from))?;
+        let archived = readable(row.get(3).map_err(Error::from))?;
+        let order = readable(row.get(4).map_err(Error::from))?;
+        let icon_revision = readable(row.get(5).map_err(Error::from))?;
+        if name.is_none() || collapsed.is_none() || archived.is_none() || order.is_none() || icon_revision.is_none() {
+            out.unreadable_entries += 1;
+        }
+        out.projects.push(Project {
+            id,
+            name: name.unwrap_or_else(|| format!("#{}", id.0)),
+            collapsed: collapsed.unwrap_or_default(),
+            archived: archived.unwrap_or_default(),
+            order: order.unwrap_or_default(),
+            icon_revision: icon_revision.unwrap_or_default(),
+            has_icon: row.get(6)?,
+            workspaces,
+        });
     }
     let mut live = std::collections::HashSet::new();
     for row in db.prepare("SELECT id FROM sessions WHERE deleted_ms IS NULL ORDER BY position,id")?.query_map([], |r| r.get(0))? {

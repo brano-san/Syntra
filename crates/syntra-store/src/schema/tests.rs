@@ -27,6 +27,14 @@ fn query_steps(db: &Connection, query: impl FnOnce()) -> usize {
 }
 
 #[test]
+fn damaged_catalog_copy_failure_keeps_the_original_row() {
+    let db = test_database();
+    db.execute("INSERT INTO layouts VALUES(1,x'ff')", []).unwrap();
+    assert!(catalog::layout(&db, syntra_core::ids::WindowId(1), syntra_core::layout::Layout::new()).is_err());
+    assert!(db.query_row("SELECT data=x'ff' FROM layouts", [], |row| row.get::<_, bool>(0)).unwrap());
+}
+
+#[test]
 fn workspace_snapshot_does_not_rescan_all_folders_per_project() {
     let db = test_database();
     let root = encode(&syntra_core::target::TargetPath { target: syntra_core::target::Target::Local, path: "folder".into() }).unwrap();
