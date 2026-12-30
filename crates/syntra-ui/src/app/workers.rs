@@ -9,6 +9,9 @@ pub(super) use list::{List, Op};
 pub(super) use overlay::Motion;
 mod projects;
 
+const KINDS: [WorkerKind; 2] = [WorkerKind::Agent, WorkerKind::Task];
+type ByKind<T> = [T; KINDS.len()];
+
 pub(super) fn trace(c: &Chat, stage: &'static str, scope: &Scope, revision: u64) {
     if let Scope::Worker(child) = scope {
         syntra_gfx::diagnostics::worker(stage, c.meta.provider.label(), &c.meta.root.target, c.meta.id.0, c.status.turn.as_ref().map(|t| t.id.as_str()), child.as_str(), revision);

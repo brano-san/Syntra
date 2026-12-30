@@ -113,7 +113,7 @@ impl Thread {
             _ => false,
         };
         self.bounds = if self.right {
-            let width = (self.width * k).clamp(360. * k, r.w - 420. * k);
+            let width = (self.width * k).max(360. * k).min(r.w - 420. * k);
             main.w -= width;
             Rect::new(main.right(), r.y, width, r.h)
         } else if self.placement == Placement::Sheet || r.h < 484. * k {

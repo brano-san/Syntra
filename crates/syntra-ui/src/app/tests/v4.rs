@@ -49,6 +49,21 @@ fn side_question_preserves_parent_and_excludes_partial_or_foreign_content() {
     }
 }
 #[test]
+fn right_drawer_at_fractional_scale_keeps_the_main_pane_at_minimum_width() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    assert!(a.open_side(id, ""));
+    a.side_action(id, Op::Place);
+    let scale = 212. / 96. * 1.2;
+    let area = Rect::new(0., 0., 2067., 1500.);
+    let main = a.split_side(id, area, scale);
+    let child = a.sides[&id].bounds;
+    assert_eq!(main.w, 420. * scale);
+    assert_eq!(main.right(), child.x);
+    assert_eq!(child.right(), area.right());
+}
+
+#[test]
 fn adaptive_drawer_reflows_and_returns_without_touching_input() {
     let mut a = scene(1);
     let id = a.current().unwrap();

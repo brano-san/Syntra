@@ -11,8 +11,8 @@ impl App {
         };
         if let Some(w) = focused.filter(|w| w.status != WorkerStatus::Running) {
             *expanded = Some(w.kind);
-        } else if expanded.is_none() && [WorkerKind::Agent, WorkerKind::Task].into_iter().all(|kind| chat.workers.running(kind).next().is_none()) {
-            *expanded = [WorkerKind::Agent, WorkerKind::Task].into_iter().find(|&kind| chat.workers.finished(kind).next().is_some());
+        } else if expanded.is_none() && KINDS.into_iter().all(|kind| chat.workers.running(kind).next().is_none()) {
+            *expanded = KINDS.into_iter().find(|&kind| chat.workers.finished(kind).next().is_some());
         }
     }
 }
@@ -81,9 +81,9 @@ impl Motion {
 #[derive(Default)]
 pub(super) struct Layout {
     positions: Vec<f32>,
-    clip: [Option<(f32, f32)>; 2],
+    clip: ByKind<Option<(f32, f32)>>,
     height: f32,
-    key: Option<(f32, f32, [f32; 2])>,
+    key: Option<(f32, f32, ByKind<f32>)>,
 }
 impl Popup {
     pub(in crate::app) fn worker_wheel(&mut self, by: f32, animate: bool) {
@@ -132,13 +132,13 @@ impl List {
     }
 }
 impl Layout {
-    fn arrange(&mut self, rows: &[Item], line: f32, k: f32, amount: [f32; 2], closing: &[Vec<Item>; 2]) {
+    fn arrange(&mut self, rows: &[Item], line: f32, k: f32, amount: ByKind<f32>, closing: &ByKind<Vec<Item>>) {
         if self.key == Some((line, k, amount)) && self.positions.len() == rows.len() {
             return;
         }
         self.key = Some((line, k, amount));
         self.positions.clear();
-        self.clip = [None; 2];
+        self.clip.fill(None);
         let mut y = 0.;
         let mut group: Option<usize> = None;
         for (i, item) in rows.iter().enumerate() {

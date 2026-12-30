@@ -90,6 +90,37 @@ fn results(a: &App) -> Vec<&str> {
 }
 
 #[test]
+fn eight_running_agents_open_and_filter_stopped_history() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let mut cx = Window::default();
+    let mut workers = Workers::default();
+    workers.upsert(Worker { status: WorkerStatus::Stopped, ..worker("old", "Stopped agent", WorkerKind::Agent, None) });
+    for i in 0..8 {
+        workers.upsert(worker(&format!("live{i}"), "Running agent", WorkerKind::Agent, None));
+    }
+    a.chats.get_mut(&id).unwrap().workers = workers;
+    frame(&mut a, 1200.);
+    let open = Action::Open(Panel::Workers(id, None));
+    let anchor = button(&a, &open);
+    a.run(open, anchor, &mut cx);
+    assert_eq!(results(&a).len(), 8);
+    a.run(Action::WorkerControl(Op::Filter), Rect::default(), &mut cx);
+    frame(&mut a, 1200.);
+    let stopped = a.surface.tree.nodes.iter().find(|n| n.role == Role::MenuItem && n.name == a.lang().t(L::Stopped)).unwrap();
+    assert_eq!(stopped.value.as_deref(), Some("1"));
+    a.run(Action::WorkerControl(Op::Status(Some(State::Stopped))), Rect::default(), &mut cx);
+    assert_eq!(results(&a), ["old"]);
+
+    a.chats.get_mut(&id).unwrap().workers.upsert(Worker { status: WorkerStatus::Stopped, ..worker("task", "Stopped task", WorkerKind::Task, None) });
+    a.popup.as_mut().unwrap().workers_changed = true;
+    frame(&mut a, 1200.);
+    assert_eq!(results(&a), ["old", "task"]);
+    a.run(Action::WorkerControl(Op::Type(Some(WorkerKind::Task))), Rect::default(), &mut cx);
+    assert_eq!(results(&a), ["task"]);
+}
+
+#[test]
 fn popup_searches_collapsed_history_and_keeps_scope_and_focus() {
     let mut a = scene(1);
     let id = a.current().unwrap();
