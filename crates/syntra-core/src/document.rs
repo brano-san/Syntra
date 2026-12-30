@@ -16,7 +16,7 @@ impl BlockMeta {
         let text = match &block.body {
             Body::User { text, .. } => text,
             Body::Assistant { text, .. } => text.as_str(),
-            Body::Notice { text, .. } => text,
+            Body::Notice { text, .. } | Body::Cybersecurity { text, .. } => text,
             Body::Plan { steps, proposal, .. } => {
                 let proposed = proposal.as_deref().unwrap_or_default();
                 let bytes = steps.iter().map(|step| step.text.len()).sum::<usize>() + proposed.len();

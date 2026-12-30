@@ -397,6 +397,7 @@ impl TranscriptView {
             Action::LocateImage(key) => r.locate_image = Some(key),
             Action::Agent(id) => r.worker = Some(id),
             Action::Retry(id) => r.retry = Some(id),
+            Action::EditPrompt(id) => r.edit_prompt = Some(id),
             Action::Choice(id, q, i) => {
                 if let Some(block) = doc.block(id) {
                     self.interact.questions.choose(block, q, Some(i), ctx.status)
@@ -514,8 +515,10 @@ impl TranscriptView {
                         && if answering {
                             matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..) | Action::ConfirmRule(..) | Action::BackToOptions(..) | Action::ApprovalMode(_) | Action::CopyPreview(..))
                         } else {
-                            matches!(h.action, Action::Link(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::Agent(_) | Action::CopyMessage(_) | Action::Metrics(_) | Action::Copy(..) | Action::CopyPreview(..) | Action::Retry(_) | Action::CopyPath(_))
-                                || matches!(h.action, Action::Expand(e) if doc.block(e.block).is_some_and(|b| matches!(b.body, Body::User { .. })))
+                            matches!(
+                                h.action,
+                                Action::Link(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::Agent(_) | Action::CopyMessage(_) | Action::Metrics(_) | Action::Copy(..) | Action::CopyPreview(..) | Action::Retry(_) | Action::EditPrompt(_) | Action::CopyPath(_)
+                            ) || matches!(h.action, Action::Expand(e) if doc.block(e.block).is_some_and(|b| matches!(b.body, Body::User { .. })))
                         }
                 });
                 let count = targets.clone().count();

@@ -380,7 +380,7 @@ impl TranscriptView {
                 excerpt(Markdown::codex(source, !complete || source.len() < text.len()))
             }
             Some(Some(Body::Assistant { text, .. })) => plain(text),
-            Some(Some(Body::Notice { severity: Severity::Error, text, .. })) => format!("{} · {}", say("Error", "Ошибка"), plain(text)),
+            Some(Some(Body::Notice { severity: Severity::Error, text, .. } | Body::Cybersecurity { severity: Severity::Error, text, .. })) => format!("{} · {}", say("Error", "Ошибка"), plain(text)),
             Some(None) => loading.into(),
             _ if failed => say("Message rejected", "Сообщение отклонено").into(),
             _ if last_failed => say("Reply failed", "Ошибка при получении ответа").into(),

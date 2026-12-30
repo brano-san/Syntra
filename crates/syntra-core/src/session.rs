@@ -564,6 +564,8 @@ impl SessionState {
             }
             AgentEvent::UserTurnConfirmed { turn, message } => {
                 if let Some(active) = self.status.turn.as_mut().filter(|a| foreground && a.id == turn && matches!(a.origin, TurnOrigin::Unknown)) {
+                    let prompt = self.main.transcript.message_id(&message);
+                    self.main.transcript.turn_prompt(prompt);
                     active.origin = TurnOrigin::User { message };
                     self.status_dirty = true;
                 }
@@ -572,6 +574,7 @@ impl SessionState {
             AgentEvent::MessageAccepted { key } => self.main.transcript.delivered(&key, Delivery::Accepted),
             AgentEvent::CommandRejected { message, detail, reason } => {
                 let failed = foreground && message.is_some() && detail.is_some() && self.main.turn.is_none() && reason == crate::command::RejectReason::Refused;
+                let prompt = message.as_ref().and_then(|key| self.main.transcript.message_id(key));
                 if let Some(message) = message {
                     self.main.transcript.delivered(&message, if reason == crate::command::RejectReason::Unconfirmed { Delivery::Unconfirmed } else { Delivery::Rejected });
                 }
@@ -580,7 +583,11 @@ impl SessionState {
                         self.status.failure = Some(FailureKind::classify(&detail));
                         self.status_dirty = true;
                     }
-                    self.main.transcript.notice(at_ms, if failed { Severity::Error } else { Severity::Warning }, detail, None);
+                    if let Some(extra) = detail.strip_prefix(crate::failure::CYBER_BLOCKED).filter(|_| failed) {
+                        self.main.transcript.rejected_cyber(at_ms, prompt, extra);
+                    } else {
+                        self.main.transcript.notice(at_ms, if failed { Severity::Error } else { Severity::Warning }, detail, None);
+                    }
                 }
             }
             AgentEvent::Notice { severity: Severity::Error, text, detail } => {
@@ -668,6 +675,7 @@ impl SessionState {
             }
             .unwrap_or(self.first_turn_block as u32)
             .max(self.recorded_end);
+            self.main.transcript.turn_prompt((self.turn_start < self.first_turn_block as u32).then_some(BlockId(self.turn_start)));
             self.status.turn_files = None;
             self.edits = Edits::default();
             if self.status.failure.is_none() || !matches!(origin, TurnOrigin::Worker { .. }) {
@@ -699,6 +707,9 @@ impl SessionState {
         }
         if let TurnOutcome::Failed { message } = &mut outcome {
             *message = stream.transcript.failure(at_ms, &mut stream.errors, std::mem::take(message), None);
+        }
+        if outcome == TurnOutcome::Completed {
+            stream.transcript.resolve_cyber_warning();
         }
         if outcome == TurnOutcome::Interrupted {
             stream.transcript.notice(at_ms, Severity::Info, phrase!("Stopped", "Остановлено").into(), None);

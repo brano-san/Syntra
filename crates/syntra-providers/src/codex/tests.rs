@@ -2134,6 +2134,36 @@ fn active_model_reroute_keeps_the_matching_context_measurement() {
 }
 
 #[test]
+fn cyber_warnings_resolve_per_turn_and_never_promote_unrelated_failures() {
+    let (mut a, mut o) = ready();
+    for (id, status) in [("one", "completed"), ("two", "failed"), ("three", "failed")] {
+        feed(&mut a, &mut o, turn("main", id, "inProgress"));
+        if id != "three" {
+            feed(&mut a, &mut o, json!({"method":"warning","params":{"threadId":"main","turnId":id,"message":"This request was flagged for possible cybersecurity risk."}}));
+        }
+        let mut end = turn("main", id, status);
+        if id == "two" {
+            end["params"]["turn"]["error"] = json!({"message":"An image exceeded the maximum allowed size.","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":403}}});
+        }
+        if id == "three" {
+            end["params"]["turn"]["error"] = json!({"message":"This request was flagged for possible cybersecurity risk.","additionalDetails":"https://chatgpt.com/cyber"});
+        }
+        feed(&mut a, &mut o, end);
+    }
+    let state = apply(o);
+    let blocks = state.transcript().live().map(|b| &b.body).collect::<Vec<_>>();
+    assert!(
+        matches!(blocks.as_slice(), [
+        Body::Cybersecurity {severity:Severity::Info,..},
+        Body::Cybersecurity {severity:Severity::Warning,..},
+        Body::Notice {severity:Severity::Error,..},
+        Body::Cybersecurity {severity:Severity::Error,detail:Some(detail),..}
+    ] if detail.contains("https://chatgpt.com/cyber")),
+        "{blocks:?}"
+    );
+}
+
+#[test]
 fn specific_codex_diagnostics_keep_guidance_and_deduplicate_repeated_notifications() {
     let (mut a, mut o) = ready();
     feed(&mut a, &mut o, turn("main", "t", "inProgress"));
@@ -2150,13 +2180,13 @@ fn specific_codex_diagnostics_keep_guidance_and_deduplicate_repeated_notificatio
         .transcript()
         .live()
         .filter_map(|b| match &b.body {
-            Body::Notice { severity, text, detail } => Some((*severity, text, detail)),
+            Body::Cybersecurity { severity, text, detail, .. } | Body::Notice { severity, text, detail } => Some((*severity, text, detail)),
             _ => None,
         })
         .collect();
-    assert_eq!(notices.len(), 2);
-    assert!(matches!(notices[0],(Severity::Warning,text,Some(detail)) if text.contains("possible cybersecurity") && text.contains("возможного риска") && detail.contains("Contact support")));
-    assert!(matches!(notices[1],(Severity::Error,text,_) if text.contains("possible cybersecurity")));
+    assert_eq!(notices.len(), 1);
+    assert!(matches!(notices[0],(Severity::Error,text,Some(detail)) if text.contains("Codex blocked") && text.contains("Запрос заблокирован") && detail.contains("Contact support") && detail.contains("HTTP 403") && detail.matches("flagged").count()==1));
+    assert!(state.transcript().live().any(|b| b.revision == 1 && matches!(b.body, Body::Cybersecurity { .. })));
     assert_eq!(rpc::cause(&json!({"message":"An image exceeded the maximum allowed size."}), false).as_deref(), Some("An image exceeded the maximum allowed size."));
     assert_eq!(rpc::cause(&json!({"message":"An image exceeded the maximum allowed size.", "codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":403}}}), false).as_deref(), Some("HTTP 403. An image exceeded the maximum allowed size."));
     assert!(rpc::cause(&json!({"message":"This request was flagged for possible cybersecurity risk.", "additionalDetails":"Contact support at https://help.openai.com/"}), false).is_some_and(|text| text.contains("https://help.openai.com/")));

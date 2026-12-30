@@ -13,7 +13,7 @@ pub(super) fn cyber_warning(text: &str) -> Option<&'static str> {
     if !has(&["cybersecurity", "cyber security", "cyber_security", "cyber risk", "cyber_risk", "cyberrisk"]) || !has(&["flagged", "risk", "restricted", "safety", "blocked", "policy"]) {
         return None;
     }
-    Some(phrase!("Codex flagged this request for a possible cybersecurity risk.", "Codex отметил запрос из-за возможного риска для кибербезопасности."))
+    Some(syntra_core::failure::CYBER_WARNING)
 }
 
 fn safe_word(word: &str) -> bool {
@@ -81,6 +81,23 @@ pub(super) fn safe_message(text: &str) -> Option<String> {
     Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+pub(super) fn cyber_details<'a>(messages: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
+    let mut details = Vec::new();
+    for message in messages.into_iter().flatten() {
+        let message = match message.trim() {
+            link @ ("https://help.openai.com" | "https://help.openai.com/" | "https://chatgpt.com/cyber") => link.to_owned(),
+            text => match safe_message(text) {
+                Some(message) => message,
+                None => continue,
+            },
+        };
+        if !details.contains(&message) {
+            details.push(message);
+        }
+    }
+    (!details.is_empty()).then(|| details.join("\n"))
+}
+
 pub(super) fn cause(error: &Value, redacted: bool) -> Option<Cow<'static, str>> {
     if redacted {
         return None;
@@ -88,17 +105,16 @@ pub(super) fn cause(error: &Value, redacted: bool) -> Option<Cow<'static, str>> 
     let info = error.get("codexErrorInfo").unwrap_or(&error["data"]["codexErrorInfo"]);
     let tag = info.as_str().or_else(|| info.as_object()?.keys().next().map(String::as_str));
     let messages = [error.as_str(), string(error, "message"), string(error, "additionalDetails"), string(&error["data"], "message"), string(error, "details"), string(error, "summary")];
-    if let Some(reason) = tag.into_iter().chain(messages.into_iter().flatten()).find_map(cyber_warning) {
-        if let Some(guidance) = messages.into_iter().flatten().filter_map(safe_message).find_map(|message| {
-            if cyber_warning(&message).is_none() {
-                return Some(message);
-            }
-            let (_, rest) = message.split_once(". ")?;
-            (cyber_warning(rest).is_none()).then(|| rest.to_string())
-        }) {
-            return Some(format!("{reason} {guidance}").into());
+    if tag.into_iter().chain(messages.into_iter().flatten()).any(|s| cyber_warning(s).is_some()) {
+        let mut reason = syntra_core::failure::CYBER_BLOCKED.to_owned();
+        if let Some(status @ 400..=599) = info.as_object().and_then(|object| object.values().next()).and_then(|v| v["httpStatusCode"].as_u64()) {
+            reason.push_str(&format!("\nHTTP {status}"));
         }
-        return Some(Cow::Borrowed(reason));
+        if let Some(detail) = cyber_details(messages) {
+            reason.push('\n');
+            reason.push_str(&detail);
+        }
+        return Some(reason.into());
     }
     let specific = [tag, string(error, "code"), string(error, "message"), string(error, "additionalDetails"), string(&error["data"], "code")]
         .into_iter()

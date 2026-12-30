@@ -35,6 +35,7 @@ pub(super) enum Action {
     Metrics(BlockId),
     Quota,
     Retry(BlockId),
+    EditPrompt(BlockId),
 }
 
 #[derive(Clone, PartialEq)]

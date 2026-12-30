@@ -14,8 +14,17 @@ fn unavailable(setup: Option<&ProviderSetup>) -> bool {
     matches!(setup, Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Incompatible { .. } | ProviderSetup::Foreign { .. }))
 }
 
+struct PendingEdit {
+    session: SessionId,
+    notice: BlockId,
+    prompt: BlockId,
+    draft_revision: u64,
+    started: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct State {
+    edit: Option<PendingEdit>,
     checking: Option<Check>,
     last: Option<(SessionId, BlockId, Instant)>,
 }
@@ -27,6 +36,62 @@ impl State {
 }
 
 impl App {
+    pub(super) fn loaded_prompt(&mut self, session: SessionId, range: &std::ops::Range<u32>) {
+        if !self.resend.edit.as_ref().is_some_and(|edit| edit.session == session && range.contains(&edit.prompt.0)) {
+            return;
+        }
+        let Some(edit) = self.resend.edit.take() else { return };
+        if edit.started.elapsed() < Duration::from_secs(10) && self.chats.get(&session).is_some_and(|c| c.editor.draft.revision == edit.draft_revision) {
+            self.restore_blocked_prompt(session, edit.notice, Some(edit.prompt));
+        }
+    }
+
+    pub(super) fn edit_blocked_prompt(&mut self, id: SessionId, notice: BlockId) {
+        self.resend.edit = None;
+        self.restore_blocked_prompt(id, notice, None);
+    }
+
+    fn restore_blocked_prompt(&mut self, id: SessionId, notice: BlockId, loaded: Option<BlockId>) {
+        if self.closing || self.current() != Some(id) {
+            return;
+        }
+        let Some(chat) = self.chats.get_mut(&id) else { return };
+        if chat.scope != Scope::Foreground || chat.meta.archived || chat.meta.provider != ProviderKind::Codex || chat.meta.history.issue.is_some() {
+            return;
+        }
+        if chat.pending.is_some() || chat.outbox.taking.is_some() || chat.attaching > 0 || !chat.editor.draft.text.is_empty() || !chat.editor.draft.attachments.is_empty() || !chat.editor.preedit.text.is_empty() {
+            self.error(if self.lang().0 { "Сначала освободите поле ввода. Черновик не изменён." } else { "Clear the composer first. Your draft is unchanged." });
+            return;
+        }
+        let Some(stream) = chat.current() else { return };
+        let Some(Body::Cybersecurity { severity: syntra_core::event::Severity::Error, prompt: Some(prompt), .. }) = stream.document.block(notice).map(|b| &b.body) else { return };
+        if *prompt >= notice || loaded.is_some_and(|expected| expected != *prompt) {
+            return;
+        }
+        if loaded.is_none() && stream.document.block(*prompt).is_none() {
+            self.resend.edit = Some(PendingEdit { session: id, notice, prompt: *prompt, draft_revision: chat.editor.draft.revision, started: Instant::now() });
+            self.effects.push(Effect::LoadBlocks { session: id, stream: Scope::Foreground, blocks: prompt.0..prompt.0 + 1 });
+            return;
+        }
+        let Some(Body::User { text, attachments, steering: false, .. }) = stream.document.block(*prompt).map(|b| &b.body) else {
+            self.error(if self.lang().0 { "Не удалось загрузить исходное сообщение." } else { "Could not load the original message." });
+            return;
+        };
+        if attachments.iter().any(|a| a.source.target != chat.meta.root.target) {
+            self.error(self.lang().t(L::WrongTarget));
+            return;
+        }
+        let (text, attachments) = (text.clone(), attachments.clone());
+        chat.editor.insert(&text, false);
+        if !attachments.is_empty() {
+            chat.editor.draft.attachments = attachments;
+            chat.editor.changed();
+        }
+        chat.vim_normal = false;
+        self.suggestions = None;
+        self.focus_field(Field::Composer(id));
+    }
+
     pub(super) fn repeat_prompt(&mut self, id: SessionId, block: BlockId, confirmed: Option<bool>) {
         let Some(chat) = self.chats.get(&id) else { return };
         if self.resend.checking.is_some() || self.closing || chat.scope != Scope::Foreground || chat.meta.archived || chat.pending.is_some() || chat.outbox.adding.is_some() || chat.outbox.taking.is_some() {

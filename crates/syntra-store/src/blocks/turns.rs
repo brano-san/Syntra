@@ -21,7 +21,7 @@ pub(crate) fn restore_failures(db: &Connection) -> Result<()> {
         let mut failure = FailureKind::Other;
         let mut blocks = notices.query((session, &stream, turn.first, turn.end))?;
         while let Some(block) = blocks.next()? {
-            if let Body::Notice { severity: Severity::Error, text, .. } = body(&block.get::<_, Vec<u8>>(0)?)? {
+            if let Body::Notice { severity: Severity::Error, text, .. } | Body::Cybersecurity { severity: Severity::Error, text, .. } = body(&block.get::<_, Vec<u8>>(0)?)? {
                 failure = FailureKind::classify(&text);
                 if !matches!(failure, FailureKind::Other | FailureKind::Provider) {
                     break;

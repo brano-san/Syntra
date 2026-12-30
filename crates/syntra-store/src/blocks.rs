@@ -539,7 +539,7 @@ fn inline(b: &Body, leaf: Leaf) -> Option<&str> {
             }
         }
         (Body::User { text, .. }, Leaf::Text) => Some(text),
-        (Body::Assistant { text, .. } | Body::Notice { text, .. }, Leaf::Text) => Some(text),
+        (Body::Assistant { text, .. } | Body::Notice { text, .. } | Body::Cybersecurity { text, .. }, Leaf::Text) => Some(text),
         (Body::Image { alt, .. }, Leaf::Text) => Some(alt),
         (Body::Plan { proposal: Some(text), .. }, Leaf::Text) => Some(text),
         _ => None,
