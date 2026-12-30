@@ -210,6 +210,7 @@ impl Batch {
 
 const LIVE_BLOCKS: usize = 16;
 const LIVE_BYTES: usize = 512 << 10;
+const UNFINISHED_STREAMS: usize = 64;
 
 #[derive(Debug, Default)]
 struct Stream {
@@ -909,10 +910,18 @@ impl SessionState {
                 _ => false,
             })
         };
+        let mut unfinished = Vec::new();
         for (id, stream) in &mut self.streams {
             if stream.turn.is_none() && stream.written <= through && !stream.transcript.is_dirty() && stream.transcript.live().next().is_some() && finished(id) {
-                stream.transcript.release();
+                stream.transcript.release(true);
+                if stream.transcript.live().next().is_some() {
+                    unfinished.push((stream.written, stream));
+                }
             }
+        }
+        unfinished.sort_unstable_by_key(|(written, _)| std::cmp::Reverse(*written));
+        for (_, stream) in unfinished.into_iter().skip(UNFINISHED_STREAMS) {
+            stream.transcript.release(false);
         }
     }
 }

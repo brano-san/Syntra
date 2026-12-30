@@ -293,18 +293,30 @@ fn finished_agent_history_is_released_after_saving_and_stays_readable() {
     out.emit(A, Scope::Foreground, AgentEvent::WorkerUpserted(agent(WorkerStatus::Running)));
     out.emit(A, scope(), AgentEvent::TurnStarted { turn: "t".into(), origin: TurnOrigin::Unknown });
     out.emit(A, scope(), AgentEvent::TextFinished { key: "text".into(), text: "agent result".into() });
+    out.emit(A, scope(), AgentEvent::TextDelta { key: "late".into(), text: "par".into() });
     out.emit(A, scope(), AgentEvent::TurnEnded { turn: "t".into(), outcome: TurnOutcome::Completed });
     out.emit(A, Scope::Foreground, AgentEvent::WorkerUpserted(agent(WorkerStatus::Completed)));
     e.route(connection, out);
     advance(&mut e, 8);
     advance(&mut e, 250);
     let held = |e: &Engine| e.sessions[&A].state.stream(&"agent".into()).unwrap().live().count();
+    assert_eq!(held(&e), 2);
+    let settle = |e: &mut Engine, from: usize| {
+        let pending: Vec<_> = log.store.lock().unwrap().iter().skip(from).filter(|(_, write)| matches!(write, Write::Commit(_))).map(|(ticket, _)| *ticket).collect();
+        for ticket in pending {
+            ack(e, ticket);
+        }
+        log.store.lock().unwrap().len()
+    };
+    let written = settle(&mut e, 0);
     assert_eq!(held(&e), 1);
+    let mut out = Outbox::default();
+    out.emit(A, scope(), AgentEvent::TextFinished { key: "late".into(), text: "partial and the rest".into() });
+    e.route(connection, out);
+    advance(&mut e, 8);
+    advance(&mut e, 250);
+    settle(&mut e, written);
     let batches: Vec<_> = log.store.lock().unwrap().iter().filter_map(|(_, write)| if let Write::Commit(batches) = write { Some(batches.clone()) } else { None }).flatten().collect();
-    let pending: Vec<_> = log.store.lock().unwrap().iter().filter(|(_, write)| matches!(write, Write::Commit(_))).map(|(ticket, _)| *ticket).collect();
-    for ticket in pending {
-        ack(&mut e, ticket);
-    }
     assert_eq!(held(&e), 0);
     let folder = std::env::temp_dir().join(NativeId::unique().as_str());
     std::fs::create_dir(&folder).unwrap();
@@ -314,8 +326,9 @@ fn finished_agent_history_is_released_after_saving_and_stays_readable() {
     store.create_project(syntra_core::records::Project { id: meta.project, name: "p".into(), workspaces, icon_revision: 0, has_icon: false, collapsed: false, archived: false, order: 1 }).unwrap().wait().unwrap();
     store.create_session(meta).unwrap().wait().unwrap();
     store.commit(batches, |_, _| ()).unwrap().wait().unwrap();
-    let saved = store.blocks(A, scope(), 0..1).unwrap().wait().unwrap();
+    let saved = store.blocks(A, scope(), 0..2).unwrap().wait().unwrap();
     assert!(matches!(&saved.blocks[0].body, Body::Assistant { text, .. } if text == "agent result"));
+    assert!(matches!(&saved.blocks[1].body, Body::Assistant { text, complete: true, .. } if text == "partial and the rest"));
     drop(store);
     std::fs::remove_dir_all(folder).unwrap();
 }

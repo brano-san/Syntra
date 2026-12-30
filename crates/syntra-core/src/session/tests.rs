@@ -828,3 +828,37 @@ fn every_failed_reply_is_visible_in_the_status() {
         assert!(s.has_changes() && s.answered(id));
     }
 }
+
+#[test]
+fn late_results_reach_released_worker_blocks_within_a_bounded_number_of_streams() {
+    let mut s = state();
+    let scoped = |s: &mut SessionState, id: &str, event| assert!(s.apply(event_on(LINK, Scope::Worker(id.into()), event)));
+    let names: Vec<String> = (0..100).map(|index| format!("agent-{index}")).collect();
+    let operation = Operation { kind: OperationKind::Command, invocation: None, title: "run".into(), input: None, cwd: None, paths: vec![], background: false };
+    for id in &names {
+        feed(&mut s, AgentEvent::WorkerUpserted(Worker { kind: WorkerKind::Agent, ..worker(id, WorkerStatus::Running) }));
+        scoped(&mut s, id, AgentEvent::TurnStarted { turn: "t".into(), origin: TurnOrigin::Unknown });
+        scoped(&mut s, id, AgentEvent::TextFinished { key: "first".into(), text: "done".into() });
+        scoped(&mut s, id, AgentEvent::OperationStarted { key: "op".into(), operation: operation.clone() });
+        scoped(&mut s, id, AgentEvent::TextDelta { key: "answer".into(), text: "par".into() });
+        scoped(&mut s, id, AgentEvent::TurnEnded { turn: "t".into(), outcome: TurnOutcome::Completed });
+        let saved = s.take_batch().unwrap().through;
+        s.release_saved(saved);
+    }
+    let live = |s: &SessionState, id: &str| s.stream(&id.into()).unwrap().live().map(|block| block.id.0).collect::<Vec<_>>();
+    assert_eq!(names.iter().filter(|id| !live(&s, id).is_empty()).count(), UNFINISHED_STREAMS);
+    assert_eq!((live(&s, "agent-0"), live(&s, "agent-99")), (vec![], vec![1, 2]));
+    scoped(&mut s, "agent-99", AgentEvent::OperationFinished { key: "op".into(), result: OperationResult { status: OperationStatus::Succeeded, ..OperationResult::running() } });
+    scoped(&mut s, "agent-99", AgentEvent::TextFinished { key: "answer".into(), text: "partial and the rest".into() });
+    let batch = s.take_batch().unwrap();
+    let texts: Vec<_> = batch
+        .changes
+        .iter()
+        .filter_map(|change| if let Change::Block { patch: Patch::Put { block, .. }, .. } = change { Some(block) } else { None })
+        .filter_map(|block| if let Body::Assistant { text, complete: true, .. } = &block.body { Some((block.id.0, text.as_str())) } else { None })
+        .collect();
+    assert_eq!(texts, [(2, "partial and the rest")]);
+    s.release_saved(batch.through);
+    assert!(live(&s, "agent-99").is_empty());
+    assert_eq!(s.stream(&"agent-99".into()).unwrap().len(), 3);
+}

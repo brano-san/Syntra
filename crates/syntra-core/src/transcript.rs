@@ -602,9 +602,11 @@ pub struct Transcript {
     dirty: BTreeMap<u32, Dirty>,
     spooled: usize,
     closed_through: u32,
+    cut: VecDeque<BlockId>,
 }
 
 const EARLY_LIMIT: usize = 64;
+const CUT_LIMIT: usize = 16;
 const SETTLED_KEY_LIMIT: usize = 4096;
 
 #[derive(Clone, Copy, Hash)]
@@ -677,17 +679,21 @@ impl Transcript {
         self.early.clear();
     }
 
-    pub fn release(&mut self) {
+    pub fn release(&mut self, unfinished: bool) {
         self.close();
         self.turn_plan = None;
-        self.evict(0, 0);
+        self.trim(0, 0, unfinished);
     }
 
     pub fn evict(&mut self, keep: usize, keep_bytes: usize) {
+        self.trim(keep, keep_bytes, false);
+    }
+
+    fn trim(&mut self, keep: usize, keep_bytes: usize, unfinished: bool) {
         let retained = self.activity.agent_group.and_then(|id| self.block(id)).filter(|b| keep > 1 && b.weight() <= keep_bytes / 2);
         let (mut blocks, mut bytes, mut gone) = (usize::from(retained.is_some()), retained.map_or(0, |b| b.weight()), Vec::new());
         for (id, block) in self.live.iter().rev() {
-            let correctable = *id >= self.closed_through && block.is_correctable();
+            let correctable = (unfinished || *id >= self.closed_through) && block.is_correctable() || unfinished && self.cut.contains(&block.id);
             if !block.is_settled() || correctable || self.turn_plan == Some(block.id) || retained.is_some_and(|b| b.id == block.id) || self.dirty.contains_key(id) {
                 continue;
             }
@@ -872,6 +878,7 @@ impl Transcript {
         let at = slot(Domain::Message, key);
         self.pending_text.remove(&at);
         if let Some(id) = self.known(Domain::Message, key) {
+            self.cut.retain(|cut| *cut != id);
             self.change(id, |body| match body {
                 Body::Assistant { text, complete, .. } if !*complete || text != full => {
                     *complete = true;
@@ -1184,7 +1191,13 @@ impl Transcript {
     pub fn settle(&mut self, foreground: OperationStatus, background: Option<OperationStatus>) {
         let open: Vec<BlockId> = self.live.values().filter(|block| !block.is_settled()).map(|block| block.id).collect();
         for id in open {
+            if self.block(id).is_some_and(|block| matches!(block.body, Body::Assistant { .. })) {
+                self.cut.push_back(id);
+            }
             self.change(id, |body| settle_body(body, foreground, background));
+        }
+        while self.cut.len() > CUT_LIMIT {
+            self.cut.pop_front();
         }
         self.pending_text.clear();
     }
