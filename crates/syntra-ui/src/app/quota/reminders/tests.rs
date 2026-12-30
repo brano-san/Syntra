@@ -115,7 +115,7 @@ fn removing_a_profile_deletes_its_reminders() {
     app.settings.logins.push(syntra_core::quota::SavedLogin { scope: key.scope.clone(), name: "Team".into(), preferred: false });
     app.edit_account(accounts::Edit::Confirm(key.scope.clone()));
     app.edit_account(accounts::Edit::Remove(key.scope.clone()));
-    assert_eq!(app.settings.hidden_logins, [key.scope.clone()]);
+    assert_eq!(app.settings.hidden_logins, std::slice::from_ref(&key.scope));
     assert!(app.resets.pending.is_empty());
     app.settings.hidden_logins.clear();
     app.attention.event(&Event::Focus(false));
