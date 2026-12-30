@@ -91,14 +91,21 @@ impl App {
         self.chats.values().filter(move |c| c.status.connection == Some(connection))
     }
 
-    fn process_row(&self, connection: ConnectionId, data: Resources) -> Item {
+    fn process_row(&self, provider: ProviderKind, connection: ConnectionId, data: Resources) -> Item {
         let l = self.lang();
         let (name, help) = match self.connected_chats(connection).next() {
             Some(chat) => {
                 let target = &chat.meta.root.target;
                 let title = chat.title(l);
                 let environment = l.target(target);
-                (if target.is_local() { title.to_string() } else { format!("{title} · {environment}") }, format!("{title}\n{environment}"))
+                if provider == ProviderKind::Codex {
+                    let name = shared(&environment, self.connected_chats(connection).count(), l);
+                    (name, environment)
+                } else if target.is_local() {
+                    (title.to_string(), format!("{title}\n{environment}"))
+                } else {
+                    (format!("{title} · {environment}"), format!("{title}\n{environment}"))
+                }
             }
             None if l.0 => ("Без чата".into(), "Проверка аккаунта, вопрос вне чата или чат, который ещё подключается".into()),
             None => ("No chat".into(), "Account check, side question or a chat that is still connecting".into()),
@@ -120,16 +127,13 @@ impl App {
         if let Some(usage) = usage {
             for &(provider, data) in &usage.agents {
                 let name = if provider == ProviderKind::Claude { "Claude Code" } else { provider.label() };
-                let processes = usage.processes.iter().filter(|p| p.0 == provider);
-                if provider == ProviderKind::Codex {
-                    let chats = processes.map(|&(_, connection, _)| self.connected_chats(connection).count()).sum();
-                    rows.push(entry(&shared(name, chats, self.lang()), data));
+                let processes: Vec<_> = usage.processes.iter().filter(|p| p.0 == provider).collect();
+                if let (ProviderKind::Codex, [(_, connection, _)]) = (provider, processes.as_slice()) {
+                    rows.push(entry(&shared(name, self.connected_chats(*connection).count(), self.lang()), data));
                     continue;
                 }
                 rows.push(entry(name, data));
-                for &(_, connection, data) in processes {
-                    rows.push(self.process_row(connection, data));
-                }
+                rows.extend(processes.into_iter().map(|&(provider, connection, data)| self.process_row(provider, connection, data)));
             }
         }
         if let Some(text) = status(usage, ru) {
