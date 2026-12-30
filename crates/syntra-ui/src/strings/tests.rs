@@ -96,8 +96,44 @@ fn repeated_catalogue_labels_share_one_translation() {
     }
 }
 
-fn sources() -> Vec<(String, String)> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+fn direct_pairs(source: &str) -> Vec<(&str, &str)> {
+    let quote = |text: &str, at: usize| text[..at].bytes().rev().take_while(|&byte| byte == b'\\').count() % 2 == 0;
+    source
+        .match_indices("\",")
+        .filter_map(|(end, _)| {
+            let start = source[..end].rmatch_indices('"').find(|&(at, _)| quote(source, at))?.0 + 1;
+            let rest = source[end + 2..].trim_start().strip_prefix('"')?;
+            let close = rest.match_indices('"').find(|&(at, _)| quote(rest, at))?.0;
+            let (en, ru) = (&source[start..end], &rest[..close]);
+            (en.contains(char::is_alphabetic) && !cyrillic(en) && cyrillic(ru)).then_some((en, ru))
+        })
+        .collect()
+}
+
+#[test]
+fn a_text_written_in_place_keeps_the_translation_used_elsewhere() {
+    assert_eq!(
+        direct_pairs(
+            r#"say("a \"b\"", "б"); ("c",
+        "д \"е\""), ["f", "g"], ["ж", "з"], say(x, "и")"#
+        ),
+        [(r#"a \"b\""#, "б"), ("c", r#"д \"е\""#)]
+    );
+    let known: std::collections::HashMap<_, _> = include_str!("varied.txt").lines().filter_map(|line| line.split_once(" = ")).map(|(en, all)| (en, all.split(" | ").collect::<Vec<_>>())).collect();
+    let files: Vec<_> = ["src", "../syntra/src"].into_iter().flat_map(sources).collect();
+    let mut found = std::collections::BTreeMap::<&str, std::collections::BTreeSet<&str>>::new();
+    let mut pairs = 0;
+    for (en, ru) in files.iter().flat_map(|(_, source)| direct_pairs(source)) {
+        pairs += 1;
+        found.entry(en).or_default().insert(ru);
+    }
+    assert!(pairs > 1000, "only {pairs} pairs were found");
+    let varied: Vec<_> = found.iter().filter(|(en, all)| all.len() > 1 && !known.get(*en).is_some_and(|known| all.iter().all(|ru| known.contains(ru)))).collect();
+    assert!(varied.is_empty(), "reuse one translation or list the difference in varied.txt: {varied:#?}");
+}
+
+fn sources(folder: &str) -> Vec<(String, String)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(folder);
     let mut folders = vec![root.clone()];
     let mut files = Vec::new();
     while let Some(folder) = folders.pop() {
@@ -117,14 +153,14 @@ fn sources() -> Vec<(String, String)> {
 
 #[test]
 fn fractions_shown_to_the_user_use_the_language_separator() {
-    const PENDING: [&str; 3] = ["app/composer/attachments.rs", "app/process_usage.rs", "app/suggestions/native.rs"];
+    const PENDING: [(&str, &str); 3] = [("app/composer/attachments.rs", "{:.1} {unit}"), ("app/process_usage.rs", "{:.1} {}"), ("app/suggestions/native.rs", "{percent:.1}%")];
     let mut violations = Vec::new();
-    for (file, source) in sources() {
+    for (file, source) in sources("src") {
         let lines: Vec<_> = source.lines().collect();
         for (index, line) in lines.iter().enumerate() {
             let fraction = line.contains("format!(") && (1..=3).any(|digits| line.contains(&format!(":.{digits}}}")));
             let localized = lines[index..].iter().take_while(|line| **line != "}").take(28).any(|line| line.contains(".replace('.', \",\")"));
-            if fraction && !localized && file != "strings.rs" && !PENDING.contains(&file.as_str()) {
+            if fraction && !localized && file != "strings.rs" && !PENDING.iter().any(|(pending, text)| file == *pending && line.contains(text)) {
                 violations.push(format!("{file}:{} {}", index + 1, line.trim()));
             }
         }
@@ -135,7 +171,7 @@ fn fractions_shown_to_the_user_use_the_language_separator() {
 #[test]
 fn direct_menu_label_alert_and_accessibility_literals_require_translation() {
     let mut violations = Vec::new();
-    for (file, source) in sources() {
+    for (file, source) in sources("src") {
         for (index, line) in source.lines().enumerate() {
             let direct = ["Item::new(", ".error(", ".announce("].into_iter().find_map(|prefix| line.split_once(prefix).map(|(_, rest)| rest));
             let label = line.split_once(".label(").and_then(|(_, rest)| rest.split_once(", Style::")).and_then(|(args, _)| args.rsplit_once(", ")).map(|(_, label)| label).filter(|text| text.ends_with('"'));
