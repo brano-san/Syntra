@@ -240,3 +240,33 @@ fn captures_from_a_separate_profile_name_that_profile() {
     drop(store);
     fs::remove_dir_all(&tmp).unwrap();
 }
+
+#[test]
+fn separate_profile_keeps_project_images_with_an_older_helper() {
+    let tmp = std::env::temp_dir().join(NativeId::unique().as_str());
+    fs::create_dir(&tmp).unwrap();
+    let store = Arc::new(Store::open(tmp.join("history.sqlite")).unwrap());
+    let (desk, _) = desktop(&store);
+    let (host, requests) = bounded(4);
+    let (outgoing, replies) = bounded(4);
+    let port = TestPort { host, replies, ..desk };
+    let root = TargetPath { target: Target::Local, path: tmp.to_str().unwrap().into() };
+    let bytes = original();
+    let stamp = syntra_host::proto::ImageStamp { id: [1, 2], size: bytes.len() as u64, modified_ns: 1 };
+    let refused = |kind| Err(HostError { kind, message: "no".into() });
+    for (second, readable) in [(Ok(Reply::ImageBytes { bytes: syntra_host::proto::Payload(bytes.clone()), stamp }), true), (refused(HostErrorKind::PermissionDenied), false), (refused(HostErrorKind::Unsupported), false)] {
+        outgoing.send(FromHost::Reply { id: RequestId(1), result: refused(HostErrorKind::Unsupported) }).unwrap();
+        outgoing.send(FromHost::Reply { id: RequestId(1), result: second }).unwrap();
+        let live = Live { provider: ProviderKind::Codex, session: Some("chat".into()), login: Some(42) };
+        let loaded = read_source(&port, &root, "image.png", Some(live), 7, &Cancellation::default());
+        match loaded {
+            Ok(loaded) => assert!(readable && loaded == bytes),
+            Err(error) => assert!(!readable && error.to_string().contains("Update the helper"), "{error}"),
+        }
+        let sent: Vec<_> = requests.try_iter().filter_map(|frame| if let ToHost::Request { request, .. } = frame { Some(request) } else { None }).collect();
+        assert!(matches!(&sent[..], [Request::ReadProfileImage { login: 42, .. }, Request::ReadImage { live: Some((ProviderKind::Codex, None)), .. }]), "{sent:?}");
+    }
+    drop(port);
+    drop(store);
+    fs::remove_dir_all(&tmp).unwrap();
+}

@@ -123,6 +123,8 @@ pub(super) fn read_stamped(port: &dyn WorkPort, root: &TargetPath, path: &str, l
     if !valid_path(&root.target, &root.path) || !valid_path(&root.target, path) || path.split(['/', '\\']).any(|s| s == "..") || path.len() > 32768 || at_ms <= 0 {
         return Err(Error::InvalidData);
     }
+    let mut live = live;
+    let mut outdated = None;
     let mut result = Vec::new();
     let mut expected = None;
     loop {
@@ -132,7 +134,17 @@ pub(super) fn read_stamped(port: &dyn WorkPort, root: &TargetPath, path: &str, l
             Some(Live { provider, session, login: Some(login) }) => Request::ReadProfileImage { root: root_path, path, live: (provider, session), login, at_ms, offset, expected },
             live => Request::ReadImage { root: root_path, path, live: live.map(|live| (live.provider, live.session)), at_ms, offset, expected },
         };
-        let Reply::ImageBytes { bytes, stamp } = port.request(&root.target, req, cancel)? else { return Err(Error::InvalidData) };
+        let reply = match port.request(&root.target, req, cancel) {
+            Err(Error::Host(error)) if error.kind == HostErrorKind::Unsupported && expected.is_none() => {
+                let Some(shared) = live.as_mut().filter(|live| live.login.is_some()) else { return Err(Error::Host(error)) };
+                *shared = Live { provider: shared.provider, session: None, login: None };
+                outdated = Some(error);
+                continue;
+            }
+            Err(Error::Host(error)) if error.kind == HostErrorKind::PermissionDenied => return Err(Error::Host(outdated.unwrap_or(error))),
+            reply => reply?,
+        };
+        let Reply::ImageBytes { bytes, stamp } = reply else { return Err(Error::InvalidData) };
         if stamp.size > limit.min(LIMIT) as u64 {
             return Err(Error::TooLarge);
         }
