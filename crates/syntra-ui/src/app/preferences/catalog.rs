@@ -90,6 +90,12 @@ impl App {
                 ),
                 Item::new(t(L::Phone), A::Open(Panel::Phone)).value(self.phone_label()).help(say("Read-only status on Android over a private network", "Только чтение статусов на Android по локальной сети")),
                 Item::new(Page::Shortcuts.label(l), A::Setting(Setting::Page(Page::Shortcuts))).value(say("Customize", "Настроить")).help(say("Change key bindings or restore the defaults", "Изменить сочетания или вернуть исходные")),
+                switch(
+                    say("Keep computer awake during turns", "Не давать компьютеру уснуть во время хода"),
+                    say("Prevent automatic sleep while an agent is working. Uses more battery.", "Пока агент работает, отключать автоматический переход в сон. Батарея будет разряжаться быстрее."),
+                    v.keep_awake,
+                    Setting::KeepAwake,
+                ),
             ],
             Page::Appearance => {
                 let mut rows = vec![

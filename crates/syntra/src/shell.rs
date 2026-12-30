@@ -440,6 +440,12 @@ impl Shell {
     }
 
     fn settle(&mut self, cx: &mut dyn WindowCx) {
+        #[cfg(windows)]
+        if self.loaded && !self.hidden && syntra_gfx::diagnostics::take_interrupted() {
+            let message = phrase!("Syntra closed unexpectedly last time. Check your recent messages and drafts.", "В прошлый раз Syntra завершилась неожиданно. Проверьте последние сообщения и черновики.");
+            self.app.update(Update::Failure { session: None, message: message.into() });
+            cx.request_frame();
+        }
         if let Some(window) = self.pending_window.take() {
             cx.restore_placement(window);
             cx.request_frame();

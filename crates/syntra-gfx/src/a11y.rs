@@ -46,6 +46,7 @@ pub struct Node {
     pub name: String,
     pub value: Option<String>,
     pub text_selection: Option<TextSelection>,
+    pub text_carets: Vec<(usize, Rect)>,
     pub help: Option<String>,
     pub show_help: bool,
     pub bounds: Rect,
@@ -62,7 +63,7 @@ impl Node {
     }
 
     pub fn new(id: u64, parent: Option<u64>, role: Role, name: impl Into<String>, bounds: Rect) -> Self {
-        Self { id, parent, role, name: name.into(), value: None, text_selection: None, help: None, show_help: false, bounds, focusable: false, enabled: true, selected: None, expanded: None, position: None }
+        Self { id, parent, role, name: name.into(), value: None, text_selection: None, text_carets: Vec::new(), help: None, show_help: false, bounds, focusable: false, enabled: true, selected: None, expanded: None, position: None }
     }
 }
 

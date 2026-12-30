@@ -48,7 +48,7 @@ use syntra_gfx::testing::TestText;
 use syntra_gfx::shell::Placement;
 use std::path::Path;
 #[derive(Default)]
-struct Window {
+pub(super) struct Window {
     placement: Option<Placement>,
     frames: usize,
     quit: usize,
@@ -174,7 +174,7 @@ fn quotas() -> QuotaCache {
 fn worker(id: &str, title: &str, kind: WorkerKind, parent: Option<&str>) -> Worker {
     Worker { id: id.into(), run: 1, kind, parent: parent.map(Into::into), operation: None, title: title.into(), role: None, status: WorkerStatus::Running, started_ms: None, ended_ms: None, summary: None, output_path: None, can_stop: true, can_message: false }
 }
-fn scene(index: usize) -> App {
+pub(super) fn scene(index: usize) -> App {
     let mut app = App::new(index != 0);
     let mut layout = Layout::new();
     let projects = vec![project(1, "Syntra"), project(2, "Atlas"), project(3, "Studio")];

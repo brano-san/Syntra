@@ -1,4 +1,5 @@
 use syntra_gfx::input::Event;
+mod ranges;
 
 use syntra_gfx::a11y::{Node, Role, Tree};
 use std::collections::{VecDeque, HashMap};
@@ -145,6 +146,14 @@ fn changes(old: &View, new: &View, mut notify: impl FnMut(u64, Change)) {
             notify(n.id, Change::Event(UIA_LiveRegionChangedEventId));
         }
         let Some(o) = prev else { continue };
+        if n.role == Role::Edit {
+            if o.value != n.value {
+                notify(n.id, Change::Event(UIA_Text_TextChangedEventId));
+            }
+            if o.text_selection != n.text_selection {
+                notify(n.id, Change::Event(UIA_Text_TextSelectionChangedEventId));
+            }
+        }
         if o.bounds != n.bounds && n.parent.is_some() {
             notify(n.id, Change::Bounds(o.bounds, n.bounds));
         }
@@ -184,7 +193,7 @@ fn changes(old: &View, new: &View, mut notify: impl FnMut(u64, Change)) {
     }
 }
 
-#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot, IInvokeProvider, IScrollItemProvider, ISelectionProvider, ISelectionItemProvider, IToggleProvider, IExpandCollapseProvider, IValueProvider)]
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot, IInvokeProvider, IScrollItemProvider, ISelectionProvider, ISelectionItemProvider, IToggleProvider, IExpandCollapseProvider, IValueProvider, ITextProvider)]
 struct Element {
     hub: Arc<Hub>,
     id: u64,
@@ -293,6 +302,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             id if id == UIA_InvokePatternId && Element::invokable(role) => me.to_interface::<IInvokeProvider>().cast(),
             id if id == UIA_SelectionPatternId && container(role) => me.to_interface::<ISelectionProvider>().cast(),
             id if id == UIA_ValuePatternId && role == Role::Edit => me.to_interface::<IValueProvider>().cast(),
+            id if id == UIA_TextPatternId && role == Role::Edit => me.to_interface::<ITextProvider>().cast(),
             id if id == UIA_SelectionItemPatternId && selectable(role) => me.to_interface::<ISelectionItemProvider>().cast(),
             id if id == UIA_TogglePatternId && role == Role::ToggleButton => me.to_interface::<IToggleProvider>().cast(),
             id if id == UIA_ExpandCollapsePatternId && level.is_some() => me.to_interface::<IExpandCollapseProvider>().cast(),

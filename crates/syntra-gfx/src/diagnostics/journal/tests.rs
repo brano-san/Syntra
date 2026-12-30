@@ -1,5 +1,23 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+
+#[cfg(windows)]
+#[test]
+fn previous_log_detects_an_interruption_but_skips_live_and_clean_runs() {
+    let dir = std::env::temp_dir().join(format!("syntra-previous-{}-{}", std::process::id(), now()));
+    assert!(!Journal::interrupted(&dir));
+    let mut log = Journal::open(&dir).unwrap();
+    log.window_failed(0x887A0005u32 as i32).unwrap();
+    assert!(fs::read_to_string(&log.path).unwrap().contains("window_failed hresult=0x887A0005"));
+    assert!(!Journal::interrupted(&dir));
+    drop(log);
+    assert!(Journal::interrupted(&dir));
+    let mut log = Journal::open(&dir).unwrap();
+    log.event("app.shutdown", false, 0, 0, 0, 0).unwrap();
+    drop(log);
+    assert!(!Journal::interrupted(&dir));
+    fs::remove_dir_all(dir).unwrap();
+}
 #[test]
 fn feedback_10_launches_rotation_concurrent_redaction_and_disk_failure() {
     let dir = std::env::temp_dir().join(format!("syntra-logs-{}-{}", std::process::id(), now()));

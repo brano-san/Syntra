@@ -145,14 +145,15 @@ impl App {
             k,
         );
         let suggestion = c.prompt_suggestion.as_ref().filter(|_| show_prompt).and_then(|s| s.text.as_deref());
-        if let Some(node) = self.surface.put(input, Action::Field(Field::Composer(id)), Role::Edit, l.t(L::Prompt)) {
-            c.editor.describe(node, 4096);
+        let field_index = self.surface.tree.nodes.len();
+        let field = self.surface.put(input, Action::Field(Field::Composer(id)), Role::Edit, l.t(L::Prompt)).map(|node| {
             if let Some(text) = suggestion {
                 node.help = Some(format!("{text} · {}", ui.say("Tab to insert · Esc to dismiss", "Tab — вставить · Esc — скрыть")));
             } else if live.is_some() {
                 node.help = Some(ui.say("Messages wait for the next turn", "Сообщения ждут следующего хода").into());
             }
-        }
+            field_index
+        });
         if chip > 0. || !c.editor.draft.attachments.is_empty() {
             let mut strip = attachments::Renderer { surface: &mut self.surface, thumbnails: &mut self.thumbnails, info: &self.image_info, effects: &mut self.effects };
             strip.draw(ui, &mut c.strip, &c.editor.draft, id, input, chip);
@@ -189,6 +190,9 @@ impl App {
         };
         if let Some(caret) = c.editor.draw_measured(ui, edit, focus, hint, measured.as_ref()) {
             *ime = Some(caret)
+        }
+        if let Some(index) = field {
+            c.editor.describe(&mut self.surface.tree.nodes[index], 4096);
         }
         if let Some(layout) = measured.filter(|layout| layout.heap_bytes() <= 32 * 1024) {
             self.surface.composer_layout = Some(layout);
@@ -492,7 +496,7 @@ impl App {
                 self.surface.feedback.thumb(ui, thumb);
             }
             for source in s.view.nodes() {
-                let mut node = Node { parent: source.parent.or(Some(doc_node)), name: self.surface.node_name(&source.name), value: source.value.clone(), help: source.help.clone(), ..*source };
+                let mut node = Node { parent: source.parent.or(Some(doc_node)), name: self.surface.node_name(&source.name), value: source.value.clone(), text_carets: source.text_carets.clone(), help: source.help.clone(), ..*source };
                 if viewport != doc {
                     node.bounds.x += shift;
                     node.bounds = overlap(node.bounds, viewport);

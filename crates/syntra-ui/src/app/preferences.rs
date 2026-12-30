@@ -239,6 +239,7 @@ pub(super) enum Setting {
     FooterStatus,
     FooterPet,
     ProcessUsage,
+    KeepAwake,
     Shimmer,
     CollapsePrompts,
     Recent,
@@ -519,6 +520,7 @@ impl App {
             Untracked => v.git_untracked = !v.git_untracked,
             Limits => v.show_limits = !v.show_limits,
             ProcessUsage => v.show_process_usage = !v.show_process_usage,
+            KeepAwake => v.keep_awake = !v.keep_awake,
             AutoRefresh => v.auto_refresh = !v.auto_refresh,
             Notes(offset) => {
                 state.notes = offset;

@@ -32,6 +32,22 @@ fn utf16(value: &str) -> Vec<u8> {
 }
 
 #[test]
+fn temporary_contention_is_retried_and_continuous_contention_expires() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut attempts = 0;
+    let result = retry_open(|| {
+        attempts += 1;
+        (start.elapsed() >= Duration::from_millis(50)).then_some(42)
+    });
+    assert_eq!(result, Some(42));
+    assert!(attempts > 1);
+    let start = Instant::now();
+    assert_eq!(retry_open(|| None::<()>), None);
+    assert!(start.elapsed() >= Duration::from_millis(150));
+}
+
+#[test]
 fn snapshot_decodes_all_formats_and_checks_limits() {
     let text = utf16("Привет 🙂\0ignored");
     let len = "Привет 🙂".len();

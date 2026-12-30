@@ -41,6 +41,7 @@ pub(crate) struct Editor {
     maximum: f32,
     reveal: bool,
     page: Option<usize>,
+    scroll_target: Option<(usize, bool)>,
 }
 fn floor(s: &str, at: usize) -> usize {
     if at >= s.len() {
@@ -60,6 +61,9 @@ impl Editor {
         let end = text.floor_char_boundary(limit.min(text.len()));
         node.value = Some(text[..end].into());
         node.text_selection = Some(syntra_gfx::a11y::TextSelection { anchor_byte: self.anchor.min(end), caret_byte: self.draft.cursor.min(end) });
+        if cfg!(windows) && self.preedit.text.is_empty() {
+            node.text_carets.extend(self.stops.iter().copied().filter(|(at, r)| *at <= end && r.y < self.viewport.bottom() && r.bottom() > self.viewport.y).take(4097));
+        }
     }
 
     pub fn from_draft(mut draft: Draft) -> Self {
@@ -292,6 +296,7 @@ impl Editor {
         true
     }
     pub fn scroll(&mut self, by: f32) {
+        self.scroll_target = None;
         if self.draft.text.len() > 32768 && (self.scroll + by < 0. || self.scroll + by > self.maximum) {
             let edge = if by < 0. { self.stops.first() } else { self.stops.last() };
             if let Some((at, _)) = edge {
@@ -300,6 +305,12 @@ impl Editor {
         }
         self.scroll = (self.scroll + by).clamp(0., self.maximum);
         self.reveal = false
+    }
+    pub fn scroll_to(&mut self, at: usize, top: bool) {
+        let at = floor(&self.draft.text, at);
+        self.page = Some(at);
+        self.reveal = false;
+        self.scroll_target = Some((at, top));
     }
     fn layout<B: TextBackend>(ui: &mut Ui<'_, B>, text: &str, spans: &[Span], width: f32, line: f32, spare: Option<TextLayout>) -> TextLayout {
         let mut layout = match spare {
@@ -335,6 +346,7 @@ impl Editor {
         let role = TextRole::Prose;
         let composing = focus && !self.preedit.text.is_empty();
         if self.reveal || composing {
+            self.scroll_target = None;
             self.page = None
         }
         let origin = self.page.unwrap_or(self.draft.cursor);
@@ -390,7 +402,10 @@ impl Editor {
         };
         let caret = p.caret(cursor, false);
         self.maximum = (p.height() - area.h).max(0.);
-        if let Some(at) = self.page {
+        if let Some((at, top)) = self.scroll_target.take() {
+            let point = p.caret(visible(at), false);
+            self.scroll = if top { point.y } else { point.bottom() - area.h };
+        } else if let Some(at) = self.page {
             if (self.scroll == 0. && base != 0) || (self.scroll >= self.maximum && end < full.len()) {
                 self.scroll = p.caret(visible(at), false).y - area.h * 0.5
             }

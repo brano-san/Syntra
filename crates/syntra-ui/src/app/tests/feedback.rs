@@ -1,4 +1,18 @@
 use super::*;
+
+#[test]
+fn paste_reports_a_failed_read_but_ignores_empty_and_stale_replies() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    for failed in [false, true] {
+        key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+        let content = ClipboardContent { failed, ..Default::default() };
+        a.event(Event::Clipboard { token: cx.token, content }, &mut cx);
+        assert_eq!(a.toast.take().map(|t| t.0), failed.then(|| a.lang().t(L::ClipboardRead).to_owned()));
+        a.event(Event::Clipboard { token: cx.token, content: ClipboardContent { failed: true, ..Default::default() } }, &mut cx);
+        assert!(a.toast.is_none());
+    }
+}
 use syntra_core::document::BlockMeta;
 use syntra_core::transcript::Block;
 

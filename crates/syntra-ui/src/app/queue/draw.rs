@@ -87,13 +87,13 @@ fn editor<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Cha
     let title = Rect::new(bounds.x + 9. * k, bounds.y, (end - bounds.x - 12. * k).max(0.), 30. * k);
     ui.label(title, label, Style::Caption, p.secondary);
     let field_rect = Rect::new(r.x + 9. * k, bounds.y + 31. * k, r.w - 18. * k, (bounds.h - 35. * k).max(1.));
+    if let Some(caret) = edit.editor.draw(ui, field_rect, focus, l.t(L::QueueEdit)) {
+        *ctx.ime = Some(caret);
+    }
     if let Some(node) = surface.put(field_rect, Action::Field(field), Role::Edit, l.t(L::QueueEdit)) {
         edit.editor.describe(node, 4096);
         node.show_help = true;
         node.help = Some(ui.say("Enter to save · Esc to cancel · Shift+Enter for a new line", "Enter — сохранить · Esc — отменить · Shift+Enter — новая строка").into());
-    }
-    if let Some(caret) = edit.editor.draw(ui, field_rect, focus, l.t(L::QueueEdit)) {
-        *ctx.ime = Some(caret);
     }
     q.area = Rect::default();
     bounds.y

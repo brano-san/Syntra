@@ -8,6 +8,7 @@ mod import;
 mod queue;
 mod side;
 mod phone;
+mod power;
 mod connections;
 mod files;
 mod routing;
@@ -397,10 +398,12 @@ impl Engine {
 
     fn run(mut self, mut ui: Receiver<Action>, mut host: Receiver<HostEvent>, mut store: Receiver<Ack>, mut closing: Receiver<(Instant, VecDeque<Effect>)>) -> ShutdownReport {
         let mut jobs = self.pool.results.clone();
+        let mut power = power::Inhibitor::default();
         let mut stopping = false;
         loop {
             self.clock();
             self.tick();
+            power.update(self.keep_awake(), self.settings.language.russian(self.russian_system));
             if metrics::enabled() {
                 metrics::observe([ui.len(), host.len(), store.len(), jobs.len()], &self.storage, &self.pool);
             }

@@ -108,6 +108,13 @@ fn result(out: io::Result<()>) {
     STATE.store(if out.is_ok() { 2 } else { 3 }, Ordering::Release)
 }
 pub(super) fn run(folder: PathBuf, rx: Receiver<Work>) {
+    #[cfg(windows)]
+    if journal::Journal::interrupted(&folder) {
+        INTERRUPTED.store(true, Ordering::Release);
+        if let Some(waker) = WAKER.get() {
+            waker.wake();
+        }
+    }
     let mut log = journal::Journal::open(&folder).ok();
     FAILED.store(log.is_none(), Ordering::Release);
     let mut ring = Ring::default();
@@ -132,6 +139,13 @@ pub(super) fn run(folder: PathBuf, rx: Receiver<Work>) {
             rx.recv().unwrap_or(Work::Quit)
         };
         match next {
+            #[cfg(windows)]
+            Work::WindowFailed(hresult) => {
+                if log.as_mut().is_some_and(|j| j.window_failed(hresult).is_err()) {
+                    log = None;
+                    FAILED.store(true, Ordering::Release);
+                }
+            }
             Work::Log(code, id, elapsed, threshold, size) => {
                 journal_event(&mut log, code, threshold > 0, id, elapsed, threshold, size);
                 continue;

@@ -144,25 +144,46 @@ pub(crate) struct Snapshot {
     image: Vec<u8>,
 }
 
+fn retry_open<T>(mut open: impl FnMut() -> Option<T>) -> Option<T> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_millis(160);
+    loop {
+        if let Some(guard) = open() {
+            return Some(guard);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
 impl Snapshot {
-    pub fn short_text(hwnd: HWND) -> Option<String> {
-        const LIMIT: usize = 64 * 1024;
-        let guard = Open::new(hwnd)?;
-        let mut bytes = Vec::new();
-        if !guard.copy(CF_UNICODETEXT.0 as u32, &mut bytes, LIMIT)? {
-            return None;
+    pub fn read(hwnd: HWND, deferred: impl FnOnce()) -> Option<ClipboardContent> {
+        let mut snapshot = Self::default();
+        {
+            let guard = retry_open(|| Open::new(hwnd))?;
+            let png = png_format();
+            // SAFETY: Only format availability is queried while holding the clipboard.
+            let mixed = png == 0 || [png, CF_HDROP.0 as u32, CF_DIB.0 as u32, CF_DIBV5.0 as u32].into_iter().any(|format| unsafe { IsClipboardFormatAvailable(format).is_ok() });
+            if mixed {
+                // SAFETY: The guard holds the clipboard open until the initial sequence is captured.
+                snapshot.sequence = Some(unsafe { GetClipboardSequenceNumber() });
+            } else {
+                snapshot.step(&guard)?;
+                if snapshot.text.len() <= 64 * 1024 {
+                    drop(guard);
+                    return Some(snapshot.convert());
+                }
+            }
         }
-        let png = png_format();
-        let other_formats = [png, CF_HDROP.0 as u32, CF_DIB.0 as u32, CF_DIBV5.0 as u32];
-        // SAFETY: The guard holds the clipboard open after any delayed rendering of the text.
-        if png == 0 || other_formats.into_iter().any(|format| unsafe { IsClipboardFormatAvailable(format).is_ok() }) {
-            return None;
-        }
-        decode_text(&bytes, TEXT_LIMIT).filter(|s| !s.is_empty())
+        deferred();
+        while !snapshot.step(&retry_open(|| Open::new(hwnd))?)? {}
+        Some(snapshot.convert())
     }
 
-    pub fn step(&mut self, hwnd: HWND) -> Option<bool> {
-        let guard = Open::new(hwnd)?;
+    fn step(&mut self, guard: &Open) -> Option<bool> {
         // SAFETY: The sequence is queried while holding the clipboard open.
         let sequence = unsafe { GetClipboardSequenceNumber() };
         if self.sequence.is_some_and(|s| s != sequence) {
@@ -199,7 +220,7 @@ impl Snapshot {
         let text = decode_text(&self.text, TEXT_LIMIT);
         let files = paths(&self.files).unwrap_or_default();
         let png = if matches!(self.part, Part::Png) { Some(self.image) } else { encode_dib(&self.image) };
-        ClipboardContent { text, files, png }
+        ClipboardContent { text, files, png, failed: false }
     }
 }
 
