@@ -568,13 +568,13 @@ fn continued(e: &mut Engine, log: &Log, conn: ConnectionId, sent: &mut usize) ->
 
 #[test]
 fn a_silent_provider_is_asked_again_and_its_late_answer_is_ignored() {
-    for provider in ProviderKind::ALL {
+    for (provider, answers_late) in ProviderKind::ALL.into_iter().flat_map(|provider| [(provider, true), (provider, false)]) {
         let (mut e, log, conn, mut sent) = live(provider);
         advance(&mut e, 100_000);
         let silent = exchange(&mut e, &log, conn, &mut sent, |_| None);
         assert_eq!(names(&silent), if provider == ProviderKind::Claude { vec!["get_usage"] } else { vec!["account/read", "account/rateLimits/read"] });
         advance(&mut e, 16_000);
-        for rpc in &silent {
+        for rpc in silent.iter().filter(|_| answers_late) {
             let late = success(rpc, healthy(rpc).unwrap());
             e.host_event(HostEvent::Line { connection: conn, bytes: late.to_string().into_bytes() });
         }
@@ -589,7 +589,7 @@ fn a_silent_provider_is_asked_again_and_its_late_answer_is_ignored() {
             }
         }
         assert_eq!(names(&asked), names(&silent));
-        assert!(continued(&mut e, &log, conn, &mut sent), "{provider:?}");
+        assert!(continued(&mut e, &log, conn, &mut sent), "{provider:?} {answers_late}");
     }
 }
 
