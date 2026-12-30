@@ -210,7 +210,8 @@ impl Runtime {
 
 enum GitPreparation {
     Initial,
-    Reading(u64),
+    Reading { job: u64, deadline: Instant },
+    WaitingForTurn,
     Done(Option<Arc<syntra_core::git::GitStats>>),
 }
 
@@ -539,6 +540,9 @@ impl Engine {
         self.idle();
         self.quotas();
         self.resume_due();
+        if self.settings.git_turns {
+            self.expire_turn_git();
+        }
         self.poll_git();
         self.poll_icons();
     }
@@ -677,6 +681,9 @@ impl Engine {
                     self.disable_usage();
                     self.pool.cancel_import(None);
                     self.stop_disabled();
+                }
+                if !self.settings.git_turns {
+                    self.expire_turn_git();
                 }
                 self.write(Write::Save(effect));
             }

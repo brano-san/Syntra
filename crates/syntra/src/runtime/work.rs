@@ -154,6 +154,7 @@ impl From<Update> for Output {
 
 pub(super) struct Pool {
     git: git::Monitor,
+    turn_heads: Sender<Job>,
     jobs: Sender<Job>,
     captures: Sender<capture::Capture>,
     capture_keys: HashMap<u64, (SessionId, NativeId)>,
@@ -174,7 +175,7 @@ impl Pool {
     }
 
     pub(super) fn depths(&self) -> [usize; 4] {
-        [self.jobs.len(), self.deferred.len(), self.pending.values().map(|(_, _, b)| b).sum(), self.deferred.iter().map(|(_, _, b)| b).sum()]
+        [self.jobs.len() + self.turn_heads.len(), self.deferred.len(), self.pending.values().map(|(_, _, b)| b).sum(), self.deferred.iter().map(|(_, _, b)| b).sum()]
     }
     pub fn new(port: Arc<dyn WorkPort>) -> std::io::Result<Self> {
         let (jobs, rx) = bounded::<Job>(64);
@@ -193,9 +194,7 @@ impl Pool {
                     },
                     recv(rx) -> job => {
                         let Ok(job) = job else { break };
-                        let id = job.id;
-                        let result = job.cancel.check().and_then(|_| job.execute(port.as_ref()));
-                        Completed { id, result }
+                        job.complete(port.as_ref())
                     },
                 };
                 if tx.send(completed).is_err() {
@@ -203,7 +202,30 @@ impl Pool {
                 }
             })?;
         }
-        Ok(Self { sender: tx, maintenance: HashMap::new(), utilities: HashMap::new(), git: git::Monitor::default(), jobs, captures, capture_keys: HashMap::new(), image_requests: VecDeque::new(), results, deferred: VecDeque::new(), pending: HashMap::new(), next: 0 })
+        let (turn_heads, heads) = bounded::<Job>(8);
+        let completed = tx.clone();
+        thread::Builder::new().name("git-head".into()).spawn(move || {
+            for job in heads {
+                if completed.send(job.complete(port.as_ref())).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self {
+            sender: tx,
+            maintenance: HashMap::new(),
+            utilities: HashMap::new(),
+            git: git::Monitor::default(),
+            turn_heads,
+            jobs,
+            captures,
+            capture_keys: HashMap::new(),
+            image_requests: VecDeque::new(),
+            results,
+            deferred: VecDeque::new(),
+            pending: HashMap::new(),
+            next: 0,
+        })
     }
 
     fn cancel(&self, key: Key) {
@@ -292,7 +314,8 @@ impl Pool {
             _ => None,
         };
         let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone(), revisions, check };
-        self.jobs.try_send(job).map_err(|_| Error::Busy)?;
+        let queue = if matches!(key, Key::TurnStart(..)) { &self.turn_heads } else { &self.jobs };
+        queue.try_send(job).map_err(|_| Error::Busy)?;
         if let Some(scope) = utility {
             self.utilities.insert(id, scope);
         }
@@ -692,9 +715,13 @@ impl Engine {
         }
         if let Key::TurnStart(id, connection) = key {
             let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(connection)) else { return };
-            let Some(pending) = s.pending.as_mut().filter(|p| matches!(p.git, GitPreparation::Reading(job_id) if job_id == job.id)) else { return };
+            let Some(pending) = s.pending.as_mut() else { return };
+            let GitPreparation::Reading { job: expected, deadline } = pending.git else { return };
+            if expected != job.id {
+                return;
+            }
             let base = match job.result.ok().and_then(|out| out.update) {
-                Some(Update::GitData { data: Ok(GitData::Files(stats)), .. }) => Some(Arc::from(stats)),
+                Some(Update::GitData { data: Ok(GitData::Files(stats)), .. }) if self.now < deadline && self.settings.git_turns => Some(Arc::from(stats)),
                 _ => None,
             };
             pending.git = GitPreparation::Done(base);
@@ -1083,6 +1110,12 @@ fn attachment(source: TargetPath) -> Attachment {
 }
 
 impl Job {
+    fn complete(self, port: &dyn WorkPort) -> Completed {
+        let id = self.id;
+        let result = self.cancel.check().and_then(|_| self.execute(port));
+        Completed { id, result }
+    }
+
     fn execute(self, port: &dyn WorkPort) -> Result<Output> {
         let c = &self.cancel;
         let effect = match self.effect {

@@ -80,9 +80,13 @@ impl Engine {
             if let Some(base) = fresh.as_ref().filter(|_| self.settings.git_turns) {
                 slot.state.remember_turn_git(base);
             }
-            if capture {
+            if capture && slot.state.status().turn.is_some() {
+                if let Some(pending) = slot.pending.as_mut().filter(|p| matches!(p.git, GitPreparation::Reading { .. })) {
+                    self.pool.cancel_turn_git(pending);
+                    pending.git = GitPreparation::WaitingForTurn;
+                }
                 slot.edit_preview = None;
-                if let Some(base) = fresh.or_else(|| self.pool.git_base(&slot.meta.root)) {
+                if let Some(base) = self.pool.git_base(&slot.meta.root) {
                     slot.state.capture_git(base);
                 }
             }
@@ -191,6 +195,7 @@ impl Engine {
         let Some(s) = self.sessions.get_mut(&id) else { return };
         let Some(conn) = s.connection() else { return };
         if let Some(pending) = s.pending.take() {
+            self.pool.cancel_turn_git(&pending);
             if let Some(p) = self.processes.get_mut(&conn) {
                 p.deferred.retain(|session| *session != id);
             }
@@ -230,13 +235,13 @@ impl Engine {
             }
             return;
         }
-        if let Some(pending) = s.pending.as_mut().filter(|p| self.settings.git_turns && p.submission.steer.is_none()) {
-            if matches!(pending.git, GitPreparation::Initial) {
+        if let Some(pending) = s.pending.as_mut().filter(|p| p.submission.steer.is_none()) {
+            if self.settings.git_turns && matches!(pending.git, GitPreparation::Initial) {
                 if let Some(job) = self.pool.prepare_turn_git(id, conn, &s.meta.root) {
-                    pending.git = GitPreparation::Reading(job);
+                    pending.git = GitPreparation::Reading { job, deadline: self.now + Duration::from_secs(1) };
                 }
             }
-            if matches!(pending.git, GitPreparation::Reading(_)) {
+            if matches!(pending.git, GitPreparation::Reading { .. }) || matches!(pending.git, GitPreparation::WaitingForTurn) && s.state.status().turn.is_some() {
                 return;
             }
         }

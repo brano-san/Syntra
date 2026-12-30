@@ -17,7 +17,7 @@ pub(super) struct Git<'a> {
 }
 
 impl<'a> Git<'a> {
-    pub(super) fn new(root: &Path, stop: &'a AtomicBool) -> Result<Self, HostError> {
+    fn command(root: &Path, stop: &'a AtomicBool, timeout: Duration) -> Result<Self, HostError> {
         let cwd = root.to_str().ok_or_else(|| HostError::new(HostErrorKind::Unsupported, "non-Unicode path"))?;
         let path = std::env::var_os("PATH").unwrap_or_default();
         let dirs = std::env::split_paths(&path).filter(|dir| dir.is_absolute());
@@ -47,7 +47,11 @@ impl<'a> Git<'a> {
         };
         launch.env.extend([("PATH", path.to_string_lossy().as_ref()), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("LC_ALL", "C")].map(|(key, value)| (key.into(), Some(value.into()))));
         let exe = resolve::prepare(&mut launch)?;
-        let mut git = Self { exe, launch, stop, deadline: Instant::now() + Duration::from_secs(10), filters: HashSet::new() };
+        Ok(Self { exe, launch, stop, deadline: Instant::now() + timeout, filters: HashSet::new() })
+    }
+
+    pub(super) fn new(root: &Path, stop: &'a AtomicBool) -> Result<Self, HostError> {
+        let mut git = Self::command(root, stop, Duration::from_secs(10))?;
         let (keys, truncated) = git.run(&["config", "--name-only", "--list", "-z"])?;
         for key in keys.split(|b| *b == 0).filter(|key| key.starts_with(b"filter.")) {
             let key = std::str::from_utf8(key).map_err(|_| HostError::new(HostErrorKind::Unsupported, "invalid Git filter"))?;
@@ -293,15 +297,13 @@ pub(super) fn since(root: &Path, oid: String, stop: &AtomicBool) -> Result<GitSt
     Ok(stats)
 }
 
-pub(super) fn read(root: &Path, include_untracked: bool, stop: &AtomicBool) -> Result<GitStats, HostError> {
-    status(root, include_untracked, true, stop)
-}
-
 pub(super) fn turn_start(root: &Path, stop: &AtomicBool) -> Result<GitStats, HostError> {
-    status(root, true, false, stop)
+    let git = Git::command(root, stop, Duration::from_secs(1))?;
+    let head = diff::head(&git)?;
+    Ok(GitStats { baseline: Some(head), worktree: git.launch.cwd, coverage: GitCoverage::IncompleteList, ..GitStats::default() })
 }
 
-fn status(root: &Path, include_untracked: bool, count_lines: bool, stop: &AtomicBool) -> Result<GitStats, HostError> {
+pub(super) fn read(root: &Path, include_untracked: bool, stop: &AtomicBool) -> Result<GitStats, HostError> {
     let git = Git::new(root, stop)?;
     let untracked = if include_untracked { "--untracked-files=all" } else { "--untracked-files=no" };
     let (data, cut) = git.run(&["status", "--porcelain=v2", "-z", "--branch", "--no-ahead-behind", "--find-renames", "--ignore-submodules=dirty", untracked])?;
@@ -361,10 +363,6 @@ fn status(root: &Path, include_untracked: bool, count_lines: bool, stop: &Atomic
         }
         let one_sided = (untracked || baseline.is_none()) && !code.ends_with('D');
         let index = add_file(&mut stats, &mut names, path, code);
-        if !count_lines {
-            incomplete_counts(&mut stats);
-            continue;
-        }
         if !git.filters.is_empty() && paths.len() < MAX_ENTRIES {
             paths.push(path);
         }
@@ -377,9 +375,6 @@ fn status(root: &Path, include_untracked: bool, count_lines: bool, stop: &Atomic
         } else if let Some(index) = index {
             tracked.insert(path, index);
         }
-    }
-    if !count_lines {
-        return Ok(stats);
     }
     let filtered = git.filtered(paths.iter().copied())?;
     let checked = (paths.len() == MAX_ENTRIES).then(|| paths.into_iter().collect::<HashSet<_>>());

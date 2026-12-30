@@ -154,6 +154,22 @@ fn diff_reports_metadata_and_unsupported_text_without_stale_selection_errors() {
 }
 
 #[test]
+fn turn_start_reads_head_without_listing_untracked_files() {
+    let temp = repo("git-head-only", &["tracked"]);
+    let root = &temp.0;
+    let probe = Probe::new();
+    let before = probe.files(root);
+    for i in 0..129 {
+        fs::write(root.join(format!("untracked-{i}")), "new\n").unwrap();
+    }
+    let GitData::Files(stats) = probe.read(root, GitQuery::TurnStart) else { panic!() };
+    assert_eq!(stats.baseline, before.baseline);
+    assert_eq!(stats.worktree, before.worktree);
+    assert!(stats.files.is_empty());
+    assert_eq!(stats.coverage, GitCoverage::IncompleteList);
+}
+
+#[test]
 fn read_only_diff_from_second_turn_excludes_the_first_commit() {
     let temp = repo("git-turns", &["first", "second", "third"]);
     let root = &temp.0;
@@ -163,12 +179,10 @@ fn read_only_diff_from_second_turn_excludes_the_first_commit() {
         let GitData::Files(stats) = probe.read(root, GitQuery::TurnStart) else { panic!() };
         assert_eq!(stats.changed, 0);
         assert_eq!(stats.baseline, probe.files(root).baseline);
-        starts.push(stats);
         fs::write(root.join(path), "replacement\n").unwrap();
         let GitData::Files(dirty) = probe.read(root, GitQuery::TurnStart) else { panic!() };
-        assert_eq!(dirty.changed, 1);
-        assert_eq!(dirty.coverage, GitCoverage::IncompleteCounts);
-        assert_eq!((dirty.additions, dirty.deletions), (0, 0));
+        assert_eq!(dirty, stats);
+        starts.push(stats);
         git(root, &["commit", "-am", path]);
     }
     fs::write(root.join("third"), "manual edit\n").unwrap();

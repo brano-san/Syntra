@@ -1,4 +1,165 @@
 use super::*;
+use syntra_core::git::{GitCoverage, GitData, GitQuery, GitStats};
+
+#[derive(Clone)]
+pub(super) struct GitReads {
+    requests: Sender<GitQuery>,
+    replies: Receiver<GitStats>,
+}
+
+impl GitReads {
+    pub(super) fn read(&self, query: GitQuery) -> Result<Reply> {
+        self.requests.send(query).map_err(|_| Error::Closed)?;
+        let stats = self.replies.recv_timeout(GRACE).map_err(|_| Error::Closed)?;
+        Ok(Reply::GitData(GitData::Files(Box::new(stats))))
+    }
+}
+
+fn hold_git(log: &Log) -> (Receiver<GitQuery>, Sender<GitStats>) {
+    let (requests, rx) = bounded(4);
+    let (tx, replies) = bounded(4);
+    *log.git_reads.lock().unwrap() = Some(GitReads { requests, replies });
+    (rx, tx)
+}
+
+fn submit_with_turn_git(e: &mut Engine, log: &Log) {
+    e.settings.git_turns = true;
+    e.effect(Effect::Submit(submit(A)));
+    ack(e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+}
+
+#[test]
+fn hung_turn_git_times_out_and_a_late_head_is_ignored() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    let (requests, replies) = hold_git(&log);
+    submit_with_turn_git(&mut e, &log);
+    assert_eq!(requests.recv_timeout(GRACE).unwrap(), GitQuery::TurnStart);
+    assert_eq!(e.git_deadline(), Some(e.now + Duration::from_secs(1)));
+    advance(&mut e, 999);
+    assert!(log.lines().is_empty());
+    advance(&mut e, 1);
+    assert_eq!(log.lines(), vec![(connection, b"send".to_vec())]);
+    replies.send(GitStats { baseline: Some("b".repeat(40)), ..Default::default() }).unwrap();
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert!(e.sessions[&A].turn_git.is_none());
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[test]
+fn turn_head_ready_after_the_deadline_cannot_win_the_timer_race() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    let (requests, replies) = hold_git(&log);
+    submit_with_turn_git(&mut e, &log);
+    assert_eq!(requests.recv_timeout(GRACE).unwrap(), GitQuery::TurnStart);
+    replies.send(GitStats { baseline: Some("c".repeat(40)), ..Default::default() }).unwrap();
+    let job = e.pool.results.recv_timeout(GRACE).unwrap();
+    e.now += Duration::from_secs(1);
+    e.completed(job);
+    e.tick();
+    assert!(e.sessions[&A].turn_git.is_none());
+    assert_eq!(log.lines(), vec![(connection, b"send".to_vec())]);
+}
+
+#[test]
+fn turn_git_bypasses_both_busy_shared_workers() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    let (requests, replies) = hold_git(&log);
+    for request in 1..=2 {
+        e.effect(Effect::ReadGit { request, root: e.sessions[&A].meta.root.clone(), query: GitQuery::Worktrees });
+        assert_eq!(requests.recv_timeout(GRACE).unwrap(), GitQuery::Worktrees);
+    }
+    submit_with_turn_git(&mut e, &log);
+    assert_eq!(requests.recv_timeout(Duration::from_secs(1)).unwrap(), GitQuery::TurnStart);
+    for _ in 0..3 {
+        replies.send(GitStats::default()).unwrap();
+    }
+    for _ in 0..3 {
+        e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    }
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[test]
+fn disabling_turn_git_releases_the_waiting_submission() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    let (requests, _replies) = hold_git(&log);
+    submit_with_turn_git(&mut e, &log);
+    assert_eq!(requests.recv_timeout(GRACE).unwrap(), GitQuery::TurnStart);
+    let mut settings = e.settings.clone();
+    settings.git_turns = false;
+    e.effect(Effect::SaveSettings(Box::new(settings)));
+    assert_eq!(log.lines(), vec![(connection, b"send".to_vec())]);
+}
+
+#[test]
+fn background_turn_and_notice_during_git_do_not_reject_the_submission() {
+    for background in [true, false] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, ProviderKind::Codex);
+        let (requests, replies) = hold_git(&log);
+        submit_with_turn_git(&mut e, &log);
+        assert_eq!(requests.recv_timeout(GRACE).unwrap(), GitQuery::TurnStart);
+        if background {
+            event(&mut e, A, AgentEvent::TurnStarted { turn: "worker".into(), origin: TurnOrigin::Worker { id: "worker".into() } });
+        } else {
+            event(&mut e, A, AgentEvent::Notice { severity: Severity::Error, text: "background error".into(), detail: None });
+        }
+        assert_ne!(sent(&e, A), Delivery::Rejected);
+        replies.send(GitStats { baseline: Some("b".repeat(40)), ..Default::default() }).unwrap();
+        e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+        if background {
+            assert!(log.lines().is_empty());
+            event(&mut e, A, AgentEvent::TurnEnded { turn: "worker".into(), outcome: TurnOutcome::Completed });
+            assert!(e.sessions[&A].turn_git.is_none());
+        }
+        assert_eq!(log.lines(), vec![(connection, b"send".to_vec())]);
+    }
+}
+
+#[test]
+fn repeated_start_of_closed_turn_cannot_strand_a_git_waiter() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    let (requests, _replies) = hold_git(&log);
+    let automatic = || AgentEvent::TurnStarted { turn: "old".into(), origin: TurnOrigin::Worker { id: "worker".into() } };
+    event(&mut e, A, automatic());
+    event(&mut e, A, AgentEvent::TurnEnded { turn: "old".into(), outcome: TurnOutcome::Completed });
+    submit_with_turn_git(&mut e, &log);
+    assert_eq!(requests.recv_timeout(GRACE).unwrap(), GitQuery::TurnStart);
+    event(&mut e, A, automatic());
+    assert!(e.sessions[&A].state.status().turn.is_none());
+    advance(&mut e, 1000);
+    assert_eq!(log.lines(), vec![(connection, b"send".to_vec())]);
+}
+
+#[test]
+fn queued_message_survives_an_automatic_turn_during_head_read() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    let (requests, replies) = hold_git(&log);
+    e.settings.git_turns = true;
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "first".into(), origin: TurnOrigin::User { message: "user".into() } });
+    queue::committed(&mut e, &log, A, "queued");
+    queue::committed(&mut e, &log, A, "later");
+    event(&mut e, A, AgentEvent::TurnEnded { turn: "first".into(), outcome: TurnOutcome::Completed });
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(requests.recv_timeout(GRACE).unwrap(), GitQuery::TurnStart);
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "automatic".into(), origin: TurnOrigin::Unknown });
+    advance(&mut e, 1000);
+    assert!(log.lines().is_empty());
+    event(&mut e, A, AgentEvent::TurnEnded { turn: "automatic".into(), outcome: TurnOutcome::Completed });
+    replies.send(GitStats { baseline: Some("b".repeat(40)), ..Default::default() }).unwrap();
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert_eq!(log.lines(), vec![(connection, b"send".to_vec())]);
+    let state = queue::view(&log, A);
+    assert_eq!(state.pause, None);
+    assert_eq!(state.items.len(), 1);
+    assert_eq!(state.items[0].message.as_str(), "later");
+}
 
 fn minute(streaming: bool) -> usize {
     let (mut e, log) = engine();
@@ -125,6 +286,37 @@ fn turn_boundaries_request_fresh_git_even_during_a_poll() {
 }
 
 #[test]
+fn turn_head_does_not_replace_the_polled_base_for_file_review() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    let root = e.sessions[&A].meta.root.clone();
+    e.effect(Effect::WatchGit { roots: vec![root], include_untracked: false });
+    advance(&mut e, 150);
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    let (requests, replies) = hold_git(&log);
+    submit_with_turn_git(&mut e, &log);
+    assert_eq!(requests.recv_timeout(GRACE).unwrap(), GitQuery::TurnStart);
+    replies.send(GitStats { worktree: "/".into(), baseline: Some("a".repeat(40)), changed: 129, untracked: 129, coverage: GitCoverage::IncompleteList, ..Default::default() }).unwrap();
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    let turn = NativeId::from("edit");
+    let path = "src/file.rs".to_owned();
+    event(&mut e, A, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message: "msg".into() } });
+    finish_edit(&mut e, &turn, &path);
+    let edit = e.sessions[&A].state.agent_edit(connection, &turn, &path).unwrap();
+    assert_eq!(edit.head, "a".repeat(40));
+    assert!(edit.dirty.is_empty());
+}
+
+fn finish_edit(e: &mut Engine, turn: &NativeId, path: &str) {
+    let operation = Operation { invocation: None, kind: OperationKind::Edit, title: "edit".into(), input: None, cwd: None, paths: vec![path.into()], background: false };
+    event(e, A, AgentEvent::OperationStarted { key: "key".into(), operation });
+    let change = FileChange { path: path.into(), moved_to: None, kind: ChangeKind::Modify, added: 1, removed: 1, diff: Some("@@ -1 +1 @@\n-a\n+b\n".into()) };
+    let result = OperationResult { status: OperationStatus::Succeeded, changes: vec![change], ..OperationResult::running() };
+    event(e, A, AgentEvent::OperationFinished { key: "key".into(), result });
+    event(e, A, AgentEvent::TurnEnded { turn: turn.clone(), outcome: TurnOutcome::Completed });
+}
+
+#[test]
 fn file_review_requires_the_exact_preview_and_consumes_it_once() {
     use syntra_core::git::{EditAction, EditDecision, EditVersion, GitStats};
     let (mut e, log) = engine();
@@ -134,12 +326,7 @@ fn file_review_requires_the_exact_preview_and_consumes_it_once() {
     let head = "a".repeat(40);
     event(&mut e, A, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::Unknown });
     e.sessions.get_mut(&A).unwrap().state.capture_git(Arc::new(GitStats { baseline: Some(head.clone()), worktree: "/root".into(), ..GitStats::default() }));
-    let operation = Operation { invocation: None, kind: OperationKind::Edit, title: "edit".into(), input: None, cwd: None, paths: vec![path.clone()], background: false };
-    event(&mut e, A, AgentEvent::OperationStarted { key: "key".into(), operation });
-    let change = FileChange { path: path.clone(), moved_to: None, kind: ChangeKind::Modify, added: 1, removed: 1, diff: Some("@@ -1 +1 @@\n-a\n+b\n".into()) };
-    let result = OperationResult { status: OperationStatus::Succeeded, changes: vec![change], ..OperationResult::running() };
-    event(&mut e, A, AgentEvent::OperationFinished { key: "key".into(), result });
-    event(&mut e, A, AgentEvent::TurnEnded { turn: turn.clone(), outcome: TurnOutcome::Completed });
+    finish_edit(&mut e, &turn, &path);
     let evidence = EditVersion { path: path.clone(), head, blob: "b".repeat(40), identity: [2, 1], modified_ns: 7 };
     let decide = |request, version| Effect::ReviewEdit { request, session: A, connection, turn: turn.clone(), path: path.clone(), action: EditAction::Decide(EditDecision::Reject, Box::new(version)) };
     e.effect(decide(1, evidence.clone()));

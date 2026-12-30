@@ -17,6 +17,14 @@ pub(super) struct Monitor {
 }
 
 impl Pool {
+    pub(in crate::runtime) fn cancel_turn_git(&self, pending: &Pending) {
+        if let GitPreparation::Reading { job, .. } = pending.git {
+            if let Some((_, cancel, _)) = self.pending.get(&job) {
+                cancel.cancel();
+            }
+        }
+    }
+
     pub(in crate::runtime) fn git_activity(&mut self, root: &TargetPath) {
         if self.git.roots.contains(root) {
             self.git.refresh.insert(root.clone());
@@ -78,12 +86,31 @@ impl Engine {
         }
     }
 
+    fn pending_heads(&self) -> impl Iterator<Item = (SessionId, Instant)> + '_ {
+        self.sessions.iter().filter_map(|(&id, session)| match session.pending.as_ref()?.git {
+            GitPreparation::Reading { deadline, .. } => Some((id, deadline)),
+            _ => None,
+        })
+    }
+
+    pub(in crate::runtime) fn expire_turn_git(&mut self) {
+        let due: Vec<_> = self.pending_heads().filter_map(|(id, deadline)| (!self.settings.git_turns || self.now >= deadline).then_some(id)).collect();
+        for id in due {
+            if let Some(pending) = self.sessions.get_mut(&id).and_then(|s| s.pending.as_mut()) {
+                self.pool.cancel_turn_git(pending);
+                pending.git = GitPreparation::Done(None);
+                self.dispatch(id);
+            }
+        }
+    }
+
     pub(in crate::runtime) fn git_deadline(&self) -> Option<Instant> {
         let git = &self.pool.git;
-        if git.active.is_some() {
-            return None;
+        let poll = if git.active.is_none() { git.due.values().copied().min() } else { None };
+        if !self.settings.git_turns {
+            return poll;
         }
-        git.due.values().min().copied()
+        self.pending_heads().map(|(_, deadline)| deadline).chain(poll).min()
     }
 
     pub(in crate::runtime) fn poll_git(&mut self) {

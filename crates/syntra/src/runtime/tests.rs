@@ -40,6 +40,7 @@ struct Log {
     pages: AtomicUsize,
     reads: AtomicUsize,
     git: AtomicUsize,
+    git_reads: Mutex<Option<git::GitReads>>,
     history_file: Mutex<Option<Result<Vec<u8>>>>,
     history_blocks: Mutex<Vec<Arc<Block>>>,
     history_growing: AtomicBool,
@@ -74,6 +75,10 @@ impl WorkPort for Log {
             return history::reply(request, self.history_file.lock().unwrap().as_ref(), self.history_growing.load(Ordering::Relaxed));
         }
         match request {
+            Request::ReadGit { query, .. } => {
+                let reads = self.git_reads.lock().unwrap().clone().ok_or(Error::Unsupported)?;
+                reads.read(query)
+            }
             Request::GitChanges { paths, .. } if target.is_local() => {
                 self.git.fetch_add(1, Ordering::Relaxed);
                 if paths.len() == 1 && paths[0].1.is_none() {
