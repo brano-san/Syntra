@@ -60,7 +60,6 @@ impl ClaudeAdapter {
 
     fn initialize(&mut self, data: &Value, out: &mut Outbox) {
         self.initialized = true;
-        self.remote_enabled = data["remote_control_auto_enable"] == true;
         self.remote_available = data["remote_control_available"] == true;
         self.account_tag = init_account_tag(data);
         let account = &data["account"];

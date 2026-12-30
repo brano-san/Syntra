@@ -22,7 +22,6 @@ pub struct SessionStatus {
     pub force_stop_available: bool,
     pub interrupt_rejections: u64,
     pub wakeup_ms: Option<i64>,
-    pub billing_confirmation: Option<NativeId>,
     pub last_outcome: Option<TurnOutcome>,
     pub failure: Option<FailureKind>,
     pub last_finished_turn: Option<NativeId>,
@@ -270,6 +269,7 @@ pub struct SessionState {
 #[derive(Debug, Default)]
 pub struct Resume {
     pub through: u64,
+    pub last_outcome: Option<TurnOutcome>,
     pub failure: Option<FailureKind>,
     pub next_block: u32,
     pub streams: Vec<(NativeId, u32)>,
@@ -283,7 +283,7 @@ impl SessionState {
             main: Stream::at(resume.next_block),
             streams: resume.streams.into_iter().map(|(worker, next)| (worker, Stream::at(next))).collect(),
             workers: resume.workers,
-            status: SessionStatus { failure: resume.failure, ..SessionStatus::default() },
+            status: SessionStatus { failure: resume.failure, last_outcome: resume.last_outcome, ..SessionStatus::default() },
             first_turn_block: 0,
             turn_start: 0,
             recorded_end: resume.next_block,
@@ -413,13 +413,6 @@ impl SessionState {
     pub fn offer_force_stop(&mut self, turn: &NativeId) {
         if self.status.turn.as_ref().is_some_and(|t| t.id == *turn && t.interrupting) && !self.status.force_stop_available {
             self.status.force_stop_available = true;
-            self.changed_status();
-        }
-    }
-
-    pub fn billing_confirmation(&mut self, message: Option<NativeId>) {
-        if self.status.billing_confirmation != message {
-            self.status.billing_confirmation = message;
             self.changed_status();
         }
     }
@@ -891,7 +884,6 @@ impl SessionState {
         self.status.connection = None;
         self.status.wakeup_ms = None;
         self.status.force_stop_available = false;
-        self.status.billing_confirmation = None;
         self.status.last_finished_turn = None;
         self.status.turn_files = None;
         self.edits = Edits::default();

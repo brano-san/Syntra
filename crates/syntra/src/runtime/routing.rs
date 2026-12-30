@@ -201,7 +201,6 @@ impl Engine {
         let Some(s) = self.sessions.get_mut(&id) else { return };
         let Some(conn) = s.connection() else { return };
         if let Some(pending) = s.pending.take() {
-            s.state.billing_confirmation(None);
             if let Some(p) = self.processes.get_mut(&conn) {
                 p.deferred.retain(|session| *session != id);
             }
@@ -218,18 +217,6 @@ impl Engine {
         }
     }
 
-    pub(super) fn api_billing(&mut self, id: SessionId, conn: ConnectionId, key: NativeId, allow: bool) {
-        let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn) && s.state.status().billing_confirmation.as_ref() == Some(&key) && s.pending.as_ref().is_some_and(|p| p.submission.message == key)) else { return };
-        s.state.billing_confirmation(None);
-        if allow {
-            s.billing_confirmed = true;
-            self.dispatch(id);
-        } else {
-            s.pending = None;
-            self.reject_with(id, Some(key), RejectReason::Busy, phrase!("API billing declined. Message not sent.", "Оплата по API отклонена. Сообщение не отправлено."));
-        }
-    }
-
     pub(super) fn dispatch(&mut self, id: SessionId) {
         if self.closing.is_some() {
             return;
@@ -241,10 +228,6 @@ impl Engine {
         }
         if let Some(reason) = self.processes.get(&conn).and_then(|p| p.account_error(s.meta.history.account)) {
             self.disconnect(id, reason, String::new());
-            return;
-        }
-        if !s.billing_confirmed && s.meta.provider == ProviderKind::Claude && s.state.status().ready.as_ref().is_some_and(|r| r.capabilities.api_key_billing) {
-            s.state.billing_confirmation(s.pending.as_ref().map(|p| p.submission.message.clone()));
             return;
         }
         if let Some(p) = self.processes.get_mut(&conn).filter(|p| p.writing.is_some()) {
@@ -446,8 +429,17 @@ impl Engine {
             }
             if routed.scope == Scope::Foreground {
                 match routed.event {
+                    AgentEvent::WakeupCancelled => {
+                        if self.wakeups {
+                            if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.meta.provider == ProviderKind::Claude) {
+                                s.wakeup_due = None;
+                                s.state.wakeup(None);
+                            }
+                        }
+                        continue;
+                    }
                     AgentEvent::WakeupScheduled { at_ms } => {
-                        if self.wakeups && at_ms > self.ms && at_ms <= self.ms.saturating_add(86_400_000) {
+                        if self.wakeups && at_ms > self.ms && at_ms <= self.ms.saturating_add(3_600_000) {
                             if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.meta.provider == ProviderKind::Claude) {
                                 s.wakeup_due = Some(self.now + Duration::from_millis((at_ms - self.ms) as u64));
                                 s.state.wakeup(Some(at_ms));
@@ -756,6 +748,7 @@ impl Engine {
             let tag = line.message.or_else(|| approval.map(|_| NativeId::unique()));
             p.writing = Some((line.session, tag.clone(), approval));
             if let Err(e) = self.ports.host.send(HostCommand::Write { connection: conn, bytes: line.bytes, urgent: line.urgent, tag }) {
+                p.writing = None;
                 self.stop(conn, DisconnectReason::ProcessExited, e.context(phrase!("Could not pass the request to the provider.", "Не удалось передать запрос провайдеру.")).to_string());
             }
             return;

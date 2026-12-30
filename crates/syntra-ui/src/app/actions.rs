@@ -1118,7 +1118,6 @@ impl App {
             A::SendShared(review) => self.run(A::Submit(review.session, None), r, cx),
             A::CancelWakeupWait(session, connection, at_ms) => self.effects.push(Effect::CancelWakeupWait { session, connection, at_ms }),
             A::ForceStop(session, connection, turn, members) => self.effects.push(Effect::ForceStop { session, connection, turn, members }),
-            A::ApiBilling(session, connection, message, allow) => self.effects.push(Effect::ApiBilling { session, connection, message, allow }),
             A::Stop(session, connection, turn) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::Interrupt { turn } })),
             A::StopGroup(session, connection, kind, confirmed) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::StopWorkers { kind, confirmed } })),
             A::Answer(session, id, option) => self.route(Effect::Agent(CommandEnvelope { session, connection: id.connection, command: AgentCommand::ResolveApproval { id, option, answers: Answers::default(), note: None } })),

@@ -177,6 +177,7 @@ pub enum AgentEvent {
     WakeupScheduled {
         at_ms: i64,
     },
+    WakeupCancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

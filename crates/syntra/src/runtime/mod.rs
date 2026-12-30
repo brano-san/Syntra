@@ -233,7 +233,6 @@ struct Session {
     wakeup_due: Option<Instant>,
     interrupt_deadline: Option<(NativeId, Instant)>,
     restarting: Option<(ConnectionId, Instant)>,
-    billing_confirmed: bool,
     last_review: u64,
     edit_preview: Option<(ConnectionId, NativeId, String, syntra_core::git::EditVersion)>,
     suggested_turn: Option<(ConnectionId, u32)>,
@@ -265,7 +264,6 @@ impl Session {
             wakeup_due: None,
             interrupt_deadline: None,
             restarting: None,
-            billing_confirmed: false,
             last_review: 0,
             edit_preview: None,
             suggested_turn: None,
@@ -301,6 +299,13 @@ impl Session {
     fn during(&self, turn: &NativeId) -> bool {
         self.state.status().turn.as_ref().is_some_and(|t| t.id == *turn)
     }
+}
+
+struct SessionSummary<'a> {
+    meta: &'a SessionMeta,
+    activity: syntra_core::session::Activity,
+    failure: Option<syntra_core::failure::FailureKind>,
+    last_outcome: Option<&'a TurnOutcome>,
 }
 
 struct Engine {
@@ -344,6 +349,18 @@ fn unix_ms() -> i64 {
 }
 
 impl Engine {
+    fn session_summaries(&self) -> impl Iterator<Item = SessionSummary<'_>> {
+        let open = self.sessions.values().map(|session| {
+            let status = session.state.status();
+            SessionSummary { meta: &session.meta, activity: status.activity_with(session.state.workers()), failure: status.failure, last_outcome: status.last_outcome.as_ref() }
+        });
+        let parked = self.parked.iter().filter_map(|id| {
+            let (meta, resume) = self.saved.get(id)?;
+            Some(SessionSummary { meta, activity: syntra_core::session::Activity::Quiet, failure: resume.failure, last_outcome: resume.last_outcome.as_ref() })
+        });
+        open.chain(parked)
+    }
+
     fn new(mut startup: Startup, ports: Ports, pool: work::Pool, wake: Arc<AtomicBool>) -> Self {
         let mut snapshot = startup.snapshot;
         let mut queues = HashMap::new();
@@ -359,7 +376,7 @@ impl Engine {
             .iter()
             .map(|s| {
                 let id = s.meta.id;
-                let resume = Resume { failure: snapshot.failures.get(&id).copied(), through: s.revision, next_block: s.blocks, workers: s.workers.clone(), streams: startup.streams.remove(&id).unwrap_or_default() };
+                let resume = Resume { failure: snapshot.failures.get(&id).copied(), last_outcome: None, through: s.revision, next_block: s.blocks, workers: s.workers.clone(), streams: startup.streams.remove(&id).unwrap_or_default() };
                 (id, (s.meta.clone(), resume))
             })
             .collect();
@@ -641,7 +658,6 @@ impl Engine {
                 }
             }
             Effect::ForceStop { session, connection, turn, members } => self.force_stop(session, connection, turn, members),
-            Effect::ApiBilling { session, connection, message, allow } => self.api_billing(session, connection, message, allow),
             Effect::RestartClaude { session, connection } => self.restart_claude(session, connection, None),
             Effect::Reconnect { session } => self.reconnect(session),
             Effect::Recover { session, restart } => self.recover(session, restart),

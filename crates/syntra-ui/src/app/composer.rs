@@ -40,19 +40,16 @@ impl App {
         let toolbar = footer::Footer::new(ui, self, c, project, column);
         let clearing = c.clearing.is_some();
         let wakeup = c.status.connection.zip(c.status.wakeup_ms);
-        let billing = c.status.connection.zip(c.status.billing_confirmation.clone());
-        let api = c.status.link == Link::Ready && c.status.ready.as_ref().is_some_and(|r| r.capabilities.api_key_billing);
+        let api = self.api_key_billing(&c.meta.quota_scope(), Some(c));
         let status = if clearing {
             l.t(if c.pending.is_some() { L::ClearQueued } else { L::ClearWaiting }).to_owned()
         } else if c.clear_failed {
             l.t(L::ClearRetry).to_owned()
-        } else if billing.is_some() {
-            ui.say("API key · Confirm usage charges to send", "API-ключ · Подтвердите оплату для отправки").to_owned()
         } else if let Some((_, at)) = wakeup {
             let clock = l.clock(at.saturating_add(self.utc_offset_ms), now_ms().saturating_add(self.utc_offset_ms));
             format!("{} {clock} · {}", ui.say("Wake at", "Пробуждение в"), ui.say("Stop waiting", "Отменить ожидание"))
         } else if api {
-            ui.say("API key · Usage billing", "API-ключ · Оплата по расходу").to_owned()
+            ui.say("API key, pay per use", "API-ключ, оплата по расходу").to_owned()
         } else {
             self.codex_status(c, l)
         };
@@ -323,8 +320,6 @@ impl App {
             }
             if clearing {
                 self.surface.put(row, Action::Disabled, Role::Status, &status);
-            } else if let Some((conn, key)) = billing {
-                self.surface.put(row, Action::Open(Panel::ApiBilling(id, conn, key)), Role::Button, &status);
             } else if let Some((conn, at)) = wakeup {
                 if let Some(node) = self.surface.put(row, Action::CancelWakeupWait(id, conn, at), Role::Button, &status) {
                     node.help = Some(ui.say("Resume the idle timeout. Claude may still wake up.", "Вернуть таймер простоя. Claude всё ещё может проснуться.").into());

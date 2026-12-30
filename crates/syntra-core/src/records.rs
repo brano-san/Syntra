@@ -47,7 +47,7 @@ pub struct SessionMeta {
 
 impl SessionMeta {
     pub fn bind_external(&mut self, external: NativeId) {
-        if self.external_id.is_none() && self.provider == ProviderKind::Claude && self.history.forked_from.is_none() && self.history.source.is_none() {
+        if self.external_id.is_none() && self.provider == ProviderKind::Claude && self.history.source.is_none() && (self.history.forked_from.is_none() || self.history.branch.as_ref().is_some_and(|point| !point.native)) {
             Arc::make_mut(&mut self.history).claude_unwritten = true;
         }
         self.external_id = Some(external);

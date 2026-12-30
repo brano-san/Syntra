@@ -2,10 +2,6 @@ use super::*;
 use super::paint::wrap_line;
 
 impl Action {
-    pub(super) fn cancels_confirmation(&self) -> bool {
-        matches!(self, Self::Dismiss | Self::ApiBilling(_, _, _, false))
-    }
-
     pub(super) fn same_confirmation(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Clear(a, _, ac, Some(at)), Self::Clear(b, _, bc, Some(bt))) => a == b && ac == bc && at == bt,
@@ -18,7 +14,7 @@ impl Popup {
     pub(super) fn retain_confirmation(&mut self, next: &[Item]) {
         if self.confirmation() {
             let previous = self.entries.get(self.selected);
-            self.selected = next.iter().position(|item| item.action != Action::Disabled && previous.is_some_and(|p| p.action.same_confirmation(&item.action))).or_else(|| next.iter().position(|item| item.action.cancels_confirmation())).unwrap_or_default();
+            self.selected = next.iter().position(|item| item.action != Action::Disabled && previous.is_some_and(|p| p.action.same_confirmation(&item.action))).or_else(|| next.iter().position(|item| item.action == Action::Dismiss)).unwrap_or_default();
         }
     }
 
@@ -33,7 +29,7 @@ impl Popup {
 
     pub(super) fn confirmation(&self) -> bool {
         self.entries.last().is_some_and(|entry| matches!(entry.action, Action::RunCodex(..) | Action::RunSeparateReview(..) | Action::RunRemote(_) | Action::CodexExtra(_, "voice", _)))
-            || matches!(self.kind, Panel::FullDefault | Panel::FullAccess(_) | Panel::ForceStop(..) | Panel::ApiBilling(..) | Panel::Clear(_) | Panel::Delete(_) | Panel::DeleteProject(_) | Panel::ConfirmedSlash(_))
+            || matches!(self.kind, Panel::FullDefault | Panel::FullAccess(_) | Panel::ForceStop(..) | Panel::Clear(_) | Panel::Delete(_) | Panel::DeleteProject(_) | Panel::ConfirmedSlash(_))
     }
 }
 
@@ -47,7 +43,6 @@ impl App {
             Panel::ConfirmedSlash(ref review) if review.provider.is_acp() => ui.say("Run agent command?", "Выполнить команду агента?"),
             Panel::ConfirmedSlash(_) => ui.say("Run Claude command?", "Выполнить команду Claude?"),
             Panel::ForceStop(..) => ui.say("Stop chat process?", "Остановить процесс чата?"),
-            Panel::ApiBilling(..) => ui.say("Use API billing?", "Разрешить оплату по API?"),
             Panel::Clear(_) => l.t(L::ClearChat),
             Panel::Delete(_) => ui.say("Delete chat", "Удалить чат"),
             Panel::DeleteProject(_) => l.t(L::RemoveProject),
@@ -127,8 +122,8 @@ impl App {
         let extra = alternate.map(|item| (Rect::new(left, y + footer - button, width, button), item, color));
         for (area, item, ink) in [(neutral, cancel, p.text), (primary, confirm, color)].into_iter().chain(extra) {
             let selected = pop.entries.get(pop.selected).is_some_and(|chosen| chosen.action == item.action);
-            let tone = if item.action.cancels_confirmation() { paint::ButtonTone::Secondary } else { paint::ButtonTone::Warning(ink) };
-            paint::dialog_button(ui, area, &item.name, tone, selected && (self.tabbed || danger && item.action.cancels_confirmation()));
+            let tone = if item.action == Action::Dismiss { paint::ButtonTone::Secondary } else { paint::ButtonTone::Warning(ink) };
+            paint::dialog_button(ui, area, &item.name, tone, selected && (self.tabbed || danger && item.action == Action::Dismiss));
             if let Some(node) = sf.put(area, item.action.clone(), Role::Button, &item.name) {
                 node.selected = Some(selected);
             }

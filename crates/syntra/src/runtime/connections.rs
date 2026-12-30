@@ -36,6 +36,12 @@ pub(super) struct Process {
     pub probe_authenticated: bool,
 }
 
+#[derive(Default)]
+struct PendingWrites {
+    queued: HashSet<(SessionId, NativeId)>,
+    in_flight: Option<SessionId>,
+}
+
 impl Process {
     pub(super) fn account_error(&self, expected: Option<u64>) -> Option<DisconnectReason> {
         if self.signed_out {
@@ -72,8 +78,13 @@ impl Process {
         self.reusable() && self.executable.is_some() && (self.initialized || self.scope.provider == ProviderKind::Codex)
     }
 
-    fn unwritten(&self) -> HashSet<(SessionId, NativeId)> {
-        self.normal.iter().chain(&self.urgent).filter_map(|line| Some((line.session?, line.message.clone()?))).collect()
+    fn pending_writes(&self) -> PendingWrites {
+        let queued = self.normal.iter().chain(&self.urgent).filter_map(|line| Some((line.session?, line.message.clone()?))).collect();
+        let in_flight = match &self.writing {
+            Some((session, Some(_), None)) => *session,
+            _ => None,
+        };
+        PendingWrites { queued, in_flight }
     }
 
     pub(super) fn next_write(&mut self) -> Option<Line> {
@@ -162,7 +173,7 @@ impl Engine {
 
     pub(super) fn save_resume(&mut self, id: SessionId) {
         if let Some(s) = self.sessions.remove(&id) {
-            let resume = Resume { failure: s.state.status().failure, through: s.published, next_block: s.state.transcript().len() as u32, workers: s.state.workers().clone(), streams: s.streams.into_iter().collect() };
+            let resume = Resume { failure: s.state.status().failure, last_outcome: s.state.status().last_outcome.clone(), through: s.published, next_block: s.state.transcript().len() as u32, workers: s.state.workers().clone(), streams: s.streams.into_iter().collect() };
             self.saved.insert(id, (s.meta, resume));
         }
     }
@@ -508,8 +519,8 @@ impl Engine {
 
     pub(super) fn provider_disconnected(&mut self, id: SessionId, reason: DisconnectReason, detail: String, resumable: bool) {
         let Some(conn) = self.sessions.get(&id).and_then(Session::connection) else { return };
-        let unwritten = self.processes.get(&conn).map(Process::unwritten).unwrap_or_default();
-        self.mark_lost(id, conn, reason, detail, resumable, &unwritten);
+        let writes = self.processes.get(&conn).map(Process::pending_writes).unwrap_or_default();
+        self.mark_lost(id, conn, reason, detail, resumable, &writes);
         self.detach_member(id, conn, reason);
     }
 
@@ -536,18 +547,21 @@ impl Engine {
         }
     }
 
-    fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool, unwritten: &HashSet<(SessionId, NativeId)>) {
+    fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool, writes: &PendingWrites) {
         self.continuation_lost(id, conn);
         self.abort_review(id);
         let reason = if self.closing.is_some() && reason == DisconnectReason::ProcessExited { DisconnectReason::Requested } else { self.history_lost(id, conn, reason) };
         let detail = self.local(&detail);
         let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
+        let uncertain_first_write = slot.meta.history.claude_unwritten && writes.in_flight == Some(id);
+        if uncertain_first_write {
+            Arc::make_mut(&mut slot.meta.history).claude_unwritten = false;
+        }
         slot.replacing = false;
         slot.wakeup_due = None;
         slot.interrupt_deadline = None;
-        slot.billing_confirmed = false;
         let validating = self.queues.get(&id).is_some_and(queue::Queue::validating);
-        let unsent = slot.pending.take().map(|p| p.submission.message).or_else(|| slot.waiting.take().filter(|key| unwritten.contains(&(id, key.clone()))));
+        let unsent = slot.pending.take().map(|p| p.submission.message).or_else(|| slot.waiting.take().filter(|key| writes.queued.contains(&(id, key.clone()))));
         slot.waiting = None;
         slot.permitted = None;
         if let Some(message) = unsent {
@@ -557,6 +571,9 @@ impl Engine {
             slot.open = reopen(&slot.meta, external);
         }
         slot.state.apply(SessionEvent { session: id, connection: conn, at_ms: self.ms, scope: Scope::Foreground, event: AgentEvent::Disconnected { reason, detail, resumable } });
+        if uncertain_first_write {
+            self.save_history(id);
+        }
         self.pause_queue(id, QueuePause::Connection);
         if validating && reason != DisconnectReason::Requested {
             self.failure(Some(id), phrase!("Message not sent. Syntra could not verify the project environment. Reconnect to the original environment.", "Сообщение не отправлено. Syntra не смогла проверить среду проекта. Подключитесь к исходной среде."));
@@ -583,10 +600,10 @@ impl Engine {
             let reason = if detail.is_empty() { self.local(phrase!("The agent did not open the session. Check the CLI and sign-in.", "Агент не открыл сессию. Проверьте CLI и авторизацию.")) } else { detail.clone() };
             self.emit(Update::Setup { login: process.scope.login, provider: process.scope.provider, target: process.scope.target.clone(), setup: ProviderSetup::Failed { reason } });
         }
-        let unwritten = process.unwritten();
+        let writes = process.pending_writes();
         for id in process.members {
             let resumable = self.sessions.get(&id).is_some_and(|s| s.meta.external_id.is_some());
-            self.mark_lost(id, conn, reason, detail.clone(), resumable, &unwritten);
+            self.mark_lost(id, conn, reason, detail.clone(), resumable, &writes);
         }
         self.forget_refresh(conn, &process.scope);
     }

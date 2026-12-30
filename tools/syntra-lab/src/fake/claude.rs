@@ -97,6 +97,9 @@ impl Claude {
 
     fn initialize(&self, request: &Value) -> io::Result<()> {
         let mut init = self.templates["init"].clone();
+        if std::env::current_exe()?.with_file_name(".syntra-lab-claude-api-billing").try_exists()? {
+            init["account"]["apiKeySource"] = json!("ANTHROPIC_API_KEY");
+        }
         init["current_permission_mode"] = json!(self.mode);
         init["remote_control_available"] = json!(true);
         init["remote_control_auto_enable"] = json!(false);

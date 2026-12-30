@@ -93,7 +93,6 @@ pub enum Effect {
     SandboxClaude { session: SessionId, connection: ConnectionId, enforce: bool },
     CancelWakeupWait { session: SessionId, connection: ConnectionId, at_ms: i64 },
     ForceStop { session: SessionId, connection: ConnectionId, turn: NativeId, members: Vec<SessionId> },
-    ApiBilling { session: SessionId, connection: ConnectionId, message: NativeId, allow: bool },
     RestartClaude { session: SessionId, connection: ConnectionId },
     SideAsk { codex: Option<NativeId>, session: SessionId, parent: ConnectionId, request: u64, prompt: Arc<str>, profile: syntra_core::quota::QuotaProfile },
     SideCancel { session: SessionId, request: u64 },

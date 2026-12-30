@@ -133,7 +133,7 @@ fn uuid(s: &str) -> bool {
     s.len() == 36 && s.bytes().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() })
 }
 
-fn timestamp(s: &str) -> Option<i64> {
+pub(crate) fn timestamp(s: &str) -> Option<i64> {
     let n = |start, end| s.get(start..end)?.parse::<i64>().ok();
     let (year, month, day, h, m, sec) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);

@@ -648,17 +648,9 @@ fn lifecycle_buttons_follow_connection_turn_and_billing_state() {
         chat.status.turn = None;
         chat.meta.provider = ProviderKind::Claude;
         chat.status.ready.as_mut().unwrap().capabilities.api_key_billing = true;
-        chat.status.billing_confirmation = Some("msg".into());
         frame(&mut a, width);
-        let panel = Panel::ApiBilling(id, conn, "msg".into());
-        button(&a, &Action::Open(panel.clone()));
-        a.show(panel, Rect::default());
-        frame(&mut a, width);
-        let popup = a.popup.take().unwrap();
-        assert!(popup.confirmation());
-        assert_eq!(popup.entries.last().unwrap().action, Action::ApiBilling(id, conn, "msg".into(), true));
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Status && n.name.contains("API-ключ, оплата по расходу")));
         let chat = a.chats.get_mut(&id).unwrap();
-        chat.status.billing_confirmation = None;
         chat.status.wakeup_ms = Some(900000);
         frame(&mut a, width);
         button(&a, &Action::CancelWakeupWait(id, conn, 900000));
@@ -688,4 +680,28 @@ fn reopening_failed_chat_refreshes_history_and_preserves_draft() {
     assert_eq!(chat.editor.draft.text.as_str(), "unsent draft");
     assert!(a.effects.iter().any(|e| matches!(e, Effect::LoadIndex { session, stream: Scope::Foreground } if *session == id)));
     assert!(!a.effects.iter().any(|e| matches!(e, Effect::Submit(_))));
+}
+
+#[test]
+fn review_api_key_is_visible_before_first_send_for_the_selected_profile() {
+    for width in [360., 1100.] {
+        let mut a = scene(0);
+        let id = a.current().unwrap();
+        let c = a.chats.get_mut(&id).unwrap();
+        c.meta.provider = ProviderKind::Claude;
+        c.meta.history = Default::default();
+        assert!(!c.started && c.status.ready.is_none());
+        let target = c.meta.root.target.clone();
+        let mut setup = model_setup("Sonnet");
+        let ProviderSetup::Ready { capabilities, .. } = &mut setup else { panic!() };
+        capabilities.api_key_billing = true;
+        a.setup.insert((ProviderKind::Claude, target.clone(), None), setup);
+        frame(&mut a, width);
+        let label = "API key, pay per use";
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Status && n.name.contains(label)));
+        assert!(a.account_rows(Some(id)).iter().any(|row| row.name.contains(label)));
+        a.setup.remove(&(ProviderKind::Claude, target, None));
+        frame(&mut a, width);
+        assert!(!a.surface.tree.nodes.iter().any(|n| n.name.contains(label)));
+    }
 }

@@ -45,30 +45,6 @@ fn first_spawn_failure_reuses_reserved_uuid_until_stdin_delivery() {
 }
 
 #[test]
-fn api_key_requires_confirmation_before_first_message_per_connection() {
-    for allow in [true, false] {
-        let (mut e, log) = engine();
-        let conn = start(&mut e, &log, A, ProviderKind::Claude);
-        let mut ready = e.sessions[&A].state.status().ready.clone().unwrap();
-        ready.capabilities.api_key_billing = true;
-        e.apply(A, Scope::Foreground, AgentEvent::Ready(ready));
-        e.submit(submit(A));
-        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
-        assert_eq!(e.sessions[&A].state.status().billing_confirmation, Some("msg".into()));
-        let confirm = |connection| Effect::ApiBilling { session: A, connection, message: "msg".into(), allow };
-        e.effect(confirm(ConnectionId::fresh()));
-        assert!(log.lines().is_empty());
-        e.effect(confirm(conn));
-        e.effect(confirm(conn));
-        assert_eq!(log.lines().len(), usize::from(allow));
-        assert!(e.sessions[&A].state.status().billing_confirmation.is_none());
-        if !allow {
-            assert_eq!(sent(&e, A), Delivery::Rejected);
-        }
-    }
-}
-
-#[test]
 fn stale_interrupt_with_live_codex_process_is_rejected_before_adapter() {
     let (mut e, log) = engine();
     let old = start(&mut e, &log, A, ProviderKind::Codex);
@@ -337,7 +313,7 @@ fn experimental_idle_cap_keeps_visible_drafts_and_busy_processes() {
 
 #[test]
 fn wakeup_keeps_claude_alive_until_due_or_manual_cancel() {
-    for cancel in [true, false] {
+    for cancel in ["local", "stop", "due"] {
         let (mut e, log) = engine();
         e.wakeups = true;
         let conn = start(&mut e, &log, A, ProviderKind::Claude);
@@ -348,16 +324,21 @@ fn wakeup_keeps_claude_alive_until_due_or_manual_cancel() {
         adapter.line(e.ms, br#"{"type":"control_response","response":{"request_id":"init","subtype":"success","response":{}}}"#, &mut out);
         e.processes.get_mut(&conn).unwrap().adapter = Box::new(adapter);
         let feed = |e: &mut Engine, bytes: &[u8]| e.host_event(HostEvent::Line { connection: conn, bytes: bytes.to_vec() });
-        feed(&mut e, br#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"w","name":"ScheduleWakeup","input":{"seconds":900}}]}}"#);
-        feed(&mut e, br#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w","content":"ok"}]}}"#);
-        feed(&mut e, br#"{"type":"result","subtype":"success"}"#);
+        feed(&mut e, br#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"w","name":"ScheduleWakeup","input":{"delaySeconds":900}}]}}"#);
         let due = e.ms + 900000;
+        let response = serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w","content":"ok"}]},"tool_use_result":{"scheduledFor":due}});
+        feed(&mut e, response.to_string().as_bytes());
+        feed(&mut e, br#"{"type":"result","subtype":"success"}"#);
         assert_eq!(e.sessions[&A].state.status().wakeup_ms, Some(due));
         e.tick();
         advance(&mut e, 660000);
         assert!(e.processes.contains_key(&conn));
-        if cancel {
+        if cancel == "local" {
             e.effect(Effect::CancelWakeupWait { session: A, connection: conn, at_ms: due });
+        } else if cancel == "stop" {
+            feed(&mut e, br#"{"type":"assistant","message":{"id":"m2","content":[{"type":"tool_use","id":"s","name":"ScheduleWakeup","input":{"stop":true}}]}}"#);
+            feed(&mut e, br#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"s","content":"ok"}]}}"#);
+            feed(&mut e, br#"{"type":"result","subtype":"success"}"#);
         } else {
             advance(&mut e, 240000);
             feed(&mut e, br#"{"type":"assistant","message":{"id":"later","content":[{"type":"text","text":"awake"}]}}"#);
@@ -372,4 +353,140 @@ fn wakeup_keeps_claude_alive_until_due_or_manual_cancel() {
         assert!(!e.processes.contains_key(&conn));
         assert!(log.lines().is_empty());
     }
+}
+
+#[test]
+fn review_local_branch_keeps_its_uuid_after_failed_spawn() {
+    use syntra_host::proto::{HostError, HostErrorKind};
+    let (mut e, log) = engine();
+    let mut branch = meta(A, ProviderKind::Claude);
+    let history = Arc::make_mut(&mut branch.history);
+    history.forked_from = Some("parent".into());
+    history.branch = Some(syntra_core::records::BranchPoint { parent: B, turn: "point".into(), through: 2, messages: 1, native: false });
+    e.open(branch, Open::New { wanted: NativeId::unique() });
+    let Open::New { wanted } = e.sessions[&A].open.clone() else { panic!() };
+    e.reconnect(A);
+    ready(&mut e);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { .. })));
+    let connection = e.sessions[&A].connection().unwrap();
+    e.host_event(HostEvent::SpawnFailed { connection, error: HostError { kind: HostErrorKind::NotFound, message: "missing".into() } });
+    e.reconnect(A);
+    let next = e.sessions[&A].connection().unwrap();
+    let launch = ClaudeAdapter::new(next, A, e.sessions[&A].spec()).launch();
+    assert!(launch.args.windows(2).any(|w| w == ["--session-id", wanted.as_str()]));
+    assert!(!launch.args.iter().any(|a| a == "--resume"));
+    assert!(e.sessions[&A].meta.history.issue.is_none());
+}
+
+#[test]
+fn review_lost_during_first_write_resumes_without_replay() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    e.submit(submit(A));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(e.processes[&conn].writing, Some((Some(A), Some("msg".into()), None)));
+    e.host_event(HostEvent::Lost { generation: e.hosts[&Target::Local].generation, reason: "lost".into() });
+    assert_eq!(sent(&e, A), Delivery::Unconfirmed);
+    assert_eq!(e.sessions[&A].open, Open::Resume("wanted-1".into()));
+    assert!(log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::History { meta, .. } if meta.id == A && !meta.history.claude_unwritten)));
+    e.release(A);
+    open(&mut e, A, ProviderKind::Claude);
+    e.reconnect(A);
+    assert_eq!(e.sessions[&A].open, Open::Resume("wanted-1".into()));
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[test]
+fn review_hidden_session_outcomes_survive_parking() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    turn(&mut e, A, "done");
+    event(&mut e, A, AgentEvent::TurnEnded { turn: "done".into(), outcome: TurnOutcome::Completed });
+    e.disconnect(A, DisconnectReason::Requested, String::new());
+    let conn = start(&mut e, &log, B, ProviderKind::Claude);
+    exit(&mut e, conn);
+    assert!(e.sessions[&B].state.status().failure.is_some());
+    assert_eq!(e.sessions[&A].state.status().last_outcome, Some(TurnOutcome::Completed));
+    e.publish(true);
+    e.commit();
+    let tickets = log.store.lock().unwrap().iter().map(|(ticket, _)| *ticket).collect::<Vec<_>>();
+    for ticket in tickets {
+        ack(&mut e, ticket);
+    }
+    e.park_hidden();
+    assert!(e.sessions.is_empty());
+    assert_eq!(e.session_summaries().count(), 2);
+    assert!(e.session_summaries().any(|s| s.meta.id == A && s.last_outcome == Some(&TurnOutcome::Completed)));
+    assert!(e.session_summaries().any(|s| s.meta.id == B && s.failure.is_some()));
+    e.unpark(A);
+    e.unpark(B);
+    assert_eq!(e.sessions[&A].state.status().last_outcome, Some(TurnOutcome::Completed));
+    assert!(e.sessions[&B].state.status().failure.is_some());
+}
+
+#[test]
+fn review_api_key_sends_once_after_durable_receipt_without_consent() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    let mut ready = e.sessions[&A].state.status().ready.clone().unwrap();
+    ready.capabilities.api_key_billing = true;
+    e.apply(A, Scope::Foreground, AgentEvent::Ready(ready));
+    e.effect(Effect::Submit(submit(A)));
+    assert!(log.lines().is_empty());
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(log.lines().len(), 1);
+    assert!(e.sessions[&A].pending.is_none());
+}
+
+#[test]
+fn review_reload_preserves_requested_claude_sandbox() {
+    use syntra_ui::effect::StoredSession;
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    e.sessions.get_mut(&A).unwrap().enforce_sandbox = true;
+    e.publish(true);
+    e.commit();
+    e.ack(Ack { ticket: log.ticket(|w| matches!(w, Write::Commit(_))), result: Err(Error::Busy) });
+    assert!(e.sessions[&A].failed);
+    let stored = StoredSession { meta: e.sessions[&A].meta.clone(), revision: 1, blocks: 0, workers: Default::default(), draft: Default::default(), view: Default::default() };
+    e.reconnect(A);
+    e.ack(Ack { ticket: log.ticket(|w| matches!(w, Write::Reload(A))), result: Ok(vec![Update::HistoryReloaded { stored: Box::new(stored), streams: Vec::new(), failure: None }]) });
+    let next = e.sessions[&A].connection().unwrap();
+    assert!(e.sessions[&A].enforce_sandbox);
+    assert!(log.host.lock().unwrap().iter().any(|cmd| matches!(cmd,HostCommand::Spawn{connection,launch,..} if *connection==next && launch.args.iter().any(|s|s.contains("allowUnsandboxedCommands")))));
+}
+
+#[test]
+fn reload_after_failed_first_write_marker_preserves_uncertain_delivery() {
+    use syntra_ui::effect::StoredSession;
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    let meta = e.sessions[&A].meta.clone();
+    assert!(meta.history.claude_unwritten);
+    e.submit(submit(A));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.sessions.get_mut(&A).unwrap().state.note(1, "pending");
+    e.publish(true);
+    e.commit();
+    e.ack(Ack { ticket: log.ticket(|w| matches!(w, Write::Commit(_))), result: Err(Error::Busy) });
+    let marker = log.ticket(|w| matches!(w, Write::History { meta, .. } if !meta.history.claude_unwritten));
+    e.ack(Ack { ticket: marker, result: Err(Error::Busy) });
+    e.reconnect(A);
+    let stored = StoredSession { meta, revision: 1, blocks: 1, workers: Default::default(), draft: Default::default(), view: Default::default() };
+    e.ack(Ack { ticket: log.ticket(|w| matches!(w, Write::Reload(A))), result: Ok(vec![Update::HistoryReloaded { stored: Box::new(stored), streams: Vec::new(), failure: None }]) });
+    assert_eq!(e.sessions[&A].open, Open::Resume("wanted-1".into()));
+    assert!(log.ticket(|w| matches!(w, Write::History { meta, .. } if !meta.history.claude_unwritten)) > marker);
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[test]
+fn wakeup_events_are_ignored_by_default() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    let at_ms = e.ms + 900000;
+    event(&mut e, A, AgentEvent::WakeupScheduled { at_ms });
+    assert!(e.sessions[&A].state.status().wakeup_ms.is_none());
+    e.tick();
+    advance(&mut e, 601000);
+    assert!(!e.processes.contains_key(&conn));
 }

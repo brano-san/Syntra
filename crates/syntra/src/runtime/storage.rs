@@ -787,15 +787,26 @@ impl Engine {
 
     fn restore_history(&mut self, mut stored: Box<syntra_ui::effect::StoredSession>, streams: Vec<(NativeId, u32)>, failure: Option<syntra_core::failure::FailureKind>, connect: bool) {
         let id = stored.meta.id;
-        self.sessions.remove(&id);
+        let previous = self.sessions.remove(&id);
+        let enforce_sandbox = previous.as_ref().is_some_and(|s| s.enforce_sandbox);
+        let resume_claude = stored.meta.history.claude_unwritten && previous.is_some_and(|s| s.bound && s.meta.provider == ProviderKind::Claude && s.meta.external_id == stored.meta.external_id && !s.meta.history.claude_unwritten);
+        if resume_claude {
+            Arc::make_mut(&mut stored.meta.history).claude_unwritten = false;
+        }
         self.storage.failed_sessions.remove(&id);
-        let resume = Resume { failure, through: stored.revision, next_block: stored.blocks, workers: stored.workers.clone(), streams };
+        let resume = Resume { failure, last_outcome: None, through: stored.revision, next_block: stored.blocks, workers: stored.workers.clone(), streams };
         self.saved.insert(id, (stored.meta.clone(), resume));
         self.open(stored.meta.clone(), Open::New { wanted: NativeId::unique() });
+        if let Some(slot) = self.sessions.get_mut(&id) {
+            slot.enforce_sandbox = enforce_sandbox;
+        }
         let mut queue = queue::Queue::restored(std::mem::take(&mut stored.draft.queued));
         queue.hold = stored.draft.queued_edit.as_ref().map(|d| d.message.clone());
         self.queues.insert(id, queue);
         self.emit(Update::HistoryReloaded { stored, streams: Vec::new(), failure });
+        if resume_claude {
+            self.save_history(id);
+        }
         self.show_queue(id);
         let mut i = 0;
         while i < self.storage.reads.len() {
