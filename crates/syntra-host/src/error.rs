@@ -118,8 +118,8 @@ impl fmt::Display for HostError {
                 phrase!("The host cannot start another task. Wait for active tasks to finish and check the connection.", "Исполнитель не может запустить ещё одну задачу. Дождитесь окончания текущих задач и проверьте подключение.")
             }
             "incompatible host protocol"
-            | "Profile images require host protocol 9"
-            | "Review targets require host protocol 9"
+            | "Profile images require host protocol 10"
+            | "Review targets require host protocol 10"
             | "File review requires host protocol 5"
             | "Git inspection requires host protocol 4"
             | "Commands require host protocol 3"
