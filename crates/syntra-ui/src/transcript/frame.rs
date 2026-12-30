@@ -264,7 +264,9 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     return;
                 }
                 let h = self.ui.px(26.).min(bounds.h);
-                let rect = Rect::new(0., (self.area.y - y).clamp(0., bounds.h - h), bounds.w.min(self.ui.px(220.)), h);
+                let top = (self.area.y - y).max(0.);
+                let top = if view.failed_blocks.contains(&(id.0 + 1)) { top } else { top.min(bounds.h - h) };
+                let rect = Rect::new(0., top, bounds.w.min(self.ui.px(220.)), h);
                 let label = self.ui.say("Retry loading", "Повторить загрузку");
                 b.scene.items.push(Item { rect, draw: Draw::Button(label.into(), p.text), action: Some(Action::RetryLoad(id)), clip: None });
             } else {

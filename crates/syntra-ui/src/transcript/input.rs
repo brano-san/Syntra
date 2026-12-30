@@ -20,6 +20,14 @@ impl Interactions {
             + self.pan.capacity() * size_of::<(Region, (f32, f32))>()
             + self.outputs.capacity() * size_of::<((BlockId, Leaf), OutputPosition)>()
             + self.pages.capacity() * size_of::<((BlockId, Leaf), OpenPage)>()
+            + self
+                .pages
+                .values()
+                .map(|page| match &page.source {
+                    PageSource::Error(error) => error.capacity(),
+                    _ => 0,
+                })
+                .sum::<usize>()
             + self.code_options.capacity() * size_of::<(Region, code::OptionKind)>()
             + self.folded_files.capacity() * size_of::<(BlockId, Leaf)>()
     }

@@ -110,8 +110,33 @@ enum Container {
     Item(usize),
 }
 
+fn expand_indent<'a>(line: &'a str, expanded: &'a mut String) -> &'a str {
+    let mut from = 0;
+    expanded.clear();
+    for (i, b) in line.bytes().enumerate() {
+        match b {
+            b'\t' => {
+                expanded.push_str(&line[from..i]);
+                expanded.push_str(&"    "[expanded.len() % 4..]);
+                from = i + 1;
+            }
+            b' ' | b'>' | b'-' | b'+' | b'*' | b'0'..=b'9' | b'.' | b')' => {}
+            _ => break,
+        }
+    }
+    if from == 0 {
+        return line;
+    }
+    expanded.push_str(&line[from..]);
+    expanded
+}
+
 fn list_marker(line: &str) -> Option<usize> {
     let n = if line.starts_with(['-', '+', '*']) {
+        let marker = line.as_bytes()[0];
+        if marker != b'+' && line.bytes().all(|b| b == marker || b == b' ') && line.bytes().filter(|&b| b == marker).take(3).count() == 3 {
+            return None;
+        }
         1
     } else {
         let digits = line.bytes().take(10).take_while(u8::is_ascii_digit).count();
@@ -210,6 +235,7 @@ impl Fences {
         let end = text[previous..].rfind('\n').map_or(self.scanned, |last| previous + last + 1);
         let mut start = self.scanned;
         self.scanned = end;
+        let mut expanded = String::new();
         while start < end {
             if let Some((marker, _)) = self.open.filter(|_| self.containers.is_empty()) {
                 let Some(i) = memchr::memchr(marker, &text.as_bytes()[start..end]) else { break };
@@ -220,7 +246,8 @@ impl Fences {
             let at = start;
             let Some(length) = memchr::memchr(b'\n', &text.as_bytes()[start..end]) else { break };
             start += length + 1;
-            let body = self.body(strip_newline(&text[at..start]), at);
+            let line = expand_indent(strip_newline(&text[at..start]), &mut expanded);
+            let body = self.body(line, at);
             if let Some((marker, width)) = self.open {
                 if closes_fence(body, marker, width) {
                     self.finish(at, start);
@@ -243,7 +270,8 @@ impl Fences {
         }
         if let Some((marker, width)) = self.open {
             let rest = &text[end..];
-            let (depth, tail) = self.continuation_body(&rest[..rest.floor_char_boundary(4096.min(rest.len()))]);
+            let line = expand_indent(&rest[..rest.floor_char_boundary(4096.min(rest.len()))], &mut expanded);
+            let (depth, tail) = self.continuation_body(line);
             let outside = depth < self.containers.len();
             let closed = rest.len() <= 4096 && closes_fence(tail, marker, width);
             if let Some(range) = self.ranges.last_mut() {

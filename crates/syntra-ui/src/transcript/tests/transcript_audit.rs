@@ -323,6 +323,12 @@ fn fences_follow_markdown_containers_and_indentation() {
         ("tilde", "~~~sh\n```\nx\n~~~"),
         ("four", "````md\n```rust\nx\n```\n````"),
         ("list-indented", "1. a\n\n   ```sh\n   x\n   ```"),
+        ("tabbed list", "1. a\n\n\t```sh\n\tx\n\t```"),
+        ("tabbed body", "1. Edit:\n   ```make\n\tgcc x\n   ```"),
+        ("mixed indentation", "- ```go\n \tx\n\t```"),
+        ("nested lists with tabs", "- a\n  - ```go\n\tx\n\t```"),
+        ("star rule", "* * *\n\n  ```sh\nx\n  ```"),
+        ("dash rule", "- - -\n\n   ```sh\nx\n   ```"),
         ("deep list", "- a\n  - b\n\n    ```sh\n    x\n    ```"),
         ("bullet same line", "- ```sh\n  x\n  ```"),
         ("number same line", "1. ```sh\n   x\n   ```"),
@@ -378,11 +384,17 @@ fn implicit_fence_end_keeps_the_last_code_line() {
 #[test]
 fn markdown_after_list_fence_renders_on_later_pages() {
     let body = "Paragraph with **bold** and `code_x` here.\n\n".repeat(1700);
-    let src = format!("Intro\n\n1. ```bash\n   npm ci\n   ```\n\n{body}");
-    let mut t = Test::new(vec![prose(0, &src)]);
-    t.view.document_anchor(Scroll::Reading { at: pos(BlockId(0), Leaf::Text, 40000), offset: 0. });
-    t.frame();
-    assert!(t.view.interact.texts.iter().any(|h| h.laid.rich.text.contains("Paragraph with bold and code_x here.")));
+    let mut raw = Vec::new();
+    for head in ["1. ```bash\n   npm ci\n   ```", "1. Edit:\n   ```make\n\tgcc x\n   ```", "* * *\n\n  ```sh\nx\n  ```", "- - -\n\n   ```sh\nx\n   ```"] {
+        let src = format!("Intro\n\n{head}\n\n{body}");
+        let mut t = Test::new(vec![prose(0, &src)]);
+        t.view.document_anchor(Scroll::Reading { at: pos(BlockId(0), Leaf::Text, 40000), offset: 0. });
+        t.frame();
+        if !t.view.interact.texts.iter().any(|h| h.laid.rich.text.contains("Paragraph with bold and code_x here.")) {
+            raw.push(head);
+        }
+    }
+    assert!(raw.is_empty(), "{raw:?}");
 }
 
 #[test]
@@ -423,7 +435,7 @@ fn new_file_resets_incomplete_diff_hunk() {
 
 #[test]
 fn open_operation_pages_survive_sibling_changes() {
-    for field in [OperationField::Diff, OperationField::Input, OperationField::Error] {
+    for field in [OperationField::Input, OperationField::Diff, OperationField::Error] {
         let mut g = group(1);
         let r = Arc::make_mut(&mut g.operations[0]);
         r.operation.input = None;
@@ -445,6 +457,12 @@ fn open_operation_pages_survive_sibling_changes() {
         let page = LeafPage { block: BlockId(0), leaf, revision: 1, from: 0, text: "+old page".into(), total: 70000 };
         t.frame_with_leaves(std::slice::from_ref(&page));
         assert!(t.view.interact.texts.iter().any(|h| h.laid.rich.text == "+old page"));
+        let applied = t.doc.apply(Patch::Output { block: BlockId(0), index: 0, operation: "0".into(), generation: 0, at: 0, text: "one line\n".into() });
+        assert!(matches!(applied, Applied::Output { .. }));
+        t.view.sync(applied, &t.doc);
+        t.frame_with_leaves(std::slice::from_ref(&page));
+        assert!(t.view.interact.pages.contains_key(&(BlockId(0), leaf)), "{field:?}");
+        assert!(t.view.interact.texts.iter().any(|h| h.laid.rich.text == "+old page"));
         put_work(&mut t, |g| g.operations.push(group(3).operations.pop().unwrap()));
         t.out.clear();
         t.frame_with_leaves(&[page]);
@@ -453,11 +471,38 @@ fn open_operation_pages_survive_sibling_changes() {
         assert!(matches!(t.out.as_slice(), [Effect::LoadLeaf { from: 0, .. }]));
         put_work(&mut t, |g| {
             let r = Arc::make_mut(&mut g.operations[0]);
-            r.result.changes.clear();
-            r.operation.input = None;
-            r.result.error = None;
+            match field {
+                OperationField::Input => r.operation.input = Some("b".repeat(65536).into()),
+                OperationField::Diff => r.result.changes[0].diff = Some("b".repeat(65536).into()),
+                OperationField::Error => r.result.error = Some("b".repeat(65536)),
+                _ => unreachable!(),
+            }
         });
         assert!(t.view.interact.pages.is_empty());
+    }
+}
+
+#[test]
+fn retry_button_spans_the_visible_failed_range() {
+    let mut t = Test::new((0..60).map(|i| prose(i, "body\n\nbody\n\nbody")).collect());
+    t.doc.shed(0, 0..0);
+    t.view.reveal(BlockId(20));
+    t.frame();
+    t.view.blocks_failed(0..60);
+    t.frame();
+    t.event(Event::Wheel { x: 300., y: 200., dx: 0., dy: -7., precise: true, mods: Mods::NONE });
+    t.frame();
+    let mut buttons = t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::RetryLoad(_)));
+    let rect = buttons.next().unwrap().rect;
+    assert!(buttons.next().is_none());
+    assert_eq!(rect.y, t.area.y);
+    assert_eq!(rect.h, 26.);
+    let mut canvas = Canvas::new(t.area.w as u32, t.area.h as u32);
+    canvas.render(&mut t.gfx);
+    let pixels = canvas.rgba.as_chunks::<4>().0;
+    let x = (rect.right() - 10.) as usize;
+    for row in 1..25 {
+        assert_ne!(pixels[row * canvas.width as usize + x], t.gfx.dl.clear.0.to_le_bytes());
     }
 }
 
@@ -507,9 +552,21 @@ fn inline_formulas_can_end_in_operators() {
 }
 
 #[test]
+fn initials_and_methods_require_explicit_file_context() {
+    let linked = |src: &str| Markdown::parse(src).parts[0].rich.runs.iter().any(|r| r.style.link.is_some());
+    let words = ["U.S.", "P.S.", "J.R.", "array.map", "items.sum", "values.map", "totals.sum", "a.map", "x.sum", "console.log", "Array.prototype.map"];
+    let false_links: Vec<_> = words.into_iter().filter(|word| linked(&format!("see {word} now"))).collect();
+    assert!(false_links.is_empty(), "{false_links:?}");
+    for name in ["U.S", "P.S", "J.R", "array.map", "items.sum", "a.map", "x.sum", "console.log"] {
+        assert!(linked(&format!("src/{name}")), "{name}");
+        assert!(linked(&format!("`{name}`")), "{name}");
+    }
+}
+
+#[test]
 fn numeric_paths_and_common_filenames_are_links() {
     let linked = |src: &str| Markdown::parse(src).parts[0].rich.runs.iter().any(|r| r.style.link.is_some());
-    let words = "Cargo.toml package.json main.py app.tsx a.jsx a.mjs a.cjs a.vue a.svelte a.go a.mod go.sum a.java a.kt a.swift a.rb a.php a.c a.h a.cpp a.hpp a.cc a.cs a.html a.htm a.css a.scss a.less a.sql a.sh a.bash a.zsh a.fish a.ps1 a.psm1 a.bat a.cmd a.xml a.yml a.yaml a.cfg a.properties a.gradle a.sln a.csproj a.ipynb a.proto a.graphql a.tf a.lua a.zig a.dart a.scala a.ex a.exs a.erl a.hs a.r a.jl a.pl a.m a.mm a.docx a.xlsx a.pptx a.rst a.tex a.patch a.diff a.db a.sqlite a.wasm a.so a.dylib a.bin a.mp4 a.mp3 a.wav a.woff2 a.ttf a.tar a.tgz a.7z a.msi a.deb a.rpm a.jsonl a.json5 a.map a.snap a.lnk a.iml a.mdx a.markdown a.cmake CMakeLists.txt a.plist a.service a.pem a.crt a.asm a.s a.glsl a.wgsl a.hlsl a.out a.dockerignore docs/2024.md logs/1.log src/1.rs evidence/12.png C:\\x\\1.log ./1.md /a/1.md docs/a.md";
+    let words = "Cargo.toml package.json main.py app.tsx a.jsx a.mjs a.cjs a.vue a.svelte a.go a.mod go.sum a.java a.kt a.swift a.rb a.php a.c a.h a.cpp a.hpp a.cc a.cs a.html a.htm a.css a.scss a.less a.sql a.sh a.bash a.zsh a.fish a.ps1 a.psm1 a.bat a.cmd a.xml a.yml a.yaml a.cfg a.properties a.gradle a.sln a.csproj a.ipynb a.proto a.graphql a.tf a.lua a.zig a.dart a.scala a.ex a.exs a.erl a.hs a.r a.jl a.pl a.m a.mm a.docx a.xlsx a.pptx a.rst a.tex a.patch a.diff a.db a.sqlite a.wasm a.so a.dylib a.bin a.mp4 a.mp3 a.wav a.woff2 a.ttf a.tar a.tgz a.7z a.msi a.deb a.rpm a.jsonl a.json5 app.js.map a.snap a.lnk a.iml a.mdx a.markdown a.cmake CMakeLists.txt a.plist a.service a.pem a.crt a.asm a.s a.glsl a.wgsl a.hlsl a.out a.dockerignore docs/2024.md logs/1.log src/1.rs evidence/12.png C:\\x\\1.log ./1.md /a/1.md docs/a.md";
     for w in words.split_ascii_whitespace() {
         assert!(linked(&format!("see {w} now")), "{w}");
     }

@@ -141,13 +141,22 @@ impl Rich {
 }
 
 fn prose_file(file: &str, ext: &str) -> bool {
-    if ["node.js", "next.js", "vue.js", "nuxt.js", "react.js", "express.js"].iter().any(|name| file.eq_ignore_ascii_case(name)) {
+    if ["node.js", "next.js", "vue.js", "nuxt.js", "react.js", "express.js", "console.log"].iter().any(|name| file.eq_ignore_ascii_case(name)) {
+        return false;
+    }
+    if matches!(file.as_bytes(), [b'A'..=b'Z', b'.', b'A'..=b'Z']) {
         return false;
     }
     let ext = ext.to_ascii_lowercase();
+    if ext == "sum" {
+        return file.eq_ignore_ascii_case("go.sum");
+    }
+    if ext == "map" {
+        return file.rsplit('.').nth(1).is_some_and(|source| matches!(source.to_ascii_lowercase().as_str(), "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "css"));
+    }
     syntax::language(&ext).is_some()
         || matches!(ext.as_str(), "java" | "kt" | "kts" | "swift" | "rb" | "php" | "lua" | "zig" | "dart" | "scala" | "ex" | "exs" | "erl" | "hs" | "r" | "jl" | "pl" | "asm" | "s" | "wgsl")
-        || matches!(ext.as_str(), "bat" | "cmd" | "proto" | "graphql" | "tf" | "gradle" | "sln" | "mod" | "sum" | "cmake" | "map" | "snap" | "iml" | "dockerignore")
+        || matches!(ext.as_str(), "bat" | "cmd" | "proto" | "graphql" | "tf" | "gradle" | "sln" | "mod" | "cmake" | "snap" | "iml" | "dockerignore")
         || matches!(ext.as_str(), "txt" | "csv" | "tsv" | "log" | "ini" | "conf" | "cfg" | "properties" | "env" | "service" | "pem" | "crt" | "db" | "sqlite" | "sqlite3" | "rst" | "tex" | "pdf" | "docx" | "xlsx" | "pptx")
         || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico" | "mp4" | "mp3" | "wav" | "woff2" | "ttf" | "zip" | "gz" | "tar" | "tgz" | "7z" | "msi" | "deb" | "rpm" | "exe" | "dll" | "lnk" | "so" | "dylib" | "bin" | "wasm" | "out")
 }

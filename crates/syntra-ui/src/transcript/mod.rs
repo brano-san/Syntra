@@ -210,7 +210,9 @@ type Region = (BlockId, Leaf, usize);
 
 enum PageSource {
     Output(u32),
-    Record(std::sync::Weak<syntra_core::transcript::OperationRecord>),
+    Input(Arc<str>),
+    Diff(Arc<str>),
+    Error(String),
 }
 
 struct OpenPage {
@@ -227,19 +229,26 @@ fn output_generation(block: &Block, leaf: Leaf) -> Option<u32> {
 
 impl OpenPage {
     fn new(block: &Block, leaf: Leaf, from: u64) -> Option<Self> {
-        let (Body::Work(group), Leaf::Operation { index, field, .. }) = (&block.body, leaf) else { return None };
+        let (Body::Work(group), Leaf::Operation { index, field, part }) = (&block.body, leaf) else { return None };
         let record = group.operations.get(index as usize)?;
-        let source = if field == OperationField::Output { PageSource::Output(record.output.generation) } else { PageSource::Record(Arc::downgrade(record)) };
+        let source = match field {
+            OperationField::Output => PageSource::Output(record.output.generation),
+            OperationField::Input => PageSource::Input(record.operation.input.clone()?),
+            OperationField::Diff => PageSource::Diff(record.result.changes.get(part as usize)?.diff.clone()?),
+            OperationField::Error => PageSource::Error(record.result.error.clone()?),
+            OperationField::Title => return None,
+        };
         Some(Self { from, revision: block.revision, source, failed: false })
     }
 
     fn matches(&self, block: &Block, leaf: Leaf) -> bool {
+        let (Body::Work(group), Leaf::Operation { index, part, .. }) = (&block.body, leaf) else { return false };
+        let Some(record) = group.operations.get(index as usize) else { return false };
         match &self.source {
-            PageSource::Output(generation) => output_generation(block, leaf) == Some(*generation),
-            PageSource::Record(record) => {
-                let (Body::Work(group), Leaf::Operation { index, .. }) = (&block.body, leaf) else { return false };
-                group.operations.get(index as usize).is_some_and(|current| record.as_ptr() == Arc::as_ptr(current))
-            }
+            PageSource::Output(generation) => record.output.generation == *generation,
+            PageSource::Input(input) => record.operation.input.as_ref() == Some(input),
+            PageSource::Diff(diff) => record.result.changes.get(part as usize).and_then(|change| change.diff.as_ref()) == Some(diff),
+            PageSource::Error(error) => record.result.error.as_ref() == Some(error),
         }
     }
 
