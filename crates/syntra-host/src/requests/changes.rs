@@ -18,7 +18,7 @@ use windows::Watch;
 mod scan;
 mod worktrees;
 mod copies;
-pub(super) use copies::{create as create_copy, remove as remove_copy};
+pub(super) use copies::execute as change_copies;
 mod diff;
 mod edit;
 pub(super) use edit::review;
@@ -112,6 +112,10 @@ pub(super) fn inspect(cwd: &str, query: GitQuery, stop: &AtomicBool) -> Result<G
     let root = worktree(cwd).ok_or_else(|| HostError::new(HostErrorKind::Unsupported, "Git worktree unavailable"))?;
     match query {
         GitQuery::Worktrees => Ok(GitData::Worktrees(worktrees::list(&scan::Git::new(&root, stop)?)?)),
+        GitQuery::Copies => {
+            let copies = worktrees::copies(&scan::Git::new(&root, stop)?)?;
+            Ok(GitData::Copies { root: root.to_str().ok_or_else(invalid)?.to_owned(), copies })
+        }
         GitQuery::VerifyWorktree(tree) => {
             worktrees::verify(&scan::Git::new(&root, stop)?, &tree, stop)?;
             Ok(GitData::Verified(tree))
@@ -127,6 +131,12 @@ pub(super) fn inspect(cwd: &str, query: GitQuery, stop: &AtomicBool) -> Result<G
 }
 
 impl Cache {
+    fn forget(&self, folder: &Path) {
+        if let Ok(mut state) = self.0.lock() {
+            state.trees.retain(|root, _| !root.starts_with(folder));
+        }
+    }
+
     pub(super) fn poll(&self, paths: Vec<(String, Option<u64>)>, include_untracked: bool, stop: &AtomicBool) -> Result<Reply, HostError> {
         if paths.len() > MAX_ROOTS || paths.iter().any(|(path, _)| path.len() > MAX_PATH) {
             return Err(HostError::new(HostErrorKind::TooLarge, "too many workspaces"));

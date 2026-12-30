@@ -48,6 +48,7 @@ pub(super) struct Dialog {
     args: String,
     output: Option<Arc<str>>,
     running: Option<(u64, bool)>,
+    source: (u64, Option<String>),
 }
 
 impl std::fmt::Debug for Dialog {
@@ -209,7 +210,7 @@ impl App {
                 return;
             }
         }
-        let dialog = Arc::new(Dialog { title, id, project: c.meta.project, root, profile, provider, operation, input, revision: c.editor.draft.revision, args: args.into(), output: None, running: None });
+        let dialog = Arc::new(Dialog { title, id, project: c.meta.project, root, profile, provider, operation, input, revision: c.editor.draft.revision, args: args.into(), output: None, running: None, source: (0, None) });
         if matches!(dialog.operation, Utility::Prompt(_)) || matches!(&dialog.operation,Utility::Daemon(a) if a=="version") {
             self.start_utility(dialog)
         } else {
@@ -419,7 +420,7 @@ impl App {
         let text = match result {
             Ok(text) => text,
             Err(detail) if syntra_core::git::settled(&detail) => {
-                self.error(l.pick(&detail));
+                self.copy_refused(&d, &detail);
                 return;
             }
             Err(detail) => {

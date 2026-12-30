@@ -550,6 +550,20 @@ impl Engine {
             }
             return;
         }
+        if let Effect::Utility { root, operation: syntra_core::command::Utility::RemoveWorktree(tree), .. } = &effect {
+            let mut chats = self.sessions.values().map(|s| &s.meta).chain(self.saved.values().map(|(meta, _)| meta));
+            let blocked = if !self.settings.chat_copies {
+                Some(Error::Unsupported)
+            } else if chats.any(|meta| meta.root.target == root.target && holds(&root.target, &tree.path, &meta.root.path)) {
+                Some(Error::Service(syntra_core::git::Kept::Busy.phrase().into()))
+            } else {
+                None
+            };
+            if let Some(error) = blocked {
+                self.work_failed(key, error);
+                return;
+            }
+        }
         let provided = Some(&effect).filter(|effect| !matches!(effect, Effect::Utility { operation: syntra_core::command::Utility::RemoveWorktree(_), .. }));
         if let Some(Effect::Utility { root, provider, profile, operation, .. }) = provided {
             let scope = QuotaScope { login: None, provider: *provider, target: root.target.clone() };
@@ -987,6 +1001,10 @@ fn aliased(port: &dyn WorkPort, target: &Target, root: &str, path: &str, cancel:
         }
     }
     Ok(None)
+}
+
+fn holds(target: &Target, folder: &str, path: &str) -> bool {
+    below(target, folder, &format!("{path}/x")).is_some()
 }
 
 pub(super) fn within(target: &Target, root: &str, path: &str) -> bool {

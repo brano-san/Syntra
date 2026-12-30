@@ -70,25 +70,14 @@ impl fmt::Display for HostError {
             "Git worktree unavailable" => phrase!("Cannot locate a Git worktree. Check that the selected folder belongs to a repository.", "Не найдена рабочая копия Git. Проверьте, что выбранная папка входит в репозиторий."),
             "Git worktree creation failed" => phrase!("Git could not create the worktree. Check HEAD and write access to the parent folder.", "Git не создал рабочую копию. Проверьте наличие коммита HEAD и права на запись в родительской папке."),
             "Git worktree creation cancelled" => git::COPY_CANCELLED,
-            "Git worktree left behind" => git::COPY_LEFT,
+            "Git worktree created with errors" => git::COPY_FAILED,
             "Git worktree timed out" => git::COPY_TIMED_OUT,
             "Git branch exists" => git::BRANCH_EXISTS,
             "invalid branch name" => phrase!("Git does not accept this branch name. Use letters, digits, dots, dashes, underscores and slashes.", "Git не примет такое имя ветки. Используйте буквы, цифры, точки, дефисы, подчёркивания и косую черту."),
             "Git worktree incomplete" => {
-                phrase!("Git has not finished this copy, so files are missing. It cannot be connected. Remove it and create a new one.", "Git не закончил эту копию, часть файлов отсутствует. Подключить её нельзя. Удалите её и создайте новую.")
+                phrase!("Git has not finished this copy, so files are missing. It cannot be connected.", "Git не закончил эту копию, часть файлов отсутствует. Подключить её нельзя.")
             }
-            "Git worktree has changes" => phrase!("The copy has uncommitted or untracked files. Commit or move them first. Nothing was removed.", "В копии есть незакоммиченные или новые файлы. Сначала сохраните их. Ничего не удалено."),
-            "Git worktree has unpublished commits" => {
-                phrase!("The copy has commits that are not in any remote or other branch. Push or merge them first. Nothing was removed.", "В копии есть коммиты, которых нет на сервере и в других ветках. Отправьте или объедините их. Ничего не удалено.")
-            }
-            "Git worktree locked" => phrase!("The copy is locked with git worktree lock. Unlock it first. Nothing was removed.", "Копия заблокирована командой git worktree lock. Сначала снимите блокировку. Ничего не удалено."),
             "Git main worktree" => phrase!("This is the main working copy. Syntra does not remove it.", "Это основная рабочая копия. Syntra её не удаляет."),
-            "Git worktree removal failed" => {
-                phrase!("Git refused to remove the copy or could not finish. Close programs using the folder and run git worktree list.", "Git не удалил копию полностью или отказался удалять. Закройте программы, использующие папку, и проверьте git worktree list.")
-            }
-            "Git worktree folder remains" => {
-                phrase!("Git no longer lists the copy, but its folder is still in use. Close programs using it and delete the folder.", "Копии больше нет в списке Git, но её папка занята. Закройте использующие её программы и удалите папку.")
-            }
             "Git command failed" => phrase!("Git returned an error. Check repository access and run git status in the selected environment.", "Git завершился с ошибкой. Проверьте доступ к репозиторию и выполните git status в выбранной среде."),
             "invalid or changed Git selection" => phrase!("The Git selection changed or is no longer available. Refresh changes and select it again.", "Выбранные данные Git изменились или недоступны. Обновите список изменений и повторите выбор."),
             "Git cache unavailable" => phrase!("The Git status cache is unavailable. Restart Syntra to reload it.", "Кэш состояния Git недоступен. Перезапустите Syntra для его обновления."),
@@ -134,10 +123,10 @@ impl fmt::Display for HostError {
             "host closed or queue full" | "request already active or upload capacity exhausted" | "request queue full" | "process limit or duplicate id" => {
                 phrase!("The host cannot start another task. Wait for active tasks to finish and check the connection.", "Исполнитель не может запустить ещё одну задачу. Дождитесь окончания текущих задач и проверьте подключение.")
             }
-            "incompatible host protocol" | "Git worktrees require host protocol 9" | "File review requires host protocol 5" | "Git inspection requires host protocol 4" | "Commands require host protocol 3" | "Git counters require host protocol 2" => {
+            "incompatible host protocol" | "working copies require a newer host protocol" | "File review requires host protocol 5" | "Git inspection requires host protocol 4" | "Commands require host protocol 3" | "Git counters require host protocol 2" => {
                 phrase!("The helper protocol is incompatible. Update Syntra and reconnect the environment.", "Версия протокола помощника несовместима. Обновите Syntra и заново подключите среду.")
             }
-            _ => fallback(self.kind),
+            reason => git::Kept::ALL.iter().find(|kept| kept.reason() == reason).map_or_else(|| fallback(self.kind), |kept| kept.phrase()),
         })
     }
 }

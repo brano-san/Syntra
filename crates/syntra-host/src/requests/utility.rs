@@ -6,7 +6,7 @@ fn invalid(reason: &'static str) -> HostError {
     HostError::new(HostErrorKind::Unsupported, reason)
 }
 
-fn safe_name(value: &str) -> bool {
+pub(super) fn safe_name(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')) && !value.starts_with(['.', '-']) && !value.ends_with('.')
 }
 
@@ -54,13 +54,6 @@ fn prompt(home: &Path, name: &str) -> Result<String, HostError> {
         return Err(invalid("invalid prompt text"));
     }
     Ok(content)
-}
-
-fn worktree(cwd: &str, name: &str, stop: &AtomicBool) -> Result<String, HostError> {
-    if !safe_name(name) {
-        return Err(invalid("invalid utility name"));
-    }
-    changes::create_copy(cwd, name, false, stop)
 }
 
 fn save(home: &Path, provider: ProviderKind, description: &str) -> Result<String, HostError> {
@@ -116,13 +109,7 @@ pub(super) fn execute(cwd: &str, operation: Utility, stop: &AtomicBool) -> Resul
     }
     let text = match operation {
         Utility::Prompt(name) => prompt(Path::new(&home), &name)?,
-        Utility::Worktree(name) => worktree(cwd, &name, stop)?,
-        Utility::WorktreeBranch(name) if syntra_core::git::valid_branch(&name) => changes::create_copy(cwd, &name, true, stop)?,
-        Utility::WorktreeBranch(_) => return Err(invalid("invalid branch name")),
-        Utility::RemoveWorktree(tree) => {
-            changes::remove_copy(cwd, &tree, stop)?;
-            String::new()
-        }
+        Utility::Worktree(_) | Utility::WorktreeBranch(_) | Utility::RemoveWorktree(_) => return Err(invalid("unsupported command or response")),
         Utility::Report { provider, description } => save(Path::new(&home), provider, &description)?,
         Utility::Logout(provider) => {
             match provider {

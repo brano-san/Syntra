@@ -655,7 +655,7 @@ impl App {
                                 item.checked = Some(m.projectless());
                                 rows.push(item);
                             }
-                            if selector == Selector::Project && self.can_copy(c) {
+                            if selector == Selector::Project && self.settings.chat_copies && self.can_copy(c) {
                                 rows.push(row(L::NewCopy, A::NewCopy(id)).help(m.root.path.as_ref()));
                             }
                             rows.push(row(L::AddFolder, A::Add((selector == Selector::Target && m.project.0 != 0 && !m.projectless()).then_some(m.project))))

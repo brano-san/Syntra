@@ -104,15 +104,18 @@ pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, re
     let send = if review.filled { Action::SendShared(review) } else { Action::Disabled };
     let mut controls = vec![owners, (l.t(L::QueueContinue), send)];
     let mut widths = controls.iter().map(|(name, _)| ui.measure(name, Style::Control).ceil() + 16. * k).collect::<Vec<_>>();
+    let mut fits = true;
     if let Some(copy) = copy {
         let width = ui.measure(copy.0, Style::Control).ceil() + 16. * k;
         if widths.iter().sum::<f32>() + width <= area.w {
             controls.insert(1, copy);
             widths.insert(1, width);
+        } else {
+            fits = false;
         }
     }
     let row = ui.line_height(Style::Control).max(22. * k) + 6. * k;
-    let full = widths.iter().sum::<f32>().max(320. * k) <= area.w && area.h >= row + 24. * k;
+    let full = fits && widths.iter().sum::<f32>().max(320. * k) <= area.w && area.h >= row + 24. * k;
     let head = Rect::new(area.x, area.y, area.w, if full { area.h - row - 6. * k } else { area.h.min(34. * k) });
     let text = if !full || ui.measure(&warning, Style::Caption) + 150. * k > head.w { ui.say("Shared folder", "Общая папка") } else { &warning };
     let width = ui.label(head, text, Style::Caption, p.amber) + 10. * k;

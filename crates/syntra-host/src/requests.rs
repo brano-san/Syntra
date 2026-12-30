@@ -154,7 +154,7 @@ fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, fi
         Request::List { path, after, limit } => list(&path, after, limit, stop)?,
         Request::Search { root, query, limit } => search(&root, &query, limit, stop)?,
         Request::FileSuggestions { root, query, refresh } => files.search(root, query, refresh, stop)?,
-        Request::Utility { cwd, operation } if operation.changes_copies() => return utility::execute(&cwd, operation, stop),
+        Request::Utility { cwd, operation } if operation.changes_copies() => return changes::change_copies(&cwd, operation, changes, stop),
         Request::Utility { cwd, operation } => utility::execute(&cwd, operation, stop)?,
         Request::GitStatus { path, limit } => git_status(path, limit, stop)?,
         Request::GitChanges { paths, include_untracked } => changes.poll(paths, include_untracked, stop)?,
@@ -291,16 +291,16 @@ fn search(root: &str, query: &str, limit: u32, stop: &AtomicBool) -> Result<Repl
 }
 
 fn git(path: &str, args: Vec<&str>, limit: usize, stop: &AtomicBool) -> Result<(Vec<u8>, bool), HostError> {
-    git_within(path, args, &[], limit, Duration::from_secs(30), stop)
+    git_within(path, args, limit, Duration::from_secs(30), stop)
 }
 
-fn git_within(path: &str, args: Vec<&str>, env: &[(&str, &str)], limit: usize, timeout: Duration, stop: &AtomicBool) -> Result<(Vec<u8>, bool), HostError> {
+fn git_within(path: &str, args: Vec<&str>, limit: usize, timeout: Duration, stop: &AtomicBool) -> Result<(Vec<u8>, bool), HostError> {
     check(stop)?;
     let mut launch = Launch {
         program: Program::Named("git".into()),
         cwd: path.into(),
         args: ["--no-pager", "--literal-pathspecs"].into_iter().chain(args).map(str::to_owned).collect(),
-        env: [("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0"), ("LC_ALL", "C")].iter().chain(env).map(|&(k, v)| (k.into(), Some(v.into()))).collect(),
+        env: [("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0"), ("LC_ALL", "C")].map(|(k, v)| (k.into(), Some(v.into()))).into(),
     };
     let exe = resolve::prepare(&mut launch)?;
     process::capture(&exe, &launch, limit, timeout, stop)

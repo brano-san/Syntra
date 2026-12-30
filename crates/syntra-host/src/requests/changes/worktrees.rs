@@ -1,10 +1,11 @@
 use super::*;
 use scan::Git;
-use syntra_core::git::Worktree;
+use syntra_core::git::{WorkingCopy, Worktree};
 
 pub(super) struct Row {
     pub(super) tree: Worktree,
-    pub(super) locked: bool,
+    pub(super) incomplete: bool,
+    pub(super) main: bool,
 }
 
 fn entry(fields: &[&str], main: bool) -> Option<Row> {
@@ -18,13 +19,16 @@ fn entry(fields: &[&str], main: bool) -> Option<Row> {
     }
     let branch = fields.iter().find_map(|s| s.strip_prefix("branch refs/heads/")).map(str::to_owned);
     let path = if cfg!(windows) { path.replace('/', "\\") } else { path.to_owned() };
-    let locked = fields.iter().any(|s| *s == "locked" || s.starts_with("locked "));
-    let incomplete = fields.contains(&"locked initializing");
-    Some(Row { tree: Worktree { path, head: head.to_owned(), branch, incomplete, main }, locked })
+    Some(Row { tree: Worktree { path, head: head.to_owned(), branch }, incomplete: fields.contains(&"locked initializing"), main })
 }
 
 pub(super) fn list(git: &Git<'_>) -> Result<Vec<Worktree>, HostError> {
     Ok(rows(git)?.into_iter().map(|row| row.tree).collect())
+}
+
+pub(super) fn copies(git: &Git<'_>) -> Result<Vec<WorkingCopy>, HostError> {
+    let common = common_dir(git)?;
+    Ok(rows(git)?.into_iter().map(|row| WorkingCopy { created: !row.main && copies::created(Path::new(&row.tree.path), &common), tree: row.tree, incomplete: row.incomplete, main: row.main }).collect())
 }
 
 pub(super) fn rows(git: &Git<'_>) -> Result<Vec<Row>, HostError> {
@@ -45,24 +49,18 @@ pub(super) fn rows(git: &Git<'_>) -> Result<Vec<Row>, HostError> {
     Ok(result)
 }
 
-pub(super) fn common_path(git: &Git<'_>) -> Result<String, HostError> {
+pub(super) fn common_dir(git: &Git<'_>) -> Result<PathBuf, HostError> {
     let data = git.complete(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
     let path = std::str::from_utf8(&data).map_err(|_| invalid())?.trim_end_matches(['\r', '\n']);
     if !Path::new(path).is_absolute() || path.chars().any(char::is_control) || path.replace('\\', "/").starts_with("//") {
         return Err(invalid());
     }
-    Ok(path.to_owned())
-}
-
-fn common_dir(git: &Git<'_>) -> Result<PathBuf, HostError> {
-    Ok(Path::new(&common_path(git)?).canonicalize()?)
+    Ok(Path::new(path).canonicalize()?)
 }
 
 pub(super) fn verify(source: &Git<'_>, tree: &Worktree, stop: &AtomicBool) -> Result<(), HostError> {
-    if !list(source)?.contains(tree) {
-        return Err(invalid());
-    }
-    if tree.incomplete {
+    let row = rows(source)?.into_iter().find(|row| row.tree == *tree).ok_or_else(invalid)?;
+    if row.incomplete {
         return Err(HostError::new(HostErrorKind::Unsupported, "Git worktree incomplete"));
     }
     let root = worktree(&tree.path).filter(|root| root == Path::new(&tree.path)).ok_or_else(invalid)?;

@@ -1,222 +1,252 @@
 use super::*;
-use super::worktrees::{common_path, rows, verify, Row};
-use syntra_core::git::{copy_folder, Worktree};
+use super::worktrees::{common_dir, rows, verify};
+use scan::Git;
+use syntra_core::command::Utility;
+use syntra_core::git::{copy_folder, valid_branch, Kept, Worktree};
+
+mod erase;
+mod evidence;
+use evidence::{admin, Evidence};
 
 const CHECKOUT: Duration = Duration::from_secs(1800);
-const CLEANUP: Duration = Duration::from_secs(100);
-const PARTIAL_FILES: usize = 64;
-const PARTIAL_BYTES: u64 = 64 << 20;
-
-struct Repository<'a> {
-    root: &'a str,
-    stop: &'a AtomicBool,
-    deadline: Instant,
-}
-
-impl Repository<'_> {
-    fn git(&self, args: Vec<&str>, env: &[(&str, &str)], limit: usize) -> Result<(Vec<u8>, bool), HostError> {
-        git_within(self.root, args, env, limit, self.deadline.saturating_duration_since(Instant::now()), self.stop)
-    }
-
-    fn rows(&self) -> Result<Vec<Row>, HostError> {
-        rows(&scan::Git::new(Path::new(self.root), self.stop)?)
-    }
-
-    fn find(&self, path: &str) -> Result<Option<Row>, HostError> {
-        let real = Path::new(path).canonicalize().ok();
-        Ok(self.rows()?.into_iter().find(|row| Path::new(&row.tree.path) == Path::new(path) || real.is_some() && Path::new(&row.tree.path).canonicalize().ok() == real))
-    }
-
-    fn delete_branch(&self, name: &str) -> Result<(), HostError> {
-        let reference = format!("refs/heads/{name}");
-        if !self.git(vec!["for-each-ref", "--format=%(refname)", &reference], &[], 8192)?.0.is_empty() {
-            self.git(vec!["branch", "-d", "--", name], &[], 8192)?;
-        }
-        Ok(())
-    }
-
-    fn unfinished(&self, tree: &Worktree) -> Result<bool, HostError> {
-        if tree.head.bytes().all(|b| b == b'0') {
-            return Ok(fs::read_dir(&tree.path)?.all(|entry| entry.is_ok_and(|entry| entry.file_name() == ".git")));
-        }
-        let folder = std::env::temp_dir().join(format!("syntra-index-{}", syntra_core::ids::NativeId::unique().as_str()));
-        fs::create_dir(&folder)?;
-        let folder = Folder(folder);
-        let index = folder.0.join("index");
-        let index = index.to_str().ok_or_else(|| HostError::new(HostErrorKind::Unsupported, "non-Unicode path"))?;
-        let common = common_path(&scan::Git::new(Path::new(self.root), self.stop)?)?;
-        let env = [("GIT_DIR", common.as_str()), ("GIT_WORK_TREE", tree.path.as_str()), ("GIT_INDEX_FILE", index)];
-        let checkout = Repository { root: &tree.path, stop: self.stop, deadline: self.deadline };
-        checkout.git(vec!["read-tree", &tree.head], &env, 8192)?;
-        let (status, cut) = checkout.git(vec!["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"], &env, 64 << 20)?;
-        let mut partial = 0;
-        for line in status.split(|b| *b == 0).filter(|line| !line.is_empty()) {
-            match line {
-                [b'?' | b'!' | b'U', ..] => return Ok(false),
-                [_, b'D' | b' ', b' ', ..] => {}
-                [_, b'M', b' ', path @ ..] => {
-                    partial += 1;
-                    let Ok(path) = std::str::from_utf8(path) else { return Ok(false) };
-                    if partial > PARTIAL_FILES || !checkout.prefix(tree, path, &env)? {
-                        return Ok(false);
-                    }
-                }
-                _ => return Ok(false),
-            }
-        }
-        Ok(!cut)
-    }
-
-    fn prefix(&self, tree: &Worktree, path: &str, env: &[(&str, &str)]) -> Result<bool, HostError> {
-        let Some(file) = scan::open_file(Path::new(&tree.path), path, PARTIAL_BYTES) else { return Ok(false) };
-        let mut written = Vec::new();
-        file.take(PARTIAL_BYTES).read_to_end(&mut written)?;
-        let (expected, _) = self.git(vec!["cat-file", "--filters", &format!("{}:{path}", tree.head)], env, written.len())?;
-        Ok(expected == written)
-    }
-
-    fn discard(&self, tree: &Worktree) -> Result<(), HostError> {
-        let path = Path::new(&tree.path);
-        if path.try_exists()? {
-            if !self.unfinished(tree)? {
-                return Err(failure("Git worktree has changes"));
-            }
-            let mut attempts = 0;
-            while let Err(error) = fs::remove_dir_all(path) {
-                attempts += 1;
-                if attempts == 20 {
-                    return Err(error.into());
-                }
-                std::thread::park_timeout(Duration::from_millis(100));
-            }
-        }
-        self.git(vec!["worktree", "unlock", "--", &tree.path], &[], 8192)?;
-        self.git(vec!["worktree", "remove", "--", &tree.path], &[], 8192)?;
-        Ok(())
-    }
-
-    fn retire(&self, tree: &Worktree) -> Result<(), HostError> {
-        let checkout = Repository { root: &tree.path, stop: self.stop, deadline: self.deadline };
-        if !checkout.git(vec!["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"], &[], 8192)?.0.is_empty() {
-            return Err(failure("Git worktree has changes"));
-        }
-        let own = tree.branch.as_ref().map(|branch| format!("--exclude={branch}"));
-        let known = ["rev-list", "-n1", "HEAD", "--not", "--remotes"].into_iter().chain(own.as_deref()).chain(["--branches"]).collect();
-        if !checkout.git(known, &[], 8192)?.0.is_empty() {
-            return Err(failure("Git worktree has unpublished commits"));
-        }
-        let never = AtomicBool::new(false);
-        let last = Repository { root: self.root, stop: &never, deadline: Instant::now() + CHECKOUT };
-        let Err(error) = last.git(vec!["-c", "status.showUntrackedFiles=normal", "worktree", "remove", "--", &tree.path], &[], 8192) else { return Ok(()) };
-        if last.find(&tree.path)?.is_some() {
-            return Err(if error.message == "command timed out" { error } else { failure("Git worktree removal failed") });
-        }
-        if Path::new(&tree.path).try_exists()? {
-            return Err(failure("Git worktree folder remains"));
-        }
-        Ok(())
-    }
-}
-
-struct Folder(PathBuf);
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+const CLEANUP: Duration = Duration::from_secs(280);
+const RECORD: &str = "syntra-copy";
+const UNFINISHED: &str = "initializing";
 
 fn failure(reason: &'static str) -> HostError {
     HostError::new(HostErrorKind::Unsupported, reason)
 }
 
+fn kept(kept: Kept) -> HostError {
+    failure(kept.reason())
+}
+
+fn doubt(error: HostError) -> HostError {
+    if error.kind == HostErrorKind::Cancelled || Kept::ALL.iter().any(|kept| kept.reason() == error.message) {
+        return error;
+    }
+    kept(Kept::Failed)
+}
+
+fn identity(path: &Path) -> io::Result<[u64; 2]> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir() || files::linked(&meta) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok([meta.dev(), meta.ino()])
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use ::windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+        let folder = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0).custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0).open(path)?;
+        crate::requests::regular::identity(&folder)
+    }
+}
+
+fn recorded(admin: &Path) -> Option<[u64; 2]> {
+    let text = fs::read_to_string(admin.join(RECORD)).ok()?;
+    let (volume, file) = text.trim().split_once(' ')?;
+    Some([volume.parse().ok()?, file.parse().ok()?])
+}
+
+fn record(path: &Path, common: &Path, own: [u64; 2]) -> Option<()> {
+    if identity(path).ok()? != own {
+        return None;
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(admin(path, common)?.join(RECORD)).ok()?;
+    file.write_all(format!("{} {}\n", own[0], own[1]).as_bytes()).ok()
+}
+
+pub(super) fn created(path: &Path, common: &Path) -> bool {
+    let recorded = admin(path, common).and_then(|admin| recorded(&admin));
+    recorded.is_some() && recorded == identity(path).ok()
+}
+
 fn conflicting(root: &str, name: &str, stop: &AtomicBool) -> Result<bool, HostError> {
     let fold = |name: &str| if cfg!(windows) { name.to_lowercase() } else { name.to_owned() };
     let wanted = fold(name);
-    let mut patterns = vec!["refs/heads".to_owned()];
-    let mut found = false;
+    let mut patterns = Vec::new();
+    let mut pattern = "refs/heads".to_owned();
     for part in name.split('/') {
-        let next = patterns.last().map(|last| format!("{last}/{part}")).unwrap_or_default();
-        patterns.push(next);
+        pattern = format!("{pattern}/{part}");
+        patterns.push(pattern.clone());
     }
     let mut args = vec!["for-each-ref", "--format=%(refname:lstrip=2)"];
     if cfg!(windows) {
         args.push("--ignore-case");
     }
-    args.extend(patterns[1..].iter().map(String::as_str));
+    args.extend(patterns.iter().map(String::as_str));
     let (names, _) = git(root, args, 1 << 20, stop)?;
-    for existing in String::from_utf8_lossy(&names).lines() {
-        let existing = fold(existing);
-        let inside = |outer: &str, inner: &str| inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-        found |= inside(&existing, &wanted) || inside(&wanted, &existing);
-    }
-    Ok(found)
+    let inside = |outer: &str, inner: &str| inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    Ok(String::from_utf8_lossy(&names).lines().map(fold).any(|existing| inside(&existing, &wanted) || inside(&wanted, &existing)))
 }
 
-pub(in crate::requests) fn create(cwd: &str, name: &str, branch: bool, stop: &AtomicBool) -> Result<String, HostError> {
+struct Attempt<'a> {
+    source: Git<'a>,
+    common: PathBuf,
+    path: &'a Path,
+    own: [u64; 2],
+    start: &'a str,
+    branch: Option<&'a str>,
+    cache: &'a Cache,
+    stop: &'a AtomicBool,
+}
+
+impl Attempt<'_> {
+    fn undo(&self) -> Result<(), HostError> {
+        match self.path.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => self.discard()?,
+        }
+        self.forget_branch()
+    }
+
+    fn discard(&self) -> Result<(), HostError> {
+        if identity(self.path).ok() != Some(self.own) {
+            return Err(kept(Kept::Foreign));
+        }
+        let Some(admin) = admin(self.path, &self.common) else {
+            fs::remove_dir(self.path).map_err(|_| kept(Kept::Foreign))?;
+            let row = rows(&self.source)?.into_iter().find(|row| Path::new(&row.tree.path) == self.path);
+            return row.map_or(Ok(()), |row| release(&self.source, self.path, row.incomplete));
+        };
+        let partial = admin.join("locked").try_exists()?;
+        let evidence =
+            Evidence { path: self.path, own: self.own, admin, common: &self.common, head: self.start, branch: self.branch, known: Some(self.start), partial, git: Git::new(self.path, self.stop)?.until(self.source.deadline()), cache: self.cache, stop: self.stop };
+        evidence.erase(evidence.gather()?)?;
+        release(&self.source, self.path, partial)
+    }
+
+    fn forget_branch(&self) -> Result<(), HostError> {
+        let Some(name) = self.branch else { return Ok(()) };
+        let reference = format!("refs/heads/{name}");
+        if self.source.complete(&["for-each-ref", "--format=%(refname)", &reference])?.is_empty() {
+            return Ok(());
+        }
+        let used = rows(&self.source)?.iter().any(|row| row.tree.branch.as_deref() == Some(name));
+        if used || self.source.run(&["update-ref", "-d", &reference, self.start]).is_err() {
+            return Err(kept(Kept::Branch));
+        }
+        Ok(())
+    }
+}
+
+fn release(source: &Git<'_>, path: &Path, partial: bool) -> Result<(), HostError> {
+    let path = path.to_str().ok_or_else(|| kept(Kept::Record))?;
+    if partial {
+        source.run(&["worktree", "unlock", "--", path]).map_err(|_| kept(Kept::Record))?;
+    }
+    source.run(&["worktree", "remove", "--", path]).map_err(|_| kept(Kept::Record))?;
+    Ok(())
+}
+
+fn line(bytes: &[u8]) -> Result<&str, HostError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| failure("non-Unicode path"))?;
+    Ok(text.trim_end_matches(['\n', '\r']))
+}
+
+fn create(cwd: &str, name: &str, branch: bool, cache: &Cache, stop: &AtomicBool) -> Result<String, HostError> {
     let (root, cut) = git(cwd, vec!["rev-parse", "--show-toplevel"], 8192, stop)?;
-    let root = std::str::from_utf8(&root).map_err(|_| failure("non-Unicode path"))?.trim_end_matches(['\n', '\r']);
+    let root = line(&root)?;
     if cut || !Path::new(root).is_absolute() || root.contains(['\n', '\r']) {
         return Err(failure("Git worktree unavailable"));
     }
     let base = Path::new(root);
     let stem = base.file_name().and_then(|n| n.to_str()).ok_or_else(|| failure("non-Unicode path"))?;
     let path = base.with_file_name(copy_folder(stem, name));
-    if path.try_exists()? || path.symlink_metadata().is_ok() {
+    let directory = path.to_str().ok_or_else(|| failure("non-Unicode path"))?;
+    if path.symlink_metadata().is_ok() {
         return Err(HostError::new(HostErrorKind::AlreadyExists, "destination exists"));
     }
     if branch && conflicting(root, name, stop)? {
         return Err(HostError::new(HostErrorKind::AlreadyExists, "Git branch exists"));
     }
-    let directory = path.to_str().ok_or_else(|| failure("non-Unicode path"))?;
-    let kind = if branch { vec!["-b", name] } else { vec!["--detach"] };
-    let args = ["worktree", "add"].into_iter().chain(kind).chain(["--", directory, "HEAD"]).collect();
-    let directory = if cfg!(windows) { directory.replace('/', "\\") } else { directory.to_owned() };
-    let Err(error) = git_within(root, args, &[], 65536, CHECKOUT, stop) else { return Ok(directory) };
-    let never = AtomicBool::new(false);
-    let repository = Repository { root, stop: &never, deadline: Instant::now() + CLEANUP };
+    let start = git(root, vec!["rev-parse", "--verify", "HEAD^{commit}"], 8192, stop);
+    let start = start.map_err(|error| if error.kind == HostErrorKind::Cancelled { error } else { HostError::new(HostErrorKind::Io, "Git worktree creation failed") })?;
+    let start = line(&start.0)?;
+    let common = common_dir(&Git::new(base, stop)?)?;
+    fs::create_dir(&path)?;
+    let own = identity(&path)?;
+    if branch {
+        if let Err(error) = git(root, vec!["branch", "--no-track", "--", name, start], 8192, stop) {
+            let _ = fs::remove_dir(&path);
+            let never = AtomicBool::new(false);
+            let made = error.kind == HostErrorKind::Cancelled && conflicting(root, name, &never)?;
+            return Err(if made { kept(Kept::Branch) } else { error });
+        }
+    }
+    let args = if branch { vec!["worktree", "add", "--", directory, name] } else { vec!["worktree", "add", "--detach", "--", directory, start] };
+    let result = git_within(root, args, 65536, CHECKOUT, stop);
+    let shown = if cfg!(windows) { directory.replace('/', "\\") } else { directory.to_owned() };
+    let Err(error) = result else {
+        record(&path, &common, own);
+        return Ok(shown);
+    };
     if error.message == "command timed out" {
+        record(&path, &common, own);
         return Err(HostError::new(HostErrorKind::OutcomeUnknown, "Git worktree timed out"));
     }
-    if error.kind != HostErrorKind::Cancelled {
-        if branch && !path.try_exists()? {
-            repository.delete_branch(name)?;
-        }
-        return Err(error);
+    let cancelled = error.kind == HostErrorKind::Cancelled;
+    if !cancelled && admin(&path, &common).is_some_and(|admin| !admin.join("locked").exists()) {
+        record(&path, &common, own);
+        return Err(failure("Git worktree created with errors"));
     }
-    let cleaned = (|| {
-        match repository.find(&directory)? {
-            Some(row) if row.tree.incomplete => repository.discard(&row.tree)?,
-            Some(row) => repository.retire(&row.tree)?,
-            None if path.try_exists()? => return Err(failure("Git worktree left behind")),
-            None => {}
-        }
-        if branch {
-            repository.delete_branch(name)?;
-        }
-        Ok(())
-    })();
-    Err(HostError::new(HostErrorKind::Cancelled, if cleaned.is_ok() { "Git worktree creation cancelled" } else { "Git worktree left behind" }))
+    let never = AtomicBool::new(false);
+    let source = Git::new(base, &never)?.until(Instant::now() + CLEANUP);
+    let attempt = Attempt { source, common, path: &path, own, start, branch: branch.then_some(name), cache, stop: &never };
+    if let Err(reason) = attempt.undo() {
+        record(&path, &attempt.common, own);
+        return Err(doubt(reason));
+    }
+    Err(if cancelled { HostError::new(HostErrorKind::Cancelled, "Git worktree creation cancelled") } else { error })
 }
 
-pub(in crate::requests) fn remove(cwd: &str, tree: &Worktree, stop: &AtomicBool) -> Result<(), HostError> {
+fn remove(cwd: &str, tree: &Worktree, cache: &Cache, stop: &AtomicBool) -> Result<(), HostError> {
     let root = worktree(cwd).ok_or_else(|| failure("Git worktree unavailable"))?;
-    let source = scan::Git::new(&root, stop)?;
+    let source = Git::new(&root, stop)?.until(Instant::now() + CHECKOUT);
     let row = rows(&source)?.into_iter().find(|row| row.tree == *tree).ok_or_else(invalid)?;
-    if tree.main {
+    if row.main {
         return Err(failure("Git main worktree"));
     }
-    if root.starts_with(&tree.path) {
+    let path = Path::new(&tree.path);
+    if root.starts_with(path) {
         return Err(invalid());
     }
-    let root = root.to_str().ok_or_else(|| failure("non-Unicode path"))?;
-    let repository = Repository { root, stop, deadline: Instant::now() + CHECKOUT };
-    if tree.incomplete {
-        return repository.discard(tree);
+    let common = common_dir(&source)?;
+    let own = identity(path).map_err(|_| kept(Kept::Foreign))?;
+    let admin = admin(path, &common).ok_or_else(|| kept(Kept::Foreign))?;
+    let recorded = recorded(&admin).ok_or_else(|| kept(Kept::Unproven))?;
+    if recorded != own {
+        return Err(kept(Kept::Foreign));
     }
-    if row.locked {
-        return Err(failure("Git worktree locked"));
+    if !row.incomplete {
+        verify(&source, tree, stop)?;
     }
-    verify(&source, tree, stop)?;
-    repository.retire(tree)
+    let git = Git::new(path, stop).map_err(doubt)?.until(Instant::now() + CHECKOUT);
+    let evidence = Evidence { path, own, admin, common: &common, head: &tree.head, branch: tree.branch.as_deref(), known: None, partial: row.incomplete, git, cache, stop };
+    evidence.erase(evidence.gather().map_err(doubt)?)?;
+    release(&source, path, row.incomplete)
+}
+
+pub(in crate::requests) fn execute(cwd: &str, operation: Utility, cache: &Cache, stop: &AtomicBool) -> Result<Reply, HostError> {
+    if !Path::new(cwd).is_absolute() {
+        return Err(failure("invalid home folder"));
+    }
+    let text = match operation {
+        Utility::Worktree(name) if utility::safe_name(&name) => create(cwd, &name, false, cache, stop)?,
+        Utility::Worktree(_) => return Err(failure("invalid utility name")),
+        Utility::WorktreeBranch(name) if valid_branch(&name) => create(cwd, &name, true, cache, stop)?,
+        Utility::WorktreeBranch(_) => return Err(failure("invalid branch name")),
+        Utility::RemoveWorktree(tree) => {
+            remove(cwd, &tree, cache, stop)?;
+            String::new()
+        }
+        _ => return Err(failure("unsupported command or response")),
+    };
+    Ok(Reply::Text { text: text.into(), truncated: false })
 }

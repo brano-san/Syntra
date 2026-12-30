@@ -224,6 +224,12 @@ impl App {
                     v.git_untracked,
                     Setting::Untracked,
                 ),
+                switch(
+                    say("Manage working copies", "Управление рабочими копиями"),
+                    say("Create a Git working copy from the project menu of a new chat, and remove copies that Syntra created", "Создание рабочей копии Git из меню проекта в новом чате и удаление копий, созданных Syntra"),
+                    v.chat_copies,
+                    Setting::ChatCopies,
+                ),
             ],
             Page::Alerts => vec![
                 switch(say("Desktop notifications", "Системные уведомления"), say("Notify about events in live conversations", "Только о новых событиях в чатах"), v.notifications.desktop, Setting::NotifyDesktop),

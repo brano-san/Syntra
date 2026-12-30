@@ -1,5 +1,5 @@
 use super::*;
-use syntra_core::git::copy_folder;
+use syntra_core::git::{copy_folder, leaves_folder, GitData, GitQuery};
 
 impl App {
     pub(in crate::app) fn can_copy(&self, c: &Chat) -> bool {
@@ -31,11 +31,13 @@ impl App {
             self.error(self.lang().t(L::SlashExpired));
             return;
         };
+        let lookup = token();
+        let root = c.meta.root.clone();
         let dialog = Dialog {
             title: L::CopyBranch,
             id,
             project: c.meta.project,
-            root: c.meta.root.clone(),
+            root: root.clone(),
             profile: profile(self, c),
             provider: c.meta.provider,
             operation: Utility::WorktreeBranch(String::new()),
@@ -44,7 +46,9 @@ impl App {
             args: String::new(),
             output: None,
             running: None,
+            source: (lookup, None),
         };
+        self.effects.push(Effect::ReadGit { request: lookup, root, query: GitQuery::Copies });
         self.show(Panel::Utility(Arc::new(dialog)), Rect::default());
     }
 
@@ -67,8 +71,52 @@ impl App {
         self.show(Panel::Utility(d), Rect::default());
     }
 
+    pub(in crate::app) fn copy_source(&mut self, request: u64, data: Option<&GitData>) -> bool {
+        let open = self.popup.as_mut().and_then(|p| if let Panel::Utility(d) = &mut p.kind { Some(d) } else { None });
+        let mut known = false;
+        for d in self.utilities.pending.values_mut().chain(open).filter(|d| d.source.0 == request) {
+            known = true;
+            if let Some(GitData::Copies { root, .. }) = data {
+                Arc::make_mut(d).source.1 = Some(root.clone());
+            }
+        }
+        if known {
+            self.refresh_choices();
+        }
+        known
+    }
+
+    pub(in crate::app) fn copy_moved(&mut self, id: SessionId, moved: SessionId) {
+        let open = self.popup.as_mut().and_then(|p| if let Panel::Utility(d) = &mut p.kind { Some(d) } else { None });
+        for d in self.utilities.results.iter_mut().chain(open).filter(|d| d.id == id && matches!(d.operation, Utility::WorktreeBranch(_)) && d.output.is_some()) {
+            Arc::make_mut(d).id = moved;
+        }
+        self.refresh_choices();
+    }
+
+    pub(super) fn copy_refused(&mut self, d: &Dialog, detail: &str) {
+        let l = self.lang();
+        let reason = l.pick(detail);
+        let (Utility::Worktree(name) | Utility::WorktreeBranch(name)) = &d.operation else { return self.error(reason) };
+        if !leaves_folder(detail) {
+            self.error(reason);
+            return;
+        }
+        let stopped = if matches!(d.running, Some((_, true))) {
+            if l.0 {
+                "Создание остановлено. "
+            } else {
+                "Creation stopped. "
+            }
+        } else {
+            ""
+        };
+        self.error(format!("{stopped}{reason} {}", self.new_copy_path(d, name)));
+    }
+
     fn new_copy_path(&self, d: &Dialog, name: &str) -> String {
-        let top = self.navigation.stats.get(&d.root).map(|stats| stats.worktree.trim_end_matches(['/', '\\']));
+        let known = self.navigation.stats.get(&d.root).map(|stats| stats.worktree.as_str()).or(d.source.1.as_deref());
+        let top = known.map(|top| top.trim_end_matches(['/', '\\']));
         let Some((at, stem)) = top.and_then(|top| top.rfind(['/', '\\']).map(|at| (&top[..=at], &top[at + 1..]))) else { return copy_folder("…", name) };
         format!("{at}{}", copy_folder(stem, name))
     }
@@ -103,7 +151,7 @@ impl App {
         rows.push(Item::new(path.as_str(), Action::Disabled).value(say("New folder", "Новая папка")).help(&path));
         match d.running {
             Some((_, true)) => {
-                lines(rows, say("Stopping Git and removing the files it created. This can take a minute or two.", "Останавливаю Git и убираю созданные им файлы. Это может занять минуту-две."));
+                lines(rows, say("Stopping Git and removing the files it created. This can take several minutes.", "Останавливаю Git и убираю созданные им файлы. Это может занять несколько минут."));
                 rows.push(Item::new(l.t(L::Close), Action::Dismiss));
             }
             Some((request, false)) => {

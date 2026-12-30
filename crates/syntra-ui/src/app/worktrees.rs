@@ -1,5 +1,5 @@
 use super::*;
-use syntra_core::git::{GitData, GitQuery, Worktree};
+use syntra_core::git::{leaves_folder, GitData, GitQuery, Kept, WorkingCopy, Worktree};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Step {
@@ -31,11 +31,11 @@ fn holds(tree: &TargetPath, path: &TargetPath) -> bool {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Stage {
-    Reading(u64, Option<Worktree>),
-    Listed(Vec<Worktree>),
-    Confirm(Worktree),
-    Saving(Worktree),
-    Remove(Worktree),
+    Reading(u64, Option<WorkingCopy>),
+    Listed(Vec<WorkingCopy>),
+    Confirm(WorkingCopy),
+    Saving(WorkingCopy),
+    Remove(WorkingCopy),
     Removing(u64, Worktree),
     Failed(L),
 }
@@ -59,8 +59,8 @@ impl Browser {
         TargetPath { target: self.source.target.clone(), path: tree.path.as_str().into() }
     }
 
-    fn removable(&self, app: &App, tree: &Worktree) -> bool {
-        !tree.main && self.destination(app, tree).is_some_and(|copy| !holds(&copy, &self.source))
+    fn removable(&self, app: &App, copy: &WorkingCopy) -> bool {
+        app.settings.chat_copies && copy.created && !copy.main && self.destination(app, &copy.tree).is_some_and(|root| !holds(&root, &self.source))
     }
 
     fn removal_rows(&self, app: &App, tree: &Worktree, action: impl Fn(Step) -> Action, rows: &mut Vec<Item>) {
@@ -68,28 +68,18 @@ impl Browser {
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
         let copy = self.copy(tree);
         let chats = app.chats.values().filter(|c| holds(&copy, &c.meta.root)).collect::<Vec<_>>();
-        if let Some(user) = chats.iter().find(|c| c.status.connection.is_some() || c.pending.is_some() || c.using_resources()) {
-            rows.push(Item::new(say("A chat is connected to this folder. Close it first.", "К этой папке подключён чат. Сначала закройте его."), Action::Disabled));
-            rows.push(Item::new(user.title(l), Action::Disabled));
+        if !chats.is_empty() {
+            rows.push(Item::new(say("Chats use this folder. Delete them first.", "Эту папку используют чаты. Сначала удалите их."), Action::Disabled));
+            rows.extend(chats.iter().take(20).map(|chat| Item::new(chat.title(l), Action::Reveal(chat.meta.id, None))));
             return;
         }
         utility::lines(
             rows,
-            if tree.incomplete {
-                say(
-                    "Only files written by Git will be deleted. Syntra refuses if anything was changed or added. If Git is still creating this copy elsewhere, wait for it. A branch stays in the repository.",
-                    "Будут удалены только файлы, записанные Git. Если что-то изменено или добавлено, Syntra откажется. Если Git ещё создаёт эту копию в другом окне, дождитесь его. Ветка останется в репозитории.",
-                )
-            } else {
-                say(
-                    "Syntra refuses if there are uncommitted or new files, or commits found nowhere else. Files ignored by Git, such as build output and .env, will be deleted. The branch stays in the repository.",
-                    "Syntra откажется, если есть незакоммиченные или новые файлы либо коммиты, которых больше нигде нет. Файлы, которые Git игнорирует, например сборка и .env, будут удалены. Ветка останется в репозитории.",
-                )
-            },
+            say(
+                "Syntra deletes the folder only if it is exactly as Git created it. New, changed or ignored files, such as build output and .env, and commits found nowhere else stop the removal. Close programs that use the folder. The branch stays in the repository.",
+                "Syntra удалит папку, только если в ней ничего не изменилось после создания. Новые, изменённые и игнорируемые файлы, например сборка и .env, а также коммиты, которых больше нигде нет, остановят удаление. Закройте программы, которые используют папку. Ветка останется в репозитории.",
+            ),
         );
-        if !chats.is_empty() {
-            rows.push(Item::new(say("Chats that will lose this folder", "Чаты, которые потеряют эту папку"), Action::Disabled).value(&chats.len().to_string()));
-        }
         rows.push(Item::new(say("Delete this folder", "Удалить эту папку"), action(Step::Delete)));
     }
 
@@ -124,12 +114,12 @@ impl Browser {
                 if trees.is_empty() {
                     rows.push(Item::new(say("No working copies found", "Рабочие копии не найдены"), Action::Disabled));
                 }
-                for (i, tree) in trees.iter().enumerate() {
+                for (i, copy) in trees.iter().enumerate() {
+                    let tree = &copy.tree;
                     let info = reference(tree);
                     let known = linked(tree);
-                    if tree.incomplete {
-                        let running = app.creating_copy();
-                        let choose = if running || !self.removable(app, tree) { Action::Disabled } else { action(Step::Pick(i)) };
+                    if copy.incomplete {
+                        let choose = if app.creating_copy() { Action::Disabled } else { action(Step::Pick(i)) };
                         rows.push(Item::new(tree.path.as_str(), choose).value(say("Incomplete", "Не завершена")).help(format!("{}\n{info}", tree.path)));
                         continue;
                     }
@@ -137,15 +127,16 @@ impl Browser {
                         rows.push(Item::new(tree.path.as_str(), Action::Disabled).value(say("Unsupported path", "Неверный путь")).tip(l.t(L::TreePath)));
                         continue;
                     }
-                    let choose = if known && !self.removable(app, tree) { Action::Disabled } else { action(Step::Pick(i)) };
+                    let choose = if known && !self.removable(app, copy) { Action::Disabled } else { action(Step::Pick(i)) };
                     let label = if known { connected } else { &info };
                     rows.push(Item::new(tree.path.as_str(), choose).value(label).help(format!("{}\n{info}", tree.path)));
                 }
             }
-            Stage::Confirm(tree) | Stage::Saving(tree) => {
+            Stage::Confirm(copy) | Stage::Saving(copy) => {
+                let tree = &copy.tree;
                 rows.push(Item::new(reference(tree), Action::Disabled).decor(Decor::Heading));
                 rows.push(Item::new(tree.path.as_str(), Action::Disabled).help(&tree.path));
-                if tree.incomplete {
+                if copy.incomplete {
                     utility::lines(
                         &mut rows,
                         say("Git has not finished this copy, so files are missing. It cannot be connected: an agent would treat them as deleted.", "Git не закончил эту копию, часть файлов отсутствует. Подключить её нельзя: агент примет эти файлы за удалённые."),
@@ -158,11 +149,13 @@ impl Browser {
                     rows.push(Item::new(say("Files and the current chat will stay unchanged.", "Файлы и текущий чат останутся без изменений."), Action::Disabled).decor(Decor::Footnote));
                     rows.push(Item::new(l.t(L::ExistingTree), action(Step::Connect)));
                 }
-                if matches!(self.stage, Stage::Confirm(_)) && self.removable(app, tree) {
+                if matches!(self.stage, Stage::Confirm(_)) && self.removable(app, copy) {
                     rows.push(Item::new(say("Remove from disk…", "Удалить с диска…"), action(Step::Remove)));
+                } else if copy.incomplete && !copy.created {
+                    utility::lines(&mut rows, &l.pick(Kept::Unproven.phrase()));
                 }
             }
-            Stage::Remove(tree) => {
+            Stage::Remove(WorkingCopy { tree, .. }) => {
                 rows.push(Item::new(tree.path.as_str(), Action::Disabled).value(&reference(tree)).help(&tree.path));
                 self.removal_rows(app, tree, action, &mut rows);
             }
@@ -188,7 +181,7 @@ impl App {
         }
         let request = token();
         let (view, query) = match step {
-            Step::Browse(project, source) => (Browser { project, source, stage: Stage::Reading(request, None) }, GitQuery::Worktrees),
+            Step::Browse(project, source) => (Browser { project, source, stage: Stage::Reading(request, None) }, GitQuery::Copies),
             Step::Pick(i) => {
                 let Panel::Worktrees(browser) = &p.kind else { return };
                 let Stage::Listed(trees) = &browser.stage else { return };
@@ -212,7 +205,7 @@ impl App {
                 let Panel::Worktrees(browser) = &p.kind else { return };
                 let (Stage::Confirm(tree) | Stage::Saving(tree)) = &browser.stage else { return };
                 let view = Browser { project: browser.project, source: browser.source.clone(), stage: Stage::Reading(request, Some(tree.clone())) };
-                (view, GitQuery::VerifyWorktree(tree.clone()))
+                (view, GitQuery::VerifyWorktree(tree.tree.clone()))
             }
         };
         if view.owner(self).is_none() {
@@ -225,12 +218,13 @@ impl App {
 
     fn delete_worktree(&mut self, request: u64) {
         let Some(Panel::Worktrees(browser)) = self.popup.as_ref().map(|p| &p.kind) else { return };
-        let Stage::Remove(tree) = &browser.stage else { return };
+        let Stage::Remove(copy) = &browser.stage else { return };
+        let tree = &copy.tree;
         if self.copy_operation() {
             self.error(self.lang().t(L::CopyBusy));
             return;
         }
-        if browser.owner(self).is_none() || !browser.removable(self, tree) {
+        if browser.owner(self).is_none() || !browser.removable(self, copy) || self.chats.values().any(|c| holds(&browser.copy(&copy.tree), &c.meta.root)) {
             self.error(self.lang().t(L::TreeSource));
             return;
         }
@@ -246,7 +240,7 @@ impl App {
         let Some(removal) = self.utilities.removal.take() else { return };
         let l = self.lang();
         let shown = matches!(self.popup.as_ref().map(|p| &p.kind), Some(Panel::Worktrees(view)) if matches!(view.stage, Stage::Removing(id, _) if id == removal.request));
-        if result.is_ok() {
+        if result.is_ok() || result.as_ref().is_err_and(|detail| detail == Kept::Record.phrase()) {
             let copy = TargetPath { target: removal.source.target.clone(), path: removal.tree.path.as_str().into() };
             let workspace = self.projects.iter().find(|p| p.id == removal.project).and_then(|p| p.workspaces.iter().find(|w| w.root == copy)).map(|w| w.id);
             if let Some(workspace) = workspace.filter(|id| !self.chats.values().any(|c| c.meta.workspace == *id)) {
@@ -256,11 +250,12 @@ impl App {
         if shown {
             let request = token();
             let view = Browser { project: removal.project, source: removal.source.clone(), stage: Stage::Reading(request, None) };
-            self.effects.push(Effect::ReadGit { request, root: removal.source, query: GitQuery::Worktrees });
+            self.effects.push(Effect::ReadGit { request, root: removal.source, query: GitQuery::Copies });
             self.show(Panel::Worktrees(Arc::new(view)), Rect::default());
         }
         match result {
             Ok(_) => self.error(if l.0 { "Рабочая копия удалена" } else { "Working copy removed" }),
+            Err(detail) if leaves_folder(&detail) => self.error(format!("{} {}", l.pick(&detail), removal.tree.path)),
             Err(detail) => self.error(l.pick(&detail)),
         }
     }
@@ -273,8 +268,8 @@ impl App {
         }
         let Some(project) = browser.owner(self) else { return };
         let stage = match (wanted, data) {
-            (None, Some(GitData::Worktrees(trees))) if trees.len() <= 128 => Stage::Listed(trees),
-            (Some(selected), Some(GitData::Verified(tree))) if selected == &tree && self.folders.len() < 64 => {
+            (None, Some(GitData::Copies { copies, .. })) if copies.len() <= 128 => Stage::Listed(copies),
+            (Some(selected), Some(GitData::Verified(tree))) if selected.tree == tree && self.folders.len() < 64 => {
                 let Some(root) = browser.destination(self, &tree) else {
                     self.popup = None;
                     self.error(self.lang().t(L::TreePath));
@@ -285,11 +280,11 @@ impl App {
                     self.effects.push(Effect::AddWorkspace { project: parent, target: root.target.clone(), path: root.path.to_string() });
                     self.folders.push_back(PendingFolder { project: parent, session: None, root, deadline: Instant::now() + Duration::from_secs(30) });
                 }
-                Stage::Saving(tree)
+                Stage::Saving(selected.clone())
             }
-            (None, Some(GitData::Worktrees(_))) => Stage::Failed(L::TreeLimit),
+            (None, Some(GitData::Copies { .. })) => Stage::Failed(L::TreeLimit),
             (None, _) => Stage::Failed(L::TreeList),
-            (Some(selected), Some(GitData::Verified(tree))) if selected != &tree => Stage::Failed(L::TreeChanged),
+            (Some(selected), Some(GitData::Verified(tree))) if selected.tree != tree => Stage::Failed(L::TreeChanged),
             (Some(_), Some(GitData::Verified(_))) => Stage::Failed(L::FolderBusy),
             (Some(_), _) => Stage::Failed(L::TreeVerify),
         };

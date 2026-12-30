@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(50);
-const COPY_WAIT: Duration = Duration::from_secs(1960);
-const CLEANUP_WAIT: Duration = Duration::from_secs(120);
+const COPY_WAIT: Duration = Duration::from_secs(2160);
+const CLEANUP_WAIT: Duration = Duration::from_secs(300);
 fn wire_tag(tag: Option<NativeId>) -> NativeId {
     tag.map_or_else(|| NativeId::from(""), |tag| format!("+{}", tag.as_str()).into())
 }
