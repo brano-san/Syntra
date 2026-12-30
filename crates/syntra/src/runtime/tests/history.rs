@@ -282,3 +282,40 @@ fn failed_storage_operations_retain_the_action_and_safe_reason_in_both_languages
         assert!(local.contains(action) && local.contains(reason), "{local}");
     }
 }
+
+#[test]
+fn finished_agent_history_is_released_after_saving_and_stays_readable() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    let agent = |status| Worker { id: "agent".into(), run: 1, kind: WorkerKind::Agent, parent: None, operation: None, title: "agent".into(), role: None, status, started_ms: Some(1), ended_ms: None, summary: None, output_path: None, can_stop: false, can_message: false };
+    let scope = || Scope::Worker("agent".into());
+    let mut out = Outbox::default();
+    out.emit(A, Scope::Foreground, AgentEvent::WorkerUpserted(agent(WorkerStatus::Running)));
+    out.emit(A, scope(), AgentEvent::TurnStarted { turn: "t".into(), origin: TurnOrigin::Unknown });
+    out.emit(A, scope(), AgentEvent::TextFinished { key: "text".into(), text: "agent result".into() });
+    out.emit(A, scope(), AgentEvent::TurnEnded { turn: "t".into(), outcome: TurnOutcome::Completed });
+    out.emit(A, Scope::Foreground, AgentEvent::WorkerUpserted(agent(WorkerStatus::Completed)));
+    e.route(connection, out);
+    advance(&mut e, 8);
+    advance(&mut e, 250);
+    let held = |e: &Engine| e.sessions[&A].state.stream(&"agent".into()).unwrap().live().count();
+    assert_eq!(held(&e), 1);
+    let batches: Vec<_> = log.store.lock().unwrap().iter().filter_map(|(_, write)| if let Write::Commit(batches) = write { Some(batches.clone()) } else { None }).flatten().collect();
+    let pending: Vec<_> = log.store.lock().unwrap().iter().filter(|(_, write)| matches!(write, Write::Commit(_))).map(|(ticket, _)| *ticket).collect();
+    for ticket in pending {
+        ack(&mut e, ticket);
+    }
+    assert_eq!(held(&e), 0);
+    let folder = std::env::temp_dir().join(NativeId::unique().as_str());
+    std::fs::create_dir(&folder).unwrap();
+    let store = syntra_store::Store::open(folder.join("history.sqlite")).unwrap();
+    let meta = e.sessions[&A].meta.clone();
+    let workspaces = vec![syntra_core::records::Workspace { id: meta.workspace, root: meta.root.clone() }];
+    store.create_project(syntra_core::records::Project { id: meta.project, name: "p".into(), workspaces, icon_revision: 0, has_icon: false, collapsed: false, archived: false, order: 1 }).unwrap().wait().unwrap();
+    store.create_session(meta).unwrap().wait().unwrap();
+    store.commit(batches, |_, _| ()).unwrap().wait().unwrap();
+    let saved = store.blocks(A, scope(), 0..1).unwrap().wait().unwrap();
+    assert!(matches!(&saved.blocks[0].body, Body::Assistant { text, .. } if text == "agent result"));
+    drop(store);
+    std::fs::remove_dir_all(folder).unwrap();
+}

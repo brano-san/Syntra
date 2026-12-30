@@ -523,6 +523,9 @@ impl Engine {
                     if self.storage.published.get(&id).is_some_and(|at| *at <= through) {
                         self.storage.published.remove(&id);
                     }
+                    if let Some(slot) = self.sessions.get_mut(&id) {
+                        slot.state.release_saved(through);
+                    }
                     if let Some(held) = &submit {
                         if let Some(pending) = self.sessions.get_mut(&id).and_then(|s| s.pending.as_mut()).filter(|p| p.submitted && p.through == through) {
                             pending.acknowledged = true;

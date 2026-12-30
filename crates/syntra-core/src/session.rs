@@ -125,6 +125,7 @@ pub struct PendingApproval {
     pub worker: Option<NativeId>,
     pub block: BlockId,
     pub answered: bool,
+    pub failures: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +218,7 @@ struct Stream {
     closed: std::collections::VecDeque<NativeId>,
     errors: Vec<BlockId>,
     run: Option<u32>,
+    written: u64,
 }
 
 impl Stream {
@@ -400,14 +402,18 @@ impl SessionState {
     }
 
     pub fn answered(&mut self, id: ApprovalId) -> bool {
-        self.mark_answered(id, true)
-    }
-
-    fn mark_answered(&mut self, id: ApprovalId, answered: bool) -> bool {
-        let Some(pending) = self.status.approvals.iter_mut().find(|pending| pending.request.id == id && pending.answered != answered) else { return false };
-        pending.answered = answered;
+        let Some(pending) = self.status.approvals.iter_mut().find(|pending| pending.request.id == id && !pending.answered) else { return false };
+        pending.answered = true;
         self.changed_status();
         true
+    }
+
+    fn reply_failed(&mut self, id: ApprovalId) {
+        if let Some(pending) = self.status.approvals.iter_mut().find(|pending| pending.request.id == id) {
+            pending.answered = false;
+            pending.failures = pending.failures.wrapping_add(1);
+            self.changed_status();
+        }
     }
 
     pub fn apply(&mut self, envelope: SessionEvent) -> bool {
@@ -495,7 +501,7 @@ impl SessionState {
             AgentEvent::ApprovalRequested(request) => self.approval_requested(at_ms, scope, request),
             AgentEvent::ApprovalResolved { id, resolution } => self.close_approval(at_ms, id, resolution),
             AgentEvent::ApprovalReplyFailed { id, retryable: true } => {
-                self.mark_answered(id, false);
+                self.reply_failed(id);
             }
             AgentEvent::ApprovalReplyFailed { id, .. } => self.close_approval(at_ms, id, ApprovalResolution::Withdrawn),
             AgentEvent::WorkerHistory { run, state } => {
@@ -752,7 +758,7 @@ impl SessionState {
         if worker.is_none() && request.blocking && self.main.turn.is_some() {
             self.main.transcript.request_interval(at_ms, true);
         }
-        self.status.approvals.push(PendingApproval { request, worker, block, answered: false });
+        self.status.approvals.push(PendingApproval { request, worker, block, answered: false, failures: 0 });
         self.status_dirty = true;
     }
 
@@ -875,6 +881,9 @@ impl SessionState {
         let mut changes = Vec::new();
         let streams = self.streams.iter_mut().map(|(worker, stream)| (Scope::Worker(worker.clone()), stream));
         for (scope, stream) in streams.chain([(Scope::Foreground, &mut self.main)]) {
+            if stream.transcript.is_dirty() {
+                stream.written = self.revision;
+            }
             changes.extend(stream.transcript.take_patches().into_iter().map(|patch| Change::Block { stream: scope.clone(), patch }));
             stream.transcript.evict(LIVE_BLOCKS, LIVE_BYTES);
         }
@@ -887,6 +896,24 @@ impl SessionState {
         }
         let from = std::mem::replace(&mut self.flushed, self.revision);
         Some(Batch { session: self.id, from, through: self.revision, changes: Arc::new(changes) })
+    }
+}
+
+impl SessionState {
+    pub fn release_saved(&mut self, through: u64) {
+        let (workers, offline) = (&self.workers, self.status.connection.is_none());
+        let finished = |id: &NativeId| {
+            workers.get(id).is_none_or(|worker| match worker.status {
+                WorkerStatus::Completed | WorkerStatus::Failed | WorkerStatus::Stopped => true,
+                WorkerStatus::Lost => offline,
+                _ => false,
+            })
+        };
+        for (id, stream) in &mut self.streams {
+            if stream.turn.is_none() && stream.written <= through && !stream.transcript.is_dirty() && stream.transcript.live().next().is_some() && finished(id) {
+                stream.transcript.release();
+            }
+        }
     }
 }
 

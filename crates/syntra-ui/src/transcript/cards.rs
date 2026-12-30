@@ -7,11 +7,17 @@ use unicode_segmentation::UnicodeSegmentation;
 
 const MEASURED_MESSAGE: usize = 1024;
 
+struct Sent {
+    id: ApprovalId,
+    failures: u32,
+    seen: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Questions {
     chosen: HashMap<(BlockId, usize), Vec<usize>>,
     input: HashMap<(BlockId, usize), String>,
-    sent: HashMap<BlockId, (ApprovalId, bool)>,
+    sent: HashMap<BlockId, Sent>,
     focus: Option<(BlockId, usize)>,
     asynchronous: Option<BlockId>,
     drafted: bool,
@@ -41,18 +47,14 @@ impl Questions {
                 self.clear(id);
             }
         }
-        let gone: Vec<_> = self.sent.iter().filter(|(_, (id, _))| !status.approvals.iter().any(|p| p.request.id == *id)).map(|(block, _)| *block).collect();
+        let gone: Vec<_> = self.sent.iter().filter(|(_, sent)| !status.approvals.iter().any(|p| p.request.id == sent.id)).map(|(block, _)| *block).collect();
         for block in gone {
             self.clear(block);
         }
-        self.sent.retain(|_, (id, seen)| {
-            let Some(p) = status.approvals.iter().find(|p| p.request.id == *id) else { return false };
-            if p.answered {
-                *seen = true;
-                true
-            } else {
-                !*seen
-            }
+        self.sent.retain(|_, sent| {
+            let Some(p) = status.approvals.iter().find(|p| p.request.id == sent.id) else { return false };
+            sent.seen |= p.answered;
+            p.failures == sent.failures && (p.answered || !sent.seen)
         });
     }
 
@@ -187,6 +189,7 @@ impl Questions {
         if self.sent.contains_key(&block.id) || id != request.id {
             return None;
         }
+        let failures = status.approvals.iter().find(|p| p.request.id == id)?.failures;
         let request = waiting(status, request, block.id)?;
         let option = request.options.get(i)?;
         let answers = match (&request.subject, &option.kind) {
@@ -201,7 +204,7 @@ impl Questions {
             self.chosen.retain(|key, _| !secret(key));
             self.input.retain(|key, _| !secret(key));
         }
-        self.sent.insert(block.id, (id, false));
+        self.sent.insert(block.id, Sent { id, failures, seen: false });
         Some(Effect::Agent(CommandEnvelope { session, connection: id.connection, command: AgentCommand::ResolveApproval { id, option: option.id.clone(), answers, note: None } }))
     }
 }

@@ -486,7 +486,7 @@ fn approval_once_and_stale() {
     let req = pending();
     let mut t = Test::new(vec![block(0, Body::Approval { request: req.clone(), worker: None, resolution: None })]);
     t.status.connection = Some(req.id.connection);
-    t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false });
+    t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false, failures: 0 });
     t.frame();
     let id = t.action(|a| matches!(a, Action::Reply(..)));
     t.status.connection = Some(ConnectionId(12));
@@ -515,7 +515,7 @@ fn rendered() {
         t.area = Rect::new(0., 0., w as f32, 920.);
         t.ru = ru;
         t.status.connection = Some(req.id.connection);
-        t.status.approvals.push(syntra_core::session::PendingApproval { request: req.clone(), worker: None, block: BlockId(3), answered: false });
+        t.status.approvals.push(syntra_core::session::PendingApproval { request: req.clone(), worker: None, block: BlockId(3), answered: false, failures: 0 });
         t.view.state.expanded = vec![Expanded::new(BlockId(2), None), Expanded::new(BlockId(2), Some(1))];
         t.frame();
         let mut canvas = Canvas::new(w, 920);
@@ -624,7 +624,7 @@ fn keyboard_questions_require_explicit_submission_and_reject_stale_actions() {
         t.frame();
         assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Reply(..))));
         t.status.connection = Some(request.id.connection);
-        t.status.approvals.push(syntra_core::session::PendingApproval { request: request.clone(), worker: None, block: BlockId(0), answered: false });
+        t.status.approvals.push(syntra_core::session::PendingApproval { request: request.clone(), worker: None, block: BlockId(0), answered: false, failures: 0 });
         t.frame();
         for key in [Key::Tab, Key::Down, Key::Space] {
             t.event(press(key));
@@ -664,7 +664,7 @@ fn questions_mask_secret_and_use_only_offered_option() {
     req.options = vec![ApprovalOption { id: "submit-42".into(), kind: ApprovalChoice::Answer, detail: None }];
     let mut t = Test::new(vec![block(0, Body::Approval { request: req.clone(), worker: None, resolution: None })]);
     t.status.connection = Some(req.id.connection);
-    t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false });
+    t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false, failures: 0 });
     t.frame();
     assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(..))));
     let pick = t.action(|a| matches!(a, Action::Choice(..)));
@@ -840,7 +840,7 @@ fn million_word_scroll_cost() {
 fn interactive(request: ApprovalRequest) -> Test {
     let mut t = Test::new(vec![block(0, Body::Approval { request: request.clone(), worker: None, resolution: None })]);
     t.status.connection = Some(request.id.connection);
-    t.status.approvals.push(syntra_core::session::PendingApproval { request, block: BlockId(0), answered: false, worker: None });
+    t.status.approvals.push(syntra_core::session::PendingApproval { request, block: BlockId(0), answered: false, failures: 0, worker: None });
     t
 }
 
@@ -2107,7 +2107,7 @@ fn form(questions: Vec<Question>) -> Test {
     }
     let mut t = Test::new(vec![block(0, Body::Approval { request: reloaded, worker: None, resolution: None })]);
     t.status.connection = Some(request.id.connection);
-    t.status.approvals.push(syntra_core::session::PendingApproval { request, block: BlockId(0), answered: false, worker: None });
+    t.status.approvals.push(syntra_core::session::PendingApproval { request, block: BlockId(0), answered: false, failures: 0, worker: None });
     t.area.h = 900.;
     t.frame();
     t
@@ -2170,4 +2170,20 @@ fn optional_form_field_can_be_left_empty() {
 fn form_buttons_name_different_actions() {
     let t = form(vec![field("title", false, false)]);
     assert!(t.contains("Skip") && t.contains("Deny · cancel the request"));
+}
+
+#[test]
+fn rejection_before_the_next_frame_unlocks_the_form() {
+    let mut t = form(vec![field("copies", false, false)]);
+    type_into(&mut t, 0, "three");
+    let reply = t.action(|a| matches!(a, Action::Reply(_, _, 0)));
+    t.event(Event::A11yInvoke(reply));
+    t.event(Event::A11yInvoke(reply));
+    assert_eq!(t.out.len(), 1);
+    t.frame();
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(..))));
+    t.status.approvals[0].failures += 1;
+    t.frame();
+    t.out.clear();
+    assert_eq!(submitted(&mut t).0["copies"], ["three"]);
 }

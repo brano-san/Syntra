@@ -96,7 +96,7 @@ fn panes_reveal_the_request_and_unread_result_without_consuming_a_draft() {
         reason: None,
         options: vec![ApprovalOption { id: "allow".into(), kind: ApprovalChoice::AllowOnce, detail: None }],
     };
-    let pending = PendingApproval { request: request.clone(), block: BlockId(1), worker: None, answered: false };
+    let pending = PendingApproval { request: request.clone(), block: BlockId(1), worker: None, answered: false, failures: 0 };
     let status = SessionStatus { connection: Some(request.id.connection), approvals: vec![pending], ..Default::default() };
     let reply = Arc::new(Block { id: BlockId(0), at_ms: 20, revision: 1, body: Body::Assistant { key: "answer".into(), text: "Готово".into(), complete: true, summary: None, duration_ms: None } });
     let meta = BlockMeta::of(&reply);

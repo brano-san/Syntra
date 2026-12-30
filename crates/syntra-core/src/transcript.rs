@@ -677,6 +677,12 @@ impl Transcript {
         self.early.clear();
     }
 
+    pub fn release(&mut self) {
+        self.close();
+        self.turn_plan = None;
+        self.evict(0, 0);
+    }
+
     pub fn evict(&mut self, keep: usize, keep_bytes: usize) {
         let retained = self.activity.agent_group.and_then(|id| self.block(id)).filter(|b| keep > 1 && b.weight() <= keep_bytes / 2);
         let (mut blocks, mut bytes, mut gone) = (usize::from(retained.is_some()), retained.map_or(0, |b| b.weight()), Vec::new());

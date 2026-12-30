@@ -779,3 +779,52 @@ fn file_review_requires_a_full_prior_snapshot_and_a_small_patch() {
         assert!(s.agent_edit(LINK, &"test".into(), "f").is_none());
     }
 }
+
+#[test]
+fn finished_worker_history_leaves_memory_only_after_it_is_saved() {
+    let mut s = state();
+    let agent = |id: &str, run, status| AgentEvent::WorkerUpserted(Worker { kind: WorkerKind::Agent, run, ..worker(id, status) });
+    let scoped = |s: &mut SessionState, id: &str, event| assert!(s.apply(event_on(LINK, Scope::Worker(id.into()), event)));
+    let names: Vec<String> = (0..1100).map(|index| format!("agent-{index}")).collect();
+    for id in &names {
+        feed(&mut s, agent(id, 1, WorkerStatus::Running));
+        scoped(&mut s, id, AgentEvent::TurnStarted { turn: "t".into(), origin: TurnOrigin::Unknown });
+        scoped(&mut s, id, AgentEvent::TextFinished { key: "text".into(), text: "result".repeat(100).into() });
+        scoped(&mut s, id, AgentEvent::Plan { key: "plan".into(), steps: vec![] });
+        if id != "agent-7" {
+            scoped(&mut s, id, AgentEvent::TurnEnded { turn: "t".into(), outcome: TurnOutcome::Completed });
+            feed(&mut s, agent(id, 1, WorkerStatus::Completed));
+        }
+    }
+    let held = |s: &SessionState| names.iter().filter(|id| s.stream(&id.as_str().into()).unwrap().live().next().is_some()).count();
+    s.release_saved(u64::MAX);
+    assert_eq!(held(&s), 1100);
+    let saved = s.take_batch().unwrap().through;
+    s.release_saved(saved - 1);
+    assert_eq!(held(&s), 1100);
+    let next = s.stream(&"agent-3".into()).unwrap().len();
+    scoped(&mut s, "agent-3", AgentEvent::Notice { severity: Severity::Info, text: "later".into(), detail: None });
+    s.release_saved(saved);
+    assert_eq!(held(&s), 2);
+    assert_eq!(s.stream(&"agent-3".into()).unwrap().len(), next + 1);
+    scoped(&mut s, "agent-5", AgentEvent::TextFinished { key: "text".into(), text: "result".into() });
+    assert!(!s.stream(&"agent-5".into()).unwrap().is_dirty());
+    feed(&mut s, agent("agent-5", 2, WorkerStatus::Running));
+    scoped(&mut s, "agent-5", AgentEvent::TurnStarted { turn: "u".into(), origin: TurnOrigin::Unknown });
+    scoped(&mut s, "agent-5", AgentEvent::TextFinished { key: "again".into(), text: "second".into() });
+    let ids: Vec<_> = s.stream(&"agent-5".into()).unwrap().live().map(|block| block.id).collect();
+    assert_eq!(ids, [BlockId(next as u32)]);
+}
+
+#[test]
+fn every_failed_reply_is_visible_in_the_status() {
+    let mut s = state();
+    feed(&mut s, AgentEvent::ApprovalRequested(request(1)));
+    let id = request(1).id;
+    for attempt in 1..=2 {
+        s.take_batch();
+        feed(&mut s, AgentEvent::ApprovalReplyFailed { id, retryable: true });
+        assert_eq!((s.status().approvals[0].answered, s.status().approvals[0].failures), (false, attempt));
+        assert!(s.has_changes() && s.answered(id));
+    }
+}
