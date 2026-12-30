@@ -130,11 +130,11 @@ impl App {
         let line_h = ui.line_height(Style::Strong).max(18. * k);
         let sub_h = ui.line_height(Style::Caption).max(16. * k);
         let gap = 6. * k;
-        let mut lines = [""; 2];
+        let mut lines = [""; 4];
         let count = paint::notice_lines(ui, &heading, width, Style::Strong, &mut lines);
-        let mut details = [""; 2];
+        let mut details = [""; 6];
         let n = paint::notice_lines(ui, &detail, width, Style::Caption, &mut details);
-        let mut message = [""; 3];
+        let mut message = [""; 12];
         let m = instruction.as_deref().map_or(0, |text| paint::notice_lines(ui, text, width, Style::Caption, &mut message));
         let widths: Vec<_> = actions.iter().map(|(_, text)| ui.measure(text, Style::Control).ceil() + 20. * k).collect();
         let mut rows = Vec::new();

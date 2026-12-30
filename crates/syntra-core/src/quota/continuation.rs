@@ -52,6 +52,12 @@ impl LimitPhase {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMark {
+    pub relative: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interruption {
     pub session: SessionId,
     pub generation: NativeId,
@@ -70,6 +76,8 @@ pub struct Interruption {
     pub executable: Option<String>,
     pub interrupted_ms: i64,
     pub blocks: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<SessionMark>,
 }
 
 impl Interruption {

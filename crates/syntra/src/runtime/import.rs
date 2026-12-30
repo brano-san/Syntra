@@ -1,10 +1,12 @@
 use super::*;
 use sha2::{Digest, Sha256};
 mod comparison;
+mod continued;
 mod lineage;
 #[cfg(test)]
 mod tests;
 pub(super) use comparison::Check;
+pub(super) use continued::{Finding, Probe};
 use std::hash::{Hash, Hasher};
 use syntra_core::{
     history::{Archive, Listing, Preview, Record},

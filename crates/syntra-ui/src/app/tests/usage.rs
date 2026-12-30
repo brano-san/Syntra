@@ -283,17 +283,9 @@ fn unavailable_settings_cannot_mutate_saved_preferences() {
     }
 }
 
-#[test]
-fn the_limit_card_shows_the_message_and_asks_once_the_reset_has_passed() {
-    let mut a = scene(0);
-    a.settings.language = Language::English;
-    let id = a.current().unwrap();
-    let c = a.chats.get_mut(&id).unwrap();
-    c.started = true;
-    c.status = SessionStatus::default();
-    let meta = c.meta.clone();
-    let wait = |phase, resets_at_ms, resumable| Interruption {
-        session: id,
+fn interruption(meta: &SessionMeta, phase: LimitPhase, resets_at_ms: Option<i64>, resumable: bool) -> Interruption {
+    Interruption {
+        session: meta.id,
         generation: "wait".into(),
         limit: syntra_core::event::UsageLimit { turn: "one".into(), account: Some("fixture".into()), limit_id: "five_hour".into(), resets_at_ms, resumable, windows: vec![], blocking_ids: vec![] },
         phase,
@@ -310,7 +302,46 @@ fn the_limit_card_shows_the_message_and_asks_once_the_reset_has_passed() {
         executable: None,
         interrupted_ms: 1,
         blocks: 0,
-    };
+        mark: None,
+    }
+}
+
+#[test]
+fn a_narrow_limit_card_shows_the_whole_message() {
+    use syntra_gfx::render::kind;
+    for language in [Language::English, Language::Russian] {
+        for (phase, reset) in [(LimitPhase::Question, 1000), (LimitPhase::Automatic, now_ms() + 3_600_000), (LimitPhase::Review, 1000)] {
+            let mut a = scene(0);
+            a.settings.language = language;
+            let id = a.current().unwrap();
+            let c = a.chats.get_mut(&id).unwrap();
+            c.started = true;
+            c.status = SessionStatus::default();
+            let wait = interruption(&c.meta.clone(), phase, Some(reset), true);
+            let mut next = a.quota.clone();
+            next.continuations = vec![wait];
+            a.replace_quota(next);
+            frame(&mut a, 420.);
+            let g = frame(&mut a, 420.);
+            let card = a.surface.tree.nodes.iter().find(|n| n.role == Role::Status && n.name.contains(CONTINUE_INSTRUCTION)).unwrap();
+            let ink = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+            let expected = card.name.split(" · ").map(ink).sum::<usize>();
+            let drawn = g.dl.instances.iter().filter(|i| matches!(i.kind, kind::GLYPH | kind::LCD_GLYPH) && card.bounds.contains(i.rect[0], i.rect[1])).count();
+            assert!(drawn >= expected, "{phase:?}: {drawn} of {expected}");
+        }
+    }
+}
+
+#[test]
+fn the_limit_card_shows_the_message_and_asks_once_the_reset_has_passed() {
+    let mut a = scene(0);
+    a.settings.language = Language::English;
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.started = true;
+    c.status = SessionStatus::default();
+    let meta = c.meta.clone();
+    let wait = |phase, reset, resumable| interruption(&meta, phase, reset, resumable);
     let mut show = |phase, reset, resumable| {
         let mut next = a.quota.clone();
         next.continuations = vec![wait(phase, reset, resumable)];

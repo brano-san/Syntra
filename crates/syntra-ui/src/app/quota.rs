@@ -145,6 +145,14 @@ pub(super) fn still_blocked(q: &QuotaEntry, now: i64) -> bool {
     q.blocked == Some(true) && !q.block_lapsed(now)
 }
 
+fn leading(q: &QuotaEntry, shown: impl Fn(&Measured) -> bool) -> Vec<&Measured> {
+    let mut windows: Vec<_> = q.ordered().into_iter().filter(|m| shown(m)).enumerate().collect();
+    windows.sort_by_key(|(_, m)| !m.exhausted());
+    windows.truncate(2);
+    windows.sort_by_key(|(place, _)| *place);
+    windows.into_iter().map(|(_, m)| m).collect()
+}
+
 fn effective_reading(reading: Reading, unavailable: bool) -> Reading {
     match reading {
         Reading::Percent { used, .. } if unavailable => Reading::Percent { used, stale: true },
@@ -264,14 +272,14 @@ impl Toolbar {
                 help.push_str(if l.0 { "Аккаунт недоступен" } else { "Account unavailable" });
             } else if let Some(q) = q.filter(|e| still_blocked(e, now)) {
                 help.push_str(&format!("{} · {}", provider.label(), l.t(L::Blocked)));
-                for m in q.ordered().into_iter().filter(|m| m.bucket.resets_at_ms.is_some_and(|at| at > now)).take(2) {
-                    ticking = true;
+                for m in leading(q, |m| m.bucket.resets_at_ms.map_or(m.exhausted(), |at| at > now)) {
+                    ticking |= m.bucket.resets_at_ms.is_some();
                     help.push('\n');
                     help.push_str(&details(l, q, m, now, &app.zone));
                 }
                 gauges.push(Gauge { window: String::new(), reading: Reading::Threshold(BucketStatus::Exhausted), value: "!".into(), reset: String::new() });
             } else if let Some(q) = q.filter(|q| !q.buckets.is_empty()) {
-                for m in q.ordered().into_iter().take(2) {
+                for m in leading(q, |_| true) {
                     let reading = effective_reading(q.reading(m, now), offline || failed);
                     let reset = m.bucket.resets_at_ms.filter(|t| *t > now).map(|t| countdown(l, t, now)).unwrap_or_default();
                     if !reset.is_empty() || matches!(reading, Reading::Percent { stale: false, .. }) {

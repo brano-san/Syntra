@@ -86,3 +86,25 @@ fn failed_identity_refresh_cannot_authorize_a_continuation_from_cached_data() {
         assert!(a.account_tag().is_some());
     }
 }
+
+#[test]
+fn an_abandoned_refresh_is_replaced_and_its_late_limits_are_ignored() {
+    let mut a = live("chatgpt", Value::Null);
+    let mut out = Outbox::default();
+    a.refresh_account(NOW, &mut out);
+    a.refresh_account(NOW + 1, &mut out);
+    assert_eq!(out.lines.len(), 2);
+    a.abandon_refresh();
+    let limits = |id: i64| json!({"id":id,"result":{"accountId":"owner","rateLimits":{"limitId":"codex","primary":{"windowDurationMins":300,"usedPercent":10}}}});
+    assert!(send_event(&mut a, limits(7)).account.is_empty());
+    assert!(a.account_unconfirmed() && a.continuation_account().is_none());
+    a.refresh_account(NOW - 5000, &mut out);
+    assert_eq!(out.lines.len(), 4);
+    let account = |id: i64| json!({"id":id,"result":{"account":{"type":"chatgpt","planType":"pro","email":"lab@example.invalid"}}});
+    assert!(send_event(&mut a, account(6)).account.is_empty());
+    assert!(a.account_unconfirmed());
+    send_event(&mut a, account(8));
+    let fresh = send_event(&mut a, limits(9));
+    assert!(matches!(fresh.account.as_slice(), [AgentEvent::Quota(q)] if q.coverage == QuotaCoverage::Full { asked_ms: NOW - 5000 }));
+    assert!(!a.account_unconfirmed() && a.continuation_account().is_some());
+}

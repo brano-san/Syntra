@@ -280,7 +280,7 @@ fn a_clock_moved_back_keeps_usage_fresh_without_repeated_checks() {
 }
 
 #[test]
-fn a_reply_refused_after_a_small_clock_step_waits_before_the_next_check() {
+fn a_small_clock_step_back_accepts_the_reply_without_repeated_checks() {
     let (mut e, log) = engine();
     start(&mut e, &log, A, ProviderKind::Codex);
     let scope = e.sessions[&A].scope();
@@ -304,8 +304,33 @@ fn a_reply_refused_after_a_small_clock_step_waits_before_the_next_check() {
     assert_eq!(log.refresh.load(Ordering::Acquire), before + 1);
     let asked_ms = e.ms;
     event(&mut e, A, observation("first", QuotaCoverage::Full { asked_ms }, 70.));
+    assert_eq!(e.quota.entry(&scope).unwrap().buckets[0].bucket.used_percent, Some(70.));
     for _ in 0..55 {
         advance(&mut e, 1000);
     }
     assert_eq!(log.refresh.load(Ordering::Acquire), before + 1);
+}
+
+#[test]
+fn a_reply_after_a_timeout_and_a_clock_moved_back_is_accepted() {
+    for back in [30_000, 3_600_000] {
+        let (mut e, log) = engine();
+        start(&mut e, &log, A, ProviderKind::Codex);
+        let scope = e.sessions[&A].scope();
+        log.hold_refresh.store(true, Ordering::Release);
+        let first = e.ms;
+        event(&mut e, A, observation("first", QuotaCoverage::Full { asked_ms: first }, 40.));
+        advance(&mut e, 61_000);
+        manual(&mut e, &scope, 1);
+        let late = e.ms;
+        advance(&mut e, 16_000);
+        advance(&mut e, 61_000);
+        e.ms = late - back;
+        manual(&mut e, &scope, 2);
+        let asked_ms = e.ms;
+        event(&mut e, A, observation("first", QuotaCoverage::Full { asked_ms: late }, 99.));
+        advance(&mut e, 10);
+        event(&mut e, A, observation("first", QuotaCoverage::Full { asked_ms }, 70.));
+        assert_eq!(e.quota.entry(&scope).unwrap().buckets[0].bucket.used_percent, Some(70.), "{back}");
+    }
 }

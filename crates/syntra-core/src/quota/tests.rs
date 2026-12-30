@@ -289,10 +289,10 @@ fn readings_from_a_future_clock_are_settled_and_no_longer_block_new_ones() {
     let mut cache = QuotaCache::default();
     cache.observe(key.clone(), 2 * HOUR, seen(Some("a"), full(2 * HOUR), vec![bucket(300, Some(10.0), Some(9 * HOUR))]));
     let near = cache.clone();
-    assert!(!cache.settle(2 * HOUR - 30_000));
+    assert!(!cache.settle(2 * HOUR - 30_000, REFRESH_FLOOR_MS));
     assert_eq!(cache, near);
-    assert!(cache.settle(HOUR));
-    assert!(!cache.settle(HOUR));
+    assert!(cache.settle(HOUR, REFRESH_FLOOR_MS));
+    assert!(!cache.settle(HOUR, REFRESH_FLOOR_MS));
     let entry = cache.entry(&key).unwrap();
     assert!(matches!(entry.reading(&entry.buckets[0], HOUR), Reading::Percent { stale: true, .. }));
     assert!(cache.observe(key, HOUR + 5, seen(Some("a"), full(HOUR + 1), vec![bucket(300, Some(70.0), Some(9 * HOUR))])));
@@ -320,4 +320,21 @@ fn a_block_lapses_after_the_exhausted_window_or_every_known_reset() {
     let mut undated = QuotaCache::default();
     undated.observe(key.clone(), 10, blocked);
     assert!(!undated.entry(&key).unwrap().block_lapsed(i64::MAX));
+}
+
+#[test]
+fn a_clock_moved_back_keeps_the_pinned_account() {
+    const HOUR: i64 = 3_600_000;
+    let key = scope(Target::Local);
+    let mut cache = QuotaCache::default();
+    cache.observe(key.clone(), 2 * HOUR, seen(Some("a"), full(2 * HOUR), vec![bucket(300, Some(10.0), None)]));
+    let pin = cache.entry(&key).unwrap().pin().unwrap();
+    let profile = cache.profile(&key);
+    assert!(cache.settle(HOUR, REFRESH_FLOOR_MS));
+    assert_eq!(cache.entry(&key).unwrap().pin(), Some(pin.clone()));
+    assert_eq!(cache.profile(&key), profile);
+    assert!(cache.observe(key.clone(), HOUR + 5, seen(Some("a"), full(HOUR + 1), vec![bucket(300, Some(70.0), None)])));
+    assert_eq!(cache.entry(&key).unwrap().pin(), Some(pin.clone()));
+    assert!(cache.observe(key.clone(), HOUR + 900, seen(Some("b"), full(HOUR + 8), vec![bucket(300, Some(5.0), None)])));
+    assert_ne!(cache.entry(&key).unwrap().pin(), Some(pin));
 }

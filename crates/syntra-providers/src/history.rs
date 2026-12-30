@@ -535,6 +535,10 @@ impl Parser {
         !self.mixed && matching && self.preview.source.directory == source.directory && self.preview.source.profile == source.profile
     }
 
+    pub fn has_prompt(&self) -> bool {
+        self.records.iter().any(|(_, record)| matches!(record, Record::User { .. }))
+    }
+
     pub fn has_title(&self) -> bool {
         !self.preview.title.is_empty()
     }

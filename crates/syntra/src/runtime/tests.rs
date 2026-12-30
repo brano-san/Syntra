@@ -43,6 +43,7 @@ struct Log {
     history_file: Mutex<Option<Result<Vec<u8>>>>,
     history_blocks: Mutex<Vec<Arc<Block>>>,
     history_growing: AtomicBool,
+    session_file: Mutex<Option<String>>,
 }
 
 impl HostPort for Arc<Log> {
@@ -72,6 +73,9 @@ impl WorkPort for Log {
     fn request(&self, target: &Target, request: Request, _: &Cancellation) -> Result<Reply> {
         if matches!(target, Target::Wsl(wsl) if wsl.registration.as_ref() == "fixture-history") {
             return history::reply(request, self.history_file.lock().unwrap().as_ref(), self.history_growing.load(Ordering::Relaxed));
+        }
+        if let Some(text) = self.session_file.lock().unwrap().as_ref().filter(|_| matches!(&request, Request::List { .. }) || matches!(&request, Request::Stat { path, .. } | Request::Read { path, .. } if path.contains("/projects"))) {
+            return Ok(limits::session_file(request, text.as_bytes()));
         }
         match request {
             Request::GitChanges { paths, .. } if target.is_local() => {

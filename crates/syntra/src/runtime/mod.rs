@@ -321,7 +321,7 @@ fn unix_ms() -> i64 {
 impl Engine {
     fn new(mut startup: Startup, ports: Ports, pool: work::Pool, wake: Arc<AtomicBool>) -> Self {
         let mut snapshot = startup.snapshot;
-        snapshot.quota.settle(unix_ms());
+        snapshot.quota.settle(unix_ms(), 0);
         let mut queues = HashMap::new();
         for session in &mut snapshot.sessions {
             if !session.draft.queued.is_empty() {

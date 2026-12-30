@@ -25,6 +25,7 @@ struct Retry {
 struct Check {
     until: Instant,
     asked: Option<(ConnectionId, i64)>,
+    inspecting: Option<NativeId>,
     manual: bool,
 }
 
@@ -263,6 +264,7 @@ impl Engine {
                     executable: ready.executable.clone(),
                     interrupted_ms: self.ms,
                     blocks: 0,
+                    mark: None,
                 });
             }
             _ => {}
@@ -283,6 +285,11 @@ impl Engine {
         wait.blocks = s.state.transcript().len() as u32;
         let rejected = wait.phase == Phase::Review && wait.limit.resumable;
         let scope = wait.scope.clone();
+        if wait.limit.resumable {
+            if let Some(facts) = self.facts.get(&wait.scope.target) {
+                let _ = self.probe_session(import::Probe::new(&wait, &facts.home, None));
+            }
+        }
         self.quota.continuations.push(wait);
         self.emit(Update::Quota(self.quota.clone()));
         self.publish_one(id);
@@ -372,7 +379,7 @@ impl Engine {
             return;
         }
         if self.updating(w.scope.provider, &w.scope.target) {
-            self.continuation.checks.insert(id, Check { until: self.now, asked: None, manual });
+            self.continuation.checks.insert(id, Check { until: self.now, asked: None, inspecting: None, manual });
             self.postpone_check(id);
             return;
         }
@@ -392,14 +399,22 @@ impl Engine {
         if let Some(tag) = w.account {
             self.continuation.stagger.insert((w.scope.provider, tag), self.now + Duration::from_secs(2));
         }
-        self.continuation.checks.insert(id, Check { until: self.now + CHECK_TIMEOUT, asked: None, manual });
+        self.continuation.checks.insert(id, Check { until: self.now + CHECK_TIMEOUT, asked: None, inspecting: None, manual });
         if reconnect {
             self.reconnect(id);
         }
         self.advance_check(id);
     }
 
+    fn unconfirmed(&self, conn: ConnectionId) -> bool {
+        self.processes.get(&conn).is_some_and(|p| p.adapter.account_unconfirmed())
+    }
+
     fn verified(&self, w: &Interruption, conn: ConnectionId) -> bool {
+        self.suitable(w, conn) && self.processes.get(&conn).is_some_and(|p| p.adapter.continuation_account() == w.account)
+    }
+
+    fn suitable(&self, w: &Interruption, conn: ConnectionId) -> bool {
         let Some(s) = self.sessions.get(&w.session) else { return false };
         let Some(p) = self.processes.get(&conn) else { return false };
         let status = s.state.status();
@@ -425,7 +440,6 @@ impl Engine {
             && ready.cwd == w.root.path.as_ref()
             && ready.executable == w.executable
             && w.account.is_some()
-            && p.adapter.continuation_account() == w.account
             && p.account_error(s.meta.history.account).is_none()
             && p.scope == w.scope
     }
@@ -458,15 +472,21 @@ impl Engine {
             self.postpone_check(id);
             return;
         }
-        if !self.verified(w, conn) {
+        let unconfirmed = self.unconfirmed(conn);
+        if !(self.verified(w, conn) || unconfirmed && self.suitable(w, conn)) {
             self.refuse_check(id, c.manual);
             return;
         }
+        let scope = w.scope.clone();
         if c.manual {
-            self.reserve(id, conn);
+            if unconfirmed {
+                self.postpone_check(id);
+                self.read_on(scope, true, Some(conn));
+            } else {
+                self.reserve(id, conn);
+            }
             return;
         }
-        let scope = w.scope.clone();
         if let Some(c) = self.continuation.checks.get_mut(&id) {
             c.asked = Some((conn, self.ms));
         }
@@ -481,10 +501,10 @@ impl Engine {
                 QuotaCoverage::Full { asked_ms } => Some(asked_ms),
                 _ => None,
             };
-            if asked.is_some_and(|ms| ms < w.interrupted_ms) {
+            let current = self.continuation.checks.get(&id).and_then(|c| c.asked).is_some_and(|(source, at)| source == conn && asked == Some(at));
+            if !current && asked.is_some_and(|ms| ms < w.interrupted_ms) {
                 continue;
             }
-            let current = self.continuation.checks.get(&id).and_then(|c| c.asked).is_some_and(|(source, at)| source == conn && asked.is_some_and(|ms| ms >= at));
             let observed = &seen;
             if observed.account.is_none() && !current && !matches!(observed.availability, QuotaAvailability::SignedOut | QuotaAvailability::Unsupported) {
                 continue;
@@ -506,7 +526,8 @@ impl Engine {
                     self.continuation.checks.remove(&id);
                     self.continuation.retries.remove(&id);
                 }
-                LimitState::Available if current && w.phase.scheduled() && w.limit.resets_at_ms.is_none_or(|ms| ms <= self.ms) => self.reserve(id, conn),
+                LimitState::Available if current && self.unconfirmed(conn) => self.postpone_check(id),
+                LimitState::Available if current && w.phase.scheduled() && w.limit.resets_at_ms.is_none_or(|ms| ms <= self.ms) => self.inspect(id, conn),
                 LimitState::Available if w.phase.scheduled() && w.limit.resets_at_ms.is_none() && asked.is_some_and(|ms| ms > w.interrupted_ms) => {
                     self.continuation.available.insert(id);
                 }
@@ -527,7 +548,61 @@ impl Engine {
         }
     }
 
+    fn inspect(&mut self, id: SessionId, conn: ConnectionId) {
+        if self.continuation.checks.get(&id).is_none_or(|check| check.inspecting.is_some()) {
+            return;
+        }
+        let Some(w) = self.wait(id) else { return };
+        if w.mark.is_none() {
+            self.reserve(id, conn);
+            return;
+        }
+        let token = NativeId::unique();
+        let Some(probe) = self.facts.get(&w.scope.target).map(|facts| import::Probe::new(w, &facts.home, Some(token.clone()))) else {
+            self.postpone_check(id);
+            return;
+        };
+        if self.probe_session(probe).is_err() {
+            self.postpone_check(id);
+        } else if let Some(check) = self.continuation.checks.get_mut(&id) {
+            check.inspecting = Some(token);
+            check.until = self.now + CHECK_TIMEOUT;
+        }
+    }
+
+    pub(super) fn session_checked(&mut self, probe: import::Probe, finding: import::Finding) {
+        let id = probe.session;
+        let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id && w.generation == probe.generation) else { return };
+        if let import::Finding::Marked(mark) = finding {
+            w.mark = Some(mark);
+            self.save_limits();
+            return;
+        }
+        let Some(conn) = self.continuation.checks.get(&id).filter(|check| probe.token.is_some() && check.inspecting == probe.token).and_then(|check| check.asked).map(|(conn, _)| conn) else { return };
+        if matches!(finding, import::Finding::Unchanged) {
+            self.reserve(id, conn);
+            return;
+        }
+        w.phase = Phase::Question;
+        w.mark = None;
+        w.limit.resets_at_ms = w.limit.resets_at_ms.or(Some(self.ms));
+        self.continuation.checks.remove(&id);
+        self.continuation.retries.remove(&id);
+        self.save_limits();
+        self.failure(
+            Some(id),
+            self.local(syntra_core::phrase!(
+                "This session changed outside Syntra after the usage limit, or its history file could not be read. Nothing was sent. Check the session before continuing.",
+                "После остановки по лимиту эта сессия изменилась вне Syntra или файл её истории не прочитан. Ничего не отправлено. Проверьте сессию, прежде чем продолжать."
+            )),
+        );
+    }
+
     fn reserve(&mut self, id: SessionId, conn: ConnectionId) {
+        if self.unconfirmed(conn) {
+            self.postpone_check(id);
+            return;
+        }
         let Some(check) = self.continuation.checks.remove(&id) else { return };
         let Some(w) = self.wait(id) else { return };
         if !self.verified(w, conn) || !check.manual && (!w.phase.scheduled() || w.phase.reconcile(self.settings.limit_policy) != w.phase) {
@@ -568,6 +643,17 @@ impl Engine {
         let Some(a) = self.continuation.attempts.get(&id).filter(|a| a.key == key && !a.sent) else { return };
         let conn = a.connection;
         let Some(w) = self.wait(id) else { return };
+        if success && a.authorization.scheduled() && w.phase == Phase::Dispatching && self.unconfirmed(conn) {
+            let authorization = a.authorization;
+            self.continuation.attempts.remove(&id);
+            if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
+                w.phase = authorization;
+            }
+            self.postpone_check(id);
+            self.save_limits();
+            self.reconcile_limits();
+            return;
+        }
         if !success || w.phase != Phase::Dispatching || a.authorization.reconcile(self.settings.limit_policy) != a.authorization || !self.verified(w, conn) || a.authorization.scheduled() && w.limit.resets_at_ms.is_some_and(|at| at > self.ms) {
             self.review_wait(id);
             return;

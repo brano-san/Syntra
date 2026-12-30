@@ -75,6 +75,7 @@ pub struct CodexAdapter {
     buffered_bytes: usize,
     approvals: approvals::Approvals,
     account: account::Account,
+    refresh_abandoned: bool,
     owner_epoch: u64,
     terminals_unavailable: bool,
     supports_177: bool,
@@ -126,6 +127,7 @@ impl CodexAdapter {
             buffered_bytes: 0,
             approvals: Default::default(),
             account: Default::default(),
+            refresh_abandoned: false,
             owner_epoch: 0,
             terminals_unavailable: false,
             supports_177: false,
@@ -189,6 +191,9 @@ impl Adapter for CodexAdapter {
     }
     fn continuation_account(&self) -> Option<u64> {
         self.account.tag.filter(|_| self.account.verified && self.account.chatgpt && !self.account.stale && !self.account.signed_out)
+    }
+    fn account_unconfirmed(&self) -> bool {
+        self.phase == Phase::Ready && self.account.checked && !self.account.verified && !self.account.stale && !self.account.signed_out
     }
     fn legacy_account_tag(&self) -> Option<u64> {
         self.account.legacy_tag
@@ -292,6 +297,12 @@ impl Adapter for CodexAdapter {
         if self.phase == Phase::Ready {
             self.read_account(now_ms, out);
         }
+    }
+
+    fn abandon_refresh(&mut self) {
+        self.pending.retain(|_, p| !matches!(p, Pending::Limits(_)));
+        self.account.deferred = None;
+        self.refresh_abandoned = true;
     }
 
     fn line(&mut self, now_ms: i64, line: &[u8], out: &mut Outbox) {

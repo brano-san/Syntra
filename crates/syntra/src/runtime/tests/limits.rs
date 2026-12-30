@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::{json, Value};
 use syntra_core::quota::{LimitChoice as Choice, LimitPhase as Phase, LimitPolicy as Policy};
 
 fn interrupt(e: &mut Engine, id: SessionId, turn: &str, delay: i64) {
@@ -477,4 +478,278 @@ fn the_sent_instruction_is_recorded_in_the_chat_and_choices_are_saved_durably() 
     choose(&mut e, A, Choice::Cancel);
     let ticket = log.ticket(|w| matches!(w, Write::Limits(cache) if cache.continuations[0].phase == Phase::Paused));
     ack(&mut e, ticket);
+}
+
+fn live(provider: ProviderKind) -> (Engine, Arc<Log>, ConnectionId, usize) {
+    let (mut e, log) = setup(provider, Policy::Automatic);
+    let conn = e.sessions[&A].connection().unwrap();
+    let mut out = Outbox::default();
+    let mut adapter: Box<dyn Adapter> = match provider {
+        ProviderKind::Claude => Box::new(syntra_providers::claude::ClaudeAdapter::new(conn, A, e.sessions[&A].spec())),
+        _ => Box::new(syntra_providers::codex::CodexAdapter::new(conn, Target::Local)),
+    };
+    if provider == ProviderKind::Codex {
+        adapter.attach(A, e.sessions[&A].spec(), &mut out);
+    }
+    adapter.set_prompt_suggestions(e.settings.prompt_suggestions);
+    adapter.started(0, &mut out);
+    let external = &e.sessions[&A].state.status().ready.as_ref().unwrap().external_id;
+    let mut written = 0;
+    while let Some(line) = out.lines.get(written) {
+        let rpc: Value = serde_json::from_slice(&line.bytes).unwrap();
+        written += 1;
+        let result = match name(&rpc) {
+            "thread/start" | "thread/resume" => json!({"thread":{"id":external.as_str()}}),
+            "model/list" => json!({"data":[]}),
+            _ => match healthy(&rpc) {
+                Some(result) => result,
+                None => continue,
+            },
+        };
+        adapter.line(1, success(&rpc, result).to_string().as_bytes(), &mut out);
+    }
+    assert!(adapter.continuation_account().is_some());
+    Arc::make_mut(&mut e.sessions.get_mut(&A).unwrap().meta.history).account = adapter.account_tag();
+    e.processes.get_mut(&conn).unwrap().adapter = adapter;
+    let sent = log.lines().len();
+    interrupt(&mut e, A, "one", 100_000);
+    e.quota.continuations[0].limit.account = Some(if provider == ProviderKind::Claude { "verified:owner:org:max" } else { "fixture" }.into());
+    (e, log, conn, sent)
+}
+
+fn name(rpc: &Value) -> &str {
+    rpc["method"].as_str().or_else(|| rpc["request"]["subtype"].as_str()).or_else(|| rpc["type"].as_str()).unwrap()
+}
+
+fn success(rpc: &Value, result: Value) -> Value {
+    match rpc["request_id"].as_str() {
+        Some(id) => json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":result}}),
+        None => json!({"id":rpc["id"],"result":result}),
+    }
+}
+
+fn healthy(rpc: &Value) -> Option<Value> {
+    Some(match name(rpc) {
+        "initialize" => json!({"stored_login_organization_uuid":"org","capabilities":["get_usage_detached_v1"],"account":{"accountId":"owner","apiProvider":"firstParty","tokenSource":"claude.ai","subscriptionType":"max"}}),
+        "account/read" => json!({"account":{"type":"chatgpt","planType":"pro","email":"sample@example.invalid"}}),
+        "account/rateLimits/read" => json!({"accountId":"fixture","rateLimits":{"limitId":"five_hour","primary":{"usedPercent":11,"windowDurationMins":300}}}),
+        "get_usage" => json!({"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":11}}}),
+        _ => return None,
+    })
+}
+
+fn exchange(e: &mut Engine, log: &Log, conn: ConnectionId, sent: &mut usize, reply: impl Fn(&Value) -> Option<Value>) -> Vec<Value> {
+    let mut seen = Vec::new();
+    while let Some((_, bytes)) = log.lines().get(*sent).cloned() {
+        *sent += 1;
+        if let Some((_, tag, _)) = e.processes[&conn].writing.clone() {
+            e.host_event(HostEvent::Written { connection: conn, tag });
+        }
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            let rpc: Value = serde_json::from_slice(line).unwrap();
+            if let Some(answer) = reply(&rpc) {
+                e.host_event(HostEvent::Line { connection: conn, bytes: answer.to_string().into_bytes() });
+            }
+            seen.push(rpc);
+        }
+    }
+    seen
+}
+
+fn names(seen: &[Value]) -> Vec<&str> {
+    seen.iter().map(name).collect()
+}
+
+fn continued(e: &mut Engine, log: &Log, conn: ConnectionId, sent: &mut usize) -> bool {
+    ack(e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+    let seen = exchange(e, log, conn, sent, |_| None);
+    seen.iter().filter(|rpc| rpc.to_string().contains(syntra_core::quota::CONTINUE_INSTRUCTION)).count() == 1
+}
+
+#[test]
+fn a_silent_provider_is_asked_again_and_its_late_answer_is_ignored() {
+    for provider in ProviderKind::ALL {
+        let (mut e, log, conn, mut sent) = live(provider);
+        advance(&mut e, 100_000);
+        let silent = exchange(&mut e, &log, conn, &mut sent, |_| None);
+        assert_eq!(names(&silent), if provider == ProviderKind::Claude { vec!["get_usage"] } else { vec!["account/read", "account/rateLimits/read"] });
+        advance(&mut e, 16_000);
+        for rpc in &silent {
+            let late = success(rpc, healthy(rpc).unwrap());
+            e.host_event(HostEvent::Line { connection: conn, bytes: late.to_string().into_bytes() });
+        }
+        assert_eq!(e.quota.continuations[0].phase, Phase::Automatic);
+        assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Reserve(..))));
+        let mut asked = Vec::new();
+        for _ in 0..120 {
+            advance(&mut e, 1000);
+            asked = exchange(&mut e, &log, conn, &mut sent, |rpc| Some(success(rpc, healthy(rpc)?)));
+            if !asked.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(names(&asked), names(&silent));
+        assert!(continued(&mut e, &log, conn, &mut sent), "{provider:?}");
+    }
+}
+
+#[test]
+fn an_unconfirmed_codex_account_is_read_again_before_anything_is_sent() {
+    let failure = |rpc: &Value| json!({"id":rpc["id"],"error":{"code":-1,"message":"offline"}});
+    for limits_fail in [true, false] {
+        let (mut e, log, conn, mut sent) = live(ProviderKind::Codex);
+        advance(&mut e, 100_000);
+        for _ in 0..2 {
+            for _ in 0..200 {
+                let asked = exchange(&mut e, &log, conn, &mut sent, |rpc| Some(if limits_fail || name(rpc) == "account/read" { failure(rpc) } else { success(rpc, healthy(rpc)?) }));
+                if !asked.is_empty() {
+                    assert_eq!(names(&asked), ["account/read", "account/rateLimits/read"]);
+                    break;
+                }
+                advance(&mut e, 1000);
+            }
+            assert!(e.processes[&conn].adapter.continuation_account().is_none());
+            assert_eq!(e.quota.continuations[0].phase, Phase::Automatic);
+        }
+        choose(&mut e, A, Choice::Resume);
+        assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Reserve(..))));
+        for _ in 0..400 {
+            exchange(&mut e, &log, conn, &mut sent, |rpc| Some(success(rpc, healthy(rpc)?)));
+            if log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Reserve(..))) {
+                break;
+            }
+            advance(&mut e, 1000);
+        }
+        assert!(e.processes[&conn].adapter.continuation_account().is_some());
+        assert!(continued(&mut e, &log, conn, &mut sent));
+    }
+}
+
+#[test]
+fn another_codex_account_after_a_failed_check_stops_the_plan() {
+    let (mut e, log, conn, mut sent) = live(ProviderKind::Codex);
+    advance(&mut e, 100_000);
+    exchange(&mut e, &log, conn, &mut sent, |rpc| Some(json!({"id":rpc["id"],"error":{"code":-1,"message":"offline"}})));
+    for _ in 0..200 {
+        advance(&mut e, 1000);
+        exchange(&mut e, &log, conn, &mut sent, |rpc| Some(success(rpc, if name(rpc) == "account/read" { json!({"account":{"type":"chatgpt","email":"other@example.invalid"}}) } else { healthy(rpc)? })));
+    }
+    assert!(e.quota.continuations.iter().all(|w| w.phase == Phase::Review));
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Reserve(..))));
+}
+
+#[test]
+fn a_clock_moved_back_after_the_interruption_does_not_lose_the_check() {
+    let (mut e, log) = setup(ProviderKind::Codex, Policy::Automatic);
+    interrupt(&mut e, A, "one", 1000);
+    e.quota.continuations[0].limit.resets_at_ms = Some(e.ms - 3_600_000);
+    e.ms -= 3_600_000;
+    advance(&mut e, 1000);
+    observation(&mut e, A, None);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+    assert_eq!(log.commands.lock().unwrap().len(), 1);
+}
+
+const THREAD: &str = "12345678-1000-4000-8000-000000000001";
+
+pub(super) fn session_file(request: Request, content: &[u8]) -> Reply {
+    use syntra_host::proto::{DirEntry, FileStat, Payload};
+    let size = content.len() as u64;
+    match request {
+        Request::Stat { path, .. } => Reply::Stat(FileStat { directory: !path.ends_with(".jsonl"), path, size, modified_ms: 0 }),
+        Request::List { path, .. } => {
+            let directory = path.ends_with("/projects");
+            let name = if directory { "-project".into() } else { format!("{THREAD}.jsonl") };
+            Reply::Entries { entries: vec![DirEntry { name, directory, size }], truncated: false }
+        }
+        Request::Read { offset, .. } => Reply::Bytes { bytes: Payload(content[offset as usize..].to_vec()), total: size },
+        other => panic!("{other:?}"),
+    }
+}
+
+fn row(kind: &str, id: &str, text: &str, meta: bool) -> String {
+    format!("{}\n", json!({"type":kind,"uuid":id,"sessionId":THREAD,"cwd":"/","isMeta":meta,"message":{"role":kind,"content":text}}))
+}
+
+fn recorded(policy: Policy) -> (Engine, Arc<Log>) {
+    let (mut e, log) = engine();
+    log.limit_account.store(123, Ordering::Release);
+    e.settings.limit_policy = policy;
+    e.effect(Effect::OpenSession { meta: meta(A, ProviderKind::Claude), open: Open::New { wanted: THREAD.into() } });
+    e.effect(Effect::Reconnect { session: A });
+    let connection = e.sessions[&A].connection().unwrap();
+    ready(&mut e);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { .. })));
+    e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
+    log.hold_refresh.store(true, Ordering::Release);
+    *log.session_file.lock().unwrap() = Some(row("user", "u1", "Do it", false));
+    interrupt(&mut e, A, "one", 1000);
+    inspected(&mut e);
+    assert!(e.quota.continuations[0].mark.is_some());
+    (e, log)
+}
+
+fn inspected(e: &mut Engine) {
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+}
+
+fn append(log: &Log, line: &str) {
+    log.session_file.lock().unwrap().as_mut().unwrap().push_str(line);
+}
+
+fn reserved(log: &Log) -> bool {
+    log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Reserve(..)))
+}
+
+#[test]
+fn a_session_continued_elsewhere_while_syntra_is_open_asks_before_sending() {
+    let (mut e, log) = recorded(Policy::Automatic);
+    append(&log, &row("user", "u2", "Continue from the terminal", false));
+    advance(&mut e, 1000);
+    observation(&mut e, A, None);
+    assert!(!reserved(&log));
+    observation(&mut e, A, None);
+    inspected(&mut e);
+    assert_eq!(e.quota.continuations[0].phase, Phase::Question);
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Failure { session: Some(A), message } if message.contains("changed outside Syntra"))));
+    advance(&mut e, 300_000);
+    assert!(!reserved(&log) && log.commands.lock().unwrap().is_empty());
+    choose(&mut e, A, Choice::Schedule);
+    advance(&mut e, 1000);
+    observation(&mut e, A, None);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+    assert_eq!(log.commands.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn service_records_do_not_stop_the_plan_and_an_unreadable_history_does() {
+    let (mut e, log) = recorded(Policy::Automatic);
+    append(&log, &row("assistant", "a1", "Limit reached", false));
+    append(&log, &row("user", "u2", "Continue from where you left off.", true));
+    advance(&mut e, 1000);
+    observation(&mut e, A, None);
+    inspected(&mut e);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+    assert_eq!(log.commands.lock().unwrap().len(), 1);
+    let (mut e, log) = recorded(Policy::Automatic);
+    *log.session_file.lock().unwrap() = None;
+    advance(&mut e, 1000);
+    observation(&mut e, A, None);
+    inspected(&mut e);
+    assert_eq!(e.quota.continuations[0].phase, Phase::Question);
+    assert!(!reserved(&log));
+}
+
+#[test]
+fn a_history_check_that_does_not_finish_is_repeated_later() {
+    let (mut e, log) = recorded(Policy::Automatic);
+    advance(&mut e, 1000);
+    observation(&mut e, A, None);
+    let late = e.pool.results.recv_timeout(GRACE).unwrap();
+    advance(&mut e, 31_000);
+    e.completed(late);
+    assert!(!reserved(&log));
+    assert_eq!(e.quota.continuations[0].phase, Phase::Automatic);
+    let (next, _) = restored(&e, Policy::Automatic);
+    assert_eq!(next.quota.continuations[0].mark, e.quota.continuations[0].mark);
 }
