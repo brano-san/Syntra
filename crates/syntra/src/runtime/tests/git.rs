@@ -53,6 +53,78 @@ fn shared_worktree_streams_keep_git_polling_at_the_idle_rate_for_a_minute() {
 }
 
 #[test]
+fn turn_without_fresh_head_never_saves_the_last_poll() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    e.settings.git_turns = true;
+    let root = e.sessions[&A].meta.root.clone();
+    e.effect(Effect::WatchGit { roots: vec![root.clone()], include_untracked: true });
+    advance(&mut e, 150);
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert_eq!(e.pool.git_base(&root).unwrap().baseline, Some("a".repeat(40)));
+    e.effect(Effect::Submit(submit(A)));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "turn".into(), origin: TurnOrigin::User { message: "msg".into() } });
+    event(&mut e, A, AgentEvent::TurnEnded { turn: "turn".into(), outcome: TurnOutcome::Completed });
+    e.publish_one(A);
+    let updates = log.ui.lock().unwrap();
+    let record = updates
+        .iter()
+        .find_map(|update| {
+            let Update::Session(batch) = update else { return None };
+            batch.changes.iter().find_map(|change| match change {
+                syntra_core::session::Change::Turn(record) => Some(record),
+                _ => None,
+            })
+        })
+        .unwrap();
+    assert_eq!(record.git, None);
+}
+
+#[test]
+fn turn_git_failure_or_cancellation_never_repeats_a_submission() {
+    for cancel in [false, true] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, ProviderKind::Codex);
+        e.settings.git_turns = true;
+        e.effect(Effect::Submit(submit(A)));
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        e.dispatch(A);
+        assert!(log.lines().is_empty());
+        let job = e.pool.results.recv_timeout(GRACE).unwrap();
+        if cancel {
+            e.cancel_unwritten(A);
+        }
+        e.completed(job);
+        e.dispatch(A);
+        if cancel {
+            assert!(log.lines().is_empty());
+        } else {
+            assert_eq!(log.lines(), vec![(connection, b"send".to_vec())]);
+        }
+        assert!(!log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::GitData { .. })));
+    }
+}
+
+#[test]
+fn turn_boundaries_request_fresh_git_even_during_a_poll() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    let root = e.sessions[&A].meta.root.clone();
+    e.effect(Effect::WatchGit { roots: vec![root], include_untracked: true });
+    advance(&mut e, 150);
+    for (count, boundary) in [(2, AgentEvent::TurnStarted { turn: "turn".into(), origin: TurnOrigin::Unknown }), (3, AgentEvent::TurnEnded { turn: "turn".into(), outcome: TurnOutcome::Completed })] {
+        event(&mut e, A, boundary);
+        e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+        advance(&mut e, 750);
+        e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+        assert_eq!(log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::Git { stats: Some(_), .. })).count(), count);
+        advance(&mut e, 750);
+    }
+}
+
+#[test]
 fn file_review_requires_the_exact_preview_and_consumes_it_once() {
     use syntra_core::git::{EditAction, EditDecision, EditVersion, GitStats};
     let (mut e, log) = engine();

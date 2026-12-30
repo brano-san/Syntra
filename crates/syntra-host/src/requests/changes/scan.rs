@@ -124,7 +124,12 @@ struct Counts {
 }
 
 impl Counts {
+    const UNCOUNTED: Self = Self { added: 0, deleted: 0, kind: GitFileKind::Uncounted };
+
     fn apply(self, stats: &mut GitStats, index: Option<usize>) {
+        if matches!(self.kind, GitFileKind::Uncounted | GitFileKind::Unreadable) {
+            incomplete_counts(stats);
+        }
         stats.additions += self.added;
         stats.deletions += self.deleted;
         if let Some(file) = index.and_then(|i| stats.files.get_mut(i)) {
@@ -184,10 +189,14 @@ fn open_regular(full: PathBuf, limit: u64) -> Option<File> {
 
 fn one_side(root: &Path, path: &str, budget: &mut u64, stop: &AtomicBool) -> Option<Counts> {
     let full = file_path(root, path)?;
-    if full.symlink_metadata().ok()?.is_symlink() {
+    let meta = full.symlink_metadata().ok()?;
+    if meta.is_symlink() {
         return Some(Counts { added: 1, deleted: 0, kind: GitFileKind::Link });
     }
-    let mut file = open_regular(full, *budget)?;
+    if meta.len() > *budget && meta.len() <= UNTRACKED_BYTES {
+        return Some(Counts::UNCOUNTED);
+    }
+    let mut file = open_regular(full, UNTRACKED_BYTES)?;
     let mut buf = [0; 32 << 10];
     let mut lines = 0;
     let mut last = None;
@@ -197,7 +206,11 @@ fn one_side(root: &Path, path: &str, budget: &mut u64, stop: &AtomicBool) -> Opt
         if n == 0 {
             return Some(Counts { added: lines + u64::from(last.is_some_and(|c| c != b'\n')), ..Counts::default() });
         }
-        *budget = budget.checked_sub(n as u64)?;
+        let Some(left) = budget.checked_sub(n as u64) else {
+            *budget = 0;
+            return Some(Counts::UNCOUNTED);
+        };
+        *budget = left;
         if memchr::memchr(0, &buf[..n]).is_some() {
             return Some(Counts { kind: GitFileKind::Binary, ..Counts::default() });
         }
@@ -281,6 +294,14 @@ pub(super) fn since(root: &Path, oid: String, stop: &AtomicBool) -> Result<GitSt
 }
 
 pub(super) fn read(root: &Path, include_untracked: bool, stop: &AtomicBool) -> Result<GitStats, HostError> {
+    status(root, include_untracked, true, stop)
+}
+
+pub(super) fn turn_start(root: &Path, stop: &AtomicBool) -> Result<GitStats, HostError> {
+    status(root, true, false, stop)
+}
+
+fn status(root: &Path, include_untracked: bool, count_lines: bool, stop: &AtomicBool) -> Result<GitStats, HostError> {
     let git = Git::new(root, stop)?;
     let untracked = if include_untracked { "--untracked-files=all" } else { "--untracked-files=no" };
     let (data, cut) = git.run(&["status", "--porcelain=v2", "-z", "--branch", "--no-ahead-behind", "--find-renames", "--ignore-submodules=dirty", untracked])?;
@@ -340,6 +361,10 @@ pub(super) fn read(root: &Path, include_untracked: bool, stop: &AtomicBool) -> R
         }
         let one_sided = (untracked || baseline.is_none()) && !code.ends_with('D');
         let index = add_file(&mut stats, &mut names, path, code);
+        if !count_lines {
+            incomplete_counts(&mut stats);
+            continue;
+        }
         if !git.filters.is_empty() && paths.len() < MAX_ENTRIES {
             paths.push(path);
         }
@@ -347,11 +372,14 @@ pub(super) fn read(root: &Path, include_untracked: bool, stop: &AtomicBool) -> R
             if pending.len() < MAX_ENTRIES {
                 pending.push((path, index));
             } else {
-                incomplete_counts(&mut stats);
+                Counts::UNCOUNTED.apply(&mut stats, index);
             }
         } else if let Some(index) = index {
             tracked.insert(path, index);
         }
+    }
+    if !count_lines {
+        return Ok(stats);
     }
     let filtered = git.filtered(paths.iter().copied())?;
     let checked = (paths.len() == MAX_ENTRIES).then(|| paths.into_iter().collect::<HashSet<_>>());
@@ -368,17 +396,24 @@ pub(super) fn read(root: &Path, include_untracked: bool, stop: &AtomicBool) -> R
         let counts = if filtered.contains(path) {
             Some(Counts { kind: GitFileKind::Filtered, ..Counts::default() })
         } else if unchecked(path) || Instant::now() > git.deadline {
-            None
+            Some(Counts::UNCOUNTED)
         } else {
             std::str::from_utf8(path).ok().and_then(|name| one_side(root, name, &mut budget, stop))
         };
-        let counts = counts.unwrap_or_else(|| {
-            incomplete_counts(&mut stats);
-            Counts { kind: GitFileKind::Unreadable, ..Counts::default() }
-        });
+        let counts = counts.unwrap_or(Counts { kind: GitFileKind::Unreadable, ..Counts::default() });
         counts.apply(&mut stats, index);
     }
     if let Some(oid) = baseline.filter(|_| stats.staged > 0 || stats.unstaged > 0) {
+        if Instant::now() >= git.deadline {
+            check(stop)?;
+            incomplete_counts(&mut stats);
+            for index in tracked.values().copied() {
+                if stats.files[index].kind == GitFileKind::Text {
+                    stats.files[index].kind = GitFileKind::Uncounted;
+                }
+            }
+            return Ok(stats);
+        }
         let (diff, truncated) = diff_counts(&git, oid)?;
         if truncated {
             incomplete_counts(&mut stats);

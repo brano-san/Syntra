@@ -26,7 +26,7 @@ enum Change {
     Removed,
     New,
     TypeChanged,
-    Submodule,
+    Submodule(Option<String>),
 }
 
 fn is_untracked(git: &Git<'_>, path: &str) -> Result<bool, HostError> {
@@ -40,6 +40,7 @@ fn identify(git: &Git<'_>, base: &str, path: &str, historical: bool) -> Result<C
     while let Some(record) = fields.next() {
         let status = record.rsplit(|b| *b == b' ').next().ok_or_else(invalid)?;
         let first = fields.next().ok_or_else(invalid)?;
+        let gitlink = record.split(|b| *b == b' ').nth(1) == Some(b"160000");
         match status.first() {
             Some(b'R' | b'C') => {
                 if fields.next().ok_or_else(invalid)? == path.as_bytes() {
@@ -47,13 +48,13 @@ fn identify(git: &Git<'_>, base: &str, path: &str, historical: bool) -> Result<C
                     if !safe_path(old) {
                         return Err(invalid());
                     }
-                    return Ok(Change::Moved(old.into()));
+                    return Ok(if gitlink { Change::Submodule(Some(old.into())) } else { Change::Moved(old.into()) });
                 }
             }
             Some(b'D') if first == path.as_bytes() => return Ok(Change::Removed),
             Some(b'T') if first == path.as_bytes() => return Ok(Change::TypeChanged),
             Some(b'M' | b'A') if first == path.as_bytes() => {
-                return Ok(if record.split(|b| *b == b' ').nth(1) == Some(b"160000") { Change::Submodule } else { Change::Tracked });
+                return Ok(if gitlink { Change::Submodule(None) } else { Change::Tracked });
             }
             _ => {}
         }
@@ -164,7 +165,7 @@ pub(super) fn read(root: &Path, path: String, historical: Option<String>, untrac
     if !git.filtered([path.as_bytes()])?.is_empty() {
         return Ok(GitData::Notice(DiffNotice::Filtered));
     }
-    let (stamp, bytes) = if matches!(change, Change::Removed | Change::Submodule) {
+    let (stamp, bytes) = if matches!(change, Change::Removed | Change::Submodule(_)) {
         (None, Vec::new())
     } else {
         let (stamp, bytes) = contents(root, &path, stop)?;
@@ -185,7 +186,7 @@ pub(super) fn read(root: &Path, path: String, historical: Option<String>, untrac
         snapshot.partial |= lines.next().is_some() || bytes.len() > MAX_BYTES;
     } else {
         let mut args = vec!["-c", "diff.suppressBlankEmpty=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--ignore-submodules=dirty", "--submodule=short", "--find-renames", "-l200", "--unified=3", &snapshot.head, "--", &snapshot.path];
-        if let Change::Moved(old) = &change {
+        if let Change::Moved(old) | Change::Submodule(Some(old)) = &change {
             snapshot.previous_path = Some(old.clone());
             args.extend(snapshot.previous_path.as_deref());
         }
@@ -206,7 +207,7 @@ pub(super) fn read(root: &Path, path: String, historical: Option<String>, untrac
                 return Err(invalid());
             }
         }
-        if matches!(change, Change::Submodule) {
+        if matches!(change, Change::Submodule(_)) {
             let mut hasher = DefaultHasher::new();
             patch.hash(&mut hasher);
             snapshot.stamp = Some(hasher.finish());

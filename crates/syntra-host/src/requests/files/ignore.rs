@@ -48,14 +48,14 @@ impl Rules {
         }
         let file = file.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&file);
         for bytes in file.split(|b| *b == b'\n') {
+            if bytes.starts_with(b"#") {
+                continue;
+            }
             let Some(line) = std::str::from_utf8(bytes).ok().filter(|s| !s.contains('\0')) else {
                 self.truncated = true;
                 continue;
             };
             let line = line.strip_suffix('\r').unwrap_or(line);
-            if line.starts_with('#') {
-                continue;
-            }
             let trimmed = line.trim_end_matches(' ');
             let escaped = trimmed.len() < line.len() && trimmed.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
             let end = trimmed.len() + usize::from(escaped);

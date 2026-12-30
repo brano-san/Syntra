@@ -48,6 +48,30 @@ fn review(a: &mut App, id: SessionId) -> DiffSnapshot {
 }
 
 #[test]
+fn uncounted_files_open_from_the_sidebar_and_diff_list() {
+    use syntra_core::git::{GitCoverage, GitFileKind};
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let root = a.chats[&id].meta.root.clone();
+    a.settings.language = Language::English;
+    let file = GitFile { path: "renamed.rs".into(), status: "??".into(), kind: GitFileKind::Uncounted, ..Default::default() };
+    let stats = GitStats { worktree: root.path.to_string(), baseline: Some("a".repeat(40)), files: vec![file], coverage: GitCoverage::IncompleteCounts, changed: 1, ..Default::default() };
+    a.navigation.stats.insert(root.clone(), Arc::new(stats.clone()));
+    a.show(Panel::Changes(root.clone()), Rect::default());
+    let action = Action::InspectChange(root.clone(), "renamed.rs".into());
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == action && i.value.as_ref().unwrap().contains("Lines not counted")));
+    a.take_effects();
+    a.run(action, Rect::default(), &mut Window::default());
+    read(&mut a, &root, false);
+    a.show(Panel::Changes(root.clone()), Rect::default());
+    choose(&mut a, Step::Browse(id));
+    let request = read(&mut a, &root, true);
+    reply(&mut a, request, Some(GitData::Files(Box::new(stats))));
+    choose(&mut a, Step::File(0));
+    read(&mut a, &root, false);
+}
+
+#[test]
 fn filtered_rows_are_disabled_and_duplicate_paths_choose_the_correct_side() {
     use syntra_core::git::{DiffNotice, GitCoverage, GitFileKind};
     let mut a = scene(1);

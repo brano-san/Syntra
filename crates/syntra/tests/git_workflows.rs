@@ -134,12 +134,10 @@ fn inspect_earlier_turn(s: &mut Stage, root: &Path) {
     git(root, &["add", "."]);
     git(root, &["commit", "-m", "first turn"]);
     std::fs::write(root.join("notes.txt"), "review note\nmanual change\n").unwrap();
-    s.wait("dirty start of second turn", |t| has(t, Role::Button, "Orchard · Git changes +1 −0"));
     s.say(0, "text Second answer");
     s.answer("Second answer");
     git(root, &["commit", "-am", "second turn"]);
     std::fs::write(root.join("third.txt"), "third\nlast\n").unwrap();
-    s.wait("next turn", |t| has(t, Role::Button, "Orchard · Git changes +2 −0"));
     s.say(0, "text Third answer");
     s.answer("Third answer");
     git(root, &["add", "third.txt"]);

@@ -226,7 +226,7 @@ impl App {
                 ),
                 switch(
                     say("Changes since a turn (experimental)", "Изменения с начала хода (эксперимент)"),
-                    say("Save the latest HEAD from project changes at turn start. Compare tracked files from a message menu.", "Сохранять последний HEAD из сводки Git в начале хода. Сравнение отслеживаемых файлов доступно в меню сообщения."),
+                    say("Read HEAD before sending a message. Compare tracked files from a message menu.", "Читать HEAD перед отправкой сообщения. Сравнение отслеживаемых файлов доступно в меню сообщения."),
                     v.git_turns,
                     Setting::GitTurns,
                 ),

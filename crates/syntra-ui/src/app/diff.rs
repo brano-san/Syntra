@@ -206,7 +206,7 @@ impl Review {
             rows.push(Item::new(format!("{label} · {count}/{MAX_ANCHORS}"), Action::Disabled).decor(Decor::Heading));
         }
         if let Some((_, Some(base))) = &self.history {
-            rows.push(note(say("Read only · tracked files since the last HEAD seen at turn start", "Только чтение · отслеживаемые файлы от последнего HEAD к началу хода")));
+            rows.push(note(say("Read only · tracked files since HEAD at turn start", "Только чтение · отслеживаемые файлы относительно HEAD в начале хода")));
             if base.dirty {
                 rows.push(note(say("The worktree was dirty or the scan was incomplete.", "В начале были правки или сводка была неполной.")));
             }
@@ -225,7 +225,7 @@ impl Review {
                 return rows;
             }
             Stage::MissingBase => {
-                rows.push(note(say("No Git snapshot at turn start. Enable project changes for future turns.", "Нет сводки Git к началу хода. Включите изменения проектов для новых ходов.")));
+                rows.push(note(say("No HEAD was saved for this turn.", "Для этого хода HEAD не сохранён.")));
                 rows.push(Item::new(l.t(L::Close), Action::Dismiss));
                 return rows;
             }
@@ -253,7 +253,7 @@ impl Review {
                     rows.push(Item::new(format!("{label} · HEAD {}", base.get(..10).unwrap_or(base)), Action::Disabled).decor(Decor::Heading));
                     for (i, file) in stats.files.iter().enumerate() {
                         let count = navigation::file_count(file, l.0);
-                        let select = if file.kind != GitFileKind::Text || file.path.chars().any(char::is_control) { Action::Disabled } else { action(Step::File(i)) };
+                        let select = if !file.kind.can_diff() || file.path.chars().any(char::is_control) { Action::Disabled } else { action(Step::File(i)) };
                         let label = if file.status.is_empty() { file.path.clone() } else { format!("{}  {}", file.status, file.path) };
                         rows.push(Item::new(label, select).value(&count).help(&file.path));
                     }
@@ -382,10 +382,10 @@ impl App {
     pub(super) fn inspect_change(&mut self, root: TargetPath, path: String, untracked: bool) {
         let Some(stats) = self.navigation.stats.get(&root) else { return };
         let Some(file) = stats.files.iter().find(|f| f.path == path && stats.untracked_copy(f) == untracked) else { return };
-        if !matches!(file.kind, GitFileKind::Text | GitFileKind::Binary) {
+        if !file.kind.can_diff() && file.kind != GitFileKind::Binary {
             return;
         }
-        let Some(base) = stats.baseline.as_ref().filter(|_| file.kind == GitFileKind::Text) else {
+        let Some(base) = stats.baseline.as_ref().filter(|_| file.kind.can_diff()) else {
             self.open_changed_file(root, path);
             return;
         };

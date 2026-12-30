@@ -53,6 +53,11 @@ fn submodule_pointer_counts_and_diff_exclude_dirty_contents() {
         assert_eq!(diff.lines.len(), 2);
         assert!(diff.lines.iter().all(|l| l.text.starts_with("Subproject commit ")));
     }
+    git(root, &["commit", "-m", "pointer"]);
+    git(root, &["mv", "sub", "renamed"]);
+    let stats = probe.files(root);
+    assert_eq!(stats.files[0].path, "renamed");
+    assert_eq!(probe.diff(&stats, "renamed"), GitData::Notice(DiffNotice::Renamed));
 }
 
 #[test]
@@ -73,6 +78,21 @@ fn clean_filters_are_never_run_or_counted() {
     assert_eq!((file.kind, file.additions, file.deletions), (GitFileKind::Filtered, 0, 0));
     assert_eq!(probe.diff(&stats, "filtered.txt"), GitData::Notice(DiffNotice::Filtered));
     assert!(!root.join("trap-output").exists());
+}
+
+#[test]
+fn exhausted_line_budget_keeps_small_untracked_files_openable() {
+    let temp = repo("git-budget-small", &["tracked"]);
+    let root = &temp.0;
+    fs::write(root.join("a"), vec![b'x'; 32 << 20]).unwrap();
+    fs::write(root.join("b"), "one line\n").unwrap();
+    let probe = Probe::new();
+    let stats = probe.files(root);
+    assert_eq!(stats.coverage, GitCoverage::IncompleteCounts);
+    let file = stats.files.iter().find(|f| f.path == "b").unwrap();
+    let GitData::Diff(diff) = probe.read(root, GitQuery::Untracked { worktree: stats.worktree, path: file.path.clone() }) else { panic!() };
+    assert_eq!(diff.lines[0].text, "one line");
+    assert_eq!(file.kind, GitFileKind::Uncounted);
 }
 
 #[test]
@@ -140,8 +160,15 @@ fn read_only_diff_from_second_turn_excludes_the_first_commit() {
     let probe = Probe::new();
     let mut starts = Vec::new();
     for path in ["first", "second", "third"] {
-        starts.push(probe.files(root));
+        let GitData::Files(stats) = probe.read(root, GitQuery::TurnStart) else { panic!() };
+        assert_eq!(stats.changed, 0);
+        assert_eq!(stats.baseline, probe.files(root).baseline);
+        starts.push(stats);
         fs::write(root.join(path), "replacement\n").unwrap();
+        let GitData::Files(dirty) = probe.read(root, GitQuery::TurnStart) else { panic!() };
+        assert_eq!(dirty.changed, 1);
+        assert_eq!(dirty.coverage, GitCoverage::IncompleteCounts);
+        assert_eq!((dirty.additions, dirty.deletions), (0, 0));
         git(root, &["commit", "-am", path]);
     }
     fs::write(root.join("third"), "manual edit\n").unwrap();

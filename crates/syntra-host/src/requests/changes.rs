@@ -64,6 +64,7 @@ impl Schedule {
 }
 
 struct Entry {
+    refresh: bool,
     watch: Option<Watch>,
     extra: Option<Watch>,
     checked: Instant,
@@ -75,7 +76,7 @@ struct Entry {
 
 impl Entry {
     fn stale(&mut self, include_untracked: bool) -> bool {
-        self.include_untracked != include_untracked || self.schedule.due(self.checked.elapsed(), self.stats.is_some(), || self.dirty())
+        self.include_untracked != include_untracked || self.schedule.due(self.checked.elapsed(), self.stats.is_some(), || self.dirty() || self.refresh)
     }
 
     fn dirty(&mut self) -> bool {
@@ -138,6 +139,7 @@ pub(super) fn inspect(cwd: &str, query: GitQuery, stop: &AtomicBool) -> Result<G
             Ok(GitData::Verified(tree))
         }
         GitQuery::Files { include_untracked } => Ok(GitData::Files(Box::new(scan::read(&root, include_untracked, stop)?))),
+        GitQuery::TurnStart => Ok(GitData::Files(Box::new(scan::turn_start(&root, stop)?))),
         GitQuery::Since { worktree, head, path } => {
             if root != Path::new(&worktree) || !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(invalid());
@@ -172,6 +174,11 @@ impl Cache {
                 location.0 = worktree(path);
                 location.1 = Instant::now() + FALLBACK;
             }
+            if known.is_none() {
+                if let Some(entry) = location.0.as_ref().and_then(|root| entries.get_mut(root)) {
+                    entry.refresh = true;
+                }
+            }
             roots.push(location.0.clone());
         }
         entries.retain(|root, _| roots.iter().flatten().any(|other| other == root));
@@ -190,7 +197,7 @@ impl Cache {
             if entries.get_mut(root).is_none_or(|entry| entry.stale(include_untracked)) {
                 let started = Instant::now();
                 let mut old = entries.remove(root);
-                let previous = old.as_ref().map(|entry| (entry.revision, entry.schedule));
+                let previous = old.as_ref().filter(|entry| !entry.refresh).map(|entry| (entry.revision, entry.schedule));
                 old = old.filter(|entry| entry.checked.elapsed() < RESCAN);
                 let watch = old.as_mut().and_then(|entry| entry.watch.take()).or_else(|| Watch::new(root));
                 let extra = old.and_then(|entry| entry.extra).or_else(|| linked_git_dir(root).and_then(|dir| Watch::new(&dir)));
@@ -202,7 +209,7 @@ impl Cache {
                 let revision = state.finish().max(1);
                 let unchanged = previous.filter(|(id, _)| *id == revision).map(|(_, schedule)| schedule);
                 let schedule = Schedule::after(started.elapsed(), stats.is_some(), fallback, unchanged);
-                entries.insert(root.clone(), Entry { watch, extra, checked: Instant::now(), schedule, include_untracked, revision, stats });
+                entries.insert(root.clone(), Entry { watch, extra, checked: Instant::now(), schedule, include_untracked, revision, stats, refresh: false });
             }
             if let Some(entry) = entries.get(root).filter(|entry| Some(entry.revision) != known) {
                 *next = index + 1;

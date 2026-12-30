@@ -35,6 +35,7 @@ impl Cancellation {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
     Git,
+    TurnStart(SessionId, ConnectionId),
     ReadGit(u64),
     Edit(SessionId, u64),
     Copy,
@@ -114,6 +115,7 @@ impl Key {
 }
 
 enum Check {
+    TurnStart(SessionId, ConnectionId),
     Icon(icons::Task),
     History(Box<import::Check>),
     Edit(Box<AgentEdit>),
@@ -260,6 +262,7 @@ impl Pool {
 
     fn queue_with_check(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target], check: Option<Check>) -> Result<()> {
         let key = match (&effect, &check) {
+            (_, Some(Check::TurnStart(id, connection))) => Key::TurnStart(*id, *connection),
             (Effect::RefreshIcon(project), Some(Check::Icon(task))) if task.automatic => Key::AutoIcon(*project),
             _ => Key::of(&effect),
         };
@@ -281,7 +284,7 @@ impl Pool {
         let cancel = Cancellation::default();
         let id = self.next;
         let revisions = match &effect {
-            Effect::WatchGit { roots, .. } => roots.iter().map(|root| self.git.known.get(root).copied()).collect(),
+            Effect::WatchGit { roots, .. } => roots.iter().map(|root| if self.git.refresh.remove(root) { None } else { self.git.known.get(root).copied() }).collect(),
             _ => Vec::new(),
         };
         let utility = match &effect {
@@ -685,6 +688,17 @@ impl Engine {
         }
         if key == Key::Git {
             self.git_reply(job.result.ok().and_then(|output| output.git).map(|reply| *reply));
+            return;
+        }
+        if let Key::TurnStart(id, connection) = key {
+            let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(connection)) else { return };
+            let Some(pending) = s.pending.as_mut().filter(|p| matches!(p.git, GitPreparation::Reading(job_id) if job_id == job.id)) else { return };
+            let base = match job.result.ok().and_then(|out| out.update) {
+                Some(Update::GitData { data: Ok(GitData::Files(stats)), .. }) => Some(Arc::from(stats)),
+                _ => None,
+            };
+            pending.git = GitPreparation::Done(base);
+            self.dispatch(id);
             return;
         }
         match job.result {

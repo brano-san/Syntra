@@ -107,6 +107,9 @@ fn check_edit(cwd: &str, edit: AgentEdit, action: EditAction, stop: &AtomicBool)
     let Some(id) = blob(&git, &edit.head, &path) else { return Some(EditResult::Conflict) };
     let mut before = String::from_utf8(git.complete(&["cat-file", "blob", &id]).ok()?).ok()?;
     let Some((mut after, lines)) = patch::replay(&before, &edit) else { return Some(EditResult::Conflict) };
+    if after.is_empty() && before.contains('\n') && !before.contains('\r') {
+        return Some(EditResult::Conflict);
+    }
     let write = matches!(action, EditAction::Decide(EditDecision::Reject, _));
     let target = root.join(&path);
     let mut snapshot = guard::Guard::acquire(target.clone(), false)?;

@@ -12,7 +12,7 @@ fn continuously_changed_roots_take_turns() {
             let root = PathBuf::from(path);
             state.locations.insert(path.clone(), (Some(root.clone()), checked + RESCAN));
             let schedule = Schedule::after(Duration::from_millis(350), true, false, None);
-            state.trees.insert(root, Entry { watch: None, extra: None, checked, schedule, include_untracked: true, revision: i as u64 + 1, stats: Some(GitStats::default()) });
+            state.trees.insert(root, Entry { watch: None, extra: None, checked, schedule, include_untracked: true, revision: i as u64 + 1, stats: Some(GitStats::default()), refresh: false });
         }
     }
     for expected in [0, 1, 2, 3, 0, 1, 2, 3] {
@@ -41,6 +41,31 @@ fn unchanged_unwatched_trees_back_off_until_a_change() {
         previous = Some(schedule);
     }
     assert_eq!(Schedule::after(Duration::ZERO, true, true, None).retry, FALLBACK);
+}
+
+#[test]
+fn turn_activity_resets_idle_backoff_without_bypassing_throttling() {
+    let cache = Cache::default();
+    let dir = std::env::temp_dir().join(format!("syntra-git-refresh-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    let path = dir.to_str().unwrap().to_owned();
+    let root = worktree(&path).unwrap();
+    let schedule = Schedule { debounce: Duration::from_secs(4), retry: RESCAN };
+    let entry = Entry { refresh: false, watch: None, extra: None, checked: Instant::now(), schedule, include_untracked: true, revision: 1, stats: Some(GitStats::default()) };
+    cache.0.lock().unwrap().trees.insert(root.clone(), entry);
+    let reply = cache.poll(vec![("missing".into(), None), (path, None)], true, &AtomicBool::new(false)).unwrap();
+    std::fs::remove_dir(dir.join(".git")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert!(matches!(reply, Reply::GitChanges { index: 0, .. }));
+    let mut entry = cache.0.lock().unwrap().trees.remove(&root).unwrap();
+    assert!(!entry.stale(true));
+    entry.checked -= Duration::from_secs(5);
+    assert!(entry.stale(true));
+    entry.stats = None;
+    entry.schedule = Schedule::after(Duration::ZERO, false, true, None);
+    assert!(!entry.stale(true));
+    entry.checked -= Duration::from_secs(25);
+    assert!(entry.stale(true));
 }
 
 #[test]

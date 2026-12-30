@@ -364,8 +364,8 @@ impl App {
             let path = std::path::Path::new(&file.path);
             let safe = path.components().all(|c| matches!(c, std::path::Component::Normal(_))) && !file.path.contains(['\n', '\r', '\0']) && !file.path.is_empty();
             use syntra_core::git::GitFileKind;
-            let patch = file.kind == GitFileKind::Text && stats.baseline.is_some();
-            let action = if !safe || !matches!(file.kind, GitFileKind::Text | GitFileKind::Binary) || !patch && file.status.contains('D') {
+            let patch = file.kind.can_diff() && stats.baseline.is_some();
+            let action = if !safe || !file.kind.can_diff() && file.kind != GitFileKind::Binary || !patch && file.status.contains('D') {
                 Action::Disabled
             } else if stats.untracked_copy(file) {
                 Action::InspectUntracked(root.clone(), file.path.clone())
@@ -512,6 +512,8 @@ pub(super) fn file_count(file: &syntra_core::git::GitFile, ru: bool) -> String {
         (Filtered, false) => "Git filter not applied".into(),
         (Unreadable, true) => "Файл недоступен".into(),
         (Unreadable, false) => "File unavailable".into(),
+        (Uncounted, true) => "Строки не подсчитаны".into(),
+        (Uncounted, false) => "Lines not counted".into(),
     }
 }
 

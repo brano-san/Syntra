@@ -65,8 +65,8 @@ fn frame_limit_includes_the_request_envelope() {
 #[test]
 fn git_protocol_eight_keeps_both_boolean_fields_and_rejects_notices() {
     use syntra_core::git::{DiffNotice, GitCoverage, GitData, GitFile, GitFileKind, GitStats};
-    let file = GitFile { kind: GitFileKind::Filtered, ..Default::default() };
-    let stats = GitStats { files: vec![file], coverage: GitCoverage::IncompleteCounts, ..Default::default() };
+    let files = [GitFileKind::Filtered, GitFileKind::Uncounted].map(|kind| GitFile { kind, ..Default::default() }).into();
+    let stats = GitStats { files, coverage: GitCoverage::IncompleteCounts, ..Default::default() };
     let reply = |data| FromHost::Reply { id: RequestId(1), result: Ok(Reply::GitData(data)) };
     let msg = reply(GitData::Files(Box::new(stats)));
     assert_eq!(msg.clone().for_version(9), msg);
@@ -107,8 +107,10 @@ fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspecti
     let id = host.request(Request::ProcessUsage);
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let query = GitQuery::Since { worktree: "/repo".into(), head: "a".repeat(40), path: None };
-    let id = host.request(Request::ReadGit { cwd: "/repo".into(), query });
-    assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+    for query in [query, GitQuery::TurnStart] {
+        let id = host.request(Request::ReadGit { cwd: "/repo".into(), query });
+        assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+    }
     let id = host.request(Request::ReadGit { cwd: "/repo".into(), query: GitQuery::Worktrees });
     assert!(matches!(commands.recv_timeout(wait), Ok(ToHost::Request { id: got, request: Request::ReadGit { .. } }) if got == id));
 }

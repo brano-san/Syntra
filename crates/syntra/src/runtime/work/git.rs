@@ -10,12 +10,25 @@ pub(super) struct Monitor {
     roots: Vec<TargetPath>,
     untracked: bool,
     pub(super) known: HashMap<TargetPath, u64>,
+    pub(super) refresh: HashSet<TargetPath>,
     latest: HashMap<TargetPath, Arc<syntra_core::git::GitStats>>,
     due: HashMap<Target, Instant>,
     active: Option<(Target, Vec<TargetPath>)>,
 }
 
 impl Pool {
+    pub(in crate::runtime) fn git_activity(&mut self, root: &TargetPath) {
+        if self.git.roots.contains(root) {
+            self.git.refresh.insert(root.clone());
+        }
+    }
+
+    pub(in crate::runtime) fn prepare_turn_git(&mut self, id: SessionId, connection: ConnectionId, root: &TargetPath) -> Option<u64> {
+        let effect = Effect::ReadGit { request: self.next + 1, root: root.clone(), query: syntra_core::git::GitQuery::TurnStart };
+        self.queue_with_check(effect, None, std::slice::from_ref(&root.target), Some(Check::TurnStart(id, connection))).ok()?;
+        Some(self.next)
+    }
+
     pub(in crate::runtime) fn git_base(&self, root: &TargetPath) -> Option<Arc<syntra_core::git::GitStats>> {
         self.git.latest.get(root).cloned()
     }
@@ -32,6 +45,7 @@ impl Engine {
         let git = &mut self.pool.git;
         git.active = None;
         git.known.retain(|root, _| unique.contains(root) && git.untracked == include_untracked);
+        git.refresh.retain(|root| unique.contains(root));
         git.latest.retain(|root, _| git.known.contains_key(root));
         for root in git.roots.iter().chain(&roots) {
             if root.target.is_local() || self.hosts.get(&root.target).is_some_and(|host| host.ready) {

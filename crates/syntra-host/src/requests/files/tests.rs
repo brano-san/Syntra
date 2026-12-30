@@ -10,27 +10,28 @@ fn unreadable_ignore_lines_preserve_other_rules_and_file_suggestions() {
     fs::write(root.join("hidden"), "").unwrap();
     fs::write(nested.join("visible"), "").unwrap();
     let cache = Cache::default();
-    let search = || {
+    let search = |partial| {
         let reply = cache.search(root.to_str().unwrap().into(), String::new(), true, &AtomicBool::new(false)).unwrap();
-        let Reply::FileSuggestions { paths, truncated: true } = reply else { panic!("{reply:?}") };
+        let Reply::FileSuggestions { paths, truncated } = reply else { panic!("{reply:?}") };
+        assert_eq!(truncated, partial);
         assert!(paths.iter().any(|p| p == "nested/visible"));
         assert!(!paths.iter().any(|p| p == "hidden"));
         paths
     };
-    search();
+    search(false);
     fs::write(root.join(".gitignore"), "hidden\n").unwrap();
     let rules = nested.join(".gitignore");
     fs::write(&rules, b"\xff\xfe*\0.\0x\0\n\0").unwrap();
-    search();
+    search(true);
     fs::write(nested.join("skip"), "").unwrap();
     fs::write(&rules, b"skip\r\ninvalid-\xfe\n").unwrap();
-    assert!(!search().iter().any(|p| p == "nested/skip"));
+    assert!(!search(true).iter().any(|p| p == "nested/skip"));
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         fs::write(&rules, "skip\n").unwrap();
         let _lock = OpenOptions::new().read(true).share_mode(0).open(&rules).unwrap();
-        assert!(search().iter().any(|p| p == "nested/skip"));
+        assert!(search(true).iter().any(|p| p == "nested/skip"));
     }
     fs::remove_dir_all(root).unwrap();
 }

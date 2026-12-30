@@ -208,7 +208,14 @@ impl Runtime {
     }
 }
 
+enum GitPreparation {
+    Initial,
+    Reading(u64),
+    Done(Option<Arc<syntra_core::git::GitStats>>),
+}
+
 struct Pending {
+    git: GitPreparation,
     submission: Submission,
     confirmed_slash: Option<(ConnectionId, u64)>,
     through: u64,
@@ -217,6 +224,7 @@ struct Pending {
 }
 
 struct Session {
+    turn_git: Option<(ConnectionId, NativeId, Arc<syntra_core::git::GitStats>)>,
     last_review: u64,
     edit_preview: Option<(ConnectionId, NativeId, String, syntra_core::git::EditVersion)>,
     suggested_turn: Option<(ConnectionId, u32)>,
@@ -245,6 +253,7 @@ impl Session {
         let through = resume.through;
         let bound = meta.external_id.is_some() && meta.facts.is_some();
         Self {
+            turn_git: None,
             last_review: 0,
             edit_preview: None,
             suggested_turn: None,

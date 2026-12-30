@@ -81,6 +81,13 @@ pub enum GitFileKind {
     Filtered,
     Unreadable,
     Link,
+    Uncounted,
+}
+
+impl GitFileKind {
+    pub fn can_diff(self) -> bool {
+        matches!(self, Self::Text | Self::Uncounted)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -144,6 +151,7 @@ pub enum GitQuery {
     Diff { worktree: String, path: String },
     Untracked { worktree: String, path: String },
     Since { worktree: String, head: String, path: Option<String> },
+    TurnStart,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

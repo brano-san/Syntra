@@ -77,7 +77,8 @@ impl WorkPort for Log {
             Request::GitChanges { paths, .. } if target.is_local() => {
                 self.git.fetch_add(1, Ordering::Relaxed);
                 if paths.len() == 1 && paths[0].1.is_none() {
-                    Ok(Reply::GitChanges { index: 0, revision: 1, stats: Some(syntra_core::git::GitStats::default()) })
+                    let stats = syntra_core::git::GitStats { worktree: paths[0].0.clone(), baseline: Some("a".repeat(40)), ..Default::default() };
+                    Ok(Reply::GitChanges { index: 0, revision: 1, stats: Some(stats) })
                 } else {
                     Ok(Reply::GitIdle)
                 }
