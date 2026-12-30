@@ -343,7 +343,15 @@ impl TranscriptView {
                 self.interact.more.insert((block, index));
             }
             Action::RetryLoad(block) => {
-                self.failed_blocks.remove(&block.0);
+                let mut start = block.0;
+                let mut end = block.0;
+                while start > 0 && self.failed_blocks.contains(&(start - 1)) {
+                    start -= 1;
+                }
+                while end < u32::MAX && self.failed_blocks.contains(&(end + 1)) {
+                    end += 1;
+                }
+                self.failed_blocks.retain(|id| !(start..=end).contains(id));
             }
             Action::Page(block, leaf, from) => {
                 cache::discard(self.id, block);
@@ -354,7 +362,8 @@ impl TranscriptView {
                     return;
                 }
                 let Some(b) = doc.block(block) else { return };
-                self.interact.pages.insert((block, leaf), OpenPage { from, revision: b.revision, generation: output_generation(b, leaf), failed: false });
+                let Some(page) = OpenPage::new(b, leaf, from) else { return };
+                self.interact.pages.insert((block, leaf), page);
                 if ctx.page(block, leaf, b.revision, from).is_none() && self.interact.loading.insert((block, leaf, from, b.revision)) {
                     out.push(Effect::LoadLeaf { session: self.session, stream: self.scope(), block, leaf, from, limit: 65536 })
                 }

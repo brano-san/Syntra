@@ -649,7 +649,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             self.icon(Rect::new(self.w - row.h, self.y, row.h, row.h), Glyph::Copy, action);
             self.y += row.h;
         }
-        let page = self.interact.pages.get(&(block, leaf)).copied();
+        let page = self.interact.pages.get(&(block, leaf));
         let loaded = page.and_then(|page| page.resolve(self.context, self.block, leaf));
         let (shown, offset) = loaded.map_or((text, base), |p| (p.text.as_ref(), p.from));
         let content = if language == "diff" && offset == 0 { copy::changed_lines(shown) } else { shown };

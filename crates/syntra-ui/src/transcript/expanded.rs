@@ -64,11 +64,26 @@ fn spreadsheet_formula(value: &str) -> bool {
     if value.starts_with(['=', '@']) {
         return true;
     }
-    if !value.starts_with(['+', '-']) {
+    if value.len() == 1 || !value.starts_with(['+', '-']) {
         return false;
     }
     let number = value.strip_suffix('%').unwrap_or(value);
-    !number.replace(',', ".").parse::<f64>().is_ok_and(f64::is_finite)
+    !number.replace(',', ".").parse::<f64>().is_ok_and(f64::is_finite) && !grouped_number(&number[1..])
+}
+
+fn grouped_number(number: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some(separator) = number.chars().find(|c| !c.is_ascii_digit()) else { return false };
+    if !matches!(separator, ',' | '.' | ' ' | '\u{a0}' | '\u{202f}') {
+        return false;
+    }
+    let integer = match number.split_once(|c| c != separator && matches!(c, ',' | '.')) {
+        Some((integer, fraction)) if digits(fraction) => integer,
+        Some(_) => return false,
+        None => number,
+    };
+    let Some((head, rest)) = integer.split_once(separator) else { return false };
+    head.len() <= 3 && digits(head) && rest.split(separator).all(|s| s.len() == 3 && digits(s))
 }
 
 fn copy_cells(cells: &[crate::markdown::Part], as_tsv: bool) -> String {

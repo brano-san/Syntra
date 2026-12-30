@@ -208,11 +208,15 @@ fn next() -> u64 {
 
 type Region = (BlockId, Leaf, usize);
 
-#[derive(Clone, Copy)]
+enum PageSource {
+    Output(u32),
+    Record(std::sync::Weak<syntra_core::transcript::OperationRecord>),
+}
+
 struct OpenPage {
     from: u64,
     revision: u32,
-    generation: Option<u32>,
+    source: PageSource,
     failed: bool,
 }
 
@@ -222,8 +226,28 @@ fn output_generation(block: &Block, leaf: Leaf) -> Option<u32> {
 }
 
 impl OpenPage {
+    fn new(block: &Block, leaf: Leaf, from: u64) -> Option<Self> {
+        let (Body::Work(group), Leaf::Operation { index, field, .. }) = (&block.body, leaf) else { return None };
+        let record = group.operations.get(index as usize)?;
+        let source = if field == OperationField::Output { PageSource::Output(record.output.generation) } else { PageSource::Record(Arc::downgrade(record)) };
+        Some(Self { from, revision: block.revision, source, failed: false })
+    }
+
+    fn matches(&self, block: &Block, leaf: Leaf) -> bool {
+        match &self.source {
+            PageSource::Output(generation) => output_generation(block, leaf) == Some(*generation),
+            PageSource::Record(record) => {
+                let (Body::Work(group), Leaf::Operation { index, .. }) = (&block.body, leaf) else { return false };
+                group.operations.get(index as usize).is_some_and(|current| record.as_ptr() == Arc::as_ptr(current))
+            }
+        }
+    }
+
     fn resolve<'a>(&self, context: &'a DocContext, block: &Block, leaf: Leaf) -> Option<&'a LeafPage> {
-        context.page(block.id, leaf, block.revision, self.from).or_else(|| if self.generation.is_some() && self.generation == output_generation(block, leaf) { context.page(block.id, leaf, self.revision, self.from) } else { None })
+        if !self.matches(block, leaf) {
+            return None;
+        }
+        context.page(block.id, leaf, block.revision, self.from).or_else(|| context.page(block.id, leaf, self.revision, self.from))
     }
 }
 
@@ -356,7 +380,7 @@ impl TranscriptView {
         self.count = document.len();
         if let Applied::Missing(id) | Applied::Appended(id) | Applied::Changed(id) | Applied::Output { block: id, .. } = applied {
             let current = document.block(id).map(Arc::as_ref);
-            self.interact.pages.retain(|&(b, leaf), page| b != id || current.is_some_and(|block| page.generation == output_generation(block, leaf) && (page.generation.is_some() || page.revision == block.revision)));
+            self.interact.pages.retain(|&(b, leaf), page| b != id || current.is_some_and(|block| page.matches(block, leaf)));
             let it = &mut self.interact;
             it.outputs.retain(|&(b, leaf), position| {
                 if b != id || current.and_then(|block| output_generation(block, leaf)) == Some(position.generation) {

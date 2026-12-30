@@ -95,61 +95,173 @@ pub(super) struct Fences {
     length: usize,
     scanned: usize,
     open: Option<(u8, usize)>,
-    ranges: Vec<Range<usize>>,
+    containers: Vec<Container>,
+    ranges: Vec<FenceRange>,
+}
+
+struct FenceRange {
+    start: usize,
+    close: usize,
+    end: usize,
+}
+
+enum Container {
+    Quote,
+    Item(usize),
+}
+
+fn list_marker(line: &str) -> Option<usize> {
+    let n = if line.starts_with(['-', '+', '*']) {
+        1
+    } else {
+        let digits = line.bytes().take(10).take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) || !line[digits..].starts_with(['.', ')']) {
+            return None;
+        }
+        digits + 1
+    };
+    let padding = line[n..].bytes().take(5).take_while(|&b| b == b' ').count();
+    match padding {
+        0 if line.len() != n => None,
+        0 | 5 => Some(n + 1),
+        _ => Some(n + padding),
+    }
+}
+
+fn quote_body(line: &str) -> Option<&str> {
+    let body = line.trim_start_matches(' ');
+    if line.len() - body.len() > 3 {
+        return None;
+    }
+    let rest = body.strip_prefix('>')?;
+    Some(rest.strip_prefix(' ').unwrap_or(rest))
+}
+
+fn closes_fence(line: &str, marker: u8, width: usize) -> bool {
+    let fence = line.trim_start_matches(' ');
+    if line.len() - fence.len() > 3 || !fence.starts_with(marker as char) {
+        return false;
+    }
+    let fence = fence.trim_end_matches([' ', '\t', '\r']);
+    fence.len() >= width && fence.bytes().all(|b| b == marker)
 }
 
 impl Fences {
     pub fn bytes(&self) -> usize {
-        self.ranges.capacity() * size_of::<Range<usize>>()
+        self.ranges.capacity() * size_of::<FenceRange>() + self.containers.capacity() * size_of::<Container>()
+    }
+
+    fn finish(&mut self, close: usize, end: usize) {
+        if let Some(range) = self.ranges.last_mut() {
+            range.close = close;
+            range.end = end;
+        }
+        self.open = None;
+    }
+
+    fn continuation_body<'a>(&self, mut line: &'a str) -> (usize, &'a str) {
+        for (i, container) in self.containers.iter().enumerate() {
+            let rest = match container {
+                Container::Quote => quote_body(line),
+                Container::Item(_) if line.trim_start_matches([' ', '\t', '\r']).is_empty() => Some(""),
+                Container::Item(indent) => line.as_bytes().get(..*indent).filter(|s| s.iter().all(|&b| b == b' ')).map(|_| &line[*indent..]),
+            };
+            let Some(rest) = rest else { return (i, line) };
+            line = rest;
+        }
+        (self.containers.len(), line)
+    }
+
+    fn body<'a>(&mut self, line: &'a str, start: usize) -> &'a str {
+        let (depth, mut line) = self.continuation_body(line);
+        if depth < self.containers.len() {
+            self.containers.truncate(depth);
+            if self.open.is_some() {
+                self.finish(start, start);
+            }
+        }
+        while self.open.is_none() && self.containers.len() < 64 {
+            let trimmed = line.trim_start_matches(' ');
+            let indent = line.len() - trimmed.len();
+            if indent > 3 {
+                break;
+            }
+            if let Some(rest) = quote_body(line) {
+                self.containers.push(Container::Quote);
+                line = rest;
+            } else if let Some(n) = list_marker(trimmed) {
+                self.containers.push(Container::Item(indent + n));
+                line = trimmed.get(n..).unwrap_or_default();
+            } else {
+                break;
+            }
+        }
+        line
     }
 
     pub fn scan(&mut self, text: &str) {
         if self.length > text.len() {
             *self = Self::default();
         }
+        if self.length == text.len() {
+            return;
+        }
         let previous = std::mem::replace(&mut self.length, text.len());
-        let Some(last) = text[previous..].rfind('\n') else { return };
-        let end = previous + last + 1;
-        let mut at = self.scanned;
+        let end = text[previous..].rfind('\n').map_or(self.scanned, |last| previous + last + 1);
+        let mut start = self.scanned;
         self.scanned = end;
-        while let Some(found) = memchr::memchr2(b'~', b'`', &text.as_bytes()[at..end]) {
-            let i = at + found;
-            let marker = text.as_bytes()[i];
-            at = i + 1;
-            if !text.as_bytes()[at..].starts_with(&[marker, marker]) {
-                continue;
-            }
-            let start = text[..i].rfind('\n').map_or(0, |p| p + 1);
-            at = text[i..end].find('\n').map_or(end, |offset| i + offset + 1);
-            let prefix = &text[start..i];
-            if !prefix.bytes().all(|c| matches!(c, b' ' | b'\t' | b'>')) {
-                continue;
-            }
-            let line = &text[i..at];
-            let width = line.bytes().take_while(|&b| b == marker).count();
-            if let Some((symbol, n)) = self.open {
-                if marker == symbol && width >= n && line[width..].trim().is_empty() {
-                    if let Some(range) = self.ranges.last_mut() {
-                        range.end = at;
-                    }
-                    self.open = None;
+        while start < end {
+            if let Some((marker, _)) = self.open.filter(|_| self.containers.is_empty()) {
+                let Some(i) = memchr::memchr(marker, &text.as_bytes()[start..end]) else { break };
+                if let Some(skip) = memchr::memrchr(b'\n', &text.as_bytes()[start..start + i]) {
+                    start += skip + 1;
                 }
-            } else if marker != b'`' || !line[width..].contains('`') {
+            }
+            let at = start;
+            let Some(length) = memchr::memchr(b'\n', &text.as_bytes()[start..end]) else { break };
+            start += length + 1;
+            let body = self.body(strip_newline(&text[at..start]), at);
+            if let Some((marker, width)) = self.open {
+                if closes_fence(body, marker, width) {
+                    self.finish(at, start);
+                }
+                continue;
+            }
+            let line = body.trim_start_matches(' ');
+            if body.len() - line.len() > 3 || !line.starts_with("```") && !line.starts_with("~~~") {
+                continue;
+            }
+            let marker = line.as_bytes()[0];
+            let width = line.bytes().take_while(|&b| b == marker).count();
+            if marker != b'`' || !line[width..].contains('`') {
                 if self.ranges.len() >= 4096 {
-                    if let Some(range) = self.ranges.last_mut() {
-                        range.end = usize::MAX;
-                    }
                     break;
                 }
-                self.ranges.push(start..usize::MAX);
+                self.ranges.push(FenceRange { start: at, close: usize::MAX, end: usize::MAX });
                 self.open = Some((marker, width));
+            }
+        }
+        if let Some((marker, width)) = self.open {
+            let rest = &text[end..];
+            let (depth, tail) = self.continuation_body(&rest[..rest.floor_char_boundary(4096.min(rest.len()))]);
+            let outside = depth < self.containers.len();
+            let closed = rest.len() <= 4096 && closes_fence(tail, marker, width);
+            if let Some(range) = self.ranges.last_mut() {
+                range.close = if outside || closed { end } else { usize::MAX };
+                range.end = if outside {
+                    end
+                } else if closed {
+                    text.len()
+                } else {
+                    usize::MAX
+                };
             }
         }
     }
 
-    pub fn continuation(&self, at: usize) -> Option<usize> {
+    pub fn continuation(&self, at: usize) -> Option<Range<usize>> {
         let i = self.ranges.partition_point(|r| r.end <= at);
-        self.ranges.get(i).filter(|r| r.start < at).map(|r| r.end)
+        self.ranges.get(i).filter(|r| r.start < at).map(|r| r.close..r.end)
     }
 }
 
@@ -167,15 +279,7 @@ pub(super) fn large_fence(text: &str, lines: u32, fences: &Fences) -> Option<Lar
     let n = head.bytes().take_while(|b| *b == marker).count();
     let start = prefix + head.len() + 1;
     let suffix = single.end.min(text.len());
-    let last = &text[fences.scanned..];
-    let end = if single.end <= text.len() {
-        let closing = text[..suffix].strip_suffix('\n')?;
-        closing.rfind('\n')? + 1
-    } else if last.len() <= 4096 && last.trim().len() >= n && last.trim().bytes().all(|b| b == marker) {
-        fences.scanned
-    } else {
-        text.len()
-    };
+    let end = single.close.min(text.len());
     let excluded = text[..start].lines().count() + text[end..].lines().count() + usize::from(text.ends_with('\n'));
     Some(LargeFence { prefix, suffix, content: start..end, language: head[n..].trim().to_owned(), lines: (lines as usize).saturating_sub(excluded) })
 }
@@ -465,7 +569,11 @@ impl DiffLines {
             }
             return None;
         }
-        if !self.known || line.starts_with('\\') || self.remaining == (0, 0) && (line.starts_with("--- ") || line.starts_with("+++ ")) || line.starts_with("Binary files ") || line.starts_with("diff --git ") || line.starts_with("index ") {
+        if line.starts_with("diff --git ") {
+            *self = Self::default();
+            return None;
+        }
+        if !self.known || line.starts_with('\\') || self.remaining == (0, 0) && (line.starts_with("--- ") || line.starts_with("+++ ")) || line.starts_with("Binary files ") || line.starts_with("index ") {
             return None;
         }
         let shown = if line.starts_with('-') { self.old } else { self.new };

@@ -246,10 +246,9 @@ impl Cache {
     pub fn assistant_range(&self, src: &str, range: Range<usize>) -> Markdown {
         let mut start = range.start;
         let mut body = None;
-        if let Some(end) = self.fences.continuation(start) {
-            let close = src.get(..end).and_then(|s| s.strip_suffix('\n')).and_then(|s| s.rfind('\n')).map_or(range.end, |i| i + 1);
-            body = Some(start..close.min(range.end));
-            start = end.min(range.end);
+        if let Some(closing) = self.fences.continuation(start) {
+            body = Some(start..closing.start.min(range.end));
+            start = closing.end.min(range.end);
         }
         let mut doc = match self.presentation.as_deref() {
             Some(presentation) => Markdown::with_activities(src, start..range.end, presentation),

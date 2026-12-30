@@ -260,6 +260,9 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         if self.doc.block(id).is_none() {
             view.interact.missing.push((bounds, id));
             if view.failed_blocks.contains(&id.0) {
+                if !self.stats.visible.contains(&id.0) || id.0 > self.stats.visible.start && view.failed_blocks.contains(&(id.0 - 1)) {
+                    return;
+                }
                 let h = self.ui.px(26.).min(bounds.h);
                 let rect = Rect::new(0., (self.area.y - y).clamp(0., bounds.h - h), bounds.w.min(self.ui.px(220.)), h);
                 let label = self.ui.say("Retry loading", "Повторить загрузку");

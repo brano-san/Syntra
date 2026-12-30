@@ -299,7 +299,7 @@ fn spreadsheet_copy_guards_formulas_but_preserves_numbers_and_markdown() {
 
 #[test]
 fn prices_and_environment_paths_remain_literal() {
-    for source in ["Costs $5-$10 per month", "$20/$30", "$5/US$10", "Set $HOME/bin:$PATH first", "$x/$"] {
+    for source in ["Costs $5-$10 per month", "$20/$30", "$5/US$10", "Set $HOME/bin:$PATH first", "$x/$", "$n$th", "$k$NN"] {
         let mut t = Test::new(vec![prose(0, source)]);
         t.frame();
         let line = &t.view.interact.texts[0].laid;
@@ -310,6 +310,212 @@ fn prices_and_environment_paths_remain_literal() {
         let mut t = Test::new(vec![prose(0, source)]);
         t.frame();
         assert_eq!(t.view.interact.texts[0].laid.formulas.len(), 1);
+    }
+}
+
+#[test]
+fn fences_follow_markdown_containers_and_indentation() {
+    use pulldown_cmark::{CodeBlockKind, Event as Md, Options, Parser, Tag};
+    let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_GFM | Options::ENABLE_MATH;
+    let tail = "\n\n**bold** text\n\nmore `x`\n\n```rust\nfn a() {}\n```\n\nend\n";
+    for (name, head) in [
+        ("plain", "```sh\nx\n```"),
+        ("tilde", "~~~sh\n```\nx\n~~~"),
+        ("four", "````md\n```rust\nx\n```\n````"),
+        ("list-indented", "1. a\n\n   ```sh\n   x\n   ```"),
+        ("deep list", "- a\n  - b\n\n    ```sh\n    x\n    ```"),
+        ("bullet same line", "- ```sh\n  x\n  ```"),
+        ("number same line", "1. ```sh\n   x\n   ```"),
+        ("quote", "> ```sh\n> x\n> ```"),
+        ("alert", "> [!NOTE]\n> ```sh\n> x\n> ```"),
+        ("quote unclosed", "> ```sh\n> x"),
+        ("quote depth", "> > ```sh\n> > echo a\n> plain"),
+        ("ordered inside quote", "> 10) ~~~sh\n>     x\n>     ~~~"),
+        ("quote inside list", "- > ~~~sh\n  > x\n  > ~~~"),
+        ("list dedent", "1. ```sh\n   x\noutside"),
+        ("indented code shows fence", "text\n\n    ```sh\n    x\n    more"),
+        ("list unclosed", "- a\n  ```sh\n  x\n\ntext"),
+        ("closer indented 4 inside", "```sh\nx\n    ```\ny\n```"),
+        ("quote fence in fence", "```sh\n> ```\nx\n```"),
+        ("inline triple", "text ```x``` text"),
+        ("crlf", "```sh\r\nx\r\n```\r"),
+    ] {
+        let t = format!("{head}{tail}");
+        let ranges: Vec<_> = Parser::new_ext(&t, options).into_offset_iter().filter_map(|(e, r)| matches!(e, Md::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_)))).then_some(r)).collect();
+        let mut fences = code::Fences::default();
+        let mut complete = code::Fences::default();
+        complete.scan(&t);
+        for (i, _) in t.char_indices() {
+            fences.scan(&t[..i]);
+        }
+        fences.scan(&t);
+        for (i, _) in t.match_indices('\n') {
+            let at = i + 1;
+            assert_eq!(fences.continuation(at), complete.continuation(at), "{name} at {at}");
+            assert_eq!(fences.continuation(at).is_some(), ranges.iter().any(|r| r.start < at && at < r.end), "{name} at {at}");
+        }
+    }
+}
+
+#[test]
+fn implicit_fence_end_keeps_the_last_code_line() {
+    let text = "> ~~~sh\n> echo __value__\n**result**";
+    let mut cache = cache::Cache::default();
+    cache.fences.scan(text);
+    let start = text.find("echo").unwrap();
+    let rich = cache.fragment(text, start..text.len());
+    assert_eq!(rich.text, "echo __value__\nresult");
+    assert_eq!(rich.source(0, false), start);
+    let mut fences = code::Fences::default();
+    fences.scan("~~~sh\nx\n~~~");
+    assert_eq!(fences.continuation(6), Some(8..11));
+    fences.scan("~~~sh\nx\n~~~oops");
+    assert_eq!(fences.continuation(6), Some(usize::MAX..usize::MAX));
+    fences.scan("~~~sh\nx\n~~~oops\n~~~\nend");
+    assert_eq!(fences.continuation(6), Some(16..20));
+}
+
+#[test]
+fn markdown_after_list_fence_renders_on_later_pages() {
+    let body = "Paragraph with **bold** and `code_x` here.\n\n".repeat(1700);
+    let src = format!("Intro\n\n1. ```bash\n   npm ci\n   ```\n\n{body}");
+    let mut t = Test::new(vec![prose(0, &src)]);
+    t.view.document_anchor(Scroll::Reading { at: pos(BlockId(0), Leaf::Text, 40000), offset: 0. });
+    t.frame();
+    assert!(t.view.interact.texts.iter().any(|h| h.laid.rich.text.contains("Paragraph with bold and code_x here.")));
+}
+
+#[test]
+fn reveal_keeps_unloaded_target_at_the_top() {
+    let body = "# Head\n\n".repeat(6);
+    let blocks: Vec<_> = (0..12).map(|i| prose(i, &format!("Start {i}\n\n{}", if i == 3 { body.as_str() } else { "line\n\nline\n\nline\n\n" }))).collect();
+    let target = blocks[3].clone();
+    let mut t = Test::new(blocks);
+    t.doc.shed(0, 4..12);
+    t.view.reveal(BlockId(3));
+    for _ in 0..3 {
+        t.frame();
+    }
+    t.doc.supply([target]);
+    t.view.sync(Applied::Changed(BlockId(3)), &t.doc);
+    t.frame();
+    let y = t.view.interact.texts.iter().find(|h| h.laid.rich.text == "Start 3").map(|h| h.rect.y);
+    assert!(y.is_some_and(|y| y.abs() <= 0.5), "{y:?}");
+}
+
+#[test]
+fn new_file_resets_incomplete_diff_hunk() {
+    let src = "~~~diff\ndiff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,9 +1,9 @@\n x\n-y\n+z\ndiff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-q\n+w\n~~~";
+    let mut t = Test::new(vec![prose(0, src)]);
+    t.area.h = 900.;
+    t.frame();
+    let toggles: Vec<_> = t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::Diff(_))).map(|h| h.id).collect();
+    for id in toggles {
+        t.event(Event::A11yInvoke(id));
+    }
+    t.frame();
+    for name in ["--- a/b", "+++ b/b"] {
+        let h = t.view.interact.texts.iter().find(|h| h.laid.rich.text == name).unwrap();
+        let bg = t.gfx.dl.instances.iter().any(|d| (d.color == DARK.removed.0 || d.color == DARK.added.0) && (d.rect[1] - h.rect.y).abs() < 1.);
+        assert!(!bg, "{name}");
+    }
+}
+
+#[test]
+fn open_operation_pages_survive_sibling_changes() {
+    for field in [OperationField::Diff, OperationField::Input, OperationField::Error] {
+        let mut g = group(1);
+        let r = Arc::make_mut(&mut g.operations[0]);
+        r.operation.input = None;
+        r.output = OutputTail::default();
+        let content = "a".repeat(65536);
+        match field {
+            OperationField::Input => r.operation.input = Some(content.into()),
+            OperationField::Error => r.result.error = Some(content),
+            OperationField::Diff => r.result.changes.push(FileChange { path: "test".into(), kind: ChangeKind::Modify, moved_to: None, added: 2, removed: 2, diff: Some(content.into()) }),
+            _ => unreachable!(),
+        }
+        let mut t = Test::new(vec![block(0, Body::Work(g))]);
+        t.area.h = 850.;
+        t.view.state.expanded = [None, Some(0)].map(|op| Expanded::new(BlockId(0), op)).to_vec();
+        t.frame();
+        let leaf = operation(0, field, 0);
+        let open = t.action(|a| matches!(a, Action::Page(_, l, 0) if *l == leaf));
+        t.event(Event::A11yInvoke(open));
+        let page = LeafPage { block: BlockId(0), leaf, revision: 1, from: 0, text: "+old page".into(), total: 70000 };
+        t.frame_with_leaves(std::slice::from_ref(&page));
+        assert!(t.view.interact.texts.iter().any(|h| h.laid.rich.text == "+old page"));
+        put_work(&mut t, |g| g.operations.push(group(3).operations.pop().unwrap()));
+        t.out.clear();
+        t.frame_with_leaves(&[page]);
+        assert!(t.view.interact.pages.contains_key(&(BlockId(0), leaf)));
+        assert!(t.view.interact.texts.iter().any(|h| h.laid.rich.text == "+old page"));
+        assert!(matches!(t.out.as_slice(), [Effect::LoadLeaf { from: 0, .. }]));
+        put_work(&mut t, |g| {
+            let r = Arc::make_mut(&mut g.operations[0]);
+            r.result.changes.clear();
+            r.operation.input = None;
+            r.result.error = None;
+        });
+        assert!(t.view.interact.pages.is_empty());
+    }
+}
+
+#[test]
+fn retry_load_recovers_a_contiguous_failed_range() {
+    let mut t = Test::new((0..11).map(|i| prose(i, "body")).collect());
+    t.area.h = 2400.;
+    t.doc.shed(0, 0..0);
+    t.frame();
+    assert!(matches!(t.out.as_slice(), [Effect::LoadBlocks { blocks, .. }] if blocks == &(0..11)));
+    t.out.clear();
+    t.view.blocks_failed(0..11);
+    t.frame();
+    assert!(t.out.is_empty());
+    let buttons: Vec<_> = t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::RetryLoad(_))).map(|h| h.id).collect();
+    t.event(Event::A11yInvoke(buttons[0]));
+    t.frame();
+    assert!(matches!(t.out.as_slice(), [Effect::LoadBlocks { blocks, .. }] if blocks == &(0..11)), "{} buttons, {:?}", buttons.len(), t.out);
+    assert_eq!(buttons.len(), 1);
+    t.out.clear();
+    t.view.blocks_failed(0..11);
+    t.doc.supply([prose(5, "loaded")]);
+    t.view.loaded(5..6);
+    t.frame();
+    let retry = t.action(|a| matches!(a, Action::RetryLoad(BlockId(6))));
+    t.event(Event::A11yInvoke(retry));
+    t.frame();
+    assert!(matches!(t.out.as_slice(), [Effect::LoadBlocks { blocks, .. }] if blocks == &(6..11)));
+    assert!(t.view.interact.hits.iter().any(|h| matches!(h.action, Action::RetryLoad(BlockId(0)))));
+}
+
+#[test]
+fn spreadsheet_copy_keeps_grouped_numbers_and_lone_signs() {
+    let mut t = Test::new(vec![prose(0, "| a | b | c | d |\n|---|---|---|---|\n| - | -1,234.56 | -1 234 | + |\n| -1.234,56 | +1 234 567,8% | -1,234+5 | +1 234=5 |")]);
+    t.frame();
+    let copy = t.action(|a| matches!(a, Action::CopyTable(_, _, _, true)));
+    assert_eq!(t.event(Event::A11yInvoke(copy)).clipboard.as_deref(), Some("a\tb\tc\td\n-\t-1,234.56\t-1 234\t+\n-1.234,56\t+1 234 567,8%\t'-1,234+5\t'+1 234=5"));
+}
+
+#[test]
+fn inline_formulas_can_end_in_operators() {
+    for s in ["$|x|$", "$|V|$", "$\\|x\\|$", "$A^*$", "$x^+$", "$\\mathbb{R}^+$", "$f^-$", "$\\Sigma^*$", "$<$", "$=$", "$f_-$"] {
+        let mut t = Test::new(vec![prose(0, &format!("value {s} here"))]);
+        t.frame();
+        assert_eq!(t.view.interact.texts.iter().map(|h| h.laid.formulas.len()).sum::<usize>(), 1, "{s}");
+    }
+}
+
+#[test]
+fn numeric_paths_and_common_filenames_are_links() {
+    let linked = |src: &str| Markdown::parse(src).parts[0].rich.runs.iter().any(|r| r.style.link.is_some());
+    let words = "Cargo.toml package.json main.py app.tsx a.jsx a.mjs a.cjs a.vue a.svelte a.go a.mod go.sum a.java a.kt a.swift a.rb a.php a.c a.h a.cpp a.hpp a.cc a.cs a.html a.htm a.css a.scss a.less a.sql a.sh a.bash a.zsh a.fish a.ps1 a.psm1 a.bat a.cmd a.xml a.yml a.yaml a.cfg a.properties a.gradle a.sln a.csproj a.ipynb a.proto a.graphql a.tf a.lua a.zig a.dart a.scala a.ex a.exs a.erl a.hs a.r a.jl a.pl a.m a.mm a.docx a.xlsx a.pptx a.rst a.tex a.patch a.diff a.db a.sqlite a.wasm a.so a.dylib a.bin a.mp4 a.mp3 a.wav a.woff2 a.ttf a.tar a.tgz a.7z a.msi a.deb a.rpm a.jsonl a.json5 a.map a.snap a.lnk a.iml a.mdx a.markdown a.cmake CMakeLists.txt a.plist a.service a.pem a.crt a.asm a.s a.glsl a.wgsl a.hlsl a.out a.dockerignore docs/2024.md logs/1.log src/1.rs evidence/12.png C:\\x\\1.log ./1.md /a/1.md docs/a.md";
+    for w in words.split_ascii_whitespace() {
+        assert!(linked(&format!("see {w} now")), "{w}");
+    }
+    for w in ["2024.md", "01.txt"] {
+        assert!(!linked(w));
+        assert!(linked(&format!("`{w}`")));
     }
 }
 

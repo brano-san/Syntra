@@ -308,7 +308,7 @@ impl TranscriptView {
     }
 
     pub(super) fn refine_anchor(&mut self) {
-        if self.scroll.pinned || !matches!(self.state.scroll, Scroll::Reading { at, offset } if at == first(at.block) && (offset > 0. || self.interact.missing.iter().any(|(_, id)| *id == at.block))) {
+        if self.scroll.pinned || !matches!(self.state.scroll, Scroll::Reading { at, offset } if at == first(at.block) && offset > 0.) {
             return;
         }
         let anchor = self.reading(self.scroll.top);

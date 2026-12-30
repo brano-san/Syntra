@@ -144,7 +144,12 @@ fn prose_file(file: &str, ext: &str) -> bool {
     if ["node.js", "next.js", "vue.js", "nuxt.js", "react.js", "express.js"].iter().any(|name| file.eq_ignore_ascii_case(name)) {
         return false;
     }
-    syntax::language(ext).is_some() || matches!(ext.to_ascii_lowercase().as_str(), "md" | "txt" | "csv" | "tsv" | "log" | "lock" | "ini" | "conf" | "env" | "pdf" | "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "ico" | "zip" | "gz" | "exe" | "dll")
+    let ext = ext.to_ascii_lowercase();
+    syntax::language(&ext).is_some()
+        || matches!(ext.as_str(), "java" | "kt" | "kts" | "swift" | "rb" | "php" | "lua" | "zig" | "dart" | "scala" | "ex" | "exs" | "erl" | "hs" | "r" | "jl" | "pl" | "asm" | "s" | "wgsl")
+        || matches!(ext.as_str(), "bat" | "cmd" | "proto" | "graphql" | "tf" | "gradle" | "sln" | "mod" | "sum" | "cmake" | "map" | "snap" | "iml" | "dockerignore")
+        || matches!(ext.as_str(), "txt" | "csv" | "tsv" | "log" | "ini" | "conf" | "cfg" | "properties" | "env" | "service" | "pem" | "crt" | "db" | "sqlite" | "sqlite3" | "rst" | "tex" | "pdf" | "docx" | "xlsx" | "pptx")
+        || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico" | "mp4" | "mp3" | "wav" | "woff2" | "ttf" | "zip" | "gz" | "tar" | "tgz" | "7z" | "msi" | "deb" | "rpm" | "exe" | "dll" | "lnk" | "so" | "dylib" | "bin" | "wasm" | "out")
 }
 
 fn is_link(link: &str, code: bool) -> bool {
@@ -159,7 +164,7 @@ fn is_link(link: &str, code: bool) -> bool {
     let path = link.rsplitn(3, ':').find(|s| s.parse::<u32>().is_err()).unwrap_or_default();
     let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
     let extension = file.rsplit_once('.').is_some_and(|(stem, ext)| {
-        stem.bytes().any(|b| !b.is_ascii_digit() && b != b'.') && (1..=12).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) && ext.chars().any(|c| c.is_ascii_alphabetic()) && (code || path != file || prose_file(file, ext))
+        (1..=12).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) && ext.chars().any(|c| c.is_ascii_alphabetic()) && (code || path != file || stem.bytes().any(|b| !b.is_ascii_digit() && b != b'.') && prose_file(file, ext))
     });
     let nested = path.matches('/').count() > usize::from(!code) && path.chars().any(char::is_alphabetic) && path.split('/').all(|part| !part.is_empty());
     link.len() <= 4096
@@ -680,7 +685,9 @@ impl Builder {
                     self.finish(parts);
                     self.part.kind = Kind::Formula;
                 }
-                let inline = !display && !matches!(self.part.kind, Kind::Cell { .. }) && !src[range.end..].starts_with(char::is_alphanumeric) && !source.trim_end_matches('$').trim_end().ends_with(['/', ':', '-', '+', '*', '=', '^', '_', '<', '>', '|', '&']);
+                let expression = source.trim_end_matches('$').trim_end();
+                let dangling = expression.strip_suffix(['/', ':', '-']).is_some_and(|prefix| !prefix.ends_with(['^', '_']));
+                let inline = !display && !matches!(self.part.kind, Kind::Cell { .. }) && !src[range.end..].starts_with(char::is_alphanumeric) && !dangling;
                 let math = (isolated || inline).then_some(display);
                 self.part.rich.push(source, range, &Style { math, ..self.style.clone() });
                 if isolated {
