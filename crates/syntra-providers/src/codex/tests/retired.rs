@@ -87,6 +87,7 @@ fn evicted_agent_remembers_every_closed_turn() {
         spawn(&mut a, &mut o, &format!("busy-{index}"));
     }
     assert!(!a.streams.contains_key("worker"));
+    feed(&mut a, &mut o, turn("busy-0", "busy-0-turn", "completed"));
     o.events.clear();
     for id in ["worker-turn", "turn-0", "turn-29"] {
         feed(&mut a, &mut o, turn("worker", id, "inProgress"));
