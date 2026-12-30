@@ -20,14 +20,17 @@ impl Drop for Process {
     }
 }
 
-fn profile_folder(test: &Path) -> Option<&Path> {
-    test.ancestors().skip(1).take(4).find(|folder| folder.file_name().is_some_and(|name| name == "deps" || name == "build"))?.parent()
+fn profile_folder(target: &Path, test: &Path) -> Option<PathBuf> {
+    let inside = test.strip_prefix(target).ok()?;
+    let parts: Vec<_> = inside.iter().map(|part| part.to_str()).collect::<Option<_>>()?;
+    let ([profile @ .., "deps", _] | [profile @ .., "build", _, _, "out", _]) = parts.as_slice() else { return None };
+    (1..=2).contains(&profile.len()).then(|| target.join(profile.iter().collect::<PathBuf>()))
 }
 
 fn lab() -> PathBuf {
     std::env::var_os("SYNTRA_LAB").map(PathBuf::from).unwrap_or_else(|| {
         let test = std::env::current_exe().unwrap();
-        let folder = profile_folder(&test).unwrap_or_else(|| panic!("set SYNTRA_LAB: {} is outside a Cargo target folder", test.display()));
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().and_then(|target| profile_folder(target, &test)).unwrap_or_else(|| panic!("set SYNTRA_LAB: {} is not where Cargo built it", test.display()));
         let built = folder.join(format!("syntra-lab{}", std::env::consts::EXE_SUFFIX));
         assert!(built.is_file(), "build syntra-lab first: cargo build -p syntra-lab --bins");
         built
@@ -35,12 +38,15 @@ fn lab() -> PathBuf {
 }
 
 #[test]
-fn syntra_lab_is_searched_only_in_the_profile_folder_of_this_build() {
-    let profile = Path::new("/work/target/debug");
-    assert_eq!(profile_folder(&profile.join("deps/pipes-1")), Some(profile));
-    assert_eq!(profile_folder(&profile.join("build/syntra-providers/1/out/pipes-1")), Some(profile));
-    for outside in ["/work/target/debug/pipes-1", "/work/pipes-1", "/pipes-1", "/build/a/b/c/d/pipes-1"] {
-        assert_eq!(profile_folder(Path::new(outside)), None, "{outside}");
+fn syntra_lab_is_taken_only_from_known_layouts_of_this_target_folder() {
+    let target = Path::new("/build/project/target");
+    let found = |test: &str| profile_folder(target, Path::new(test));
+    for test in ["debug/deps/pipes-1", "debug/build/syntra-providers/1/out/pipes-1"] {
+        assert_eq!(found(&format!("/build/project/target/{test}")), Some(target.join("debug")));
+        assert_eq!(found(&format!("/build/project/target/triple/{test}")), Some(target.join("triple/debug")));
+    }
+    for other in ["/build/project/target/debug/pipes", "/build/project/target/deps/pipes", "/build/project/target/debug/build/pipes", "/build/project/target/a/b/c/deps/pipes", "/build/other/target/debug/deps/pipes-1", "/deps/pipes"] {
+        assert_eq!(found(other), None, "{other}");
     }
 }
 
