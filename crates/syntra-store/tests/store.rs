@@ -1096,6 +1096,39 @@ fn review_restart_notice_is_a_committable_batch() {
 }
 
 #[test]
+fn interrupted_marks_and_notes_are_saved_together_or_not_at_all() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let other = SessionId(4);
+    run(db.create_session(SessionMeta { id: other, ..meta() }));
+    drop(db);
+    let trigger = |sql: &str| rusqlite::Connection::open(tmp.path()).unwrap().execute_batch(sql).unwrap();
+    trigger("CREATE TRIGGER refused BEFORE INSERT ON views WHEN NEW.session=3 BEGIN SELECT RAISE(ABORT,'full'); END");
+    let mark = |db: &Store| {
+        let mut views = Vec::new();
+        let mut notes = Vec::new();
+        for id in [S, other] {
+            let stored = run(db.load(id));
+            views.push((id, stored.revision, ViewState { interrupted: true, ..Default::default() }));
+            let mut state = SessionState::new(id, stored.resume());
+            state.note(5, "Interrupted");
+            notes.extend(state.take_batch());
+        }
+        db.save_interrupted(views, notes).unwrap().wait()
+    };
+    let saved = |db: &Store| [S, other].map(|id| run(db.load(id))).map(|s| (s.view.interrupted, s.blocks));
+    let db = tmp.open();
+    assert!(mark(&db).is_err());
+    assert_eq!(saved(&db), [(false, 0); 2]);
+    drop(db);
+    trigger("DROP TRIGGER refused");
+    let db = tmp.open();
+    mark(&db).unwrap();
+    drop(db);
+    assert_eq!(saved(&tmp.open()), [(true, 1); 2]);
+}
+
+#[test]
 fn randomized_session_store_roundtrip() {
     for seed in [17_u64, 0x5eed, 0x1234abcd, 0xdecafbad] {
         let mut rng = seed;

@@ -414,6 +414,15 @@ impl Store {
     pub fn save_view(&self, s: SessionId, at_revision: u64, v: ViewState) -> Result<Ticket<()>> {
         self.action(move |db| catalog::view(db, s, at_revision, v))
     }
+    pub fn save_interrupted(&self, views: Vec<(SessionId, u64, ViewState)>, notes: Vec<Batch>) -> Result<Ticket<()>> {
+        self.transaction(true, move |db| {
+            validate(db, &notes, &mut HashMap::new())?;
+            for (session, revision, view) in views {
+                catalog::view(db, session, revision, view)?;
+            }
+            blocks::apply(db, notes.iter())
+        })
+    }
     pub fn save_layout(&self, w: WindowId, l: Layout) -> Result<Ticket<()>> {
         self.action(move |db| catalog::layout(db, w, l))
     }
