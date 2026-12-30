@@ -1,5 +1,4 @@
 use super::*;
-use syntra_core::maintenance::Ticket;
 use syntra_host::proto::{Launch, Program};
 use syntra_ui::effect::MaintenanceFailure;
 
@@ -21,15 +20,20 @@ impl Engine {
                 .any(|s| s.meta.provider == scope.provider && s.meta.root.target == scope.target && (s.pending.is_some() || s.waiting.is_some() || s.state.status().turn.is_some() || s.state.workers().has_running_agents() || !s.state.status().approvals.is_empty()))
     }
 
-    pub(super) fn maintain(&mut self, request: u64, scope: QuotaScope, install: Option<Box<Ticket>>) -> Result<()> {
-        if self.pool.maintenance.len() >= 2 || self.pool.maintenance.values().any(|(active, installing)| active.target == scope.target && (active.provider == scope.provider || *installing && install.is_some())) {
+    pub(super) fn maintain(&mut self, effect: Effect) -> Result<()> {
+        let key = Key::of(&effect);
+        let (request, target, provider, installing) = match &effect {
+            Effect::Maintain { request, target, provider, install } if install.as_ref().is_none_or(|t| t.provider == *provider) => (*request, target.clone(), *provider, install.is_some()),
+            Effect::DownloadNpm { request, target, ticket } => (*request, target.clone(), ticket.provider, false),
+            _ => return Err(Error::Unsupported),
+        };
+        let scope = QuotaScope { target, provider, login: None };
+        if self.pool.maintenance.len() >= 2 || self.pool.maintenance.values().any(|(active, writing)| active.target == scope.target && (active.provider == provider || *writing && installing)) {
             return Err(Error::Busy);
         }
-        let provider = scope.provider;
-        if !self.settings.enabled(provider) || install.as_ref().is_some_and(|ticket| ticket.provider != provider) {
+        if !self.settings.enabled(provider) {
             return Err(Error::Unsupported);
         }
-        let installing = install.is_some();
         if installing && self.installation_busy(&scope) {
             self.emit(Update::Maintenance { request, result: Err(MaintenanceFailure::InUse) });
             return Ok(());
@@ -38,7 +42,11 @@ impl Engine {
         let adapter = self.ports.adapters.create(ConnectionId::fresh(), &scope, None)?;
         let plan = adapter.launch();
         let launch = Launch { program: Program::Named(plan.program), args: Vec::new(), env: plan.env, cwd: home };
-        let operation = Request::Maintenance { launch, provider, install };
+        let operation = match effect {
+            Effect::DownloadNpm { ticket, .. } => Request::NpmDownload { launch, ticket },
+            Effect::Maintain { install, .. } => Request::Maintenance { launch, provider, install },
+            _ => return Err(Error::Unsupported),
+        };
         let target = scope.target.clone();
         let port = self.ports.work.clone();
         let sender = self.pool.sender.clone();
@@ -48,13 +56,17 @@ impl Engine {
         let id = self.pool.next;
         thread::Builder::new().name("provider-update".into()).spawn(move || {
             let result = port.request(&target, operation, &guard).and_then(|reply| {
-                let Reply::Maintenance(report) = reply else { return Err(Error::InvalidData) };
-                Ok(Output::from(Update::Maintenance { request, result: Ok(report) }))
+                let update = match reply {
+                    Reply::Maintenance(report) => Update::Maintenance { request, result: Ok(report) },
+                    Reply::NpmDownloaded { prefix } if matches!(key, Key::Download(_)) => Update::NpmDownloaded { request, prefix },
+                    _ => return Err(Error::InvalidData),
+                };
+                Ok(Output::from(update))
             });
             let _ = sender.send(Completed { id, result });
         })?;
         self.pool.maintenance.insert(id, (scope, installing));
-        self.pool.pending.insert(id, (Key::Maintenance(request), cancel, 0));
+        self.pool.pending.insert(id, (key, cancel, 0));
         Ok(())
     }
 

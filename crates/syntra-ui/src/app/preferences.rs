@@ -225,6 +225,7 @@ pub(super) enum Setting {
     Inspect(ProviderKind),
     Return,
     CheckVersion(ProviderKind),
+    CancelDownload(u64),
     Transparent,
     Blur,
     ResetBlur,
@@ -479,6 +480,7 @@ impl App {
             Motion => v.reduce_motion = !v.reduce_motion,
             WindowAttention => v.window_attention = !v.window_attention,
             CheckVersion(provider) => return self.maintain_provider(provider, None),
+            CancelDownload(request) => return self.cancel_npm_download(request),
             Catalog => return self.settings_route(self::Page::Providers, Route::Catalog),
             Inspect(provider) => return self.settings_route(self::Page::Providers, Route::Provider(provider)),
             Return => {

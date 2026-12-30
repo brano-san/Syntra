@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::io::{self, Read};
 use std::env;
 
+mod search;
+pub(crate) use search::{prepare, prepare_default};
+
 pub fn facts() -> TargetFacts {
     #[cfg(unix)]
     let (user, uid, home, distro) = linux::identity();
@@ -13,71 +16,21 @@ pub fn facts() -> TargetFacts {
     TargetFacts { os: env::consts::OS.into(), registration: None, distro, user, uid, home, helper_version: env!("CARGO_PKG_VERSION").into() }
 }
 
-pub(crate) fn prepare(launch: &mut Launch) -> Result<String, HostError> {
-    #[cfg(windows)]
-    {
-        prepare_with(launch, windows_path, env::var_os("USERPROFILE").map(PathBuf::from))
-    }
-    #[cfg(unix)]
-    prepare_with(launch, linux::login_path)
-}
-
-fn prepare_with(launch: &mut Launch, default_path: impl FnOnce(bool) -> String, #[cfg(windows)] profile: Option<PathBuf>) -> Result<String, HostError> {
-    let cwd = std::path::absolute(&launch.cwd)?;
-    if !cwd.is_dir() {
-        return Err(HostError::new(HostErrorKind::NotFound, "working folder unavailable"));
-    }
-    launch.cwd = cwd.to_string_lossy().into_owned();
-    if launch.env.iter().any(|(k, _)| k.is_empty() || k.contains(['=', '\0'])) {
-        return Err(HostError::new(HostErrorKind::Io, "invalid environment key"));
-    }
-    let trusted = matches!(&launch.program, Program::Named(name) if matches!(name.as_str(), "codex" | "codex.exe" | "claude" | "claude.exe") || syntra_core::event::AcpAgent::ALL.iter().any(|a| a.program() == name));
-    let is_path = |key: &str| if cfg!(windows) { key.eq_ignore_ascii_case("PATH") } else { key == "PATH" };
-    if trusted && env::var_os("SYNTRA_PATH_ONLY").is_some() && !launch.env.iter().any(|(k, _)| is_path(k)) {
-        launch.env.push(("PATH".into(), env::var("PATH").ok()));
-    }
-    let override_path = launch.env.iter().rev().find(|(k, _)| is_path(k));
-    #[cfg(windows)]
-    let default_search = override_path.is_none();
-    let path = if let Some((_, value)) = override_path {
-        value.clone().unwrap_or_default()
-    } else {
-        let path = default_path(trusted);
-        launch.env.push(("PATH".into(), Some(path.clone())));
-        path
-    };
-    let path = if trusted {
-        let project = std::fs::canonicalize(&cwd)?;
-        let paths = env::split_paths(&path).filter(|p| trusted_directory(p, &project));
-        let filtered = env::join_paths(paths).ok().and_then(|v| v.into_string().ok()).ok_or_else(|| HostError::new(HostErrorKind::Unsupported, "invalid agent path"))?;
-        launch.env.retain(|(k, _)| !is_path(k));
-        launch.env.push(("PATH".into(), Some(filtered.clone())));
-        filtered
-    } else {
-        path
-    };
-    let dirs = if path.is_empty() { Vec::new() } else { env::split_paths(&path).map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect() };
-    let file = match &launch.program {
-        Program::Path(p) => check(&cwd.join(p), &dirs, &cwd, 0)?,
-        #[cfg(windows)]
-        Program::Named(name) if matches!(name.as_str(), "qwen" | "kimi") => npm_cli(name, &dirs, &cwd, &mut launch.args)?,
-        #[cfg(windows)]
-        Program::Named(name) if default_search && name == "codex" => find(name, &dirs, &cwd, 0).or_else(|e| env::var_os("LOCALAPPDATA").and_then(|root| winget(&PathBuf::from(root), &cwd)).ok_or(e))?,
-        #[cfg(windows)]
-        Program::Named(name) if default_search && matches!(name.as_str(), "claude" | "claude.exe") => find(name, &dirs, &cwd, 0).or_else(|error| {
-            let Some(bin) = profile.map(|p| p.join(".local/bin")) else { return Err(error) };
-            if !trusted_directory(&bin, &cwd.canonicalize()?) {
-                return Err(error);
-            }
-            check(&bin.join("claude.exe"), &dirs, &cwd, 0).map_err(|_| error)
-        })?,
-        Program::Named(name) => find(name, &dirs, &cwd, 0)?,
-    };
-    file.into_os_string().into_string().map_err(|_| HostError::new(HostErrorKind::Unsupported, "non-Unicode executable path"))
-}
-
 fn trusted_directory(path: &Path, project: &Path) -> bool {
-    path.is_absolute() && path.canonicalize().is_ok_and(|dir| dir != project && !dir.strip_prefix(project).ok().and_then(|rel| rel.iter().next()).is_some_and(|part| part.eq_ignore_ascii_case("node_modules")))
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(dir) = path.canonicalize() else { return false };
+    if dir == project {
+        return false;
+    }
+    for ancestor in dir.ancestors().filter(|p| p.file_name().is_some_and(|part| part.eq_ignore_ascii_case("node_modules"))) {
+        let Some(parent) = ancestor.parent().filter(|p| project.starts_with(p)) else { continue };
+        if !project.ancestors().take_while(|p| *p != parent).any(|p| p.join(".git").exists()) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn install_tools(launch: &Launch) -> InstallTools {
@@ -95,7 +48,7 @@ pub(crate) fn install_tools(launch: &Launch) -> InstallTools {
 }
 
 #[cfg(windows)]
-fn windows_path(provider: bool) -> String {
+fn windows_path() -> Option<String> {
     use windows::Win32::System::Registry::*;
     use windows::core::{w, PCWSTR};
 
@@ -113,12 +66,9 @@ fn windows_path(provider: bool) -> String {
         String::from_utf16(&value[..(bytes as usize / 2).saturating_sub(1)]).ok()
     }
     let process = env::var("PATH").unwrap_or_default();
-    if !provider {
-        return process;
-    }
     let system = read(HKEY_LOCAL_MACHINE, w!("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"));
     let user = read(HKEY_CURRENT_USER, w!("Environment"));
-    merge_paths(process, [system, user])
+    (system.is_some() || user.is_some()).then(|| merge_paths(process, [system, user]))
 }
 
 #[cfg(windows)]
@@ -129,14 +79,14 @@ fn merge_paths(process: String, extra: [Option<String>; 2]) -> String {
 }
 
 #[cfg(windows)]
-fn npm_cli(name: &str, dirs: &[PathBuf], cwd: &Path, args: &mut Vec<String>) -> Result<PathBuf, HostError> {
+fn npm_cli(name: &str, dirs: &[PathBuf], cwd: &Path, args: &mut Vec<String>, selected: Option<&Path>) -> Result<(PathBuf, PathBuf), HostError> {
     for dir in dirs {
         let exe = dir.join(format!("{name}.exe"));
-        if exe.is_file() {
-            return Ok(exe);
+        if selected.is_none_or(|p| p == exe) && exe.is_file() {
+            return Ok((exe.clone(), exe));
         }
         let shim = dir.join(format!("{name}.cmd"));
-        if !shim.is_file() {
+        if selected.is_some_and(|p| p != shim) || !shim.is_file() {
             continue;
         }
         let entry = if name == "kimi" { "node_modules/@moonshot-ai/kimi-code/dist/main.mjs" } else { "node_modules/@qwen-code/qwen-code/cli-entry.js" };
@@ -147,16 +97,21 @@ fn npm_cli(name: &str, dirs: &[PathBuf], cwd: &Path, args: &mut Vec<String>) -> 
             let node = dir.join("node.exe");
             let node = if node.is_file() { node } else { find("node.exe", dirs, cwd, 0)? };
             args.insert(0, script.into_os_string().into_string().map_err(|_| HostError::new(HostErrorKind::Unsupported, "invalid script path"))?);
-            return Ok(node);
+            return Ok((node, shim));
         }
-        return check(&shim, dirs, cwd, 0);
+        return check(&shim, dirs, cwd, 0).map(|file| (file, shim));
     }
-    find(name, dirs, cwd, 0)
+    find_entry(name, &[], cwd, 0)
 }
 
 fn find(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<PathBuf, HostError> {
+    find_entry(name, dirs, cwd, depth).map(|(file, _)| file)
+}
+
+fn find_entry(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<(PathBuf, PathBuf), HostError> {
     if name.contains(['/', '\\']) {
-        return check(&cwd.join(name), dirs, cwd, depth);
+        let path = cwd.join(name);
+        return check(&path, dirs, cwd, depth).map(|file| (file, path));
     }
     let mut error: Option<HostError> = None;
     #[cfg(windows)]
@@ -171,7 +126,7 @@ fn find(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<PathBuf, 
             let path = dir.join(file);
             if path.is_file() {
                 match check(&path, dirs, cwd, depth) {
-                    Ok(path) => return Ok(path),
+                    Ok(file) => return Ok((file, path)),
                     Err(e) if depth > 0 && e.kind == HostErrorKind::ForeignExecutable => return Err(e),
                     Err(e) => {
                         if error.as_ref().is_none_or(|old| old.kind == HostErrorKind::ForeignExecutable && e.kind != HostErrorKind::ForeignExecutable) {
@@ -264,7 +219,7 @@ mod linux {
     use super::*;
     use std::ffi::CStr;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::{Mutex, OnceLock, atomic::AtomicBool};
+    use std::sync::{OnceLock, atomic::AtomicBool};
     use std::time::Duration;
 
     fn account() -> (String, u32, String, String) {
@@ -289,51 +244,38 @@ mod linux {
         (user, Some(uid), env::var("HOME").unwrap_or(home), distro)
     }
 
-    pub(super) fn login_path(refresh: bool) -> String {
-        static PATH: Mutex<Option<String>> = Mutex::new(None);
+    pub(super) fn login_path() -> Option<String> {
         let (_, _, home, shell) = account();
         let home = env::var("HOME").unwrap_or(home);
-        let mut path = cached_path(&PATH, refresh, &home, || {
-            let launch = Launch { program: Program::Path(shell.clone()), args: vec!["-lc".into(), r#"printf '\n%s\n' "$PATH""#.into()], env: Vec::new(), cwd: home.clone() };
-            crate::process::capture(&shell, &launch, MAX_CHUNK, Duration::from_secs(2), &AtomicBool::new(false)).ok().filter(|(_, t)| !*t).and_then(|(b, _)| String::from_utf8(b).ok()).and_then(|s| s.lines().next_back().filter(|s| !s.is_empty()).map(str::to_owned))
-        });
-        if refresh {
-            if let Some(bin) = nvm_bin(Path::new(&home)).filter(|bin| !env::split_paths(&path).any(|p| &p == bin)) {
-                if let Some(dir) = bin.to_str().filter(|s| !s.contains(':')) {
-                    path.push(':');
-                    path.push_str(dir);
-                }
-            }
-        }
-        path
+        let launch = Launch { program: Program::Path(shell.clone()), args: vec!["-lc".into(), r#"printf '\n%s\n' "$PATH""#.into()], env: Vec::new(), cwd: home };
+        crate::process::capture(&shell, &launch, MAX_CHUNK, Duration::from_secs(2), &AtomicBool::new(false)).ok().filter(|(_, t)| !*t).and_then(|(b, _)| String::from_utf8(b).ok()).and_then(|s| s.lines().next_back().filter(|s| !s.is_empty()).map(str::to_owned))
     }
 
-    fn nvm_bin(home: &Path) -> Option<PathBuf> {
-        let mut versions = std::fs::read_dir(home.join(".nvm/versions/node")).ok()?;
-        let version = versions.next()?.ok()?;
-        if versions.next().is_some() || !version.file_name().to_str()?.starts_with('v') {
-            return None;
-        }
-        let bin = version.path().join("bin");
-        bin.join("node").is_file().then_some(bin)
+    pub(super) fn home() -> PathBuf {
+        env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| account().2.into())
     }
 
-    fn cached_path(cache: &Mutex<Option<String>>, refresh: bool, home: &str, read: impl FnOnce() -> Option<String>) -> String {
-        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if !refresh {
-            if let Some(path) = cache.as_ref() {
-                return path.clone();
+    pub(super) fn nvm_bin(home: &Path, name: &str) -> Option<PathBuf> {
+        let versions = std::fs::read_dir(home.join(".nvm/versions/node")).ok()?;
+        let mut only = None;
+        let mut found = None;
+        let mut count = 0;
+        for (index, version) in versions.enumerate() {
+            if index >= 128 {
+                return None;
             }
+            let version = version.ok()?;
+            let bin = version.path().join("bin");
+            if !version.file_name().as_encoded_bytes().starts_with(b"v") || !bin.join("node").is_file() {
+                continue;
+            }
+            if bin.join(name).is_file() && found.replace(bin.clone()).is_some() {
+                return None;
+            }
+            only = Some(bin);
+            count += 1;
         }
-        let result = read();
-        let success = result.is_some();
-        let mut path = result.unwrap_or_else(|| env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()));
-        let local = format!("{home}/.local/bin");
-        if !path.split(':').any(|p| p == local) {
-            path = format!("{local}:{path}");
-        }
-        *cache = success.then(|| path.clone());
-        path
+        found.or(only.filter(|_| count == 1))
     }
 
     fn wsl() -> bool {

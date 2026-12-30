@@ -115,11 +115,12 @@ pub enum Request {
     ReadImage { root: String, path: String, live: Option<(syntra_core::event::ProviderKind, Option<String>)>, at_ms: i64, offset: u64, expected: Option<ImageStamp> },
     Maintenance { launch: Launch, provider: syntra_core::event::ProviderKind, install: Option<Box<syntra_core::maintenance::Ticket>> },
     ProcessUsage,
+    NpmDownload { launch: Launch, ticket: Box<syntra_core::maintenance::Ticket> },
 }
 
 impl Request {
-    pub(crate) fn requires_npm_protection(&self) -> bool {
-        matches!(self, Self::Maintenance { install: Some(ticket), .. } if ticket.method == syntra_core::maintenance::Method::Npm)
+    pub fn requires_npm_protection(&self) -> bool {
+        matches!(self, Self::NpmDownload { .. }) || matches!(self, Self::Maintenance { install: Some(ticket), .. } if ticket.method == syntra_core::maintenance::Method::Npm)
     }
 }
 
@@ -139,6 +140,7 @@ pub enum Reply {
     ImageBytes { bytes: Payload, stamp: ImageStamp },
     Maintenance(Box<syntra_core::maintenance::Report>),
     ProcessUsage(crate::usage::Snapshot),
+    NpmDownloaded { prefix: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

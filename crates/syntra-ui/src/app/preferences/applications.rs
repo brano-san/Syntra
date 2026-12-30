@@ -1,13 +1,20 @@
 use super::*;
 use crate::effect::MaintenanceFailure;
-use syntra_core::maintenance::{Issue, Method, Report, Ticket};
+use syntra_core::maintenance::{Issue, Method, NpmRepair, Report, Ticket};
 
 #[derive(Default)]
 pub(in crate::app) struct Applications(HashMap<(ProviderKind, Target), Entry>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Check,
+    Download,
+    Install,
+}
+
 #[derive(Default)]
 struct Entry {
-    pending: Option<(u64, bool)>,
+    pending: Option<(u64, Stage)>,
     report: Option<Box<Report>>,
     failure: Option<MaintenanceFailure>,
     updated: bool,
@@ -20,26 +27,7 @@ impl Applications {
     }
 
     pub(in crate::app) fn installing(&self) -> bool {
-        self.0.values().any(|e| e.pending.is_some_and(|(_, install)| install))
-    }
-
-    pub(in crate::app) fn finished(&mut self, request: u64, result: Result<Box<Report>, MaintenanceFailure>) {
-        let Some(entry) = self.0.values_mut().find(|e| e.pending.is_some_and(|(id, _)| id == request)) else { return };
-        let installing = entry.pending.take().is_some_and(|(_, install)| install);
-        match result {
-            Ok(report) => {
-                entry.checked = Some(Instant::now());
-                entry.updated = installing && report.issue.is_none();
-                entry.report = Some(report);
-                entry.failure = None;
-            }
-            Err(failure) => {
-                if !matches!(failure, MaintenanceFailure::InUse | MaintenanceFailure::Busy) {
-                    entry.report = None;
-                }
-                entry.failure = Some(failure);
-            }
-        }
+        self.0.values().any(|e| matches!(e.pending, Some((_, Stage::Install))))
     }
 
     pub(super) fn ticket(&self, provider: ProviderKind, target: &Target) -> Option<&Ticket> {
@@ -52,14 +40,98 @@ impl Applications {
 }
 
 impl App {
+    pub(in crate::app) fn finish_maintenance(&mut self, request: u64, result: Result<Box<Report>, MaintenanceFailure>) {
+        let Some(((provider, target), entry)) = self.maintenance.0.iter_mut().find(|(_, e)| e.pending.is_some_and(|(id, _)| id == request)) else { return };
+        let (provider, target) = (*provider, target.clone());
+        let installing = matches!(entry.pending.take(), Some((_, Stage::Install)));
+        match result {
+            Ok(report) => {
+                entry.checked = Some(Instant::now());
+                entry.updated = installing && report.issue.is_none();
+                entry.failure = None;
+                let info = entry.report.insert(report);
+                match (&info.issue, &info.latest) {
+                    (Some(Issue::NpmTimeout { prefix } | Issue::NpmInterrupted { prefix }), Some(version)) => {
+                        let repair = NpmRepair { provider, target, prefix: prefix.clone(), version: version.clone() };
+                        self.remember_repair(repair);
+                    }
+                    _ if info.installed.is_some() => self.clear_repair(provider, &target),
+                    _ => {}
+                }
+            }
+            Err(failure) => {
+                if !matches!(failure, MaintenanceFailure::InUse | MaintenanceFailure::Busy) {
+                    entry.report = None;
+                }
+                entry.failure = Some(failure);
+                if installing && matches!(failure, MaintenanceFailure::InUse | MaintenanceFailure::Busy) {
+                    self.clear_repair(provider, &target);
+                }
+            }
+        }
+    }
+
+    fn remember_repair(&mut self, repair: NpmRepair) {
+        let repairs = &mut self.settings.npm_repairs;
+        if repairs.contains(&repair) {
+            return;
+        }
+        repairs.retain(|r| r.provider != repair.provider || r.target != repair.target);
+        repairs.insert(0, repair);
+        repairs.truncate(128);
+        self.save_settings();
+    }
+
+    pub(in crate::app) fn clear_repair(&mut self, provider: ProviderKind, target: &Target) {
+        if self.installing_provider(provider, target) {
+            return;
+        }
+        let repairs = &mut self.settings.npm_repairs;
+        let before = repairs.len();
+        repairs.retain(|r| r.provider != provider || &r.target != target);
+        if repairs.len() != before {
+            if let Some(entry) = self.maintenance.0.get_mut(&(provider, target.clone())) {
+                if matches!(entry.report.as_deref().and_then(|r| r.issue.as_ref()), Some(Issue::NpmTimeout { .. } | Issue::NpmInterrupted { .. })) {
+                    entry.report = None;
+                }
+                if entry.failure == Some(MaintenanceFailure::Missing) {
+                    entry.failure = None;
+                }
+            }
+            self.save_settings();
+        }
+    }
+
+    pub(in crate::app) fn npm_downloaded(&mut self, request: u64, prefix: String) {
+        let Some(((provider, target), entry)) = self.maintenance.0.iter_mut().find(|(_, e)| e.pending == Some((request, Stage::Download))) else { return };
+        entry.pending = None;
+        if self.closing || !self.settings.enabled(*provider) {
+            return;
+        }
+        let Some(ticket) = entry.report.as_ref().and_then(|report| report.ticket.clone()) else { return };
+        let (provider, target) = (*provider, target.clone());
+        let request = token();
+        entry.pending = Some((request, Stage::Install));
+        self.remember_repair(NpmRepair { provider, target: target.clone(), prefix, version: ticket.latest.clone() });
+        self.effects.push(Effect::Maintain { request, target, provider, install: Some(Box::new(ticket)) });
+    }
+
+    pub(super) fn cancel_npm_download(&mut self, request: u64) {
+        if let Some(entry) = self.maintenance.0.values_mut().find(|e| e.pending == Some((request, Stage::Download))) {
+            entry.pending = None;
+            self.effects.push(Effect::CancelNpmDownload(request));
+        }
+    }
+
+    fn installing_provider(&self, provider: ProviderKind, target: &Target) -> bool {
+        self.maintenance.0.get(&(provider, target.clone())).is_some_and(|entry| matches!(entry.pending, Some((_, Stage::Install))))
+    }
+
     pub(super) fn npm_recovery(&self, provider: ProviderKind, target: &Target) -> Option<Item> {
-        let entry = self.maintenance.0.get(&(provider, target.clone()))?;
-        if entry.pending.is_some() || entry.failure.is_some() {
+        if self.installing_provider(provider, target) {
             return None;
         }
-        let info = entry.report.as_deref()?;
-        let Issue::NpmTimeout { prefix } = info.issue.as_ref()? else { return None };
-        let version = info.latest.as_deref()?;
+        let NpmRepair { prefix, version, .. } = self.settings.npm_repairs.iter().find(|r| r.provider == provider && &r.target == target)?;
         syntra_core::maintenance::version(version)?;
         let install = provider.install_command()?.trim_end_matches("@latest");
         let windows = target.is_local() && cfg!(windows);
@@ -95,10 +167,18 @@ impl App {
             return;
         }
         let request = token();
-        entry.pending = Some((request, install.is_some()));
         entry.failure = None;
         entry.updated = false;
-        self.effects.push(Effect::Maintain { request, target, provider, install });
+        match install {
+            Some(ticket) if ticket.method == Method::Npm => {
+                entry.pending = Some((request, Stage::Download));
+                self.effects.push(Effect::DownloadNpm { request, target, ticket });
+            }
+            install => {
+                entry.pending = Some((request, if install.is_some() { Stage::Install } else { Stage::Check }));
+                self.effects.push(Effect::Maintain { request, target, provider, install });
+            }
+        }
     }
 
     pub(super) fn application_row(&self, provider: ProviderKind, target: &Target) -> Item {
@@ -131,8 +211,12 @@ impl App {
                 }
             }
         }
-        if let Some((_, install)) = entry.pending {
-            let status = if install { say("Updating…", "Обновление…") } else { say("Checking…", "Проверка…") };
+        if let Some((request, stage)) = entry.pending {
+            if stage == Stage::Download {
+                detail.push(say("Downloading npm packages…", "Загрузка пакетов npm…").into());
+                return Item::new(name, A::Setting(Setting::CancelDownload(request))).help(detail.join(" · ")).value(say("Cancel", "Отменить"));
+            }
+            let status = if stage == Stage::Install { say("Updating…", "Обновление…") } else { say("Checking…", "Проверка…") };
             return Item::new(name, A::Disabled).help(detail.join(" · ")).value(status);
         }
         let check = A::Setting(Setting::CheckVersion(provider));
@@ -153,6 +237,7 @@ impl App {
                 InUse => say("Provider in use. Close active sessions first.", "Провайдер используется. Завершите активные сеансы."),
                 Busy => say("Another operation is in progress. Try again shortly.", "Идёт другая операция. Повторите позже."),
                 Environment => say("Check the environment connection", "Проверьте подключение к среде"),
+                Missing if self.settings.npm_repairs.iter().any(|r| r.provider == provider && &r.target == target) => say("CLI not found. Use the recovery command below.", "CLI не найден. Используйте команду восстановления ниже."),
                 Missing => say("CLI not found. Check PATH in this environment.", "CLI не найден. Проверьте PATH в этой среде."),
                 Permission => say("Access denied. Check installation permissions.", "Нет доступа. Проверьте права на установку."),
                 Unsupported => say("Use the installer for this environment", "Используйте установщик для этой среды"),
@@ -168,6 +253,7 @@ impl App {
                 Some(Issue::Update) => say("Update failed. Check access and package manager.", "Сбой обновления. Проверьте права и менеджер пакетов."),
                 Some(Issue::NpmDownload) => say("npm download failed. Installation did not start.", "Не удалось загрузить пакеты npm. Установка не началась."),
                 Some(Issue::NpmTimeout { .. }) => say("npm timed out. If the CLI is broken, use the recovery command below.", "Время установки npm истекло. Если CLI не запускается, используйте команду восстановления ниже."),
+                Some(Issue::NpmInterrupted { .. }) => say("CLI unavailable after npm install. Use the recovery command below.", "После установки npm CLI недоступен. Используйте команду восстановления ниже."),
                 Some(Issue::Verification) => say("Update not verified. Check the CLI installation.", "Обновление не подтверждено. Проверьте установку CLI."),
                 None if entry.updated => say("Updated", "Обновлено"),
                 None if info.available() => say("Update available", "Доступно обновление"),

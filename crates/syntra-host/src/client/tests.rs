@@ -121,6 +121,8 @@ fn older_helpers_can_check_npm_but_never_offer_or_start_an_unprotected_install()
     let report = Report { executable: "cli".into(), installed: Some("1.0.0".into()), latest: Some("2.0.0".into()), method: Method::Npm, channel: None, issue: None, ticket: Some(ticket.clone()) };
     responses.send(FromHost::Reply { id, result: Ok(Reply::Maintenance(Box::new(report))) }).unwrap();
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { result: Ok(Reply::Maintenance(r)), .. }) if r.issue == Some(Issue::Manual) && r.ticket.is_none()));
+    let id = host.request(Request::NpmDownload { launch: launch.clone(), ticket: Box::new(ticket.clone()) });
+    assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let id = host.request(Request::Maintenance { launch, provider, install: Some(Box::new(ticket)) });
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     assert!(commands.is_empty());

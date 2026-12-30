@@ -296,7 +296,7 @@ impl Hosts {
         let (handle, requests) = self.reach(target)?;
         let timeout = match &request {
             Request::Utility { operation: syntra_core::command::Utility::Cloud { .. }, .. } => Duration::from_secs(610),
-            Request::Maintenance { install: Some(ticket), .. } if ticket.method == syntra_core::maintenance::Method::Npm => syntra_core::maintenance::NPM_STAGE_TIMEOUT * 2 + Duration::from_secs(120),
+            request if request.requires_npm_protection() => syntra_core::maintenance::NPM_STAGE_TIMEOUT + Duration::from_secs(120),
             Request::Maintenance { .. } => Duration::from_secs(240),
             _ => REPLY_WAIT,
         };

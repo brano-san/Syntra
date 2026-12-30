@@ -13,6 +13,14 @@ fn missing_claude_offers_local_installers_and_switches_to_ready_codex() {
     for tool in ["node.exe", "npm.cmd", "winget.exe"] {
         std::fs::write(bin.join(tool), []).unwrap();
     }
+    {
+        let data = shop.0.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let store = syntra_store::Store::open(data.join("syntra.db")).unwrap();
+        let mut settings = store.snapshot().unwrap().wait().unwrap().settings;
+        settings.npm_repairs.push(syntra_core::maintenance::NpmRepair { provider: syntra_core::event::ProviderKind::Claude, target: syntra_core::target::Target::Local, prefix: r"C:\CLI Tools".into(), version: "2.1.0".into() });
+        store.save_settings(settings).unwrap().wait().unwrap();
+    }
     let mut s = shop.start(false, 1280, 800, 1.);
     s.event(Event::ReducedMotion(true));
     s.click(Role::Button, "Settings");
@@ -35,5 +43,16 @@ fn missing_claude_offers_local_installers_and_switches_to_ready_codex() {
     s.click(Role::Button, "CLI not found");
     s.click(Role::MenuItem, "Switch to Codex");
     s.node(Role::Button, "Model · Codex");
+    s.click(Role::Button, "Settings");
+    s.click(Role::Tab, "Providers");
+    s.click(Role::MenuItem, "Claude Code");
+    s.click(Role::MenuItem, "CLI version");
+    s.wait("missing after npm interruption", |tree| tree.nodes.iter().any(|n| n.name.contains("CLI version") && n.help.as_deref().is_some_and(|text| text.contains("CLI not found"))));
+    let repair = r"npm install -g @anthropic-ai/claude-code@2.1.0 --prefix 'C:\CLI Tools'";
+    s.shot("cli-repair");
+    s.click(Role::MenuItem, repair);
+    assert_eq!(s.desk.clipboard.as_deref(), Some(repair));
+    s.resize(450, 640, 1.25);
+    s.shot("cli-repair-narrow");
     s.close();
 }

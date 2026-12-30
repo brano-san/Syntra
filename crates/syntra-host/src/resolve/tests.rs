@@ -1,6 +1,22 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+use super::search::{prepare_with, SearchPaths};
 use std::fs;
+
+#[test]
+fn review_provider_in_subfolder_rejects_ancestor_node_modules() {
+    let repo = env::temp_dir().join(format!("syntra-ancestor-{}", std::process::id()));
+    let project = repo.join("packages/app");
+    let modules = repo.join("node_modules/.bin");
+    let nested = repo.join("packages/node_modules/.bin");
+    for dir in [&project, &modules, &nested, &repo.join(".git")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let cwd = project.canonicalize().unwrap();
+    let trusted = [&modules, &nested].map(|dir| trusted_directory(dir, &cwd));
+    fs::remove_dir_all(repo).unwrap();
+    assert_eq!(trusted, [false, false]);
+}
 
 #[test]
 fn refreshed_registry_path_preserves_process_precedence_and_filters_projects() {
@@ -19,18 +35,17 @@ fn refreshed_registry_path_preserves_process_precedence_and_filters_projects() {
     let process = first.to_str().unwrap().to_string();
     let system = env::join_paths([&project, &modules, &first]).unwrap().into_string().unwrap();
     let path = |user| merge_paths(process.clone(), [Some(system.clone()), user]);
-    assert_eq!(prepare_with(&mut launch.clone(), |_| path(None), None).unwrap_err().kind, HostErrorKind::NotFound);
+    let cache = SearchPaths::default();
+    assert_eq!(prepare_with(&mut launch.clone(), &cache, false, || Some(path(None)), None).unwrap_err().kind, HostErrorKind::NotFound);
     fs::write(installed.join("codex.exe"), []).unwrap();
-    let refresh = |trusted: bool| {
-        assert!(trusted);
-        path(Some(installed.to_str().unwrap().into()))
-    };
+    let refresh = || Some(path(Some(installed.to_str().unwrap().into())));
     let mut updated = launch.clone();
-    assert_eq!(Path::new(&prepare_with(&mut updated, refresh, None).unwrap()), installed.join("codex.exe"));
+    assert_eq!(Path::new(&prepare_with(&mut updated, &cache, false, refresh, None).unwrap()), installed.join("codex.exe"));
     let child_path = updated.env[0].1.as_ref().unwrap();
     assert_eq!(env::split_paths(child_path).collect::<Vec<_>>(), [first.clone(), installed.clone()]);
     fs::write(first.join("codex.exe"), []).unwrap();
-    assert_eq!(Path::new(&prepare_with(&mut launch, refresh, None).unwrap()), first.join("codex.exe"));
+    assert_eq!(Path::new(&prepare_with(&mut launch.clone(), &cache, true, refresh, None).unwrap()), installed.join("codex.exe"));
+    assert_eq!(Path::new(&prepare_with(&mut launch, &SearchPaths::default(), true, refresh, None).unwrap()), first.join("codex.exe"));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -42,7 +57,8 @@ fn native_claude_is_a_fallback_only_for_default_search() {
     let exe = bin.join("claude.exe");
     fs::write(&exe, []).unwrap();
     let mut launch = Launch { program: Program::Named("claude".into()), cwd: home.to_str().unwrap().into(), args: vec![], env: vec![] };
-    let prepare = |launch: &mut Launch| prepare_with(launch, |_| String::new(), Some(home.clone()));
+    let cache = SearchPaths::default();
+    let prepare = |launch: &mut Launch| prepare_with(launch, &cache, false, || Some(String::new()), Some(home.clone()));
     assert_eq!(Path::new(&prepare(&mut launch.clone()).unwrap()), exe);
     launch.env.push(("Path".into(), Some(String::new())));
     assert_eq!(prepare(&mut launch).unwrap_err().kind, HostErrorKind::NotFound);

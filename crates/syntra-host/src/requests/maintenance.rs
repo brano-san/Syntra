@@ -54,8 +54,8 @@ fn variable(launch: &Launch, key: &str) -> Option<String> {
     launch.env.iter().rev().find(|(k, _)| k == key || cfg!(windows) && k.eq_ignore_ascii_case(key)).map_or_else(|| std::env::var(key).ok(), |(_, value)| value.clone())
 }
 
-fn prepare(mut launch: Launch, provider: ProviderKind) -> Result<(String, Launch), HostError> {
-    let exe = resolve::prepare(&mut launch)?;
+fn prepare(mut launch: Launch, provider: ProviderKind, refresh: bool) -> Result<(String, Launch), HostError> {
+    let exe = resolve::prepare_default(&mut launch, refresh)?;
     let home = resolve::facts().home;
     if !Path::new(&home).is_absolute() || exe.len() > 32768 || exe.chars().any(char::is_control) {
         return Err(HostError::new(HostErrorKind::Unsupported, "invalid home folder"));
@@ -89,8 +89,8 @@ fn parse_version(provider: ProviderKind, output: &[u8]) -> Option<String> {
     version(base).map(|_| value.to_owned())
 }
 
-fn inspect(launch: Launch, provider: ProviderKind, stop: &AtomicBool) -> Result<(Report, Installation, Launch), HostError> {
-    let (executable, launch) = prepare(launch, provider)?;
+fn inspect(launch: Launch, provider: ProviderKind, refresh: bool, stop: &AtomicBool) -> Result<(Report, Installation, Launch), HostError> {
+    let (executable, launch) = prepare(launch, provider, refresh)?;
     let mut probe = launch.clone();
     probe.args.push("--version".into());
     probe.env.push(("DISABLE_UPDATES".into(), Some("1".into())));
@@ -111,11 +111,17 @@ fn inspect(launch: Launch, provider: ProviderKind, stop: &AtomicBool) -> Result<
     Ok((report, installation, launch))
 }
 
-fn verify(mut report: Report, same: bool, ticket: &Ticket, succeeded: bool) -> Report {
+fn verify(mut report: Report, original: &Installation, current: &Installation, ticket: &Ticket, succeeded: bool) -> Report {
     report.latest = Some(ticket.latest.clone());
+    if report.installed.is_none() {
+        if let Installation::Npm(prefix) = original {
+            report.issue = Some(Issue::NpmInterrupted { prefix: prefix.to_string_lossy().into_owned() });
+            return report;
+        }
+    }
     if !succeeded {
         report.issue = Some(Issue::Update);
-    } else if !same || report.channel.as_deref() != Some(ticket.channel.as_str()) || report.installed.as_deref() != Some(ticket.latest.as_str()) {
+    } else if original != current || report.channel.as_deref() != Some(ticket.channel.as_str()) || report.installed.as_deref() != Some(ticket.latest.as_str()) {
         report.issue = Some(Issue::Verification);
     }
     report
@@ -132,30 +138,41 @@ fn install_command(exe: &str, command: &Launch, installation: &Installation, sto
     })
 }
 
-pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticket>, stop: &AtomicBool) -> Result<Report, HostError> {
-    if provider.is_acp() {
+fn download_command(exe: &str, cache: &Launch, prefix: &Path, mut report: Report, stop: &AtomicBool) -> Result<Reply, HostError> {
+    let result = process::isolated(exe, cache, MAX_CHUNK, NPM_STAGE_TIMEOUT, stop);
+    check(stop)?;
+    if result.is_err() {
+        report.issue = Some(Issue::NpmDownload);
+        return Ok(Reply::Maintenance(Box::new(report)));
+    }
+    Ok(Reply::NpmDownloaded { prefix: prefix.to_string_lossy().into_owned() })
+}
+
+pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticket>, download: bool, stop: &AtomicBool) -> Result<Reply, HostError> {
+    if provider.is_acp() || download && install.is_none_or(|t| t.method != Method::Npm) {
         return Err(HostError::new(HostErrorKind::Unsupported, "unsupported installation"));
     }
-    let (mut report, installation, prepared) = inspect(launch.clone(), provider, stop)?;
+    let reply = |report| Ok(Reply::Maintenance(Box::new(report)));
+    let (mut report, installation, prepared) = inspect(launch.clone(), provider, install.is_none(), stop)?;
     let (Some(installed), Some(channel)) = (&report.installed, &report.channel) else {
         if install.is_some() && report.issue == Some(Issue::Manual) {
             report.issue = Some(Issue::Changed);
         }
-        return Ok(report);
+        return reply(report);
     };
     let Some(latest) = source::latest(provider, report.method, channel, stop) else {
         report.issue = Some(Issue::Network);
-        return Ok(report);
+        return reply(report);
     };
     check(stop)?;
     report.latest = Some(latest.clone());
     let ticket = Ticket { executable: report.executable.clone(), provider, method: report.method, installed: installed.clone(), latest, channel: channel.clone() };
     if install.is_some_and(|expected| expected != &ticket || !report.available()) {
         report.issue = Some(Issue::Changed);
-        return Ok(report);
+        return reply(report);
     }
     if !report.available() {
-        return Ok(report);
+        return reply(report);
     }
     let update = match &installation {
         Installation::Npm(prefix) => npm::command(prefix, &ticket, &prepared),
@@ -168,23 +185,20 @@ pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticke
     };
     let Some((exe, command, cache)) = update else {
         report.issue = Some(Issue::Manual);
-        return Ok(report);
+        return reply(report);
     };
     if install.is_none() {
         report.ticket = Some(ticket);
-        return Ok(report);
+        return reply(report);
     }
-    if let Some(cache) = cache {
-        if process::isolated(&exe, &cache, MAX_CHUNK, NPM_STAGE_TIMEOUT, stop).is_err() {
-            check(stop)?;
-            report.issue = Some(Issue::NpmDownload);
-            return Ok(report);
-        }
+    if download {
+        let (Some(cache), Installation::Npm(prefix)) = (cache, &installation) else { return Err(HostError::new(HostErrorKind::Unsupported, "unsupported download")) };
+        return download_command(&exe, &cache, prefix, report, stop);
     }
-    let (mut current, target, _) = inspect(launch.clone(), provider, stop)?;
+    let (mut current, target, _) = inspect(launch.clone(), provider, false, stop)?;
     if target != installation || current.executable != ticket.executable || current.installed.as_deref() != Some(&ticket.installed) || current.channel.as_deref() != Some(&ticket.channel) {
         current.issue = Some(Issue::Changed);
-        return Ok(current);
+        return reply(current);
     }
     let timeout = if ticket.method == Method::Npm { NPM_STAGE_TIMEOUT } else { Duration::from_secs(120) };
     let result = install_command(&exe, &command, &installation, stop, timeout);
@@ -192,15 +206,15 @@ pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticke
     if let Err(issue @ Issue::NpmTimeout { .. }) = result {
         report.installed = None;
         report.issue = Some(issue);
-        return Ok(report);
+        return reply(report);
     }
     let succeeded = result.is_ok();
-    match inspect(launch, provider, stop) {
-        Ok((after, target, _)) => Ok(verify(after, target == installation, &ticket, succeeded)),
+    match inspect(launch, provider, false, stop) {
+        Ok((after, target, _)) => reply(verify(after, &installation, &target, &ticket, succeeded)),
         Err(error) if error.kind == HostErrorKind::Cancelled => Err(error),
         Err(_) => {
             report.installed = None;
-            Ok(verify(report, false, &ticket, succeeded))
+            reply(verify(report, &installation, &Installation::Other, &ticket, succeeded))
         }
     }
 }

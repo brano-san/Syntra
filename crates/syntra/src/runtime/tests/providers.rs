@@ -132,6 +132,27 @@ fn shared_installation_cannot_be_updated_while_in_use_and_does_not_interrupt_wor
 }
 
 #[test]
+fn review_npm_download_allows_chats_and_cancel_while_deferred_or_running() {
+    let provider = ProviderKind::Codex;
+    let Effect::Maintain { install: Some(ticket), .. } = install_provider(provider, 7) else { panic!() };
+    let download = Effect::DownloadNpm { request: 7, target: Target::Local, ticket };
+    let (mut e, log) = engine();
+    e.effect(download.clone());
+    e.effect(Effect::CancelNpmDownload(7));
+    ready(&mut e);
+    e.effect(download);
+    assert!(!e.updating(provider, &Target::Local));
+    assert!(!e.pool.blocks_restart());
+    open(&mut e, A, provider);
+    e.effect(Effect::Reconnect { session: A });
+    assert!(e.sessions[&A].connection().is_some());
+    e.effect(Effect::CancelNpmDownload(7));
+    let done = e.pool.results.recv_timeout(Duration::from_secs(2)).unwrap();
+    e.completed(done);
+    assert!(!log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Maintenance { request: 7, .. } | Update::NpmDownloaded { request: 7, .. })));
+}
+
+#[test]
 fn maintenance_blocks_competing_installs_and_releases_the_target_after_failure() {
     use syntra_ui::effect::MaintenanceFailure;
     let (mut e, log) = engine();

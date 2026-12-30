@@ -116,6 +116,8 @@ pub enum Effect {
     ReleasePreparedCodex { target: Target },
     CheckProfile(syntra_core::quota::QuotaScope),
     Maintain { request: u64, target: Target, provider: ProviderKind, install: Option<Box<syntra_core::maintenance::Ticket>> },
+    DownloadNpm { request: u64, target: Target, ticket: Box<syntra_core::maintenance::Ticket> },
+    CancelNpmDownload(u64),
     RefreshSetup { target: Target },
     LimitChoice { session: SessionId, generation: NativeId, choice: syntra_core::quota::LimitChoice },
     RefreshQuota { login: Option<u64>, provider: ProviderKind, target: Target, profile: syntra_core::quota::QuotaProfile, request: u64 },
@@ -218,6 +220,7 @@ pub enum MaintenanceFailure {
 pub enum Update {
     ChatRoot { session: SessionId, workspace: WorkspaceId, root: Option<TargetPath> },
     Maintenance { request: u64, result: Result<Box<syntra_core::maintenance::Report>, MaintenanceFailure> },
+    NpmDownloaded { request: u64, prefix: String },
     Statistics { request: u64, report: Option<Arc<syntra_core::statistics::Report>> },
     Exported { request: u64, result: ExportResult },
     Phone(PhoneStatus),

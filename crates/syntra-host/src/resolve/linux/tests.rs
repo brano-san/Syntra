@@ -3,19 +3,13 @@ use super::*;
 use std::fs;
 
 #[test]
-fn refresh_rereads_profile_and_does_not_cache_timeouts() {
-    let cache = Mutex::new(None);
-    let read = |refresh, value: Option<&str>| cached_path(&cache, refresh, "/home/user", || value.map(str::to_owned));
-    assert!(read(false, Some("/first")).ends_with(":/first"));
-    assert!(read(true, Some("/new")).ends_with(":/new"));
-    read(true, None);
-    assert!(read(false, Some("/recovered")).ends_with(":/recovered"));
+fn account_uses_native_c_char_and_matches_the_target_identity() {
     assert_eq!(size_of::<libc::c_char>(), 1);
     assert_eq!(account().1, identity().1.unwrap());
 }
 
 #[test]
-fn single_nvm_version_is_available_without_an_interactive_shell() {
+fn nvm_uses_the_only_matching_cli_across_node_versions_without_an_interactive_shell() {
     let home = env::temp_dir().join(format!("syntra-nvm-{}", std::process::id()));
     let bin = home.join(".nvm/versions/node/v24.0.0/bin");
     fs::create_dir_all(&bin).unwrap();
@@ -23,10 +17,15 @@ fn single_nvm_version_is_available_without_an_interactive_shell() {
     std::os::unix::fs::symlink("/bin/echo", bin.join("node")).unwrap();
     fs::write(bin.join("codex"), b"#!/usr/bin/env node\n// on Windows we exec codex.exe instead\n").unwrap();
     fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o755)).unwrap();
-    let dir = nvm_bin(&home).unwrap();
+    let dir = nvm_bin(&home, "codex").unwrap();
     assert_eq!(find("codex", &[dir], &home, 0).unwrap(), bin.join("codex").canonicalize().unwrap());
-    fs::create_dir(home.join(".nvm/versions/node/v22.0.0")).unwrap();
-    assert_eq!(nvm_bin(&home), None);
+    let other = home.join(".nvm/versions/node/v22.0.0/bin");
+    fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink("/bin/echo", other.join("node")).unwrap();
+    assert_eq!(nvm_bin(&home, "codex"), Some(bin.clone()));
+    assert_eq!(nvm_bin(&home, "claude"), None);
+    fs::copy(bin.join("codex"), other.join("codex")).unwrap();
+    assert_eq!(nvm_bin(&home, "codex"), None);
     fs::remove_dir_all(home).unwrap();
 }
 

@@ -154,7 +154,7 @@ pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch) -> Option
         "--no-audit".into(),
         "--no-fund".into(),
         "--fetch-retries=0".into(),
-        format!("--fetch-timeout={}", NPM_STAGE_TIMEOUT.as_millis()),
+        "--fetch-timeout=600000".into(),
         "--logs-max=0".into(),
         "--no-update-notifier".into(),
     ];

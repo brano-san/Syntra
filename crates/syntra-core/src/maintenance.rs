@@ -27,6 +27,15 @@ pub enum Issue {
     Verification,
     NpmDownload,
     NpmTimeout { prefix: String },
+    NpmInterrupted { prefix: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NpmRepair {
+    pub target: crate::target::Target,
+    pub provider: ProviderKind,
+    pub prefix: String,
+    pub version: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
