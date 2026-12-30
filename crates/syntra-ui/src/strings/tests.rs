@@ -101,24 +101,21 @@ fn direct_pairs(source: &str) -> Vec<(&str, &str)> {
     source
         .match_indices("\",")
         .filter_map(|(end, _)| {
-            let start = source[..end].rmatch_indices('"').find(|&(at, _)| quote(source, at))?.0 + 1;
+            let start = source[..end].rmatch_indices('"').find(|&(at, _)| quote(source, at))?.0;
             let rest = source[end + 2..].trim_start().strip_prefix('"')?;
             let close = rest.match_indices('"').find(|&(at, _)| quote(rest, at))?.0;
-            let (en, ru) = (&source[start..end], &rest[..close]);
-            (en.contains(char::is_alphabetic) && !cyrillic(en) && cyrillic(ru)).then_some((en, ru))
+            let (en, ru) = (&source[start + 1..end], &rest[..close]);
+            let tail = rest[close + 1..].trim_start();
+            let alone = source[..start].trim_end().ends_with(['(', ':']) && tail.strip_prefix(',').unwrap_or(tail).trim_start().starts_with([')', ';']);
+            (alone && en.contains(char::is_alphabetic) && !cyrillic(en) && cyrillic(ru)).then_some((en, ru))
         })
         .collect()
 }
 
 #[test]
 fn a_text_written_in_place_keeps_the_translation_used_elsewhere() {
-    assert_eq!(
-        direct_pairs(
-            r#"say("a \"b\"", "б"); ("c",
-        "д \"е\""), ["f", "g"], ["ж", "з"], say(x, "и")"#
-        ),
-        [(r#"a \"b\""#, "б"), ("c", r#"д \"е\""#)]
-    );
+    let sample = r#"say("a \"b\"", "б"); phrase!("c", "д \"е\"",); Key:"f","ж"; ("Read", "file", "Прочитал", ["файл"]); [("g", 1), ("h", x)]; say(x, "и")"#;
+    assert_eq!(direct_pairs(sample), [(r#"a \"b\""#, "б"), ("c", r#"д \"е\""#), ("f", "ж")]);
     let known: std::collections::HashMap<_, _> = include_str!("varied.txt").lines().filter_map(|line| line.split_once(" = ")).map(|(en, all)| (en, all.split(" | ").collect::<Vec<_>>())).collect();
     let files: Vec<_> = ["src", "../syntra/src"].into_iter().flat_map(sources).collect();
     let mut found = std::collections::BTreeMap::<&str, std::collections::BTreeSet<&str>>::new();
