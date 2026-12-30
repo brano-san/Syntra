@@ -150,6 +150,18 @@ fn opened(success: bool, message: &'static str) -> Result<()> {
     }
 }
 
+fn reveal(path: &Path, show: impl FnOnce(&Path) -> bool) -> Result<()> {
+    opened(show(path), phrase!("The file manager could not show this item. Check that the folder still exists.", "Файловый менеджер не смог показать объект. Проверьте, существует ли папка."))
+}
+
+fn open_or_reveal(path: &Path, open: impl FnOnce(&Path) -> bool, show: impl FnOnce(&Path) -> bool) -> Result<()> {
+    if open_document(path) || path.is_dir() {
+        return opened(open(path), phrase!("Check access and the default application for this file type.", "Проверьте права доступа и приложение по умолчанию для этого типа файлов."));
+    }
+    reveal(path, show)?;
+    Err(Error::Service(phrase!("It is shown in its folder: Syntra could not rule out that this file is a program or script.", "Файл показан в папке: Syntra не смогла исключить, что это программа или сценарий.").into()))
+}
+
 impl WorkPort for Desktop {
     fn image_store(&self) -> Result<Arc<syntra_store::Store>> {
         self.store.upgrade().ok_or(Error::Closed)
@@ -228,8 +240,8 @@ impl WorkPort for Desktop {
     fn resource(&self, source: TargetPath, action: OpenAction, _line: Option<u32>, image: Option<DecodedImage>, _cancel: &Cancellation) -> Result<()> {
         let path = native_path(&source)?;
         match action {
-            OpenAction::Open if open_document(&path) || path.is_dir() => opened(platform::open_path(&path), phrase!("Check access and the default application for this file type.", "Проверьте права доступа и приложение по умолчанию для этого типа файлов.")),
-            OpenAction::Open | OpenAction::Reveal => opened(platform::reveal_path(&path), phrase!("The file manager could not show this item. Check that the folder still exists.", "Файловый менеджер не смог показать объект. Проверьте, существует ли папка.")),
+            OpenAction::Open => open_or_reveal(&path, platform::open_path, platform::reveal_path),
+            OpenAction::Reveal => reveal(&path, platform::reveal_path),
             OpenAction::Preview(_) => Err(Error::Unsupported),
             OpenAction::CopyImage => self.ask(Ask::CopyPng(encode_png(&image.ok_or(Error::InvalidData)?)?)),
             OpenAction::Save => {
