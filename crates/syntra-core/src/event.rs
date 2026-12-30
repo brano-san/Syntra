@@ -179,7 +179,7 @@ pub enum AgentEvent {
         turn: NativeId,
         key: NativeId,
     },
-    SteerUnconfirmed {
+    MessageUnconfirmed {
         key: NativeId,
     },
 }

@@ -71,7 +71,6 @@ pub(super) struct Parent {
     pub user: bool,
     pub slash: bool,
     saw_text: bool,
-    matched: bool,
     identified: bool,
     notification: Option<NativeId>,
     paused: bool,
@@ -263,13 +262,13 @@ impl ClaudeAdapter {
         }
         let scope = self.workers.scope(self.connection, f.parent_tool_use_id, f.agent_id);
         if f.kind == "user" && f.replay {
-            if self.can_steer && scope == Scope::Foreground && f.session_id == Some(self.external.as_str()) && f.message["role"] == "user" {
+            if scope == Scope::Foreground && f.session_id == Some(self.external.as_str()) && f.message["role"] == "user" {
                 if self.steering.as_ref().is_some_and(|s| Some(s.uuid.as_str()) == f.uuid) {
                     if let Some(sent) = self.steering.take() {
+                        self.delivery_wait = None;
                         self.emit(out, AgentEvent::MessageAccepted { key: sent.key });
                     }
                 } else if self.sent.as_ref().is_some_and(|s| Some(s.uuid.as_str()) == f.uuid) {
-                    self.parent.matched = true;
                     self.identify(&f, out);
                 }
             }
@@ -286,7 +285,7 @@ impl ClaudeAdapter {
             return;
         }
         if scope == Scope::Foreground {
-            if matches!((f.kind, f.subtype), ("assistant" | "stream_event", _) | ("system", "thinking_tokens")) && f.session_id.is_none_or(|id| id == self.external.as_str()) {
+            if matches!((f.kind, f.subtype), ("assistant" | "stream_event", _) | ("system", "thinking_tokens" | "init")) && f.session_id.is_none_or(|id| id == self.external.as_str()) {
                 self.identify(&f, out);
             }
             let model = match (f.kind, f.subtype) {
@@ -445,17 +444,25 @@ impl ClaudeAdapter {
     fn identify(&mut self, f: &Frame<'_>, out: &mut Outbox) {
         let Some(sent) = &self.sent else { return };
         let ids = f.user_message_uuid.into_iter().chain(items(&f.user_message_uuids).iter().filter_map(Value::as_str));
+        let mut matched = f.kind == "user" && f.replay && f.uuid == Some(sent.uuid.as_str());
         for id in ids.filter(|id| !id.is_empty()) {
             self.parent.identified = true;
-            self.parent.matched |= sent.uuid.as_str() == id;
+            matched |= sent.uuid.as_str() == id;
         }
-        let result = f.kind == "result";
-        if !result && (!self.parent.matched || self.notification.is_some() || self.parent.notification.is_some()) {
+        if !matched && f.kind != "result" {
+            return;
+        }
+        if matched && f.kind == "user" && matches!(self.delivery_wait, Some(DeliveryWait::NextTurn(_))) {
+            self.delivery_wait = None;
+            self.user_turn_ended = false;
+            if let Some(sent) = self.sent.take() {
+                self.emit(out, AgentEvent::MessageAccepted { key: sent.key });
+            }
             return;
         }
         self.begin(&Scope::Foreground, out);
         let Some(turn) = self.turn(&Scope::Foreground).cloned() else { return };
-        if f.origin["kind"] == "task-notification" || self.parent.identified && !self.parent.matched {
+        if !matched && (f.origin["kind"] == "task-notification" || self.parent.identified) {
             let id = self.parent.notification.take().or_else(|| f.origin["runId"].as_str().map(NativeId::from));
             if let Some(sent) = &self.sent {
                 self.emit(out, AgentEvent::BackgroundTurn { turn, id, pending: sent.key.clone() });
@@ -466,8 +473,12 @@ impl ClaudeAdapter {
         self.parent.user = true;
         self.parent.slash = self.slash_messages.contains(&key);
         self.suggestion_turn = (self.prompt_suggestions && !self.parent.slash).then(|| turn.clone());
-        self.emit(out, AgentEvent::MessageAccepted { key: key.clone() });
-        self.emit(out, AgentEvent::UserTurnConfirmed { turn, message: key });
+        if matched {
+            self.emit(out, AgentEvent::MessageAccepted { key: key.clone() });
+            self.emit(out, AgentEvent::UserTurnConfirmed { turn, message: key });
+        } else {
+            self.emit(out, AgentEvent::MessageUnconfirmed { key });
+        }
     }
 
     pub(super) fn begin(&mut self, scope: &Scope, out: &mut Outbox) {
@@ -497,6 +508,7 @@ impl ClaudeAdapter {
             }
         };
         if *scope == Scope::Foreground {
+            self.delivery_wait = None;
             self.suggestion_turn = None;
         }
         self.streams.entry(scope.clone()).or_default().turn = Some(turn.clone());
@@ -509,10 +521,10 @@ impl ClaudeAdapter {
         stream.assistant_blocks.clear();
         stream.tracked_blocks = 0;
         if *scope == Scope::Foreground {
-            if outcome == TurnOutcome::Interrupted || self.interrupt.is_some() {
-                if let Some(sent) = self.steering.take() {
-                    self.emit(out, AgentEvent::SteerUnconfirmed { key: sent.key });
-                }
+            if self.steering.is_some() && (outcome == TurnOutcome::Interrupted || self.interrupt.is_some()) {
+                self.unconfirmed(out);
+            } else if self.sent.is_some() || self.steering.is_some() {
+                self.delivery_wait = Some(DeliveryWait::NextTurn(Instant::now() + NEXT_TURN_WAIT));
             }
             self.user_turn_ended |= self.parent.user;
             self.parent = Parent::default();

@@ -483,6 +483,8 @@ impl Engine {
                 }
                 return;
             }
+            AgentEvent::MessageAccepted { key } if s.meta.provider == ProviderKind::Claude && status.turn.is_none() && matches!(&q.gate, Gate::Starting(c, message) if *c == conn && message == key) => QueuePause::ChangedTurn,
+            AgentEvent::MessageUnconfirmed { key } if s.waiting.as_ref() == Some(key) => QueuePause::ChangedTurn,
             AgentEvent::TurnEnded { turn, outcome } if s.during(turn) => {
                 if !matches!(&q.gate, Gate::Turn(c,t) | Gate::Confirming { connection: c, turn: t, .. } if *c==conn && t==turn) {
                     QueuePause::ChangedTurn
@@ -494,12 +496,11 @@ impl Engine {
                     QueuePause::Settings
                 } else if status.approvals.iter().any(|a| !a.answered || a.worker.is_some()) {
                     QueuePause::Approval
-                } else if let Gate::Confirming { completed, message, .. } = &mut q.gate {
-                    if s.meta.provider == ProviderKind::Claude && s.waiting.as_ref() == Some(message) {
-                        q.gate = Gate::Starting(conn, message.clone());
-                    } else {
-                        *completed = true;
-                    }
+                } else if let Some(message) = s.waiting.as_ref().filter(|key| s.meta.provider == ProviderKind::Claude && (matches!(q.gate, Gate::Confirming { .. }) || s.state.transcript().is_sent_prompt(key))) {
+                    q.gate = Gate::Starting(conn, message.clone());
+                    return;
+                } else if let Gate::Confirming { completed, .. } = &mut q.gate {
+                    *completed = true;
                     return;
                 } else {
                     q.gate = Gate::Ready(conn);

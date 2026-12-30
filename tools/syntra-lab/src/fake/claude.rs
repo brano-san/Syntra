@@ -33,6 +33,7 @@ pub struct Claude {
     workers: Vec<Worker>,
     wake: Vec<Value>,
     origin: Option<Value>,
+    prompt_uuid: Option<String>,
     slow: Option<Slow>,
     ask: Option<Ask>,
     check_next_tool: bool,
@@ -85,6 +86,7 @@ impl Claude {
             workers: vec![],
             wake: vec![],
             origin: None,
+            prompt_uuid: None,
             slow: None,
             ask: None,
             check_next_tool: false,
@@ -212,6 +214,8 @@ impl Claude {
         result["session_id"] = json!(self.session);
         if let Some(run) = self.origin.take() {
             result["origin"] = json!({"kind":"task-notification","producer":"session-task","runId":run});
+        } else if let Some(uuid) = self.prompt_uuid.take() {
+            result["user_message_uuid"] = json!(uuid);
         }
         result["uuid"] = json!(id());
         result["written_at"] = json!(now());
@@ -557,6 +561,7 @@ impl Claude {
             return Ok(());
         }
         let arrived = super::receipt(input);
+        self.prompt_uuid = v["uuid"].as_str().map(str::to_owned);
         self.begin()?;
         if let Some(reply) = arrived {
             return self.answer(&reply);

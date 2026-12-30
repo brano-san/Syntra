@@ -44,6 +44,13 @@ fn steering_probe_checks_version_turn_and_exact_replay_uuid() {
         assert!(accepted(&input(&mut a, other)).is_empty());
         assert_eq!(accepted(&input(&mut a, replay.clone())), ["clarify"]);
         assert!(accepted(&input(&mut a, replay)).is_empty());
+        let next = cmd(&mut a, AgentCommand::Steer { turn: "t1".into(), message: "no-echo".into(), text: "unread".into(), attachments: vec![] });
+        assert_eq!(next.lines.len(), 1);
+        input(&mut a, json!({"type":"result","subtype":"success"}));
+        let mut expired = Outbox::default();
+        a.expire_response(a.response_deadline().unwrap(), &mut expired);
+        assert!(expired.lines.is_empty() && a.is_idle());
+        assert!(matches!(&expired.events[0].event, AgentEvent::MessageUnconfirmed { key } if key.as_str() == "no-echo"));
     }
 }
 
@@ -51,6 +58,181 @@ fn apply(state: &mut SessionState, out: Outbox) {
     for r in out.events {
         state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: 10, scope: r.scope, event: r.event });
     }
+}
+
+fn notification(index: usize) -> Value {
+    json!({"type":"system","subtype":"task_notification","task_id":format!("task{index}"),"run_id":format!("run{index}"),"status":"completed"})
+}
+
+fn background(index: usize) -> Value {
+    json!({"type":"result","subtype":"success","result_index":index,"origin":{"kind":"task-notification","runId":format!("run{index}")}})
+}
+
+#[test]
+fn claude_review_matching_uuid_wins_over_background_origin_even_on_stop() {
+    for interrupted in [false, true] {
+        let mut a = initialized();
+        input(&mut a, notification(0));
+        let uuid = parsed(&cmd(&mut a, send("question", Default::default())).lines[0])["uuid"].clone();
+        input(&mut a, json!({"type":"system","subtype":"init"}));
+        input(&mut a, assistant("reply", json!([{"type":"text","text":"Answer"}])));
+        let mut result = background(0);
+        result["user_message_uuids"] = json!(["other", uuid]);
+        if interrupted {
+            cmd(&mut a, AgentCommand::Interrupt { turn: "t1".into() });
+            result["terminal_reason"] = json!("aborted_tools");
+            result["is_error"] = json!(true);
+        }
+        let out = input(&mut a, result.clone());
+        assert_eq!(accepted(&out), ["question"]);
+        assert!(out.events.iter().any(|e| matches!(e.event, AgentEvent::UserTurnConfirmed { .. })));
+        assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::BackgroundTurn { .. })));
+        assert!(input(&mut a, result).events.is_empty());
+        assert!(a.response_deadline().is_none());
+        assert_eq!(cmd(&mut a, send("next", Default::default())).lines.len(), 1);
+    }
+}
+
+#[test]
+fn claude_review_stale_notification_cannot_delay_uuid_confirmation() {
+    for init in [false, true] {
+        let mut a = initialized();
+        input(&mut a, notification(0));
+        let uuid = parsed(&cmd(&mut a, send("question", Default::default())).lines[0])["uuid"].clone();
+        if init {
+            input(&mut a, json!({"type":"system","subtype":"init"}));
+        }
+        let mut first = assistant("reply", json!([{"type":"text","text":"Answer"}]));
+        first["user_message_uuid"] = uuid;
+        assert_eq!(accepted(&input(&mut a, first)), ["question"]);
+        assert!(accepted(&input(&mut a, background(0))).is_empty());
+        assert!(a.is_idle());
+    }
+}
+
+#[test]
+fn claude_review_no_echo_after_background_or_hook_releases_once_without_retry() {
+    for scenario in ["legacy", "hook", "interrupted", "foreign"] {
+        let mut a = initialized();
+        let mut state = SessionState::new(SESSION, Default::default());
+        state.connecting(CONNECTION);
+        state.queue_message(0, "question".into(), "Question".into(), vec![], false);
+        apply(&mut state, input(&mut a, notification(0)));
+        assert_eq!(cmd(&mut a, send("question", Default::default())).lines.len(), 1);
+        apply(&mut state, input(&mut a, json!({"type":"system","subtype":"init"})));
+        let mut result = background(0);
+        match scenario {
+            "hook" => apply(&mut state, input(&mut a, json!({"type":"system","subtype":"hook_response","hook_event":"UserPromptSubmit","exit_code":2}))),
+            "interrupted" => {
+                cmd(&mut a, AgentCommand::Interrupt { turn: "t1".into() });
+                result["terminal_reason"] = json!("aborted_streaming");
+                result["is_error"] = json!(true);
+            }
+            "foreign" => result["user_message_uuid"] = json!("someone-else"),
+            _ => {}
+        }
+        let end = input(&mut a, result);
+        assert!(accepted(&end).is_empty() && end.lines.is_empty());
+        apply(&mut state, end);
+        let deadline = a.response_deadline().unwrap();
+        let mut expired = Outbox::default();
+        a.expire_response(deadline - std::time::Duration::from_millis(1), &mut expired);
+        assert!(expired.events.is_empty());
+        a.expire_response(deadline, &mut expired);
+        a.expire_response(deadline, &mut expired);
+        assert!(expired.lines.is_empty() && accepted(&expired).is_empty());
+        assert_eq!(expired.events.len(), 1);
+        apply(&mut state, expired);
+        assert!(matches!(state.transcript().live().last().unwrap().body, Body::User { delivery: Delivery::Unconfirmed, .. }));
+        assert!(a.is_idle() && a.response_deadline().is_none());
+        assert_eq!(cmd(&mut a, send("next", Default::default())).lines.len(), 1);
+    }
+}
+
+#[test]
+fn claude_review_unanswered_write_expires_without_retargeting_a_late_echo() {
+    let mut a = initialized();
+    let first = parsed(&cmd(&mut a, send("question", Default::default())).lines[0]);
+    let mut out = Outbox::default();
+    a.written(&"question".into(), &mut out);
+    input(&mut a, json!({"type":"system","subtype":"hook_response","hook_event":"UserPromptSubmit","exit_code":2}));
+    let deadline = a.response_deadline().unwrap();
+    a.expire_response(deadline, &mut out);
+    assert!(matches!(&out.events[0].event, AgentEvent::MessageUnconfirmed { key } if key.as_str() == "question"));
+    assert!(a.is_idle() && out.lines.is_empty());
+    let next = parsed(&cmd(&mut a, send("next", Default::default())).lines[0]);
+    let mut late = background(0);
+    late["user_message_uuid"] = first["uuid"].clone();
+    assert!(accepted(&input(&mut a, late)).is_empty());
+    let deadline = a.response_deadline().unwrap();
+    input(&mut a, json!({"type":"system","subtype":"init"}));
+    let mut expired = Outbox::default();
+    a.expire_response(deadline, &mut expired);
+    assert!(expired.events.is_empty());
+    assert_eq!(accepted(&input(&mut a, json!({"type":"result","subtype":"success","result_index":1,"user_message_uuid":next["uuid"]}))), ["next"]);
+    assert!(a.is_idle());
+}
+
+#[test]
+fn claude_review_separate_hook_result_after_background_stop_frees_the_prompt() {
+    for echo in [false, true] {
+        let mut a = initialized();
+        input(&mut a, notification(0));
+        let request = parsed(&cmd(&mut a, send("question", Default::default())).lines[0]);
+        input(&mut a, json!({"type":"system","subtype":"init"}));
+        cmd(&mut a, AgentCommand::Interrupt { turn: "t1".into() });
+        let mut stopped = background(0);
+        stopped["terminal_reason"] = json!("aborted_streaming");
+        let out = input(&mut a, stopped);
+        assert!(accepted(&out).is_empty() && out.lines.is_empty());
+        let deadline = a.response_deadline().unwrap();
+        let mut result = json!({"type":"result","result_index":1,"subtype":"success","num_turns":0,"result":"Blocked by hook"});
+        if echo {
+            result["user_message_uuid"] = request["uuid"].clone();
+        }
+        let mut out = input(&mut a, result);
+        a.expire_response(deadline, &mut out);
+        assert_eq!(accepted(&out).len(), usize::from(echo));
+        assert_eq!(out.events.iter().filter(|e| matches!(e.event, AgentEvent::MessageUnconfirmed { .. })).count(), usize::from(!echo));
+        assert_eq!(out.events.iter().filter(|e| matches!(&e.event, AgentEvent::Notice { text, .. } if text == "Blocked by hook")).count(), 1);
+        assert!(out.lines.is_empty() && a.is_idle());
+        assert_eq!(cmd(&mut a, send("next", Default::default())).lines.len(), 1);
+    }
+}
+
+#[test]
+fn claude_review_empty_notifications_do_not_move_or_record_the_question() {
+    let mut a = initialized();
+    let mut state = SessionState::new(SESSION, Default::default());
+    state.connecting(CONNECTION);
+    for i in 0..3 {
+        apply(&mut state, input(&mut a, notification(i)));
+    }
+    state.queue_message(0, "question".into(), "Question".into(), vec![], false);
+    let uuid = parsed(&cmd(&mut a, send("question", Default::default())).lines[0])["uuid"].clone();
+    for i in 0..3 {
+        apply(&mut state, input(&mut a, json!({"type":"system","subtype":"init"})));
+        let mut result = background(i);
+        if i < 2 {
+            result["num_turns"] = json!(0);
+            result["result"] = json!("");
+        } else {
+            apply(&mut state, input(&mut a, assistant("reply", json!([{"type":"text","text":"Background"}]))));
+        }
+        apply(&mut state, input(&mut a, result));
+    }
+    let batch = state.take_batch().unwrap();
+    assert_eq!(batch.changes.iter().filter(|c| matches!(c, Change::Turn(_))).count(), 1);
+    assert_eq!(state.status().finished_turns, 1);
+    assert_eq!(state.transcript().len(), 3);
+    let deadline = a.response_deadline().unwrap();
+    apply(&mut state, input(&mut a, json!({"type":"system","subtype":"init"})));
+    let mut expired = Outbox::default();
+    a.expire_response(deadline, &mut expired);
+    assert!(expired.events.is_empty());
+    let answer = input(&mut a, json!({"type":"result","subtype":"success","result_index":3,"user_message_uuid":uuid}));
+    assert_eq!(accepted(&answer), ["question"]);
+    assert!(a.response_deadline().is_none());
 }
 
 #[test]
@@ -81,7 +263,13 @@ fn background_turn_cannot_take_a_written_prompt() {
             _ => {}
         }
         let out = input(&mut a, frame.clone());
-        assert_eq!(accepted(&out), ["question"]);
+        let delivery = if field == "legacy" {
+            assert!(accepted(&out).is_empty());
+            Delivery::Unconfirmed
+        } else {
+            assert_eq!(accepted(&out), ["question"]);
+            Delivery::Accepted
+        };
         assert!(out.lines.is_empty());
         apply(&mut state, out);
         assert!(input(&mut a, frame).events.is_empty());
@@ -89,13 +277,13 @@ fn background_turn_cannot_take_a_written_prompt() {
             .transcript()
             .live()
             .filter_map(|b| match &b.body {
-                Body::User { text, delivery: Delivery::Accepted, .. } => Some(text.as_ref()),
+                Body::User { text, delivery: status, .. } if *status == delivery => Some(text.as_ref()),
                 Body::Assistant { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
         assert_eq!(rows, ["Background", "Question", "Answer"]);
-        assert!(state.take_batch().unwrap().changes.iter().any(|c| matches!(c, Change::Turn(t) if t.user_prompt == Some(true) && t.first == 2)));
+        assert!(state.take_batch().unwrap().changes.iter().any(|c| matches!(c, Change::Turn(t) if t.user_prompt == (field != "legacy").then_some(true) && t.first == 2)));
         assert!(a.is_idle());
     }
 }
@@ -229,4 +417,40 @@ fn stderr_hints_require_explicit_final_errors_and_never_repeat_stderr() {
         }
     }
     assert!(crate::diagnostic::cause("timeout").is_some());
+}
+
+#[test]
+fn claude_review_sign_in_and_update_survive_trailing_stderr() {
+    let tail = format!("authentication required\n{}", "help\n".repeat(20));
+    assert_eq!(crate::diagnostic::stderr_cause(&tail), crate::diagnostic::http(401));
+    assert_eq!(crate::diagnostic::stderr_cause("warning: authentication required\ninternal error"), None);
+    for (tail, reason, hint) in [
+        ("Not logged in\nRun claude auth login", DisconnectReason::SignedOut, "Sign in again"),
+        ("API Error: 401 authentication_error\nNode.js v22.1.0", DisconnectReason::SignedOut, "Sign in again"),
+        ("error: unknown option '--forward-subagent-text'\nUsage: claude\nmore\nhelp\nends", DisconnectReason::ProcessExited, "Update Claude Code"),
+        ("warning: unknown option '--forward-subagent-text'\nfatal: internal failure", DisconnectReason::ProcessExited, "Check the CLI"),
+        ("panic /home/not_logged_in/file.rs", DisconnectReason::ProcessExited, "Check the CLI"),
+    ] {
+        let mut out = Outbox::default();
+        adapter().exited(Some(7), tail, &mut out);
+        assert!(out.events.iter().any(|r| matches!(&r.event, AgentEvent::Disconnected { reason: got, detail, .. } if *got == reason && detail.contains(hint) && !detail.contains(tail))), "{tail}");
+    }
+}
+
+#[test]
+fn claude_review_stack_and_warning_lines_do_not_mask_explicit_network_errors() {
+    for (tail, hint) in [
+        ("Error: connect ECONNREFUSED 127.0.0.1\n    at connect (node:net:1:2)\nNode.js v22.1.0", "network and proxy"),
+        ("read ECONNRESET\nWarning: timeout", "network and proxy"),
+        ("connect ETIMEDOUT\n    at Socket.connect", "in time"),
+        ("getaddrinfo ENOTFOUND example.invalid", "network and proxy"),
+        ("warning: connection refused\nfatal: internal failure", "Check the CLI"),
+        ("connection refused\nfatal: unexpected state", "Check the CLI"),
+        ("panic at src/ECONNREFUSED.rs", "Check the CLI"),
+        ("panic in network-tools\n    at timeout (src/network/mod.rs:2)", "Check the CLI"),
+    ] {
+        let mut out = Outbox::default();
+        adapter().exited(Some(7), tail, &mut out);
+        assert!(out.events.iter().any(|r| matches!(&r.event, AgentEvent::Disconnected { detail, .. } if detail.contains(hint) && !detail.contains(tail))), "{tail}");
+    }
 }

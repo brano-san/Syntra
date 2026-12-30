@@ -6,6 +6,7 @@ use syntra_core::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 mod wire;
 mod control;
@@ -17,6 +18,8 @@ mod quota;
 mod tests;
 
 const LIMIT: usize = 4096;
+const NEXT_TURN_WAIT: Duration = Duration::from_secs(2);
+const FIRST_RESPONSE_WAIT: Duration = Duration::from_secs(120);
 const SLASH_EXPIRED: &str = phrase!("Command unavailable in this Claude session", "Команда недоступна в этой сессии Claude");
 const UNEXPECTED_FULL: &str = phrase!("Claude Code enabled full access without approval", "Claude Code включил полный доступ без подтверждения");
 const FIELD_BYTES: usize = 256 << 10;
@@ -87,6 +90,11 @@ struct Sent {
     uuid: NativeId,
 }
 
+enum DeliveryWait {
+    FirstResponse(Instant),
+    NextTurn(Instant),
+}
+
 enum Control {
     Init,
     Model(Option<String>),
@@ -147,6 +155,7 @@ pub struct ClaudeAdapter {
     serial: u64,
     pending: Option<Pending>,
     sent: Option<Sent>,
+    delivery_wait: Option<DeliveryWait>,
     steering_probe: bool,
     can_steer: bool,
     steering: Option<Sent>,
@@ -218,6 +227,7 @@ impl ClaudeAdapter {
             serial: 0,
             pending: None,
             sent: None,
+            delivery_wait: None,
             steering_probe: false,
             can_steer: false,
             steering: None,
@@ -276,6 +286,13 @@ impl ClaudeAdapter {
             || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_) | Control::LiveMode(..)))
     }
 
+    fn unconfirmed(&mut self, out: &mut Outbox) {
+        self.delivery_wait = None;
+        if let Some(sent) = self.sent.take().or_else(|| self.steering.take()) {
+            self.emit(out, AgentEvent::MessageUnconfirmed { key: sent.key });
+        }
+    }
+
     fn prepare(&mut self, pending: Pending, out: &mut Outbox) {
         if pending.slash && !self.initialized {
             self.reject(out, Some(pending.key), RejectReason::Unsupported, Some(SLASH_EXPIRED));
@@ -325,8 +342,8 @@ impl ClaudeAdapter {
             return;
         }
         self.closed = true;
-        let auth = if reason == DisconnectReason::ProcessExited { crate::diagnostic::last_error(error) } else { error };
-        if signed_out(auth) || self.signed_out {
+        self.delivery_wait = None;
+        if signed_out(error) || self.signed_out {
             reason = DisconnectReason::SignedOut;
             self.sign_out(out)
         }
@@ -489,11 +506,19 @@ impl Adapter for ClaudeAdapter {
         }
     }
 
+    fn written(&mut self, message: &NativeId, _: &mut Outbox) {
+        if self.sent.as_ref().is_some_and(|s| s.key == *message) && self.turn(&Scope::Foreground).is_none() && self.delivery_wait.is_none() {
+            self.delivery_wait = Some(DeliveryWait::FirstResponse(Instant::now() + FIRST_RESPONSE_WAIT));
+        }
+    }
+
     fn discard(&mut self, line: &crate::Line) {
         if line.message.is_some() && self.sent.as_ref().map(|sent| &sent.key) == line.message.as_ref() {
             self.sent = None;
+            self.delivery_wait = None;
         } else if line.message.is_some() && self.steering.as_ref().map(|sent| &sent.key) == line.message.as_ref() {
             self.steering = None;
+            self.delivery_wait = None;
         } else if line.slash.is_some() {
             self.compacting = false;
         }
@@ -647,19 +672,33 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {
-        let last = crate::diagnostic::last_error(stderr_tail);
-        let lower = last.to_ascii_lowercase();
         let cause = if self.secret_sent {
             None
-        } else if lower.strip_prefix("error: ").unwrap_or(&lower).starts_with("unknown option ") {
+        } else if signed_out(stderr_tail) {
+            failure(stderr_tail, false)
+        } else if stderr_tail.lines().any(|line| {
+            let lower = line.trim().to_ascii_lowercase();
+            lower.strip_prefix("error:").unwrap_or(&lower).trim_start().starts_with("unknown option ")
+        }) {
             Some(phrase!("Update Claude Code to version 2.1.211 or later and reconnect.", "Обновите Claude Code до версии 2.1.211 или новее и подключитесь заново."))
-        } else if signed_out(last) {
-            failure(last, false)
         } else {
-            crate::diagnostic::stderr_cause(last)
+            crate::diagnostic::stderr_cause(stderr_tail)
         };
         let detail = crate::diagnostic::exit("Claude Code", code, cause);
         self.disconnect(out, stderr_tail, DisconnectReason::ProcessExited, detail)
+    }
+
+    fn response_deadline(&self) -> Option<Instant> {
+        match self.delivery_wait {
+            Some(DeliveryWait::FirstResponse(deadline) | DeliveryWait::NextTurn(deadline)) => Some(deadline),
+            None => None,
+        }
+    }
+
+    fn expire_response(&mut self, now: Instant, out: &mut Outbox) {
+        if self.response_deadline().is_some_and(|deadline| now >= deadline) {
+            self.unconfirmed(out);
+        }
     }
 
     fn is_idle(&self) -> bool {

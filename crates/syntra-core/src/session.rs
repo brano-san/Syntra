@@ -554,7 +554,7 @@ impl SessionState {
                 }
             }
             AgentEvent::MessageSent { key } => self.main.transcript.delivered(&key, Delivery::Sent),
-            AgentEvent::SteerUnconfirmed { key } if foreground => self.main.transcript.delivered(&key, Delivery::Unconfirmed),
+            AgentEvent::MessageUnconfirmed { key } if foreground => self.main.transcript.delivered(&key, Delivery::Unconfirmed),
             AgentEvent::MessageAccepted { key } => self.main.transcript.delivered(&key, Delivery::Accepted),
             AgentEvent::CommandRejected { message, detail, reason } => {
                 let failed = foreground && message.is_some() && detail.is_some() && self.main.turn.is_none() && reason == crate::command::RejectReason::Refused;
@@ -705,6 +705,12 @@ impl SessionState {
             self.close_approval(at_ms, id, ApprovalResolution::Withdrawn);
         }
         if owner.is_none() {
+            if self.deferred_prompt.is_some() && self.main.transcript.len() == self.first_turn_block && outcome == TurnOutcome::Completed {
+                self.deferred_prompt = None;
+                self.status.turn = None;
+                self.status_dirty = true;
+                return;
+            }
             let after_failure = self.status.failure.is_some() && self.status.turn.as_ref().is_some_and(|t| matches!(t.origin, TurnOrigin::Worker { .. }));
             let summary = self.status.turn.as_ref().and_then(|current| {
                 let duration = u64::try_from(at_ms.checked_sub(current.started_ms)?).ok()?;

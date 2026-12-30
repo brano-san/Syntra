@@ -56,7 +56,7 @@ impl Engine {
         if let Some(connection) = slot.connection() {
             if scope == Scope::Foreground {
                 let key = match &event {
-                    AgentEvent::MessageAccepted { key } | AgentEvent::SteerUnconfirmed { key } | AgentEvent::CommandRejected { message: Some(key), .. } | AgentEvent::TurnStarted { origin: TurnOrigin::User { message: key }, .. } => Some(key),
+                    AgentEvent::MessageAccepted { key } | AgentEvent::MessageUnconfirmed { key } | AgentEvent::CommandRejected { message: Some(key), .. } | AgentEvent::TurnStarted { origin: TurnOrigin::User { message: key }, .. } => Some(key),
                     _ => None,
                 };
                 if key.is_some() && key == slot.waiting.as_ref() {

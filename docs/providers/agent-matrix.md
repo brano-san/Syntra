@@ -12,6 +12,8 @@
 
 Syntra requires Claude Code 2.1.211 or later for [`--forward-subagent-text`](https://code.claude.com/docs/en/cli-reference). If startup reports an unknown option, update Claude Code in the selected environment and reconnect.
 
+Claude Code confirms delivery by UUID, including when a background task started the turn. If a background result does not identify the pending message, Syntra waits two seconds for a separate turn to start. An ordinary result without a UUID leaves delivery unconfirmed immediately. A write with no turn at all expires after two minutes. These timeouts never cancel an active turn. Unconfirmed delivery pauses any remaining queue for manual continuation. Syntra never resends the original message.
+
 The `experimental-claude-steer` feature of the `syntra` crate is off by default. The probe targets the lab's reported version 2.1.347. It sends a text-only clarification with a fresh UUID and `priority=next` and waits for a matching `isReplay` frame in the same session. A stop before confirmation leaves delivery uncertain. Review the conversation before resending. The queue stays separate.
 
 Before enabling this in normal builds, verify with an isolated real CLI that the replay marks consumption at a tool boundary, preserves the UUID, never interrupts the original turn and also arrives if the clarification reaches the next turn. Check interruption before replay for late delivery. Drop the prototype if the UUID is missing or steering interrupts the turn.
