@@ -26,7 +26,7 @@ fn shape(transcript: &Transcript) -> String {
             Body::Plan { .. } => "P".to_owned(),
             Body::Approval { .. } => "?".to_owned(),
             Body::Image { .. } => "I".to_owned(),
-            Body::Notice { .. } => "N".to_owned(),
+            Body::Notice { .. } | Body::Cybersecurity { .. } => "N".to_owned(),
             Body::Boundary { .. } => "B".to_owned(),
         })
         .collect::<Vec<_>>()

@@ -28,7 +28,7 @@ fn rejection(reason: RejectReason) -> &'static str {
 impl Engine {
     pub(super) fn apply(&mut self, id: SessionId, scope: Scope, mut event: AgentEvent) {
         let localize = |text: &mut String| {
-            if text.contains('\u{1e}') {
+            if text.contains('\u{1e}') && text != syntra_core::failure::CYBER_WARNING && !text.starts_with(syntra_core::failure::CYBER_BLOCKED) {
                 *text = self.local(text);
             }
         };

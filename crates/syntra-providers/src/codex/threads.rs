@@ -477,7 +477,7 @@ impl CodexAdapter {
             }
             _ => TurnOutcome::Unknown,
         };
-        let limit = if matches!(outcome, TurnOutcome::Failed { .. }) && stream.child_owner == self.owner_epoch && stream.route.scope == Scope::Foreground {
+        let limit = if matches!(&outcome, TurnOutcome::Failed { message } if !message.starts_with(syntra_core::failure::CYBER_BLOCKED)) && stream.child_owner == self.owner_epoch && stream.route.scope == Scope::Foreground {
             self.account.interruption(id, stream.settings.model.as_deref(), &value["error"], now).map(|mut limit| {
                 limit.resumable &= !self.approvals.pending_for(thread);
                 limit
@@ -779,7 +779,11 @@ impl CodexAdapter {
             "error" | "warning" | "guardianWarning" | "configWarning" | "deprecationNotice" => {
                 self.diagnostics.deprecated += u64::from(method == "deprecationNotice");
                 let event = warning(&params, method, self.approvals.secret_sent);
-                if matches!(event, AgentEvent::Notice { severity: Severity::Warning, .. }) {
+                if let AgentEvent::Notice { severity: Severity::Warning, text, .. } = &event {
+                    if text == syntra_core::failure::CYBER_WARNING && !turn.is_empty() && (stream.active.as_ref().is_some_and(|active| active.as_str() != turn) || stream.closed.iter().any(|old| old.as_str() == turn)) {
+                        self.diagnostics.dropped += 1;
+                        return;
+                    }
                     if stream.warned.as_ref() == Some(&event) {
                         return;
                     }
@@ -829,13 +833,11 @@ fn warning(v: &Value, method: &str, redacted: bool) -> AgentEvent {
         _ => phrase!("Codex reported a warning. Check the current chat and CLI settings.", "Codex выдал предупреждение. Проверьте текущий чат и настройки CLI."),
     };
     let parts = [string(v, "message"), string(v, "summary"), string(v, "details"), string(&v["error"], "message"), string(&v["error"], "additionalDetails")];
-    let cyber = parts.into_iter().flatten().find_map(rpc::cyber_warning);
-    let summary = cyber
-        .map(String::from)
-        .or_else(|| rpc::cause(&v["error"], false).map(String::from))
-        .or_else(|| parts.into_iter().flatten().find_map(crate::diagnostic::cause).map(String::from))
-        .or_else(|| parts.into_iter().flatten().find_map(rpc::safe_message))
-        .unwrap_or_else(|| text.into());
+    if let Some(warning) = parts.into_iter().flatten().find_map(rpc::cyber_warning) {
+        let text = if severity == Severity::Error { rpc::cause(&v["error"], false).filter(|s| s.starts_with(syntra_core::failure::CYBER_BLOCKED)).map(String::from).unwrap_or_else(|| syntra_core::failure::CYBER_BLOCKED.to_owned()) } else { warning.to_owned() };
+        return AgentEvent::Notice { severity, text, detail: rpc::cyber_details(parts) };
+    }
+    let summary = rpc::cause(&v["error"], false).map(String::from).or_else(|| parts.into_iter().flatten().find_map(crate::diagnostic::cause).map(String::from)).or_else(|| parts.into_iter().flatten().find_map(rpc::safe_message)).unwrap_or_else(|| text.into());
     let detail = [parts[2], parts[4], parts[0], parts[1], parts[3]].into_iter().flatten().filter_map(rpc::safe_message).find(|message| message != &summary);
     AgentEvent::Notice { severity, text: summary, detail }
 }

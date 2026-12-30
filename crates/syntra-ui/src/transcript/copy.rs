@@ -247,7 +247,7 @@ pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, ou
             Body::User { text, .. } => plain(out, text),
             Body::Assistant { text, complete, .. } if activity.is_some_and(|view| view.codex) => markdown_text(&Markdown::codex_localized(text, !complete, ru), text, text_range, out),
             Body::Assistant { text, .. } => markdown_text(&Markdown::parse(text), text, text_range, out),
-            Body::Notice { text, detail, .. } => {
+            Body::Notice { text, detail, .. } | Body::Cybersecurity { text, detail, .. } => {
                 let text = pick(text, ru);
                 plain(out, &text);
                 if let Some(detail) = detail {

@@ -252,6 +252,19 @@ impl Driver for Codex {
                     return chat.answer(&reply);
                 }
                 let (op, arg) = script(&p["input"]);
+                if op == "cyber" {
+                    let message = "This request was flagged for possible cybersecurity risk.";
+                    notify("warning", json!({"threadId":chat.key, "turnId":chat.turn, "message":message, "details":"Contact support at https://help.openai.com/"}))?;
+                    if arg == "continue" {
+                        return chat.answer("Request completed.");
+                    }
+                    std::thread::sleep(Duration::from_millis(800));
+                    chat.active = false;
+                    let mut turn = chat.turn_info("failed");
+                    turn["error"] = json!({"message":message,"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":403}},"additionalDetails":null});
+                    notify("turn/completed", json!({"threadId":chat.key,"turn":turn}))?;
+                    return chat.status_changed(&[]);
+                }
                 if op == "limit" {
                     if let Some(quota) = interrupted_limit(Some(arg))? {
                         self.quota = quota;

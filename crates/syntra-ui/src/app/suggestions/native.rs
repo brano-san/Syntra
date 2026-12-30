@@ -307,7 +307,7 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
                     let (label, text) = match &block.body {
                         Body::User { text, .. } if !warnings => (t(L::SlashYou), text.as_ref()),
                         Body::Assistant { text, complete: true, .. } if !warnings => (c.meta.provider.label(), text.as_str()),
-                        Body::Notice { text, severity: Severity::Warning | Severity::Error, .. } if warnings => (t(L::SlashNotice), text.as_str()),
+                        Body::Notice { text, severity: Severity::Warning | Severity::Error, .. } | Body::Cybersecurity { text, severity: Severity::Warning | Severity::Error, .. } if warnings => (t(L::SlashNotice), text.as_str()),
                         _ => return None,
                     };
                     let prefix = &text[..text.floor_char_boundary(text.len().min(8192))];

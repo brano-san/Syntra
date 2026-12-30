@@ -149,6 +149,7 @@ pub struct Response {
     pub(crate) quote: Option<Result<String, Label>>,
     pub pending: Option<u64>,
     pub retry: Option<BlockId>,
+    pub(crate) edit_prompt: Option<BlockId>,
     pub(crate) approval_mode: bool,
     pub(crate) metrics: Option<(BlockId, Arc<syntra_core::transcript::TurnSummary>)>,
     pub(crate) content: Option<Content>,

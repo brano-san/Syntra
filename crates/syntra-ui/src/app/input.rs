@@ -992,6 +992,7 @@ impl App {
             s.draw.clear()
         }
         let retry = response.retry;
+        let edit_prompt = response.edit_prompt;
         let metrics = response.metrics.take().map(|(block, summary)| (block, summary, c.meta.provider, c.meta.root.target.clone()));
         if response.capture {
             self.capture = Some(Capture::Doc(id));
@@ -1024,6 +1025,9 @@ impl App {
         self.doc_result(response, effects);
         if let Some((block, summary, provider, target)) = metrics {
             self.show_turn_metrics(id, block, provider, &target, summary, hit.map_or(Rect::default(), |(_, rect)| rect));
+        }
+        if let Some(block) = edit_prompt {
+            self.edit_blocked_prompt(id, block);
         }
         if let Some(block) = retry {
             self.repeat_prompt(id, block, None)

@@ -137,6 +137,30 @@ fn worker(id: &str, status: WorkerStatus) -> Worker {
 }
 
 #[test]
+fn cyber_notice_survives_eviction_and_only_changes_in_its_own_stream() {
+    use crate::failure::{CYBER_WARNING, CYBER_BLOCKED};
+    let mut s = state();
+    s.queue_message(0, "prompt".into(), "hello".into(), vec![], false);
+    feed(&mut s, AgentEvent::TurnStarted { turn: "parent".into(), origin: TurnOrigin::User { message: "prompt".into() } });
+    let warning = AgentEvent::Notice { severity: Severity::Warning, text: CYBER_WARNING.into(), detail: Some("Contact support".into()) };
+    feed(&mut s, warning.clone());
+    let child = Scope::Worker("child".into());
+    assert!(s.apply(event_on(LINK, child.clone(), AgentEvent::TurnStarted { turn: "child-turn".into(), origin: TurnOrigin::Unknown })));
+    assert!(s.apply(event_on(LINK, child, warning)));
+    s.take_batch();
+    for i in 0..40 {
+        feed(&mut s, AgentEvent::Notice { severity: Severity::Info, text: i.to_string(), detail: None });
+    }
+    s.take_batch();
+    s.take_batch();
+    let before = s.transcript().len();
+    feed(&mut s, AgentEvent::TurnEnded { turn: "parent".into(), outcome: TurnOutcome::Failed { message: format!("{CYBER_BLOCKED}\nHTTP 403") } });
+    assert_eq!(s.transcript().len(), before);
+    assert!(matches!(&s.transcript().block(BlockId(1)).unwrap().body, Body::Cybersecurity {severity:Severity::Error,prompt:Some(BlockId(0)),detail:Some(d),..} if d.contains("Contact support") && d.contains("HTTP 403")));
+    assert!(matches!(s.stream(&"child".into()).unwrap().live().next().unwrap().body, Body::Cybersecurity { severity: Severity::Warning, prompt: None, .. }));
+}
+
+#[test]
 fn terminal_failures_are_scoped_by_connection_turn_and_stream() {
     let quota = "Usage limit reached";
     let generic = "Codex could not finish the turn";

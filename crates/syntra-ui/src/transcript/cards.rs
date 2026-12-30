@@ -298,6 +298,57 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         }
     }
 
+    fn cyber_notice(&mut self, severity: Severity, text: &str, detail: Option<&str>, editable: bool) {
+        let p = self.ui.palette;
+        let color = match severity {
+            Severity::Error => p.red,
+            Severity::Warning => p.amber,
+            _ => p.secondary,
+        };
+        let text = pick(text, self.ui.russian);
+        let (title, reason) = text.split_once('\n').unwrap_or((&text, ""));
+        self.plain(title, TextRole::Control, color, 0., self.w, 0);
+        if !reason.is_empty() {
+            self.plain(reason, TextRole::Control, p.text, 0., self.w, title.len() + 1);
+        }
+        let expand = Expanded { section: Some(severity as u32), ..Expanded::new(self.block.id, None) };
+        let open = self.state.expanded.contains(&expand);
+        let h = self.px(26.);
+        let gap = self.px(12.);
+        let mut x = 0.;
+        if detail.is_some() || editable {
+            self.y += self.px(4.);
+            if detail.is_some() {
+                let label = self.say("Details", "Подробнее");
+                let w = (self.ui.measure(label, TextRole::Caption) + self.px(20.)).min(self.w);
+                self.item(Rect::new(0., self.y, w, h), Draw::TurnSummary(label.into(), open), Some(Action::Expand(expand)));
+                x = w + gap;
+            }
+            if editable {
+                let label = self.say("Edit request", "Изменить запрос");
+                let w = (self.ui.measure(label, TextRole::Caption) + self.px(16.)).min(self.w);
+                if x > 0. && x + w > self.w {
+                    self.y += h;
+                    x = 0.;
+                }
+                self.button(Rect::new(x, self.y, w, h), label, Action::EditPrompt(self.block.id));
+            }
+            self.y += h;
+        }
+        if let Some(detail) = detail.filter(|_| open) {
+            self.y += self.px(4.);
+            self.plain(detail, TextRole::Caption, p.secondary, 0., self.w, text.len() + 1);
+            for (url, label) in [("https://help.openai.com", self.say("Open Help Center", "Открыть справочный центр")), ("https://chatgpt.com/cyber", self.say("Cybersecurity access", "Доступ к функциям кибербезопасности"))]
+            {
+                if detail.split_whitespace().any(|word| word.trim_end_matches(['.', ',', ')', '/']) == url) {
+                    let w = (self.ui.measure(label, TextRole::Caption) + self.px(2.)).min(self.w);
+                    self.item(Rect::new(0., self.y, w, h), Draw::Label(label.into(), TextRole::Caption, p.blue), Some(Action::Link(url.into(), None)));
+                    self.y += h;
+                }
+            }
+        }
+    }
+
     pub fn card(&mut self, body: &Body) {
         let p = self.ui.palette;
         let block = self.block.id;
@@ -387,6 +438,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 }
                 self.y += h;
             }
+            Body::Cybersecurity { severity, text, detail, prompt } => self.cyber_notice(*severity, text, detail.as_deref(), *severity == Severity::Error && prompt.is_some()),
             Body::Notice { severity, text, detail } => {
                 let quota = *severity == Severity::Error && syntra_core::failure::FailureKind::classify(text) == syntra_core::failure::FailureKind::Quota;
                 let c = match severity {

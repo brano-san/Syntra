@@ -478,7 +478,10 @@ fn imported_change(change: &syntra_core::session::Change, workers: Option<&syntr
         }
         Change::Block { stream: Scope::Worker(id), .. } if workers.and_then(|w| w.get(id)).is_none() => false,
         Change::Block { patch: Patch::Put { block, .. }, .. } => {
-            matches!(&block.body, Body::User { delivery: Delivery::Accepted, steering: false, .. } | Body::Assistant { complete: true, .. } | Body::Work(_) | Body::Image { image: syntra_core::event::ImageSource::Encoded { .. }, .. } | Body::Notice { .. })
+            matches!(
+                &block.body,
+                Body::User { delivery: Delivery::Accepted, steering: false, .. } | Body::Assistant { complete: true, .. } | Body::Work(_) | Body::Image { image: syntra_core::event::ImageSource::Encoded { .. }, .. } | Body::Notice { .. } | Body::Cybersecurity { .. }
+            )
         }
         Change::Block { patch: Patch::Output { .. }, .. } => true,
         _ => false,

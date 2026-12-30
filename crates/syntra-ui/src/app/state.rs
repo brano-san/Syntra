@@ -733,7 +733,9 @@ impl App {
                     for id in ids {
                         s.view.sync(Applied::Changed(id), &s.document)
                     }
-                    if !current {
+                    if current && stream == Scope::Foreground {
+                        self.loaded_prompt(session, &requested);
+                    } else if !current {
                         if let Some(blocks) = s.document.missing(requested) {
                             self.effects.push(Effect::LoadBlocks { session, stream, blocks })
                         }
