@@ -137,6 +137,10 @@ fn boundaries(node: &Node, unit: TextUnit) -> Result<Vec<usize>> {
     Ok(breaks)
 }
 
+fn empty_last_line(node: &Node, unit: TextUnit) -> bool {
+    (unit == TextUnit_Line || unit == TextUnit_Paragraph) && node.value.as_deref().is_some_and(|text| text.ends_with('\n'))
+}
+
 fn shifted(index: usize, count: i32, max: usize) -> (usize, i32) {
     let to = index.saturating_add_signed(count as isize).min(max);
     (to, (to as i64 - index as i64) as i32)
@@ -184,6 +188,9 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
     fn ExpandToEnclosingUnit(&self, unit: TextUnit) -> Result<()> {
         self.with(|node, span| {
             let points = boundaries(node, unit)?;
+            if points.last() == Some(&span.start) && (unit == TextUnit_Character || empty_last_line(node, unit)) {
+                return Ok(());
+            }
             let index = points.partition_point(|i| *i <= span.start).saturating_sub(1).min(points.len().saturating_sub(2));
             *span = points[index]..points.get(index + 1).copied().unwrap_or_default();
             Ok(())
@@ -289,11 +296,12 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
                 return Ok(0);
             }
             let width = usize::from(span.start != span.end);
-            let max = points.len() - 1 - width;
+            let last = points.len() - 1;
+            let max = if empty_last_line(node, unit) { last } else { last - width };
             let from = points.partition_point(|i| *i <= span.start).saturating_sub(1).min(max);
             let (to, moved) = shifted(from, count, max);
             if moved != 0 {
-                *span = points[to]..points[to + width];
+                *span = points[to]..points[(to + width).min(last)];
             }
             Ok(moved)
         })

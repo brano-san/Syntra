@@ -3,12 +3,96 @@ use super::super::{Host, run, wide};
 use syntra_gfx::{
     shell::*,
     text::{Gfx, TextBackend},
-    input::HitArea,
+    input::{HitArea, Mods},
     a11y::Tree,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows_core::PCWSTR;
-use std::time::Duration;
+
+fn enter(mods: Mods) -> Event {
+    Event::Key { key: Key::Enter, mods, pressed: true, repeat: false }
+}
+
+#[test]
+fn review_timeout_drops_held_send_but_keeps_typing() {
+    let jobs = Jobs::new().unwrap();
+    let (reader, _requests) = sync_channel(1);
+    jobs.reader.replace(Some(reader));
+    assert!(jobs.queue_read(17));
+    let mut queue = VecDeque::from([Event::Text("next".into()), enter(Mods::NONE), enter(Mods::SHIFT), enter(Mods::CTRL), Event::Text("!".into())]);
+    assert_eq!(jobs.next_event(&mut queue), None);
+    jobs.reads.borrow_mut()[0].deadline = Instant::now();
+    assert_eq!(jobs.next_event(&mut queue), Some(failed_read(17)));
+    assert_eq!(jobs.next_event(&mut queue), Some(Event::Text("next".into())));
+    assert_eq!(jobs.next_event(&mut queue), Some(Event::Text("!".into())));
+    assert_eq!(jobs.next_event(&mut queue), None);
+    queue.push_back(enter(Mods::NONE));
+    assert_eq!(jobs.next_event(&mut queue), Some(enter(Mods::NONE)));
+}
+
+#[test]
+fn review_queued_pastes_expire_even_if_the_reader_never_returns() {
+    let jobs = Jobs::new().unwrap();
+    let (reader, requests) = sync_channel(1);
+    jobs.reader.replace(Some(reader));
+    assert!(jobs.queue_read(17));
+    assert!(jobs.queue_read(18));
+    assert_eq!(requests.try_recv(), Ok(17));
+    let mut queue = VecDeque::new();
+    jobs.reads.borrow_mut()[0].deadline = Instant::now();
+    assert_eq!(jobs.next_event(&mut queue), Some(failed_read(17)));
+    assert_eq!(jobs.next_event(&mut queue), Some(failed_read(18)));
+    assert!(!jobs.queue_read(19));
+    assert!(requests.try_recv().is_err());
+    jobs.complete(17, ClipboardContent { text: Some("late".into()), ..Default::default() });
+    assert_eq!(jobs.next_event(&mut queue), None);
+    assert!(jobs.queue_read(20));
+    assert_eq!(requests.try_recv(), Ok(20));
+}
+
+#[test]
+fn review_failed_read_and_empty_paste_cannot_send_partial_text() {
+    for failed in [true, false] {
+        let jobs = Jobs::new().unwrap();
+        let (reader, _requests) = sync_channel(1);
+        jobs.reader.replace(Some(reader));
+        assert!(jobs.queue_read(17));
+        let mut queue = VecDeque::from([Event::Key { key: Key::Space, mods: Mods::NONE, pressed: true, repeat: false }, Event::Text(" ".into()), enter(Mods::CTRL_SHIFT)]);
+        queue.push_back(Event::MouseDown { button: MouseButton::Left, clicks: 1, x: 2., y: 1., mods: Mods::NONE });
+        queue.push_back(Event::A11yInvoke(1));
+        jobs.complete(17, ClipboardContent { failed, ..Default::default() });
+        assert_eq!(jobs.next_event(&mut queue), Some(failed_read(17)));
+        assert_eq!(jobs.next_event(&mut queue), Some(Event::Text(" ".into())));
+        assert_eq!(jobs.next_event(&mut queue), None);
+    }
+}
+
+#[test]
+fn review_deferred_image_preserves_its_deadline_and_drops_late_results() {
+    let jobs = Jobs::new().unwrap();
+    let (reader, requests) = sync_channel(1);
+    jobs.reader.replace(Some(reader));
+    assert!(jobs.queue_read(17));
+    assert_eq!(requests.try_recv(), Ok(17));
+    let text_deadline = jobs.deadline().unwrap();
+    jobs.defer(17);
+    let image_deadline = jobs.deadline().unwrap();
+    assert!(image_deadline > text_deadline);
+    let mut queue = VecDeque::from([Event::Text("typing".into()), enter(Mods::NONE), Event::Wake]);
+    assert_eq!(jobs.next_event(&mut queue), Some(Event::Text("typing".into())));
+    assert_eq!(jobs.next_event(&mut queue), Some(Event::Wake));
+    assert_eq!(jobs.next_event(&mut queue), None);
+    assert!(jobs.queue_read(18));
+    jobs.reads.borrow_mut()[1].deadline = Instant::now();
+    assert_eq!(jobs.next_event(&mut queue), Some(failed_read(18)));
+    assert_eq!(jobs.deadline(), Some(image_deadline));
+    jobs.reads.borrow_mut()[0].deadline = Instant::now();
+    jobs.complete(17, ClipboardContent { png: Some(vec![1]), ..Default::default() });
+    assert_eq!(jobs.next_event(&mut queue), Some(failed_read(17)));
+    assert_eq!(jobs.next_event(&mut queue), None);
+    assert_eq!(jobs.deadline(), None);
+    assert!(requests.try_recv().is_err());
+}
 
 #[test]
 fn short_text_is_ready_before_the_next_key_and_other_formats_stay_queued() {
@@ -16,19 +100,26 @@ fn short_text_is_ready_before_the_next_key_and_other_formats_stay_queued() {
     let (reader, requests) = sync_channel(1);
     jobs.reader.replace(Some(reader));
     assert!(jobs.queue_read(17));
-    let mut queue = VecDeque::from([Event::Text("next".into()), Event::Wake, Event::Timer]);
+    let mut queue = VecDeque::from([Event::Text("next".into()), enter(Mods::NONE), Event::Wake, Event::Timer]);
     assert_eq!(requests.try_recv(), Ok(17));
     assert_eq!(jobs.next_event(&mut queue), Some(Event::Wake));
     assert_eq!(jobs.next_event(&mut queue), Some(Event::Timer));
     assert_eq!(jobs.next_event(&mut queue), None);
-    jobs.ordered.set(Some(std::time::Instant::now()));
-    assert_eq!(jobs.next_event(&mut queue), Some(failed_read(17)));
-    assert_eq!(jobs.next_event(&mut queue), Some(Event::Text("next".into())));
     for token in 18..=32 {
         assert!(jobs.queue_read(token));
     }
     assert!(!jobs.queue_read(33));
     assert!(requests.try_recv().is_err());
+    for token in 17..=32 {
+        if token > 17 {
+            assert_eq!(requests.try_recv(), Ok(token));
+        }
+        let content = ClipboardContent { text: Some(token.to_string()), ..Default::default() };
+        jobs.complete(token, content.clone());
+        assert_eq!(jobs.next_event(&mut queue), Some(Event::Clipboard { token, content }));
+    }
+    assert_eq!(jobs.next_event(&mut queue), Some(Event::Text("next".into())));
+    assert_eq!(jobs.next_event(&mut queue), Some(enter(Mods::NONE)));
 }
 
 #[derive(Default)]

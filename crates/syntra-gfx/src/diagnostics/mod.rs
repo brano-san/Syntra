@@ -117,6 +117,8 @@ struct Entry {
 enum Work {
     #[cfg(windows)]
     WindowFailed(i32),
+    #[cfg(windows)]
+    SessionEnding(SyncSender<()>),
     Entry(Entry),
     Log(&'static str, u64, u64, u64, usize),
     Control(Command),
@@ -237,6 +239,26 @@ pub fn event(code: &'static str, id: u64) {
 pub fn warn(code: &'static str) {
     if let Some(log) = LOG.get() {
         log.emit(Kind::Warning { code })
+    }
+}
+#[cfg(windows)]
+pub fn session_ending(until: Instant) {
+    use std::sync::mpsc::TrySendError;
+    let Some(writer) = LOG.get().and_then(|log| log.writer.get()).and_then(Option::as_ref) else { return };
+    let (tx, rx) = sync_channel(1);
+    let mut work = Work::SessionEnding(tx);
+    loop {
+        match writer.tx.try_send(work) {
+            Ok(()) => {
+                let _ = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+                return;
+            }
+            Err(TrySendError::Full(pending)) if Instant::now() < until => {
+                work = pending;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return,
+        }
     }
 }
 #[cfg(windows)]

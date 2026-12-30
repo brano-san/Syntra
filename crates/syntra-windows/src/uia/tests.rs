@@ -5,6 +5,39 @@ use syntra_gfx::render::Rect;
 use windows_core::w;
 
 #[test]
+fn review_empty_final_line_has_no_preceding_text() -> Result<()> {
+    let mut edit = Node::new(15, None, Role::Edit, "Message", Rect::default());
+    edit.value = Some("abc\n".into());
+    // SAFETY: The test STA owns its message-only window and all text ranges.
+    unsafe {
+        OleInitialize(None)?;
+        let hwnd = CreateWindowExW(Default::default(), w!("STATIC"), None, WS_CHILD, 0, 0, 20, 20, Some(HWND_MESSAGE), None, None, None)?;
+        let access = Access::new(hwnd, Tree { nodes: vec![edit], focus: Some(15) }).unwrap();
+        let provider: ITextProvider = access.root.GetPatternProvider(UIA_TextPatternId)?.cast()?;
+        for unit in [TextUnit_Line, TextUnit_Paragraph, TextUnit_Character] {
+            let caret = provider.DocumentRange()?;
+            caret.MoveEndpointByRange(TextPatternRangeEndpoint_Start, &caret, TextPatternRangeEndpoint_End)?;
+            caret.ExpandToEnclosingUnit(unit)?;
+            assert!(caret.GetText(-1)?.is_empty());
+            assert_eq!(caret.MoveEndpointByUnit(TextPatternRangeEndpoint_End, unit, 1)?, 0);
+        }
+        for unit in [TextUnit_Line, TextUnit_Paragraph] {
+            let line = provider.DocumentRange()?;
+            assert_eq!(line.Move(unit, 1)?, 1);
+            assert!(line.GetText(-1)?.is_empty());
+            assert_eq!(line.Move(unit, 1)?, 0);
+            assert_eq!(line.Move(unit, -1)?, -1);
+            line.ExpandToEnclosingUnit(unit)?;
+            assert_eq!(String::from_utf16_lossy(&line.GetText(-1)?), "abc\n");
+        }
+        drop((provider, access));
+        DestroyWindow(hwnd)?;
+        OleUninitialize();
+    }
+    Ok(())
+}
+
+#[test]
 fn text_pattern_tracks_reversed_selection_caret_and_graphemes() -> Result<()> {
     use syntra_gfx::a11y::TextSelection;
     use windows::Win32::System::Ole::SafeArrayGetElement;

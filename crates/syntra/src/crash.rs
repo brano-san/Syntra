@@ -4,6 +4,8 @@ use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 use windows::core::{HSTRING, w};
 
 pub(super) fn install(folder: PathBuf) {
+    #[cfg(debug_assertions)]
+    let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
@@ -19,6 +21,8 @@ pub(super) fn install(folder: PathBuf) {
             }
             let _ = log.sync_data();
         }
+        #[cfg(debug_assertions)]
+        previous(info);
     }));
 }
 

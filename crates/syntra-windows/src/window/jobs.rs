@@ -1,7 +1,7 @@
 use super::{Shared, Wake, Apartment};
 use crate::{context, clipboard::Snapshot};
 use syntra_gfx::{
-    input::{Event, ClipboardContent},
+    input::{Event, ClipboardContent, Key, MouseButton},
     shell::Waker,
 };
 use std::{
@@ -13,6 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{Builder, JoinHandle},
+    time::{Duration, Instant},
 };
 use windows::Win32::{
     Foundation::*,
@@ -134,15 +135,29 @@ unsafe extern "system" fn close_dialog(hwnd: HWND, _: LPARAM) -> windows_core::B
     true.into()
 }
 
+struct PendingRead {
+    token: u64,
+    deadline: Instant,
+    deferred: bool,
+    result: Option<ClipboardContent>,
+}
+
+fn send_key(event: &Event) -> bool {
+    matches!(event, Event::Key { key: Key::Enter | Key::Space, pressed: true, .. })
+}
+
+fn may_submit(event: &Event) -> bool {
+    send_key(event) || matches!(event, Event::MouseDown { button: MouseButton::Left, .. } | Event::A11yInvoke(_))
+}
+
 pub(super) struct Jobs {
     replies: Replies,
     results: Receiver<Reply>,
     dialogs: RefCell<Option<Dialogs>>,
     picking: Cell<bool>,
-    reads: RefCell<VecDeque<u64>>,
+    reads: RefCell<VecDeque<PendingRead>>,
     reader: RefCell<Option<SyncSender<u64>>>,
-    ordered: Cell<Option<std::time::Instant>>,
-    expired: Cell<bool>,
+    blocked: Cell<Option<u64>>,
     dictation: RefCell<Option<windows::Media::SpeechRecognition::SpeechRecognizer>>,
 }
 
@@ -150,7 +165,7 @@ impl Jobs {
     pub fn new() -> Result<Self> {
         let (sender, results) = sync_channel(2);
         let replies = Replies { sender, signal: Wake::new()? };
-        Ok(Self { replies, results, dialogs: RefCell::default(), picking: Cell::default(), reads: RefCell::default(), reader: RefCell::default(), ordered: Cell::default(), expired: Cell::default(), dictation: RefCell::default() })
+        Ok(Self { replies, results, dialogs: RefCell::default(), picking: Cell::default(), reads: RefCell::default(), reader: RefCell::default(), blocked: Cell::default(), dictation: RefCell::default() })
     }
 
     pub fn close(&self) {
@@ -167,9 +182,7 @@ impl Jobs {
         while let Ok(reply) = self.results.try_recv() {
             let event = match reply {
                 Reply::Deferred(token) => {
-                    if self.reads.borrow().front() == Some(&token) {
-                        self.ordered.set(None);
-                    }
+                    self.defer(token);
                     continue;
                 }
                 Reply::Event(event) => event,
@@ -181,23 +194,8 @@ impl Jobs {
                     }
                 }
                 Event::Picked { .. } => self.picking.set(false),
-                Event::Clipboard { token, .. } => {
-                    if self.reads.borrow_mut().pop_front() != Some(token) {
-                        continue;
-                    }
-                    let priority = self.ordered.take().is_some();
-                    if !self.expired.replace(false) {
-                        if priority {
-                            state.queue.borrow_mut().push_front(event);
-                        } else {
-                            state.send(event);
-                        }
-                    }
-                    while !self.reads.borrow().is_empty() && !self.start_read() {
-                        if let Some(token) = self.reads.borrow_mut().pop_front() {
-                            state.send(failed_read(token));
-                        }
-                    }
+                Event::Clipboard { token, content } => {
+                    self.complete(token, content);
                     continue;
                 }
                 _ => {}
@@ -208,21 +206,14 @@ impl Jobs {
 
     fn queue_read(&self, token: u64) -> bool {
         let mut reads = self.reads.borrow_mut();
-        if reads.len() >= 16 {
+        if self.blocked.get().is_some() || reads.len() >= 16 || reads.is_empty() && !self.start_read(token) {
             return false;
         }
-        reads.push_back(token);
-        let first = reads.len() == 1;
-        drop(reads);
-        if first && !self.start_read() {
-            self.reads.borrow_mut().pop_front();
-            return false;
-        }
+        reads.push_back(PendingRead { token, deadline: Instant::now() + Duration::from_secs(2), deferred: false, result: None });
         true
     }
 
-    fn start_read(&self) -> bool {
-        let Some(&token) = self.reads.borrow().front() else { return false };
+    fn start_read(&self, token: u64) -> bool {
         let mut slot = self.reader.borrow_mut();
         if slot.is_none() {
             *slot = reader(self.replies.clone(), |hwnd, token, replies| Snapshot::read(hwnd, || replies.post(Reply::Deferred(token)))).ok();
@@ -231,27 +222,75 @@ impl Jobs {
             *slot = None;
             return false;
         }
-        self.ordered.set(Some(std::time::Instant::now() + std::time::Duration::from_secs(2)));
         true
     }
 
-    pub fn deadline(&self) -> Option<std::time::Instant> {
-        self.ordered.get()
+    fn defer(&self, token: u64) {
+        if let Some(read) = self.reads.borrow_mut().front_mut().filter(|r| r.token == token && !r.deferred && Instant::now() < r.deadline) {
+            read.deferred = true;
+            read.deadline += Duration::from_secs(3);
+        }
+    }
+
+    fn complete(&self, token: u64, content: ClipboardContent) {
+        if self.blocked.get() == Some(token) {
+            self.blocked.set(None);
+        } else if let Some(read) = self.reads.borrow_mut().front_mut().filter(|r| r.token == token) {
+            read.result = Some(content);
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.reads.borrow().iter().map(|read| read.deadline).min()
+    }
+
+    fn poll_read(&self, queue: &mut VecDeque<Event>) -> Option<Event> {
+        let mut reads = self.reads.borrow_mut();
+        let first = reads.front()?;
+        let now = Instant::now();
+        let closing = queue.len() >= 512 || queue.iter().any(|e| matches!(e, Event::CloseRequested | Event::SessionEnding));
+        if (closing || first.deadline <= now) && first.result.is_none() {
+            self.blocked.set(Some(first.token));
+            for read in reads.drain(..).rev() {
+                queue.push_front(failed_read(read.token));
+            }
+            return queue.pop_front();
+        }
+        if first.result.is_some() {
+            let read = reads.pop_front()?;
+            while let Some(next) = reads.front() {
+                if next.deadline > now && self.start_read(next.token) {
+                    break;
+                }
+                queue.push_front(failed_read(reads.pop_front()?.token));
+            }
+            if read.deadline <= now {
+                return Some(failed_read(read.token));
+            }
+            return Some(Event::Clipboard { token: read.token, content: read.result? });
+        }
+        if let Some(index) = reads.iter().position(|read| read.deadline <= now) {
+            return Some(failed_read(reads.remove(index)?.token));
+        }
+        if first.deferred && reads.len() == 1 && !queue.front().is_some_and(send_key) {
+            return queue.pop_front();
+        }
+        let index = queue
+            .iter()
+            .position(|event| matches!(event, Event::Wake | Event::Timer | Event::Resized { .. } | Event::ScaleChanged(_) | Event::Visible(_) | Event::ThemeChanged { .. } | Event::Contrast(_) | Event::ReducedMotion(_) | Event::DeviceLost | Event::Clipboard { .. }));
+        queue.remove(index?)
     }
 
     pub fn next_event(&self, queue: &mut VecDeque<Event>) -> Option<Event> {
-        if let Some(deadline) = self.deadline() {
-            if deadline <= std::time::Instant::now() || queue.len() >= 512 || queue.iter().any(|e| matches!(e, Event::CloseRequested | Event::SessionEnding)) {
-                self.ordered.set(None);
-                self.expired.set(true);
-                return self.reads.borrow().front().copied().map(failed_read);
+        let mut event = if self.reads.borrow().is_empty() { queue.pop_front()? } else { self.poll_read(queue)? };
+        if let Event::Clipboard { content, .. } = &mut event {
+            let empty = content.png.is_none() && content.files.is_empty() && content.text.as_deref().is_none_or(str::is_empty);
+            if content.failed || empty && queue.iter().any(may_submit) {
+                content.failed = true;
+                queue.retain(|e| !may_submit(e));
             }
-            let index = queue.iter().position(|event| {
-                matches!(event, Event::Wake | Event::Timer | Event::Resized { .. } | Event::ScaleChanged(_) | Event::Visible(_) | Event::ThemeChanged { .. } | Event::Contrast(_) | Event::ReducedMotion(_) | Event::DeviceLost | Event::Clipboard { .. })
-            })?;
-            return queue.remove(index);
         }
-        queue.pop_front()
+        Some(event)
     }
 }
 
@@ -298,7 +337,7 @@ impl Shared {
 
     pub(crate) fn clipboard(&self, token: u64) {
         if !self.jobs.queue_read(token) {
-            self.send(failed_read(token));
+            self.queue.borrow_mut().push_front(failed_read(token));
         }
     }
 

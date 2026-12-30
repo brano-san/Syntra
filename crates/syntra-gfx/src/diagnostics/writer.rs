@@ -150,6 +150,13 @@ pub(super) fn run(folder: PathBuf, rx: Receiver<Work>) {
                 journal_event(&mut log, code, threshold > 0, id, elapsed, threshold, size);
                 continue;
             }
+            #[cfg(windows)]
+            Work::SessionEnding(done) => {
+                journal_event(&mut log, "app.shutdown", false, 0, 0, 0, 0);
+                log = None;
+                let _ = done.try_send(());
+                continue;
+            }
             Work::Quit => {
                 journal_event(&mut log, "app.shutdown", false, 0, 0, 0, 0);
                 if let Some((_, snapshot)) = incident {

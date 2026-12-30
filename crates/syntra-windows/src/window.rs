@@ -619,10 +619,17 @@ impl<A: Application> Host<A> {
     }
 
     unsafe fn end_session(&self) {
-        if self.ending.replace(true) || self.state.quit.get() {
+        if self.ending.replace(true) {
             return;
         }
         let until = Instant::now() + Duration::from_secs(2);
+        if !self.state.quit.get() {
+            self.save_session(until - Duration::from_millis(200));
+        }
+        syntra_gfx::diagnostics::session_ending(until);
+    }
+
+    unsafe fn save_session(&self, until: Instant) {
         self.state.send(Event::SessionEnding);
         let Ok(mut app) = self.app.try_borrow_mut() else {
             syntra_gfx::diagnostics::warn("session_ending_reentrant");

@@ -373,6 +373,9 @@ fn dispatches_input() {
 
 #[derive(Default)]
 struct ModalScene {
+    session_end: bool,
+    stalled: bool,
+    elapsed: Duration,
     armed: bool,
     modal_size: Option<(u32, u32)>,
     observed: bool,
@@ -401,11 +404,20 @@ unsafe extern "system" fn simulate_modal_loop(hwnd: HWND, _: u32, id: usize, _: 
     let observed = size.is_some() && host.app.borrow().modal_size == size;
     host.app.borrow_mut().observed = observed;
     SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
+    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+}
+
+unsafe extern "system" fn simulate_session_end(hwnd: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(Some(hwnd), id);
+    let host = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Host<ModalScene>);
     SendMessageW(hwnd, WM_QUERYENDSESSION, None, None);
     SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(0)), None);
     SendMessageW(hwnd, WM_CHAR, Some(WPARAM('Я' as usize)), None);
+    let start = Instant::now();
     SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(1)), None);
+    host.app.borrow_mut().elapsed = start.elapsed();
     host.app.borrow_mut().before_return = host.state.quit.get();
+    syntra_gfx::diagnostics::event("window.after", 0);
     let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
 }
 
@@ -416,6 +428,7 @@ impl Application for ModalScene {
     fn event(&mut self, event: Event, cx: &mut dyn WindowCx) {
         match event {
             Event::Text(text) => self.draft.push_str(&text),
+            Event::SessionEnding if self.stalled => {}
             Event::SessionEnding => {
                 let draft = self.draft.clone();
                 let (tx, rx) = sync_channel(1);
@@ -445,7 +458,7 @@ impl Application for ModalScene {
             // SAFETY: The one-shot callback runs on the thread that owns the test Host.
             unsafe {
                 let hwnd = FindWindowW(PCWSTR(wide(&format!("Syntra-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();
-                assert_ne!(SetTimer(Some(hwnd), 97, 60, Some(simulate_modal_loop)), 0);
+                assert_ne!(SetTimer(Some(hwnd), 97, 60, Some(if self.session_end { simulate_session_end } else { simulate_modal_loop })), 0);
             }
         } else {
             self.modal_size = Some((info.width as u32, info.height as u32));
@@ -459,14 +472,47 @@ impl Application for ModalScene {
         None
     }
     fn stop(&mut self) {
-        assert!(self.observed);
-        assert!(self.confirmed && self.before_return);
+        if self.stalled {
+            assert!(!self.before_return);
+            assert!((Duration::from_secs(1)..Duration::from_secs(3)).contains(&self.elapsed));
+        } else if self.session_end {
+            assert!(self.confirmed && self.before_return);
+        } else {
+            assert!(self.observed);
+        }
     }
 }
 
 #[test]
-fn nested_modal_loop_draws_final_size_and_session_end_pumps_until_ack() {
+fn nested_modal_loop_draws_final_size() {
     run(ModalScene::default(), WindowOptions { title: "Modal test".into(), width: 300., height: 100., min_width: 10., min_height: 10., placement: None, visible: false }).unwrap();
+}
+
+#[test]
+fn review_session_end_saves_draft_and_marks_clean_before_recorder_finish() {
+    use std::fs;
+    use syntra_gfx::diagnostics::Recorder;
+    const MODE: &str = "SYNTRA_TEST_END_SESSION";
+    let Ok(mode) = std::env::var(MODE) else {
+        for scenario in ["saved", "timeout"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", std::thread::current().name().unwrap()]).env(MODE, scenario).output().unwrap();
+            assert!(result.status.success(), "{scenario}: {result:?}");
+        }
+        return;
+    };
+    let folder = std::env::temp_dir().join(format!("syntra-end-session-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let recorder = Recorder::start(folder.clone()).unwrap();
+    run(ModalScene { session_end: true, stalled: mode == "timeout", ..Default::default() }, WindowOptions { title: "Session test".into(), width: 300., height: 100., min_width: 10., min_height: 10., placement: None, visible: false }).unwrap();
+    let path = fs::read_dir(&folder).unwrap().flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|s| s == "log")).unwrap();
+    let before = fs::read_to_string(&path).unwrap();
+    recorder.finish();
+    let after = fs::read_to_string(path).unwrap();
+    fs::remove_dir_all(folder).unwrap();
+    assert!(before.lines().last().unwrap().contains(" app.shutdown "), "{before}");
+    assert!(!before.contains("window.after"));
+    assert_eq!(before.contains("session_ending_timeout"), mode == "timeout");
+    assert_eq!(before, after);
 }
 
 #[test]

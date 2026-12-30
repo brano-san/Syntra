@@ -1,4 +1,44 @@
 use super::*;
+
+#[test]
+fn review_writer_can_open_between_background_read_steps() {
+    use std::{sync::mpsc::sync_channel, time::Duration};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let (ready, wait) = sync_channel(0);
+    let reader = std::thread::spawn(move || {
+        // SAFETY: The worker opens and closes the clipboard without reading or changing its contents.
+        unsafe {
+            let hwnd = CreateWindowExW(Default::default(), w!("STATIC"), None, WS_CHILD, 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap();
+            let guard = Open::read(hwnd).unwrap();
+            ready.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            drop(guard);
+            DestroyWindow(hwnd).unwrap();
+        }
+    });
+    wait.recv().unwrap();
+    let opened = Open::write(HWND::default()).is_some();
+    reader.join().unwrap();
+    assert!(opened);
+    let active = Claim::acquire(false).unwrap();
+    let start = Instant::now();
+    assert!(Claim::acquire(true).is_none());
+    assert!(start.elapsed() < Duration::from_secs(1));
+    drop(active);
+    let writer = Claim::acquire(true).unwrap();
+    assert!(Claim::acquire(false).is_none());
+    drop(writer);
+    assert!(Claim::acquire(false).is_some());
+}
+
+#[test]
+fn review_unreadable_advertised_data_is_not_an_empty_clipboard() {
+    assert!(!Snapshot::default().convert().failed);
+    assert!(Snapshot { offered: true, ..Default::default() }.convert().failed);
+    assert!(Snapshot { offered: true, image: vec![0; 20], ..Default::default() }.convert().failed);
+    assert!(!Snapshot { offered: true, text: utf16("ok\0"), ..Default::default() }.convert().failed);
+}
+
 #[test]
 fn png_to_dib_and_back_preserves_alpha_and_orientation() {
     let pixels = [1, 2, 3, 4, 50, 60, 70, 80, 10, 40, 90, 255, 255, 100, 10, 0];
