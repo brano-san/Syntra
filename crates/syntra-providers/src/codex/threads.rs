@@ -109,6 +109,7 @@ impl Stream {
     }
 
     pub(super) fn compacted(&mut self, turn: &str, out: &mut Outbox) {
+        self.usage.compacted();
         if self.last_boundary.as_ref().is_some_and(|id| id.as_str() == turn) {
             return;
         }

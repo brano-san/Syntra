@@ -2178,3 +2178,29 @@ fn requested_compaction_is_manual_even_inside_its_own_turn() {
     feed(&mut a, &mut o, compacted("v"));
     assert_eq!(boundary(&o), [false, true, true]);
 }
+
+#[test]
+fn counters_reset_by_compaction_are_charged_even_when_they_repeat_old_values() {
+    let usage = |id: &str, input: u64, last: u64| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":input,"outputTokens":input / 100},"last":{"inputTokens":last,"outputTokens":last / 100,"totalTokens":last + last / 100}}}});
+    let spent = |o: &Outbox| o.events.iter().filter_map(|e| if let AgentEvent::TurnUsage { usage, .. } = &e.event { Some((usage.input, usage.output, usage.partial)) } else { None }).collect::<Vec<_>>();
+    let compacted = |id: &str| item("main", id, true, json!({"type":"contextCompaction","id":"c"}));
+    for inside in [false, true] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, turn("main", "t1", "inProgress"));
+        feed(&mut a, &mut o, usage("t1", 10_000, 10_000));
+        feed(&mut a, &mut o, usage("t1", 30_000, 20_000));
+        feed(&mut a, &mut o, compacted("t1"));
+        feed(&mut a, &mut o, usage("t1", 30_000, 20_000));
+        if !inside {
+            feed(&mut a, &mut o, turn("main", "t1", "completed"));
+            assert_eq!(spent(&o), [(Some(30_000), Some(300), false)]);
+            o.events.clear();
+            feed(&mut a, &mut o, turn("main", "t2", "inProgress"));
+        }
+        let id = if inside { "t1" } else { "t2" };
+        feed(&mut a, &mut o, usage(id, 10_000, 10_000));
+        feed(&mut a, &mut o, usage(id, 15_000, 5_000));
+        feed(&mut a, &mut o, turn("main", id, "completed"));
+        assert_eq!(spent(&o), [if inside { (Some(45_000), Some(450), false) } else { (Some(15_000), Some(150), false) }]);
+    }
+}

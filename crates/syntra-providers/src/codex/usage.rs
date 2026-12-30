@@ -8,12 +8,20 @@ pub(super) struct Meter {
     totals: [Option<u64>; 6],
     counts: [Option<u64>; 6],
     partial: bool,
+    compacted: bool,
     recent: std::collections::VecDeque<[Option<u64>; 6]>,
 }
 
 impl Meter {
     pub fn begin(&mut self) {
         *self = Self { recent: std::mem::take(&mut self.recent), ..Self::default() };
+    }
+
+    pub fn compacted(&mut self) {
+        let last = self.recent.pop_back();
+        self.recent.clear();
+        self.recent.extend(last);
+        self.compacted = true;
     }
 
     pub fn remember(&mut self, usage: &Value) -> bool {
@@ -39,6 +47,12 @@ impl Meter {
         if !self.seen {
             self.counts = KEYS.map(|key| usage["last"][key].as_u64());
             self.seen = true;
+        } else if self.compacted && self.totals.iter().zip(totals).take(2).any(|(prior, current)| prior.zip(current).is_some_and(|(prior, current)| current < prior)) {
+            self.compacted = false;
+            for (index, key) in KEYS.iter().enumerate() {
+                self.counts[index] = self.counts[index].zip(usage["last"][key].as_u64()).and_then(|(count, last)| count.checked_add(last));
+                self.partial |= index < 2 && self.counts[index].is_none();
+            }
         } else {
             for (index, (prior, current)) in self.totals.iter().copied().zip(totals).enumerate() {
                 let Some(count) = self.counts[index] else { continue };
