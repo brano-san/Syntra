@@ -734,7 +734,7 @@ impl Engine {
                             self.sign_out(id);
                             self.stop(id, DisconnectReason::SignedOut, String::new())
                         }
-                        self.setup(scope.target.clone());
+                        self.setup_providers(scope.target.clone(), false);
                     }
                     if matches!(&update,Update::Attached{session,..} if !self.sessions.contains_key(session)&&!self.saved.contains_key(session)) {
                         return;

@@ -16,7 +16,7 @@ pub fn facts() -> TargetFacts {
     TargetFacts { os: env::consts::OS.into(), registration: None, distro, user, uid, home, helper_version: env!("CARGO_PKG_VERSION").into() }
 }
 
-fn trusted_directory(path: &Path, project: &Path) -> bool {
+fn trusted_directory(path: &Path, project: &Path, home: Option<&Path>) -> bool {
     if !path.is_absolute() {
         return false;
     }
@@ -26,7 +26,11 @@ fn trusted_directory(path: &Path, project: &Path) -> bool {
     }
     for ancestor in dir.ancestors().filter(|p| p.file_name().is_some_and(|part| part.eq_ignore_ascii_case("node_modules"))) {
         let Some(parent) = ancestor.parent().filter(|p| project.starts_with(p)) else { continue };
-        if !project.ancestors().take_while(|p| *p != parent).any(|p| p.join(".git").exists()) {
+        let repo = project.ancestors().find(|p| p.join(".git").exists());
+        if repo.is_some_and(|root| parent.starts_with(root)) {
+            return false;
+        }
+        if parent == project && !(dir == ancestor.join(".bin") && home.is_some_and(|p| p.canonicalize().is_ok_and(|p| p == project))) {
             return false;
         }
     }

@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn followup_check_button_refreshes_path_for_new_and_live_providers_without_retargeting_chats() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    e.effect(Effect::RefreshSetup { target: Target::Local });
+    let commands = log.host.lock().unwrap();
+    assert!(commands.iter().any(|cmd| matches!(cmd, HostCommand::Spawn { provider: ProviderKind::Codex, refresh_path: false, .. })));
+    assert!(commands.iter().any(|cmd| matches!(cmd, HostCommand::Spawn { provider: ProviderKind::Claude, refresh_path: true, .. })));
+    assert!(commands.iter().any(|cmd| matches!(cmd, HostCommand::RefreshPath { generation, .. } if *generation == e.hosts[&Target::Local].generation)));
+    assert_eq!(commands.iter().filter(|cmd| matches!(cmd, HostCommand::Spawn { provider: ProviderKind::Codex, .. })).count(), 1);
+    assert_eq!(e.sessions[&A].connection(), Some(connection));
+}
+
+#[test]
 fn setup_and_link_errors_never_show_launch_paths() {
     use syntra_host::proto::{HostError, HostErrorKind};
     for kind in [HostErrorKind::ForeignExecutable, HostErrorKind::NotFound, HostErrorKind::PermissionDenied] {

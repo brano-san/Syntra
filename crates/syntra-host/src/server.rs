@@ -165,13 +165,14 @@ fn dispatch(input: Receiver<ToHost>, version: u16, mut send: impl FnMut(FromHost
             }
         };
         if let Some(msg) = command {
+            let refresh_path = matches!(msg, Ok(ToHost::Probe { .. }));
             match msg {
-                Ok(ToHost::Spawn { process, launch }) => {
+                Ok(ToHost::Spawn { process, launch } | ToHost::Probe { process, launch }) => {
                     if running.len() >= 64 || running.contains_key(&process) {
                         let error = HostError::new(HostErrorKind::TooLarge, "process limit or duplicate id");
                         reply = Some(FromHost::SpawnFailed { process, error });
                     } else {
-                        match Running::start(process, launch, out.clone(), done.clone()) {
+                        match Running::start(process, launch, refresh_path, out.clone(), done.clone()) {
                             Ok(child) => {
                                 running.insert(process, child);
                             }

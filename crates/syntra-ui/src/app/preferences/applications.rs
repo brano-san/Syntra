@@ -127,7 +127,7 @@ impl App {
         self.maintenance.0.get(&(provider, target.clone())).is_some_and(|entry| matches!(entry.pending, Some((_, Stage::Install))))
     }
 
-    pub(super) fn npm_recovery(&self, provider: ProviderKind, target: &Target) -> Option<Item> {
+    pub(in crate::app) fn npm_recovery(&self, provider: ProviderKind, target: &Target) -> Option<Item> {
         if self.installing_provider(provider, target) {
             return None;
         }

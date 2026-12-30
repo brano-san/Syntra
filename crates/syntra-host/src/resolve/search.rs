@@ -3,28 +3,44 @@ use std::sync::{LazyLock, Mutex};
 
 #[derive(Default)]
 pub(super) struct SearchPaths {
-    path: Mutex<Option<String>>,
-    selected: Mutex<std::collections::HashMap<String, PathBuf>>,
+    path: Mutex<Option<CachedPath>>,
+    selected: Mutex<std::collections::HashMap<String, Selection>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CachedPath {
+    value: String,
+    fallback: bool,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct Selection {
+    launcher: PathBuf,
+    fallback: bool,
 }
 
 static PATHS: LazyLock<SearchPaths> = LazyLock::new(SearchPaths::default);
 
 impl SearchPaths {
-    fn get(&self, refresh: bool, read: impl FnOnce() -> Option<String>) -> (String, bool) {
+    fn get(&self, refresh: bool, read: impl FnOnce() -> Option<String>) -> (CachedPath, bool) {
         let mut path = self.path.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = path.as_ref() {
             if !refresh {
                 return (cached.clone(), false);
             }
+            let previous = cached.clone();
             drop(path);
-            let updated = read();
+            let updated = read().map(|value| CachedPath { value, fallback: false });
             let mut path = self.path.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(updated) = updated {
                 *path = Some(updated);
             }
-            return (path.clone().unwrap_or_default(), true);
+            return (path.clone().unwrap_or(previous), true);
         }
-        let initial = read().unwrap_or_else(|| env::var("PATH").unwrap_or_else(|_| if cfg!(windows) { String::new() } else { "/usr/bin:/bin".into() }));
+        let value = read();
+        let fallback = value.is_none();
+        let value = value.unwrap_or_else(|| env::var("PATH").unwrap_or_else(|_| if cfg!(windows) { String::new() } else { "/usr/bin:/bin".into() }));
+        let initial = CachedPath { value, fallback };
         *path = Some(initial.clone());
         (initial, true)
     }
@@ -65,15 +81,16 @@ pub(super) fn prepare_with(launch: &mut Launch, cache: &SearchPaths, refresh: bo
     #[cfg(unix)]
     let default_search = override_path.is_none();
     let (mut path, mut fresh) = match override_path {
-        Some((_, value)) => (value.clone().unwrap_or_default(), true),
+        Some((_, value)) => (CachedPath { value: value.clone().unwrap_or_default(), fallback: false }, true),
         #[cfg(windows)]
-        None if provider.is_none() => (env::var("PATH").unwrap_or_default(), true),
+        None if provider.is_none() => (CachedPath { value: env::var("PATH").unwrap_or_default(), fallback: false }, true),
         None => cache.get(refresh && provider.is_some(), &read),
     };
     let project = provider.map(|_| cwd.canonicalize()).transpose()?;
-    let selected = default_provider.and_then(|name| cache.selected.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned());
+    let previous = default_provider.and_then(|name| cache.selected.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned());
+    let selected = previous.as_ref().filter(|s| !refresh || !s.fallback && s.launcher.is_file()).map(|s| s.launcher.as_path());
     loop {
-        let mut dirs: Vec<_> = if path.is_empty() { Vec::new() } else { env::split_paths(&path).collect() };
+        let mut dirs: Vec<_> = if path.value.is_empty() { Vec::new() } else { env::split_paths(&path.value).collect() };
         #[cfg(unix)]
         if let Some(home) = profile.as_deref().filter(|_| default_search) {
             let local = home.join(".local/bin");
@@ -85,7 +102,7 @@ pub(super) fn prepare_with(launch: &mut Launch, cache: &SearchPaths, refresh: bo
             }
         }
         if let Some(project) = &project {
-            dirs.retain(|p| trusted_directory(p, project));
+            dirs.retain(|p| trusted_directory(p, project, profile.as_deref()));
         }
         if project.is_some() || !launch.env.iter().any(|(k, _)| is_path(k)) {
             let filtered = env::join_paths(&dirs).ok().and_then(|v| v.into_string().ok()).ok_or_else(|| HostError::new(HostErrorKind::Unsupported, "invalid search path"))?;
@@ -100,25 +117,20 @@ pub(super) fn prepare_with(launch: &mut Launch, cache: &SearchPaths, refresh: bo
         let result = match &launch.program {
             Program::Path(p) => check(&cwd.join(p), &dirs, &cwd, 0).map(|file| (file, cwd.join(p))),
             #[cfg(windows)]
-            Program::Named(name) if matches!(name.as_str(), "qwen" | "kimi") => npm_cli(name, &dirs, &cwd, &mut launch.args, selected.as_deref()),
+            Program::Named(name) if matches!(name.as_str(), "qwen" | "kimi") => npm_cli(name, &dirs, &cwd, &mut launch.args, selected),
             Program::Named(name) => {
                 let project = project.as_deref().filter(|_| default_provider.is_some());
-                named(
-                    name,
-                    &dirs,
-                    &cwd,
-                    project,
-                    selected.as_deref(),
-                    #[cfg(windows)]
-                    profile.as_deref(),
-                )
+                named(name, &dirs, &cwd, project, selected, profile.as_deref())
             }
         };
         match result {
             Ok((file, launcher)) => {
                 if let Some(name) = default_provider {
-                    let mut selected = cache.selected.lock().unwrap_or_else(|e| e.into_inner());
-                    if *selected.entry(name.into()).or_insert_with(|| launcher.clone()) != launcher {
+                    let mut choices = cache.selected.lock().unwrap_or_else(|e| e.into_inner());
+                    let current = choices.get(name);
+                    if selected.is_none() && current == previous.as_ref() {
+                        choices.insert(name.into(), Selection { launcher, fallback: path.fallback });
+                    } else if current.is_none_or(|s| s.launcher != launcher) {
                         return Err(HostError::new(HostErrorKind::NotFound, "CLI selection changed"));
                     }
                 }
@@ -132,8 +144,8 @@ pub(super) fn prepare_with(launch: &mut Launch, cache: &SearchPaths, refresh: bo
     }
 }
 
-fn named(name: &str, dirs: &[PathBuf], cwd: &Path, project: Option<&Path>, selected: Option<&Path>, #[cfg(windows)] profile: Option<&Path>) -> Result<(PathBuf, PathBuf), HostError> {
-    let trusted = |file: &Path| file.parent().zip(project).is_some_and(|(dir, project)| trusted_directory(dir, project));
+fn named(name: &str, dirs: &[PathBuf], cwd: &Path, project: Option<&Path>, selected: Option<&Path>, profile: Option<&Path>) -> Result<(PathBuf, PathBuf), HostError> {
+    let trusted = |file: &Path| file.parent().zip(project).is_some_and(|(dir, project)| trusted_directory(dir, project, profile));
     if let Some(launcher) = selected {
         if trusted(launcher) && launcher.is_file() {
             return check(launcher, dirs, cwd, 0).map(|file| (file, launcher.to_owned()));

@@ -194,6 +194,9 @@ impl Session {
                 self.message(msg.for_version(transport.version.load(Ordering::Acquire)))?;
             } else if Some(index) == command {
                 match op.recv(&commands) {
+                    Ok(Action::Frame(ToHost::Probe { process, launch })) if transport.version.load(Ordering::Acquire) < 9 => {
+                        self.action(Action::Frame(ToHost::Spawn { process, launch }));
+                    }
                     Ok(Action::Frame(ToHost::Request { id, ref request })) if transport.version.load(Ordering::Acquire) < 9 && request.requires_npm_protection() => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) })?;
                     }
@@ -242,7 +245,7 @@ impl Session {
             }
             Action::Frame(frame) => {
                 if let ToHost::Kill { process, .. } = frame {
-                    if let Some(index) = self.pending.iter().position(|msg| matches!(msg, ToHost::Spawn { process: id, .. } if *id == process)) {
+                    if let Some(index) = self.pending.iter().position(|msg| msg.spawning() == Some(process)) {
                         self.pending.remove(index);
                         self.shared.lock().spawning.remove(&process);
                         self.shared.emit(HostEvent::SpawnFailed { process, error: HostError::cancelled() });

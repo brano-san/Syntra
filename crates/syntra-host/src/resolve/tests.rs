@@ -13,7 +13,7 @@ fn review_provider_in_subfolder_rejects_ancestor_node_modules() {
         fs::create_dir_all(dir).unwrap();
     }
     let cwd = project.canonicalize().unwrap();
-    let trusted = [&modules, &nested].map(|dir| trusted_directory(dir, &cwd));
+    let trusted = [&modules, &nested].map(|dir| trusted_directory(dir, &cwd, None));
     fs::remove_dir_all(repo).unwrap();
     assert_eq!(trusted, [false, false]);
 }

@@ -7,6 +7,13 @@ const PROBE: Duration = Duration::from_secs(20);
 const CONNECT: Duration = Duration::from_secs(25);
 const IDLE: Duration = Duration::from_secs(600);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    Normal,
+    Prepare,
+    Check,
+}
+
 pub(super) struct Host {
     pub generation: ConnectionId,
     pub ready: bool,
@@ -18,6 +25,7 @@ pub(super) struct Process {
     pub adapter: Box<dyn Adapter>,
     pub members: HashSet<SessionId>,
     pub launched: bool,
+    refresh_path: bool,
     pub executable: Option<String>,
     pub setup: ProviderSetup,
     pub signed_out: bool,
@@ -185,13 +193,32 @@ impl Engine {
             return;
         }
         if !scope.provider.is_acp() && self.processes.values().any(|p| p.scope == scope && p.can_refresh()) {
+            self.refresh_cli_path(&scope);
             self.read_usage(scope, true);
         } else if !self.processes.values().any(|p| p.scope == scope && (!p.initialized || p.probe_until.is_some())) {
-            self.start(scope, None);
+            self.start_process(scope, None, StartMode::Check);
+        } else {
+            self.refresh_cli_path(&scope);
+        }
+    }
+
+    fn refresh_cli_path(&mut self, scope: &QuotaScope) {
+        let Some(p) = self.processes.values_mut().find(|p| p.scope == *scope && p.catalog_owner) else { return };
+        if !p.launched {
+            p.refresh_path = true;
+            return;
+        }
+        let Some(host) = self.hosts.get(&scope.target).filter(|h| h.ready) else { return };
+        if let Err(e) = self.ports.host.send(HostCommand::RefreshPath { generation: host.generation, launch: p.adapter.launch() }) {
+            self.failure(None, e);
         }
     }
 
     pub(super) fn setup(&mut self, target: Target) {
+        self.setup_providers(target, true);
+    }
+
+    pub(super) fn setup_providers(&mut self, target: Target, refresh_path: bool) {
         syntra_gfx::diagnostics::event(if target.is_local() { "provider.check" } else { "wsl.provider_check" }, 0);
         for provider in ProviderKind::ALL {
             if !self.settings.enabled(provider) {
@@ -202,6 +229,9 @@ impl Engine {
             if let Some(p) = process {
                 let signed_out = p.signed_out;
                 let setup = p.setup_status();
+                if refresh_path {
+                    self.refresh_cli_path(&scope);
+                }
                 self.emit(Update::Setup { login: scope.login, provider, target: target.clone(), setup });
                 if provider == ProviderKind::Codex {
                     if let Some(conn) = self.processes.iter().find_map(|(id, p)| (p.scope == scope).then_some(*id)) {
@@ -210,7 +240,7 @@ impl Engine {
                 }
                 self.read_usage(scope, signed_out);
             } else {
-                self.start(scope, None);
+                self.start_process(scope, None, if refresh_path { StartMode::Check } else { StartMode::Normal });
             }
         }
     }
@@ -245,7 +275,7 @@ impl Engine {
             }
             return;
         }
-        self.start_process(scope, None, true);
+        self.start_process(scope, None, StartMode::Prepare);
     }
 
     pub(super) fn release_prepared_codex(&mut self, target: &Target) {
@@ -268,10 +298,11 @@ impl Engine {
     }
 
     pub(super) fn start(&mut self, scope: QuotaScope, session: Option<SessionId>) {
-        self.start_process(scope, session, false);
+        self.start_process(scope, session, StartMode::Normal);
     }
 
-    fn start_process(&mut self, scope: QuotaScope, session: Option<SessionId>, prepare: bool) {
+    fn start_process(&mut self, scope: QuotaScope, session: Option<SessionId>, mode: StartMode) {
+        let prepare = mode == StartMode::Prepare;
         if self.closing.is_some() || !self.settings.enabled(scope.provider) {
             return;
         }
@@ -317,6 +348,7 @@ impl Engine {
                     adapter,
                     members: HashSet::new(),
                     launched: false,
+                    refresh_path: mode == StartMode::Check,
                     executable: None,
                     setup: ProviderSetup::Checking,
                     signed_out: false,
@@ -436,7 +468,7 @@ impl Engine {
                 launch.args.push("--no-session-persistence".into());
             }
         }
-        if let Err(e) = self.ports.host.send(HostCommand::Spawn { generation, connection: conn, provider: p.scope.provider, launch }) {
+        if let Err(e) = self.ports.host.send(HostCommand::Spawn { generation, connection: conn, provider: p.scope.provider, launch, refresh_path: p.refresh_path }) {
             self.stop(conn, DisconnectReason::ProcessExited, e.context(phrase!("Could not start the provider CLI.", "Не удалось запустить CLI провайдера.")).to_string());
         }
     }

@@ -182,11 +182,14 @@ impl App {
         }
         let Some(npm) = provider.install_command() else { return };
         let copy = |text: &str| Item::new(text, Action::CopyCommand(text.into())).value(l.t(L::Copy)).decor(Decor::Command);
+        let repair = self.npm_recovery(provider, target);
+        let recovering = repair.is_some();
+        rows.extend(repair);
         if let Some(tools) = tools {
             let winget = tools.winget && windows;
             if !tools.npm {
                 rows.push(Item::new(if l.0 { "В этой среде не найден npm с Node.js." } else { "npm with Node.js was not found in this environment." }, Action::Disabled).decor(Decor::Footnote));
-            } else if winget {
+            } else if winget && !recovering {
                 rows.push(Item::new(if l.0 { "Выберите один способ установки." } else { "Choose one installation method." }, Action::Disabled).decor(Decor::Footnote));
             }
             if winget {
@@ -194,12 +197,14 @@ impl App {
                     rows.push(copy(command));
                 }
             }
-            if tools.npm {
+            if tools.npm && !recovering {
                 rows.push(copy(npm));
             }
             if winget || tools.npm {
                 return;
             }
+        } else if recovering {
+            return;
         }
         let url = match provider {
             ProviderKind::Claude => "https://code.claude.com/docs/en/setup",
@@ -281,6 +286,9 @@ impl App {
         }
         let mut settings = row(L::Settings, Action::Open(Panel::Settings));
         if let Some(ProviderSetup::Missing { tools, .. } | ProviderSetup::Foreign { tools, .. }) = setup {
+            if let Some(repair) = self.npm_recovery(provider, target) {
+                rows.push(Item::new(repair.detail, Action::Disabled).decor(Decor::Footnote));
+            }
             self.install_rows(&mut rows, provider, target, *tools);
             if let Some(r) = &review {
                 if let Some(other) = self.ready_alternative(provider, target) {

@@ -53,6 +53,16 @@ pub enum ToHost {
     Cancel { id: RequestId },
     Ping { nonce: u64 },
     Goodbye { grace_ms: u32 },
+    Probe { process: ProcessId, launch: Launch },
+}
+
+impl ToHost {
+    pub(crate) fn spawning(&self) -> Option<ProcessId> {
+        match self {
+            Self::Spawn { process, .. } | Self::Probe { process, .. } => Some(*process),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

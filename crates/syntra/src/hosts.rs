@@ -222,14 +222,15 @@ impl Hosts {
         Ok(())
     }
 
-    fn launch(&self, generation: ConnectionId, connection: ConnectionId, provider: ProviderKind, plan: LaunchPlan) -> Result<()> {
+    fn launch(&self, generation: ConnectionId, connection: ConnectionId, provider: ProviderKind, plan: LaunchPlan, refresh_path: bool) -> Result<()> {
         let mut links = held(&self.0.links);
         let link = links.get_mut(&generation).ok_or(Error::Closed)?;
         let handle = link.handle.as_ref().ok_or(Error::Closed)?;
         let process = ProcessId(self.0.next.fetch_add(1, Ordering::Relaxed));
         let cwd = if plan.cwd.is_empty() { link.home.clone() } else { plan.cwd };
         let launch = Launch { program: Program::Named(plan.program), args: plan.args, cwd, env: plan.env };
-        if !handle.send(ToHost::Spawn { process, launch }) {
+        let frame = if refresh_path { ToHost::Probe { process, launch } } else { ToHost::Spawn { process, launch } };
+        if !handle.send(frame) {
             return Err(Error::Busy);
         }
         link.processes.insert(connection, (process, provider));
@@ -326,7 +327,16 @@ impl HostPort for Hosts {
     fn send(&mut self, command: HostCommand) -> Result<()> {
         match command {
             HostCommand::Connect { target, generation } => self.connect(target, generation),
-            HostCommand::Spawn { generation, connection, provider, launch } => self.launch(generation, connection, provider, launch),
+            HostCommand::Spawn { generation, connection, provider, launch, refresh_path } => self.launch(generation, connection, provider, launch, refresh_path),
+            HostCommand::RefreshPath { generation, launch } => {
+                let links = held(&self.0.links);
+                let link = links.get(&generation).filter(|link| link.active).ok_or(Error::Closed)?;
+                let handle = link.handle.as_ref().ok_or(Error::Closed)?;
+                let launch = Launch { program: Program::Named(launch.program), args: Vec::new(), cwd: link.home.clone(), env: launch.env };
+                let id = handle.request(Request::Resolve { launch });
+                drop(link.requests.expect(id));
+                Ok(())
+            }
             HostCommand::Write { connection, bytes, urgent, tag } => {
                 let tag = Some(wire_tag(tag));
                 self.with_process(connection, |handle, process| handle.write_line(process, bytes, urgent, tag)).filter(|sent| *sent).map(|_| ()).ok_or(Error::Busy)

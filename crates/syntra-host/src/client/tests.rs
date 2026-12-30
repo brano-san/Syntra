@@ -94,6 +94,34 @@ fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspecti
 }
 
 #[test]
+fn followup_explicit_probe_is_downgraded_for_older_helpers() {
+    for version in [8, 9] {
+        let (tx, commands) = bounded(4);
+        let (responses, rx) = bounded(4);
+        let (events, seen) = bounded(4);
+        let transport = Transport::channels(tx, rx);
+        transport.version.store(version, Ordering::Release);
+        let host = connect(
+            transport,
+            Box::new(move |e| {
+                let _ = events.send(e);
+            }),
+            |_| Ok(()),
+        )
+        .unwrap();
+        responses.send(FromHost::Welcome { facts: crate::server::facts() }).unwrap();
+        let wait = Duration::from_secs(2);
+        assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Ready(_))));
+        let launch = Launch { program: Program::Named("claude".into()), cwd: "/repo".into(), args: vec![], env: vec![] };
+        let process = ProcessId(12);
+        let probe = ToHost::Probe { process, launch: launch.clone() };
+        assert!(host.send(probe.clone()));
+        assert!(!host.send(probe.clone()));
+        assert_eq!(commands.recv_timeout(wait).unwrap(), if version < 9 { ToHost::Spawn { process, launch } } else { probe });
+    }
+}
+
+#[test]
 fn older_helpers_can_check_npm_but_never_offer_or_start_an_unprotected_install() {
     use syntra_core::event::ProviderKind;
     use syntra_core::maintenance::{Issue, Method, Report, Ticket};

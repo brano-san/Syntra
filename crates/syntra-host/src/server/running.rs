@@ -55,13 +55,13 @@ impl Shared {
 pub(super) struct Running(Arc<Shared>);
 
 impl Running {
-    pub fn start(process: ProcessId, launch: Launch, out: Outbox, done: Sender<(ProcessId, Cleanup)>) -> io::Result<Self> {
+    pub fn start(process: ProcessId, launch: Launch, refresh_path: bool, out: Outbox, done: Sender<(ProcessId, Cleanup)>) -> io::Result<Self> {
         let (wake, rx) = bounded(1);
         let (stop, kill) = bounded(1);
         let shared = Arc::new(Shared { stdout: Window::new(STDOUT_WINDOW), stderr: Window::new(STDERR_WINDOW), input: Mutex::default(), wake, stop });
         let worker = shared.clone();
         thread::Builder::new().name("host-process".into()).spawn(move || {
-            let cleanup = match supervise(process, launch, &out, worker, rx, kill) {
+            let cleanup = match supervise(process, launch, refresh_path, &out, worker, rx, kill) {
                 Ok(cleanup) => cleanup,
                 Err(error) => {
                     let _ = out.notify(FromHost::SpawnFailed { process, error });
@@ -165,8 +165,8 @@ fn read_pipe(mut stream: impl Read, process: ProcessId, pipe: Pipe, window: &Win
     }
 }
 
-fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<Shared>, wake: Receiver<()>, kill: Receiver<()>) -> Result<Cleanup, HostError> {
-    let executable = resolve::prepare(&mut launch).map_err(|mut error| {
+fn supervise(process: ProcessId, mut launch: Launch, refresh_path: bool, out: &Outbox, shared: Arc<Shared>, wake: Receiver<()>, kill: Receiver<()>) -> Result<Cleanup, HostError> {
+    let executable = resolve::prepare_default(&mut launch, refresh_path).map_err(|mut error| {
         if out.version >= 9 && matches!(&launch.program, Program::Named(name) if matches!(name.as_str(), "claude" | "codex" | "claude.exe" | "codex.exe")) {
             error.kind = match error.kind {
                 HostErrorKind::NotFound if matches!(error.message.as_str(), "codex not found on PATH" | "claude not found on PATH") => HostErrorKind::CliMissing(resolve::install_tools(&launch)),

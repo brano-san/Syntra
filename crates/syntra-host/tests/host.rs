@@ -433,6 +433,35 @@ fn atomic_files_cancellation_and_unicode() {
     shutdown(&host, &rx);
 }
 
+#[cfg(windows)]
+#[test]
+fn followup_probe_finds_a_moved_cli_in_the_same_host() {
+    let temp = Temp::new("probe");
+    let first = temp.0.join("first");
+    let second = temp.0.join("second");
+    for dir in [&first, &second] {
+        fs::create_dir(dir).unwrap();
+        fs::copy(child_path(), dir.join("codex.exe")).unwrap();
+    }
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_syntra-hostd")).arg("serve").env("PATH", std::env::join_paths([&first, &second]).unwrap()).env("USERPROFILE", &temp.0).env_remove("SYNTRA_PATH_ONLY").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut writer = helper.stdin.take().unwrap();
+    let mut reader = helper.stdout.take().unwrap();
+    frame::handshake_client(&mut reader, &mut writer).unwrap();
+    let mut recv = || frame::read_frame::<FromHost>(&mut reader, &mut Vec::new()).unwrap();
+    let mut send = |msg: ToHost| frame::write_frame(&mut writer, &msg, &mut Vec::new()).unwrap();
+    assert!(matches!(recv(), FromHost::Welcome { .. }));
+    let launch = Launch { program: Program::Named("codex.exe".into()), cwd: temp.0.to_str().unwrap().into(), args: vec!["--version".into()], env: vec![] };
+    send(ToHost::Request { id: RequestId(1), request: Request::Resolve { launch: launch.clone() } });
+    assert!(matches!(recv(), FromHost::Reply { result: Ok(Reply::Resolved { executable, .. }), .. } if std::path::Path::new(&executable) == first.join("codex.exe")));
+    fs::remove_file(first.join("codex.exe")).unwrap();
+    send(ToHost::Probe { process: ProcessId(2), launch });
+    assert!(matches!(recv(), FromHost::Spawned { executable, .. } if std::path::Path::new(&executable) == second.join("codex.exe")));
+    while !matches!(recv(), FromHost::Exited { .. }) {}
+    send(ToHost::Goodbye { grace_ms: 100 });
+    assert!(matches!(recv(), FromHost::Drained { .. }));
+    assert!(helper.wait().unwrap().success());
+}
+
 #[test]
 fn providers_ignore_project_paths_and_empty_search_entries() {
     let temp = Temp::new("trusted");

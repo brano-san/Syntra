@@ -352,6 +352,7 @@ impl App {
                     Some(ProviderSetup::Missing { tools, .. } | ProviderSetup::Foreign { tools, .. }) if open => {
                         self.install_rows(&mut more, provider, target, *tools);
                     }
+                    _ if open => more.extend(self.npm_recovery(provider, target)),
                     _ => {}
                 }
             }

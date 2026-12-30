@@ -186,7 +186,7 @@ impl Engine {
         }
         call.input = json!({"type":"user","message":{"role":"user","content":prompt},"session_id":"","parent_tool_use_id":null}).to_string();
         self.sides.insert(connection, call);
-        if self.ports.host.send(HostCommand::Spawn { generation, connection, provider: process.scope.provider, launch }).is_err() {
+        if self.ports.host.send(HostCommand::Spawn { generation, connection, provider: process.scope.provider, launch, refresh_path: false }).is_err() {
             self.finish_side(connection, true)
         }
     }

@@ -157,7 +157,7 @@ impl HostHandle {
             return false;
         }
         let request = if let ToHost::Request { id, .. } = &msg { Some(*id) } else { None };
-        let spawn = if let ToHost::Spawn { process, .. } = &msg { Some(*process) } else { None };
+        let spawn = msg.spawning();
         if request.is_some_and(|id| state.requests.contains(&id) || state.requests.len() >= 64) || spawn.is_some_and(|id| state.spawning.contains(&id) || state.inputs.contains_key(&id) || state.spawning.len() >= 64) {
             return false;
         }

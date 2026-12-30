@@ -217,6 +217,34 @@ fn missing_cli_offers_installation_environments_and_a_deliberate_switch() {
 }
 
 #[test]
+fn followup_missing_cli_and_environment_offer_the_saved_repair_only_for_its_target() {
+    use syntra_core::maintenance::{InstallTools, NpmRepair};
+    let provider = ProviderKind::Claude;
+    let (mut a, id) = fresh(provider, &Target::Local);
+    let tools = Some(InstallTools { npm: true, winget: true });
+    a.settings.npm_repairs.push(NpmRepair { provider, target: Target::Local, version: "2.1.0".into(), prefix: "CLI Tools".into() });
+    a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into(), tools } });
+    inspect(&mut a, id, L::CliMissing);
+    let repair = "npm install -g @anthropic-ai/claude-code@2.1.0 --prefix 'CLI Tools'";
+    let has_repair = |rows: &[Item]| rows.iter().any(|r| r.action == Action::CopyCommand(repair.into()));
+    let dialog = has_repair(&a.popup.as_ref().unwrap().entries);
+    a.run(action(&a, Step::Environments), Rect::default(), &mut Window::default());
+    frame(&mut a, 1280.);
+    let environments = has_repair(&a.popup.as_ref().unwrap().entries);
+    assert_eq!((dialog, environments), (true, true));
+    for detected in [tools, None, Some(InstallTools::default())] {
+        let mut rows = vec![];
+        a.install_rows(&mut rows, provider, &Target::Local, detected);
+        assert!(has_repair(&rows));
+        assert!(!rows.iter().any(|r| r.action == Action::CopyCommand(provider.install_command().unwrap().into())));
+    }
+    let mut rows = vec![];
+    a.install_rows(&mut rows, provider, &Target::wsl("guid", "Ubuntu", "dev"), tools);
+    assert!(!has_repair(&rows));
+    assert!(rows.iter().any(|r| r.action == Action::CopyCommand(provider.install_command().unwrap().into())));
+}
+
+#[test]
 fn setup_does_not_offer_a_stale_or_other_environment_provider() {
     let (mut a, id) = fresh(ProviderKind::Claude, &Target::Local);
     a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::Missing { searched: "PATH".into(), tools: None });
