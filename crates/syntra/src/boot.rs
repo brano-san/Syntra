@@ -107,11 +107,20 @@ pub fn prepare_data_folder(folder: &Path) -> std::io::Result<()> {
     }
     builder.recursive(true).create(folder)?;
     #[cfg(unix)]
-    if std::env::var_os(DATA_VARIABLE).is_none_or(|value| value.is_empty()) && data_folder().as_deref() == Some(folder) && folder.symlink_metadata()?.is_dir() {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = folder.metadata()?.permissions();
-        if permissions.mode() & 0o077 != 0 {
-            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(permissions.mode() & 0o700))?;
+    if std::env::var_os(DATA_VARIABLE).is_none_or(|value| value.is_empty()) && data_folder().as_deref() == Some(folder) {
+        restrict_profile(folder, |path, mode| std::fs::set_permissions(path, mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_profile(folder: &Path, set: impl FnOnce(&Path, std::fs::Permissions) -> std::io::Result<()>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = folder.symlink_metadata()?;
+    let mode = metadata.permissions().mode();
+    if metadata.is_dir() && mode & 0o077 != 0 {
+        if let Err(error) = set(folder, std::fs::Permissions::from_mode(mode & 0o700)) {
+            eprintln!("Syntra: could not restrict profile permissions: {error}");
         }
     }
     Ok(())
@@ -145,6 +154,9 @@ fn catalog_notice(stored: &syntra_store::Snapshot) -> Option<String> {
             stored.unreadable_sessions.len(),
             phrase!("The original records are still in the database. Check your backup.", "Исходные записи остались в базе. Проверьте резервную копию.")
         ));
+    }
+    if stored.unreadable_entries > 0 {
+        notices.push(format!("{} {}. {}", phrase!("Unreadable catalog entries", "Нечитаемых записей каталога"), stored.unreadable_entries, phrase!("Syntra kept the originals in the database.", "Исходные записи сохранены в базе.")));
     }
     if stored.recovered_settings {
         notices.push(phrase!("Some settings could not be read. Syntra will save the original data in syntra.db.settings.N before replacing it.", "Часть настроек не удалось прочитать. Перед заменой Syntra сохранит исходные данные в файле syntra.db.settings.N.").into());
@@ -211,6 +223,7 @@ fn assemble(catalog: Catalog, outlets: &Outlets) -> Result<(Runtime, Hosts, impl
     let Catalog { folder, store, notice, mut startup } = catalog;
     let shelf = Shelf::new(&store);
     startup.russian_system = outlets.russian_system;
+    let remind_if_damaged = notice.is_none() && startup.snapshot.sessions.is_empty();
     let projects = startup.snapshot.projects.clone();
     let targets = startup.snapshot.targets.clone();
     let attachments = std::path::absolute(folder.join("attachments"))?;
@@ -228,7 +241,15 @@ fn assemble(catalog: Catalog, outlets: &Outlets) -> Result<(Runtime, Hosts, impl
     let publish = runtime.publisher();
     let discover = move || {
         match syntra_store::backups(&folder.join("syntra.db")) {
-            Ok(copies) => publish(Update::HistoryBackups(copies)),
+            Ok(copies) => {
+                if remind_if_damaged {
+                    if let Some(copy) = copies.iter().find(|copy| copy.damaged) {
+                        let message = syntra_store::Error::Damaged(PathBuf::from(&copy.path)).to_string();
+                        publish(Update::Failure { session: None, message });
+                    }
+                }
+                publish(Update::HistoryBackups(copies));
+            }
             Err(error) => publish(Update::Failure { session: None, message: format!("{} {error}", phrase!("Could not list history backups.", "Не удалось получить список резервных копий истории.")) }),
         }
         for project in projects.iter().filter(|project| project.has_icon) {

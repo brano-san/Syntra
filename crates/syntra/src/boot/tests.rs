@@ -6,6 +6,10 @@ use super::*;
 fn catalog_reports_record_recovery_once() {
     let mut snapshot = syntra_store::Snapshot::default();
     assert!(catalog_notice(&snapshot).is_none());
+    snapshot.unreadable_entries = 5;
+    let message = catalog_notice(&snapshot).unwrap();
+    assert!(syntra_core::phrase::pick(&message, false).contains("5."));
+    assert!(syntra_core::phrase::pick(&message, true).contains("5."));
     snapshot.unreadable_sessions = vec![SessionId(1), SessionId(2)];
     let message = catalog_notice(&snapshot).unwrap();
     assert!(syntra_core::phrase::pick(&message, false).contains("2."));
@@ -13,6 +17,27 @@ fn catalog_reports_record_recovery_once() {
     snapshot.recovered_settings = true;
     let message = catalog_notice(&snapshot).unwrap();
     assert!(message.contains("syntra.db.settings.N"));
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_default_profile_tolerates_denied_chmod_and_restricts_owned_folders() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = std::env::temp_dir().join(format!("syntra-mode-{}", SessionId::fresh().0));
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut attempted = false;
+    restrict_profile(&folder, |_, mode| {
+        attempted = true;
+        assert_eq!(mode.mode(), 0o700);
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    })
+    .unwrap();
+    assert!(attempted);
+    assert_eq!(folder.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+    restrict_profile(&folder, |path, mode| std::fs::set_permissions(path, mode)).unwrap();
+    assert_eq!(folder.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    std::fs::remove_dir(&folder).unwrap();
 }
 
 #[cfg(unix)]

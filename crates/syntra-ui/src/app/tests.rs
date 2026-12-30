@@ -1061,7 +1061,8 @@ fn history_backups_are_listed_and_revealed_from_diagnostics() {
         let mut a = scene(1);
         a.settings.language = language;
         a.utc_offset_ms = 0;
-        let copies = (0..3).map(|number| syntra_core::records::HistoryBackup { path: format!("/data/syntra.db.backup.{number}"), number, size: 2 << 20, modified_ms: 1704110400000 }).collect();
+        let mut copies: Vec<_> = (0..3).map(|number| syntra_core::records::HistoryBackup { path: format!("/data/syntra.db.backup.{number}"), number, damaged: false, size: 2 << 20, modified_ms: 1704110400000 }).collect();
+        copies.push(syntra_core::records::HistoryBackup { path: "/data/syntra.db.damaged.2".into(), damaged: true, ..copies[2].clone() });
         a.update(Update::HistoryBackups(copies));
         a.drain();
         a.show(Panel::Settings, Rect::default());
@@ -1070,11 +1071,14 @@ fn history_backups_are_listed_and_revealed_from_diagnostics() {
             frame(&mut a, width);
             let rows = &a.popup.as_ref().unwrap().entries;
             let backups: Vec<_> = rows.iter().filter(|row| matches!(row.action, Action::Setting(Setting::RevealBackup(_)))).collect();
-            assert_eq!(backups.len(), 3);
+            assert_eq!(backups.len(), 4);
+            assert!(backups[3].detail.contains(if language == Language::English { "Damaged database" } else { "Повреждённая база" }));
             assert!(backups.iter().all(|row| row.detail.contains(date) && row.detail.contains(size)));
         }
         a.setting(Setting::RevealBackup(2));
         assert!(a.take_effects().iter().any(|e| matches!(e, Effect::OpenResource { target: Target::Local, action: OpenAction::Reveal, path, .. } if path == "/data/syntra.db.backup.2")));
+        a.setting(Setting::RevealBackup(3));
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::OpenResource { target: Target::Local, action: OpenAction::Reveal, path, .. } if path == "/data/syntra.db.damaged.2")));
     }
 }
 
@@ -1090,6 +1094,26 @@ fn icon_ack_preserves_pending_project_edits_and_ignores_older_versions() {
     a.update(Update::IconSaved { project: id, revision: 2, has_icon: false });
     a.drain();
     assert_eq!(a.projects[0], expected);
+}
+
+#[test]
+fn repeated_session_query_does_not_duplicate_late_hits() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let session = a.current().unwrap();
+    let response = || Update::SessionHits { session, query: "abc".into(), blocks: vec![BlockId(1), BlockId(2)], complete: true };
+    key(&mut a, &mut cx, Key::Char('f'), Mods::CTRL);
+    a.event(Event::Text("abc".into()), &mut cx);
+    let later = Instant::now() + Duration::from_secs(1);
+    a.save_due(later, false);
+    a.event(Event::Text("d".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Backspace, Mods::NONE);
+    a.update(response());
+    a.drain();
+    a.save_due(later, false);
+    a.update(response());
+    a.drain();
+    assert_eq!(a.found, [BlockId(1), BlockId(2)]);
 }
 
 #[test]

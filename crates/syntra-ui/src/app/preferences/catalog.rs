@@ -268,16 +268,18 @@ impl App {
                     Item::new(say("Open log folder", "Открыть папку журналов"), action(Command::Folder)).help(format!("{} {}", say("Dropped events", "Пропущено событий"), diagnostics::dropped())).value(l.t(L::Open)),
                 ];
                 if !self.history_backups.is_empty() {
-                    rows.push(Item::new(say("History backups at startup", "Резервные копии истории при запуске"), A::Disabled).decor(Decor::Heading));
+                    rows.push(Item::new(say("History files at startup", "Файлы истории при запуске"), A::Disabled).decor(Decor::Heading));
                     rows.push(
                         Item::new(say("Backups are kept until you delete them", "Копии хранятся до удаления вручную"), A::Disabled)
                             .help(say("Keep a copy for rollback. Remove older copies in the file manager.", "Оставьте копию для отката. Старые можно удалить в папке.")),
                     );
-                    for copy in &self.history_backups {
+                    for (index, copy) in self.history_backups.iter().enumerate() {
                         let mut date = String::new();
                         l.date(copy.modified_ms.saturating_add(self.utc_offset_ms), true, &mut date);
                         let size = if copy.size < 1 << 20 { format!("{} {}", copy.size.div_ceil(1024), say("KiB", "КиБ")) } else { format!("{} {}", l.decimal(copy.size as f64 / 1048576.), say("MiB", "МиБ")) };
-                        rows.push(Item::new(format!("syntra.db.backup.{}", copy.number), A::Setting(Setting::RevealBackup(copy.number))).help(format!("{date} · {size}")).value(l.t(L::Reveal)));
+                        let name = std::path::Path::new(&copy.path).file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                        let kind = if copy.damaged { say("Damaged database", "Повреждённая база") } else { say("Backup", "Резервная копия") };
+                        rows.push(Item::new(name, A::Setting(Setting::RevealBackup(index))).help(format!("{kind} · {date} · {size}")).value(l.t(L::Reveal)));
                     }
                 }
                 rows

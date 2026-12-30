@@ -95,10 +95,94 @@ fn malformed_session_records_do_not_replace_or_hide_healthy_chats() {
 }
 
 #[test]
+fn malformed_catalog_entries_leave_chats_and_original_bytes_intact() {
+    let mut failures = Vec::new();
+    for (field, damage, preserved) in [
+        ("workspace", "UPDATE workspaces SET root=x'ff'", "SELECT root=x'ff' FROM workspaces"),
+        ("project", "UPDATE projects SET name=x'ff'", "SELECT name=x'ff' FROM projects"),
+        ("target", "INSERT INTO targets VALUES(x'01',x'ff',x'fe')", "SELECT target=x'ff' AND facts=x'fe' FROM targets"),
+        ("layout", "INSERT INTO layouts VALUES(1,'broken')", "SELECT data='broken' FROM layouts"),
+        ("quota", "INSERT INTO quota_observations VALUES(1,'broken')", "SELECT data='broken' FROM quota_observations"),
+    ] {
+        let temp = Temp::new();
+        let store = temp.setup();
+        run(store.create_session(SessionMeta { id: SessionId(4), ..meta() }));
+        drop(store);
+        rusqlite::Connection::open(temp.path()).unwrap().execute(damage, []).unwrap();
+        for _ in 0..2 {
+            match Store::open_catalog(&temp.path()) {
+                Ok((_, snapshot)) => {
+                    assert_eq!(snapshot.sessions.len(), 2);
+                    assert!(snapshot.unreadable_sessions.is_empty());
+                    assert_eq!(snapshot.unreadable_entries, 1);
+                    assert_eq!(snapshot.projects.len(), 1);
+                    assert_eq!(snapshot.projects[0].workspaces.len(), usize::from(field != "workspace"));
+                }
+                Err(error) => failures.push((field, error)),
+            }
+        }
+        let sql = rusqlite::Connection::open(temp.path()).unwrap();
+        assert!(sql.query_row(preserved, [], |row| row.get::<_, bool>(0)).unwrap());
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn malformed_legacy_records_do_not_block_migrations_or_repeat_backups() {
+    let mut failures = Vec::new();
+    for (field, damage, preserved) in [
+        ("turn", "UPDATE finished_turns SET data=x'ff' WHERE session=3", "SELECT data=x'ff' FROM finished_turns WHERE session=3"),
+        ("notice", "UPDATE blocks SET body=x'ff' WHERE kind=6 AND session=3", "SELECT body=x'ff' FROM blocks WHERE kind=6 AND session=3"),
+        (
+            "submission",
+            "DROP TABLE submissions; DROP TABLE approval_receipts; UPDATE schema_version SET version=2;
+        UPDATE blocks SET kind=0,body=x'ff' WHERE kind=6 AND session=3",
+            "SELECT EXISTS(SELECT 1 FROM blocks WHERE kind=0 AND body=x'ff')",
+        ),
+    ] {
+        let temp = Temp::new();
+        fs::write(temp.path(), include_bytes!("fixtures/v0.1.3.sqlite3")).unwrap();
+        let sql = rusqlite::Connection::open(temp.path()).unwrap();
+        sql.execute_batch(
+            "INSERT INTO sessions(id,project,workspace,target,provider,title,meta,active_ms)
+             SELECT 4,project,workspace,target,provider,title,CAST(json_set(CAST(meta AS TEXT),'$.id',4) AS BLOB),active_ms FROM sessions WHERE id=3;
+             INSERT INTO blocks(session,stream,block,revision,kind,bytes,lines,words,in_word,at_ms,body,pending)
+             SELECT 4,stream,block,revision,kind,bytes,lines,words,in_word,at_ms,body,pending FROM blocks WHERE session=3;
+             INSERT INTO finished_turns SELECT 4,first_block,next_block,data FROM finished_turns WHERE session=3;",
+        )
+        .unwrap();
+        sql.execute_batch(damage).unwrap();
+        drop(sql);
+        for _ in 0..3 {
+            match Store::open_catalog(&temp.path()) {
+                Ok((db, snapshot)) => {
+                    assert_eq!(snapshot.sessions.len(), 2);
+                    let first = run(db.load(S));
+                    assert_eq!(first.draft.text, "unsent");
+                    assert_eq!(first.failure, None);
+                    assert_eq!(run(db.load(SessionId(4))).failure, Some(syntra_core::failure::FailureKind::Quota));
+                }
+                Err(error) => failures.push(format!("{field}: {error:?}")),
+            }
+        }
+        let copies = backups(&temp.path()).unwrap().len();
+        if copies != 1 {
+            failures.push(format!("{field}: {copies} backups"));
+        }
+        let sql = rusqlite::Connection::open(temp.path()).unwrap();
+        assert!(sql.query_row(preserved, [], |row| row.get::<_, bool>(0)).unwrap());
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
 fn damaged_drafts_page_is_set_aside_before_reopening() {
     use std::io::{Seek, SeekFrom, Write};
     let temp = Temp::new();
     let db = temp.setup();
+    for id in 4..43 {
+        run(db.create_session(SessionMeta { id: SessionId(id), ..meta() }));
+    }
     run(db.save_draft(S, Draft { revision: 1, text: "draft".into(), ..Default::default() }));
     drop(db);
     let sql = rusqlite::Connection::open(temp.path()).unwrap();
@@ -109,8 +193,19 @@ fn damaged_drafts_page_is_set_aside_before_reopening() {
     file.seek(SeekFrom::Start((page - 1) * size)).unwrap();
     file.write_all(&[0; 32]).unwrap();
     drop(file);
-    assert!(matches!(Store::open_catalog(&temp.path()), Err(Error::Damaged(path)) if path.exists()));
-    assert!(Store::open_catalog(&temp.path()).unwrap().1.sessions.is_empty());
+    let Err(error @ Error::Damaged(_)) = Store::open_catalog(&temp.path()) else { panic!() };
+    for _ in 0..2 {
+        assert!(Store::open_catalog(&temp.path()).unwrap().1.sessions.is_empty());
+    }
+    let copies = backups(&temp.path()).unwrap();
+    assert_eq!(copies.len(), 1);
+    assert!(copies[0].damaged);
+    assert_eq!(PathBuf::from(&copies[0].path), temp.0.join("db.damaged.0"));
+    let damaged = rusqlite::Connection::open_with_flags(&copies[0].path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(damaged.query_row("SELECT count(*) FROM sessions", [], |row| row.get::<_, usize>(0)).unwrap(), 40);
+    for russian in [false, true] {
+        assert!(syntra_core::phrase::pick(&error.to_string(), russian).contains("db.damaged.0"));
+    }
 }
 
 #[test]
@@ -189,6 +284,26 @@ fn backups_are_numbered_and_listed_only_after_successful_migrations() {
         assert_eq!(copy.size, path.metadata().unwrap().len());
         assert_eq!(PathBuf::from(copy.path), path);
     }
+}
+
+#[test]
+fn startup_cleans_only_interrupted_backups_under_the_profile_lock() {
+    let temp = Temp::new();
+    let db = temp.setup();
+    let partial = temp.0.join(format!("db.pending.{}", NativeId::unique().as_str()));
+    let journal = PathBuf::from(format!("{}-journal", partial.display()));
+    let unrelated = temp.0.join("db.pending.example");
+    fs::write(&partial, "partial history").unwrap();
+    fs::write(&journal, "journal").unwrap();
+    fs::write(&unrelated, "unrelated").unwrap();
+    assert!(matches!(Store::open(temp.path()), Err(Error::Locked)));
+    assert!(partial.exists());
+    drop(db);
+    drop(temp.open());
+    assert!(!partial.exists());
+    assert!(!journal.exists());
+    assert!(unrelated.exists());
+    assert!(backups(&temp.path()).unwrap().is_empty());
 }
 
 #[test]
@@ -696,15 +811,17 @@ fn find_prefix_cost_by_catalog_size() {
         }
         run(db.commit_buffered(vec![Batch { session, ..batch(0, 2000, "alpha two three four five six seven eight nine ten") }]));
         if n == 1 || n == 24 {
-            let mut timings = Vec::new();
-            for _ in 0..20 {
-                let start = Instant::now();
-                let hits = run(db.find(S, MAIN, "a"));
-                timings.push(start.elapsed());
-                assert_eq!(hits, (0..2000).map(BlockId).collect::<Vec<_>>());
+            for query in ["a", "alp", "alpha"] {
+                let mut timings = Vec::new();
+                for _ in 0..20 {
+                    let start = Instant::now();
+                    let hits = run(db.find(S, MAIN, query));
+                    timings.push(start.elapsed());
+                    assert_eq!(hits, (0..2000).map(BlockId).collect::<Vec<_>>());
+                }
+                timings.sort();
+                println!("{query}, {n} chats, 2000 hits, p50 {:?}, p95 {:?}", timings[9], timings[18]);
             }
-            timings.sort();
-            println!("{n} chats, 2000 hits, p50 {:?}, p95 {:?}", timings[9], timings[18]);
         }
     }
 }

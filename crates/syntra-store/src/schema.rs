@@ -129,22 +129,42 @@ fn unique(path: &Path, tag: &str) -> Result<PathBuf> {
 
 pub fn backups(database: &Path) -> Result<Vec<HistoryBackup>> {
     let path = std::path::absolute(database)?;
-    let prefix = format!("{}.backup.", path.file_name().and_then(|n| n.to_str()).ok_or(Error::InvalidData)?);
+    let prefix = format!("{}.", path.file_name().and_then(|n| n.to_str()).ok_or(Error::InvalidData)?);
     let mut copies = Vec::new();
     for entry in fs::read_dir(path.parent().ok_or(Error::InvalidData)?)? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else { continue };
+        let Some((kind, suffix)) = name.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|n| n.split_once('.')) else { continue };
+        let damaged = match kind {
+            "backup" => false,
+            "damaged" => true,
+            _ => continue,
+        };
         let Ok(number) = suffix.parse::<u16>() else { continue };
         if number >= 1000 || number.to_string() != suffix || !entry.file_type()?.is_file() {
             continue;
         }
         let metadata = entry.metadata()?;
         let modified_ms = metadata.modified()?.duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as i64);
-        copies.push(HistoryBackup { path: entry.path().to_str().ok_or(Error::InvalidData)?.to_owned(), number, size: metadata.len(), modified_ms });
+        copies.push(HistoryBackup { path: entry.path().to_str().ok_or(Error::InvalidData)?.to_owned(), number, damaged, size: metadata.len(), modified_ms });
     }
     copies.sort_by_key(|copy| std::cmp::Reverse((copy.modified_ms, copy.number)));
     Ok(copies)
+}
+
+fn discard_pending(database: &Path) -> Result<()> {
+    let path = std::path::absolute(database)?;
+    let prefix = format!("{}.pending.", path.file_name().and_then(|n| n.to_str()).ok_or(Error::InvalidData)?);
+    for entry in fs::read_dir(path.parent().ok_or(Error::InvalidData)?)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else { continue };
+        let id = ["-journal", "-wal", "-shm"].iter().find_map(|ext| suffix.strip_suffix(ext)).unwrap_or(suffix);
+        if trash::generated_id(id) && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn backup(db: &Connection, path: &Path) -> Result<()> {
@@ -172,6 +192,9 @@ pub fn preserve_settings(db: &Connection, data: &[u8]) -> Result<()> {
 }
 
 pub fn writer(path: &Path) -> Result<(Connection, u64)> {
+    if let Err(error) = discard_pending(path) {
+        eprintln!("Syntra: could not clean up interrupted history backups: {error}");
+    }
     let existing = path.try_exists()? && path.metadata()?.len() > 0;
     #[cfg(unix)]
     if !existing {
@@ -215,7 +238,8 @@ pub fn writer(path: &Path) -> Result<(Connection, u64)> {
             let mut rows = query.query([])?;
             let mut insert = tx.prepare("INSERT OR IGNORE INTO submissions VALUES(?,?)")?;
             while let Some(row) = rows.next()? {
-                if let syntra_core::transcript::Body::User { key, .. } = blocks::body(row.get_ref(1)?.as_blob().map_err(|_| Error::InvalidData)?)? {
+                let Ok(bytes) = row.get_ref(1)?.as_blob() else { continue };
+                if let Ok(syntra_core::transcript::Body::User { key, .. }) = blocks::body(bytes) {
                     insert.execute((row.get::<_, i64>(0)?, key.as_str()))?;
                 }
             }

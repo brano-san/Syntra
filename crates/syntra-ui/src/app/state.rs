@@ -688,7 +688,8 @@ impl App {
             }
             Update::SessionHits { session, query, blocks, .. } => {
                 if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Find(session) && p.editor.draft.text == query) {
-                    self.found.extend(blocks.into_iter().take(500usize.saturating_sub(self.found.len())))
+                    self.found.clear();
+                    self.found.extend(blocks.into_iter().take(500))
                 }
             }
             Update::HistoryHits { query, hits, .. } => {

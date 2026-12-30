@@ -16,7 +16,10 @@ fn folder(db: &Connection) -> Result<PathBuf> {
 }
 
 fn paste_name(name: &str) -> bool {
-    let Some(id) = name.strip_suffix("-paste.png") else { return false };
+    name.strip_suffix("-paste.png").is_some_and(generated_id)
+}
+
+pub(crate) fn generated_id(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',

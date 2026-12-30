@@ -49,6 +49,7 @@ pub struct SessionMeta {
 pub struct HistoryBackup {
     pub path: String,
     pub number: u16,
+    pub damaged: bool,
     pub size: u64,
     pub modified_ms: i64,
 }

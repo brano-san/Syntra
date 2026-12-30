@@ -57,14 +57,17 @@ fn prefix_search_groups_hits_only_in_the_requested_stream() {
         db.execute("INSERT INTO parts(id,owner,leaf,generation,pos) SELECT id,id,-1,0,0 FROM blocks WHERE session=?", [session]).unwrap();
         db.execute("INSERT INTO history(rowid,text) SELECT id,'alpha' FROM blocks WHERE session=?", [session]).unwrap();
     };
-    let measure = || query_steps(&db, || assert_eq!(search::find(&db, SessionId(1), &Scope::Foreground, "a").unwrap().len(), 200));
+    let queries = ["a", "alp", "alpha"];
+    let measure = || queries.map(|query| query_steps(&db, || assert_eq!(search::find(&db, SessionId(1), &Scope::Foreground, query).unwrap().len(), 200)));
     add(1);
     let single = measure();
     for id in 2..=24 {
         add(id);
     }
     let many = measure();
-    assert!(many < single * 3, "{single} -> {many}");
+    for (small, large) in single.into_iter().zip(many) {
+        assert!(large < small * 3, "{single:?} -> {many:?}");
+    }
 }
 
 #[test]

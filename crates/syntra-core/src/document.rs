@@ -4,6 +4,7 @@ use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockMeta {
@@ -54,9 +55,16 @@ pub struct Document {
     prompts: Vec<BlockId>,
     loaded: HashMap<u32, Loaded>,
     required: HashMap<u32, u32>,
-    output: HashMap<u32, HashMap<u32, RequiredOutput>>,
+    output: HashMap<u32, PendingOutput>,
     bytes: usize,
     clock: u64,
+}
+
+#[derive(Debug, Default)]
+struct PendingOutput {
+    operations: HashMap<u32, RequiredOutput>,
+    stale_reads: u8,
+    refresh: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -149,11 +157,16 @@ impl Document {
         for block in blocks {
             let id = block.id.0;
             let required = self.required.get(&id).copied().unwrap_or(0);
-            if block.revision < required || !self.includes_output(&block) {
+            if block.revision < required {
                 current = false;
                 continue;
             }
-            let newer = self.block(block.id).is_some_and(|known| known.revision >= block.revision);
+            if !self.includes_output(&block) {
+                current = false;
+                self.preview_output(block);
+                continue;
+            }
+            let newer = self.block(block.id).is_some_and(|known| known.revision > block.revision || known.revision == block.revision && !self.output.contains_key(&id));
             if !newer && (id as usize) < self.metas.len() {
                 self.set_meta(block.id, BlockMeta::of(&block));
                 self.insert(block);
@@ -165,15 +178,42 @@ impl Document {
     fn includes_output(&self, block: &Block) -> bool {
         let Some(required) = self.output.get(&block.id.0) else { return true };
         let Body::Work(group) = &block.body else { return false };
-        required.iter().all(|(&index, need)| group.operations.get(index as usize).is_some_and(|record| record.key == need.operation && (record.output.generation, record.output.end()) >= (need.generation, need.end)))
+        required.operations.iter().all(|(&index, need)| group.operations.get(index as usize).is_some_and(|record| record.key == need.operation && (record.output.generation, record.output.end()) >= (need.generation, need.end)))
+    }
+
+    pub fn output_refresh(&self, id: BlockId) -> Option<Instant> {
+        self.output.get(&id.0)?.refresh
+    }
+
+    fn preview_output(&mut self, block: Arc<Block>) {
+        let id = block.id.0;
+        let Some(pending) = self.output.get_mut(&id) else { return };
+        pending.stale_reads = pending.stale_reads.saturating_add(1);
+        if pending.stale_reads < 3 || id as usize >= self.metas.len() {
+            return;
+        }
+        pending.refresh = Some(Instant::now() + Duration::from_millis(100));
+        let Body::Work(group) = &block.body else { return };
+        if !pending.operations.iter().all(|(&index, need)| group.operations.get(index as usize).is_some_and(|record| record.key == need.operation && record.output.generation >= need.generation)) {
+            return;
+        }
+        if let Some(known) = self.block(block.id) {
+            let Body::Work(previous) = &known.body else { return };
+            if known.revision > block.revision || previous.operations.iter().enumerate().any(|(i, old)| group.operations.get(i).is_none_or(|new| old.key != new.key || (old.output.generation, old.output.end()) > (new.output.generation, new.output.end()))) {
+                return;
+            }
+        }
+        self.set_meta(block.id, BlockMeta::of(&block));
+        self.required.insert(id, block.revision);
+        self.cache(block);
     }
 
     fn missing_output(&mut self, block: BlockId, index: u32, operation: NativeId, generation: u32, end: u64) -> Applied {
-        if let Some(known) = self.block(block) {
+        if let Some(known) = self.block(block).filter(|_| !self.output.contains_key(&block.0)) {
             self.required.insert(block.0, known.revision);
             self.forget(block);
         }
-        let outputs = self.output.entry(block.0).or_default();
+        let outputs = &mut self.output.entry(block.0).or_default().operations;
         if outputs.get(&index).is_none_or(|old| (old.generation, old.end) < (generation, end)) {
             outputs.insert(index, RequiredOutput { operation, generation, end });
         }
@@ -181,11 +221,15 @@ impl Document {
     }
 
     fn insert(&mut self, block: Arc<Block>) {
+        self.required.remove(&block.id.0);
+        self.output.remove(&block.id.0);
+        self.cache(block);
+    }
+
+    fn cache(&mut self, block: Arc<Block>) {
         let weight = block.weight();
         self.clock += 1;
         let id = block.id.0;
-        self.required.remove(&id);
-        self.output.remove(&id);
         if let Some(before) = self.loaded.insert(id, Loaded { block, weight, used: self.clock }) {
             self.bytes -= before.weight;
         }
@@ -238,6 +282,9 @@ impl Document {
             Patch::AppendText { block, revision, at, text, lines } => self.append_text(block, revision, at, &text, lines),
             Patch::Output { block, index, operation, generation, at, text } => {
                 let end = at + text.len() as u64;
+                if self.output.contains_key(&block.0) {
+                    return self.missing_output(block, index, operation, generation, end);
+                }
                 let Some(loaded) = self.loaded.get_mut(&block.0) else {
                     return self.missing_output(block, index, operation, generation, end);
                 };
@@ -291,8 +338,9 @@ impl Document {
 
     pub fn missing(&self, range: Range<u32>) -> Option<Range<u32>> {
         let end = range.end.min(clamp(self.metas.len()));
-        let first = (range.start..end).find(|id| !self.loaded.contains_key(id))?;
-        let last = (first..end).rev().find(|id| !self.loaded.contains_key(id))?;
+        let missing = |id: &u32| !self.loaded.contains_key(id) || self.output.contains_key(id);
+        let first = (range.start..end).find(missing)?;
+        let last = (first..end).rev().find(missing)?;
         Some(first..last + 1)
     }
 

@@ -345,44 +345,68 @@ pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
         interrupted,
     })
 }
+fn readable<T>(value: Result<T>) -> Result<Option<T>> {
+    match value {
+        Ok(record) => Ok(Some(record)),
+        Err(Error::Record(_) | Error::Codec(_) | Error::InvalidData | Error::TooLarge | Error::Layout(_)) => Ok(None),
+        Err(Error::Database(e)) if matches!(&*e, rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::IntegralValueOutOfRange(..) | rusqlite::Error::FromSqlConversionFailure(..)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn entry<T>(snapshot: &mut Snapshot, read: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+    let value = readable(read())?;
+    snapshot.unreadable_entries += usize::from(value.is_none());
+    Ok(value)
+}
+
 pub fn snapshot(db: &Connection) -> Result<Snapshot> {
     let (settings, recovered_settings) = settings(db)?;
-    let mut out = Snapshot { settings, recovered_settings, quota: replaceable(optional(db, "SELECT data FROM quota_observations WHERE id=?", 1)?), ..Snapshot::default() };
+    let mut out = Snapshot { settings, recovered_settings, ..Snapshot::default() };
+    out.quota = entry(&mut out, || optional(db, "SELECT data FROM quota_observations WHERE id=?", 1)?.as_deref().map(from_record).transpose())?.flatten().unwrap_or_default();
     let mut workspaces = std::collections::HashMap::<ProjectId, Vec<Workspace>>::new();
     let mut roots = db.prepare("SELECT w.project,w.id,w.root FROM workspaces w JOIN projects p ON p.id=w.project WHERE p.id NOT IN removed_projects AND p.ordinal != -9223372036854775808 ORDER BY w.id")?;
     let mut ws = roots.query([])?;
     while let Some(w) = ws.next()? {
-        workspaces.entry(ProjectId(w.get(0)?)).or_default().push(Workspace { id: syntra_core::ids::WorkspaceId(w.get(1)?), root: decode(&w.get::<_, Vec<u8>>(2)?)? });
+        if let Some((project, workspace)) = entry(&mut out, || Ok((ProjectId(w.get(0)?), Workspace { id: syntra_core::ids::WorkspaceId(w.get(1)?), root: decode(&w.get::<_, Vec<u8>>(2)?)? })))? {
+            workspaces.entry(project).or_default().push(workspace);
+        }
     }
     let mut stmt = db.prepare("SELECT id,name,collapsed,archived,ordinal,icon_revision,EXISTS(SELECT 1 FROM icons WHERE project=projects.id) FROM projects WHERE id NOT IN removed_projects AND ordinal != -9223372036854775808 ORDER BY ordinal,id")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let id = ProjectId(row.get(0)?);
+        let Some(id) = entry(&mut out, || Ok(ProjectId(row.get(0)?)))? else { continue };
         let workspaces = workspaces.remove(&id).unwrap_or_default();
-        out.projects.push(Project { id, name: row.get(1)?, collapsed: row.get(2)?, archived: row.get(3)?, order: row.get(4)?, icon_revision: row.get(5)?, has_icon: row.get(6)?, workspaces });
+        let name = entry(&mut out, || Ok(row.get(1)?))?.unwrap_or_else(|| format!("#{}", id.0));
+        let (collapsed, archived, order, icon_revision) = entry(&mut out, || Ok((row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))?.unwrap_or_default();
+        out.projects.push(Project { id, name, collapsed, archived, order, icon_revision, has_icon: row.get(6)?, workspaces });
     }
     let mut live = std::collections::HashSet::new();
     for row in db.prepare("SELECT id FROM sessions WHERE deleted_ms IS NULL ORDER BY position,id")?.query_map([], |r| r.get(0))? {
         let id = SessionId(row?);
-        match load(db, id) {
-            Ok(session) if session.meta.id == id => {
-                live.insert(id);
-                out.sessions.push(session);
-            }
-            Ok(_) | Err(Error::Record(_) | Error::Codec(_) | Error::InvalidData | Error::TooLarge) => out.unreadable_sessions.push(id),
-            Err(Error::Database(e)) if matches!(&*e, rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::IntegralValueOutOfRange(..) | rusqlite::Error::FromSqlConversionFailure(..)) => out.unreadable_sessions.push(id),
-            Err(error) => return Err(error),
+        if let Some(session) = readable(load(db, id))?.filter(|session| session.meta.id == id) {
+            live.insert(id);
+            out.sessions.push(session);
+        } else {
+            out.unreadable_sessions.push(id);
         }
     }
-    for row in db.prepare("SELECT window,data FROM layouts")?.query_map([], |r| Ok((WindowId(r.get(0)?), r.get::<_, Vec<u8>>(1)?)))? {
-        let (w, data) = row?;
-        if let Some(layout) = from_record(&data).ok().and_then(|layout| Layout::restore(layout, |s| live.contains(&s)).ok()) {
-            out.layouts.push((w, layout));
+    let mut layouts = db.prepare("SELECT window,data FROM layouts")?;
+    let mut rows = layouts.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(layout) = entry(&mut out, || {
+            let layout = Layout::restore(from_record(&row.get::<_, Vec<u8>>(1)?)?, |s| live.contains(&s)).map_err(Error::Layout)?;
+            Ok((WindowId(row.get(0)?), layout))
+        })? {
+            out.layouts.push(layout);
         }
     }
-    for row in db.prepare("SELECT target,facts FROM targets")?.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))? {
-        let (target, facts) = row?;
-        out.targets.push((decode(&target)?, decode(&facts)?));
+    let mut targets = db.prepare("SELECT target,facts FROM targets")?;
+    let mut rows = targets.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(target) = entry(&mut out, || Ok((decode(&row.get::<_, Vec<u8>>(0)?)?, decode(&row.get::<_, Vec<u8>>(1)?)?)))? {
+            out.targets.push(target);
+        }
     }
     Ok(out)
 }

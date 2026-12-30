@@ -123,6 +123,32 @@ fn output_while_loading_or_after_shed_requires_every_operation_to_catch_up() {
 }
 
 #[test]
+fn continuous_output_becomes_visible_while_reads_are_always_one_chunk_behind() {
+    let id = BlockId(0);
+    let mut transcript = Transcript::default();
+    transcript.operation_started(1, &key("a"), command());
+    transcript.operation_output(&key("a"), "start\n");
+    transcript.take_patches();
+    let mut document = Document::new(vec![BlockMeta::of(transcript.block(id).unwrap())]);
+    for step in 0..16 {
+        let previous = transcript.block(id).unwrap().clone();
+        transcript.operation_output(&key("a"), &format!("line {step}\n"));
+        apply_all(&mut transcript, &mut document);
+        if document.missing(0..1).is_some() {
+            assert!(!document.supply([previous.clone()]));
+        }
+        if step >= 2 {
+            assert_eq!(document.block(id), Some(&previous));
+        }
+    }
+    assert!(document.output_refresh(id).is_some());
+    assert!(document.supply([transcript.block(id).unwrap().clone()]));
+    assert_eq!(document.missing(0..1), None);
+    assert!(document.output_refresh(id).is_none());
+    assert_mirrors(&transcript, &document);
+}
+
+#[test]
 fn output_gap_reloads_instead_of_truncating_the_tail() {
     let mut transcript = Transcript::default();
     let mut document = Document::default();
