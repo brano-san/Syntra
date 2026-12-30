@@ -33,6 +33,7 @@ fn stale_restore_and_late_alternatives_do_not_replace_new_selection() {
     assert!(g.textures.get(first).is_some());
     a.update(Update::ProjectIcon { project: id, icon: prepare_icon(image(32, 32)) });
     a.update(Update::RestoredIcons(vec![(id, first, IconState::None)]));
+    apply_all(&mut a);
     a.frame(&mut g, info(1280., 720.));
     assert_ne!(a.icons[&id].key, first);
     assert!(g.textures.get(first).is_none());

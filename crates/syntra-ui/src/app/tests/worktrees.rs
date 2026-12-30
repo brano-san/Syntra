@@ -54,7 +54,7 @@ fn existing_worktree_requires_current_project_target_and_explicit_revalidation()
         let reply = || Update::GitData { request, data: Ok(GitData::Verified(selected.clone())) };
         a.update(reply());
         a.update(reply());
-        a.drain();
+        apply_all(&mut a);
         let effects = a.take_effects();
         if cancel {
             assert!(effects.is_empty());
@@ -65,7 +65,7 @@ fn existing_worktree_requires_current_project_target_and_explicit_revalidation()
             pr.workspaces.push(Workspace { id: workspace, root: TargetPath { target: source.target.clone(), path: selected.path.clone().into() } });
             a.update(Update::Project(pr));
             a.update(Update::WorkspaceAdded { project, workspace });
-            a.drain();
+            apply_all(&mut a);
             assert!(a.folders.is_empty());
             assert!(!a.entries(a.popup.as_ref().unwrap()).iter().any(|i| matches!(i.action, Action::Worktree(_, Step::Connect))));
         }

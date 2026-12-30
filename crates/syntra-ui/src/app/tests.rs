@@ -123,8 +123,14 @@ impl WindowCx for Window {
 fn info(w: f32, h: f32) -> FrameInfo {
     FrameInfo { width: w, height: h, scale: 1., now: Instant::now(), maximized: false, focused: true }
 }
+fn apply_all(a: &mut App) {
+    while !a.queue.is_empty() {
+        a.drain();
+    }
+}
 fn frame(a: &mut App, w: f32) -> Gfx<TestText> {
     let mut g = Gfx::new(TestText, 1024);
+    apply_all(a);
     a.frame(&mut g, info(w, 720.));
     g
 }
@@ -292,9 +298,7 @@ fn scene(index: usize) -> App {
     for b in batches {
         app.update(Update::Session(b))
     }
-    while !app.queue.is_empty() {
-        app.drain()
-    }
+    apply_all(&mut app);
     app.take_effects();
     app
 }
@@ -627,12 +631,10 @@ fn index_waits_for_matching_revision_and_drops_hidden_layout() {
     let batch = |from, changes| Update::Session(Batch { session: id, from, through: from + 1, changes: Arc::new(changes) });
     app.update(batch(from, vec![Change::Status(Box::new(before)), Change::Block { stream: Scope::Foreground, patch: Patch::AppendText { block: BlockId(0), revision: 2, at: 1, text: "x".into(), lines: 0 } }]));
     app.update(batch(from + 1, vec![Change::Status(Box::new(after.clone())), Change::Workers(Workers::default()), Change::Block { stream: Scope::Foreground, patch: Patch::AppendText { block: BlockId(0), revision: 3, at: 12, text: "z".into(), lines: 0 } }]));
-    app.drain();
+    apply_all(&mut app);
     assert!(app.chats[&id].status.turn.is_some());
     app.update(Update::Index { session: id, stream: Scope::Foreground, through: from + 1, metas: vec![BlockMeta { kind: BlockKind::Assistant, bytes: 12, lines: 1 }] });
-    while !app.queue.is_empty() {
-        app.drain()
-    }
+    apply_all(&mut app);
     let c = &app.chats[&id];
     assert_eq!(c.status, after);
     assert!(c.workers.all().is_empty());
@@ -1039,7 +1041,7 @@ fn workspace_waits_for_discovery_once_and_keeps_original_tab() {
         let wrong = project(42, "Мой проект");
         a.update(Update::Project(wrong));
         a.update(Update::WorkspaceAdded { project: ProjectId(42), workspace: WorkspaceId(42) });
-        a.drain();
+        apply_all(&mut a);
         assert!(a.chats[&id].meta.root.path.is_empty());
         a.run(Action::Submit(id, None), Rect::default(), &mut cx);
         assert!(a.take_effects().is_empty());

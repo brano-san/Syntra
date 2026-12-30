@@ -131,7 +131,7 @@ fn resolved_actions_use_only_the_latest_checked_target_and_coordinates() {
         for (request, source) in [(35, path), (34, "/stale/old.txt")] {
             a.update(Update::Link { request, link: ResolvedLink::File { path: source.into(), line: Some(12), column: Some(3), directory: false, outside: false } });
         }
-        a.drain();
+        apply_all(&mut a);
         assert!(a.take_effects().is_empty());
         a.run(Action::Resource(action), Rect::default(), &mut cx);
         let effects = a.take_effects();

@@ -140,7 +140,7 @@ fn usage_backs_off_only_the_failed_row_and_drops_indicators_on_account_change() 
     assert!(calls(&mut a).is_empty());
     a.update(Update::QuotaChecked { request: 91, success: false });
     a.update(Update::QuotaCooldown { scope: scope.clone(), until: end });
-    a.drain();
+    apply_all(&mut a);
     a.refresh_group(None);
     let requested = calls(&mut a);
     assert_eq!(requested.len(), 1);
@@ -153,7 +153,7 @@ fn usage_backs_off_only_the_failed_row_and_drops_indicators_on_account_change() 
     replacement.observe(scope.clone(), now_ms() + 1, QuotaObservation { account: Some("acct_private".into()), plan: None, availability: QuotaAvailability::Reported, buckets: vec![], coverage: QuotaCoverage::Patch, blocked: None });
     a.update(Update::Quota(replacement));
     a.update(Update::QuotaChecked { request: retried[0].2, success: true });
-    a.drain();
+    apply_all(&mut a);
     assert!(!a.checks.contains_key(&scope));
     assert!(!a.quotas().iter().any(|i| matches!(&i.decor, Decor::Usage(_, title) if title.contains("acct_private"))));
 }
