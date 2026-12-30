@@ -462,3 +462,16 @@ fn feedback25_clear_cancels_an_automatic_sample_but_never_a_user_question() {
         }
     }
 }
+
+#[test]
+fn a_side_process_is_counted_when_it_exits_during_closing() {
+    for (cleanup, left) in [(Cleanup::Left(2), Some(2)), (Cleanup::Unknown, None)] {
+        let (mut e, log) = engine();
+        let (_, child) = start_side(&mut e, &log);
+        let generation = e.hosts[&Target::Local].generation;
+        e.shutdown();
+        e.host_event(exited(child, cleanup));
+        e.host_event(HostEvent::Drained { generation, cleanup: Cleanup::Complete });
+        assert_eq!(e.report.left_running, left);
+    }
+}

@@ -543,7 +543,6 @@ impl Engine {
             return;
         }
         self.closing = Some(deadline);
-        self.report.left_running = Some(0);
         self.report.truncated = false;
         self.phone = None;
         self.pool.cancel_all();

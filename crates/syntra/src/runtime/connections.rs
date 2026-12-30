@@ -578,7 +578,7 @@ impl Engine {
     }
 
     pub(super) fn lost_all(&mut self) {
-        if !self.hosts.is_empty() {
+        if self.closing.is_some() && !self.hosts.is_empty() {
             self.report.left_running = None;
         }
         let ids: Vec<_> = self.hosts.values().map(|h| h.generation).collect();
@@ -636,15 +636,18 @@ impl Engine {
         }
     }
 
-    fn cleanup(&mut self, cleanup: Cleanup) {
+    fn cleanup(&mut self, cleanup: Cleanup, total: fn(u32, u32) -> u32) {
         match cleanup {
             Cleanup::Unknown => self.report.left_running = None,
-            Cleanup::Left(count) => self.report.left_running = self.report.left_running.map(|n| n.saturating_add(count)),
+            Cleanup::Left(count) => self.report.left_running = self.report.left_running.map(|n| total(n, count)),
             Cleanup::Complete => {}
         }
     }
 
     pub(super) fn host_event(&mut self, event: HostEvent) {
+        if let (Some(_), HostEvent::Exited { cleanup, .. }) = (self.closing, &event) {
+            self.cleanup(*cleanup, u32::saturating_add);
+        }
         if !self.sides.is_empty() && self.side_event(&event) {
             return;
         }
@@ -652,7 +655,7 @@ impl Engine {
             HostEvent::Ready { generation, facts } => self.ready(generation, facts),
             HostEvent::Lost { generation, reason } => {
                 syntra_gfx::diagnostics::warn("host.lost");
-                if self.hosts.values().any(|h| h.generation == generation) {
+                if self.closing.is_some() && self.hosts.values().any(|h| h.generation == generation) {
                     self.report.left_running = None;
                 }
                 self.lost(generation, DisconnectReason::TargetLost, reason);
@@ -709,7 +712,7 @@ impl Engine {
                 self.stop(connection, DisconnectReason::ProtocolError, self.local(reason));
             }
             HostEvent::Written { connection, tag } => self.written(connection, tag),
-            HostEvent::Exited { connection, code, signal, stderr_tail, truncated, cleanup } => {
+            HostEvent::Exited { connection, code, signal, stderr_tail, truncated, .. } => {
                 let Some(p) = self.processes.get_mut(&connection) else { return };
                 let probing = p.catalog_owner && p.probe_until.is_some();
                 let scope = p.scope.clone();
@@ -717,9 +720,6 @@ impl Engine {
                 p.adapter.exited(code, &stderr_tail, &mut out);
                 p.launched = false;
                 self.report.truncated |= truncated;
-                if self.closing.is_none() {
-                    self.cleanup(cleanup);
-                }
                 out.lines.clear();
                 self.route(connection, out);
                 let detail = match (code, signal) {
@@ -736,7 +736,9 @@ impl Engine {
             }
             HostEvent::Drained { generation, cleanup } => {
                 if self.hosts.values().any(|h| h.generation == generation) {
-                    self.cleanup(cleanup);
+                    if self.closing.is_some() {
+                        self.cleanup(cleanup, u32::max);
+                    }
                     self.lost(generation, DisconnectReason::Requested, String::new());
                 }
             }
