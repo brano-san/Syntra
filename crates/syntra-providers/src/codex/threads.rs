@@ -22,12 +22,28 @@ pub(super) struct Deferred {
     pub size: usize,
 }
 
+const MAX_EARLIER: usize = 64;
+
+pub(super) struct Earlier {
+    turn: NativeId,
+    ended: bool,
+}
+
 pub(super) struct Starting {
     pub message: NativeId,
     pub completions: HashMap<Arc<str>, (TurnOutcome, Option<UsageLimit>)>,
+    pub answered: VecDeque<NativeId>,
 }
 
 impl Starting {
+    fn answered_elsewhere(&mut self, turn: &str) {
+        self.completions.remove(turn);
+        if self.answered.len() >= MAX_EARLIER {
+            self.answered.pop_front();
+        }
+        self.answered.push_back(turn.into());
+    }
+
     fn enrich(&mut self, id: &str, outcome: &TurnOutcome) -> bool {
         let Some((previous, _)) = self.completions.get_mut(id) else { return false };
         if let (TurnOutcome::Failed { message: old }, TurnOutcome::Failed { message }) = (previous, outcome) {
@@ -62,6 +78,8 @@ pub(super) struct Stream {
     retried: Option<NativeId>,
     pub preparing: Option<ProviderSettings>,
     pub closed: VecDeque<NativeId>,
+    pub earlier: VecDeque<Earlier>,
+    superseded: bool,
     pub messages: VecDeque<NativeId>,
     pub items: items::Items,
     pub agent: Option<Worker>,
@@ -98,6 +116,8 @@ impl Stream {
             starting: None,
             unknown_turn: false,
             closed: Default::default(),
+            earlier: Default::default(),
+            superseded: false,
             messages: Default::default(),
             items: items::Items::new(connection, thread),
             agent: None,
@@ -122,7 +142,37 @@ impl Stream {
 
     fn missing_start(&self, id: &str) -> bool {
         let first_child = self.closed.is_empty() && self.agent.as_ref().is_some_and(|agent| agent.status == WorkerStatus::Running);
-        self.active.is_none() && (self.unknown_turn || first_child || self.items.observed(id)) && !self.closed.iter().any(|v| v.as_str() == id)
+        self.active.is_none() && (self.unknown_turn || first_child || self.items.observed(id)) && !self.over(id)
+    }
+
+    pub(super) fn over(&self, id: &str) -> bool {
+        self.closed.iter().any(|turn| turn.as_str() == id) || self.earlier.iter().any(|known| known.turn.as_str() == id && (known.ended || self.superseded))
+    }
+
+    pub(super) fn remember_earlier(&mut self, turn: NativeId, ended: bool) {
+        if let Some(known) = self.earlier.iter_mut().find(|known| known.turn == turn) {
+            known.ended |= ended;
+            return;
+        }
+        if self.earlier.len() >= MAX_EARLIER {
+            self.earlier.pop_front();
+        }
+        self.earlier.push_back(Earlier { turn, ended });
+    }
+
+    pub(super) fn known_turns(&mut self) -> VecDeque<Earlier> {
+        let recent: Vec<_> = self.closed.iter().rev().take(MAX_EARLIER / 2).cloned().collect();
+        for turn in recent.into_iter().rev() {
+            self.remember_earlier(turn, true);
+        }
+        if let Some(turn) = self.active.clone() {
+            self.remember_earlier(turn, false);
+        }
+        std::mem::take(&mut self.earlier)
+    }
+
+    pub(super) fn named_by_reply(&mut self, id: &str) {
+        self.earlier.retain(|known| known.ended || known.turn.as_str() != id);
     }
 
     fn remember_end(&mut self, turn: NativeId) {
@@ -180,6 +230,55 @@ fn applied(value: &Value, wanted: &ProviderSettings) -> Option<ProviderSettings>
 }
 
 impl CodexAdapter {
+    pub(super) fn remember_turn(&mut self, thread: &Arc<str>, Earlier { turn, ended }: Earlier) {
+        if let Some((_, known)) = self.earlier.iter_mut().find(|(id, known)| id == thread && known.turn == turn) {
+            known.ended |= ended;
+            return;
+        }
+        if self.earlier.len() >= 1024 {
+            self.earlier.pop_front();
+        }
+        self.earlier.push_back((thread.clone(), Earlier { turn, ended }));
+    }
+
+    pub(super) fn former_reply(&mut self, thread: &NativeId, result: &Value) {
+        let Some(turn) = string(&result["turn"], "id").filter(|id| !id.is_empty()) else { return };
+        let Some(stream) = self.streams.get_mut(&thread.0) else {
+            self.remember_turn(&thread.0, Earlier { turn: turn.into(), ended: !running(result) });
+            return;
+        };
+        if let Some(start) = stream.starting.as_mut() {
+            start.answered_elsewhere(turn);
+        }
+        if stream.active.as_ref().map(NativeId::as_str) != Some(turn) && !stream.closed.iter().any(|id| id.as_str() == turn) {
+            stream.remember_earlier(turn.into(), !running(result));
+        }
+    }
+
+    pub(super) fn late_reply(&mut self, now: i64, session: SessionId, message: NativeId, result: &Value, out: &mut Outbox) {
+        out.emit(session, Scope::Foreground, AgentEvent::MessageAccepted { key: message.clone() });
+        let Some(turn) = string(&result["turn"], "id").filter(|id| !id.is_empty()) else { return };
+        let Some(thread) = self.sessions.get(&session).and_then(|s| s.thread.clone()) else { return };
+        let Some(stream) = self.streams.get_mut(&thread.0) else { return };
+        if let Some(start) = stream.starting.as_mut() {
+            start.answered_elsewhere(turn);
+        }
+        if stream.active.as_ref().map(NativeId::as_str) == Some(turn) {
+            out.emit(session, Scope::Foreground, AgentEvent::UserTurnConfirmed { turn: turn.into(), message });
+        } else if running(result) {
+            stream.named_by_reply(turn);
+            self.begin(now, thread.as_str(), turn, TurnOrigin::User { message }, out);
+        }
+    }
+
+    pub(super) fn resume_turn(&mut self, now: i64, thread: &str, turn: &str, out: &mut Outbox) {
+        if let Some(stream) = self.streams.get_mut(thread).filter(|s| s.over(turn)) {
+            stream.unknown_turn = false;
+            return;
+        }
+        self.begin(now, thread, turn, TurnOrigin::Unknown, out);
+    }
+
     pub(super) fn open(&mut self, session: SessionId, out: &mut Outbox) {
         let Some(state) = self.sessions.get(&session) else { return };
         let spec = &state.spec;
@@ -308,10 +407,15 @@ impl CodexAdapter {
         let queued = state.queued.take();
         self.detached.retain(|thread| thread != &external_id.0);
         self.retired.retain(|old| old.worker.id != external_id);
+        let (known, others): (Vec<_>, _) = std::mem::take(&mut self.earlier).into_iter().partition(|(thread, _)| *thread == external_id.0);
+        self.earlier = others.into();
+        for (_, Earlier { turn, ended }) in known {
+            stream.remember_earlier(turn, ended);
+        }
         self.streams.insert(external_id.0.clone(), stream);
         if active {
             if let Some(turn) = array(thread, "turns").iter().find(|t| t["status"] == "inProgress").and_then(|v| string(v, "id")) {
-                self.begin(now, id, turn, TurnOrigin::Unknown, out);
+                self.resume_turn(now, id, turn, out);
             } else {
                 self.call(Pending::Latest(session, external_id.clone()), "thread/turns/list", json!({"threadId":id,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"}), out);
             }
@@ -424,7 +528,8 @@ impl CodexAdapter {
         if matches!(p, Pending::Start(..)) {
             stream.failed = None;
             stream.reported = None;
-            stream.starting = Some(Starting { message: message.clone(), completions: HashMap::new() });
+            stream.superseded = true;
+            stream.starting = Some(Starting { message: message.clone(), completions: HashMap::new(), answered: VecDeque::new() });
         }
         if stream.messages.len() >= 256 {
             stream.messages.pop_front();
@@ -435,7 +540,7 @@ impl CodexAdapter {
 
     pub(super) fn begin(&mut self, now: i64, thread: &str, id: &str, origin: TurnOrigin, out: &mut Outbox) {
         let Some(stream) = self.streams.get_mut(thread) else { return };
-        if id.is_empty() || stream.active.is_some() || stream.closed.iter().any(|v| v.as_str() == id) {
+        if id.is_empty() || stream.active.is_some() || stream.over(id) {
             return;
         }
         let turn = NativeId::from(id);
@@ -501,7 +606,10 @@ impl CodexAdapter {
                 }
                 return;
             }
-            if !stream.closed.iter().any(|old| old.as_str() == id) {
+            if let Some(known) = stream.earlier.iter_mut().find(|known| known.turn.as_str() == id) {
+                known.ended = true;
+            }
+            if !stream.over(id) {
                 let turn = NativeId::from(id);
                 if let Some(start) = stream.starting.as_mut().filter(|_| stream.active.is_none()) {
                     let outcome = match outcome {
@@ -568,6 +676,10 @@ impl CodexAdapter {
             self.diagnostics.dropped += 1;
             if let Some(id) = v.rpc {
                 self.approvals.reject(out, None, id, -32000);
+            } else if let (Some(turn), "turn/started" | "turn/completed") = (string(&v.params["turn"], "id").filter(|id| !id.is_empty()), v.method.as_str()) {
+                if let Some(thread) = self.detached.iter().find(|id| id.as_ref() == v.thread).cloned() {
+                    self.remember_turn(&thread, Earlier { turn: turn.into(), ended: v.method == "turn/completed" });
+                }
             }
             return;
         }
@@ -640,7 +752,7 @@ impl CodexAdapter {
         };
         let route = stream.route.clone();
         let turn = string(&params, "turnId").unwrap_or_default();
-        if matches!(method, "item/started" | "item/fileChange/patchUpdated" | "turn/plan/updated") && stream.closed.iter().any(|old| old.as_str() == turn) {
+        if matches!(method, "item/started" | "item/fileChange/patchUpdated" | "turn/plan/updated") && stream.over(turn) {
             self.diagnostics.dropped += 1;
             return;
         }
@@ -804,6 +916,10 @@ impl CodexAdapter {
             _ => self.diagnostics.unknown += 1,
         }
     }
+}
+
+pub(super) fn running(result: &Value) -> bool {
+    string(&result["turn"], "status").is_none_or(|status| status == "inProgress")
 }
 
 const SANDBOX: &str = phrase!("Codex returned an unsupported sandbox policy. Check the CLI version and permission settings.", "Codex вернул неподдерживаемый режим изоляции. Проверьте версию CLI и настройки разрешений.");

@@ -127,10 +127,92 @@ fn remote_control_uses_sdk_frames_only_and_drops_private_urls() {
         assert_eq!(frame["request"], json!({"subtype":"remote_control","enabled":enabled}));
         assert!(cmd(&mut a, remote(11, enabled)).lines.is_empty());
         let response = reply(&mut a, &frame["request_id"], json!({"url":"https://example.invalid/private"}));
+        assert_eq!(a.is_idle(), !enabled);
         assert!(matches!(&response.events[0].event, AgentEvent::CommandResult {request:10,rows:Some(data)} if data.is_empty()));
     }
     let out = cmd(&mut a, remote(12, true));
     let frame = parsed(&out.lines[0]);
     let response = input(&mut a, json!({"type":"control_response","response":{"request_id":frame["request_id"],"subtype":"error","error":"private"}}));
     assert!(matches!(response.events[0].event, AgentEvent::CommandResult { request: 12, rows: None }));
+    assert!(a.is_idle());
+}
+
+#[test]
+fn ready_exposes_api_key_source_without_account_data() {
+    for (account, api) in
+        [(json!({"apiProvider":"firstParty","tokenSource":"none","apiKeySource":"ANTHROPIC_API_KEY"}), true), (json!({"subscriptionType":"pro","apiKeySource":"ANTHROPIC_API_KEY"}), true), (json!({"subscriptionType":"pro","tokenSource":"oauth"}), false)]
+    {
+        let mut a = adapter();
+        a.started(0, &mut Outbox::default());
+        let out = reply(&mut a, &json!("init"), json!({"account":account}));
+        let AgentEvent::Ready(ready) = &out.events[0].event else { panic!() };
+        assert_eq!(ready.capabilities.api_key_billing, api);
+    }
+}
+
+#[test]
+fn rejected_interrupt_is_tagged_and_retryable() {
+    let mut a = initialized();
+    input(&mut a, assistant("m", json!([{"type":"text","text":"running"}])));
+    let turn = a.turn(&Scope::Foreground).unwrap().clone();
+    let command = AgentCommand::Interrupt { turn: turn.clone() };
+    let request = parsed(&cmd(&mut a, command.clone()).lines[0]);
+    let response = input(&mut a, json!({"type":"control_response","response":{"request_id":request["request_id"],"subtype":"error","error":"private"}}));
+    assert!(matches!(&response.events[0].event,AgentEvent::InterruptRejected {turn:id,..} if id==&turn));
+    assert_eq!(cmd(&mut a, command).lines.len(), 1);
+}
+
+#[test]
+fn wakeup_uses_the_confirmed_deadline_when_the_cli_adjusts_the_delay() {
+    for (seconds, scheduled, failed, expected) in
+        [(json!(60), 60, false, true), (json!(3600), 3600, false, true), (json!(7200), 3600, false, true), (json!(90.5), 90, false, true), (json!(5), 60, false, true), (json!(7200), 7200, false, false), (json!(900), 900, true, false)]
+    {
+        let mut a = initialized();
+        input(&mut a, assistant("m", json!([tool("id", "ScheduleWakeup", json!({"delaySeconds":seconds}))])));
+        let due = scheduled * 1000 + 1;
+        let mut result = result("id", json!("result"), json!({"scheduledFor":due}));
+        result["message"]["content"][0]["is_error"] = json!(failed);
+        let response = input(&mut a, result);
+        assert_eq!(response.events.iter().any(|r| matches!(r.event, AgentEvent::WakeupScheduled { at_ms } if at_ms == due)), expected);
+    }
+}
+
+#[test]
+fn review_remote_auto_enable_is_only_a_hint() {
+    for available in [false, true] {
+        let mut a = adapter();
+        a.started(0, &mut Outbox::default());
+        reply(&mut a, &json!("init"), json!({"remote_control_available":available,"remote_control_auto_enable":true}));
+        assert!(a.is_idle());
+    }
+}
+
+#[test]
+fn review_schedule_wakeup_uses_cli_deadline() {
+    let mut a = initialized();
+    input(&mut a, assistant("m", json!([tool("id", "ScheduleWakeup", json!({"delaySeconds":900}))])));
+    let response = input(&mut a, result("id", json!("ok"), json!({"scheduledFor":"1970-01-01T00:15:00.000Z"})));
+    assert!(response.events.iter().any(|r| matches!(r.event, AgentEvent::WakeupScheduled { at_ms: 900000 })));
+}
+
+#[test]
+fn wakeup_stop_requires_a_matching_successful_result() {
+    for (id, failed, cancelled) in [("s", false, true), ("s", true, false), ("other", false, false)] {
+        let mut a = initialized();
+        input(&mut a, assistant("m", json!([tool("s", "ScheduleWakeup", json!({"stop":true}))])));
+        let mut reply = result(id, json!("ok"), json!({}));
+        reply["message"]["content"][0]["is_error"] = json!(failed);
+        let response = input(&mut a, reply);
+        assert_eq!(response.events.iter().any(|r| matches!(r.event, AgentEvent::WakeupCancelled)), cancelled);
+    }
+}
+
+#[test]
+fn wakeup_ignores_invalid_or_unconfirmed_deadlines() {
+    for data in [json!({}), json!({"scheduledFor":1}), json!({"scheduledFor":3600003}), json!({"scheduledFor":"invalid"}), json!({"success":false,"scheduledFor":900000})] {
+        let mut a = initialized();
+        input(&mut a, assistant("m", json!([tool("id", "ScheduleWakeup", json!({"delaySeconds":900}))])));
+        let response = input(&mut a, result("id", json!("ok"), data));
+        assert!(!response.events.iter().any(|r| matches!(r.event, AgentEvent::WakeupScheduled { .. })));
+    }
 }

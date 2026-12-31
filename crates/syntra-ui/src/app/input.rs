@@ -107,6 +107,79 @@ impl App {
         self.error(if self.lang().0 { "Поддержка этого вложения агентом не подтверждена." } else { "This agent has not confirmed support for this attachment." });
         false
     }
+    pub(super) fn attachment_root(&mut self, id: SessionId) -> bool {
+        if self.chats.get(&id).is_none_or(|c| !c.meta.root.path.is_empty()) {
+            return self.persist(id);
+        }
+        if let Some(status) = self.folder_status(id) {
+            self.error(self.lang().t(status));
+        } else {
+            self.focus_field(Field::Composer(id));
+            self.show(Panel::Select(id, Selector::Project), Rect::default());
+        }
+        false
+    }
+    fn attach_content(&mut self, id: SessionId, effect: Effect) {
+        if !self.can_attach(id, matches!(effect, Effect::StorePastedImage { .. })) {
+            return;
+        }
+        if self.attachment_root(id) {
+            self.attach(id, effect);
+        } else if self.hold_attachment(id, Some(effect)) && self.folder_status(id).is_none() {
+            self.error(self.lang().t(L::AttachAfterProject));
+        }
+    }
+    pub(super) fn hold_attachment(&mut self, id: SessionId, effect: Option<Effect>) -> bool {
+        if self.chats.get(&id).is_none_or(|c| !c.meta.root.path.is_empty()) {
+            return false;
+        }
+        if effect.is_none() {
+            self.waiting_attachments.retain(|(session, held)| *session != id || held.is_some());
+        }
+        if self.waiting_attachments.len() >= 8 {
+            self.error(self.lang().t(L::TooMany));
+            return false;
+        }
+        self.waiting_attachments.push((id, effect));
+        true
+    }
+    fn choosing_project(&self, id: SessionId) -> bool {
+        self.popup.as_ref().is_some_and(|p| p.kind == Panel::Select(id, Selector::Project)) || self.requests.values().any(|r| matches!(r, Request::Folder(_, Some(session)) if *session == id)) || self.folder_status(id).is_some()
+    }
+    pub(super) fn settle_attachments(&mut self, cx: &mut dyn WindowCx) {
+        if !self.waiting_attachments.is_empty() {
+            let (kept, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting_attachments).into_iter().partition(|(id, _)| self.choosing_project(*id));
+            self.waiting_attachments = kept;
+            let l = self.lang();
+            if dropped.iter().any(|(_, held)| held.is_some()) && self.toast.as_ref().is_none_or(|(text, _)| text == l.t(L::AttachAfterProject)) {
+                self.error(l.t(L::AttachCancelled));
+                cx.request_frame();
+            }
+        }
+        let Some(id) = self.choosing_files.take().filter(|&id| !self.closing && self.visible_session_ids().any(|visible| visible == id)) else { return };
+        if self.can_attach(id, false) {
+            if let Some(token) = self.request(Request::Files(id)) {
+                cx.pick_files(token, self.lang().t(L::Attach), false);
+            }
+        }
+    }
+    pub(super) fn attach_waiting(&mut self, id: SessionId) {
+        if self.waiting_attachments.is_empty() || self.chats.get(&id).is_none_or(|c| c.meta.root.path.is_empty()) {
+            return;
+        }
+        let (ready, rest) = std::mem::take(&mut self.waiting_attachments).into_iter().partition(|(session, _)| *session == id);
+        self.waiting_attachments = rest;
+        let ready: Vec<_> = ready;
+        if ready.is_empty() || !self.persist(id) {
+            return;
+        }
+        for (_, held) in ready {
+            match held {
+                Some(effect) => self.attach(id, effect),
+                None => self.choosing_files = Some(id),
+            }
+        }
+    }
     fn attach(&mut self, id: SessionId, effect: Effect) {
         if !self.can_attach(id, matches!(effect, Effect::StorePastedImage { .. })) {
             return;
@@ -151,15 +224,11 @@ impl App {
         let Some(Request::Clipboard(f)) = self.requests.remove(&token) else { return };
         if let Field::Composer(id) = f {
             if let Some(png) = c.png {
-                if self.can_attach(id, true) && self.persist(id) {
-                    self.attach(id, Effect::StorePastedImage { session: id, png })
-                }
+                self.attach_content(id, Effect::StorePastedImage { session: id, png });
                 return;
             }
             if !c.files.is_empty() {
-                if self.can_attach(id, false) && self.persist(id) {
-                    self.attach(id, Effect::AttachFiles { session: id, paths: c.files })
-                }
+                self.attach_content(id, Effect::AttachFiles { session: id, paths: c.files });
                 return;
             }
         }
@@ -332,14 +401,16 @@ impl App {
                     self.settings_search();
                     return;
                 }
+                if matches!(p.kind, Panel::Find(_)) {
+                    p.editor.due = (!p.editor.draft.text.is_empty()).then(|| Instant::now() + Duration::from_millis(120));
+                    return;
+                }
                 let query = p.editor.draft.text.clone();
                 if query.is_empty() {
                     return;
                 }
-                match p.kind {
-                    Panel::Palette => self.effects.push(Effect::SearchHistory { query }),
-                    Panel::Find(session) => self.effects.push(Effect::FindInSession { session, query }),
-                    _ => {}
+                if p.kind == Panel::Palette {
+                    self.effects.push(Effect::SearchHistory { query });
                 }
             }
         }
@@ -563,6 +634,8 @@ impl App {
                     }
                     if let Some((conn, t)) = self.chats[&id].live() {
                         self.run(Action::Stop(id, conn, t), Rect::default(), cx)
+                    } else if let Some((conn, key)) = self.chats[&id].delivery_wait() {
+                        self.run(Action::StopDeliveryWait(id, conn, key), Rect::default(), cx)
                     }
                 }
             }
@@ -1639,9 +1712,7 @@ impl App {
                         self.drop = None;
                         self.drop_icon(id, &paths);
                     } else if let Some(id) = self.drop.take() {
-                        if self.persist(id) {
-                            self.attach(id, Effect::AttachFiles { session: id, paths })
-                        }
+                        self.attach_content(id, Effect::AttachFiles { session: id, paths });
                     }
                 }
                 if phase == DropPhase::Leave {
@@ -1749,7 +1820,7 @@ impl App {
                 if settings {
                     self.refresh_choices()
                 }
-                redraw = settings || !self.queue.is_empty() || self.toast.is_some()
+                redraw = settings || !self.queue.is_empty() || self.toast.is_some() || !self.failures.is_empty()
             }
             Event::Resized { .. } | Event::ScaleChanged(_) => {
                 if let Some(Capture::Drag(d)) = &mut self.capture {

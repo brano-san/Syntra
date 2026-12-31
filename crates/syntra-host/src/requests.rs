@@ -12,6 +12,8 @@ use std::sync::{
 use std::time::{Duration, UNIX_EPOCH};
 
 mod utility;
+#[cfg(test)]
+mod tests;
 mod maintenance;
 
 const RESPONSE: usize = MAX_FRAME - 4096;
@@ -38,6 +40,7 @@ pub(crate) struct Pool {
     pub usage: crate::usage::Registry,
     tasks: Sender<Task>,
     uploads: Sender<Task>,
+    utilities: Sender<Task>,
     pending: HashMap<RequestId, Pending>,
     pub results: Receiver<(RequestId, Result<Reply, HostError>)>,
 }
@@ -46,11 +49,12 @@ impl Pool {
     pub fn new() -> io::Result<Self> {
         let (tx, results) = bounded(8);
         let (tasks, rx) = bounded::<Task>(32);
+        let (utilities, utility_rx) = bounded::<Task>(8);
         let (uploads, uploads_rx) = bounded::<Task>(2);
         let files = Arc::new(files::Cache::default());
         let changes = Arc::new(changes::Cache::default());
         let usage = crate::usage::Registry::default();
-        for rx in [rx.clone(), rx, uploads_rx.clone(), uploads_rx] {
+        for rx in [rx.clone(), rx, uploads_rx.clone(), uploads_rx, utility_rx.clone(), utility_rx] {
             let usage = usage.clone();
             let files = files.clone();
             let changes = changes.clone();
@@ -64,7 +68,7 @@ impl Pool {
                 }
             })?;
         }
-        Ok(Self { usage, tasks, uploads, pending: HashMap::new(), results })
+        Ok(Self { usage, tasks, uploads, utilities, pending: HashMap::new(), results })
     }
     pub fn submit(&mut self, id: RequestId, request: Request) -> Result<(), HostError> {
         let write = matches!(request, Request::Write { .. });
@@ -73,7 +77,13 @@ impl Pool {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, chunks) = bounded(if write { (64 << 20) / MAX_CHUNK } else { 0 });
-        let queue = if write { &self.uploads } else { &self.tasks };
+        let queue = if write {
+            &self.uploads
+        } else if matches!(request, Request::Utility { .. }) {
+            &self.utilities
+        } else {
+            &self.tasks
+        };
         queue.try_send(Task { id, request, stop: stop.clone(), chunks }).map_err(|_| HostError::new(HostErrorKind::TooLarge, "request queue full"))?;
         self.pending.insert(id, Pending { stop, chunks: write.then_some(tx) });
         Ok(())

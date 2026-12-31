@@ -184,6 +184,7 @@ enum Panel {
     Accounts(Option<SessionId>),
     Login(QuotaScope),
     RenameLogin(QuotaScope),
+    ForceStop(SessionId, ConnectionId, NativeId),
     Clear(SessionId),
     Delete(SessionId),
     DeleteProject(ProjectId),
@@ -213,6 +214,8 @@ enum Action {
     PickExport(SessionId),
     CancelExport(u64),
     ProjectModel(SessionId, Arc<ProjectModel>, bool),
+    CancelWakeupWait(SessionId, ConnectionId, i64),
+    ForceStop(SessionId, ConnectionId, NativeId, Vec<SessionId>),
     ApplySandbox(SessionId, ConnectionId, bool),
     CreateBranch(u64, u64),
     RunUtility(u64),
@@ -324,6 +327,7 @@ enum Action {
     Side(SessionId, side::Op),
     Submit(SessionId, Option<(ConnectionId, NativeId)>),
     Stop(SessionId, ConnectionId, NativeId),
+    StopDeliveryWait(SessionId, ConnectionId, NativeId),
     Stream(SessionId, Option<NativeId>),
     StopVisible(SessionId, ConnectionId, WorkerKind, WorkerRun),
     ReadVisible(SessionId, ConnectionId, WorkerRun),
@@ -531,10 +535,12 @@ struct Chat {
     persisted: bool,
     inherited_access: bool,
     inherited_model: bool,
+    chosen_model: bool,
     saving_settings: usize,
     save_failed: bool,
     started: bool,
     opened: bool,
+    history_failed: bool,
     revision: u64,
     blocks: u32,
     status: SessionStatus,
@@ -579,6 +585,7 @@ struct Chat {
     attaching: usize,
     strip: composer::Strip,
     queued: Option<(NativeId, u64)>,
+    sent_prompt: Option<NativeId>,
 }
 impl Chat {
     fn current(&self) -> Option<&Stream> {
@@ -597,13 +604,19 @@ impl Chat {
     fn live(&self) -> Option<(ConnectionId, NativeId)> {
         Some((self.status.connection?, self.status.turn.as_ref()?.id.clone()))
     }
+    fn delivery_wait(&self) -> Option<(ConnectionId, NativeId)> {
+        if self.meta.provider != ProviderKind::Claude || self.scope != Scope::Foreground || self.clearing.is_some() || self.status.link != Link::Ready || self.status.turn.is_some() {
+            return None;
+        }
+        Some((self.status.connection?, self.sent_prompt.clone()?))
+    }
     fn can_steer(&self) -> bool {
-        self.meta.provider == ProviderKind::Codex
-            && self.status.link == Link::Ready
-            && self.status.ready.as_ref().is_some_and(|r| r.capabilities.steer)
-            && self.status.approvals.is_empty()
-            && self.interrupt.is_none()
-            && self.status.turn.as_ref().is_some_and(|t| !t.interrupting)
+        let supported = match self.meta.provider {
+            ProviderKind::Codex => true,
+            ProviderKind::Claude => self.queued.is_none() && self.editor.draft.attachments.is_empty() && claude_slash_name(&self.editor.draft.text).is_none() && self.status.turn.as_ref().is_some_and(|t| matches!(t.origin, TurnOrigin::User { .. })),
+            ProviderKind::Acp(_) => false,
+        };
+        supported && self.status.link == Link::Ready && self.status.ready.as_ref().is_some_and(|r| r.capabilities.steer) && self.status.approvals.is_empty() && self.interrupt.is_none() && self.status.turn.as_ref().is_some_and(|t| !t.interrupting)
     }
 }
 struct PendingFolder {
@@ -646,6 +659,7 @@ pub struct App {
     importing: import::State,
     discovered: import::Discovered,
     preferences: preferences::State,
+    history_backups: Vec<syntra_core::records::HistoryBackup>,
     attention: attention::Window,
     desktop: notifications::Inbox,
     hosts: HashMap<Target, HostStatus>,
@@ -728,6 +742,9 @@ pub struct App {
     waiting_folders: Vec<(Option<ProjectId>, Option<SessionId>, String)>,
     folders: VecDeque<PendingFolder>,
     toast: Option<(String, Instant)>,
+    failures: VecDeque<(Option<SessionId>, String, Instant)>,
+    waiting_attachments: Vec<(SessionId, Option<Effect>)>,
+    choosing_files: Option<SessionId>,
     held: Option<String>,
     effects: Vec<Effect>,
     queue: VecDeque<Update>,
@@ -768,6 +785,7 @@ impl App {
             importing: import::State::default(),
             discovered: import::Discovered::default(),
             preferences: preferences::State::default(),
+            history_backups: Vec::new(),
             stats: Default::default(),
             attention: attention::Window::default(),
             desktop: Default::default(),
@@ -851,6 +869,9 @@ impl App {
             waiting_folders: vec![],
             folders: VecDeque::new(),
             toast: None,
+            failures: VecDeque::new(),
+            waiting_attachments: Vec::new(),
+            choosing_files: None,
             held: None,
             effects: vec![],
             queue: VecDeque::new(),
@@ -883,6 +904,26 @@ impl App {
         let seconds = if message.chars().nth(90).is_some() { 10 } else { 6 };
         self.toast = Some((message, Instant::now() + Duration::from_secs(seconds)))
     }
+    fn session_error(&mut self, session: Option<SessionId>, message: String) {
+        let l = self.lang();
+        let background = session.filter(|&id| self.current() != Some(id)).and_then(|id| self.chats.get(&id));
+        let message = match background {
+            Some(c) => {
+                let title = l.pick(&c.meta.title);
+                let title = if title.trim().is_empty() { l.t(L::New).to_owned() } else { title.chars().take(60).collect() };
+                format!("{title}: {}", l.pick(&message))
+            }
+            None => message,
+        };
+        self.error(message);
+        if let Some((message, until)) = self.toast.clone() {
+            self.failures.retain(|(id, text, _)| *id != session || *text != message);
+            if self.failures.len() >= 3 {
+                self.failures.pop_front();
+            }
+            self.failures.push_back((session, message, until));
+        }
+    }
     pub fn hold(&mut self, message: Option<String>) {
         self.held = message
     }
@@ -898,6 +939,13 @@ impl App {
     pub fn accessibility_if_changed(&self, previous: &Tree) -> Option<Tree> {
         (&self.surface.tree != previous).then(|| self.surface.tree.clone())
     }
+    pub fn draft_session_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
+        self.chats.iter().filter_map(|(&id, chat)| {
+            let draft = &chat.editor.draft;
+            (!draft.text.is_empty() || !draft.attachments.is_empty() || chat.pending.is_some() || chat.attaching > 0).then_some(id)
+        })
+    }
+
     pub fn visible_session_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
         self.solved.panes.iter().filter_map(|&(pane, _)| self.session(self.layout.pane(pane).ok()?.active?))
     }
@@ -926,6 +974,7 @@ impl App {
         if !self.closing {
             self.attention.flush(self.settings.window_attention, cx);
         }
+        self.settle_attachments(cx);
         if self.done && !self.quit {
             self.quit = true;
             cx.quit()

@@ -65,6 +65,7 @@ pub struct Shell {
     app: App,
     desktop: Option<Desktop>,
     updater: Option<crate::update::Port>,
+    update_failure: Failure,
     runtime: Option<Runtime>,
     hosts: Option<Hosts>,
     monitor: Option<Monitor>,
@@ -102,6 +103,7 @@ impl Shell {
             app: App::new(russian_system),
             desktop: None,
             updater: None,
+            update_failure: Failure::Io,
             runtime: None,
             hosts: None,
             monitor: None,
@@ -152,6 +154,7 @@ impl Shell {
     }
 
     pub fn without_updates(mut self, error: Failure) -> Self {
+        self.update_failure = error;
         self.app.update_status(Status { phase: Phase::Failed(error), ..Status::default() });
         self
     }
@@ -221,6 +224,10 @@ impl Shell {
         }
     }
 
+    fn startup_text(&self, message: &str) -> String {
+        phrase::pick(message, if self.loaded { self.russian } else { self.russian_system }).into_owned()
+    }
+
     fn follow_clock(&mut self) {
         let now = wall_clock();
         let current = self.zone.as_ref().is_some_and(|(at, zone)| now.abs_diff(*at) < ZONE_LIFETIME_MS && zone.offset(now) == locale::utc_offset_ms(now));
@@ -257,8 +264,7 @@ impl Shell {
                 return;
             }
             Some(Boot::Failed(message)) => {
-                let message = syntra_core::phrase::pick(&message, self.russian).into_owned();
-                self.app.hold(Some(message));
+                self.app.hold(Some(self.startup_text(&message)));
                 self.boot = None;
                 cx.request_frame();
             }
@@ -342,7 +348,7 @@ impl Shell {
         for effect in effects {
             if let Effect::Update(request) = effect {
                 let Some(port) = &mut self.updater else {
-                    self.app.update_status(Status { phase: Phase::Failed(Failure::Io), ..Status::default() });
+                    self.app.update_status(Status { phase: Phase::Failed(self.update_failure), ..Status::default() });
                     continue;
                 };
                 if request != Request::Restart {
@@ -384,11 +390,11 @@ impl Shell {
                         self.app.update(Update::SubmissionResult { session: *session, message: item.message.clone(), stored: false });
                         Some(*session)
                     }
-                    Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Take(_) } => {
+                    Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Take(_), .. } => {
                         self.app.update(Update::SubmissionResult { session: *session, message: message.clone(), stored: false });
                         Some(*session)
                     }
-                    Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Finish(_) } => {
+                    Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Finish(_), .. } => {
                         self.app.update(Update::QueueEditFinished { session: *session, message: message.clone(), success: false });
                         Some(*session)
                     }
@@ -464,7 +470,7 @@ impl Shell {
         let shown = self.shown && !self.hidden;
         self.next_visible.clear();
         self.next_visible.extend(self.app.visible_session_ids());
-        if (shown != self.visible.0 || self.next_visible != self.visible.1) && runtime.visible(shown, self.next_visible.clone()).is_ok() {
+        if (shown != self.visible.0 || self.next_visible != self.visible.1) && runtime.visible_with_drafts(shown, self.next_visible.clone(), self.app.draft_session_ids()).is_ok() {
             self.visible.0 = shown;
             std::mem::swap(&mut self.visible.1, &mut self.next_visible);
         }
@@ -542,7 +548,7 @@ impl Application for Shell {
         let loader = self.loader.take().unwrap_or_else(prepare);
         match loader.and_then(|sender| sender.try_send(outlets).map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))) {
             Ok(()) => self.boot = Some(boot_rx),
-            Err(error) => self.app.hold(Some(phrase::pick(&Error::from(error).context(phrase!("Could not start Syntra’s background service.", "Не удалось запустить фоновую службу Syntra.")).to_string(), self.russian).into_owned())),
+            Err(error) => self.app.hold(Some(self.startup_text(&Error::from(error).context(phrase!("Could not start Syntra’s background service.", "Не удалось запустить фоновую службу Syntra.")).to_string()))),
         }
     }
 

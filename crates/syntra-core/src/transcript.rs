@@ -200,22 +200,14 @@ impl OutputTail {
         self.end() == full.len() as u64 && full.ends_with(&self.text)
     }
 
-    pub(crate) fn receive(&mut self, generation: u32, at: u64, chunk: &str) {
-        let end = at + chunk.len() as u64;
-        if generation < self.generation || (generation == self.generation && end <= self.end()) {
-            return;
-        }
+    pub(crate) fn receive(&mut self, generation: u32, at: u64, chunk: &str) -> bool {
+        let current = if generation == self.generation { self.end() } else { 0 };
+        let Some(known) = current.checked_sub(at) else { return false };
         if generation > self.generation {
             *self = Self { generation, ..Self::default() };
         }
-        match self.end().checked_sub(at) {
-            Some(known) => self.push(suffix_from(chunk, known as usize)),
-            None => {
-                self.text.clear();
-                self.dropped = at;
-                self.push(chunk);
-            }
-        }
+        self.push(suffix_from(chunk, known as usize));
+        true
     }
 }
 
@@ -409,6 +401,7 @@ impl Block {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Patch {
     Put { block: Arc<Block>, meta: BlockMeta },
+    ConfirmDelivery { block: BlockId, revision: u32, key: NativeId },
     FinishReply { block: BlockId, revision: u32, duration: u64, summary: Arc<TurnSummary> },
     AppendText { block: BlockId, revision: u32, at: u64, text: Arc<str>, lines: u32 },
     Output { block: BlockId, index: u32, operation: NativeId, generation: u32, at: u64, text: Arc<str> },
@@ -422,13 +415,14 @@ impl Patch {
     pub fn block(&self) -> BlockId {
         match self {
             Self::Put { block, .. } => block.id,
-            Self::FinishReply { block, .. } | Self::AppendText { block, .. } | Self::Output { block, .. } => *block,
+            Self::ConfirmDelivery { block, .. } | Self::FinishReply { block, .. } | Self::AppendText { block, .. } | Self::Output { block, .. } => *block,
         }
     }
 
     pub fn weight(&self) -> usize {
         match self {
             Self::Put { block, .. } => block.weight(),
+            Self::ConfirmDelivery { key, .. } => key.as_str().len(),
             Self::FinishReply { summary, .. } => summary.weight(),
             Self::AppendText { text, .. } | Self::Output { text, .. } => text.len(),
         }
@@ -468,6 +462,7 @@ struct TurnActivity {
     cwd: String,
     agent_group: Option<BlockId>,
     evicted_reply: Option<(BlockId, u32)>,
+    evicted_content: Option<BTreeMap<BlockId, (i64, u32)>>,
     start: u32,
     totals: TurnSummary,
     paths: hashbrown::HashSet<u64>,
@@ -514,12 +509,12 @@ impl Intervals {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnSummary {
+pub struct TurnSummary<U = TurnUsage> {
     pub started_ms: i64,
     pub ended_ms: i64,
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub usage: Option<TurnUsage>,
+    pub usage: Option<U>,
     pub commands: u32,
     pub succeeded: u32,
     pub failed: u32,
@@ -595,6 +590,7 @@ pub struct Transcript {
     live: BTreeMap<u32, Arc<Block>>,
     index: HashMap<u64, BlockId>,
     settled_keys: VecDeque<u64>,
+    evicted_unconfirmed: VecDeque<(NativeId, BlockId, u32)>,
     pending_text: HashMap<u64, String>,
     early: HashMap<u64, OperationResult>,
     open_work: Option<BlockId>,
@@ -608,6 +604,7 @@ pub struct Transcript {
 const EARLY_LIMIT: usize = 64;
 const CUT_LIMIT: usize = 16;
 const SETTLED_KEY_LIMIT: usize = 4096;
+pub const LATE_PROMPT_LIMIT: usize = 32;
 
 #[derive(Clone, Copy, Hash)]
 enum Domain {
@@ -675,6 +672,7 @@ impl Transcript {
 
     pub fn close(&mut self) {
         self.closed_through = self.next;
+        self.evicted_unconfirmed.clear();
         self.open_work = None;
         self.early.clear();
     }
@@ -703,6 +701,20 @@ impl Transcript {
             let Some(block) = self.live.remove(&id) else { continue };
             if let (Some(stored), Body::Assistant { summary: None, .. }) = (self.cut.get_mut(&id), &block.body) {
                 *stored = Some((block.at_ms, block.revision));
+            }
+            if let Body::User { key, delivery: Delivery::Unconfirmed, .. } = &block.body {
+                if id >= self.closed_through {
+                    if self.evicted_unconfirmed.len() == LATE_PROMPT_LIMIT {
+                        self.evicted_unconfirmed.pop_front();
+                    }
+                    self.evicted_unconfirmed.push_back((key.clone(), block.id, block.revision));
+                }
+            }
+            if let Some(history) = self.activity.evicted_content.as_mut().filter(|_| id >= self.activity.start && matches!(block.body, Body::Assistant { .. } | Body::Image { .. })) {
+                history.insert(block.id, (block.at_ms, block.revision));
+                if history.len() > SETTLED_KEY_LIMIT {
+                    history.pop_first();
+                }
             }
             if id >= self.activity.start && self.activity.evicted_reply.is_none_or(|(last, _)| block.id > last) && matches!(&block.body,Body::Assistant{text,complete:true,..} if !text.trim().is_empty()) {
                 self.activity.evicted_reply = Some((block.id, block.revision));
@@ -768,10 +780,39 @@ impl Transcript {
         self.known(Domain::Message, key)
     }
 
+    pub fn is_sent_prompt(&self, key: &NativeId) -> bool {
+        self.message_id(key).and_then(|id| self.block(id)).is_some_and(|block| matches!(&block.body, Body::User { key: k, delivery: Delivery::Sent, steering: false, .. } if k == key))
+    }
+
+    pub(crate) fn defer_prompt(&mut self, key: &NativeId, first: u32) -> Option<BlockId> {
+        let id = self.message_id(key).filter(|id| id.0 >= first)?;
+        let block = self.block(id)?;
+        if !matches!(&block.body, Body::User { key: k, delivery: Delivery::Queued | Delivery::Sent, steering: false, .. } if k == key) {
+            return None;
+        }
+        let at_ms = block.at_ms;
+        let prompt = block.body.clone();
+        self.change(id, |body| {
+            *body = Body::Notice { severity: Severity::Info, text: crate::phrase!("Background turn", "Фоновый ход").into(), detail: None };
+            true
+        });
+        let next = self.append(at_ms, prompt);
+        self.index.insert(slot(Domain::Message, key), next);
+        Some(id)
+    }
+
     pub fn delivered(&mut self, key: &NativeId, next: Delivery) {
+        if next == Delivery::Accepted {
+            if let Some(i) = self.evicted_unconfirmed.iter().position(|(k, ..)| k == key) {
+                if let Some((key, block, revision)) = self.evicted_unconfirmed.remove(i) {
+                    self.replies.push(Patch::ConfirmDelivery { block, revision: revision.wrapping_add(1), key });
+                    return;
+                }
+            }
+        }
         let Some(id) = self.known(Domain::Message, key) else { return };
         self.change(id, |body| match body {
-            Body::User { delivery, .. } if next.follows(*delivery) => {
+            Body::User { key: k, delivery, .. } if k == key && next.follows(*delivery) => {
                 *delivery = next;
                 true
             }
@@ -780,8 +821,8 @@ impl Transcript {
     }
 
     pub fn begin_turn(&mut self) {
-        self.activity = TurnActivity { start: self.next, ..Default::default() };
         self.close_turn();
+        self.activity = TurnActivity { start: self.next, evicted_content: Some(BTreeMap::new()), ..Default::default() };
     }
 
     pub(crate) fn turn_cwd(&mut self, cwd: &str) {
@@ -789,6 +830,7 @@ impl Transcript {
     }
 
     pub(crate) fn close_turn(&mut self) {
+        self.activity.evicted_content = None;
         self.activity.agent_group = None;
         self.turn_plan = None;
         self.open_work = None;
@@ -871,6 +913,25 @@ impl Transcript {
             }
             _ => false,
         });
+    }
+
+    pub(crate) fn supersede(&mut self, key: &NativeId) {
+        let Some(id) = self.message_id(key).or_else(|| self.known(Domain::Other, key)).filter(|id| id.0 >= self.activity.start) else { return };
+        let empty = || Body::Assistant { key: key.clone(), text: String::new(), complete: true, duration_ms: None, summary: None };
+        if let Some((at_ms, revision)) = self.activity.evicted_content.as_mut().and_then(|history| history.remove(&id)) {
+            if self.activity.evicted_reply.is_some_and(|(last, _)| last == id) {
+                self.activity.evicted_reply = None;
+            }
+            self.replies.push(Patch::put(&Arc::new(Block { id, at_ms, revision: revision.wrapping_add(1), body: empty() })));
+        } else {
+            self.change(id, |body| {
+                if !matches!(body, Body::Assistant { key: k, .. } | Body::Image { key: k, .. } if k == key) {
+                    return false;
+                }
+                *body = empty();
+                true
+            });
+        }
     }
 
     pub fn text_finished(&mut self, at_ms: i64, key: &NativeId, full: &str) {

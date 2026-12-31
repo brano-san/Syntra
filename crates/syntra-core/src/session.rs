@@ -20,6 +20,9 @@ pub struct SessionStatus {
     pub acp_mode: Option<String>,
     pub effective_model: Option<String>,
     pub turn: Option<Turn>,
+    pub force_stop_available: bool,
+    pub interrupt_rejections: u64,
+    pub wakeup_ms: Option<i64>,
     pub last_outcome: Option<TurnOutcome>,
     pub failure: Option<FailureKind>,
     pub last_finished_turn: Option<NativeId>,
@@ -255,6 +258,7 @@ pub struct SessionState {
     status: SessionStatus,
     first_turn_block: usize,
     turn_start: u32,
+    deferred_prompt: Option<NativeId>,
     recorded_end: u32,
     finished: Vec<TurnRecord>,
     usage: Option<TurnUsage>,
@@ -273,6 +277,7 @@ pub struct SessionState {
 #[derive(Debug, Default)]
 pub struct Resume {
     pub through: u64,
+    pub last_outcome: Option<TurnOutcome>,
     pub failure: Option<FailureKind>,
     pub next_block: u32,
     pub streams: Vec<(NativeId, u32)>,
@@ -286,9 +291,10 @@ impl SessionState {
             main: Stream::at(resume.next_block),
             streams: resume.streams.into_iter().map(|(worker, next)| (worker, Stream::at(next))).collect(),
             workers: resume.workers,
-            status: SessionStatus { failure: resume.failure, ..SessionStatus::default() },
+            status: SessionStatus { failure: resume.failure, last_outcome: resume.last_outcome, ..SessionStatus::default() },
             first_turn_block: 0,
             turn_start: 0,
+            deferred_prompt: None,
             recorded_end: resume.next_block,
             finished: vec![],
             usage: None,
@@ -416,6 +422,25 @@ impl SessionState {
         current.interrupting = true;
         self.changed_status();
         true
+    }
+
+    pub fn unconfirmed(&mut self, message: &NativeId) {
+        self.revision += 1;
+        self.main.transcript.delivered(message, Delivery::Unconfirmed);
+    }
+
+    pub fn wakeup(&mut self, at_ms: Option<i64>) {
+        if self.status.wakeup_ms != at_ms {
+            self.status.wakeup_ms = at_ms;
+            self.changed_status();
+        }
+    }
+
+    pub fn offer_force_stop(&mut self, turn: &NativeId) {
+        if self.status.turn.as_ref().is_some_and(|t| t.id == *turn && t.interrupting) && !self.status.force_stop_available {
+            self.status.force_stop_available = true;
+            self.changed_status();
+        }
     }
 
     pub fn answered(&mut self, id: ApprovalId) -> bool {
@@ -565,8 +590,33 @@ impl SessionState {
                     self.status_dirty = true;
                 }
             }
+            AgentEvent::BackgroundTurn { turn, id, pending } => {
+                if let Some(active) = self.status.turn.as_mut().filter(|a| foreground && a.id == turn && matches!(a.origin, TurnOrigin::Unknown)) {
+                    if let Some(id) = id {
+                        active.origin = TurnOrigin::Worker { id };
+                    }
+                    self.deferred_prompt = Some(pending);
+                    self.status_dirty = true;
+                }
+            }
+            AgentEvent::AssistantSuperseded { turn, key } => {
+                let stream = self.stream_mut(scope);
+                if stream.turn.as_ref() == Some(&turn) {
+                    stream.transcript.supersede(&key);
+                }
+            }
             AgentEvent::MessageSent { key } => self.main.transcript.delivered(&key, Delivery::Sent),
+            AgentEvent::MessageUnconfirmed { key } if foreground => self.main.transcript.delivered(&key, Delivery::Unconfirmed),
             AgentEvent::MessageAccepted { key } => self.main.transcript.delivered(&key, Delivery::Accepted),
+            AgentEvent::InterruptRejected { turn, detail } => {
+                if let Some(active) = self.status.turn.as_mut().filter(|t| foreground && t.id == turn && t.interrupting) {
+                    active.interrupting = false;
+                    self.status.interrupt_rejections = self.status.interrupt_rejections.wrapping_add(1);
+                    self.status.force_stop_available = false;
+                    self.status_dirty = true;
+                    self.main.transcript.notice(at_ms, Severity::Warning, detail, None);
+                }
+            }
             AgentEvent::CommandRejected { message, detail, reason } => {
                 let failed = foreground && message.is_some() && detail.is_some() && self.main.turn.is_none() && reason == crate::command::RejectReason::Refused;
                 if let Some(message) = message {
@@ -652,6 +702,7 @@ impl SessionState {
                 self.main.transcript.delivered(message, Delivery::Accepted);
             }
             self.usage = None;
+            self.deferred_prompt = None;
             self.status.async_questions = None;
             self.turn_settings = self.status.applied.clone();
             self.reported_model = None;
@@ -715,6 +766,12 @@ impl SessionState {
             self.close_approval(at_ms, id, ApprovalResolution::Withdrawn);
         }
         if owner.is_none() {
+            if self.deferred_prompt.is_some() && self.main.transcript.len() == self.first_turn_block && outcome == TurnOutcome::Completed {
+                self.deferred_prompt = None;
+                self.status.turn = None;
+                self.status_dirty = true;
+                return;
+            }
             let after_failure = self.status.failure.is_some() && self.status.turn.as_ref().is_some_and(|t| matches!(t.origin, TurnOrigin::Worker { .. }));
             let summary = self.status.turn.as_ref().and_then(|current| {
                 let duration = u64::try_from(at_ms.checked_sub(current.started_ms)?).ok()?;
@@ -730,6 +787,11 @@ impl SessionState {
                 Some(summary)
             });
             let end = self.main.transcript.len() as u32;
+            if let Some(key) = self.deferred_prompt.take() {
+                if let Some(id) = self.main.transcript.defer_prompt(&key, self.recorded_end) {
+                    self.turn_start = id.0;
+                }
+            }
             if end > self.turn_start {
                 self.recorded_end = end;
                 let user_prompt = self.status.turn.as_ref().and_then(|current| match current.origin {
@@ -752,6 +814,7 @@ impl SessionState {
                 });
             }
             self.status.turn = None;
+            self.status.force_stop_available = false;
             self.status_dirty = true;
             if after_failure || outcome != TurnOutcome::Completed {
                 self.status.async_questions = None;
@@ -867,7 +930,12 @@ impl SessionState {
             stream.transcript.close();
         }
         if self.status.turn.is_some() {
-            self.note(at_ms, phrase!("Interrupted: the connection was lost", "Прервано: связь потеряна"));
+            let text = if reason == DisconnectReason::Requested {
+                phrase!("Interrupted: Syntra closed the connection. Nothing was sent again.", "Прервано: Syntra закрыла подключение. Повторной отправки не было.")
+            } else {
+                phrase!("Interrupted: the connection was lost", "Прервано: связь потеряна")
+            };
+            self.note(at_ms, text);
         }
         if !self.unwritten_replies.is_empty() {
             self.unwritten_replies.clear();
@@ -885,6 +953,8 @@ impl SessionState {
         self.status.link = if quiet { Link::Idle } else { Link::Lost { reason, detail, resumable } };
         self.status.acp_mode = None;
         self.status.connection = None;
+        self.status.wakeup_ms = None;
+        self.status.force_stop_available = false;
         self.status.last_finished_turn = None;
         self.status.turn_files = None;
         self.edits = Edits::default();

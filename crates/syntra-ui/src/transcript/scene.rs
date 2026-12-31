@@ -191,6 +191,10 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                 }
             }
             Body::Assistant { text, complete, .. } => {
+                if text.is_empty() && *complete {
+                    self.scene.height = 0.;
+                    return;
+                }
                 let text = self.cache.assistant(text, self.interact.codex, !complete, self.ui.russian);
                 if text.len() > 65536 && !self.cache.large_table(text) {
                     self.cache.fences.scan(text);

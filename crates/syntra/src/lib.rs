@@ -1,5 +1,5 @@
 mod boot;
-pub use boot::data_folder;
+pub use boot::{data_folder, prepare_data_folder};
 #[cfg(windows)]
 pub use boot::activate_running;
 mod desktop;

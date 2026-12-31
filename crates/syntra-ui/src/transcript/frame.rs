@@ -257,31 +257,39 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         let mut node = Node::new(parent, None, Role::ListItem, label, bounds);
         node.focusable = true;
         view.interact.write_node(node);
-        if self.doc.block(id).is_none() {
+        let missing = self.doc.block(id).is_none();
+        let failed = view.failed_blocks.contains(&id.0);
+        let refresh = self.doc.output_refresh(id);
+        if missing {
             view.interact.missing.push((bounds, id));
-            if view.failed_blocks.contains(&id.0) {
-                if !self.stats.visible.contains(&id.0) || id.0 > self.stats.visible.start && view.failed_blocks.contains(&(id.0 - 1)) {
-                    return;
+        }
+        if let Some(at) = refresh.filter(|at| *at > self.ui.now) {
+            self.ui.wake_in(at - self.ui.now);
+        } else if missing || refresh.is_some() {
+            if !failed && view.requests.len() < 4096 && view.requests.insert(id.0) {
+                let stream = view.scope();
+                match self.out.last_mut() {
+                    Some(Effect::LoadBlocks { session, stream: s, blocks }) if *session == view.session && *s == stream && blocks.end == id.0 => blocks.end += 1,
+                    _ => self.out.push(Effect::LoadBlocks { session: view.session, stream, blocks: id.0..id.0 + 1 }),
                 }
-                let h = self.ui.px(26.).min(bounds.h);
-                let top = (self.area.y - y).max(0.);
-                let top = if view.failed_blocks.contains(&(id.0 + 1)) { top } else { top.min(bounds.h - h) };
-                let rect = Rect::new(0., top, bounds.w.min(self.ui.px(220.)), h);
-                let label = self.ui.say("Retry loading", "Повторить загрузку");
-                b.scene.items.push(Item { rect, draw: Draw::Button(label.into(), p.text), action: Some(Action::RetryLoad(id)), clip: None });
-            } else {
-                if view.requests.len() < 4096 && view.requests.insert(id.0) {
-                    let stream = view.scope();
-                    match self.out.last_mut() {
-                        Some(Effect::LoadBlocks { session, stream: s, blocks }) if *session == view.session && *s == stream && blocks.end == id.0 => blocks.end += 1,
-                        _ => self.out.push(Effect::LoadBlocks { session: view.session, stream, blocks: id.0..id.0 + 1 }),
-                    }
-                }
-                self.ui.gfx.dl.round_rect(Rect::new(x, y + self.ui.px(6.), bounds.w * 0.46, self.ui.px(7.)), p.border, self.ui.px(3.));
+            }
+        } else {
+            view.requests.remove(&id.0);
+        }
+        if missing && failed {
+            if !self.stats.visible.contains(&id.0) || id.0 > self.stats.visible.start && view.failed_blocks.contains(&(id.0 - 1)) {
                 return;
             }
+            let h = self.ui.px(26.).min(bounds.h);
+            let top = (self.area.y - y).max(0.);
+            let top = if view.failed_blocks.contains(&(id.0 + 1)) { top } else { top.min(bounds.h - h) };
+            let rect = Rect::new(0., top, bounds.w.min(self.ui.px(220.)), h);
+            let label = self.ui.say("Retry loading", "Повторить загрузку");
+            b.scene.items.push(Item { rect, draw: Draw::Button(label.into(), p.text), action: Some(Action::RetryLoad(id)), clip: None });
+        } else if missing {
+            self.ui.gfx.dl.round_rect(Rect::new(x, y + self.ui.px(6.), bounds.w * 0.46, self.ui.px(7.)), p.border, self.ui.px(3.));
+            return;
         }
-        view.requests.remove(&id.0);
         let viewport = self.area.y - y..self.area.bottom() - y;
         self.stats.missing_text += b.scene.paged.iter().filter(|page| page.misses(&viewport)).count();
         let cwd = |leaf| match (leaf, self.doc.block(id).map(|b| &b.body)) {

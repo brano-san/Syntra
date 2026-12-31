@@ -29,6 +29,18 @@ fn formatted(value: u64) -> String {
     result
 }
 
+fn source(usage: &TurnUsage, ru: bool) -> Item {
+    let text = match (usage.usage_source, ru) {
+        (Some(UsageSource::ModelTotals), true) => "Итог по всем моделям",
+        (Some(UsageSource::ModelTotals), false) => "Total across all models",
+        (Some(UsageSource::Mixed), true) => "Часть данных только по основному агенту",
+        (Some(UsageSource::Mixed), false) => "Some results cover only the main agent",
+        (_, true) => "Только основной агент",
+        (_, false) => "Main agent only",
+    };
+    Item::new(text, Action::Disabled).decor(Decor::Footnote)
+}
+
 impl App {
     pub(super) fn show_turn_metrics(&mut self, session: SessionId, block: BlockId, provider: ProviderKind, target: &Target, summary: Arc<TurnSummary>, anchor: Rect) {
         let report = Report::Detailed(Arc::new(Details { provider, target: target.clone(), summary }));
@@ -70,6 +82,12 @@ impl App {
                     rows.push(counter(say("Included in cache writes", "Из них записано в кеш"), u.cache_write));
                 }
                 rows.push(counter(say("Output tokens", "Выходные токены"), u.output));
+                if c.meta.provider == ProviderKind::Claude {
+                    if u.main_agent_tokens.is_some() {
+                        rows.push(counter(say("Main agent", "Основной агент"), u.main_agent_tokens));
+                    }
+                    rows.push(source(&u, l.0));
+                }
                 if u.partial {
                     rows.push(Item::new(say("Some counters are unavailable.", "Часть счётчиков недоступна."), Action::Disabled).decor(Decor::Footnote));
                 }
@@ -117,6 +135,7 @@ impl Details {
             rows.push(heading(say("Tokens", "Токены")));
             let counts = [
                 (say("Total", "Всего"), usage.token_count()),
+                (say("Main agent", "Основной агент"), usage.main_agent_tokens),
                 (say("Input", "Входящие"), usage.input),
                 (say("From cache", "Из кеша"), usage.cached_input),
                 (say("Written to cache", "Записано в кеш"), usage.cache_write),
@@ -130,6 +149,9 @@ impl Details {
                     exact.push((name, n));
                     copy_tokens.push(format!("{name}\t{n}"));
                 }
+            }
+            if self.provider == ProviderKind::Claude {
+                rows.push(source(&usage, ru));
             }
             if let Some(hit) = usage.hit_rate() {
                 rows.push(metric(say("Cache hit", "Попадание в кеш"), format!("{}%", decimal(hit, ru))));

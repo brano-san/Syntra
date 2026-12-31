@@ -1,7 +1,7 @@
 use super::*;
 use syntra_providers::claude::ClaudeAdapter;
 
-fn start_claude() -> (Engine, Arc<Log>, ConnectionId) {
+pub(super) fn start_claude() -> (Engine, Arc<Log>, ConnectionId) {
     let (mut e, log) = engine();
     let conn = start(&mut e, &log, A, ProviderKind::Claude);
     let mut adapter = ClaudeAdapter::new(conn, A, e.sessions[&A].spec());
@@ -102,4 +102,20 @@ fn acp_slash_journal_rechecks_catalog_even_after_reannouncement() {
     assert_eq!(sent(&e, A), Delivery::Rejected);
     e.effect(request());
     assert!(log.lines().is_empty() && e.sessions[&A].pending.is_none());
+}
+
+#[test]
+fn remote_control_holds_idle_process_only_until_disabled() {
+    let (mut e, log, conn) = start_claude();
+    for enabled in [true, false] {
+        let profile = e.quota.profile(&e.sessions[&A].scope());
+        e.command(CommandEnvelope { session: A, connection: conn, command: AgentCommand::ClaudeRemote { request: 7, enabled, profile } });
+        let request = log.requests().pop().unwrap();
+        e.written(conn, None);
+        let frame = serde_json::json!({"type":"control_response","response":{"request_id":request["request_id"],"subtype":"success","response":{}}});
+        e.host_event(HostEvent::Line { connection: conn, bytes: serde_json::to_vec(&frame).unwrap() });
+        e.tick();
+        advance(&mut e, 601000);
+        assert_eq!(e.processes.contains_key(&conn), enabled);
+    }
 }

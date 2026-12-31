@@ -36,6 +36,9 @@ fn usage_popup_for_each_provider_is_available_from_the_saved_turn_in_both_langua
             s.wait(title, |tree| has(tree, Role::Menu, title));
             let label = if ru { "Всего" } else { "Total" };
             assert_eq!(s.node(Role::Text, label).value.as_deref(), Some(if codex { "15" } else { "3" }));
+            if !codex {
+                assert_eq!(s.node(Role::Text, if ru { "Основной агент" } else { "Main agent" }).value.as_deref(), Some("3"));
+            }
             s.move_to((30., 10.));
             s.shot(&format!("metrics-details-{codex}-{ru}"));
             s.click(Role::MenuItem, if ru { "Копировать точные" } else { "Copy exact" });
@@ -62,6 +65,9 @@ fn usage_popup_for_each_provider_is_available_from_the_saved_turn_in_both_langua
             s.wait_text(input);
             assert_eq!(s.node(Role::Text, input).value.as_deref(), Some(if codex { "10" } else { "2" }));
             assert_eq!(s.node(Role::Text, output).value.as_deref(), Some(if codex { "5" } else { "1" }));
+            if !codex {
+                assert_eq!(s.node(Role::Text, if ru { "Основной агент" } else { "Main agent" }).value.as_deref(), Some("3"));
+            }
             assert!(!s.tree().nodes.iter().any(|n| shows(n, "USD")));
             s.shot(&format!("turn-usage-{codex}-{ru}"));
             s.key(Key::Escape, Mods::NONE);

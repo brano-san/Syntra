@@ -44,6 +44,7 @@ mod accounts;
 mod desktop;
 mod history;
 mod workload;
+mod first_run;
 use syntra_core::session::{SessionState, Resume};
 use syntra_gfx::testing::TestText;
 use syntra_gfx::shell::Placement;
@@ -1056,6 +1057,96 @@ fn workspace_waits_for_discovery_once_and_keeps_original_tab() {
         assert_eq!(a.chats[&id].meta.root.target, target);
         assert!(a.chats[&other].meta.root.path.is_empty());
     }
+}
+
+#[test]
+fn history_backups_are_listed_and_revealed_from_diagnostics() {
+    for (language, date, size) in [(Language::English, "2024-01-01", "2 MiB"), (Language::Russian, "01.01.2024", "2 МиБ")] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        a.set_zone(crate::zone::Zone::fixed(0));
+        let mut copies: Vec<_> = (0..3).map(|number| syntra_core::records::HistoryBackup { path: format!("/data/syntra.db.backup.{number}"), number, damaged: false, size: 2 << 20, modified_ms: 1704110400000 }).collect();
+        copies.push(syntra_core::records::HistoryBackup { path: "/data/syntra.db.damaged.2".into(), damaged: true, ..copies[2].clone() });
+        a.update(Update::HistoryBackups(copies));
+        a.drain();
+        a.show(Panel::Settings, Rect::default());
+        a.category(preferences::Page::Diagnostics);
+        for width in [1280., 640.] {
+            frame(&mut a, width);
+            let rows = &a.popup.as_ref().unwrap().entries;
+            let backups: Vec<_> = rows.iter().filter(|row| matches!(row.action, Action::Setting(Setting::RevealBackup(_)))).collect();
+            assert_eq!(backups.len(), 4);
+            assert!(backups[3].detail.contains(if language == Language::English { "Damaged database" } else { "Повреждённая база" }));
+            assert!(backups.iter().all(|row| row.detail.contains(date) && row.detail.contains(size)));
+        }
+        a.setting(Setting::RevealBackup(2));
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::OpenResource { target: Target::Local, action: OpenAction::Reveal, path, .. } if path == "/data/syntra.db.backup.2")));
+        a.setting(Setting::RevealBackup(3));
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::OpenResource { target: Target::Local, action: OpenAction::Reveal, path, .. } if path == "/data/syntra.db.damaged.2")));
+    }
+}
+
+#[test]
+fn icon_ack_preserves_pending_project_edits_and_ignores_older_versions() {
+    let mut a = scene(1);
+    let p = &mut a.projects[0];
+    let id = p.id;
+    p.name = "Renamed".into();
+    p.collapsed = true;
+    let expected = Project { icon_revision: 3, has_icon: true, ..p.clone() };
+    a.update(Update::IconSaved { project: id, revision: 3, has_icon: true });
+    a.update(Update::IconSaved { project: id, revision: 2, has_icon: false });
+    a.drain();
+    assert_eq!(a.projects[0], expected);
+}
+
+#[test]
+fn repeated_session_query_does_not_duplicate_late_hits() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let session = a.current().unwrap();
+    let response = || Update::SessionHits { session, query: "abc".into(), blocks: vec![BlockId(1), BlockId(2)], complete: true };
+    key(&mut a, &mut cx, Key::Char('f'), Mods::CTRL);
+    a.event(Event::Text("abc".into()), &mut cx);
+    let later = Instant::now() + Duration::from_secs(1);
+    a.save_due(later, false);
+    a.event(Event::Text("d".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Backspace, Mods::NONE);
+    a.update(response());
+    a.drain();
+    a.save_due(later, false);
+    a.update(response());
+    a.drain();
+    assert_eq!(a.found, [BlockId(1), BlockId(2)]);
+}
+
+#[test]
+fn session_search_waits_for_a_pause_and_cancels_when_closed() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    key(&mut a, &mut cx, Key::Char('f'), Mods::CTRL);
+    for letter in ["a", "b", "c"] {
+        a.event(Event::Text(letter.into()), &mut cx);
+        a.save_due(Instant::now(), false);
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::FindInSession { .. })));
+    }
+    let later = Instant::now() + Duration::from_secs(1);
+    a.save_due(later, false);
+    a.save_due(later, false);
+    let searches = a
+        .take_effects()
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::FindInSession { session, query } => Some((session, query)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(searches, [(id, "abc".into())]);
+    a.event(Event::Text("d".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    a.save_due(later, false);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::FindInSession { .. })));
 }
 
 #[test]

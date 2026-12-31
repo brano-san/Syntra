@@ -100,6 +100,8 @@ pub enum Effect {
     ForkSession(Box<ForkRequest>),
     ReviewSession { parent: SessionId, connection: ConnectionId, request: u64, source: NativeId, profile: syntra_core::quota::QuotaProfile, args: String },
     SandboxClaude { session: SessionId, connection: ConnectionId, enforce: bool },
+    CancelWakeupWait { session: SessionId, connection: ConnectionId, at_ms: i64 },
+    ForceStop { session: SessionId, connection: ConnectionId, turn: NativeId, members: Vec<SessionId> },
     RestartClaude { session: SessionId, connection: ConnectionId },
     SideAsk { codex: Option<NativeId>, session: SessionId, parent: ConnectionId, request: u64, prompt: Arc<str>, profile: syntra_core::quota::QuotaProfile },
     SideCancel { session: SessionId, request: u64 },
@@ -115,9 +117,10 @@ pub enum Effect {
     Submit(Submission),
     ConfirmedSlash { connection: ConnectionId, revision: u64, submission: Submission },
     CheckAttachments { request: u64, target: Target, files: Vec<TargetPath> },
-    Enqueue { session: SessionId, item: Arc<syntra_core::records::QueueItem>, during: Option<(ConnectionId, NativeId)> },
-    Queue { session: SessionId, message: NativeId, action: QueueAction },
+    Enqueue { session: SessionId, item: Arc<syntra_core::records::QueueItem>, during: Option<(ConnectionId, NativeId)>, settings: ProviderSettings },
+    Queue { session: SessionId, message: NativeId, action: QueueAction, settings: ProviderSettings },
     Agent(CommandEnvelope),
+    StopDeliveryWait { session: SessionId, connection: ConnectionId, message: NativeId },
     Reconnect { session: SessionId },
     Recover { session: SessionId, restart: bool },
     ReleaseSession { session: SessionId },
@@ -228,6 +231,8 @@ pub enum MaintenanceFailure {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    HistoryBackups(Vec<syntra_core::records::HistoryBackup>),
+    IconSaved { project: ProjectId, revision: u32, has_icon: bool },
     ChatRoot { session: SessionId, workspace: WorkspaceId, root: Option<TargetPath> },
     Maintenance { request: u64, result: Result<Box<syntra_core::maintenance::Report>, MaintenanceFailure> },
     NpmDownloaded { request: u64, prefix: String },
@@ -264,6 +269,8 @@ pub enum Update {
     CommandResult { session: SessionId, connection: ConnectionId, request: u64, rows: Option<Vec<String>> },
     ReviewCreated { parent: SessionId, connection: ConnectionId, request: u64, meta: Box<SessionMeta> },
     ProviderCommands { session: SessionId, connection: ConnectionId, revision: u64, names: Vec<String> },
+    HistoryFailed(SessionId),
+    HistoryReloaded { stored: Box<StoredSession>, streams: Vec<(NativeId, u32)>, failure: Option<syntra_core::failure::FailureKind> },
     SessionMeta(SessionMeta),
     TuningRejected { session: SessionId, connection: ConnectionId, requested: ProviderSettings, accepted: ProviderSettings },
     SettingsSaved { session: SessionId, settled: Option<ProviderSettings>, success: bool },
@@ -467,6 +474,7 @@ pub enum QueueAction {
     Remove,
     Take(u64),
     Continue,
+    Stop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -481,11 +489,13 @@ pub enum QueuePause {
     Approval,
     Storage,
     ChangedTurn,
+    Unanswered,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct QueueView {
     pub items: Vec<Arc<syntra_core::records::QueueItem>>,
     pub pause: Option<QueuePause>,
+    pub waiting: bool,
     pub busy: bool,
 }

@@ -44,6 +44,8 @@ impl Review {
         let extra = match (self.name.as_str(), l.0) {
             ("ship", true) if args.trim() != "stop" => Some("Может создать коммит, отправить код, открыть пул-реквест и публиковать исправления в ходе наблюдения."),
             ("ship", false) if args.trim() != "stop" => Some("May commit and push code, open a pull request and keep publishing fixes while monitoring it."),
+            ("loop", true) => Some("После 10 минут простоя Syntra может остановить Claude. Запланированные запуски могут быть пропущены."),
+            ("loop", false) => Some("Syntra may stop Claude after 10 idle minutes. Scheduled runs may be missed."),
             ("schedule" | "routines", true) => Some("Команда может создать или запустить облачную задачу, которая расходует лимит даже при закрытой Syntra."),
             ("schedule" | "routines", false) => Some("This may create or start a cloud task that uses quota even when Syntra is closed."),
             ("auto-mode-setup", true) if !args.contains("scope=project depth=here") => Some("Проверьте область анализа. Она может включать историю команд, другие проекты и недавние чаты. Claude предложит правила и не применит их автоматически."),

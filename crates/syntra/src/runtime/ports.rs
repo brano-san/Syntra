@@ -19,6 +19,7 @@ pub enum Error {
     #[cfg(windows)]
     Activated,
     Host(HostError),
+    CommitFailures(HashMap<SessionId, String>),
     Service(String),
 }
 
@@ -26,6 +27,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Host(error) => write!(f, "{error}"),
+            Self::CommitFailures(errors) => f.write_str(errors.values().next().map_or(phrase!("History write failed.", "Не удалось записать историю."), String::as_str)),
             Self::Service(message) => f.write_str(message),
             Self::Busy => f.write_str(phrase!("Syntra’s task queue is full. Wait for a task to finish and try again.", "Очередь задач Syntra заполнена. Дождитесь завершения одной из задач и повторите попытку.")),
             Self::Closed => f.write_str(phrase!("The connection to the background service closed. Check the connection before continuing.", "Связь с фоновой службой прервалась. Проверьте подключение перед продолжением.")),
@@ -140,6 +142,7 @@ pub enum Write {
     Decision(syntra_store::Decision),
     Fork { parent: SessionId, connection: Option<ConnectionId>, revision: u64, background: bool, session: Box<syntra_ui::effect::StoredSession> },
     Commit(Vec<Batch>),
+    Reload(SessionId),
     Import { request: u64, session: Box<syntra_ui::effect::StoredSession>, batches: Vec<Batch>, warnings: u32 },
     History { meta: Box<SessionMeta>, expected: Option<NativeId>, boundary: Option<Batch> },
     Submit { batch: Batch, draft_revision: u64 },

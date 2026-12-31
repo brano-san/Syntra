@@ -6,7 +6,7 @@ mod images;
 pub mod history;
 
 use syntra_core::command::{AgentCommand, SessionSpec, WorkerRun};
-use syntra_core::event::{AgentEvent, DisconnectReason, ProviderKind, Scope};
+use syntra_core::event::{AgentEvent, DisconnectReason, ProviderKind, Scope, TurnOutcome};
 use syntra_core::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use std::fmt;
 
@@ -193,6 +193,13 @@ pub trait Adapter: Send {
     fn abandon_refresh(&mut self) {}
     fn line(&mut self, now_ms: i64, line: &[u8], out: &mut Outbox);
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox);
+    fn answered_elsewhere(&self, _session: SessionId, _message: &NativeId, _turn: &NativeId) -> bool {
+        false
+    }
+    fn unanswered_end(&self, _session: SessionId, _message: &NativeId) -> Option<(NativeId, TurnOutcome)> {
+        None
+    }
+    fn forget_reply(&mut self, _session: SessionId, _message: &NativeId) {}
     fn response_deadline(&self) -> Option<std::time::Instant> {
         None
     }

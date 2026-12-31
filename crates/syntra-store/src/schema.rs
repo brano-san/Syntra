@@ -66,12 +66,23 @@ fn suffix(path: &Path, ext: &str) -> PathBuf {
 }
 
 pub fn lock(path: &Path) -> Result<File> {
-    let file = File::options().read(true).write(true).create(true).truncate(false).open(suffix(path, ".lock"))?;
+    let file = private_options().read(true).create(true).truncate(false).open(suffix(path, ".lock"))?;
     file.try_lock().map_err(|e| match e {
         TryLockError::WouldBlock => Error::Locked,
         TryLockError::Error(e) => e.into(),
     })?;
     Ok(file)
+}
+
+fn private_options() -> fs::OpenOptions {
+    let mut options = File::options();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
 }
 
 fn configure(db: &Connection) -> Result<()> {
@@ -87,21 +98,41 @@ pub fn reader(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-pub fn writer(path: &Path) -> Result<(Connection, u64)> {
-    match open(path) {
-        Err(Error::Database(e)) if matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)) => {
-            let damaged = unique(path, "damaged")?;
-            fs::rename(path, &damaged)?;
-            for ext in ["-wal", "-shm", "-journal"] {
-                let from = suffix(path, ext);
-                if from.try_exists()? {
-                    fs::rename(from, suffix(&damaged, ext))?;
-                }
-            }
-            Err(Error::Damaged(damaged))
-        }
-        other => other,
+pub fn recover(path: &Path, error: Error) -> Error {
+    if matches!(&error, Error::Database(e) if matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase))) {
+        return set_aside(path).map_or_else(|error| error, Error::Damaged);
     }
+    error
+}
+
+fn set_aside(path: &Path) -> Result<PathBuf> {
+    let damaged = unique(path, "damaged")?;
+    fs::rename(path, &damaged)?;
+    for ext in ["-wal", "-shm", "-journal"] {
+        let from = suffix(path, ext);
+        if from.try_exists()? {
+            fs::rename(from, suffix(&damaged, ext))?;
+        }
+    }
+    Ok(damaged)
+}
+
+pub fn compatible_backup(path: &Path) -> Option<PathBuf> {
+    let prefix = format!("{}.backup.", path.file_name()?.to_str()?);
+    let copies = fs::read_dir(path.parent()?).ok()?.flatten().filter(|entry| entry.file_name().to_str().and_then(|name| name.strip_prefix(&prefix)).is_some_and(|number| number.parse::<u16>().is_ok()));
+    let mut dated: Vec<_> = copies.filter_map(|entry| Some((entry.metadata().ok().filter(|meta| meta.is_file())?.modified().ok()?, entry.path()))).collect();
+    dated.sort_unstable();
+    dated.into_iter().rev().map(|(_, copy)| copy).find(|copy| restorable(copy).unwrap_or(false))
+}
+
+fn restorable(copy: &Path) -> Result<bool> {
+    let db = reader(copy)?;
+    let version: i64 = db.query_row("SELECT version FROM schema_version", [], |row| row.get(0))?;
+    if !(1..=SCHEMA_VERSION).contains(&version) {
+        return Ok(false);
+    }
+    let state: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    Ok(state == "ok")
 }
 
 fn unique(path: &Path, tag: &str) -> Result<PathBuf> {
@@ -114,8 +145,97 @@ fn unique(path: &Path, tag: &str) -> Result<PathBuf> {
     Err(Error::BackupNameExhausted)
 }
 
-fn open(path: &Path) -> Result<(Connection, u64)> {
+pub fn backups(database: &Path) -> Result<Vec<HistoryBackup>> {
+    let path = std::path::absolute(database)?;
+    let prefix = format!("{}.", path.file_name().and_then(|n| n.to_str()).ok_or(Error::InvalidData)?);
+    let mut copies = Vec::new();
+    for entry in fs::read_dir(path.parent().ok_or(Error::InvalidData)?)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((kind, suffix)) = name.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|n| n.split_once('.')) else { continue };
+        let damaged = match kind {
+            "backup" => false,
+            "damaged" => true,
+            _ => continue,
+        };
+        let Ok(number) = suffix.parse::<u16>() else { continue };
+        if number >= 1000 || number.to_string() != suffix || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        let modified_ms = metadata.modified()?.duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as i64);
+        copies.push(HistoryBackup { path: entry.path().to_str().ok_or(Error::InvalidData)?.to_owned(), number, damaged, size: metadata.len(), modified_ms });
+    }
+    copies.sort_by_key(|copy| std::cmp::Reverse((copy.modified_ms, copy.number)));
+    Ok(copies)
+}
+
+fn discard_pending(database: &Path) -> Result<()> {
+    let path = std::path::absolute(database)?;
+    let prefix = format!("{}.pending.", path.file_name().and_then(|n| n.to_str()).ok_or(Error::InvalidData)?);
+    for entry in fs::read_dir(path.parent().ok_or(Error::InvalidData)?)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else { continue };
+        let id = ["-journal", "-wal", "-shm"].iter().find_map(|ext| suffix.strip_suffix(ext)).unwrap_or(suffix);
+        if trash::generated_id(id) && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn write_copy(path: &Path, tag: &str, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let destination = unique(path, tag)?;
+    let temporary = suffix(path, &format!(".pending.{}", syntra_core::ids::NativeId::unique().as_str()));
+    private_options().create_new(true).open(&temporary)?;
+    let result = (|| {
+        write(&temporary)?;
+        fs::rename(&temporary, destination)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+fn backup(db: &Connection, path: &Path) -> Result<()> {
+    write_copy(path, "backup", |temporary| {
+        db.execute("VACUUM INTO ?", [temporary.to_str().ok_or(Error::InvalidData)?])?;
+        Ok(())
+    })
+}
+
+pub fn preserve_catalog(db: &Connection, row: &rusqlite::Row<'_>, create: &str) -> Result<()> {
+    let path = Path::new(db.path().filter(|path| !path.is_empty()).ok_or(Error::InvalidData)?);
+    let fields = (0..row.as_ref().column_count()).map(|index| row.get_ref(index).map(rusqlite::types::ToSqlOutput::Borrowed)).collect::<rusqlite::Result<Vec<_>>>()?;
+    write_copy(path, "catalog", |temporary| {
+        let copy = Connection::open_with_flags(temporary, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        copy.pragma_update(None, "synchronous", "FULL")?;
+        copy.execute(create, rusqlite::params_from_iter(fields))?;
+        Ok(())
+    })
+}
+
+pub fn preserve_settings(db: &Connection, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let path = Path::new(db.path().ok_or(Error::InvalidData)?);
+    let mut file = private_options().create_new(true).open(unique(path, "settings")?)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub fn writer(path: &Path) -> Result<(Connection, u64)> {
+    if let Err(error) = discard_pending(path) {
+        eprintln!("Syntra: could not clean up interrupted history backups: {error}");
+    }
     let existing = path.try_exists()? && path.metadata()?.len() > 0;
+    #[cfg(unix)]
+    if !existing {
+        private_options().create(true).truncate(false).open(path)?;
+    }
     let mut db = Connection::open(path)?;
     configure(&db)?;
     let table: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='schema_version')", [], |r| r.get(0))?;
@@ -127,8 +247,7 @@ fn open(path: &Path) -> Result<(Connection, u64)> {
         return Err(Error::InvalidSchema);
     }
     if existing && version < SCHEMA_VERSION {
-        let backup = unique(path, "backup")?;
-        db.execute("VACUUM INTO ?", [backup.to_str().ok_or(Error::InvalidData)?])?;
+        backup(&db, path)?;
     }
     let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
     if mode != "wal" {
@@ -155,7 +274,8 @@ fn open(path: &Path) -> Result<(Connection, u64)> {
             let mut rows = query.query([])?;
             let mut insert = tx.prepare("INSERT OR IGNORE INTO submissions VALUES(?,?)")?;
             while let Some(row) = rows.next()? {
-                if let syntra_core::transcript::Body::User { key, .. } = blocks::body(row.get_ref(1)?.as_blob().map_err(|_| Error::InvalidData)?)? {
+                let Ok(bytes) = row.get_ref(1)?.as_blob() else { continue };
+                if let Ok(syntra_core::transcript::Body::User { key, .. }) = blocks::body(bytes) {
                     insert.execute((row.get::<_, i64>(0)?, key.as_str()))?;
                 }
             }
@@ -176,7 +296,8 @@ fn open(path: &Path) -> Result<(Connection, u64)> {
         let mut stmt = tx.prepare("SELECT session,data FROM workers WHERE running=1")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let mut workers: Workers = decode(row.get_ref(1)?.as_blob().map_err(|_| Error::InvalidData)?)?;
+            let Ok(bytes) = row.get_ref(1)?.as_blob() else { continue };
+            let Ok(mut workers) = decode::<Workers>(bytes) else { continue };
             workers.lose(now, |_| true);
             tx.execute("UPDATE workers SET running=0,data=? WHERE session=?", (encode(&workers)?, row.get::<_, i64>(0)?))?;
         }
@@ -184,3 +305,6 @@ fn open(path: &Path) -> Result<(Connection, u64)> {
     tx.commit()?;
     Ok((db, highest))
 }
+
+#[cfg(test)]
+mod tests;

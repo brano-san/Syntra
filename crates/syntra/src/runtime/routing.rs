@@ -1,4 +1,5 @@
 use super::*;
+use syntra_core::command::ProviderSettings;
 use syntra_core::phrase;
 use syntra_core::transcript::Body;
 use syntra_store::{Decision, DecisionStep};
@@ -12,7 +13,9 @@ pub(super) const ATTACHMENT: &str = phrase!("An attachment belongs to a differen
 pub(super) const HISTORY: &str = phrase!("Cannot continue without the original chat history. Check access to the history or start a new chat.", "Для продолжения нужна исходная история чата. Проверьте доступ к истории или начните новый чат.");
 const CONFLICT: &str = phrase!("The provider returned an ID linked to another chat or history. Reopen the original chat before sending.", "Провайдер вернул идентификатор другого чата или другой истории. Откройте исходный чат перед отправкой.");
 
-fn rejection(reason: RejectReason) -> &'static str {
+pub(super) const SETTINGS_CANCELLED: &str = phrase!("Message not sent because chat settings changed. Review the settings before resending.", "Сообщение не отправлено из-за изменения настроек чата. Проверьте настройки перед повторной отправкой.");
+
+pub(super) fn rejection(reason: RejectReason) -> &'static str {
     match reason {
         RejectReason::StaleConnection => phrase!("The chat connection changed. Wait for reconnection and retry.", "Подключение чата изменилось. Дождитесь восстановления связи и повторите попытку."),
         RejectReason::StaleTurn => phrase!("This turn has finished or is stopping. Check the latest response before continuing.", "Ход уже завершён или останавливается. Проверьте последний ответ перед продолжением."),
@@ -22,6 +25,13 @@ fn rejection(reason: RejectReason) -> &'static str {
         RejectReason::Unsupported => phrase!("The current provider session does not support this action. Check the CLI version and chat mode.", "Провайдер не поддерживает это действие в текущей сессии. Проверьте версию CLI и режим чата."),
         RejectReason::Refused => phrase!("The command was rejected. Check the chat settings and permissions before retrying.", "Команда отклонена. Проверьте настройки чата и разрешения перед повторной попыткой."),
     }
+}
+
+pub(super) const SETTINGS_CHANGED: &str =
+    phrase!("Chat settings changed before sending. Review the model, reasoning effort and permissions, then resend.", "Настройки чата изменились до отправки. Проверьте модель, уровень усилия и разрешения, затем отправьте сообщение заново.");
+
+pub(super) fn settings_changed(current: &ProviderSettings, chosen: &ProviderSettings) -> bool {
+    current.model.is_some() && chosen.model != current.model || current.effort.as_deref().is_some_and(|e| e != "default") && chosen.effort != current.effort || current.permissions != chosen.permissions || current.fast != chosen.fast
 }
 
 impl Engine {
@@ -42,6 +52,7 @@ impl Engine {
                 Some(text) => localize(text),
                 None => *detail = Some(self.local(rejection(*reason))),
             },
+            AgentEvent::InterruptRejected { detail, .. } => localize(detail),
             AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { message }, .. } => localize(message),
             _ => {}
         }
@@ -50,18 +61,46 @@ impl Engine {
                 self.continuation_rejected(id, key);
             }
         }
+        if scope == Scope::Foreground && matches!(&event, AgentEvent::MessageSent { .. } | AgentEvent::MessageAccepted { .. } | AgentEvent::TurnStarted { .. }) {
+            if let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection().is_some() && s.meta.history.claude_unwritten) {
+                Arc::make_mut(&mut slot.meta.history).claude_unwritten = false;
+                if let Some(external) = &slot.meta.external_id {
+                    slot.open = Open::Resume(external.clone());
+                    self.save_history(id);
+                }
+            }
+        }
         self.queue_event(id, &scope, &event);
         self.capture_image(id, &mut event);
+        let now = self.now;
         let Some(slot) = self.sessions.get_mut(&id) else { return };
         if let Some(connection) = slot.connection() {
             if scope == Scope::Foreground {
                 let key = match &event {
-                    AgentEvent::MessageAccepted { key } | AgentEvent::CommandRejected { message: Some(key), .. } | AgentEvent::TurnStarted { origin: TurnOrigin::User { message: key }, .. } => Some(key),
+                    AgentEvent::MessageAccepted { key } | AgentEvent::MessageUnconfirmed { key } | AgentEvent::CommandRejected { message: Some(key), .. } | AgentEvent::TurnStarted { origin: TurnOrigin::User { message: key }, .. } => Some(key),
                     _ => None,
                 };
                 if key.is_some() && key == slot.waiting.as_ref() {
                     slot.waiting = None;
                     slot.permitted = None;
+                }
+                let settled = match &event {
+                    AgentEvent::MessageAccepted { .. } if slot.meta.provider == ProviderKind::Codex => false,
+                    AgentEvent::UserTurnConfirmed { message, .. } => slot.unconfirmed.as_ref().is_some_and(|u| u.message == *message),
+                    AgentEvent::TurnEnded { turn, outcome } => match slot.state.status().turn.as_ref().filter(|t| t.id == *turn && t.origin == TurnOrigin::Unknown) {
+                        Some(active) if slot.meta.provider == ProviderKind::Codex => {
+                            if let Some(unconfirmed) = slot.unconfirmed.as_mut() {
+                                unconfirmed.ended = Some(queue::Ended::new(turn.clone(), active.interrupting, outcome, now));
+                            }
+                            false
+                        }
+                        Some(_) => slot.meta.provider != ProviderKind::Claude || slot.waiting.as_ref() != slot.unconfirmed.as_ref().map(|u| &u.message),
+                        None => false,
+                    },
+                    _ => key.is_some_and(|key| slot.unconfirmed.as_ref().is_some_and(|u| u.message == *key)),
+                };
+                if settled {
+                    slot.unconfirmed = None;
                 }
             }
             slot.text_only = matches!(event, AgentEvent::TextDelta { .. }) && (slot.text_only || !slot.state.has_changes());
@@ -72,6 +111,9 @@ impl Engine {
             let confirm = scope == Scope::Foreground && matches!(&event, AgentEvent::UserTurnConfirmed { turn, .. } if slot.during(turn));
             metrics::event(&event);
             slot.state.apply(SessionEvent { connection, session: id, scope, event, at_ms: self.ms });
+            if !slot.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
+                slot.interrupt_deadline = None;
+            }
             let fresh = if capture || confirm {
                 slot.turn_git.take_if(|(conn, message, _)| *conn == connection && slot.state.status().turn.as_ref().is_some_and(|t| matches!(&t.origin, TurnOrigin::User { message: key } if key == message))).map(|(_, _, stats)| stats)
             } else {
@@ -91,6 +133,7 @@ impl Engine {
                 }
             }
         }
+        self.show_wait(id);
     }
 
     pub(super) fn reject(&mut self, id: SessionId, message: Option<NativeId>, reason: RejectReason) {
@@ -124,12 +167,8 @@ impl Engine {
             Some(DISABLED)
         } else if s.meta.settings.awaiting_catalog || sub.settings.awaiting_catalog {
             Some(CATALOG)
-        } else if s.meta.settings.model.is_some() && sub.settings.model != s.meta.settings.model
-            || s.meta.settings.effort.as_deref().is_some_and(|e| e != "default") && sub.settings.effort != s.meta.settings.effort
-            || s.meta.settings.permissions != sub.settings.permissions
-            || s.meta.settings.fast != sub.settings.fast
-        {
-            Some(phrase!("Chat settings changed before sending. Review the model, reasoning effort and permissions, then resend.", "Настройки чата изменились до отправки. Проверьте модель, уровень усилия и разрешения, затем отправьте сообщение заново."))
+        } else if settings_changed(&s.meta.settings, &sub.settings) {
+            Some(SETTINGS_CHANGED)
         } else if sub.attachments.iter().any(|a| a.source.target != s.meta.root.target) {
             Some(ATTACHMENT)
         } else if s.messages.contains(&sub.message) || s.state.transcript().live().any(|b| matches!(&b.body,Body::User{key,..} if key==&sub.message)) {
@@ -192,6 +231,10 @@ impl Engine {
     }
 
     pub(super) fn cancel_unwritten(&mut self, id: SessionId) {
+        self.cancel_unwritten_because(id, rejection(RejectReason::Busy));
+    }
+
+    pub(super) fn cancel_unwritten_because(&mut self, id: SessionId, detail: &str) {
         let Some(s) = self.sessions.get_mut(&id) else { return };
         let Some(conn) = s.connection() else { return };
         if let Some(pending) = s.pending.take() {
@@ -199,7 +242,7 @@ impl Engine {
             if let Some(p) = self.processes.get_mut(&conn) {
                 p.deferred.retain(|session| *session != id);
             }
-            self.reject(id, Some(pending.submission.message), RejectReason::Busy);
+            self.reject_with(id, Some(pending.submission.message), RejectReason::Busy, detail);
             return;
         }
         let Some(key) = s.waiting.as_ref() else { return };
@@ -207,7 +250,7 @@ impl Engine {
         if s.permitted.is_some() || buffered {
             let key = s.waiting.take();
             s.permitted = None;
-            self.reject(id, key, RejectReason::Busy);
+            self.reject_with(id, key, RejectReason::Busy, detail);
             self.disconnect(id, DisconnectReason::Requested, String::new());
         }
     }
@@ -246,6 +289,7 @@ impl Engine {
             }
         }
         let Some(Pending { submission: Submission { steer, text, attachments, message, mut settings, .. }, confirmed_slash, git, .. }) = s.pending.take() else { return };
+        let steering = steer.is_some();
         let command = if let Some((expected, turn)) = steer {
             if expected != conn || !s.during(&turn) || s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
                 self.reject(id, Some(message), RejectReason::StaleTurn);
@@ -281,9 +325,29 @@ impl Engine {
             };
         }
         s.permitted = Some(message.clone());
+        if !steering {
+            s.unconfirmed = Some(queue::Unconfirmed::new(message.clone()));
+        }
         s.waiting = Some(message);
         let now = self.ms;
         self.call(conn, |a, out| a.command(now, id, command, out));
+    }
+
+    pub(super) fn force_stop(&mut self, id: SessionId, connection: ConnectionId, turn: NativeId, members: Vec<SessionId>) {
+        let Some(s) = self.sessions.get(&id).filter(|s| s.connection() == Some(connection)) else {
+            self.reject(id, None, RejectReason::StaleConnection);
+            return;
+        };
+        if !s.during(&turn) || !s.state.status().force_stop_available {
+            self.reject(id, None, RejectReason::StaleTurn);
+            return;
+        }
+        if !self.processes.get(&connection).is_some_and(|p| p.members.len() == members.len() && p.members.iter().all(|member| members.contains(member))) {
+            self.reject_with(id, None, RejectReason::Busy, phrase!("The chats sharing this process changed. Review the list again.", "Список чатов этого процесса изменился. Проверьте его ещё раз."));
+            return;
+        }
+        let detail = self.local(phrase!("Process stopped by request. The result is unknown. Check the chat before resending.", "Процесс остановлен по запросу. Результат неизвестен. Проверьте чат перед повторной отправкой."));
+        self.stop(connection, DisconnectReason::ProcessExited, detail);
     }
 
     pub(super) fn command(&mut self, envelope: CommandEnvelope) {
@@ -359,6 +423,9 @@ impl Engine {
             }
             if let Some(turn) = interrupt {
                 s.state.interrupting(&turn);
+                if !s.meta.provider.is_acp() {
+                    s.interrupt_deadline = Some((turn, self.now + Duration::from_secs(15)));
+                }
                 self.pause_queue(id, QueuePause::Stop);
             }
         }
@@ -420,6 +487,24 @@ impl Engine {
             }
             if routed.scope == Scope::Foreground {
                 match routed.event {
+                    AgentEvent::WakeupCancelled => {
+                        if self.wakeups {
+                            if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.meta.provider == ProviderKind::Claude) {
+                                s.wakeup_due = None;
+                                s.state.wakeup(None);
+                            }
+                        }
+                        continue;
+                    }
+                    AgentEvent::WakeupScheduled { at_ms } => {
+                        if self.wakeups && at_ms > self.ms && at_ms <= self.ms.saturating_add(3_600_000) {
+                            if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.meta.provider == ProviderKind::Claude) {
+                                s.wakeup_due = Some(self.now + Duration::from_millis((at_ms - self.ms) as u64));
+                                s.state.wakeup(Some(at_ms));
+                            }
+                        }
+                        continue;
+                    }
                     AgentEvent::Ready(ready) => {
                         self.attached(conn, id, ready);
                         attached.push(id);
@@ -721,6 +806,7 @@ impl Engine {
             let tag = line.message.or_else(|| approval.map(|_| NativeId::unique()));
             p.writing = Some((line.session, tag.clone(), approval));
             if let Err(e) = self.ports.host.send(HostCommand::Write { connection: conn, bytes: line.bytes, urgent: line.urgent, tag }) {
+                p.writing = None;
                 self.stop(conn, DisconnectReason::ProcessExited, e.context(phrase!("Could not pass the request to the provider.", "Не удалось передать запрос провайдеру.")).to_string());
             }
             return;

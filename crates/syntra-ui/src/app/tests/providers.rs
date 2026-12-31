@@ -32,7 +32,11 @@ fn unavailable_suggestions_hold_drafts_until_explicit_choice_or_real_discovery()
         assert_eq!(a.chats[&id].editor.draft.text, "held");
         let setup = |target, setup| Update::Setup { login: None, provider: kind, target, setup };
         a.update(setup(Target::wsl("guid", "Ubuntu", "dev"), discovery(kind)));
-        a.update(setup(Target::Local, model_setup("Other")));
+        let mut other = model_setup("Other");
+        if let ProviderSetup::Ready { models, .. } = &mut other {
+            models.remove(0);
+        }
+        a.update(setup(Target::Local, other));
         frame(&mut a, 1280.);
         assert!(a.chats[&id].meta.settings.awaiting_catalog);
         a.choose(id, Choice::Model(kind, Some("id2".into())));

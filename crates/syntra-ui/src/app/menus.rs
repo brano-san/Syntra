@@ -380,6 +380,17 @@ impl App {
                     rows.push(row(L::EnableFull, live.map_or(A::Pick(id, Choice::Permission(PermissionMode::Full)), |(conn, turn)| A::LiveMode(id, conn, turn, PermissionMode::Full))));
                 }
             }
+            Panel::ForceStop(id, connection, turn) => {
+                let mut members = self.chats.iter().filter_map(|(&s, c)| (c.status.connection == Some(connection)).then_some(s)).collect::<Vec<_>>();
+                members.sort_unstable_by_key(|s| s.0);
+                rows.push(Item::new(if l.0 { "Результат активных ходов останется неизвестным. История сохранится." } else { "Active turn results will be unknown. Chat history will be kept." }, A::Disabled));
+                rows.push(Item::new(if l.0 { "Отключатся следующие чаты" } else { "These chats will disconnect" }, A::Disabled));
+                for s in &members {
+                    rows.push(Item::new(format!("{} · #{}", self.chats[s].title(l), s.0), A::Disabled));
+                }
+                rows.push(row(L::Cancel, A::Dismiss));
+                rows.push(Item::new(if l.0 { "Остановить процесс" } else { "Stop process" }, A::ForceStop(id, connection, turn, members)));
+            }
             Panel::Clear(id) => {
                 if let Some(c) = self.chats.get(&id) {
                     rows.push(Item::new(c.title(l).into_owned(), A::Disabled).decor(Decor::Heading));

@@ -473,7 +473,7 @@ impl Adapter for AcpAdapter {
         }
     }
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {
-        let detail = crate::diagnostic::exit(self.agent.label(), code, crate::diagnostic::cause(stderr_tail));
+        let detail = crate::diagnostic::exit(self.agent.label(), code, crate::diagnostic::stderr_cause(stderr_tail));
         self.disconnect(DisconnectReason::ProcessExited, &detail, out)
     }
     fn response_deadline(&self) -> Option<Instant> {

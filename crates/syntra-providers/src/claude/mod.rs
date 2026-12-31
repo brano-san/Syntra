@@ -6,6 +6,7 @@ use syntra_core::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 mod wire;
 mod control;
@@ -17,6 +18,7 @@ mod quota;
 mod tests;
 
 const LIMIT: usize = 4096;
+const DELIVERY_WAIT: Duration = Duration::from_secs(120);
 const SLASH_EXPIRED: &str = phrase!("Command unavailable in this Claude session", "Команда недоступна в этой сессии Claude");
 const UNEXPECTED_FULL: &str = phrase!("Claude Code enabled full access without approval", "Claude Code включил полный доступ без подтверждения");
 const FIELD_BYTES: usize = 256 << 10;
@@ -82,6 +84,23 @@ struct Pending {
     slash: bool,
 }
 
+struct Sent {
+    key: NativeId,
+    uuid: NativeId,
+    written: bool,
+}
+
+struct LatePrompt {
+    key: NativeId,
+    uuid: NativeId,
+    replayed: bool,
+}
+
+enum DeliveryWait {
+    FirstResponse(Instant),
+    NextTurn(Instant),
+}
+
 enum Control {
     Init,
     Model(Option<String>),
@@ -89,7 +108,7 @@ enum Control {
     Mode(PermissionMode),
     LiveMode(PermissionMode, u64),
     Usage(i64),
-    Remote(u64),
+    Remote(u64, bool),
     Interrupt(NativeId),
     Stop(WorkerRun),
 }
@@ -106,6 +125,8 @@ struct Stream {
     compacted: bool,
     messages: HashMap<NativeId, wire::Message>,
     snapshots: VecDeque<NativeId>,
+    assistant_blocks: HashMap<NativeId, Vec<NativeId>>,
+    tracked_blocks: usize,
     current: Option<NativeId>,
     tasks: Vec<(String, PlanStep)>,
 }
@@ -130,18 +151,24 @@ pub struct ClaudeAdapter {
     renewable: bool,
     secret_sent: bool,
     result_index: Option<u64>,
+    echoes_prompt_ids: bool,
     user_turn_ended: bool,
     account: Option<String>,
     account_tag: Option<u64>,
     plan: Option<String>,
     quota_read: bool,
     remote_available: bool,
+    remote_enabled: bool,
     requests: HashMap<String, Control>,
     serial: u64,
     pending: Option<Pending>,
-    sent: Option<NativeId>,
+    sent: Option<Sent>,
+    late_prompts: VecDeque<LatePrompt>,
+    delivery_wait: Option<DeliveryWait>,
+    steering_probe: bool,
+    can_steer: bool,
+    steering: Option<Sent>,
     commands: Vec<String>,
-    slash_result: bool,
     slash_messages: VecDeque<NativeId>,
     compacting: bool,
     interrupt: Option<NativeId>,
@@ -199,18 +226,24 @@ impl ClaudeAdapter {
             renewable: false,
             secret_sent: false,
             result_index: None,
+            echoes_prompt_ids: false,
             user_turn_ended: false,
             account: None,
             account_tag: None,
             plan: None,
             quota_read: false,
             remote_available: false,
+            remote_enabled: false,
             requests: HashMap::new(),
             serial: 0,
             pending: None,
             sent: None,
+            late_prompts: VecDeque::new(),
+            delivery_wait: None,
+            steering_probe: false,
+            can_steer: false,
+            steering: None,
             commands: Vec::new(),
-            slash_result: false,
             slash_messages: VecDeque::new(),
             compacting: false,
             interrupt: None,
@@ -226,6 +259,12 @@ impl ClaudeAdapter {
             uuids: HashSet::new(),
             malformed: 0,
             unknown: 0,
+        }
+    }
+
+    pub fn enable_steering_probe(&mut self) {
+        if !self.started && !self.asks_only {
+            self.steering_probe = true;
         }
     }
 
@@ -247,7 +286,29 @@ impl ClaudeAdapter {
     }
 
     fn busy(&self) -> bool {
-        self.turn(&Scope::Foreground).is_some() || self.pending.is_some() || self.sent.is_some() || self.compacting || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_) | Control::LiveMode(..)))
+        self.turn(&Scope::Foreground).is_some()
+            || self.pending.is_some()
+            || self.sent.is_some()
+            || self.steering.is_some()
+            || self.compacting
+            || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_) | Control::LiveMode(..)))
+    }
+
+    fn remember_prompt(&mut self, sent: Sent, replayed: bool) {
+        if self.late_prompts.len() == syntra_core::transcript::LATE_PROMPT_LIMIT {
+            self.late_prompts.pop_front();
+        }
+        self.late_prompts.push_back(LatePrompt { key: sent.key, uuid: sent.uuid, replayed });
+    }
+
+    fn unconfirmed(&mut self, out: &mut Outbox) {
+        self.delivery_wait = None;
+        if let Some(sent) = self.sent.take() {
+            self.emit(out, AgentEvent::MessageUnconfirmed { key: sent.key.clone() });
+            self.remember_prompt(sent, false);
+        } else if let Some(sent) = self.steering.take() {
+            self.emit(out, AgentEvent::MessageUnconfirmed { key: sent.key });
+        }
     }
 
     fn prepare(&mut self, pending: Pending, out: &mut Outbox) {
@@ -299,6 +360,7 @@ impl ClaudeAdapter {
             return;
         }
         self.closed = true;
+        self.delivery_wait = None;
         if signed_out(error) || self.signed_out {
             reason = DisconnectReason::SignedOut;
             self.sign_out(out)
@@ -328,8 +390,12 @@ fn operation_key(connection: ConnectionId, id: &str) -> NativeId {
     format!("c{}/op/{id}", connection.0).into()
 }
 
-fn user_line(text: &str) -> Vec<u8> {
-    encode(json!({"type":"user","message":{"role":"user","content":text},"session_id":"","parent_tool_use_id":null}))
+fn user_line(text: &str, uuid: &NativeId, steer: bool) -> Vec<u8> {
+    let mut message = json!({"type":"user","uuid":uuid,"message":{"role":"user","content":text},"session_id":"","parent_tool_use_id":null});
+    if steer {
+        message["priority"] = json!("next");
+    }
+    encode(message)
 }
 
 fn signed_out(error: &str) -> bool {
@@ -401,6 +467,9 @@ impl Adapter for ClaudeAdapter {
         if let Some(effort) = &self.spec.settings.effort {
             args.extend(["--effort", effort]);
         }
+        if self.steering_probe {
+            args.push("--replay-user-messages");
+        }
         if !self.asks_only && self.spec.settings.permissions != PermissionMode::Full {
             args.push("--allow-dangerously-skip-permissions");
         }
@@ -459,10 +528,22 @@ impl Adapter for ClaudeAdapter {
         }
     }
 
+    fn written(&mut self, message: &NativeId, _: &mut Outbox) {
+        if let Some(sent) = self.sent.as_mut().filter(|s| s.key == *message) {
+            sent.written = true;
+            if self.turn(&Scope::Foreground).is_none() && self.delivery_wait.is_none() {
+                self.delivery_wait = Some(DeliveryWait::FirstResponse(Instant::now() + DELIVERY_WAIT));
+            }
+        }
+    }
+
     fn discard(&mut self, line: &crate::Line) {
-        if line.message.is_some() && self.sent == line.message {
+        if line.message.is_some() && self.sent.as_ref().map(|sent| &sent.key) == line.message.as_ref() {
             self.sent = None;
-            self.slash_result = false;
+            self.delivery_wait = None;
+        } else if line.message.is_some() && self.steering.as_ref().map(|sent| &sent.key) == line.message.as_ref() {
+            self.steering = None;
+            self.delivery_wait = None;
         } else if line.slash.is_some() {
             self.compacting = false;
         }
@@ -530,7 +611,19 @@ impl Adapter for ClaudeAdapter {
                     self.prepare(Pending { key: message, text, settings, slash: false }, out)
                 }
             }
-            AgentCommand::Steer { turn, message, .. } => self.reject(out, Some(message), if active == Some(&turn) { RejectReason::Unsupported } else { RejectReason::StaleTurn }, None),
+            AgentCommand::Steer { turn, message, text, attachments } => {
+                if active != Some(&turn) || self.interrupt.is_some() {
+                    self.reject(out, Some(message), RejectReason::StaleTurn, None)
+                } else if !self.can_steer || !attachments.is_empty() || claude_slash_name(&text).is_some() || text.trim().is_empty() {
+                    self.reject(out, Some(message), RejectReason::Unsupported, None)
+                } else if self.sent.is_some() || self.steering.is_some() || !self.approvals.is_empty() || self.signed_out || !self.parent.user || self.parent.slash {
+                    self.reject(out, Some(message), RejectReason::Busy, None)
+                } else {
+                    let uuid = NativeId::unique();
+                    out.write_message(session, message.clone(), Some(turn), user_line(&text, &uuid, true));
+                    self.steering = Some(Sent { key: message, uuid, written: false });
+                }
+            }
             AgentCommand::ChangePermission { turn, mode: target, request } => {
                 if active != Some(&turn) || self.interrupt.is_some() || !self.initialized || self.signed_out || self.asks_only || !self.provider().supports_permission(target) || self.requests.values().any(|r| matches!(r, Control::Mode(_) | Control::LiveMode(..))) {
                     self.emit(out, AgentEvent::CommandResult { request, rows: None });
@@ -549,10 +642,10 @@ impl Adapter for ClaudeAdapter {
                 }
             }
             AgentCommand::ClaudeRemote { request, enabled, .. } => {
-                if !self.initialized || self.asks_only || self.signed_out || !self.remote_available || self.requests.values().any(|r| matches!(r, Control::Remote(_))) || enabled && (self.busy() || !self.approvals.is_empty()) {
+                if !self.initialized || self.asks_only || self.signed_out || !self.remote_available || self.requests.values().any(|r| matches!(r, Control::Remote(..))) || enabled && (self.busy() || !self.approvals.is_empty()) {
                     self.emit(out, AgentEvent::CommandResult { request, rows: None });
                 } else {
-                    self.control(out, Control::Remote(request), json!({"subtype":"remote_control","enabled":enabled}));
+                    self.control(out, Control::Remote(request, enabled), json!({"subtype":"remote_control","enabled":enabled}));
                 }
             }
             AgentCommand::Codex { .. } => self.reject(out, None, RejectReason::Unsupported, None),
@@ -564,7 +657,7 @@ impl Adapter for ClaudeAdapter {
                 } else {
                     self.suggestion_turn = None;
                     self.compacting = true;
-                    out.write_slash(session, None, "compact", user_line("/compact"))
+                    out.write_slash(session, None, "compact", user_line("/compact", &NativeId::unique(), false))
                 }
             }
             AgentCommand::ReadWorker { .. } | AgentCommand::MessageWorker { .. } => self.reject(out, None, RejectReason::Unsupported, None),
@@ -608,11 +701,36 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {
-        let detail = crate::diagnostic::exit("Claude Code", code, failure(stderr_tail, self.secret_sent));
+        let cause = if self.secret_sent {
+            None
+        } else if signed_out(stderr_tail) {
+            failure(stderr_tail, false)
+        } else if stderr_tail.lines().any(|line| {
+            let lower = line.trim().to_ascii_lowercase();
+            lower.strip_prefix("error:").unwrap_or(&lower).trim_start().starts_with("unknown option ")
+        }) {
+            Some(phrase!("Update Claude Code to version 2.1.211 or later and reconnect.", "Обновите Claude Code до версии 2.1.211 или новее и подключитесь заново."))
+        } else {
+            crate::diagnostic::stderr_cause(stderr_tail)
+        };
+        let detail = crate::diagnostic::exit("Claude Code", code, cause);
         self.disconnect(out, stderr_tail, DisconnectReason::ProcessExited, detail)
     }
 
+    fn response_deadline(&self) -> Option<Instant> {
+        match self.delivery_wait {
+            Some(DeliveryWait::FirstResponse(deadline) | DeliveryWait::NextTurn(deadline)) => Some(deadline),
+            None => None,
+        }
+    }
+
+    fn expire_response(&mut self, now: Instant, out: &mut Outbox) {
+        if self.response_deadline().is_some_and(|deadline| now >= deadline) {
+            self.unconfirmed(out);
+        }
+    }
+
     fn is_idle(&self) -> bool {
-        self.closed || (self.initialized && !self.busy() && self.approvals.is_empty() && !self.workers.active() && self.requests.is_empty() && !self.streams.values().any(|s| s.turn.is_some()))
+        self.closed || (self.initialized && !self.remote_enabled && !self.busy() && self.approvals.is_empty() && !self.workers.active() && self.requests.is_empty() && !self.streams.values().any(|s| s.turn.is_some()))
     }
 }

@@ -59,6 +59,16 @@ impl App {
         scopes
     }
 
+    pub(super) fn api_key_billing(&self, scope: &QuotaScope, chat: Option<&Chat>) -> bool {
+        if scope.provider != ProviderKind::Claude {
+            return false;
+        }
+        if let Some(ready) = chat.filter(|c| c.meta.quota_scope() == *scope && c.status.link == Link::Ready).and_then(|c| c.status.ready.as_ref()) {
+            return ready.capabilities.api_key_billing;
+        }
+        matches!(self.setup.get(&(scope.provider, scope.target.clone(), scope.login)), Some(ProviderSetup::Ready { capabilities, .. }) if capabilities.api_key_billing)
+    }
+
     pub(super) fn account_rows(&self, id: Option<SessionId>) -> Vec<Item> {
         let l = self.lang();
         let say = |en, ru| if l.0 { ru } else { en };
@@ -75,6 +85,9 @@ impl App {
                 rows.push(Item::new(format!("{} · {}", provider.label(), l.target(target)), Action::Disabled).decor(Decor::Heading));
                 for scope in scopes {
                     let mut name = self.login_name(&scope);
+                    if self.api_key_billing(&scope, chat) {
+                        name.push_str(say(" · API key, pay per use", " · API-ключ, оплата по расходу"));
+                    }
                     if preferred == scope.login {
                         name.push_str(say(" · Default", " · По умолчанию"))
                     }

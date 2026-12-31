@@ -59,6 +59,12 @@ impl Monitor {
         self.schedule(id, Some(now + Duration::from_millis(220)));
     }
 
+    pub(in crate::runtime) fn saved_icon(&mut self, id: ProjectId, has_icon: bool) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.has_icon = has_icon;
+        }
+    }
+
     pub(in crate::runtime) fn archive(&mut self, id: ProjectId, archived: bool, now: Instant) {
         let Some(entry) = self.entries.get_mut(&id) else { return };
         if entry.archived != archived {

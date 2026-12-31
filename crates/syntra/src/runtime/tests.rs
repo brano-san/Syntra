@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 mod queue;
+mod lifecycle;
 mod claude_slash;
 mod login;
 mod owner;
@@ -39,6 +40,7 @@ struct Log {
     limit_account: AtomicUsize,
     pages: AtomicUsize,
     reads: AtomicUsize,
+    utility: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     git: AtomicUsize,
     git_reads: Mutex<Option<git::GitReads>>,
     history_file: Mutex<Option<Result<Vec<u8>>>>,
@@ -98,6 +100,12 @@ impl WorkPort for Log {
             Request::ReadGit { query, .. } => {
                 let reads = self.git_reads.lock().unwrap().clone().ok_or(Error::Unsupported)?;
                 reads.read(query)
+            }
+            Request::Utility { .. } => {
+                let (started, release) = self.utility.lock().unwrap().clone().ok_or(Error::Unsupported)?;
+                started.send(()).map_err(|_| Error::Closed)?;
+                release.recv_timeout(Duration::from_secs(10)).map_err(|_| Error::Closed)?;
+                Ok(Reply::Text { text: "done".into(), truncated: false })
             }
             Request::GitChanges { paths, .. } if target.is_local() => {
                 self.git.fetch_add(1, Ordering::Relaxed);
@@ -776,6 +784,92 @@ fn shutdown_collects_survivors() {
     e.tick();
     ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
     assert_eq!(e.report.left_running, Some(3));
+}
+
+#[test]
+fn an_earlier_disconnect_does_not_block_a_clean_restart() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    e.host_event(HostEvent::Exited { connection: conn, code: Some(1), signal: None, stderr_tail: String::new(), truncated: true, cleanup: Cleanup::Left(2) });
+    let lost = e.hosts[&Target::Local].generation;
+    e.host_event(HostEvent::Lost { generation: lost, reason: "lost".into() });
+    assert_eq!(e.report.left_running, Some(0));
+    e.effect(Effect::ConnectTarget { target: Target::Local });
+    ready(&mut e);
+    e.effect(Effect::Update(syntra_core::update::Request::Restart));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Checkpoint)));
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::RestartChecked(Ok(())))));
+    let generation = e.hosts[&Target::Local].generation;
+    assert_ne!(generation, lost);
+    e.shutdown();
+    e.host_event(HostEvent::Drained { generation, cleanup: Cleanup::Complete });
+    e.tick();
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
+    assert_eq!(e.report.left_running, Some(0));
+    assert!(!e.report.truncated && e.report.store_flushed && e.report.workspace_saved);
+}
+
+#[test]
+fn a_process_left_earlier_on_the_same_host_does_not_block_a_clean_restart() {
+    for cleanup in [Cleanup::Left(2), Cleanup::Unknown] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, ProviderKind::Claude);
+        e.host_event(HostEvent::Exited { connection, code: Some(1), signal: None, stderr_tail: String::new(), truncated: true, cleanup });
+        let generation = e.hosts[&Target::Local].generation;
+        e.shutdown();
+        e.host_event(HostEvent::Drained { generation, cleanup: Cleanup::Complete });
+        e.tick();
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
+        assert_eq!(e.report.left_running, Some(0));
+        assert!(!e.report.truncated);
+    }
+}
+
+fn exited(connection: ConnectionId, cleanup: Cleanup) -> HostEvent {
+    HostEvent::Exited { connection, code: Some(0), signal: None, stderr_tail: String::new(), truncated: false, cleanup }
+}
+
+#[test]
+fn an_exit_during_closing_is_counted_once_on_either_side_of_goodbye() {
+    use Cleanup::{Complete, Left, Unknown};
+    for (exits, drained, left) in [
+        ([Complete, Complete], Complete, Some(0)),
+        ([Left(2), Complete], Complete, Some(2)),
+        ([Left(2), Left(3)], Complete, Some(5)),
+        ([Unknown, Complete], Complete, None),
+        ([Left(1), Complete], Unknown, None),
+        ([Left(2), Left(3)], Left(5), Some(5)),
+        ([Left(2), Left(3)], Left(3), Some(5)),
+        ([Unknown, Left(1)], Left(1), None),
+        ([Unknown, Complete], Unknown, None),
+    ] {
+        let (mut e, log) = engine();
+        let connections = [start(&mut e, &log, A, ProviderKind::Claude), start(&mut e, &log, B, ProviderKind::Claude)];
+        let generation = e.hosts[&Target::Local].generation;
+        e.shutdown();
+        for (connection, cleanup) in connections.into_iter().zip(exits) {
+            e.host_event(exited(connection, cleanup));
+        }
+        e.host_event(HostEvent::Drained { generation, cleanup: drained });
+        e.tick();
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
+        assert_eq!(e.report.left_running, left, "{exits:?} {drained:?}");
+    }
+}
+
+#[test]
+fn a_closed_chat_still_stopping_is_counted_during_closing() {
+    for (cleanup, left) in [(Cleanup::Left(2), Some(2)), (Cleanup::Unknown, None)] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, ProviderKind::Claude);
+        let generation = e.hosts[&Target::Local].generation;
+        e.release(A);
+        assert!(!e.processes.contains_key(&connection));
+        e.shutdown();
+        e.host_event(exited(connection, cleanup));
+        e.host_event(HostEvent::Drained { generation, cleanup: Cleanup::Complete });
+        assert_eq!(e.report.left_running, left);
+    }
 }
 
 #[test]

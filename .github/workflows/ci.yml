@@ -123,9 +123,49 @@ jobs:
             target/packages/syntra_*_amd64.deb
           if-no-files-found: error
 
+  update-package:
+    needs: [windows-package, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - name: Restore update test dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: update-dev-test-default-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'tools/*/Cargo.toml', '.cargo/config.toml', 'crates/*/build.rs') }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.windows-package.outputs.artifact }},${{ needs.linux.outputs.artifact }}
+          digest-mismatch: error
+          path: packages
+          merge-multiple: true
+      - name: Sign the packages with a temporary key
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          fixture=$(node scripts/test-update.mjs packages "$version" "$GITHUB_SHA")
+          echo "SYNTRA_TEST_SIGNED_DIR=$fixture" >> "$GITHUB_ENV"
+      - name: Unpack and stage the package as the built-in updater does
+        shell: bash
+        run: |
+          cargo test --locked -p syntra --lib update::source::tests::verify_workflow_fixture -- --ignored --exact | tee "$RUNNER_TEMP/update.txt"
+          grep -q "1 passed" "$RUNNER_TEMP/update.txt"
+
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'brano-san/syntra'
-    needs: [windows, windows-package, linux]
+    needs: [windows, windows-package, linux, update-package]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

@@ -462,7 +462,7 @@ impl CodexAdapter {
             || crate::hidden_text(&v)
             || table.open.len() >= 256
             || table.closed.len() + table.open.len() >= 65536
-            || identity.turn.as_ref().is_some_and(|id| stream.closed.contains(id) || stream.active.as_ref().is_some_and(|turn| turn != id))
+            || identity.turn.as_ref().is_some_and(|id| stream.over(id.as_str()) || stream.active.as_ref().is_some_and(|turn| turn != id))
         {
             table.reject(out, owner, rpc, -32000);
             return;

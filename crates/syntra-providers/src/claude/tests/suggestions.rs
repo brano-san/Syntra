@@ -16,6 +16,7 @@ fn suggestion(a: &ClaudeAdapter, id: &str) -> Value {
 
 fn finish(a: &mut ClaudeAdapter, key: &str) -> NativeId {
     assert_eq!(cmd(a, send(key, Default::default())).lines.len(), 1);
+    a.written(&key.into(), &mut Outbox::default());
     let out = input(a, json!({"type":"result","subtype":"success","session_id":a.external.as_str()}));
     let AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed } = &out.events.last().unwrap().event else { panic!() };
     turn.clone()

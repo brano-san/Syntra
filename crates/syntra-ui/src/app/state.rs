@@ -38,11 +38,13 @@ impl Chat {
             clear_failed,
             persisted: true,
             inherited_access: false,
-            inherited_model: false,
+            inherited_model: s.draft.automatic_model == Some(true),
+            chosen_model: s.draft.automatic_model == Some(false),
             saving_settings: 0,
             save_failed: false,
             started: s.blocks > 0 || s.meta.external_id.is_some(),
             opened: false,
+            history_failed: false,
             meta: s.meta,
             revision: s.revision,
             blocks: s.blocks,
@@ -88,11 +90,16 @@ impl Chat {
             attaching: 0,
             strip: Default::default(),
             queued: None,
+            sent_prompt: None,
         }
     }
     pub(super) fn show(&mut self, out: &mut Vec<Effect>) {
         let id = self.meta.id;
         if self.streams.contains_key(&self.scope) {
+            return;
+        }
+        if self.history_failed {
+            out.push(Effect::OpenSession { meta: self.meta.clone(), open: Open::New { wanted: native() } });
             return;
         }
         let load = self.scope != Scope::Foreground || self.blocks != 0;
@@ -172,6 +179,8 @@ impl Chat {
             return false;
         }
         let mut notify = false;
+        let mut timed = None;
+        let mut ended = None;
         for change in b.changes.iter() {
             match change {
                 Change::Block { stream, patch } => {
@@ -180,14 +189,21 @@ impl Chat {
                         self.started = true;
                         if let Patch::FinishReply { duration, .. } = patch {
                             self.last_duration = Some(*duration);
+                            timed = Some(patch.block().0);
                         }
                         if let Patch::Put { block, .. } = patch {
                             self.operation = crate::transcript::SidebarOperation::updated(self.operation.take(), block, &self.meta.root.path);
                             if let Body::Assistant { duration_ms: Some(ms), .. } = block.body {
                                 self.last_duration = Some(ms);
+                                timed = Some(block.id.0);
                             }
                             self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
-                            if let Body::User { key, delivery, text, attachments, .. } = &block.body {
+                            if let Body::User { key, delivery, text, attachments, steering } = &block.body {
+                                if self.meta.provider == ProviderKind::Claude && !steering && *delivery == Delivery::Sent {
+                                    self.sent_prompt = Some(key.clone());
+                                } else if self.sent_prompt.as_ref() == Some(key) {
+                                    self.sent_prompt = None;
+                                }
                                 if self.outbox.awaiting_slash && *delivery != Delivery::Queued && self.pending.as_ref().is_some_and(|p| p.message == *key) {
                                     self.outbox.awaiting_slash = false;
                                     let sent = matches!(delivery, Delivery::Sent | Delivery::Accepted);
@@ -205,7 +221,8 @@ impl Chat {
                                     let d = &mut self.editor.draft;
                                     let setup_failed =
                                         *delivery == Delivery::Unconfirmed && b.changes.iter().any(|change| matches!(change,Change::Status(status) if matches!(status.link,Link::Lost{reason:DisconnectReason::SignedOut | DisconnectReason::ExecutableMissing,..})));
-                                    if (*delivery == Delivery::Rejected || setup_failed) && self.queued.as_ref().is_some_and(|(_, r)| *r == d.revision) && d.text.is_empty() && d.attachments.is_empty() {
+                                    let unread = *steering && self.meta.provider == ProviderKind::Claude && *delivery == Delivery::Unconfirmed;
+                                    if (*delivery == Delivery::Rejected || setup_failed || unread) && self.queued.as_ref().is_some_and(|(_, r)| *r != 0 && *r == d.revision) && d.text.is_empty() && d.attachments.is_empty() {
                                         d.text.push_str(text);
                                         d.cursor = d.text.len();
                                         d.attachments.clone_from(attachments);
@@ -226,7 +243,7 @@ impl Chat {
                         s.view.sync(applied, &s.document);
                     }
                 }
-                Change::Turn(_) => {}
+                Change::Turn(turn) => ended = Some(turn.first..turn.end),
                 Change::Workers(w) => {
                     notify |= self.status.failure.is_none() && attention::worker_completed(&self.workers, w, prefs);
                     self.workers.clone_from(w);
@@ -255,6 +272,14 @@ impl Chat {
                     } else if self.status.turn.as_ref().map(|t| &t.id) != st.turn.as_ref().map(|t| &t.id) {
                         self.last_duration = None;
                     }
+                    let finished = st.finished_turns.saturating_sub(self.status.finished_turns);
+                    let untimed = match timed {
+                        Some(block) => finished > 0 && (st.last_outcome != Some(TurnOutcome::Completed) || ended.as_ref().is_some_and(|turn| !turn.contains(&block))),
+                        None => finished > u32::from(self.status.turn.is_some()),
+                    };
+                    if untimed {
+                        self.last_duration = None;
+                    }
                     notify |= self.notice.session(&self.status, st, &self.workers, prefs);
                     if self.status.connection != st.connection || self.status.last_finished_turn != st.last_finished_turn || st.activity() != Activity::Quiet || st.failure.is_some() || st.link != Link::Ready {
                         self.prompt_suggestion = None;
@@ -264,13 +289,17 @@ impl Chat {
                     } else if self.status.turn_files.is_none() || self.status.connection != st.connection || self.status.turn_id() != st.turn_id() {
                         self.turn_git = git.map(Arc::downgrade);
                     }
+                    let interrupt_rejected = self.status.interrupt_rejections != st.interrupt_rejections;
                     self.status.clone_from(st);
+                    if st.connection.is_none() {
+                        self.sent_prompt = None;
+                    }
                     if self.changing_mode.is_some_and(|(connection, _, _)| Some(connection) != st.connection || st.link != Link::Ready) {
                         self.changing_mode = None;
                     }
                     self.opened |= self.status.connection.is_some();
                     self.answered.clear();
-                    if self.interrupt != self.live() {
+                    if self.interrupt != self.live() || interrupt_rejected {
                         self.interrupt = None
                     }
                     if self.status.turn.is_some() {
@@ -429,6 +458,7 @@ impl App {
                         c.meta.settings = saved.settings;
                         c.inherited_access = saved.inherited_access;
                         c.inherited_model = saved.inherited_model;
+                        c.chosen_model = !saved.inherited_model;
                         c.editor = Editor::from_draft(saved.draft);
                     }
                 }
@@ -456,6 +486,7 @@ impl App {
             }
             Update::QueueRemoved { session, item, index } => {
                 if let Some(c) = self.chat_for_update(session) {
+                    c.left_queue(&item.message);
                     c.outbox.removed(item, index);
                 }
             }
@@ -630,6 +661,35 @@ impl App {
                     }
                 }
             }
+            Update::HistoryFailed(id) => {
+                if let Some(c) = self.chat_for_update(id) {
+                    c.opened = false;
+                    c.history_failed = true;
+                }
+                self.previous = None;
+            }
+            Update::HistoryReloaded { stored, failure, .. } => {
+                let id = stored.meta.id;
+                let visible = self.visible_session_ids().any(|s| s == id);
+                if let Some(c) = self.chats.get_mut(&id) {
+                    let mut reset = Chat::stored(*stored);
+                    reset.status.failure = failure;
+                    reset.opened = true;
+                    std::mem::swap(&mut reset.editor, &mut c.editor);
+                    reset.attaching = c.attaching;
+                    if reset.meta.settings == c.meta.settings {
+                        reset.inherited_model = c.inherited_model;
+                        reset.chosen_model = c.chosen_model;
+                    }
+                    *c = reset;
+                    if visible {
+                        c.show(&mut self.effects);
+                    }
+                    self.sidebar_dirty = true;
+                    self.refresh_docs = true;
+                    self.previous = None;
+                }
+            }
             Update::SessionMeta(meta) => {
                 if let Some(c) = self.chat_for_update(meta.id) {
                     let c = match c.clearing {
@@ -701,20 +761,16 @@ impl App {
                             p.workers_changed |= p.worker_list.invalidate(&stream, block);
                         }
                     }
-                    let current = s.document.supply(blocks);
+                    s.document.supply(blocks);
                     for id in ids {
                         s.view.sync(Applied::Changed(id), &s.document)
-                    }
-                    if !current {
-                        if let Some(blocks) = s.document.missing(requested) {
-                            self.effects.push(Effect::LoadBlocks { session, stream, blocks })
-                        }
                     }
                 }
             }
             Update::SessionHits { session, query, blocks, .. } => {
                 if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Find(session) && p.editor.draft.text == query) {
-                    self.found.extend(blocks.into_iter().take(500usize.saturating_sub(self.found.len())))
+                    self.found.clear();
+                    self.found.extend(blocks.into_iter().take(500))
                 }
             }
             Update::HistoryHits { query, hits, .. } => {
@@ -739,6 +795,14 @@ impl App {
                     self.popup = None;
                 }
                 self.sidebar_dirty = true;
+            }
+            Update::HistoryBackups(copies) => self.history_backups = copies,
+            Update::IconSaved { project, revision, has_icon } => {
+                if let Some(known) = self.projects.iter_mut().find(|p| p.id == project && p.icon_revision <= revision) {
+                    known.icon_revision = revision;
+                    known.has_icon = has_icon;
+                    self.sidebar_dirty = true;
+                }
             }
             Update::Project(project) => {
                 self.projects.retain(|p| p.id != project.id);
@@ -922,7 +986,7 @@ impl App {
                         c.hide(&mut self.effects)
                     }
                 }
-                self.error(message)
+                self.session_error(session, message)
             }
             Update::Leaf { session, stream, block, leaf, revision, from, text, total } => {
                 let page = doc::LeafPage { block, leaf, revision, from, text, total };
@@ -979,7 +1043,7 @@ impl App {
             if visible.contains(id) {
                 c.show(&mut self.effects)
             } else if !c.streams.is_empty() {
-                if previous == Some(*id) && c.clearing.is_none() && c.scope == Scope::Foreground && c.waiting.is_empty() && c.persisted {
+                if previous == Some(*id) && !c.history_failed && c.clearing.is_none() && c.scope == Scope::Foreground && c.waiting.is_empty() && c.persisted {
                     if let Some(s) = c.streams.get_mut(&Scope::Foreground).filter(|s| !s.loading && s.document.len() <= 32768 && s.document.loaded_bytes() <= 2 << 20) {
                         self.previous = Some((*id, c.revision, std::mem::take(&mut s.document)));
                     }
@@ -996,6 +1060,7 @@ impl App {
         for id in completed {
             self.request_title(id);
         }
+        self.waiting_attachments.retain(|(id, _)| self.chats.contains_key(id));
         self.rails.retain(|p, _| self.layout.pane(*p).is_ok())
     }
     pub(super) fn blank(&mut self, tab: TabId, previous: Option<SessionId>) -> SessionId {
@@ -1099,9 +1164,19 @@ impl App {
     }
     pub(super) fn save_due(&mut self, now: Instant, force: bool) -> Option<Duration> {
         let mut next = None;
+        if let Some(Popup { kind: Panel::Find(session), editor, .. }) = &mut self.popup {
+            if let Some(at) = editor.due {
+                if now >= at {
+                    editor.due = None;
+                    self.effects.push(Effect::FindInSession { session: *session, query: editor.draft.text.clone() });
+                } else {
+                    next = Some(at - now);
+                }
+            }
+        }
         let mut due = vec![];
         for (&id, c) in &mut self.chats {
-            if let Some(delay) = c.outbox.save_due(id, now, force, &mut self.effects) {
+            if let Some(delay) = c.outbox.save_due(id, &c.meta.settings, now, force, &mut self.effects) {
                 next = Some(next.map_or(delay, |n: Duration| n.min(delay)));
             }
             if let Some(t) = c.editor.due {

@@ -13,7 +13,7 @@ pub(super) struct Review {
     model: Option<String>,
     profile: QuotaProfile,
     generation: u64,
-    reason: L,
+    pub(super) reason: L,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,7 +94,7 @@ impl App {
                             _ => L::UnverifiedModel,
                         }
                     } else {
-                        return None;
+                        self.unexpected_model(c, models)?
                     }
                 }
                 _ if provider.is_acp() => L::Setup,
@@ -102,6 +102,19 @@ impl App {
             },
         };
         Some(Arc::new(Review { id: c.meta.id, model: c.meta.settings.model.clone(), profile: self.quota.profile(&scope), scope, generation: self.availability.generation, reason }))
+    }
+
+    fn unexpected_model(&self, c: &Chat, models: &[ModelInfo]) -> Option<L> {
+        let provider = c.meta.provider;
+        if c.chosen_model || models.is_empty() || self.settings.project_model(&c.meta).is_some() || self.settings.defaults(provider).model != DefaultModel::Suggested {
+            return None;
+        }
+        let selected = ModelInfo::lookup(models, c.meta.settings.model.as_deref()).map(|m| &m.id);
+        match provider.suggestion(models) {
+            Some(suggested) => (c.inherited_model && selected != Some(&suggested.id)).then_some(L::ModelDiffers),
+            None if selected == ModelInfo::flagged_default(models).map(|m| &m.id) => Some(L::ModelSubstituted),
+            None => Some(L::ModelDiffers),
+        }
     }
 
     pub(super) fn checking_install(&self, target: &Target) -> bool {
@@ -274,7 +287,7 @@ impl App {
             Some(ProviderSetup::Ready { .. }) => {
                 if let Some(r) = &review {
                     rows.push(row(r.reason, Action::Disabled).value(&self.model_names(chat).0));
-                    if matches!(r.reason, L::UnavailableModel | L::UnverifiedModel | L::ModelUnavailable) {
+                    if matches!(r.reason, L::UnavailableModel | L::UnverifiedModel | L::ModelUnavailable | L::ModelSubstituted | L::ModelDiffers) {
                         rows.push(row(L::ChooseModel, Action::Diagnose(r.clone(), Step::Model)));
                     }
                 } else {

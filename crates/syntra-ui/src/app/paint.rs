@@ -116,7 +116,7 @@ impl Surface {
             Action::Submit(id, steer) => (id, steer).hash(&mut hasher),
             Action::Phone(request) => request.hash(&mut hasher),
             Action::SendShared(review) => review.hash(&mut hasher),
-            Action::Stop(id, conn, turn) => (id, conn, turn).hash(&mut hasher),
+            Action::Stop(id, conn, turn) | Action::StopDeliveryWait(id, conn, turn) => (id, conn, turn).hash(&mut hasher),
             Action::Remove(id, i, revision) | Action::Inspect(id, i, revision) => (id, i, revision).hash(&mut hasher),
             Action::Answer(id, approval, option) => (id, approval, option).hash(&mut hasher),
             Action::New(_) | Action::ManageProviders | Action::Open(Panel::Palette | Panel::Settings) | Action::Add(None) | Action::Archive | Action::Resize if self.region == Some(Region::Sidebar) => name.hash(&mut hasher),
@@ -437,7 +437,14 @@ impl App {
             let area = Rect::new(0., bar, w, (h - bar).max(0.));
             ui.gfx.dl.rect(area, chat);
             if !message.is_empty() {
-                center(&mut ui, area.inset(24. * k, 0.), &message, Style::Control, p.secondary);
+                let text = area.inset(24. * k, 0.);
+                let line = ui.line_height(Style::Control).max(20. * k);
+                let mut lines = [""; 16];
+                let count = notice_lines(&mut ui, &message, text.w.min(720. * k).max(1.), Style::Control, &mut lines);
+                let top = text.y + (text.h - line * count as f32).max(0.) / 2.;
+                for (i, row) in lines[..count].iter().enumerate() {
+                    center(&mut ui, Rect::new(text.x, top + i as f32 * line, text.w, line), row, Style::Control, p.secondary);
+                }
                 self.surface.node(3, Some(1), Role::Alert, message.as_ref(), area);
             }
             self.surface.node_names.clear();
@@ -566,33 +573,40 @@ impl App {
 
     fn finish_frame<B: TextBackend>(&mut self, mut ui: Ui<'_, B>, ime: Option<Rect>) -> FrameOutcome {
         let (p, k, l, w, h, now) = (ui.palette, ui.scale, self.lang(), self.size.w, self.size.h, ui.now);
-        if let Some((msg, until)) = &self.toast {
-            if *until > now {
-                let width = (w - 48. * k).min(600. * k).max(1.);
-                let line = ui.line_height(Style::Control).max(20. * k);
-                let mut lines = [""; 8];
-                let limit = (((h - 52. * k) / line) as usize).clamp(1, lines.len());
-                let count = notice_lines(&mut ui, msg, width, Style::Control, &mut lines[..limit]);
-                let longest = lines[..count].iter().map(|text| ui.measure(text, Style::Control)).fold(0., f32::max);
-                let rw = (longest.min(width) + 32. * k).min((w - 16. * k).max(1.));
-                let rh = line * count.max(1) as f32 + 18. * k;
-                let first = ui.gfx.dl.instances.len();
-                let (dy, opacity) = self.transitions.toast(&mut ui, *until);
-                let bottom = self.surface.tree.nodes.iter().filter(|node| node.role == Role::Edit && node.name == l.t(L::Prompt) && node.bounds.y > rh + 24. * k).map(|node| node.bounds.y - 12. * k).fold(h - 24. * k, f32::min);
-                let r = Rect::new((w - rw) / 2., (bottom - rh).max(0.) + dy, rw, rh);
-                ui.gfx.dl.shadow(r, p.shadow, 8. * k, 12. * k);
-                ui.gfx.dl.round_rect(r, p.input, 8. * k);
-                ui.gfx.dl.outline(r, p.red, 8. * k, k);
-                for (i, text) in lines[..count].iter().enumerate() {
-                    let row = Rect::new(r.x, r.y + 9. * k + i as f32 * line, rw, line);
-                    center(&mut ui, row.inset(8. * k, 0.), text, Style::Control, p.text);
-                }
-                ui.gfx.dl.fade(first, opacity);
-                self.surface.node(3, Some(1), Role::Alert, msg, r);
-                ui.wake_in(*until - now)
-            } else {
-                self.toast = None
+        self.toast = self.toast.take().filter(|(_, until)| *until > now);
+        self.failures.retain(|(.., until)| *until > now);
+        let shown = self.toast.as_ref().and_then(|(text, _)| self.failures.iter().rposition(|(_, failure, _)| failure == text));
+        let mut notices: Vec<_> = self.failures.iter().enumerate().filter(|(index, _)| Some(*index) != shown).map(|(_, (_, text, until))| (text.clone(), *until)).collect();
+        notices.extend(self.toast.clone());
+        let mut above = None;
+        for (index, (msg, until)) in notices.iter().rev().enumerate() {
+            let width = (w - 48. * k).min(600. * k).max(1.);
+            let line = ui.line_height(Style::Control).max(20. * k);
+            let mut lines = [""; 8];
+            let limit = (((h - 52. * k) / line) as usize).clamp(1, lines.len());
+            let count = notice_lines(&mut ui, msg, width, Style::Control, &mut lines[..limit]);
+            let longest = lines[..count].iter().map(|text| ui.measure(text, Style::Control)).fold(0., f32::max);
+            let rw = (longest.min(width) + 32. * k).min((w - 16. * k).max(1.));
+            let rh = line * count.max(1) as f32 + 18. * k;
+            if above.is_some_and(|bottom| bottom < rh) {
+                break;
             }
+            let first = ui.gfx.dl.instances.len();
+            let (dy, opacity) = if index == 0 { self.transitions.toast(&mut ui, *until) } else { (0., 1.) };
+            let bottom = above.unwrap_or_else(|| self.surface.tree.nodes.iter().filter(|node| node.role == Role::Edit && node.name == l.t(L::Prompt) && node.bounds.y > rh + 24. * k).map(|node| node.bounds.y - 12. * k).fold(h - 24. * k, f32::min));
+            let top = (bottom - rh).max(0.);
+            above = Some(top - 8. * k);
+            let r = Rect::new((w - rw) / 2., top + dy, rw, rh);
+            ui.gfx.dl.shadow(r, p.shadow, 8. * k, 12. * k);
+            ui.gfx.dl.round_rect(r, p.input, 8. * k);
+            ui.gfx.dl.outline(r, p.red, 8. * k, k);
+            for (i, text) in lines[..count].iter().enumerate() {
+                let row = Rect::new(r.x, r.y + 9. * k + i as f32 * line, rw, line);
+                center(&mut ui, row.inset(8. * k, 0.), text, Style::Control, p.text);
+            }
+            ui.gfx.dl.fade(first, opacity);
+            self.surface.node(3 | (index as u64) << 56, Some(1), Role::Alert, msg, r);
+            ui.wake_in(*until - now)
         }
         self.reset_notice(&mut ui);
         if let Some(deadline) = self.discovery.filter(|_| !self.waiting_folders.is_empty()) {

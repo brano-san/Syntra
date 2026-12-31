@@ -77,12 +77,18 @@ impl Test {
         Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None }
     }
     fn frame(&mut self) -> FrameStats {
-        self.frame_with_leaves(&[])
+        self.frame_at(Instant::now())
+    }
+    fn frame_at(&mut self, now: Instant) -> FrameStats {
+        self.frame_in(now, &[])
     }
     fn frame_with_leaves(&mut self, leaves: &[LeafPage]) -> FrameStats {
+        self.frame_in(Instant::now(), leaves)
+    }
+    fn frame_in(&mut self, now: Instant, leaves: &[LeafPage]) -> FrameStats {
         let palette = if self.ru { LIGHT } else { DARK };
         self.gfx.begin(palette.background);
-        let mut ui = Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None };
+        let mut ui = Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette, scale: 1., text_scale: 1., now, now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None };
         let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images: &[], leaves };
         self.view.frame(&mut ui, self.area, &mut self.doc, &ctx, &mut self.out)
     }
@@ -117,6 +123,22 @@ fn assert_same_layout(test: &Test, text: &str) {
         let place = |laid: &super::cache::Laid| laid.layout.lines().iter().map(|line| (line.range.clone(), line.width, line.runs.len())).collect::<Vec<_>>();
         assert_eq!(place(&actual.laid), place(&expected.laid));
     }
+}
+
+#[test]
+fn superseded_assistant_snapshot_disappears_without_a_gap() {
+    let mut test = Test::new(vec![prose(0, ""), prose(1, "Original")]);
+    test.frame();
+    let original_height = test.view.heights.measured_height();
+    for mut block in [prose(1, ""), prose(2, "Replacement")] {
+        Arc::make_mut(&mut block).revision = 2;
+        let applied = test.doc.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&block), block });
+        test.view.sync(applied, &test.doc);
+    }
+    test.frame();
+    assert_same_layout(&test, "Replacement");
+    assert_eq!(test.view.heights.height(1), 0.);
+    assert_eq!(test.view.heights.measured_height(), original_height);
 }
 
 #[test]
@@ -217,6 +239,40 @@ fn heights_grow_and_invalidate_across_group_boundaries() {
     }
     assert_eq!(h.top(usize::MAX), y);
     assert_eq!(h.at(y), values.len() - 1);
+}
+
+#[test]
+fn streaming_output_limits_reloads_while_painting_the_last_command() {
+    let id = BlockId(0);
+    let mut work = group(1);
+    let previous = block(0, Body::Work(work.clone()));
+    let mut t = Test::new(vec![previous.clone()]);
+    t.doc.shed(0, 0..0);
+    let at = work.operations[0].output.end();
+    let change = t.doc.apply(syntra_core::transcript::Patch::Output { block: id, operation: "0".into(), index: 0, generation: 0, at, text: "more".into() });
+    t.view.sync(change, &t.doc);
+    for _ in 0..3 {
+        t.frame();
+        assert!(matches!(t.out.as_slice(), [Effect::LoadBlocks { .. }]));
+        t.out.clear();
+        t.view.loaded(0..1);
+        assert!(!t.doc.supply([previous.clone()]));
+        t.view.sync(Applied::Changed(id), &t.doc);
+    }
+    let refresh = t.doc.output_refresh(id).unwrap();
+    t.frame_at(refresh - Duration::from_millis(1));
+    assert!(t.out.is_empty());
+    assert!(t.view.interact.missing.is_empty());
+    t.frame_at(refresh);
+    t.frame_at(refresh + Duration::from_millis(10));
+    assert!(matches!(t.out.as_slice(), [Effect::LoadBlocks { .. }]));
+    t.view.loaded(0..1);
+    Arc::make_mut(&mut work.operations[0]).output.push("more");
+    assert!(t.doc.supply([block(0, Body::Work(work))]));
+    t.view.sync(Applied::Changed(id), &t.doc);
+    t.out.clear();
+    t.frame_at(refresh + Duration::from_secs(1));
+    assert!(t.out.is_empty());
 }
 
 #[test]

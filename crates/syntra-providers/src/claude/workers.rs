@@ -194,6 +194,9 @@ impl ClaudeAdapter {
             self.end(&scope, TurnOutcome::Unknown, out);
         }
         if self.workers.rows.upsert(w.clone()) {
+            if w.kind == WorkerKind::Agent && self.turn(&Scope::Foreground).is_some() {
+                self.parent.had_agents = true;
+            }
             self.emit(out, AgentEvent::WorkerUpserted(w.clone()));
             if terminal(w.status) {
                 self.end(

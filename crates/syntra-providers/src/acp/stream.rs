@@ -256,7 +256,7 @@ impl AcpAdapter {
                     cached_input: usage["cachedReadTokens"].as_u64(),
                     cache_write: usage["cachedWriteTokens"].as_u64(),
                     reasoning: usage["thoughtTokens"].as_u64(),
-                    api_list_usd_micros: None,
+                    ..Default::default()
                 };
                 self.emit(out, AgentEvent::TurnUsage { turn: turn.id.clone(), usage });
             }

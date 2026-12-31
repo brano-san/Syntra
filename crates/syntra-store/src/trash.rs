@@ -16,7 +16,10 @@ fn folder(db: &Connection) -> Result<PathBuf> {
 }
 
 fn paste_name(name: &str) -> bool {
-    let Some(id) = name.strip_suffix("-paste.png") else { return false };
+    name.strip_suffix("-paste.png").is_some_and(generated_id)
+}
+
+pub(crate) fn generated_id(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
@@ -37,11 +40,35 @@ fn stamp(file: &Path) -> Result<(u64, i64)> {
 
 pub fn register(db: &Connection, file: &Path) -> Result<()> {
     let name = file.file_name().and_then(|n| n.to_str()).filter(|n| paste_name(n)).ok_or(Error::InvalidData)?;
-    if file != folder(db)?.join(name) {
+    let expected = folder(db)?;
+    let parent = file.parent().ok_or(Error::InvalidData)?;
+    if parent != expected && parent.canonicalize()? != expected.canonicalize()? {
         return Err(Error::InvalidData);
     }
     let (size, modified) = stamp(file)?;
     db.execute("INSERT INTO local_pastes VALUES(?,?,?)", (name, size, modified))?;
+    Ok(())
+}
+
+pub fn clear(db: &Connection, session: SessionId) -> Result<()> {
+    let draft = catalog::load_draft(db, session)?;
+    db.execute("DELETE FROM paste_sessions WHERE session=?", [session.0])?;
+    remember(db, session, &draft.attachments)?;
+    let large = db.prepare_cached("SELECT 1 FROM blocks b LEFT JOIN parts p ON p.owner=b.id WHERE b.session=? LIMIT 1 OFFSET ?")?.exists((session.0, BLOCKS))?;
+    if large {
+        let removed = SessionId::fresh();
+        db.execute(
+            "INSERT INTO sessions(id,workspace,target,provider,title,meta,active_ms,position,deleted_ms)
+             SELECT ?,workspace,target,provider,'',meta,active_ms,position,active_ms FROM sessions WHERE id=?",
+            (removed.0, session.0),
+        )?;
+        high(db, removed.0)?;
+        db.execute("UPDATE blocks SET session=? WHERE session=?", (removed.0, session.0))?;
+        db.execute("UPDATE session_images SET session=? WHERE session=?", (removed.0, session.0))?;
+    } else {
+        db.execute("DELETE FROM blocks WHERE session=?", [session.0])?;
+        db.execute("DELETE FROM session_images WHERE session=?", [session.0])?;
+    }
     Ok(())
 }
 

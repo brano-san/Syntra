@@ -11,7 +11,17 @@ impl fmt::Display for Error {
             Self::Cancelled => phrase!("History request cancelled", "Запрос к истории отменён"),
             Self::Locked => phrase!("Syntra is already running. Switch to its window.", "Syntra уже запущен. Переключитесь на его окно."),
             Self::NewerSchema(version) => return write!(f, "{} {version}. {}", phrase!("History format", "Формат истории"), phrase!("Update Syntra to open this database.", "Обновите Syntra, чтобы открыть эту базу.")),
-            Self::Damaged(_) => phrase!("Syntra set aside the damaged database. Restore history from a backup.", "Syntra сохранила повреждённую базу отдельно. Восстановите историю из резервной копии."),
+            Self::Damaged(path) => {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| !n.chars().any(char::is_control) && n.contains(".damaged.")) {
+                    return write!(
+                        f,
+                        "{} {name}. {}",
+                        phrase!("Damaged history saved in", "Повреждённая история сохранена в файле"),
+                        phrase!("See Settings → Diagnostics. Restore history from a backup.", "Откройте настройки → Диагностика. Восстановите историю из резервной копии.")
+                    );
+                }
+                phrase!("Syntra set aside the damaged database. Restore history from a backup.", "Syntra сохранила повреждённую базу отдельно. Восстановите историю из резервной копии.")
+            }
             Self::InvalidSchema => phrase!("Invalid history schema version. Restore a compatible backup.", "Неверная версия базы истории. Восстановите совместимую резервную копию."),
             Self::WalUnavailable => phrase!("The history folder does not support SQLite WAL. Use a writable local folder.", "В папке истории не удалось включить журнал SQLite WAL. Выберите локальную папку с правом записи."),
             Self::BackupNameExhausted => phrase!("No free name for a history copy. Move older backup copies to another folder.", "Все имена для копий истории заняты. Перенесите старые копии в другую папку."),

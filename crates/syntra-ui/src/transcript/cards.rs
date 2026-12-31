@@ -336,7 +336,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let role = TextRole::Control;
         let gap = self.px(10.);
         match body {
-            Body::User { text, attachments, delivery, .. } => {
+            Body::User { text, attachments, delivery, steering, .. } => {
                 let max = self.w * if self.w < self.px(340.) { 0.94 } else { 0.85 };
                 let pad = self.px(12.).min(max * 0.18);
                 let width = if text.len() <= MEASURED_MESSAGE {
@@ -397,6 +397,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 self.scene.items[0].rect.h = self.y;
                 let state = match delivery {
                     Delivery::Queued => Some((self.say("Waiting to send", "Ожидает отправки"), p.secondary)),
+                    Delivery::Sent if *steering && !self.interact.codex => Some((self.say("Waiting to be read", "Ждёт прочтения"), p.secondary)),
                     Delivery::Sent => Some((self.say("Sent", "Отправлено"), p.secondary)),
                     Delivery::Accepted => None,
                     Delivery::Rejected => Some((self.say("Not sent", "Не отправлено"), p.red)),

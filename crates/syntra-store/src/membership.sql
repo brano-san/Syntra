@@ -6,7 +6,7 @@ CREATE TABLE placed_sessions(
 );
 INSERT INTO placed_sessions
  SELECT id,project,workspace,target,provider,external_id,title,meta,revision,active_ms,deleted_ms,interrupted,turn_open,
- row_number() OVER (ORDER BY json_extract(CAST(meta AS TEXT),'$.created_ms') DESC,id)
+ row_number() OVER (ORDER BY CASE WHEN json_valid(CAST(meta AS TEXT)) THEN json_extract(CAST(meta AS TEXT),'$.created_ms') END DESC,id)
  FROM sessions;
 DROP TABLE sessions;
 ALTER TABLE placed_sessions RENAME TO sessions;

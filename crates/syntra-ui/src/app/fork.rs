@@ -163,6 +163,11 @@ impl App {
             return;
         }
         if name == "stop" {
+            if let Some((connection, message)) = c.delivery_wait() {
+                self.effects.push(Effect::StopDeliveryWait { session, connection, message });
+                self.clear_fork_command(session);
+                return;
+            }
             let Some((connection, turn)) = c.live().filter(|_| c.status.link == Link::Ready && c.interrupt.is_none() && c.status.ready.as_ref().is_some_and(|r| r.capabilities.interrupt) && c.status.turn.as_ref().is_some_and(|t| !t.interrupting)) else {
                 let reason = if c.status.turn.is_none() {
                     say("No active response to stop in this chat.", "В этом чате нет активного ответа для остановки.")

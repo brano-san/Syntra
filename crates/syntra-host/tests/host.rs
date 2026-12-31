@@ -846,3 +846,43 @@ fn qwen_npm_uses_node_and_never_executes_the_command_script() {
     assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), .. }));
     shutdown(&host, &rx);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unconfirmed_exit_is_reported_once_before_or_after_goodbye() {
+    for goodbye_first in [false, true] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_syntra-hostd")).arg("serve").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut writer = child.stdin.take().unwrap();
+        let mut reader = child.stdout.take().unwrap();
+        frame::handshake_client(&mut reader, &mut writer).unwrap();
+        let mut recv = || frame::read_frame::<FromHost>(&mut reader, &mut Vec::new()).unwrap();
+        let mut send = |msg| frame::write_frame(&mut writer, &msg, &mut Vec::new()).unwrap();
+        assert!(matches!(recv(), FromHost::Welcome { .. }));
+        send(ToHost::Spawn { process: ProcessId(1), launch: launch(&["echo"]) });
+        let FromHost::Spawned { os_pid, .. } = recv() else { panic!("not spawned") };
+        let stat = fs::read_to_string(format!("/proc/{os_pid}/stat")).unwrap();
+        let owner = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(1).unwrap();
+        let signal = |name: &str| assert!(Command::new("kill").args([name, owner]).status().unwrap().success());
+        signal("-STOP");
+        if goodbye_first {
+            send(ToHost::Goodbye { grace_ms: 2000 });
+            while !matches!(recv(), FromHost::StdinClosed { .. }) {}
+        }
+        signal("-KILL");
+        loop {
+            match recv() {
+                FromHost::Exited { cleanup, .. } => {
+                    assert_eq!(cleanup, Cleanup::Unknown);
+                    break;
+                }
+                FromHost::Drained { .. } => panic!("exit not reported"),
+                _ => {}
+            }
+        }
+        if !goodbye_first {
+            send(ToHost::Goodbye { grace_ms: 100 });
+        }
+        assert_eq!(recv(), FromHost::Drained { cleanup: Cleanup::Complete });
+        assert!(child.wait().unwrap().success());
+    }
+}

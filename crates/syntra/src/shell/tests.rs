@@ -92,3 +92,17 @@ fn a_minimized_window_is_woken_at_the_reset_deadline() {
     thread::sleep(Duration::from_millis(400));
     assert_eq!(waker.0.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn startup_failures_use_the_system_language_until_the_profile_loads() {
+    for (russian_system, expected) in [(true, "Не открыто"), (false, "Not opened")] {
+        let mut shell = Shell::new(russian_system);
+        let (tx, rx) = bounded(1);
+        shell.boot = Some(rx);
+        assert!(tx.send(Boot::Failed(phrase!("Not opened", "Не открыто").into())).is_ok());
+        shell.event(Event::Wake, &mut Counter::default());
+        let mut gfx = Gfx::new(syntra_gfx::testing::TestText, 512);
+        shell.app.frame(&mut gfx, FrameInfo { width: 900., height: 700., scale: 1., now: Instant::now(), maximized: false, focused: true });
+        assert!(shell.app.accessibility().unwrap().nodes.iter().any(|node| node.name == expected));
+    }
+}

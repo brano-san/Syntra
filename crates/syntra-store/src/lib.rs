@@ -14,7 +14,7 @@ pub use images::{ImageData, ImageOrigin, ImagePreview, StoredImage};
 pub use syntra_core::records::*;
 pub use model::*;
 pub use service::{Store, Ticket, Reads, write_stats, Decision, DecisionStep};
-pub use schema::SCHEMA_VERSION;
+pub use schema::{SCHEMA_VERSION, backups, compatible_backup};
 use syntra_core::{ids::SessionId, target::TargetMismatch};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Serialize, de::DeserializeOwned};

@@ -104,7 +104,7 @@ fn dispatch(input: Receiver<ToHost>, version: u16, mut send: impl FnMut(FromHost
         }
         Ok::<_, FrameError>(())
     })?;
-    let (done, completed) = bounded(64);
+    let (done, completed) = bounded::<(ProcessId, bool)>(64);
     let mut running = HashMap::<ProcessId, Running>::new();
     let mut cleanup = Cleanup::Complete;
     let mut shutdown: Option<Instant> = None;
@@ -143,9 +143,11 @@ fn dispatch(input: Receiver<ToHost>, version: u16, mut send: impl FnMut(FromHost
                     None
                 },
                 recv(completed) -> result => {
-                    if let Ok((id, state)) = result {
+                    if let Ok((id, settled)) = result {
                         running.remove(&id);
-                        cleanup = combine(cleanup, state);
+                        if !settled {
+                            cleanup = Cleanup::Unknown;
+                        }
                     }
                     None
                 },
@@ -263,12 +265,4 @@ fn dispatch(input: Receiver<ToHost>, version: u16, mut send: impl FnMut(FromHost
 
 fn deadline(ms: u32) -> Instant {
     Instant::now() + Duration::from_millis(ms as u64)
-}
-
-fn combine(a: Cleanup, b: Cleanup) -> Cleanup {
-    match (a, b) {
-        (Cleanup::Unknown, _) | (_, Cleanup::Unknown) => Cleanup::Unknown,
-        (Cleanup::Complete, other) | (other, Cleanup::Complete) => other,
-        (Cleanup::Left(x), Cleanup::Left(y)) => Cleanup::Left(x.saturating_add(y)),
-    }
 }

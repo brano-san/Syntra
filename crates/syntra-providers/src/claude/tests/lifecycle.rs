@@ -78,7 +78,10 @@ fn fifty_concurrent_agents_keep_one_parent_turn_and_all_parent_commentary() {
                     let summary = summary.as_ref().unwrap();
                     assert_eq!(summary.agents, Some(50));
                     assert_eq!(summary.completed_agents, Some(50));
-                    assert_eq!(summary.usage.unwrap().token_count(), Some(306));
+                    let usage = summary.usage.unwrap();
+                    assert!(usage.partial);
+                    assert_eq!(usage.main_agent_tokens, Some(306));
+                    assert_eq!(usage.token_count(), None);
                 }
             }
             Body::Work(_) => groups += 1,

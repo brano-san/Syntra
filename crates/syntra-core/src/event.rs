@@ -171,6 +171,26 @@ pub enum AgentEvent {
         message: NativeId,
     },
     UsageLimit(UsageLimit),
+    InterruptRejected {
+        turn: NativeId,
+        detail: String,
+    },
+    WakeupScheduled {
+        at_ms: i64,
+    },
+    WakeupCancelled,
+    BackgroundTurn {
+        turn: NativeId,
+        id: Option<NativeId>,
+        pending: NativeId,
+    },
+    AssistantSuperseded {
+        turn: NativeId,
+        key: NativeId,
+    },
+    MessageUnconfirmed {
+        key: NativeId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +218,18 @@ pub struct TurnUsage {
     pub reasoning: Option<u64>,
     #[serde(default)]
     pub total: Option<u64>,
+    #[serde(default)]
+    pub main_agent_tokens: Option<u64>,
+    #[serde(default)]
+    pub usage_source: Option<UsageSource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    ModelTotals,
+    MainAgent,
+    Mixed,
 }
 
 impl TurnUsage {
@@ -266,6 +298,8 @@ pub struct Capabilities {
     pub remote_control_available: Option<bool>,
     #[serde(default)]
     pub remote_control_auto_enable: Option<bool>,
+    #[serde(default)]
+    pub api_key_billing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

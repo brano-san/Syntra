@@ -268,7 +268,7 @@ fn busy_resend_requires_confirmation_and_never_queues_the_editor_contents() {
         a.run(confirm.clone(), Rect::default(), &mut cx);
     }
     let effects = a.take_effects();
-    let [Effect::Enqueue { session, item, during }] = effects.as_slice() else { panic!() };
+    let [Effect::Enqueue { session, item, during, .. }] = effects.as_slice() else { panic!() };
     assert_eq!(*session, id);
     assert_eq!(*during, a.chats[&id].live());
     assert!(during.is_some());
@@ -376,12 +376,14 @@ fn unavailable_targets_and_unsettled_prompts_cannot_be_resent() {
 
 #[test]
 fn feedback25_clear_confirms_in_place_and_never_opens_an_extra_tab() {
-    for success in [false, true] {
+    for (success, manual) in [(false, false), (true, false), (true, true)] {
         let (mut app, id) = conversation(Delivery::Accepted, vec![], false);
         let chat = app.chats.get_mut(&id).unwrap();
         chat.status = SessionStatus::default();
         chat.workers = Default::default();
         chat.meta.external_id = Some("old-remote".into());
+        chat.meta.title = "Old topic".into();
+        chat.meta.titled_by_user = manual;
         chat.opened = true;
         chat.title_request = Some((736, ConnectionId(15)));
         chat.editor.select_all();
@@ -409,6 +411,7 @@ fn feedback25_clear_confirms_in_place_and_never_opens_an_extra_tab() {
         assert_eq!(chat.meta.root, original.root);
         assert_eq!(chat.meta.provider, original.provider);
         assert_eq!(chat.meta.external_id.is_none(), success);
+        assert_eq!(chat.meta.title, if success && !manual { "" } else { "Old topic" });
         assert_eq!(chat.current().unwrap().document.is_empty(), success);
         assert!(chat.clearing.is_none());
         assert_eq!(chat.opened, !success);

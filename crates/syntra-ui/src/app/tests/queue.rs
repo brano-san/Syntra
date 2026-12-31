@@ -283,7 +283,7 @@ fn failed_delete_restores_editor_and_accepts_late_queue_receipt_without_resendin
     assert!(save < delete);
     assert!(!a.chats.contains_key(&id));
     a.update(Update::SubmissionResult { session: id, message: item.message.clone(), stored: true });
-    a.update(Update::Queue { session: id, state: QueueView { items: vec![item], pause: Some(QueuePause::Connection), busy: false } });
+    a.update(Update::Queue { session: id, state: QueueView { items: vec![item], pause: Some(QueuePause::Connection), ..Default::default() } });
     a.update(Update::Failure { session: Some(id), message: "SQLite abort".into() });
     a.update(Update::DeleteResult { session: id, deleted: false });
     apply_all(&mut a);
@@ -347,5 +347,75 @@ fn codex_effort_menu_tracks_reported_model_and_persists_explicit_choices() {
         meta.settings = a.take_effects().into_iter().rev().find_map(|e| if let Effect::EditSession { edit: SessionEdit::Settings(s), .. } = e { Some(s) } else { None }).unwrap();
         let restored = Chat::stored(StoredSession { meta, revision: 1, blocks: 1, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() });
         assert_eq!(restored.next_settings(&[]), desired);
+    }
+}
+
+#[test]
+fn a_queue_without_a_codex_reply_explains_the_wait_and_offers_a_way_out() {
+    for russian in [false, true] {
+        let mut a = scene(1);
+        a.settings.language = if russian { syntra_core::records::Language::Russian } else { syntra_core::records::Language::English };
+        let id = a.current().unwrap();
+        a.chats.get_mut(&id).unwrap().status.turn = None;
+        let items = vec![Arc::new(QueueItem { message: "next".into(), draft: Draft { text: "queued".into(), ..Default::default() } })];
+        let mut show = |waiting, pause| {
+            a.update(Update::Queue { session: id, state: QueueView { items: items.clone(), waiting, pause, ..Default::default() } });
+            frame(&mut a, 1280.);
+            let has = |action: Action| a.surface.actions.iter().any(|(_, shown, _)| *shown == action);
+            let queue = |action| Action::Queue(id, "next".into(), action);
+            let alert = a.surface.tree.nodes.iter().find(|n| n.role == Role::Alert).map(|n| n.name.to_string());
+            let titled = |name: &str| a.surface.tree.nodes.iter().any(|n| n.name == format!("{name} · 1"));
+            let title = titled(if waiting {
+                a.lang().t(L::QueueWaiting)
+            } else if pause.is_some() {
+                a.lang().t(L::QueueUnanswered)
+            } else {
+                a.lang().t(L::QueueTitle)
+            });
+            (has(queue(QueueAction::Stop)), has(queue(QueueAction::Continue)), has(Action::Reconnect(id)), alert, title)
+        };
+        let (stop, resume, reconnect, alert, title) = show(true, None);
+        assert_eq!((stop, resume, reconnect, title), (true, false, true, true));
+        assert!(alert.unwrap().contains(if russian { "Codex не подтвердил сообщение" } else { "Codex has not confirmed the message" }));
+        let (stop, resume, reconnect, alert, title) = show(false, Some(QueuePause::Unanswered));
+        assert_eq!((stop, resume, reconnect, title), (false, true, true, true));
+        assert!(alert.unwrap().contains(if russian { "Codex не подтвердил предыдущее" } else { "Codex did not confirm the previous" }));
+        assert_eq!(show(false, None), (false, false, false, None, true));
+
+        a.take_effects();
+        a.update(Update::Queue { session: id, state: QueueView { items: items.clone(), waiting: true, ..Default::default() } });
+        frame(&mut a, 1280.);
+        let mut cx = Window::default();
+        a.run(Action::Queue(id, "next".into(), QueueAction::Stop), Rect::default(), &mut cx);
+        a.run(Action::Reconnect(id), Rect::default(), &mut cx);
+        let effects = a.take_effects();
+        assert!(effects.iter().any(|e| matches!(e, Effect::Queue { action: QueueAction::Stop, .. })));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Reconnect { session } if *session == id)));
+    }
+}
+
+#[test]
+fn stop_reaches_the_runtime_while_the_queue_is_saved_or_edited() {
+    for state in ["busy", "editing", "taking", "sent"] {
+        let mut a = scene(1);
+        let id = a.current().unwrap();
+        a.chats.get_mut(&id).unwrap().status.turn = None;
+        let item = Arc::new(QueueItem { message: "next".into(), draft: Draft { text: "queued".into(), ..Default::default() } });
+        a.update(Update::Queue { session: id, state: QueueView { items: vec![item.clone()], waiting: true, busy: state == "busy", ..Default::default() } });
+        frame(&mut a, 1280.);
+        let stop = Action::Queue(id, "next".into(), QueueAction::Stop);
+        assert!(a.surface.actions.iter().any(|(_, shown, _)| *shown == stop));
+        let outbox = &mut a.chats.get_mut(&id).unwrap().outbox;
+        match state {
+            "editing" => {
+                outbox.start(&item);
+            }
+            "taking" => outbox.taking = Some((item.clone(), 1)),
+            "sent" => outbox.state = QueueView::default(),
+            _ => {}
+        }
+        a.take_effects();
+        a.run(stop, Rect::default(), &mut Window::default());
+        assert!(matches!(&a.take_effects()[..], [Effect::Queue { session, message, action: QueueAction::Stop, .. }] if *session == id && message.as_str() == "next"), "{state}");
     }
 }
