@@ -2122,3 +2122,112 @@ fn feedback02_only_matching_structured_automation_results_expose_safe_fields() {
         assert_eq!(result.status == OperationStatus::Failed, matches!(case, 1 | 6));
     }
 }
+
+fn start_message(a: &mut CodexAdapter, o: &mut Outbox, message: &str) -> Value {
+    let AgentCommand::Send { text, attachments, settings, .. } = send() else { panic!() };
+    a.command(1, SID, AgentCommand::Send { message: message.into(), text, attachments, settings }, o);
+    loop {
+        let line = o.lines.iter().map(parse).rfind(|v| v["method"] == "turn/start" || v["method"] == "thread/settings/update").unwrap();
+        if line["method"] == "turn/start" {
+            assert_eq!(line["params"]["clientUserMessageId"], message);
+            return line["id"].clone();
+        }
+        feed(a, o, json!({"id":line["id"],"result":{}}));
+    }
+}
+
+#[test]
+fn turns_from_before_a_reconnect_never_end_a_later_start() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Known {
+        Ended,
+        Active,
+        WhileDetached,
+        ReplyWhileDetached,
+        ReplyAfter,
+        Unknown,
+    }
+    for known in [Known::Ended, Known::Active, Known::WhileDetached, Known::ReplyWhileDetached, Known::ReplyAfter, Known::Unknown] {
+        let (mut a, mut o) = ready();
+        a.attach(SessionId(2), new_chat(), &mut o);
+        let first = start_message(&mut a, &mut o, "first");
+        let reply = json!({"id":first,"result":{"turn":{"id":"one","status":"inProgress"}}});
+        if matches!(known, Known::Ended | Known::Active) {
+            feed(&mut a, &mut o, turn("main", "one", "inProgress"));
+        }
+        if known == Known::Ended {
+            feed(&mut a, &mut o, turn("main", "one", "completed"));
+        }
+        a.detach(SID, &mut o);
+        if known == Known::WhileDetached {
+            feed(&mut a, &mut o, turn("main", "one", "inProgress"));
+        }
+        if known == Known::ReplyWhileDetached {
+            feed(&mut a, &mut o, reply.clone());
+        }
+        a.attach(SID, spec(Open::Resume("main".into())), &mut o);
+        let resume = parse(o.lines.last().unwrap());
+        feed(&mut a, &mut o, json!({"id":resume["id"],"result":{"thread":{"id":"main"}}}));
+        let second = start_message(&mut a, &mut o, "second");
+        o.events.clear();
+        if known != Known::Unknown {
+            feed(&mut a, &mut o, json!({"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"active"}}}));
+        }
+        if known == Known::ReplyAfter {
+            feed(&mut a, &mut o, reply);
+        }
+        feed(&mut a, &mut o, turn("main", "one", "completed"));
+        let end = a.unanswered_end(SID, &"second".into()).map(|(turn, _)| turn);
+        assert_eq!(end, (known == Known::Unknown).then(|| "one".into()), "{known:?}");
+        assert!(o.events.is_empty(), "{known:?}");
+        if known == Known::Unknown {
+            a.forget_reply(SID, &"second".into());
+        }
+        feed(&mut a, &mut o, json!({"id":second,"result":{"turn":{"id":"two","status":"inProgress"}}}));
+        feed(&mut a, &mut o, turn("main", "one", "completed"));
+        assert!(matches!(&o.events.last().unwrap().event, AgentEvent::TurnStarted { turn, origin: TurnOrigin::User { message } } if turn.as_str() == "two" && message.as_str() == "second"), "{known:?}");
+    }
+}
+
+#[test]
+fn a_turn_still_running_after_a_reconnect_is_followed_to_its_end() {
+    for named in [false, true] {
+        let (mut a, mut o) = ready();
+        a.attach(SessionId(2), new_chat(), &mut o);
+        feed(&mut a, &mut o, turn("main", "one", "inProgress"));
+        a.detach(SID, &mut o);
+        a.attach(SID, spec(Open::Resume("main".into())), &mut o);
+        let resume = parse(o.lines.last().unwrap());
+        o.events.clear();
+        let turns = if named { json!([{"id":"one","status":"inProgress"}]) } else { json!([]) };
+        feed(&mut a, &mut o, json!({"id":resume["id"],"result":{"thread":{"id":"main","status":{"type":"active"},"turns":turns}}}));
+        feed(&mut a, &mut o, item("main", "one", false, json!({"type":"commandExecution","id":"c","command":"date"})));
+        feed(&mut a, &mut o, turn("main", "one", "completed"));
+        assert_eq!(o.events.iter().filter(|r| matches!(&r.event, AgentEvent::TurnStarted { turn, .. } | AgentEvent::TurnEnded { turn, .. } if turn.as_str() == "one")).count(), 2);
+    }
+}
+
+#[test]
+fn a_late_reply_is_matched_to_its_own_turn_after_a_following_start() {
+    for ended in [false, true] {
+        let (mut a, mut o) = ready();
+        let first = start_message(&mut a, &mut o, "first");
+        feed(&mut a, &mut o, turn("main", "stray", "completed"));
+        a.forget_reply(SID, &"first".into());
+        let second = start_message(&mut a, &mut o, "second");
+        feed(&mut a, &mut o, turn("main", "stray", "completed"));
+        assert!(a.unanswered_end(SID, &"second".into()).is_none());
+        if ended {
+            feed(&mut a, &mut o, turn("main", "one", "completed"));
+            assert!(a.unanswered_end(SID, &"second".into()).is_some());
+        }
+        o.events.clear();
+        feed(&mut a, &mut o, json!({"id":first,"result":{"turn":{"id":"one","status":"inProgress"}}}));
+        assert!(a.unanswered_end(SID, &"second".into()).is_none());
+        let started = |o: &Outbox, id: &str, key: &str| o.events.iter().any(|r| matches!(&r.event, AgentEvent::TurnStarted { turn, origin: TurnOrigin::User { message } } if turn.as_str() == id && message.as_str() == key));
+        assert_eq!(started(&o, "one", "first"), !ended);
+        feed(&mut a, &mut o, turn("main", "one", "completed"));
+        feed(&mut a, &mut o, json!({"id":second,"result":{"turn":{"id":"two","status":"inProgress"}}}));
+        assert!(started(&o, "two", "second"));
+    }
+}

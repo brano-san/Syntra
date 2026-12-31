@@ -74,9 +74,13 @@ impl ModelInfo {
         result
     }
 
+    pub fn flagged_default(models: &[Self]) -> Option<&Self> {
+        models.iter().find(|m| m.is_default || m.id == "default")
+    }
+
     pub fn lookup<'a>(models: &'a [Self], id: Option<&str>) -> Option<&'a Self> {
         let Some(id) = id.filter(|s| *s != "default") else {
-            return models.iter().find(|m| m.is_default || m.id == "default").or_else(|| (models.len() == 1).then(|| &models[0]));
+            return Self::flagged_default(models).or_else(|| (models.len() == 1).then(|| &models[0]));
         };
         if let Some(exact) = models.iter().find(|m| m.id == id) {
             return Some(exact);
@@ -198,6 +202,10 @@ impl Settings {
         self.provider_defaults.get(&provider).cloned().unwrap_or_else(|| if provider.is_acp() { ProviderDefaults { model: DefaultModel::Provider, effort: None } } else { ProviderDefaults::default() })
     }
 
+    pub fn suggestion_missing(&self, provider: ProviderKind, models: &[ModelInfo]) -> bool {
+        !models.is_empty() && self.defaults(provider).model == DefaultModel::Suggested && provider.suggestion(models).is_none()
+    }
+
     pub fn project_model(&self, meta: &SessionMeta) -> Option<&ProjectModel> {
         self.project_models.iter().find(|rule| rule.applies_to(meta))
     }
@@ -233,13 +241,24 @@ impl ProviderSettings {
         if !self.awaiting_catalog {
             return false;
         }
-        let model = match &self.model {
+        let requested = match &self.model {
             Some(id) => ModelInfo::lookup(models, Some(id)).filter(|m| !m.unavailable),
             None => provider.suggestion(models),
         };
-        let Some(model) = model else { return false };
-        self.model = Some(model.id.clone());
+        if let Some(model) = requested {
+            self.model = Some(model.id.clone());
+            self.awaiting_catalog = false;
+            return true;
+        }
+        if self.model.is_some() || provider.is_acp() {
+            return false;
+        }
+        let Some(model) = ModelInfo::flagged_default(models).filter(|m| !m.unavailable) else { return false };
+        self.model = (model.id != "default").then(|| model.id.clone());
         self.awaiting_catalog = false;
+        if !self.available(models) {
+            self.effort = None;
+        }
         true
     }
 

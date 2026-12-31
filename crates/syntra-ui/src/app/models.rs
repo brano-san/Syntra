@@ -186,6 +186,15 @@ impl App {
         (name, level)
     }
 
+    fn catalogue_loading(&self, meta: &SessionMeta) -> bool {
+        let target = &meta.root.target;
+        match self.setup.get(&(meta.provider, target.clone(), meta.history.login)) {
+            Some(ProviderSetup::Checking) => true,
+            Some(_) => false,
+            None => meta.history.login.is_none() && self.hosts.get(target).map_or(target.is_local(), |status| matches!(status, HostStatus::Connecting | HostStatus::Ready(_))),
+        }
+    }
+
     pub(super) fn model_available(&mut self, id: SessionId) -> bool {
         let Some(c) = self.chats.get(&id) else { return false };
         if !self.settings.enabled(c.meta.provider) {
@@ -194,6 +203,10 @@ impl App {
         }
         let models = catalogue(&self.setup, &c.meta);
         let settings = &c.meta.settings;
+        if settings.awaiting_catalog && self.catalogue_loading(&c.meta) {
+            self.error(self.lang().t(L::ModelsLoading));
+            return false;
+        }
         if settings.awaiting_catalog || !models.is_empty() && !settings.available(models) {
             self.show(Panel::Select(id, Selector::Effort), Rect::default());
             return false;

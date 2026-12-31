@@ -105,8 +105,8 @@ pub enum Effect {
     Submit(Submission),
     ConfirmedSlash { connection: ConnectionId, revision: u64, submission: Submission },
     CheckAttachments { request: u64, target: Target, files: Vec<TargetPath> },
-    Enqueue { session: SessionId, item: Arc<syntra_core::records::QueueItem>, during: Option<(ConnectionId, NativeId)> },
-    Queue { session: SessionId, message: NativeId, action: QueueAction },
+    Enqueue { session: SessionId, item: Arc<syntra_core::records::QueueItem>, during: Option<(ConnectionId, NativeId)>, settings: ProviderSettings },
+    Queue { session: SessionId, message: NativeId, action: QueueAction, settings: ProviderSettings },
     Agent(CommandEnvelope),
     Reconnect { session: SessionId },
     Recover { session: SessionId, restart: bool },
@@ -450,6 +450,7 @@ pub enum QueueAction {
     Remove,
     Take(u64),
     Continue,
+    Stop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,11 +465,13 @@ pub enum QueuePause {
     Approval,
     Storage,
     ChangedTurn,
+    Unanswered,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct QueueView {
     pub items: Vec<Arc<syntra_core::records::QueueItem>>,
     pub pause: Option<QueuePause>,
+    pub waiting: bool,
     pub busy: bool,
 }

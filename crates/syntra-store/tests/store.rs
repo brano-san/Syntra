@@ -1565,6 +1565,25 @@ fn fresh_context_guard_survives_restart_without_changing_the_existing_binary_que
 }
 
 #[test]
+fn the_origin_of_the_model_choice_survives_restart_and_old_drafts_still_load() {
+    let tmp = Temp::new();
+    let mut db = tmp.setup();
+    for (revision, automatic_model) in [(1, Some(true)), (2, Some(false)), (3, None)] {
+        let draft = Draft { revision, automatic_model, text: "saved".into(), ..Default::default() };
+        run(db.save_draft(S, draft.clone()));
+        drop(db);
+        db = tmp.open();
+        assert_eq!(run(db.load(S)).draft, draft);
+    }
+    drop(db);
+    let sql = rusqlite::Connection::open(tmp.path()).unwrap();
+    let old = r#"{"revision":4,"text":"old","attachments":[],"cursor":0,"requires_fresh_context":false}"#;
+    assert_eq!(sql.execute("UPDATE drafts SET revision=4,data=?", [old.as_bytes()]).unwrap(), 1);
+    drop(sql);
+    assert_eq!(run(tmp.open().load(S)).draft, Draft { revision: 4, text: "old".into(), ..Default::default() });
+}
+
+#[test]
 fn membership_migration_preserves_related_records_and_search_index() {
     let temp = Temp::new();
     let db = temp.setup();

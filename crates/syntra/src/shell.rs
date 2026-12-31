@@ -335,11 +335,11 @@ impl Shell {
                         self.app.update(Update::SubmissionResult { session: *session, message: item.message.clone(), stored: false });
                         Some(*session)
                     }
-                    Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Take(_) } => {
+                    Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Take(_), .. } => {
                         self.app.update(Update::SubmissionResult { session: *session, message: message.clone(), stored: false });
                         Some(*session)
                     }
-                    Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Finish(_) } => {
+                    Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Finish(_), .. } => {
                         self.app.update(Update::QueueEditFinished { session: *session, message: message.clone(), success: false });
                         Some(*session)
                     }

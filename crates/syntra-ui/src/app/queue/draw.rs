@@ -118,6 +118,15 @@ fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Ch
         ui.label(Rect::new(r.x + 4. * k, r.y, (end - r.x - 4. * k).max(0.), r.h), ui.say("Removed", "Удалено"), Style::Caption, p.secondary);
         return;
     }
+    if q.state.waiting {
+        let name = ui.say("Stop queue", "Остановить очередь");
+        let short = if r.w < 290. * k { "■" } else { l.t(L::Stop) };
+        let width = ui.measure(short, Style::Control) + 14. * k;
+        end -= width;
+        let b = Rect::new(end, r.y, width, r.h);
+        ui.gfx.dl.round_rect(b.inset(0., 2. * k), p.input, 6. * k);
+        surface.button(ui, b, Action::Queue(id, q.state.items[0].message.clone(), QueueAction::Stop), name, short);
+    }
     if enabled && q.state.pause.is_some() && !c.meta.archived && c.status.turn.is_none() && c.status.approvals.is_empty() && !q.state.busy {
         let name = l.t(L::QueueContinue);
         let compact = r.w < 290. * k;
@@ -135,24 +144,24 @@ fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Ch
             }
         }
     }
-    let label = format!("{} · {count}", l.t(heading(q.state.pause)));
+    let label = format!("{} · {count}", l.t(heading(&q.state)));
     let title = Rect::new(r.x, r.y, (end - r.x - 2. * k).max(0.), r.h);
     let detail = if q.collapsed { ui.say("Expand queue", "Развернуть очередь") } else { ui.say("Collapse queue", "Свернуть очередь") };
-    let help = if q.state.pause.is_some() { label.clone() } else { ui.say("Sent in order on subsequent turns", "Сообщения уйдут по порядку в следующих ходах").to_owned() };
+    let help = if q.state.pause.is_some() || q.state.waiting { label.clone() } else { ui.say("Sent in order on subsequent turns", "Сообщения уйдут по порядку в следующих ходах").to_owned() };
     if let Some(node) = surface.put(title, Action::QueueFold(id), Role::Button, detail) {
         node.show_help = true;
         node.help = Some(help);
         node.expanded = Some(!q.collapsed);
     }
     surface.node(id.0 ^ 0x3200000000000000, Some(surface.parent), Role::Text, &label, title);
-    let ink = if q.state.pause.is_some() { p.amber } else { p.secondary };
+    let ink = if q.state.pause.is_some() || q.state.waiting { p.amber } else { p.secondary };
     let x = title.x + 6. * k;
     let y = title.y + title.h / 2.;
     for i in [-1., 0., 1.] {
         ui.gfx.dl.circle(Rect::new(x, y + (i * 4.5 - 1.) * k, 2. * k, 2. * k), ink);
         ui.gfx.dl.round_rect(Rect::new(x + 4. * k, y + (i * 4.5 - 0.7) * k, 10. * k, 1.4 * k), ink, k);
     }
-    let long = l.t(heading(q.state.pause));
+    let long = l.t(heading(&q.state));
     let name = if ui.measure(long, Style::Caption) + 80. * k > title.w { l.t(L::QueueTitle) } else { long };
     let length = ui.measure(name, Style::Caption);
     let w = if title.w < length + 73. * k { 0. } else { length + 7. * k };

@@ -154,6 +154,11 @@ impl Engine {
                 self.reject_with(id, None, RejectReason::Refused, detail);
                 return;
             }
+            if self.reply_missing(id) {
+                self.disconnect(id, DisconnectReason::Requested, String::new());
+                self.reconnect(id);
+                return;
+            }
             if slot.connection().is_some() || slot.failed || slot.binding.is_some() {
                 let detail = if slot.failed {
                     routing::SAVE_FAILED
@@ -520,6 +525,7 @@ impl Engine {
         let validating = self.queues.get(&id).is_some_and(queue::Queue::validating);
         let unsent = slot.pending.take().map(|p| p.submission.message).or_else(|| slot.waiting.take().filter(|key| unwritten.contains(&(id, key.clone()))));
         slot.waiting = None;
+        slot.unconfirmed = None;
         slot.permitted = None;
         if let Some(message) = unsent {
             slot.state.apply(SessionEvent { session: id, connection: conn, at_ms: self.ms, scope: Scope::Foreground, event: AgentEvent::CommandRejected { message: Some(message), reason: RejectReason::Refused, detail: None } });
@@ -695,6 +701,7 @@ impl Engine {
                         }
                     }
                     self.route(connection, out);
+                    self.unanswered_ends(connection);
                 }
             }
             HostEvent::LineTooLong { connection, shared } => {

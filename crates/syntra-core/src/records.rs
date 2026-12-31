@@ -111,6 +111,8 @@ pub struct Draft {
     #[serde(skip)]
     pub requires_fresh_context: bool,
     #[serde(skip)]
+    pub automatic_model: Option<bool>,
+    #[serde(skip)]
     pub queued: Vec<Arc<QueueItem>>,
     #[serde(skip)]
     pub queued_edit: Option<QueueDraft>,

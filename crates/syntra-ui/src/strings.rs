@@ -59,6 +59,8 @@ QueueArchive:"Paused · archived","Пауза · архив";
 QueueApproval:"Paused · approval","Пауза · разрешение";
 QueueStorage:"Paused · save failed","Пауза · сбой записи";
 QueueChanged:"Paused · turn changed","Пауза · смена хода";
+QueueUnanswered:"Paused · no reply","Пауза · нет ответа";
+QueueWaiting:"Waiting for Codex","Ждём ответ Codex";
 QueueUp:"Move up","Выше";
 QueueDown:"Move down","Ниже";
 QueueEdit:"Edit queued message","Изменить сообщение";
@@ -103,6 +105,7 @@ SideTooLong:"Shorten the side question to 8 KiB.","Сократите вопро
 SideChanged:"The source or draft changed. Review the question and send again.","Исходный чат или черновик изменился. Проверьте и отправьте вопрос заново.";
 SideLoading:"Wait for chat history to load.","Дождитесь загрузки истории чата.";
 SideSensitive:"Remove possible secrets from the question.","Уберите из вопроса возможные секреты.";
+SideNoContext:"No finished messages to include. Send again to ask without chat context.","Нет завершённых сообщений для контекста. Отправьте ещё раз, чтобы спросить без него.";
 SideConnect:"Connect the source chat first.","Сначала подключите исходный чат.";
 SideNoReply:"No complete reply. Check the source chat and try again.","Нет полного ответа. Проверьте исходный чат и повторите вопрос.";
 SideCodexReply:"No complete text reply. Ask Codex a question that needs no tools.","Нет полного текста ответа. Задайте Codex вопрос без вызова инструментов.";
@@ -292,6 +295,11 @@ ProviderDefault:"Provider default","По умолчанию у провайде�
 EnableProvider:"Enable a provider","Включить провайдера";
 ModelUnavailable:"Model or effort unavailable","Модель или усилие недоступны";
 ChooseModel:"Choose an available model or effort","Выберите доступную модель или усилие";
+ModelSubstituted:"Recommended model not listed. Provider default selected","Рекомендуемой модели нет в списке. Выбрана модель провайдера по умолчанию";
+ModelsLoading:"The model list is still loading. Try again in a moment.","Список моделей ещё загружается. Повторите через несколько секунд.";
+ModelDiffers:"Recommended model not selected. Check the model before sending","Выбрана не рекомендуемая модель. Проверьте её перед отправкой";
+AttachCancelled:"No project selected. The file was not attached.","Проект не выбран. Файл не прикреплён.";
+AttachAfterProject:"Select a project. The file will then be attached to this draft.","Выберите проект. После этого файл прикрепится к черновику.";
 DefaultModel:"Default model","Модель по умолчанию";
 DefaultEffort:"Recommended","Рекомендуемое";
 Full:"Full access","Полный доступ";

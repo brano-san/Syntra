@@ -124,6 +124,7 @@ impl App {
         let mut binding = c.meta.clone();
         let models = models::catalogue(&self.setup, &binding);
         let mut inherited_model = c.inherited_model;
+        let model_choice = matches!(choice, Choice::Model(..) | Choice::Effort(_));
         let mut inherited_access = c.inherited_access;
         match choice {
             Choice::Projectless => {
@@ -245,6 +246,7 @@ impl App {
                 inherited_access = false;
             }
         }
+        let chosen_model = !inherited_model && (c.chosen_model || model_choice);
         if binding != c.meta {
             if c.attaching > 0 {
                 self.error(self.lang().t(L::WaitAttachments));
@@ -279,11 +281,12 @@ impl App {
                 let mut editor = std::mem::take(&mut c.editor);
                 editor.changed();
                 c.editor = Editor::from_draft(Draft { revision: editor.draft.revision, ..Draft::default() });
-                self.effects.push(Effect::SaveDraft { session: id, draft: c.editor.draft.clone() });
+                self.effects.push(Effect::SaveDraft { session: id, draft: c.stored_draft() });
                 let mut next = Chat::stored(StoredSession { meta: binding, revision: 0, blocks: 0, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() });
                 next.persisted = false;
                 next.inherited_access = inherited_access;
                 next.inherited_model = inherited_model;
+                next.chosen_model = chosen_model;
                 next.editor = editor;
                 next.editor.due = Some(Instant::now());
                 self.chats.insert(new, next);
@@ -294,17 +297,24 @@ impl App {
                 c.meta = binding;
                 c.inherited_access = inherited_access;
                 c.inherited_model = inherited_model;
+                c.chosen_model = chosen_model;
                 if !c.editor.draft.text.is_empty() || !c.editor.draft.attachments.is_empty() {
                     c.editor.due = Some(Instant::now())
                 }
             }
         } else {
             c.inherited_access = inherited_access;
+            let origin = c.model_origin();
             c.inherited_model = inherited_model;
+            c.chosen_model = chosen_model;
+            if c.persisted && !c.started && c.model_origin() != origin {
+                c.editor.changed();
+            }
             if c.meta.settings != settings {
                 self.edit_meta(id, SessionEdit::Settings(settings))
             }
         }
+        self.attach_waiting(id);
     }
     fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>) {
         let Some(c) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return };
@@ -358,14 +368,14 @@ impl App {
             c.opened = true;
         }
         c.follow_on_submit();
-        if steer.is_none() && (c.status.turn.is_some() || !c.outbox.state.items.is_empty()) {
+        if steer.is_none() && c.must_queue() {
             let item = Arc::new(QueueItem { message: NativeId::unique(), draft: c.editor.draft.clone() });
             c.outbox.adding = Some(item.clone());
-            self.effects.push(Effect::Enqueue { session: id, item, during: c.live() });
+            self.effects.push(Effect::Enqueue { session: id, item, during: c.live(), settings: c.meta.settings.clone() });
             return;
         }
-        if !matches!(c.status.link, Link::Ready) && c.editor.due.is_some() {
-            self.effects.push(Effect::SaveDraft { session: id, draft: c.editor.draft.clone() });
+        if (!c.started || !matches!(c.status.link, Link::Ready)) && c.editor.due.is_some() {
+            self.effects.push(Effect::SaveDraft { session: id, draft: c.stored_draft() });
         }
         let d = &c.editor.draft;
         let p = Submission { session: id, message: NativeId::unique(), draft_revision: d.revision, text: d.text.as_str().into(), attachments: d.attachments.clone(), settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer };
@@ -459,7 +469,9 @@ impl App {
                         self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open });
                         c.opened = true;
                     }
-                    p.draft_revision = 0;
+                    if p.draft_revision != c.editor.draft.revision {
+                        p.draft_revision = 0;
+                    }
                     p.message = native();
                     p.settings = c.next_settings(models::catalogue(&self.setup, &c.meta));
                     p.steer = None;
@@ -1066,8 +1078,8 @@ impl App {
                 }
             }
             A::QueueUndo(id, message) => {
-                if let Some(action) = self.chats.get(&id).and_then(|c| c.outbox.undo(&message)) {
-                    self.effects.push(Effect::Queue { session: id, message, action });
+                if let Some((action, c)) = self.chats.get(&id).and_then(|c| Some((c.outbox.undo(&message)?, c))) {
+                    self.effects.push(Effect::Queue { session: id, message, action, settings: c.meta.settings.clone() });
                 }
             }
             A::QueueFinish(id, save) => self.finish_queue_edit(id, save),
@@ -1094,9 +1106,11 @@ impl App {
             A::Field(f) => self.focus_field(f),
             A::Edit(f, k) => self.edit_key(f, k, Mods::CTRL, cx),
             A::Attach(id) => {
-                if self.can_attach(id, false) && self.persist(id) {
-                    if let Some(t) = self.request(Request::Files(id)) {
-                        cx.pick_files(t, l.t(L::Attach), false)
+                if self.can_attach(id, false) {
+                    if self.attachment_root(id) {
+                        self.choosing_files = Some(id);
+                    } else {
+                        self.hold_attachment(id, None);
                     }
                 }
             }

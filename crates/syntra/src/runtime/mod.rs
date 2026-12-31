@@ -228,6 +228,7 @@ struct Session {
     resuming: Option<Submission>,
     replacing: bool,
     waiting: Option<NativeId>,
+    unconfirmed: Option<queue::Unconfirmed>,
     permitted: Option<NativeId>,
     continuation_key: Option<NativeId>,
     next_frame: Instant,
@@ -258,6 +259,7 @@ impl Session {
             resuming: None,
             replacing: false,
             waiting: None,
+            unconfirmed: None,
             permitted: None,
             continuation_key: None,
             next_frame: now,
@@ -498,6 +500,7 @@ impl Engine {
             .chain(self.idle_deadline())
             .chain(self.quota_deadline())
             .chain(self.continuation_deadline())
+            .chain(self.reply_deadline())
             .chain(self.git_deadline())
             .chain(self.icon_deadline())
             .min()
@@ -522,6 +525,7 @@ impl Engine {
             }
             return;
         }
+        self.expire_replies();
         self.publish(false);
         self.tick_phone();
         if self.storage.due.is_some_and(|due| due <= self.now) {
@@ -619,8 +623,11 @@ impl Engine {
             Effect::RefreshQuota { login, target, provider, profile, request } => self.check_usage(QuotaScope { login, provider, target }, profile, request),
             Effect::Submit(sub) => self.direct_submit(sub, None),
             Effect::ConfirmedSlash { connection, revision, submission } => self.direct_submit(submission, Some((connection, revision))),
-            Effect::Enqueue { session, item, during } => self.enqueue(session, item, during),
-            Effect::Queue { session, message, action } => self.queue_action(session, message, action),
+            Effect::Enqueue { session, item, during, settings } => self.enqueue(session, item, during, &settings),
+            Effect::Queue { session, action: QueueAction::Continue | QueueAction::Steer(..), settings, .. } if self.sessions.get(&session).is_some_and(|s| routing::settings_changed(&s.meta.settings, &settings)) => {
+                self.failure(Some(session), routing::SETTINGS_CHANGED);
+            }
+            Effect::Queue { session, message, action, .. } => self.queue_action(session, message, action),
             Effect::EditSession { session, edit: SessionEdit::Queue(_) } => {
                 self.failure(Some(session), syntra_core::phrase!("The message queue cannot be changed here. Open the chat and use its queue controls.", "Очередь сообщений нельзя изменить здесь. Откройте очередь в самом чате."))
             }

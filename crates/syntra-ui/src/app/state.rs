@@ -40,7 +40,8 @@ impl Chat {
             clear_failed,
             persisted: true,
             inherited_access: false,
-            inherited_model: false,
+            inherited_model: s.draft.automatic_model == Some(true),
+            chosen_model: s.draft.automatic_model == Some(false),
             saving_settings: 0,
             save_failed: false,
             started: s.blocks > 0 || s.meta.external_id.is_some(),
@@ -170,6 +171,8 @@ impl Chat {
             return false;
         }
         let mut notify = false;
+        let mut timed = None;
+        let mut ended = None;
         for change in b.changes.iter() {
             match change {
                 Change::Block { stream, patch } => {
@@ -178,11 +181,13 @@ impl Chat {
                         self.started = true;
                         if let Patch::FinishReply { duration, .. } = patch {
                             self.last_duration = Some(*duration);
+                            timed = Some(patch.block().0);
                         }
                         if let Patch::Put { block, .. } = patch {
                             self.operation = crate::transcript::SidebarOperation::updated(self.operation.take(), block, &self.meta.root.path);
                             if let Body::Assistant { duration_ms: Some(ms), .. } = block.body {
                                 self.last_duration = Some(ms);
+                                timed = Some(block.id.0);
                             }
                             self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
                             if let Body::User { key, delivery, text, attachments, .. } = &block.body {
@@ -203,7 +208,7 @@ impl Chat {
                                     let d = &mut self.editor.draft;
                                     let setup_failed =
                                         *delivery == Delivery::Unconfirmed && b.changes.iter().any(|change| matches!(change,Change::Status(status) if matches!(status.link,Link::Lost{reason:DisconnectReason::SignedOut | DisconnectReason::ExecutableMissing,..})));
-                                    if (*delivery == Delivery::Rejected || setup_failed) && self.queued.as_ref().is_some_and(|(_, r)| *r == d.revision) && d.text.is_empty() && d.attachments.is_empty() {
+                                    if (*delivery == Delivery::Rejected || setup_failed) && self.queued.as_ref().is_some_and(|(_, r)| *r != 0 && *r == d.revision) && d.text.is_empty() && d.attachments.is_empty() {
                                         d.text.push_str(text);
                                         d.cursor = d.text.len();
                                         d.attachments.clone_from(attachments);
@@ -224,7 +229,7 @@ impl Chat {
                         s.view.sync(applied, &s.document);
                     }
                 }
-                Change::Turn(_) => {}
+                Change::Turn(turn) => ended = Some(turn.first..turn.end),
                 Change::Workers(w) => {
                     notify |= self.status.failure.is_none() && attention::worker_completed(&self.workers, w, prefs);
                     self.workers.clone_from(w);
@@ -250,6 +255,14 @@ impl Chat {
                     if st.turn.is_none() {
                         self.operation = None;
                     } else if self.status.turn.as_ref().map(|t| &t.id) != st.turn.as_ref().map(|t| &t.id) {
+                        self.last_duration = None;
+                    }
+                    let finished = st.finished_turns.saturating_sub(self.status.finished_turns);
+                    let untimed = match timed {
+                        Some(block) => finished > 0 && (st.last_outcome != Some(TurnOutcome::Completed) || ended.as_ref().is_some_and(|turn| !turn.contains(&block))),
+                        None => finished > u32::from(self.status.turn.is_some()),
+                    };
+                    if untimed {
                         self.last_duration = None;
                     }
                     notify |= self.notice.session(&self.status, st, &self.workers, prefs);
@@ -424,6 +437,7 @@ impl App {
                         c.meta.settings = saved.settings;
                         c.inherited_access = saved.inherited_access;
                         c.inherited_model = saved.inherited_model;
+                        c.chosen_model = !saved.inherited_model;
                         c.editor = Editor::from_draft(saved.draft);
                     }
                 }
@@ -451,6 +465,7 @@ impl App {
             }
             Update::QueueRemoved { session, item, index } => {
                 if let Some(c) = self.chat_for_update(session) {
+                    c.left_queue(&item.message);
                     c.outbox.removed(item, index);
                 }
             }
@@ -890,7 +905,7 @@ impl App {
                         c.hide(&mut self.effects)
                     }
                 }
-                self.error(message)
+                self.session_error(session, message)
             }
             Update::Leaf { session, stream, block, leaf, revision, from, text, total } => {
                 let page = doc::LeafPage { block, leaf, revision, from, text, total };
@@ -964,6 +979,7 @@ impl App {
         for id in completed {
             self.request_title(id);
         }
+        self.waiting_attachments.retain(|(id, _)| self.chats.contains_key(id));
         self.rails.retain(|p, _| self.layout.pane(*p).is_ok())
     }
     pub(super) fn blank(&mut self, tab: TabId, previous: Option<SessionId>) -> SessionId {
@@ -1069,7 +1085,7 @@ impl App {
         let mut next = None;
         let mut due = vec![];
         for (&id, c) in &mut self.chats {
-            if let Some(delay) = c.outbox.save_due(id, now, force, &mut self.effects) {
+            if let Some(delay) = c.outbox.save_due(id, &c.meta.settings, now, force, &mut self.effects) {
                 next = Some(next.map_or(delay, |n: Duration| n.min(delay)));
             }
             if let Some(t) = c.editor.due {

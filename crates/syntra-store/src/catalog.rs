@@ -235,6 +235,8 @@ struct StoredDraft<T> {
     draft: T,
     #[serde(default)]
     requires_fresh_context: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_model: Option<bool>,
 }
 
 pub fn draft(db: &Connection, id: SessionId, d: Draft, clear: bool) -> Result<()> {
@@ -244,7 +246,7 @@ pub fn draft(db: &Connection, id: SessionId, d: Draft, clear: bool) -> Result<()
     } else {
         "INSERT INTO drafts VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET revision=excluded.revision,data=excluded.data WHERE drafts.revision<excluded.revision"
     };
-    if db.execute(sql, (id.0, d.revision, to_record(&StoredDraft { draft: &d, requires_fresh_context: d.requires_fresh_context })?))? != 0 {
+    if db.execute(sql, (id.0, d.revision, to_record(&StoredDraft { draft: &d, requires_fresh_context: d.requires_fresh_context, automatic_model: d.automatic_model })?))? != 0 {
         trash::remember(db, id, &d.attachments)?;
     }
     Ok(())
@@ -296,8 +298,9 @@ pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
             Scope::Worker(w) => streams.push((w, row.get(1)?)),
         }
     }
-    let StoredDraft { mut draft, requires_fresh_context }: StoredDraft<Draft> = optional(db, "SELECT data FROM drafts WHERE session=?", id.0)?.as_deref().map(from_record).transpose()?.unwrap_or_default();
+    let StoredDraft { mut draft, requires_fresh_context, automatic_model }: StoredDraft<Draft> = optional(db, "SELECT data FROM drafts WHERE session=?", id.0)?.as_deref().map(from_record).transpose()?.unwrap_or_default();
     draft.requires_fresh_context = requires_fresh_context;
+    draft.automatic_model = automatic_model;
     draft.queued = queue::load(db, id)?;
     draft.queued_edit = queue::load_edit(db, id)?;
     let mut workers: syntra_core::workers::Workers = optional(db, "SELECT data FROM workers WHERE session=?", id.0)?.as_deref().map(decode).transpose()?.unwrap_or_default();

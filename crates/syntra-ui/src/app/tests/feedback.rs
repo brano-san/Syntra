@@ -267,7 +267,7 @@ fn busy_resend_requires_confirmation_and_never_queues_the_editor_contents() {
         a.run(confirm.clone(), Rect::default(), &mut cx);
     }
     let effects = a.take_effects();
-    let [Effect::Enqueue { session, item, during }] = effects.as_slice() else { panic!() };
+    let [Effect::Enqueue { session, item, during, .. }] = effects.as_slice() else { panic!() };
     assert_eq!(*session, id);
     assert_eq!(*during, a.chats[&id].live());
     assert!(during.is_some());
