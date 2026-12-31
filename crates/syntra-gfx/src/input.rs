@@ -97,6 +97,7 @@ pub enum Event {
     Dictated { token: u64, text: Option<String> },
     Clipboard { token: u64, content: ClipboardContent },
     Picked { token: u64, paths: Vec<PathBuf> },
+    PickFailed { token: u64 },
     DeviceLost,
     CloseRequested,
     SessionEnding,

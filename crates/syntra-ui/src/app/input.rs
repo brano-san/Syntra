@@ -45,6 +45,9 @@ impl App {
         self.requests.insert(t, req);
         Some(t)
     }
+    pub fn dialog_unavailable(&mut self) {
+        self.error(self.lang().t(L::NoSystemDialog));
+    }
     pub(super) fn finish_discovery(&mut self) {
         self.discovery = None;
         if self.toast.as_ref().is_some_and(|(m, _)| m == self.lang().t(L::Discover)) {
@@ -2071,6 +2074,11 @@ impl App {
                     }
                 } else {
                     self.requests.remove(&token);
+                }
+            }
+            Event::PickFailed { token } => {
+                if self.requests.remove(&token).is_some() {
+                    self.dialog_unavailable();
                 }
             }
             Event::A11yReveal(id) => self.reveal_node(id, cx),

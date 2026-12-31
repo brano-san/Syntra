@@ -8,6 +8,16 @@ use syntra::locale;
 use syntra::shell::Shell;
 use std::process::ExitCode;
 
+#[cfg(target_os = "linux")]
+fn report(error: &syntra_linux::LinuxError) {
+    use std::io::IsTerminal;
+    syntra_gfx::diagnostics::warn(error.code());
+    if !std::io::stderr().is_terminal() {
+        let [title, body] = syntra::startup::failure(error, locale::russian_system());
+        syntra_linux::notify(&title, &body);
+    }
+}
+
 fn main() -> ExitCode {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
         println!("Syntra {}", env!("CARGO_PKG_VERSION"));
@@ -17,7 +27,7 @@ fn main() -> ExitCode {
     if let Some(code) = syntra_host::program::run_if_asked() {
         return code;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if syntra::activate_running() {
         return ExitCode::SUCCESS;
     }
@@ -68,6 +78,10 @@ fn main() -> ExitCode {
     let update = updater.map_or(Ok(()), |updater| updater.finish(outcome.is_ok()));
     if update.is_err() {
         diagnostics::warn("update_failed");
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = &outcome {
+        report(error);
     }
     if trace {
         diagnostics::command(diagnostics::Command::Export);

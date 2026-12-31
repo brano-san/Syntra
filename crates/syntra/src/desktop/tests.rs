@@ -27,3 +27,33 @@ fn only_documents_open_directly() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn the_executable_bit_blocks_only_texts_that_can_be_scripts() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join(upload_name("report.pdf").unwrap());
+    let write = |path: &Path, bytes: &[u8]| {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777)).unwrap();
+    };
+    write(&path, b"%PDF-1.7");
+    assert!(open_document(&path) && !executable_text(&path));
+    for bytes in [&b"\x7fELF"[..], b"#!/bin/sh"] {
+        write(&path, bytes);
+        assert!(!open_document(&path));
+    }
+    std::fs::remove_file(&path).unwrap();
+    let text = path.with_extension("txt");
+    write(&text, b"plain text");
+    assert!(!open_document(&text) && executable_text(&text));
+    std::fs::remove_file(text).unwrap();
+}
+
+#[test]
+fn a_file_manager_failure_is_not_reported_as_shown() {
+    let shown = syntra_core::phrase::pick(EXECUTABLE_SHOWN, false).into_owned();
+    let failed = syntra_core::phrase::pick(EXECUTABLE_HIDDEN, false).into_owned();
+    assert!(shown.contains("shows it in the file manager"));
+    assert!(!failed.contains("shows it") && failed.contains("could not show it"));
+}

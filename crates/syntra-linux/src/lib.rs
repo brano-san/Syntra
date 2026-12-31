@@ -20,12 +20,14 @@ macro_rules! library_api {
     };
 }
 
+mod activation;
 mod atspi;
 mod clipboard;
 mod dbus;
 mod fonts;
 mod gl;
 mod input;
+mod signals;
 mod text;
 mod uri;
 mod window;
@@ -39,16 +41,22 @@ pub fn installed_families() -> Vec<String> {
 }
 pub use window::run;
 
-pub fn open_path(path: &std::path::Path) -> bool {
-    atspi::portal::open_path("", path)
+const OPENER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+
+pub fn open_path(path: &std::path::Path, late: impl FnOnce() + Send + 'static) -> bool {
+    atspi::portal::open_path("", path, OPENER_PATIENCE, late)
 }
 
-pub fn reveal_path(path: &std::path::Path) -> bool {
-    atspi::portal::reveal(path)
+pub fn reveal_path(path: &std::path::Path, late: impl FnOnce() + Send + 'static) -> bool {
+    atspi::portal::reveal(path, OPENER_PATIENCE, late)
 }
 
-pub fn open_url(url: &str) -> bool {
-    atspi::portal::open_url("", url)
+pub fn open_url(url: &str, late: impl FnOnce() + Send + 'static) -> bool {
+    atspi::portal::open_url("", url, OPENER_PATIENCE, late)
+}
+
+pub fn notify(title: &str, body: &str) -> bool {
+    atspi::portal::notify(title, body)
 }
 
 #[derive(Debug)]
@@ -58,6 +66,18 @@ pub enum LinuxError {
     DeviceLost,
     NoFonts,
     InvalidSize,
+}
+
+impl LinuxError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Window(_) => "window.failed",
+            Self::Graphics(_) => "window.graphics_failed",
+            Self::DeviceLost => "window.device_lost",
+            Self::NoFonts => "window.fonts_missing",
+            Self::InvalidSize => "window.invalid_size",
+        }
+    }
 }
 
 impl std::fmt::Display for LinuxError {

@@ -1,7 +1,11 @@
 use crate::uri;
 use syntra_gfx::input::{ClipboardContent, Event, DropPhase};
+mod handoff;
 mod requests;
+use handoff::Copied;
+pub(crate) use handoff::Handoff;
 pub use requests::Requests;
+use std::ffi::c_ulong;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use winit::data_transfer::{DataTransferId, DataTransferSendBuilder, TypeHint, TypedData};
@@ -23,6 +27,7 @@ struct Payload {
 #[derive(Default)]
 pub struct Clipboard {
     owned: Weak<Payload>,
+    copied: Option<Instant>,
     primary: Vec<(Option<AsyncRequestSerial>, u64, Instant)>,
     drop: Option<(AsyncRequestSerial, (f32, f32))>,
 }
@@ -34,11 +39,16 @@ impl Clipboard {
         }
         let data = Arc::new(Payload { kind, bytes: bytes.to_vec() });
         let send = DataTransferSendBuilder::new(data.clone()).with_type(kind, |p: &Arc<Payload>, _| Some(p.bytes.clone())).build();
+        let copied = Instant::now();
         if el.set_clipboard(send).is_err() {
             return false;
         }
         self.owned = Arc::downgrade(&data);
+        self.copied = Some(copied);
         true
+    }
+    pub fn hand_over(&self, el: &dyn ActiveEventLoop, window: c_ulong) -> Option<Handoff> {
+        Handoff::start(el.create_proxy(), Copied { payload: self.owned.upgrade()?, at: self.copied?, window })
     }
     pub fn primary(&mut self, el: &dyn ActiveEventLoop, token: u64) -> bool {
         let Some(ext) = el.primary_selection_ext() else { return false };

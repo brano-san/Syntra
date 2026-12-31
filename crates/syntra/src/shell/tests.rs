@@ -75,3 +75,16 @@ fn review_minimized_no_self_wake_before_runtime_arrives() {
     shell.event(Event::Wake, &mut cx);
     assert_eq!(waker.0.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn a_late_opener_failure_reaches_the_window() {
+    let mut shell = Shell::new(false);
+    let mut cx = Counter::default();
+    let (asks, received) = bounded(1);
+    shell.asks = Some(received);
+    shell.event(Event::Wake, &mut cx);
+    assert_eq!(cx.redraws, 0);
+    asks.send(Ask::Failed("The browser did not open")).unwrap();
+    shell.event(Event::Wake, &mut cx);
+    assert!(cx.redraws > 0 && asks.is_empty());
+}

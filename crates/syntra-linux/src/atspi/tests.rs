@@ -8,6 +8,19 @@ fn node(id: u64, parent: Option<u64>, role: Role) -> Node {
 }
 
 #[test]
+fn only_a_cancelled_portal_dialog_is_silent() {
+    let answer = |code, uris: &[&str]| {
+        let uris = Arg::L(uris.iter().map(|uri| Arg::S((*uri).into())).collect());
+        portal::chosen(&[Arg::I(code), Arg::L(vec![Arg::L(vec![Arg::S("uris".into()), Arg::L(vec![uris])])])])
+    };
+    assert_eq!(answer(0, &["file:///tmp/a%20b"]), Some(vec!["/tmp/a b".into()]));
+    assert_eq!(answer(1, &[]), Some(Vec::new()));
+    assert_eq!(answer(2, &[]), None);
+    assert_eq!(answer(0, &["sftp://host/file"]), None);
+    assert_eq!(portal::chosen(&[]), None);
+}
+
+#[test]
 fn rejects_cycles_and_duplicate_ids() {
     let root = node(4, None, Role::Window);
     for nodes in [vec![root.clone(), node(4, Some(4), Role::Pane)], vec![root, node(1, Some(2), Role::Pane), node(2, Some(1), Role::Pane)]] {
@@ -94,7 +107,7 @@ fn menu_changes_only_report_the_attached_subtree_at_its_real_index() {
 
 #[test]
 fn settings_recognize_portal_variants() {
-    let event = |ns: &str, name: &str, v| portal::change(&[Arg::S(ns.into()), Arg::S(name.into()), Arg::L(vec![Arg::I(v)])]);
+    let event = |ns: &str, name: &str, v| portal::change(&mut portal::Motion::default(), &[Arg::S(ns.into()), Arg::S(name.into()), Arg::L(vec![Arg::I(v)])]);
     assert_eq!(event(APPEARANCE, "color-scheme", 1), Some(Event::ThemeChanged { dark: true }));
     assert_eq!(event(APPEARANCE, "color-scheme", 2), Some(Event::ThemeChanged { dark: false }));
     assert_eq!(event(GNOME_INTERFACE, "enable-animations", 0), Some(Event::ReducedMotion(true)));
@@ -146,5 +159,39 @@ fn a_read_only_field_refuses_a_new_value_at_once() {
         assert_eq!(answer.call(&Ref::Node(1, 2).path(), EDITABLE, "SetTextContents", &[Arg::S("text".into())]), Ok(vec![V::B(!read_only)]));
         assert_eq!(events.into_inner().len(), usize::from(!read_only));
         assert_eq!(node_info(locate(&hub, &Ref::Node(1, 2)).unwrap()).states[0] & (1 << 7) == 0, read_only);
+    }
+}
+
+#[test]
+fn either_portal_key_keeps_motion_reduced() {
+    let change = |motion: &mut portal::Motion, ns: &str, name: &str, v| portal::change(motion, &[Arg::S(ns.into()), Arg::S(name.into()), Arg::L(vec![Arg::I(v)])]);
+    for (animations, reduced, expected) in [(0, 0, true), (0, 1, true), (1, 1, true), (1, 0, false)] {
+        let keys = [(GNOME_INTERFACE, "enable-animations", animations), (APPEARANCE, "reduced-motion", reduced)];
+        for order in [[0, 1], [1, 0]] {
+            let mut motion = portal::Motion::default();
+            let last = order.map(|k| change(&mut motion, keys[k].0, keys[k].1, keys[k].2))[1].clone();
+            assert_eq!(last, Some(Event::ReducedMotion(expected)), "{animations} {reduced} {order:?}");
+        }
+    }
+    let mut motion = portal::Motion::default();
+    change(&mut motion, APPEARANCE, "reduced-motion", 1);
+    assert_eq!(change(&mut motion, GNOME_INTERFACE, "enable-animations", 1), Some(Event::ReducedMotion(true)));
+    assert_eq!(change(&mut motion, APPEARANCE, "reduced-motion", 0), Some(Event::ReducedMotion(false)));
+}
+
+#[test]
+fn toggle_buttons_report_the_state_they_expose() {
+    let mut hub = Hub { windows: Vec::new(), events: Vec::new() };
+    let frame = |role, selected| {
+        let mut item = node(2, Some(1), role);
+        item.selected = Some(selected);
+        Win::build(Tree { nodes: vec![node(1, None, Role::Window), item], focus: None }, (0, 0), true)
+    };
+    for (role, detail) in [(Role::ToggleButton, "checked"), (Role::Tab, "selected"), (Role::ListItem, "selected")] {
+        update(&mut hub, None);
+        update(&mut hub, frame(role, false));
+        hub.events.clear();
+        update(&mut hub, frame(role, true));
+        assert_eq!(hub.events, [state_event(Ref::Node(1, 2), detail, true)]);
     }
 }

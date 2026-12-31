@@ -168,3 +168,9 @@
 ## Windows UI Automation text ranges
 
 The Windows text provider uses the same unicode-segmentation package (MIT OR Apache-2.0) as the editor so character movement respects grapheme clusters. This moves the existing syntra-windows test dependency into the Windows build. No new package is needed.
+
+## Активация окна в Linux
+
+Повторный запуск передаёт уже открытому окну просьбу показаться через сокет Unix в `XDG_RUNTIME_DIR`. Имя сокета зависит от пути к базе, поэтому разные профили не мешают друг другу. Доступ есть только у владельца. По сокету проходит лишь разрешение на активацию от рабочего стола. Единоличный доступ к данным по-прежнему обеспечивает блокировка базы. D-Bus для этого не используется, чтобы повторный запуск работал и без сессионной шины.
+
+В Wayland окно нельзя вывести вперёд без протокола `xdg-activation-v1`, а winit 0.31.0-beta.5 не позволяет применить чужое разрешение к своему окну. Поэтому `syntra-linux` напрямую использует `wayland-client` 0.31 и `wayland-protocols` 0.32 (обе MIT). Они уже входили в Cargo.lock через winit, новых пакетов нет.

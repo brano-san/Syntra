@@ -401,6 +401,7 @@ Missing:"Not found","Не найдено";
 Clipboard:"Could not write to the clipboard. Try copying again.","Не удалось записать данные в буфер обмена. Повторите копирование.";
 ClipboardRead:"Could not read the clipboard. Try pasting again.","Не удалось прочитать буфер обмена. Повторите вставку.";
 ClipboardNull:"Cannot copy text containing a null character. Select a different passage.","В тексте есть нулевой символ. Выберите другой фрагмент для копирования.";
+NoSystemDialog:"The system file dialog did not open or stopped responding. Check that xdg-desktop-portal and a file chooser for your desktop, such as xdg-desktop-portal-gtk, are installed, then try again.","Системный диалог выбора файлов не открылся или перестал отвечать. Проверьте, что установлены xdg-desktop-portal и модуль выбора файлов для вашей среды, например xdg-desktop-portal-gtk, затем повторите попытку.";
 FolderBusy:"64 folder requests pending. Wait for a folder to open.","Уже открываются 64 папки. Дождитесь открытия одной из них.";
 PasteLost:"The field you pasted into was closed. Nothing was pasted.","Поле, в которое вы вставляли данные, закрыто. Ничего не вставлено.";
 Composing:"Finish composing the text first.","Сначала завершите ввод текста.";
