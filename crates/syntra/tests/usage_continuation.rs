@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod stage;
 use stage::*;
-use syntra_core::quota::{LimitPolicy, LimitPhase, SessionWatch};
+use syntra_core::quota::{LimitPolicy, LimitPhase};
 use syntra_gfx::a11y::Role;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -99,7 +99,7 @@ fn same_conversation_is_continued_once_only_after_consent_and_real_refresh() {
     s.close();
     let before = snapshot();
     assert_eq!(before.quota.continuations[0].phase, LimitPhase::Automatic);
-    assert!(matches!(before.quota.continuations[0].watch, SessionWatch::Marked(_)));
+    assert!(before.quota.continuations[0].mark.is_some());
     let mut s = Stage::open(false, 1600, 900, 1.);
     s.wait_text("Scheduled for");
     std::thread::sleep(std::time::Duration::from_secs(reset.saturating_sub(now())));
@@ -134,7 +134,7 @@ fn same_conversation_is_continued_once_only_after_consent_and_real_refresh() {
     let folder = shop.0.join(".claude/projects/-lab");
     let file = std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()).max_by_key(|f| f.metadata().unwrap().modified().unwrap()).unwrap();
     let mut history = std::fs::read_to_string(&file).unwrap();
-    history.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"From the terminal\"}}\n");
+    history.push_str("{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"Done in the terminal\"}}\n");
     std::fs::write(&file, history).unwrap();
     s.wait_text("The reset time has passed. Continue this chat?");
     s.close();

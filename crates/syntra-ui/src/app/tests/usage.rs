@@ -302,7 +302,7 @@ fn interruption(meta: &SessionMeta, phase: LimitPhase, resets_at_ms: Option<i64>
         executable: None,
         interrupted_ms: 1,
         blocks: 0,
-        watch: Default::default(),
+        mark: None,
     }
 }
 

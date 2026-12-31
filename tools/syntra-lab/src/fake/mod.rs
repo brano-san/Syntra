@@ -164,6 +164,15 @@ fn remember(relative: &str, row: Value) -> io::Result<()> {
     std::fs::OpenOptions::new().create(true).append(true).open(file)?.write_all(format!("{row}\n").as_bytes())
 }
 
+fn remember_later(relative: String, row: Value) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Err(error) = remember(&relative, row) {
+            eprintln!("history: {error}");
+        }
+    });
+}
+
 fn resumed(provider: &str) -> io::Result<&'static str> {
     use std::io::Write;
     let path = std::env::current_exe()?.with_file_name(format!(".syntra-lab-{provider}-resumed"));

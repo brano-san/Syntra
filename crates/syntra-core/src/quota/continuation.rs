@@ -58,16 +58,6 @@ pub struct SessionMark {
     pub tail: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SessionWatch {
-    #[default]
-    Unknown,
-    Marked(SessionMark),
-    Allowed {
-        at_ms: i64,
-    },
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interruption {
     pub session: SessionId,
@@ -87,17 +77,11 @@ pub struct Interruption {
     pub executable: Option<String>,
     pub interrupted_ms: i64,
     pub blocks: u32,
-    #[serde(default)]
-    pub watch: SessionWatch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<SessionMark>,
 }
 
 impl Interruption {
-    pub fn withdraw(&mut self) {
-        if matches!(self.watch, SessionWatch::Allowed { .. }) {
-            self.watch = SessionWatch::Unknown;
-        }
-    }
-
     pub fn matches(&self, meta: &SessionMeta) -> bool {
         self.session == meta.id
             && !meta.archived

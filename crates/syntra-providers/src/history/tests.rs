@@ -28,26 +28,37 @@ fn codex_import_event_only_and_mirrored_messages() {
 }
 
 #[test]
-fn new_entries_are_prompts_unless_they_are_known_service_records() {
-    for (format, line, prompt) in [
-        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":"Go on"}}"#, true),
-        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64"}}]}}"#, true),
-        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":[{"type":"document"},{"type":"tool_result"}]}}"#, true),
-        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result"}]}}"#, false),
-        (Format::Claude, r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"Continue"}}"#, false),
-        (Format::Claude, r#"{"type":"assistant","message":{"role":"assistant","content":[]}}"#, false),
-        (Format::Claude, r#"{"type":"file-history-snapshot"}"#, false),
-        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"user_message","message":"","images":["data:"]}}"#, true),
-        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"task_started"}}"#, true),
-        (Format::Codex, r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:"}]}}"#, true),
-        (Format::Codex, r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>mock</environment_context>"}]}}"#, false),
-        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"token_count"}}"#, false),
-        (Format::Codex, r#"{"type":"response_item","payload":{"type":"function_call_output","output":"ok"}}"#, false),
+fn only_known_service_records_are_told_apart_from_activity() {
+    use EntryKind::*;
+    for (format, line, kind) in [
+        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":"Go on"}}"#, Prompt),
+        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64"}}]}}"#, Prompt),
+        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":[{"type":"document"},{"type":"tool_result"}]}}"#, Prompt),
+        (Format::Claude, r#"{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"Earlier work"}}"#, Prompt),
+        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result"}]}}"#, Other),
+        (Format::Claude, r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"Continue"}}"#, Other),
+        (Format::Claude, r#"{"type":"assistant","message":{"role":"assistant","content":[]}}"#, Answer),
+        (Format::Claude, r#"{"type":"file-history-snapshot"}"#, Other),
+        (Format::Claude, r#"{"type":"system","subtype":"compact_boundary"}"#, Other),
+        (Format::Claude, r#"{"type":"future"}"#, Other),
+        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"user_message","message":"","images":["data:"]}}"#, Prompt),
+        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"task_started"}}"#, Prompt),
+        (Format::Codex, r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:"}]}}"#, Prompt),
+        (Format::Codex, r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>mock</environment_context>"}]}}"#, Other),
+        (Format::Codex, r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[]}}"#, Answer),
+        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Done"}}"#, Answer),
+        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"token_count"}}"#, Service),
+        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"future"}}"#, Other),
+        (Format::Codex, r#"{"type":"response_item","payload":{"type":"function_call"}}"#, Other),
+        (Format::Codex, r#"{"type":"response_item","payload":{"type":"function_call_output","output":"ok"}}"#, Other),
+        (Format::Codex, r#"{"type":"compacted","payload":{"message":"Earlier work"}}"#, Other),
+        (Format::Codex, r#"{"type":"turn_context","payload":{}}"#, Other),
+        (Format::Codex, r#"{"type":"session_meta","payload":{}}"#, Other),
     ] {
-        assert_eq!(format.entry(line.as_bytes()), Ok(Entry { at_ms: None, prompt }), "{line}");
+        assert_eq!(format.entry(line.as_bytes()), Ok(Entry { at_ms: None, kind }), "{line}");
     }
-    let dated = format!(r#"{{"timestamp":"2026-01-01T10:00:00.123Z","type":"event_msg","payload":{{"type":"{}"}}}}"#, "task_complete");
-    assert_eq!(Format::Codex.entry(dated.as_bytes()), Ok(Entry { at_ms: Some(1767261600123), prompt: false }));
+    let dated = r#"{"timestamp":"2026-01-01T10:00:00.123Z","type":"event_msg","payload":{"type":"task_complete"}}"#;
+    assert_eq!(Format::Codex.entry(dated.as_bytes()), Ok(Entry { at_ms: Some(1767261600123), kind: Answer }));
     for broken in ["{\"type\":\"user\",", "[]", "{}", "null"] {
         assert_eq!(Format::Claude.entry(broken.as_bytes()), Err(Issue::Invalid));
     }

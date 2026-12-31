@@ -191,7 +191,14 @@ impl Claude {
         self.block_stop(key)?;
         self.stop(key, (!aborted).then_some("end_turn"))
     }
+    fn history(&self) -> String {
+        format!(".claude/projects/-lab/{}.jsonl", self.session)
+    }
+    fn record(&self, role: &str, content: Value) -> Value {
+        json!({"type":role,"uuid":id(),"timestamp":now(),"sessionId":self.session,"cwd":self.cwd,"message":{"role":role,"content":content}})
+    }
     fn text(&mut self, text: &str) -> io::Result<()> {
+        remember(&self.history(), self.record("assistant", json!([{"type":"text","text":text}])))?;
         let key = self.start(json!({"type":"text","text":""}))?;
         for piece in chunks(text) {
             self.delta(&key, json!({"type":"text_delta","text":piece}))?;
@@ -199,6 +206,7 @@ impl Claude {
         self.end_text(&key, text, false)
     }
     fn finish(&mut self, text: &str, error: Option<&str>) -> io::Result<()> {
+        remember_later(self.history(), self.record("assistant", json!([{"type":"text","text":text}])));
         let mut result = self.templates[if error.is_some() { "error" } else { "result" }].clone();
         if let Some(reason) = error {
             if text == "Usage limit reached" {
@@ -555,7 +563,7 @@ impl Claude {
         if self.ask.is_some() || self.burst.len() != 0 {
             return Ok(());
         }
-        remember(&format!(".claude/projects/-lab/{}.jsonl", self.session), json!({"type":"user","uuid":id(),"timestamp":now(),"sessionId":self.session,"cwd":self.cwd,"message":{"role":"user","content":input}}))?;
+        remember(&self.history(), self.record("user", input.clone()))?;
         let arrived = super::receipt(input);
         self.begin()?;
         if let Some(reply) = arrived {

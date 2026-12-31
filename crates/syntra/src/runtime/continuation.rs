@@ -1,12 +1,11 @@
 use super::*;
-use syntra_core::quota::{CONTINUE_INSTRUCTION, Interruption, LimitChoice, LimitPhase as Phase, LimitPolicy, LimitState, MAX_INTERRUPTED, SessionWatch};
+use syntra_core::quota::{CONTINUE_INSTRUCTION, Interruption, LimitChoice, LimitPhase as Phase, LimitPolicy, LimitState, MAX_INTERRUPTED};
 use syntra_core::transcript::Body;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_FLOOR: Duration = Duration::from_secs(60);
 const RETRY_CEILING: Duration = Duration::from_secs(30 * 60);
 const RETRY_COUNT: u8 = 12;
-const CONSENT_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Default)]
 pub(super) struct Scheduler {
@@ -16,6 +15,7 @@ pub(super) struct Scheduler {
     attempts: HashMap<SessionId, Attempt>,
     stagger: HashMap<(ProviderKind, u64), Instant>,
     retries: HashMap<SessionId, Retry>,
+    consents: HashMap<SessionId, (NativeId, Instant)>,
 }
 
 struct Retry {
@@ -28,6 +28,7 @@ struct Check {
     asked: Option<(ConnectionId, i64)>,
     inspecting: Option<NativeId>,
     manual: bool,
+    consented: bool,
 }
 
 struct Attempt {
@@ -265,7 +266,7 @@ impl Engine {
                     executable: ready.executable.clone(),
                     interrupted_ms: self.ms,
                     blocks: 0,
-                    watch: SessionWatch::Unknown,
+                    mark: None,
                 });
             }
             _ => {}
@@ -318,14 +319,15 @@ impl Engine {
         match choice {
             LimitChoice::Schedule if w.phase == Phase::Question && self.settings.limit_policy != LimitPolicy::Nothing && w.limit.resumable && (w.limit.resets_at_ms.is_some() || !w.limit.windows.is_empty()) => {
                 w.phase = Phase::Consented;
-                if w.limit.resets_at_ms.is_some_and(|at| at <= self.ms) && !matches!(w.watch, SessionWatch::Marked(_)) {
-                    w.watch = SessionWatch::Allowed { at_ms: self.ms };
+                if w.limit.resets_at_ms.is_some_and(|at| at <= self.ms) && w.mark.is_none() {
+                    self.consent(id);
                     self.mark_session(id);
                 }
             }
             LimitChoice::Cancel if w.phase == Phase::Question || w.phase.scheduled() || w.phase == Phase::Dispatching && self.continuation.attempts.get(&id).is_some_and(|a| !a.sent) => {
                 self.continuation.attempts.remove(&id);
                 w.phase = Phase::Paused;
+                self.continuation.consents.remove(&id);
                 self.continuation.checks.remove(&id);
                 self.continuation.retries.remove(&id);
             }
@@ -367,6 +369,7 @@ impl Engine {
             return;
         }
         self.continuation.stagger.retain(|_, until| *until > self.now);
+        self.continuation.consents.retain(|_, (_, until)| *until > self.now);
         let ids: Vec<_> = self.quota.continuations.iter().filter(|w| self.continuation.checks.contains_key(&w.session) || self.due(w).is_some_and(|due| due <= self.now)).map(|w| w.session).collect();
         for id in ids {
             if self.continuation.checks.contains_key(&id) {
@@ -379,13 +382,15 @@ impl Engine {
 
     fn begin_check(&mut self, id: SessionId, manual: bool) {
         self.continuation.available.remove(&id);
+        let consent = self.continuation.consents.remove(&id);
         let Some(w) = self.wait(id) else { return };
+        let consented = !manual && consent.is_some_and(|(generation, until)| generation == w.generation && until > self.now);
         if !w.limit.resumable || !self.settings.enabled(w.scope.provider) || !self.settings.accepts_login(&w.scope) || self.settings.hidden_logins.contains(&w.scope) || self.closing.is_some() || self.storage.clearing(id) || self.storage.deleting(id) {
             self.refuse_check(id, manual);
             return;
         }
         if self.updating(w.scope.provider, &w.scope.target) {
-            self.continuation.checks.insert(id, Check { until: self.now, asked: None, inspecting: None, manual });
+            self.continuation.checks.insert(id, Check { until: self.now, asked: None, inspecting: None, manual, consented });
             self.postpone_check(id);
             return;
         }
@@ -405,7 +410,7 @@ impl Engine {
         if let Some(tag) = w.account {
             self.continuation.stagger.insert((w.scope.provider, tag), self.now + Duration::from_secs(2));
         }
-        self.continuation.checks.insert(id, Check { until: self.now + CHECK_TIMEOUT, asked: None, inspecting: None, manual });
+        self.continuation.checks.insert(id, Check { until: self.now + CHECK_TIMEOUT, asked: None, inspecting: None, manual, consented });
         if reconnect {
             self.reconnect(id);
         }
@@ -529,11 +534,11 @@ impl Engine {
             match result {
                 LimitState::Waiting(at) if w.phase != Phase::Dispatching => {
                     if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
-                        w.withdraw();
                         w.limit.resets_at_ms = Some(if asked.is_none() { at.max(w.limit.resets_at_ms.unwrap_or(at)) } else { at });
                         w.limit.remember_windows(scope.provider, w.model.as_deref(), observed);
                     }
                     self.continuation.available.remove(&id);
+                    self.continuation.consents.remove(&id);
                     self.continuation.checks.remove(&id);
                     self.continuation.retries.remove(&id);
                 }
@@ -545,11 +550,11 @@ impl Engine {
                 LimitState::Available => {}
                 LimitState::Unknown if w.phase != Phase::Dispatching && observed.availability == QuotaAvailability::Reported && observed.buckets.iter().any(|b| w.limit.matches_window(scope.provider, w.model.as_deref(), &b.id) && b.status == BucketStatus::Exhausted) => {
                     if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
-                        w.withdraw();
                         w.limit.remember_windows(scope.provider, w.model.as_deref(), observed);
                         w.limit.resets_at_ms = None;
                     }
                     self.continuation.available.remove(&id);
+                    self.continuation.consents.remove(&id);
                     self.continuation.checks.remove(&id);
                     self.continuation.retries.remove(&id);
                 }
@@ -560,6 +565,11 @@ impl Engine {
         }
     }
 
+    pub(super) fn consent(&mut self, id: SessionId) {
+        let Some(generation) = self.wait(id).map(|w| w.generation.clone()) else { return };
+        self.continuation.consents.insert(id, (generation, self.now + CHECK_TIMEOUT));
+    }
+
     fn mark_session(&mut self, id: SessionId) {
         let Some(w) = self.wait(id) else { return };
         let Some(probe) = self.facts.get(&w.scope.target).map(|facts| import::Probe::mark(w, &facts.home, self.ms, self.now)) else { return };
@@ -567,11 +577,9 @@ impl Engine {
     }
 
     fn inspect(&mut self, id: SessionId, conn: ConnectionId) {
-        if self.continuation.checks.get(&id).is_none_or(|check| check.inspecting.is_some()) {
-            return;
-        }
+        let Some(check) = self.continuation.checks.get(&id).filter(|check| check.inspecting.is_none()) else { return };
         let Some(w) = self.wait(id) else { return };
-        if matches!(w.watch, SessionWatch::Allowed { at_ms } if (0..=CONSENT_MS).contains(&(self.ms - at_ms))) {
+        if check.consented && w.mark.is_none() {
             self.reserve(id, conn);
             return;
         }
@@ -589,8 +597,8 @@ impl Engine {
         let id = probe.session;
         let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id && w.generation == probe.generation) else { return };
         let Some(token) = probe.token() else {
-            if let (import::Finding::Marked(mark), true) = (finding, self.now.saturating_duration_since(probe.started) <= CHECK_TIMEOUT && !matches!(w.watch, SessionWatch::Marked(_))) {
-                w.watch = SessionWatch::Marked(mark);
+            if let (import::Finding::Marked(mark), true) = (finding, self.now.saturating_duration_since(probe.started) <= CHECK_TIMEOUT && w.mark.is_none()) {
+                w.mark = Some(mark);
                 self.save_limits();
             }
             return;
@@ -608,7 +616,7 @@ impl Engine {
         self.continuation.retries.remove(&id);
         let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) else { return };
         w.phase = Phase::Question;
-        w.watch = SessionWatch::Unknown;
+        w.mark = None;
         w.limit.resets_at_ms = w.limit.resets_at_ms.or(Some(self.ms));
         self.save_limits();
         let reason = if continued {
