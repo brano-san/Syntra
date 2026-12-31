@@ -2236,3 +2236,24 @@ fn counters_returning_to_the_last_total_after_a_reset_are_charged() {
         assert_eq!(spent(&o), if split_before_reset || split_after_reset { vec![half, half] } else { vec![whole] });
     }
 }
+
+#[test]
+fn late_counters_of_an_old_turn_are_not_a_reset() {
+    let usage = |id: &str, input: u64, last: u64| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":input,"outputTokens":input / 100},"last":{"inputTokens":last,"outputTokens":last / 100}}}});
+    for (after, last, spent) in [(35_000, 5_000, 5_000), (5_000, 5_000, 5_000)] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, turn("main", "t1", "inProgress"));
+        feed(&mut a, &mut o, usage("t1", 10_000, 10_000));
+        feed(&mut a, &mut o, usage("t1", 30_000, 20_000));
+        feed(&mut a, &mut o, item("main", "t1", true, json!({"type":"contextCompaction","id":"c"})));
+        feed(&mut a, &mut o, turn("main", "t1", "completed"));
+        feed(&mut a, &mut o, turn("main", "t2", "inProgress"));
+        o.events.clear();
+        for (id, input, last) in [("t1", 10_000, 10_000), ("t2", 30_000, 20_000), ("t2", after, last), ("t1", 10_000, 10_000), ("t2", after, last)] {
+            feed(&mut a, &mut o, usage(id, input, last));
+        }
+        feed(&mut a, &mut o, turn("main", "t2", "completed"));
+        let charged: Vec<_> = o.events.iter().filter_map(|e| if let AgentEvent::TurnUsage { usage, .. } = &e.event { Some((usage.input, usage.output, usage.partial)) } else { None }).collect();
+        assert_eq!(charged, [(Some(spent), Some(spent / 100), false)], "{after}");
+    }
+}

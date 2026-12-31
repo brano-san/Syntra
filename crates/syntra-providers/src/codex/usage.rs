@@ -25,7 +25,7 @@ impl Meter {
         self.compacted = true;
     }
 
-    pub fn remember(&mut self, usage: &Value) -> bool {
+    pub fn remember(&mut self, usage: &Value, current: bool) -> bool {
         let totals = KEYS.map(|key| usage["total"][key].as_u64());
         if totals[0].is_none() || totals[1].is_none() {
             return true;
@@ -33,7 +33,8 @@ impl Meter {
         if self.recent.contains(&totals) {
             return false;
         }
-        if self.compacted && self.recent.back().is_some_and(|last| last.iter().zip(totals).take(2).any(|(prior, current)| prior.zip(current).is_some_and(|(prior, current)| current < prior))) {
+        let dropped = self.recent.back().is_some_and(|last| last.iter().zip(totals).take(2).any(|(prior, next)| prior.zip(next).is_some_and(|(prior, next)| next < prior)));
+        if dropped && current && self.compacted {
             self.recent.clear();
             self.compacted = false;
             self.reset = true;
@@ -41,12 +42,16 @@ impl Meter {
         if self.recent.len() == 32 {
             self.recent.pop_front();
         }
+        if dropped && !current {
+            self.recent.push_front(totals);
+            return true;
+        }
         self.recent.push_back(totals);
         true
     }
 
     pub fn observe(&mut self, usage: &Value) {
-        if !self.remember(usage) {
+        if !self.remember(usage, true) {
             return;
         }
         let totals = KEYS.map(|key| usage["total"][key].as_u64());

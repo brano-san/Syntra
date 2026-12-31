@@ -710,7 +710,7 @@ impl CodexAdapter {
             }
             "thread/tokenUsage/updated" => {
                 if stream.active.as_ref().map(NativeId::as_str) != Some(turn) {
-                    stream.usage.remember(&params["tokenUsage"]);
+                    stream.usage.remember(&params["tokenUsage"], false);
                     self.diagnostics.dropped += 1;
                     return;
                 }
