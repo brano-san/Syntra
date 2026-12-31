@@ -88,6 +88,27 @@ fn enter_before_the_first_frame_never_sends_an_answer_to_a_question_withdrawn_in
 }
 
 #[test]
+fn a_reply_that_was_not_sent_says_when_its_question_was_withdrawn() {
+    let (mut a, id) = quiet();
+    let request = ask(&mut a, id, 1, vec![question("one", "First?")], true);
+    answer(&mut a, id, 1, "alpha");
+    a.submit_question(id, BlockId(1));
+    a.take_effects();
+    a.update(Update::ApprovalNotSent { session: id, id: request });
+    a.drain();
+    let title = |a: &App, text: &str| a.surface.tree.nodes.iter().any(|n| n.role == Role::Heading && n.name.starts_with(text));
+    frame(&mut a, 1200.);
+    assert!(title(&a, "Не отправлено"));
+    let c = a.chats.get_mut(&id).unwrap();
+    c.status.approvals.clear();
+    c.questions.receive(&QuestionChange::Failed(request));
+    a.submit_question(id, BlockId(1));
+    assert!(a.take_effects().is_empty());
+    frame(&mut a, 1200.);
+    assert!(title(&a, "Запрос закрыт"));
+}
+
+#[test]
 fn a_secret_answer_never_reaches_the_composer_draft() {
     let (mut a, id) = quiet();
     ask(&mut a, id, 1, vec![question("one", "Which value?")], false);

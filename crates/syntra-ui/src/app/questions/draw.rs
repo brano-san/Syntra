@@ -104,7 +104,6 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
     let foot = 34. * k;
     let reserve = if c.outbox.state.items.is_empty() { 0. } else { 66. * k };
     let max = (room.h * 0.57).clamp(176. * k, 350. * k).min((room.h - reserve - 8. * k).max(122. * k)).min(room.h - 6. * k);
-    card.closure_shown |= live.is_none();
     let shown = displayed(&card.data.items, card.data.form, ui.russian);
     let mut rows = rows(ui, &shown, card.data.page, live.is_some(), w);
     let line = ui.line_height(Style::Prose);
@@ -115,10 +114,16 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
     }
     let content = rows.iter().map(|r| r.h).sum::<f32>();
     let missing = panel.incomplete == Some((block, card.data.page));
+    let closed = live.is_none() && card.data.structured && !card.data.form;
+    card.closure_shown |= closed && !missing && !sending;
     let title = if missing {
         ui.say("Answer required", "Заполните ответ")
     } else if sending {
         ui.say("Sending…", "Отправка…")
+    } else if closed && card.data.uncertain {
+        ui.say("Request closed · retry may duplicate", "Запрос закрыт · возможен повтор")
+    } else if closed {
+        ui.say("Request closed · send as follow-up", "Запрос закрыт · ответ отдельным сообщением")
     } else if card.data.uncertain {
         ui.say("Unconfirmed · retry may duplicate", "Нет подтверждения · возможен повтор")
     } else if card.failed {
@@ -127,8 +132,6 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
         ui.say("Answer requested", "Нужен ответ")
     } else if card.data.form {
         ui.say("Form closed", "Форма закрыта")
-    } else if card.data.structured {
-        ui.say("Request closed · send as follow-up", "Запрос закрыт · ответ отдельным сообщением")
     } else {
         ui.say("Question", "Вопрос")
     };
