@@ -166,7 +166,7 @@ impl App {
         pop.scroll = pop.scroll.clamp(0., (total - view.h).max(0.));
         sf.clip(Some(view));
         let start = ui.gfx.dl.instances.len();
-        let mut drawn = usize::MAX..0;
+        let mut drawn = 0..0;
         for (i, (card, item)) in cards.iter().zip(&pop.entries).enumerate() {
             let row = Rect::new(view.x, view.y + card.top - pop.scroll, view.w, card.height);
             if row.bottom() <= view.y || row.y >= view.bottom() {

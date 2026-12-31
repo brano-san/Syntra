@@ -150,7 +150,7 @@ impl App {
         pop.scroll = pop.scroll.clamp(0., limit);
         let first = ui.gfx.dl.instances.len();
         sf.clip(Some(view));
-        let mut drawn = usize::MAX..0;
+        let mut drawn = 0..0;
         for (i, item) in pop.entries.iter().enumerate() {
             let row = Rect::new(view.x, view.y + item_h * i as f32 - pop.scroll, view.w, item_h);
             if row.bottom() <= view.y || row.y >= view.bottom() {

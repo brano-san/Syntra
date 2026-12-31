@@ -1139,7 +1139,7 @@ impl App {
         sf.clip(Some(viewport));
         let first = ui.gfx.dl.instances.len();
         let mut y = viewport.y - pop.scroll;
-        let mut drawn = usize::MAX..pinned;
+        let mut drawn = pinned..pinned;
         for (i, item) in pop.entries.iter().enumerate().skip(pinned) {
             if matches!(item.decor, Decor::Stop) {
                 y -= line

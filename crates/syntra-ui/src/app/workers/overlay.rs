@@ -356,7 +356,7 @@ impl App {
             sf.clip(Some(view));
         }
         let begin = positions.partition_point(|pos| *pos + line <= pop.scroll);
-        let mut drawn = usize::MAX..0;
+        let mut drawn = 0..0;
         for (i, item) in pop.entries.iter().enumerate().skip(begin) {
             let row = Rect::new(view.x, base + positions[i], view.w, line);
             if row.y > view.bottom() + 12. * k {

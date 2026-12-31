@@ -434,7 +434,7 @@ struct Popup {
 }
 impl Popup {
     fn note_drawn(drawn: &mut Range<usize>, row: usize) {
-        *drawn = drawn.start.min(row)..drawn.end.max(row + 1);
+        *drawn = if drawn.start == drawn.end { row } else { drawn.start }..row + 1;
     }
     fn row_to_show(&mut self) -> Option<usize> {
         let selected = std::mem::take(&mut self.reveal).then_some(self.selected);
