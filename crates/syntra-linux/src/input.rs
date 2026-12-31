@@ -188,23 +188,29 @@ const LATE_COMMIT: Duration = Duration::from_millis(500);
 #[derive(Default)]
 pub(crate) struct Composition {
     active: bool,
-    cancelled: Option<Instant>,
+    finished: Option<Instant>,
 }
 impl Composition {
     pub(crate) fn cancel(&mut self, now: Instant) {
         self.active = false;
-        self.cancelled = Some(now);
+        self.finished = Some(now);
     }
-    pub(crate) fn preedit(&mut self) -> bool {
-        self.cancelled = None;
+    pub(crate) fn preedit(&mut self, empty: bool, now: Instant) -> bool {
+        if empty {
+            if std::mem::take(&mut self.active) {
+                self.finished = Some(now);
+            }
+            return false;
+        }
+        self.finished = None;
         !std::mem::replace(&mut self.active, true)
     }
     pub(crate) fn commit(&mut self, now: Instant) -> bool {
-        let late = self.cancelled.is_some_and(|at| now.duration_since(at) < LATE_COMMIT);
-        if !late {
-            self.cancelled = None;
-        }
+        let late = self.finished.take().is_some_and(|at| now.duration_since(at) < LATE_COMMIT);
         !std::mem::take(&mut self.active) && !late
+    }
+    pub(crate) fn interrupted(&mut self) {
+        self.finished = None;
     }
 }
 

@@ -6,7 +6,8 @@ use crate::{
 };
 use syntra_gfx::input::{CursorIcon, Event, MouseButton, Mods, DropPhase, HitArea, Preedit};
 use syntra_gfx::shell::{Application, FrameInfo, Placement, Waker, WindowCx, WindowOptions};
-use syntra_gfx::text::Gfx;
+use syntra_gfx::paragraph::TextLayout;
+use syntra_gfx::text::{FontStyle, Gfx};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle, HasDisplayHandle, RawDisplayHandle, DisplayHandle};
 use std::ffi::{c_void, c_ulong, c_uint, c_int, c_char, CString};
 use std::path::Path;
@@ -342,6 +343,10 @@ struct Cx<'a> {
     el: &'a dyn ActiveEventLoop,
 }
 impl WindowCx for Cx<'_> {
+    fn text_layout(&mut self, text: &str, style: FontStyle, width: f32, line_height: f32) -> Option<TextLayout> {
+        Some(TextLayout::plain(&mut self.state.gfx, text, style, width, line_height))
+    }
+
     fn double_click_time(&self) -> std::time::Duration {
         input::double_click_time()
     }
@@ -661,6 +666,9 @@ impl Cx<'_> {
                 let pressed = event.state == ElementState::Pressed;
                 let key = input::key(event.physical_key, input::layout_key(event.location, &event.logical_key, &event.key_without_modifiers));
                 {
+                    if pressed && !event.repeat {
+                        self.state.composition.interrupted();
+                    }
                     self.emit(app, Event::Key { key, mods, pressed, repeat: event.repeat });
                     if pressed && !self.state.meta && mods.ctrl == mods.alt {
                         if let Some(t) = event.text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
@@ -671,12 +679,15 @@ impl Cx<'_> {
             }
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
                 let cursor = cursor.map(|(i, _)| i).filter(|&i| text.is_char_boundary(i));
-                if !text.is_empty() && self.state.ime.is_some() && self.state.composition.preedit() {
+                if (text.is_empty() || self.state.ime.is_some()) && self.state.composition.preedit(text.is_empty(), Instant::now()) {
                     self.emit(app, Event::CompositionStart);
                 }
                 self.emit(app, Event::Preedit(Preedit { text, cursor }));
             }
-            WindowEvent::Ime(Ime::Disabled) => self.emit(app, Event::Preedit(Preedit::default())),
+            WindowEvent::Ime(Ime::Disabled) => {
+                self.state.composition.preedit(true, Instant::now());
+                self.emit(app, Event::Preedit(Preedit::default()));
+            }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 if self.state.composition.commit(Instant::now()) {
                     self.emit(app, Event::CompositionStart);
@@ -704,6 +715,9 @@ impl Cx<'_> {
             WindowEvent::PointerButton { position, state, button, .. } => {
                 if let Some(button) = button.mouse_button().and_then(input::mouse_button) {
                     self.state.pointer = (position.x as f32, position.y as f32);
+                    if state == ElementState::Pressed {
+                        self.state.composition.interrupted();
+                    }
                     self.button(app, button, state == ElementState::Pressed);
                 }
             }

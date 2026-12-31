@@ -39,15 +39,36 @@ fn late_commits_stay_with_the_cancelled_composition() {
     let start = Instant::now();
     let after = |ms| start + Duration::from_millis(ms);
     let mut composition = Composition::default();
-    assert!(composition.preedit());
-    assert!(!composition.preedit());
+    assert!(composition.preedit(false, start));
+    assert!(!composition.preedit(false, start));
     assert!(!composition.commit(start));
     assert!(composition.commit(start));
-    assert!(composition.preedit());
+    assert!(composition.preedit(false, start));
     composition.cancel(start);
+    assert!(!composition.preedit(true, after(10)));
     assert!(!composition.commit(after(30)));
-    assert!(composition.preedit());
+    assert!(composition.preedit(false, after(40)));
     assert!(!composition.commit(after(60)));
+    assert!(composition.preedit(false, after(80)));
     composition.cancel(after(100));
+    assert!(composition.commit(after(700)));
+}
+
+#[test]
+fn an_empty_preedit_ends_the_composition_and_the_next_one_starts_anew() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let mut composition = Composition::default();
+    composition.preedit(false, start);
+    assert!(!composition.preedit(true, after(10)));
+    assert!(composition.preedit(false, after(20)));
+    assert!(!composition.preedit(true, after(30)));
+    assert!(!composition.commit(after(30)));
+    composition.preedit(false, after(40));
+    composition.preedit(true, after(50));
+    composition.interrupted();
+    assert!(composition.commit(after(60)));
+    composition.preedit(false, after(70));
+    composition.preedit(true, after(80));
     assert!(composition.commit(after(700)));
 }
