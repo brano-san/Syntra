@@ -19,16 +19,23 @@ pub fn facts() -> TargetFacts {
     TargetFacts { os: env::consts::OS.into(), registration: None, distro, user, uid, home, helper_version: env!("CARGO_PKG_VERSION").into() }
 }
 
+#[cfg(windows)]
+pub(crate) fn winget_installer() -> Option<PathBuf> {
+    let path = PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Microsoft/WindowsApps/winget.exe");
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
 pub(crate) fn install_tools(name: &str, path: Option<String>) -> InstallTools {
-    let Ok(Installation { launch, dirs, .. }) = Installation::new(name, path, false) else { return InstallTools::default() };
+    let Ok(Installation { launch, dirs, default_search, .. }) = Installation::new(name, path, false) else { return InstallTools::default() };
     #[cfg(windows)]
     {
         let _ = launch;
         let has = |name: &str| dirs.iter().any(|dir| dir.join(name).is_file());
-        InstallTools { npm: has("npm.exe") || has("npm.cmd") && has("node.exe"), winget: has("winget.exe") }
+        InstallTools { npm: has("npm.exe") || has("npm.cmd") && has("node.exe"), winget: default_search && winget_installer().is_some() }
     }
     #[cfg(unix)]
     {
+        let _ = default_search;
         InstallTools { npm: find("npm", &dirs, Path::new(&launch.cwd), 0).is_ok(), winget: false }
     }
 }

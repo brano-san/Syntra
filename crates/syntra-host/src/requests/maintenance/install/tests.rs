@@ -82,21 +82,3 @@ fn failed_launch_and_exit_are_reported_without_raw_output() {
     assert!(matches!(process::installer("not-a-real-installer", &launch, Duration::from_secs(5), &stop, &mut |event| events.push(event)), Err(InstallError::Launch(_))));
     assert!(events.is_empty());
 }
-
-#[cfg(windows)]
-#[test]
-fn winget_is_previewed_from_the_same_folders_that_detect_it() {
-    let dir = std::env::temp_dir().join(format!("syntra-winget-list-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let folder = dir.to_str().unwrap().to_owned();
-    let launch = Launch { program: Program::Named("codex".into()), args: vec![], cwd: folder.clone(), env: vec![("PATH".into(), Some(folder.clone()))] };
-    let stop = AtomicBool::new(false);
-    let absent = command(&launch, Codex, Installer::WinGet, &stop);
-    std::fs::write(dir.join("winget.exe"), []).unwrap();
-    let tools = resolve::install_tools("codex", Some(folder));
-    let found = command(&launch, Codex, Installer::WinGet, &stop);
-    std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(absent.unwrap_err().kind, HostErrorKind::NotFound);
-    assert!(tools.winget);
-    assert_eq!(Path::new(&found.unwrap().0), dir.join("winget.exe"));
-}

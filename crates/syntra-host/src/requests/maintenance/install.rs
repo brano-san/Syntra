@@ -18,7 +18,8 @@ fn command(launch: &Launch, provider: ProviderKind, installer: Installer, stop: 
     #[cfg(windows)]
     {
         if installer == Installer::WinGet {
-            command.program = Program::Named("winget.exe".into());
+            let path = resolve::winget_installer().ok_or_else(missing)?;
+            command.program = Program::Path(path.to_str().ok_or_else(missing)?.into());
             command.args = text.split_whitespace().skip(1).map(str::to_owned).collect();
         } else {
             let path = PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(missing)?).join("System32/WindowsPowerShell/v1.0/powershell.exe");
