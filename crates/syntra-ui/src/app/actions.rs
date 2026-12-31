@@ -281,7 +281,7 @@ impl App {
                 let mut editor = std::mem::take(&mut c.editor);
                 editor.changed();
                 c.editor = Editor::from_draft(Draft { revision: editor.draft.revision, ..Draft::default() });
-                self.effects.push(Effect::SaveDraft { session: id, draft: c.editor.draft.clone() });
+                self.effects.push(Effect::SaveDraft { session: id, draft: c.stored_draft() });
                 let mut next = Chat::stored(StoredSession { meta: binding, revision: 0, blocks: 0, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() });
                 next.persisted = false;
                 next.inherited_access = inherited_access;
@@ -304,8 +304,12 @@ impl App {
             }
         } else {
             c.inherited_access = inherited_access;
+            let origin = c.model_origin();
             c.inherited_model = inherited_model;
             c.chosen_model = chosen_model;
+            if c.persisted && !c.started && c.model_origin() != origin {
+                c.editor.changed();
+            }
             if c.meta.settings != settings {
                 self.edit_meta(id, SessionEdit::Settings(settings))
             }
@@ -367,11 +371,11 @@ impl App {
         if steer.is_none() && c.must_queue() {
             let item = Arc::new(QueueItem { message: NativeId::unique(), draft: c.editor.draft.clone() });
             c.outbox.adding = Some(item.clone());
-            self.effects.push(Effect::Enqueue { session: id, item, during: c.live() });
+            self.effects.push(Effect::Enqueue { session: id, item, during: c.live(), settings: c.meta.settings.clone() });
             return;
         }
-        if !matches!(c.status.link, Link::Ready) && c.editor.due.is_some() {
-            self.effects.push(Effect::SaveDraft { session: id, draft: c.editor.draft.clone() });
+        if (!c.started || !matches!(c.status.link, Link::Ready)) && c.editor.due.is_some() {
+            self.effects.push(Effect::SaveDraft { session: id, draft: c.stored_draft() });
         }
         let d = &c.editor.draft;
         let p = Submission { session: id, message: NativeId::unique(), draft_revision: d.revision, text: d.text.as_str().into(), attachments: d.attachments.clone(), settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer };
@@ -1074,8 +1078,8 @@ impl App {
                 }
             }
             A::QueueUndo(id, message) => {
-                if let Some(action) = self.chats.get(&id).and_then(|c| c.outbox.undo(&message)) {
-                    self.effects.push(Effect::Queue { session: id, message, action });
+                if let Some((action, c)) = self.chats.get(&id).and_then(|c| Some((c.outbox.undo(&message)?, c))) {
+                    self.effects.push(Effect::Queue { session: id, message, action, settings: c.meta.settings.clone() });
                 }
             }
             A::QueueFinish(id, save) => self.finish_queue_edit(id, save),

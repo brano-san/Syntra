@@ -1,4 +1,5 @@
 use super::*;
+use syntra_core::command::ProviderSettings;
 use syntra_core::phrase;
 use syntra_core::records::{Draft, QueueDraft, QueueEdit, QueueItem, MAX_QUEUE_ITEMS, MAX_QUEUE_TEXT};
 
@@ -22,21 +23,50 @@ enum Gate {
     Confirming { connection: ConnectionId, message: NativeId, turn: NativeId, completed: bool },
 }
 
+pub(super) struct Unconfirmed {
+    pub message: NativeId,
+    pub ended: Option<(NativeId, Option<QueuePause>)>,
+}
+
+impl Unconfirmed {
+    pub fn new(message: NativeId) -> Self {
+        Self { message, ended: None }
+    }
+}
+
+pub(super) fn ended_pause(turn: &syntra_core::session::Turn, outcome: &TurnOutcome) -> Option<QueuePause> {
+    if turn.interrupting || *outcome == TurnOutcome::Interrupted {
+        Some(QueuePause::Stop)
+    } else {
+        (*outcome != TurnOutcome::Completed).then_some(QueuePause::Error)
+    }
+}
+
 fn after_submission(session: &Session, connection: ConnectionId) -> Option<Gate> {
-    let unsettled = session.pending.as_ref().map(|p| &p.submission).or(session.resuming.as_ref()).map(|sub| &sub.message).or(session.unconfirmed.as_ref());
-    let Some(turn) = &session.state.status().turn else { return unsettled.map(|message| Gate::Starting(connection, message.clone())) };
+    let confirming = |message: &NativeId, turn: &NativeId, completed| Gate::Confirming { connection, message: message.clone(), turn: turn.clone(), completed };
+    let unconfirmed = session.unconfirmed.as_ref();
+    let Some(turn) = &session.state.status().turn else {
+        if let Some(unsent) = session.pending.as_ref().map(|p| &p.submission).or(session.resuming.as_ref()) {
+            return Some(Gate::Starting(connection, unsent.message.clone()));
+        }
+        return unconfirmed.map(|u| match &u.ended {
+            Some((turn, _)) => confirming(&u.message, turn, true),
+            None => Gate::Starting(connection, u.message.clone()),
+        });
+    };
     if turn.interrupting {
         return Some(Gate::Paused(QueuePause::Stop));
     }
-    match (&turn.origin, unsettled) {
-        (TurnOrigin::User { message }, _) if session.messages.back() == Some(message) => Some(Gate::Turn(connection, turn.id.clone())),
-        (TurnOrigin::Unknown, Some(message)) if session.meta.provider == ProviderKind::Codex && session.unconfirmed.as_ref() == Some(message) => Some(Gate::Confirming { connection, message: message.clone(), turn: turn.id.clone(), completed: false }),
+    match &turn.origin {
+        TurnOrigin::User { message } if session.messages.back() == Some(message) => Some(Gate::Turn(connection, turn.id.clone())),
+        TurnOrigin::Unknown if session.meta.provider == ProviderKind::Codex => unconfirmed.map(|u| confirming(&u.message, &turn.id, false)),
         _ => None,
     }
 }
 
 pub(super) struct Queue {
     items: Vec<Arc<QueueItem>>,
+    settings: ProviderSettings,
     gate: Gate,
     editing: bool,
     sending: Option<NativeId>,
@@ -45,7 +75,7 @@ pub(super) struct Queue {
 
 impl Queue {
     pub fn restored(items: Vec<Arc<QueueItem>>) -> Self {
-        Self { items, gate: Gate::Paused(QueuePause::Restart), editing: false, sending: None, hold: None }
+        Self { items, settings: ProviderSettings::default(), gate: Gate::Paused(QueuePause::Restart), editing: false, sending: None, hold: None }
     }
 
     pub fn validating(&self) -> bool {
@@ -114,6 +144,7 @@ impl Engine {
             }
             Some(s) if s.resuming.is_some() || s.replacing => Some(RESTORING),
             Some(s) if s.meta.history.issue.is_some() => Some(routing::HISTORY),
+            Some(s) if routing::settings_changed(&s.meta.settings, &sub.settings) => Some(routing::SETTINGS_CHANGED),
             Some(_) => None,
         };
         if let Some(reason) = blocked {
@@ -164,7 +195,7 @@ impl Engine {
         let follows = sub.steer.is_none() && confirmed_slash.is_none() && self.sessions.get(&id).and_then(|s| after_submission(s, s.connection()?)).is_some_and(|gate| !matches!(gate, Gate::Paused(_)));
         if follows {
             let draft = Draft { revision: sub.draft_revision, text: sub.text.to_string(), cursor: sub.text.len(), attachments: sub.attachments, ..Default::default() };
-            self.enqueue(id, Arc::new(QueueItem { message: sub.message, draft }), None);
+            self.add_to_queue(id, Arc::new(QueueItem { message: sub.message, draft }), &sub.settings, |s| s.connection().and_then(|conn| after_submission(s, conn)));
             return;
         }
         let message = sub.message.clone();
@@ -186,11 +217,28 @@ impl Engine {
         }
         let draft = Draft { revision: sub.draft_revision, text: sub.text.to_string(), cursor: sub.text.len(), attachments: sub.attachments, ..Default::default() };
         let item = Arc::new(QueueItem { message: sub.message, draft });
-        self.queues.insert(id, Queue { gate: Gate::Validating(conn), ..Queue::restored(Vec::new()) });
+        let Some(settings) = self.sessions.get(&id).map(|s| s.meta.settings.clone()) else { return };
+        self.queues.insert(id, Queue { gate: Gate::Validating(conn), settings, ..Queue::restored(Vec::new()) });
         self.change_queue(id, QueueEdit::Add(item));
     }
 
-    pub(super) fn enqueue(&mut self, id: SessionId, item: Arc<QueueItem>, during: Option<(ConnectionId, NativeId)>) {
+    pub(super) fn enqueue(&mut self, id: SessionId, item: Arc<QueueItem>, during: Option<(ConnectionId, NativeId)>, settings: &ProviderSettings) {
+        self.add_to_queue(id, item, settings, |s| {
+            let ended = s.unconfirmed.as_ref().and_then(|u| u.ended.as_ref()).filter(|_| s.state.status().turn.is_none());
+            match during {
+                Some((conn, _)) if s.connection() != Some(conn) => return Some(Gate::Paused(QueuePause::Connection)),
+                Some((conn, t)) if s.during(&t) => return after_submission(s, conn).or(Some(Gate::Turn(conn, t))),
+                Some((_, t)) if ended.is_none_or(|(turn, _)| *turn != t) => return None,
+                _ => {}
+            }
+            match ended {
+                Some((_, Some(pause))) => Some(Gate::Paused(*pause)),
+                _ => after_submission(s, s.connection()?),
+            }
+        });
+    }
+
+    fn add_to_queue(&mut self, id: SessionId, item: Arc<QueueItem>, settings: &ProviderSettings, gate: impl FnOnce(&Session) -> Option<Gate>) {
         let q = self.queues.get(&id);
         let d = &item.draft;
         let error = match self.sessions.get(&id) {
@@ -206,6 +254,7 @@ impl Engine {
             Some(_) if d.text.len() + q.into_iter().flat_map(|q| &q.items).map(|i| i.draft.text.len()).sum::<usize>() > MAX_QUEUE_TEXT => {
                 Some(phrase!("Queue text exceeds 1 MiB. Shorten this message or remove a queued message.", "В очереди больше 1 МиБ текста. Сократите сообщение или удалите одно из очереди."))
             }
+            Some(s) if routing::settings_changed(&s.meta.settings, settings) => Some(routing::SETTINGS_CHANGED),
             Some(_) => None,
         };
         if let Some(reason) = error {
@@ -215,19 +264,8 @@ impl Engine {
         }
         let Some(s) = self.sessions.get(&id) else { return };
         self.queues.entry(id).or_insert_with(|| {
-            let gate = match during {
-                Some((conn, _)) if s.connection() != Some(conn) => Gate::Paused(QueuePause::Connection),
-                Some((conn, t)) if s.during(&t) => {
-                    if s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
-                        Gate::Paused(QueuePause::Stop)
-                    } else {
-                        Gate::Turn(conn, t)
-                    }
-                }
-                None => s.connection().and_then(|conn| after_submission(s, conn)).unwrap_or(Gate::Paused(QueuePause::ChangedTurn)),
-                _ => Gate::Paused(QueuePause::ChangedTurn),
-            };
-            Queue { gate, ..Queue::restored(Vec::new()) }
+            let gate = gate(s).unwrap_or(Gate::Paused(QueuePause::ChangedTurn));
+            Queue { gate, settings: s.meta.settings.clone(), ..Queue::restored(Vec::new()) }
         });
         self.change_queue(id, QueueEdit::Add(item));
     }
@@ -380,8 +418,12 @@ impl Engine {
                     self.pause_queue(id, QueuePause::Connection);
                     return;
                 };
+                let s = &self.sessions[&id];
+                let gate = after_submission(s, conn).unwrap_or(Gate::Ready(conn));
+                let settings = s.meta.settings.clone();
                 if let Some(q) = self.queues.get_mut(&id) {
-                    q.gate = Gate::Ready(conn);
+                    q.gate = gate;
+                    q.settings = settings;
                 }
                 self.show_queue(id);
                 self.drive_queue(id);
@@ -546,7 +588,7 @@ impl Engine {
             id: String,
         }
         let Ok(reply) = serde_json::from_slice::<Reply>(bytes) else { return };
-        if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn) && s.unconfirmed.as_ref() == Some(message)) {
+        if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn) && s.unconfirmed.as_ref().is_some_and(|u| u.message == *message)) {
             s.unconfirmed = None;
         }
         let Some(q) = self.queues.get_mut(&id) else { return };
@@ -583,7 +625,7 @@ impl Engine {
             self.pause_queue(id, QueuePause::Archive);
             return;
         }
-        if !self.settings.enabled(s.meta.provider) {
+        if !self.settings.enabled(s.meta.provider) || q.settings != s.meta.settings {
             self.pause_queue(id, QueuePause::Settings);
             return;
         }

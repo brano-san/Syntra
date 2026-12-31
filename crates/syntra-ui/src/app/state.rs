@@ -40,8 +40,8 @@ impl Chat {
             clear_failed,
             persisted: true,
             inherited_access: false,
-            inherited_model: false,
-            chosen_model: false,
+            inherited_model: s.draft.automatic_model == Some(true),
+            chosen_model: s.draft.automatic_model == Some(false),
             saving_settings: 0,
             save_failed: false,
             started: s.blocks > 0 || s.meta.external_id.is_some(),
@@ -1085,7 +1085,7 @@ impl App {
         let mut next = None;
         let mut due = vec![];
         for (&id, c) in &mut self.chats {
-            if let Some(delay) = c.outbox.save_due(id, now, force, &mut self.effects) {
+            if let Some(delay) = c.outbox.save_due(id, &c.meta.settings, now, force, &mut self.effects) {
                 next = Some(next.map_or(delay, |n: Duration| n.min(delay)));
             }
             if let Some(t) = c.editor.due {

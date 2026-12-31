@@ -76,7 +76,7 @@ impl PanelState {
         self.editing.as_mut().filter(|e| e.generation == generation && !e.saving).map(|e| &mut e.editor)
     }
 
-    pub(super) fn save_due(&mut self, session: SessionId, now: Instant, force: bool, effects: &mut Vec<Effect>) -> Option<Duration> {
+    pub(super) fn save_due(&mut self, session: SessionId, settings: &ProviderSettings, now: Instant, force: bool, effects: &mut Vec<Effect>) -> Option<Duration> {
         if self.removed.as_ref().is_some_and(|(_, _, until)| *until <= now) {
             self.removed = None;
         }
@@ -87,7 +87,7 @@ impl PanelState {
         }
         edit.editor.due = None;
         let d = &edit.editor.draft;
-        effects.push(Effect::Queue { session, message: edit.message.clone(), action: QueueAction::SaveDraft(d.text.as_str().into(), d.cursor) });
+        effects.push(Effect::Queue { session, message: edit.message.clone(), action: QueueAction::SaveDraft(d.text.as_str().into(), d.cursor), settings: settings.clone() });
         None
     }
 
@@ -153,9 +153,17 @@ impl Chat {
         }
     }
 
+    pub(super) fn model_origin(&self) -> Option<bool> {
+        (self.inherited_model || self.chosen_model).then_some(self.inherited_model)
+    }
+
+    pub(super) fn stored_draft(&self) -> Draft {
+        Draft { automatic_model: self.model_origin(), ..self.editor.draft.clone() }
+    }
+
     pub(super) fn save_draft(&self) -> Effect {
         let session = self.meta.id;
-        let current = &self.editor.draft;
+        let current = &self.stored_draft();
         let save = || Effect::SaveDraft { session, draft: current.clone() };
         if self.clearing.is_some() || self.outbox.awaiting_slash {
             return save();
@@ -166,6 +174,7 @@ impl Chat {
             }
             let mut draft = item.draft.clone();
             merge_input(&mut draft, current);
+            draft.automatic_model = current.automatic_model;
             (DraftOperation::Take(item.message.clone()), draft)
         } else {
             let (message, revision, text, attachments) = if let Some(item) = &self.outbox.adding {
@@ -178,7 +187,14 @@ impl Chat {
             if revision == 0 || current.revision <= revision || !current.text.starts_with(text) || !current.attachments.starts_with(attachments) {
                 return save();
             }
-            let draft = Draft { text: current.text[text.len()..].to_owned(), attachments: current.attachments[attachments.len()..].to_vec(), cursor: current.cursor.saturating_sub(text.len()), revision: current.revision, ..Default::default() };
+            let draft = Draft {
+                text: current.text[text.len()..].to_owned(),
+                attachments: current.attachments[attachments.len()..].to_vec(),
+                cursor: current.cursor.saturating_sub(text.len()),
+                revision: current.revision,
+                automatic_model: current.automatic_model,
+                ..Default::default()
+            };
             (DraftOperation::Submit(message.clone()), draft)
         };
         Effect::SavePendingDraft { session, operation, stored, fallback: current.clone() }
@@ -276,10 +292,11 @@ impl App {
         if matches!(action, QueueAction::Continue | QueueAction::Steer(..)) {
             c.follow_on_submit();
         }
+        let settings = c.meta.settings.clone();
         if matches!(action, QueueAction::Take(_)) {
             self.focus_field(Field::Composer(id));
         }
-        self.effects.push(Effect::Queue { session: id, message, action });
+        self.effects.push(Effect::Queue { session: id, message, action, settings });
     }
 
     pub(super) fn queue_steer(&self, c: &Chat) -> Option<(ConnectionId, NativeId)> {
@@ -319,18 +336,19 @@ impl App {
     }
 
     pub(super) fn finish_queue_edit(&mut self, session: SessionId, save: bool) {
-        let Some(q) = self.chats.get_mut(&session).map(|c| &mut c.outbox).filter(|q| !q.state.busy) else { return };
+        let Some(c) = self.chats.get_mut(&session).filter(|c| !c.outbox.state.busy) else { return };
+        let (q, settings) = (&mut c.outbox, &c.meta.settings);
         let Some(edit) = q.editing.as_ref().filter(|e| !e.saving && e.editor.preedit.text.is_empty()) else { return };
         if save && edit.editor.draft.text.trim().is_empty() && !q.state.items.iter().any(|i| i.message == edit.message && !i.draft.attachments.is_empty()) {
             self.error(if self.lang().0 { "Введите сообщение или удалите его из очереди." } else { "Enter a message or remove it from the queue." });
             return;
         }
-        q.save_due(session, Instant::now(), true, &mut self.effects);
+        q.save_due(session, settings, Instant::now(), true, &mut self.effects);
         let Some(edit) = q.editing.as_mut() else { return };
         edit.saving = true;
         let draft = &edit.editor.draft;
         let action = QueueAction::Finish(save.then(|| (draft.text.as_str().into(), draft.cursor)));
-        self.effects.push(Effect::Queue { session, message: edit.message.clone(), action });
+        self.effects.push(Effect::Queue { session, message: edit.message.clone(), action, settings: settings.clone() });
     }
 
     pub(super) fn queue_key(&mut self, k: Key, m: Mods, repeat: bool, cx: &mut dyn WindowCx) -> bool {

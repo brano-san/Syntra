@@ -206,6 +206,45 @@ fn a_restored_draft_still_reports_the_substituted_model() {
 }
 
 #[test]
+fn a_restarted_draft_remembers_whether_the_model_was_chosen_automatically() {
+    let provider = ProviderKind::Codex;
+    let load = |a: &mut App, setup| {
+        a.update(Update::Setup { login: None, provider, target: Target::Local, setup });
+        settle(a);
+    };
+    let saved = |a: &mut App| {
+        a.save_due(Instant::now(), true);
+        a.take_effects().into_iter().filter_map(|e| if let Effect::SaveDraft { draft, .. } = e { Some(draft) } else { None }).next_back().unwrap()
+    };
+    for chosen in [false, true] {
+        let mut a = scene(0);
+        let id = new_chat(&mut a, provider);
+        load(&mut a, catalogue_with_default("id1"));
+        a.event(Event::Text("saved".into()), &mut Window::default());
+        let mut draft = saved(&mut a);
+        assert_eq!(draft.automatic_model, Some(true));
+        if chosen {
+            a.choose(id, Choice::Model(provider, Some("id1".into())));
+            let revision = draft.revision;
+            draft = saved(&mut a);
+            assert!(draft.revision > revision);
+            assert_eq!(draft.automatic_model, Some(false));
+        }
+        let meta = a.chats[&id].meta.clone();
+        let mut b = scene(0);
+        b.settings.provider_defaults.clear();
+        b.chats.insert(id, Chat::stored(StoredSession { meta, revision: 0, blocks: 0, workers: Default::default(), draft, view: Default::default() }));
+        let mut listed = catalogue_with_default("id2");
+        if let ProviderSetup::Ready { models, .. } = &mut listed {
+            models[5].label = provider.suggested_model().into();
+        }
+        load(&mut b, listed);
+        assert_eq!(b.chats[&id].meta.settings.model.as_deref(), Some("id1"));
+        assert_eq!(note(&b, id), (!chosen).then_some(L::ModelDiffers));
+    }
+}
+
+#[test]
 fn sending_before_the_catalogue_explains_the_wait_and_keeps_the_draft() {
     for checking in [false, true] {
         let mut a = scene(0);

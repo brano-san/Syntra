@@ -1,4 +1,5 @@
 use super::*;
+use syntra_core::command::ProviderSettings;
 use syntra_core::phrase;
 use syntra_core::transcript::Body;
 use syntra_store::{Decision, DecisionStep};
@@ -22,6 +23,13 @@ fn rejection(reason: RejectReason) -> &'static str {
         RejectReason::Unsupported => phrase!("The current provider session does not support this action. Check the CLI version and chat mode.", "Провайдер не поддерживает это действие в текущей сессии. Проверьте версию CLI и режим чата."),
         RejectReason::Refused => phrase!("The command was rejected. Check the chat settings and permissions before retrying.", "Команда отклонена. Проверьте настройки чата и разрешения перед повторной попыткой."),
     }
+}
+
+pub(super) const SETTINGS_CHANGED: &str =
+    phrase!("Chat settings changed before sending. Review the model, reasoning effort and permissions, then resend.", "Настройки чата изменились до отправки. Проверьте модель, уровень усилия и разрешения, затем отправьте сообщение заново.");
+
+pub(super) fn settings_changed(current: &ProviderSettings, chosen: &ProviderSettings) -> bool {
+    current.model.is_some() && chosen.model != current.model || current.effort.as_deref().is_some_and(|e| e != "default") && chosen.effort != current.effort || current.permissions != chosen.permissions || current.fast != chosen.fast
 }
 
 impl Engine {
@@ -65,9 +73,17 @@ impl Engine {
                 }
                 let settled = match &event {
                     AgentEvent::MessageAccepted { .. } if slot.meta.provider == ProviderKind::Codex => false,
-                    AgentEvent::UserTurnConfirmed { message, .. } => slot.unconfirmed.as_ref() == Some(message),
-                    AgentEvent::TurnEnded { turn, .. } => slot.state.status().turn.as_ref().is_some_and(|t| t.id == *turn && t.origin == TurnOrigin::Unknown),
-                    _ => key.is_some() && key == slot.unconfirmed.as_ref(),
+                    AgentEvent::UserTurnConfirmed { message, .. } => slot.unconfirmed.as_ref().is_some_and(|u| u.message == *message),
+                    AgentEvent::TurnEnded { turn, outcome } => match slot.state.status().turn.as_ref().filter(|t| t.id == *turn && t.origin == TurnOrigin::Unknown) {
+                        Some(active) if slot.meta.provider == ProviderKind::Codex => {
+                            if let Some(unconfirmed) = slot.unconfirmed.as_mut().filter(|u| u.ended.is_none()) {
+                                unconfirmed.ended = Some((turn.clone(), queue::ended_pause(active, outcome)));
+                            }
+                            false
+                        }
+                        active => active.is_some(),
+                    },
+                    _ => key.is_some_and(|key| slot.unconfirmed.as_ref().is_some_and(|u| u.message == *key)),
                 };
                 if settled {
                     slot.unconfirmed = None;
@@ -117,12 +133,8 @@ impl Engine {
             Some(DISABLED)
         } else if s.meta.settings.awaiting_catalog || sub.settings.awaiting_catalog {
             Some(CATALOG)
-        } else if s.meta.settings.model.is_some() && sub.settings.model != s.meta.settings.model
-            || s.meta.settings.effort.as_deref().is_some_and(|e| e != "default") && sub.settings.effort != s.meta.settings.effort
-            || s.meta.settings.permissions != sub.settings.permissions
-            || s.meta.settings.fast != sub.settings.fast
-        {
-            Some(phrase!("Chat settings changed before sending. Review the model, reasoning effort and permissions, then resend.", "Настройки чата изменились до отправки. Проверьте модель, уровень усилия и разрешения, затем отправьте сообщение заново."))
+        } else if settings_changed(&s.meta.settings, &sub.settings) {
+            Some(SETTINGS_CHANGED)
         } else if sub.attachments.iter().any(|a| a.source.target != s.meta.root.target) {
             Some(ATTACHMENT)
         } else if s.messages.contains(&sub.message) || s.state.transcript().live().any(|b| matches!(&b.body,Body::User{key,..} if key==&sub.message)) {
@@ -259,7 +271,7 @@ impl Engine {
         };
         s.permitted = Some(message.clone());
         if !steering {
-            s.unconfirmed = Some(message.clone());
+            s.unconfirmed = Some(queue::Unconfirmed::new(message.clone()));
         }
         s.waiting = Some(message);
         let now = self.ms;

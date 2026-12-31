@@ -525,7 +525,7 @@ impl Engine {
             s.continuation_key = Some(key.clone());
             s.permitted = Some(key.clone());
             s.waiting = Some(key.clone());
-            s.unconfirmed = Some(key.clone());
+            s.unconfirmed = Some(queue::Unconfirmed::new(key.clone()));
         }
         let now = self.ms;
         self.call(conn, |a, out| a.command(now, id, AgentCommand::Send { message: key, text: INSTRUCTION.into(), attachments: Vec::new(), settings }, out));

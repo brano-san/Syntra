@@ -140,6 +140,6 @@ impl App {
         }
         let item = Arc::new(QueueItem { message: submission.message, draft: Draft { revision: submission.draft_revision, text: submission.text.to_string(), attachments: submission.attachments, ..Default::default() } });
         c.outbox.adding = Some(item.clone());
-        self.effects.push(Effect::Enqueue { session, item, during: c.live() });
+        self.effects.push(Effect::Enqueue { session, item, during: c.live(), settings: c.meta.settings.clone() });
     }
 }
