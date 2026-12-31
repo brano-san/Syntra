@@ -125,6 +125,14 @@ impl WorkPort for Log {
         self.reads.fetch_add(1, Ordering::Relaxed);
         match effect {
             Effect::LoadIndex { session, stream } => Ok(Update::Index { session, stream, through: 1, metas: Vec::new() }),
+            Effect::LoadBlocks { session, stream, blocks } => {
+                let history = self.history_blocks.lock().unwrap();
+                if history.is_empty() {
+                    return Err(Error::Busy);
+                }
+                let page = history.iter().filter(|b| blocks.contains(&b.id.0)).cloned().collect();
+                Ok(Update::Blocks { session, stream, requested: blocks, blocks: page })
+            }
             _ => Err(Error::Unsupported),
         }
     }
@@ -577,6 +585,25 @@ fn idle_deadline_only_when_needed_and_wakes_coalesce() {
     assert!(e.processes.contains_key(&conn));
     advance(&mut e, 1);
     assert!(!e.processes.contains_key(&conn));
+}
+
+#[test]
+fn failed_transcript_reads_report_the_original_stream_and_range() {
+    use syntra_core::transcript::BlockId;
+    use syntra_ui::model::Leaf;
+    let (mut e, log) = engine();
+    let stream = Scope::Worker("child".into());
+    let load = || Effect::LoadBlocks { session: A, stream: stream.clone(), blocks: 40..41 };
+    e.effect(load());
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::BlocksFailed { session: A, stream: s, requested } if *s == stream && requested == &(40..41))));
+    log.history_blocks.lock().unwrap().push(Arc::new(Block { id: BlockId(40), revision: 1, at_ms: 0, body: Body::Boundary { compacted: false, automatic: false } }));
+    e.effect(load());
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert!(matches!(log.ui.lock().unwrap().last(), Some(Update::Blocks { session: A, stream: s, blocks, .. }) if *s == stream && blocks[0].id == BlockId(40)));
+    e.effect(Effect::LoadLeaf { session: B, stream: Scope::Foreground, block: BlockId(3), leaf: Leaf::Text, from: 65536, limit: 65536 });
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::LeafFailed { session: B, stream: Scope::Foreground, block: BlockId(3), leaf: Leaf::Text, from: 65536 })));
 }
 
 #[test]

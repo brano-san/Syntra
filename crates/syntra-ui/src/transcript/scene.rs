@@ -14,6 +14,7 @@ pub(super) enum Action {
     FoldFile(BlockId, Leaf),
     CodeOption(Region, code::OptionKind),
     Page(BlockId, Leaf, u64),
+    RetryLoad(BlockId),
     Link(String, Option<String>),
     Picture(Rc<Picture>),
     RetryImage(Rc<Picture>),
@@ -101,6 +102,7 @@ pub(super) struct Scene {
     pub items: Vec<Item>,
     pub work_selection: Option<Vec<copy::Span>>,
     pub bars: Vec<Bar>,
+    pub outputs: Vec<(Leaf, OutputPosition, f32)>,
     pub height: f32,
     pub operation_anchor: Option<f32>,
     pub expand_prompt: bool,
@@ -191,12 +193,13 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
             Body::Assistant { text, complete, .. } => {
                 let text = self.cache.assistant(text, self.interact.codex, !complete, self.ui.russian);
                 if text.len() > 65536 && !self.cache.large_table(text) {
-                    if let Some(f) = code::large_fence(text, self.meta.lines) {
+                    self.cache.fences.scan(text);
+                    if let Some(f) = code::large_fence(text, self.meta.lines, &self.cache.fences) {
                         if f.prefix > 0 {
                             self.markdown(&self.cache.assistant_range(text, 0..f.prefix), text);
                             self.y += self.px(12.);
                         }
-                        self.fence(&text[f.content.clone()], f.content.start, &f.language, Some(f.lines));
+                        self.fence(&text[f.content.clone()], f.content.start, &f.language, Some(f.lines), None);
                         if f.suffix < text.len() {
                             self.y += self.px(12.);
                             self.markdown(&self.cache.assistant_range(text, f.suffix..text.len()), text);
@@ -261,14 +264,14 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                     let image = pictures::markdown_source(url);
                     self.picture(image, &part.rich.text, x, self.w - x, i);
                 }
-                Kind::Code { language, content } if part.rich.text.is_empty() => {
+                Kind::Code { language, content } => {
                     let _span = syntra_gfx::diagnostics::span("code.fence");
-                    self.fence(&text[content.clone()], content.start, language, None)
+                    let mapping = (!part.rich.text.is_empty()).then_some(&part.rich);
+                    self.fence(mapping.map_or(&text[content.clone()], |r| r.text.as_str()), content.start, language, None, mapping)
                 }
                 _ => {
                     let role = match part.kind {
                         Kind::Heading(n) => TextRole::Heading(n),
-                        Kind::Code { .. } => TextRole::Code,
                         _ => TextRole::Prose,
                     };
                     let color = if part.quote > 0 { p.secondary } else { p.text };

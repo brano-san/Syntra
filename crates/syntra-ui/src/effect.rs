@@ -263,6 +263,8 @@ pub enum Update {
     SettingsSaved { session: SessionId, settled: Option<ProviderSettings>, success: bool },
     Index { session: SessionId, stream: Scope, through: u64, metas: Vec<BlockMeta> },
     Blocks { session: SessionId, stream: Scope, requested: Range<u32>, blocks: Vec<Arc<Block>> },
+    BlocksFailed { session: SessionId, stream: Scope, requested: Range<u32> },
+    LeafFailed { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, from: u64 },
     Leaf { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, revision: u32, from: u64, text: Arc<str>, total: u64 },
     Copied { request: u64, text: Arc<str> },
     HistoryHits { query: String, hits: Vec<HistoryHit>, complete: bool },

@@ -209,6 +209,66 @@ fn next() -> u64 {
 
 type Region = (BlockId, Leaf, usize);
 
+enum PageSource {
+    Output(u32),
+    Input(Arc<str>),
+    Diff(Arc<str>),
+    Error(String),
+}
+
+struct OpenPage {
+    from: u64,
+    revision: u32,
+    source: PageSource,
+    failed: bool,
+}
+
+fn output_generation(block: &Block, leaf: Leaf) -> Option<u32> {
+    let (Body::Work(group), Leaf::Operation { index, field: OperationField::Output, .. }) = (&block.body, leaf) else { return None };
+    Some(group.operations.get(index as usize)?.output.generation)
+}
+
+impl OpenPage {
+    fn new(block: &Block, leaf: Leaf, from: u64) -> Option<Self> {
+        let (Body::Work(group), Leaf::Operation { index, field, part }) = (&block.body, leaf) else { return None };
+        let record = group.operations.get(index as usize)?;
+        let source = match field {
+            OperationField::Output => PageSource::Output(record.output.generation),
+            OperationField::Input => PageSource::Input(record.operation.input.clone()?),
+            OperationField::Diff => PageSource::Diff(record.result.changes.get(part as usize)?.diff.clone()?),
+            OperationField::Error => PageSource::Error(record.result.error.clone()?),
+            OperationField::Title => return None,
+        };
+        Some(Self { from, revision: block.revision, source, failed: false })
+    }
+
+    fn matches(&self, block: &Block, leaf: Leaf) -> bool {
+        let (Body::Work(group), Leaf::Operation { index, part, .. }) = (&block.body, leaf) else { return false };
+        let Some(record) = group.operations.get(index as usize) else { return false };
+        match &self.source {
+            PageSource::Output(generation) => record.output.generation == *generation,
+            PageSource::Input(input) => record.operation.input.as_ref() == Some(input),
+            PageSource::Diff(diff) => record.result.changes.get(part as usize).and_then(|change| change.diff.as_ref()) == Some(diff),
+            PageSource::Error(error) => record.result.error.as_ref() == Some(error),
+        }
+    }
+
+    fn resolve<'a>(&self, context: &'a DocContext, block: &Block, leaf: Leaf) -> Option<&'a LeafPage> {
+        if !self.matches(block, leaf) {
+            return None;
+        }
+        context.page(block.id, leaf, block.revision, self.from).or_else(|| context.page(block.id, leaf, self.revision, self.from))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OutputPosition {
+    generation: u32,
+    base: usize,
+    byte: usize,
+    inset: f32,
+}
+
 #[derive(Default)]
 struct Interactions {
     codex: bool,
@@ -228,11 +288,12 @@ struct Interactions {
     hint: Option<(u64, Instant)>,
     keyboard: Option<Action>,
     pan: HashMap<Region, (f32, f32)>,
+    outputs: HashMap<(BlockId, Leaf), OutputPosition>,
     diffs: HashSet<Region>,
     folded_files: HashSet<(BlockId, Leaf)>,
     code_options: HashSet<(Region, code::OptionKind)>,
     more: HashSet<(BlockId, u32)>,
-    pages: HashMap<(BlockId, Leaf), u64>,
+    pages: HashMap<(BlockId, Leaf), OpenPage>,
     questions: cards::Questions,
     images: HashSet<u64>,
     image_details: Option<(BlockId, usize)>,
@@ -261,6 +322,7 @@ pub struct TranscriptView {
     scroll: scroll::Controller,
     navigator: navigator::Navigator,
     requests: HashSet<u32>,
+    failed_blocks: HashSet<u32>,
     queued: Option<Effect>,
     interact: Interactions,
 }
@@ -312,6 +374,7 @@ impl TranscriptView {
             scroll: scroll::Controller::default(),
             navigator: navigator::Navigator::default(),
             requests: HashSet::new(),
+            failed_blocks: HashSet::new(),
             queued: None,
             interact: Interactions::default(),
         }
@@ -327,6 +390,18 @@ impl TranscriptView {
         }
         self.idle = None;
         self.count = document.len();
+        if let Applied::Missing(id) | Applied::Appended(id) | Applied::Changed(id) | Applied::Output { block: id, .. } = applied {
+            let current = document.block(id).map(Arc::as_ref);
+            self.interact.pages.retain(|&(b, leaf), page| b != id || current.is_some_and(|block| page.matches(block, leaf)));
+            let it = &mut self.interact;
+            it.outputs.retain(|&(b, leaf), position| {
+                if b != id || current.and_then(|block| output_generation(block, leaf)) == Some(position.generation) {
+                    return true;
+                }
+                it.pan.remove(&(b, leaf, 0));
+                false
+            });
+        }
         match applied {
             Applied::Missing(id) | Applied::Appended(id) | Applied::Changed(id) => {
                 if self.unread.0.contains(&(id.0 as usize)) {
@@ -337,9 +412,9 @@ impl TranscriptView {
                     self.scroll.invalidate(id);
                 }
                 self.requests.remove(&id.0);
+                self.failed_blocks.remove(&id.0);
                 cache::discard(self.id, id);
                 self.interact.loading.retain(|(b, ..)| *b != id);
-                self.interact.pages.retain(|(b, _), _| *b != id);
                 if let Some(b) = document.block(id) {
                     if matches!(b.body, Body::Approval { resolution: Some(_), .. }) {
                         self.interact.questions.clear(id)
@@ -359,6 +434,31 @@ impl TranscriptView {
     pub fn loaded(&mut self, requested: Range<u32>) {
         self.idle = None;
         self.requests.retain(|id| !requested.contains(id));
+        self.failed_blocks.retain(|id| !requested.contains(id));
+    }
+
+    pub(crate) fn blocks_failed(&mut self, requested: Range<u32>) {
+        self.idle = None;
+        if self.failed_blocks.len() + self.requests.len() > 4096 {
+            let visible: HashSet<_> = self.interact.missing.iter().map(|(_, id)| id.0).collect();
+            self.failed_blocks.retain(|b| visible.contains(b));
+        }
+        self.requests.retain(|id| {
+            if !requested.contains(id) {
+                return true;
+            }
+            self.failed_blocks.insert(*id);
+            false
+        });
+    }
+
+    pub(crate) fn leaf_failed(&mut self, block: BlockId, leaf: Leaf, from: u64) {
+        self.idle = None;
+        let it = &mut self.interact;
+        it.loading.retain(|&(b, l, offset, _)| (b, l, offset) != (block, leaf, from));
+        if let Some(page) = it.pages.get_mut(&(block, leaf)).filter(|page| page.from == from) {
+            page.failed = true;
+        }
     }
 
     pub(crate) fn document_anchor(&mut self, scroll: Scroll) {
@@ -406,6 +506,7 @@ impl TranscriptView {
         self.heights = heights::Heights::default();
         self.metrics = [0.; 7];
         self.requests = HashSet::new();
+        self.failed_blocks = HashSet::new();
         self.scroll.clear_layout();
         self.navigator = navigator::Navigator::default();
         let questions = std::mem::take(&mut self.interact.questions);
@@ -413,7 +514,14 @@ impl TranscriptView {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        self.idle.as_ref().map_or(0, frame::Idle::bytes) + self.heights.bytes() + self.navigator.bytes() + self.scroll.bytes() + cache::bytes(self.id) + self.interact.bytes() + self.state.expanded.capacity() * size_of::<Expanded>() + self.requests.capacity() * 8
+        self.idle.as_ref().map_or(0, frame::Idle::bytes)
+            + self.heights.bytes()
+            + self.navigator.bytes()
+            + self.scroll.bytes()
+            + cache::bytes(self.id)
+            + self.interact.bytes()
+            + self.state.expanded.capacity() * size_of::<Expanded>()
+            + (self.requests.capacity() + self.failed_blocks.capacity()) * 8
     }
 
     pub(crate) fn nodes(&self) -> &[Node] {

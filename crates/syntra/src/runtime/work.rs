@@ -142,6 +142,15 @@ struct Job {
 pub(super) struct Completed {
     id: u64,
     result: Result<Output>,
+    failed_read: Option<Box<Update>>,
+}
+
+pub(super) fn read_failure(effect: &Effect) -> Option<Update> {
+    match effect {
+        Effect::LoadBlocks { session, stream, blocks } => Some(Update::BlocksFailed { session: *session, stream: stream.clone(), requested: blocks.clone() }),
+        Effect::LoadLeaf { session, stream, block, leaf, from, .. } => Some(Update::LeafFailed { session: *session, stream: stream.clone(), block: *block, leaf: *leaf, from: *from }),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -204,8 +213,10 @@ impl Pool {
                     recv(rx) -> job => {
                         let Ok(job) = job else { break };
                         let id = job.id;
+                        let read = read_failure(&job.effect);
                         let result = job.cancel.check().and_then(|_| job.execute(port.as_ref()));
-                        Completed { id, result }
+                        let failed_read = if result.is_err() { read.map(Box::new) } else { None };
+                        Completed { id, result, failed_read }
                     },
                 };
                 if tx.send(completed).is_err() {
@@ -724,7 +735,11 @@ impl Engine {
             }
             return;
         }
+        let read = read_failure(&effect);
         if let Err(e) = self.pool.queue(effect, root, &self.targets) {
+            if let Some(update) = read {
+                self.emit(update);
+            }
             self.work_failed(key, e);
         }
     }
@@ -780,6 +795,9 @@ impl Engine {
         }
         if cancel.check().is_err() && !matches!(key, Key::Export(_)) {
             return;
+        }
+        if let Some(update) = job.failed_read {
+            self.emit(*update);
         }
         if key == Key::Git {
             self.git_reply(job.result.ok().and_then(|output| output.git).map(|reply| *reply));
