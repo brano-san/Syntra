@@ -79,6 +79,8 @@ pub struct Interruption {
     pub blocks: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<SessionMark>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
 }
 
 impl Interruption {
