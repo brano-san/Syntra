@@ -163,7 +163,14 @@ impl App {
                 _ => "Agent",
             }
             .into(),
-            Dim::Fast => if key == "true" { "Fast" } else { "Standard" }.into(),
+            Dim::Fast => if key == "true" {
+                "Fast"
+            } else if ru {
+                "Стандартный режим"
+            } else {
+                "Standard"
+            }
+            .into(),
             Dim::Environment if ru && key == "Local" => "Локально".into(),
             Dim::Status if ru => match key {
                 "completed" => "Завершено",

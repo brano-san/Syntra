@@ -245,8 +245,22 @@ impl App {
         new.sort_unstable_by_key(|c| (c.meta.created_ms, c.meta.id));
         self.placement.order.extend(new.into_iter().map(|c| c.meta.id));
         let mut grouped: HashMap<ProjectId, Vec<&Chat>> = HashMap::new();
+        let mut titles = HashMap::new();
+        let mut duplicates = HashMap::new();
+        let lang = self.lang();
         for c in self.placement.order.iter().filter_map(|id| self.chats.get(id)).filter(|c| c.persisted) {
-            grouped.entry(group(c)).or_default().push(c)
+            let project = group(c);
+            grouped.entry(project).or_default().push(c);
+            let key = (c.meta.created_ms, c.meta.id);
+            let first = *titles.entry((project, c.title(lang))).or_insert(key);
+            if first != key {
+                duplicates.entry(first).or_insert_with(|| vec![first]).push(key);
+            }
+        }
+        self.navigation.title_numbers.clear();
+        for mut chats in duplicates.into_values() {
+            chats.sort_unstable();
+            self.navigation.title_numbers.extend(chats.into_iter().enumerate().map(|(i, (_, id))| (id, i + 1)));
         }
         let mut heading = false;
         let mut isolated = grouped.remove(&ProjectId(0)).unwrap_or_default();

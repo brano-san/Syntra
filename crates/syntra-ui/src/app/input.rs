@@ -1260,8 +1260,16 @@ impl App {
         if let Some(Capture::SideDoc(id)) = self.capture {
             self.side_event(id, &Event::CaptureLost, cx);
         }
-        if let Some(Capture::Doc(id)) = self.capture.take() {
-            self.doc_event(id, &Event::CaptureLost, cx);
+        match self.capture.take() {
+            Some(Capture::Doc(id)) => {
+                self.doc_event(id, &Event::CaptureLost, cx);
+            }
+            Some(Capture::Divider(drag)) if self.layout == drag.last => {
+                self.layout = drag.initial;
+                self.splits.manual = true;
+                self.save_layout();
+            }
+            _ => {}
         }
         self.drop = None;
         cx.capture_pointer(false)
@@ -1559,14 +1567,17 @@ impl App {
             Action::Divider(i, _) => {
                 if let Some(d) = self.solved.dividers.get(i).cloned() {
                     let min = MinSize { w: MIN.w * self.scale, h: MIN.h * self.scale };
+                    let initial = self.layout.clone();
+                    let mut animation_frame = None;
                     if let Some(target) = self.layout.solve(self.space, min, self.scale).dividers.get(i) {
                         let delta = if d.axis == Axis::Horizontal { d.area.x - target.area.x } else { d.area.y - target.area.y };
                         if delta != 0. {
                             let _ = self.layout.resize_divider(&d.path, d.index, delta, self.space, min, self.scale);
+                            animation_frame = Some(self.layout.clone());
                         }
                     }
                     self.splits.manual = true;
-                    self.capture = Some(Capture::Divider(d));
+                    self.capture = Some(Capture::Divider(Box::new(DividerDrag { divider: d, start: Point { x, y }, initial, animation_frame, last: self.layout.clone() })));
                 }
             }
             Action::QueueHandle(id, message) => {
@@ -1675,10 +1686,17 @@ impl App {
                 *width = (x / self.scale).clamp(0., 420.);
                 *open = *width >= if *open { 112. } else { 164. };
             }
-            Some(Capture::Divider(d)) => {
+            Some(Capture::Divider(drag)) => {
+                if self.layout != drag.last {
+                    self.cancel(cx);
+                    return true;
+                }
+                let d = &drag.divider;
                 self.splits.manual = true;
-                let delta = if d.axis == Axis::Horizontal { x - ox } else { y - oy };
+                let delta = if d.axis == Axis::Horizontal { x - drag.start.x } else { y - drag.start.y };
+                self.layout.clone_from(drag.animation_frame.as_ref().unwrap_or(&drag.initial));
                 let _ = self.layout.resize_divider(&d.path, d.index, delta, self.space, MinSize { w: MIN.w * self.scale, h: MIN.h * self.scale }, self.scale);
+                drag.last.clone_from(&self.layout);
             }
             Some(Capture::Text(f)) => {
                 let f = *f;
@@ -1761,7 +1779,7 @@ impl App {
                 if d.moving && d.entry().is_some() {
                     self.settle_sidebar();
                 }
-                self.finish_drag(d, x, y, cx);
+                self.finish_drag(*d, x, y, cx);
             }
             Some(Capture::Resize { width, open }) => {
                 self.transitions.toggle_sidebar();
@@ -1852,7 +1870,7 @@ impl App {
             return;
         }
         match &e {
-            Event::Key { key: Key::Escape, pressed: true, .. } if matches!(self.capture, Some(Capture::Drag(_))) => {
+            Event::Key { key: Key::Escape, pressed: true, .. } if matches!(self.capture, Some(Capture::Drag(_) | Capture::Divider(_))) => {
                 self.cancel(cx);
                 cx.request_frame();
                 return;

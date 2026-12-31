@@ -86,7 +86,7 @@ impl App {
                     Value::Model(current.model.map(DefaultModel::Id).unwrap_or(profile.model))
                 };
                 if !p.requires_model() {
-                    choices.push((if l.0 { "Автоматически" } else { "Provider default" }.into(), Value::Model(DefaultModel::Provider)));
+                    choices.push((l.t(L::DefaultModelValue).into(), Value::Model(DefaultModel::Provider)));
                 }
                 choices.extend(catalogue.iter().filter(|model| !model.unavailable && !model.id.is_empty() && model.id != "default").map(|model| (models::label(l, model), Value::Model(DefaultModel::Id(model.id.clone())))));
                 selected
@@ -294,7 +294,7 @@ impl App {
                 } else if current.awaiting_catalog {
                     p.suggested_model().into()
                 } else {
-                    l.t(L::ProviderDefault).into()
+                    l.t(L::DefaultModelValue).into()
                 };
             }
             let hint = if current.awaiting_catalog { models::catalogue_status(l, catalogue, current.model.as_deref()) } else { "" };

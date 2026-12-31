@@ -25,7 +25,7 @@ claude	2.1.347	cli	bug	bug	/bug [description]	Accounts and diagnostics / bug	syn
 claude	2.1.347	cli	cd	cd	/cd [path]	Switch to registered folder before first turn	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
 claude	2.1.347	cli	changelog	changelog	/changelog	Accounts and diagnostics / changelog	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	checkpoint	rewind	/checkpoint	Session control / checkpoint	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
-claude	2.1.347	cli	checkup	doctor	/checkup	Diagnostics settings	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
+claude	2.1.347	cli	checkup	doctor	/checkup	Execution environments	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	chrome	chrome	/chrome	Integrations / chrome	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	claude-api	claude-api	/claude-api	Development / claude-api	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	claude-approvals	claude-approvals	/claude-approvals	Access and extensions / claude-approvals	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
@@ -50,7 +50,7 @@ claude	2.1.347	cli	design-login	design-login	/design-login	Optional catalog / de
 claude	2.1.347	cli	design-sync	design-sync	/design-sync	Optional catalog / design-sync	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	desktop	desktop	/desktop	Integrations / desktop	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	diff	diff	/diff	Workspace changes	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	doctor	doctor	/doctor	Diagnostics settings	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
+claude	2.1.347	cli	doctor	doctor	/doctor	Execution environments	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	effort	effort	/effort	Effort slider	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	eval-builder	eval-builder	/eval-builder	Development / eval-builder	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	exit	exit	/exit	Session control / exit	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run

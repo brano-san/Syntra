@@ -291,7 +291,12 @@ impl App {
             if let Some(n) = sf.put(row, A::Setting(Setting::Pick(kind, i)), Role::MenuItem, value) {
                 n.selected = Some(i == selected);
                 n.mark = Some(Mark::Choice(i == index));
-                if ui.hovered(row) && ui.measure(value, Style::Control) > label.w {
+                if kind == Select::Provider(FieldKind::Access) {
+                    if let Some((_, Value::Access(mode))) = self.preferences.choices.get(i) {
+                        n.show_help = true;
+                        n.help = Some(Lang(ui.russian).permission_help((*mode).into()).into());
+                    }
+                } else if ui.hovered(row) && ui.measure(value, Style::Control) > label.w {
                     n.show_help = true;
                     n.help = Some((*value).to_owned());
                 }

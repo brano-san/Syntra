@@ -311,6 +311,7 @@ enum Action {
     LiveMode(SessionId, ConnectionId, NativeId, PermissionMode),
     Provider(SessionId, ProviderKind),
     Setting(Setting),
+    OpenSettings(preferences::Page),
     ManageProviders,
     ConfirmDefaultAccess,
     Connect(Target),
@@ -494,6 +495,13 @@ struct Drag {
     line: Option<Tween>,
     last_frame: Option<Instant>,
 }
+struct DividerDrag {
+    divider: Divider,
+    start: Point,
+    initial: Layout,
+    animation_frame: Option<Layout>,
+    last: Layout,
+}
 enum Capture {
     Confirm(u64, Box<Action>),
     WorkerStop(u64, Box<Action>),
@@ -501,11 +509,11 @@ enum Capture {
     Scroll { owner: Option<u64>, start: f32, offset: f32, ratio: f32 },
     SideResize(SessionId),
     SideDoc(SessionId),
-    Drag(Drag),
+    Drag(Box<Drag>),
     Slider(preferences::RangeKind, Rect),
     Effort(SessionId),
     Resize { width: f32, open: bool },
-    Divider(Divider),
+    Divider(Box<DividerDrag>),
     Text(Field),
     Doc(SessionId),
 }
@@ -534,6 +542,7 @@ struct Surface {
     parent: u64,
     region: Option<Region>,
     pane_clip: Option<Rect>,
+    hit_clip: Option<Rect>,
     clip: Option<Rect>,
 }
 impl Surface {

@@ -21,8 +21,8 @@ fn inspect_a_hidden_owner_and_stop_just_one_task() {
     s.click(Role::MenuItem, "All");
     s.click(Role::Button, "Settings");
     s.click(Role::Tab, "Tabs and workspace");
-    assert_eq!(s.node(Role::MenuItem, "Visible chats in the Active section").value.as_deref(), Some("All"));
-    s.click(Role::MenuItem, "Visible chats in the Active section");
+    assert_eq!(s.node(Role::MenuItem, "Visible chats in the Working section").value.as_deref(), Some("All"));
+    s.click(Role::MenuItem, "Visible chats in the Working section");
     s.shot("settings-active-menu");
     let choice = nodes(&s.tree(), Role::MenuItem).into_iter().find(|node| node.name == "8").unwrap().bounds;
     s.hit(choice);

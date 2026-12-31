@@ -97,7 +97,7 @@ impl App {
             return Err(l.t(L::Choose));
         }
         match self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login)) {
-            Some(ProviderSetup::SignedOut { .. }) => return Err(l.t(L::Login)),
+            Some(ProviderSetup::SignedOut { .. }) => return Err(l.t(L::LoginRequired)),
             Some(ProviderSetup::Missing { .. }) => return Err(l.t(L::Install)),
             Some(ProviderSetup::Foreign { .. }) => return Err(l.t(L::Foreign)),
             _ => {}

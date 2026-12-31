@@ -67,6 +67,9 @@ impl App {
         }) && !self.sides.get(&id).is_some_and(side::Thread::blocks_restart)
     }
     pub(super) fn show(&mut self, kind: Panel, anchor: Rect) {
+        if self.sidebar_dirty && matches!(kind, Panel::Palette | Panel::Delete(_)) {
+            self.rebuild_sidebar();
+        }
         let kind = match kind {
             Panel::Clear(id) if self.chats.get(&id).is_some_and(|c| !c.persisted) => {
                 self.error(self.lang().t(L::ClearEmpty));
@@ -308,18 +311,23 @@ impl App {
                 }
                 let query = p.editor.draft.text.trim().to_lowercase();
                 if !p.filters.active() {
+                    let command = |label, action| {
+                        let mut item = row(label, action);
+                        item.value = self.pane_hint(label);
+                        item
+                    };
                     rows.extend(
                         [
-                            if self.settings.preferred_provider().is_some() { row(L::New, A::New(self.layout.focused())) } else { row(L::EnableProvider, A::ManageProviders) },
+                            if self.settings.preferred_provider().is_some() { command(L::New, A::New(self.layout.focused())) } else { row(L::EnableProvider, A::ManageProviders) },
                             row(L::Statistics, A::Stats(statistics::Op::Toggle)),
                             row(L::Settings, A::Open(Panel::Settings)),
                             row(L::Shortcuts, A::Open(Panel::Shortcuts)).value("F1"),
                             row(L::Add, A::Add(None)),
-                            row(L::Sidebar, A::Sidebar),
-                            row(L::SplitRight, A::Split(Side::Right)),
-                            row(L::SplitDown, A::Split(Side::Bottom)),
-                            row(L::Reopen, A::Reopen),
-                            row(L::NextAttention, if self.next_attention().is_some() { A::NextAttention } else { A::Disabled }).value("F8"),
+                            command(L::Sidebar, A::Sidebar),
+                            command(L::SplitRight, A::Split(Side::Right)),
+                            command(L::SplitDown, A::Split(Side::Bottom)),
+                            command(L::Reopen, A::Reopen),
+                            command(L::NextAttention, if self.next_attention().is_some() { A::NextAttention } else { A::Disabled }),
                             row(L::AllWorkers, A::Open(Panel::AllWorkers { finished: false, page: 0 })),
                         ]
                         .into_iter()
@@ -350,14 +358,14 @@ impl App {
                 }
                 for (_, _, _, id) in recent.into_sorted_vec() {
                     let c = &self.chats[&id];
-                    rows.push(Item::new(c.title(l), A::Reveal(c.meta.id, None)).value(&self.working_location(c)).tip(if c.meta.isolated_root() { l.t(L::Projectless) } else { c.meta.root.path.as_ref() }))
+                    rows.push(Item::new(self.navigation_title(c), A::Reveal(c.meta.id, None)).value(&self.working_location(c)).tip(if c.meta.isolated_root() { l.t(L::Projectless) } else { c.meta.root.path.as_ref() }))
                 }
                 for hit in &self.history {
                     if hit.excerpt.contains('\u{1e}') && !l.pick(&hit.excerpt).to_lowercase().contains(&query) {
                         continue;
                     }
                     if let Some(c) = self.chats.get(&hit.session).filter(|c| p.filters.matches(c)) {
-                        rows.push(Item::new(format!("{} · {}", c.title(l), hit.excerpt), A::Reveal(hit.session, hit.block)).value(&self.working_location(c)).help(&hit.excerpt))
+                        rows.push(Item::new(format!("{} · {}", self.navigation_title(c), hit.excerpt), A::Reveal(hit.session, hit.block)).value(&self.working_location(c)).help(&hit.excerpt))
                     }
                 }
             }
@@ -398,7 +406,7 @@ impl App {
             }
             Panel::Delete(id) => {
                 if let Some(c) = self.chats.get(&id) {
-                    let title = c.title(l).into_owned();
+                    let title = self.navigation_title(c);
                     rows.push(Item::new(title, A::Disabled).decor(Decor::Heading));
                     rows.push(Item::new(format!("{} · {}", self.working_location(c), c.meta.provider.label()), A::Disabled));
                     rows.push(row(L::DeleteChatWarning, A::Disabled));
@@ -687,7 +695,7 @@ impl App {
                                     PermissionMode::Full => A::Dismiss,
                                     _ => live.clone().map_or(A::Pick(id, Choice::Permission(mode)), |(conn, turn)| A::LiveMode(id, conn, turn, mode)),
                                 };
-                                let mut item = Item::new(l.permission(mode), action);
+                                let mut item = Item::new(l.permission(mode), action).tip(l.permission_help(mode));
                                 item.checked = Some(active);
                                 rows.push(item);
                             }
@@ -745,6 +753,9 @@ impl App {
     }
     pub(super) fn draw_popup<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, ime: &mut Option<Rect>) {
         let Some(mut pop) = self.popup.take() else { return };
+        if self.sidebar_dirty && matches!(pop.kind, Panel::Palette | Panel::Delete(_)) {
+            self.rebuild_sidebar();
+        }
         let l = self.lang();
         self.preferences.transparent = ui.gfx.supports_transparency;
         self.preferences.contrast_mode = ui.gfx.contrast_mode;
@@ -879,6 +890,7 @@ impl App {
             Panel::TurnUsage(_, _, turn_usage::Report::Detailed(..)) => (L::TurnMetrics, 428., false),
             Panel::TurnUsage(..) => (L::TurnUsage, 470., true),
             Panel::Compare(..) => (L::CompareHistory, 680., true),
+            Panel::Setup(_) if pop.entries.iter().any(|item| matches!(item.action, A::Diagnose(_, availability::Step::Model))) => (L::Model, 540., true),
             Panel::Setup(_) => (L::Setup, 540., true),
             Panel::ClaudeExtra(_, view) => (view.label(), 560., true),
             Panel::Commands(_, kind) => (
@@ -1195,7 +1207,7 @@ impl App {
                 let button = if setup_button { button.inset(10. * k, 0.) } else { Rect::new(button.x, button.y, width, button.h) };
                 let tone = if !enabled {
                     paint::ButtonTone::Busy
-                } else if matches!(item.action, A::Open(Panel::Settings) | A::Dismiss | A::CopyCommand(_)) {
+                } else if matches!(item.action, A::Open(Panel::Settings) | A::OpenSettings(_) | A::Dismiss | A::CopyCommand(_)) {
                     paint::ButtonTone::Secondary
                 } else {
                     paint::ButtonTone::Primary

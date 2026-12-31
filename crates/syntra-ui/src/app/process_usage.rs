@@ -8,7 +8,7 @@ fn memory(resources: Resources, ru: bool) -> String {
     match resources.ram_mb {
         None => "—".into(),
         Some(mb) if mb < 10_000 => format!("{mb} {}", if ru { "МБ" } else { "MB" }),
-        Some(mb) => format!("{:.1} {}", mb as f64 / 1000., if ru { "ГБ" } else { "GB" }),
+        Some(mb) => format!("{} {}", Lang(ru).fixed_decimal(mb as f64 / 1000.), if ru { "ГБ" } else { "GB" }),
     }
 }
 

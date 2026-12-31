@@ -305,7 +305,13 @@ fn right_click_outside_a_context_menu_opens_the_menu_under_the_pointer() {
 
 #[test]
 fn model_menu_follows_its_button_until_the_split_settles() {
-    for (selector, close) in [(Selector::Effort, false), (Selector::Model, false), (Selector::Permission, false), (Selector::Effort, true)] {
+    enum Pane {
+        Entering,
+        Shrinking,
+        Growing,
+    }
+    let selectors = [Selector::Effort, Selector::Model, Selector::Permission];
+    for (selector, pane) in selectors.into_iter().flat_map(|s| [(s, Pane::Entering), (s, Pane::Shrinking)]).chain([(Selector::Effort, Pane::Growing)]) {
         let mut a = scene(0);
         let mut cx = Window::default();
         a.setup.insert((ProviderKind::Claude, Target::Local, None), model_setup("Opus"));
@@ -314,9 +320,10 @@ fn model_menu_follows_its_button_until_the_split_settles() {
         let start = Instant::now();
         let mut draw = |a: &mut App, ms| a.frame(&mut g, FrameInfo { now: start + Duration::from_millis(ms), ..info(1800., 900.) });
         draw(&mut a, 0);
+        let old = a.current().unwrap();
         key(&mut a, &mut cx, Key::Char('\\'), Mods::CTRL);
         draw(&mut a, 1000);
-        if close {
+        if matches!(pane, Pane::Growing) {
             draw(&mut a, 2000);
             key(&mut a, &mut cx, Key::Char('w'), Mods::CTRL);
             draw(&mut a, 2001);
@@ -324,7 +331,7 @@ fn model_menu_follows_its_button_until_the_split_settles() {
         } else {
             draw(&mut a, 1060);
         }
-        let id = a.current().unwrap();
+        let id = if matches!(pane, Pane::Shrinking) { old } else { a.current().unwrap() };
         let origin = if selector == Selector::Permission { selector } else { Selector::Effort };
         let moving = button(&a, &Action::Open(Panel::Select(id, origin)));
         a.show(Panel::Select(id, selector), moving);
@@ -336,7 +343,7 @@ fn model_menu_follows_its_button_until_the_split_settles() {
             draw(&mut a, ms);
         }
         let settled = button(&a, &Action::Open(Panel::Select(id, origin)));
-        assert_ne!(moving.x, settled.x, "{selector:?}");
+        assert_eq!(moving.x == settled.x, matches!(pane, Pane::Entering), "{selector:?}");
         let menu = bounds(&a);
         assert_eq!(menu.x, settled.x.min(1794. - menu.w), "{selector:?}");
     }

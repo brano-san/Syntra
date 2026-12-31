@@ -127,15 +127,16 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
     }
 
     fn turn_stats(&mut self, stats: &syntra_core::transcript::TurnSummary, ms: u64) {
+        let separator = crate::strings::Lang(self.ui.russian).decimal_separator();
         let at = |ms: i64| {
             let (time, date) = stamp(ms, self.utc_offset_ms, self.ui.russian);
             let (day, zone) = date.split_once(" · ").and_then(|(d, x)| x.split_once(' ').map(|(_, z)| (d, z))).unwrap_or((&date, ""));
-            format!("{day} {time}:{:02}.{:03} {zone}", ms.div_euclid(1000).rem_euclid(60), ms.rem_euclid(1000))
+            format!("{day} {time}:{:02}{separator}{:03} {zone}", ms.div_euclid(1000).rem_euclid(60), ms.rem_euclid(1000))
         };
         let mut lines = vec![
             format!("{} · {}", self.say("Started", "Начало"), at(stats.started_ms)),
             format!("{} · {}", self.say("Finished", "Окончание"), at(stats.ended_ms)),
-            format!("{} · {}.{:03} {}", self.say("Duration", "Длительность"), ms / 1000, ms % 1000, self.say("s", "с")),
+            format!("{} · {}{separator}{:03} {}", self.say("Duration", "Длительность"), ms / 1000, ms % 1000, self.say("s", "с")),
         ];
         let target = match &self.context.root.target {
             syntra_core::target::Target::Local => self.say("Local", "Локально").to_string(),

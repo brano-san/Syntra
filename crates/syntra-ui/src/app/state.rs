@@ -672,8 +672,9 @@ impl App {
                         let held = std::mem::take(&mut c.waiting);
                         c.weight = 0;
                         for b in held.into_iter().rev() {
-                            self.queued_bytes += b.weight();
-                            self.queue.push_front(Update::Session(b))
+                            let update = Update::Session(b);
+                            self.queued_bytes += weight(&update);
+                            self.queue.push_front(update)
                         }
                     }
                 }
@@ -1122,18 +1123,83 @@ impl App {
         }
     }
 }
+
+fn attachments_weight(files: &[Attachment]) -> usize {
+    files.iter().map(|f| size_of::<Attachment>() + f.source.path.len() + f.media_type.capacity()).sum()
+}
+
+fn draft_weight(draft: &Draft) -> usize {
+    draft.text.capacity() + attachments_weight(&draft.attachments) + draft.queued_edit.as_ref().map_or(0, |e| e.text.len()) + draft.queued.iter().map(|item| draft_weight(&item.draft)).sum::<usize>()
+}
+
+fn settings_weight(settings: &ProviderSettings) -> usize {
+    settings.model.as_ref().map_or(0, String::capacity) + settings.effort.as_ref().map_or(0, String::capacity)
+}
+
+fn source_weight(source: &HistorySource) -> usize {
+    source.session.as_str().len() + source.directory.capacity() + source.agent.as_ref().map_or(0, String::capacity)
+}
+
+fn meta_weight(meta: &SessionMeta) -> usize {
+    meta.title.capacity() + meta.root.path.len() + settings_weight(&meta.settings) + meta.external_id.as_ref().map_or(0, |id| id.as_str().len()) + meta.history.source.as_ref().map_or(0, source_weight)
+}
+
+fn stored_weight(session: &StoredSession) -> usize {
+    let workers = session.workers.all().iter().map(|w| size_of::<Worker>() + w.title.capacity() + [&w.role, &w.summary, &w.output_path].into_iter().flatten().map(String::capacity).sum::<usize>());
+    size_of::<StoredSession>() + meta_weight(&session.meta) + draft_weight(&session.draft) + workers.sum::<usize>() + session.view.expanded.capacity() * size_of::<Expanded>() + session.view.bookmarks.len() * size_of::<(Option<NativeId>, BlockId)>()
+}
+
+fn project_weight(project: &Project) -> usize {
+    size_of::<Project>() + project.name.capacity() + project.workspaces.iter().map(|w| size_of::<Workspace>() + w.root.path.len()).sum::<usize>()
+}
+
+fn preview_weight(row: &syntra_core::history::Preview) -> usize {
+    size_of_val(row)
+        + row.file.path.len()
+        + row.title.capacity()
+        + source_weight(&row.source)
+        + row.model.as_ref().map_or(0, String::capacity)
+        + row.date.as_ref().map_or(0, String::capacity)
+        + row.lineage.segments.iter().map(|(path, _)| path.path.len() + size_of::<(TargetPath, u64)>()).sum::<usize>()
+        + row.lineage.agents.iter().map(preview_weight).sum::<usize>()
+}
+
+fn statistics_weight(report: &syntra_core::statistics::Report) -> usize {
+    use syntra_core::statistics::{Bucket, Entry, Group, Totals};
+    let groups = [&report.distribution, &report.providers, &report.models, &report.projects].into_iter().flatten().map(|(k, g)| size_of::<(String, Group)>() + k.capacity() + g.label.capacity() + g.provider.capacity() + g.dominant.capacity());
+    let series = |k: &String| size_of::<(String, Totals)>() + k.capacity();
+    let chart = report.chart.iter().map(|b| size_of::<Bucket>() + b.label.capacity() + b.series.keys().map(series).sum::<usize>());
+    let choices = report.choices.values().flatten().map(|key| size_of::<String>() + key.capacity());
+    let history = report.history.iter().map(|e| size_of::<Entry>() + e.environment.capacity() + e.status.capacity() + e.date.capacity() + e.summary.weight() - size_of_val(&e.summary));
+    size_of_val(report) + report.zone.capacity() + report.first.capacity() + report.from.capacity() + report.to.capacity() + groups.chain(chart).chain(choices).chain(history).chain(report.days.keys().map(series)).sum::<usize>()
+}
+
+fn quota_weight(quota: &QuotaCache) -> usize {
+    quota.entries().iter().map(|e| size_of::<QuotaEntry>() + e.buckets.capacity() * size_of::<Measured>() + e.account.as_ref().map_or(0, String::capacity) + e.plan.as_ref().map_or(0, String::capacity)).sum()
+}
+
 fn weight(u: &Update) -> usize {
-    match u {
-        Update::Forked { created, prompt, .. } => created.as_ref().map_or(0, |s| s.draft.text.capacity()) + prompt.as_ref().map_or(0, |s| s.text.len()),
+    let payload = match u {
+        Update::Leaf { text, .. } | Update::Copied { text, .. } | Update::Utility { result: Ok(text), .. } => text.len(),
+        Update::HistoryHits { query, hits, .. } => query.capacity() + hits.capacity() * size_of::<HistoryHit>() + hits.iter().map(|h| h.excerpt.capacity()).sum::<usize>(),
+        Update::SessionHits { query, blocks, .. } => query.capacity() + blocks.capacity() * size_of::<BlockId>(),
+        Update::Statistics { report, .. } => report.as_deref().map_or(0, statistics_weight),
+        Update::ImportListing { listing, .. } => listing.rows.iter().map(|row| preview_weight(row)).sum(),
+        Update::Imported { session, .. } => session.as_deref().map_or(0, stored_weight),
+        Update::Loaded(snapshot) => {
+            let drafts = snapshot.layout.iter().flat_map(Layout::drafts).map(|d| size_of_val(d) + draft_weight(&d.draft) + settings_weight(&d.settings));
+            size_of::<Snapshot>() + snapshot.sessions.iter().map(stored_weight).sum::<usize>() + snapshot.projects.iter().map(project_weight).sum::<usize>() + drafts.sum::<usize>() + quota_weight(&snapshot.quota)
+        }
+        Update::Forked { created, prompt, .. } => created.as_deref().map_or(0, stored_weight) + prompt.as_ref().map_or(0, |s| s.text.len() + attachments_weight(&s.attachments)),
         Update::TurnDetails { preview: Some(p), .. } => p.context.capacity() + p.label.capacity(),
         Update::SideReply { text, .. } | Update::PromptSuggestion { text, .. } => text.capacity(),
         Update::Compared { result: Ok(report), .. } => report.messages.iter().map(|message| message.text.capacity() + 32).sum(),
         Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
         Update::GitData { data: Ok(data), .. } => data.weight(),
         Update::Fonts { families: paths, .. } | Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),
-        Update::Queue { state, .. } => state.items.iter().map(|i| i.draft.text.len()).sum(),
-        Update::QueueRemoved { item, .. } | Update::QueueEditStarted { item, .. } => item.draft.text.len(),
-        Update::Taken { draft, .. } => draft.text.len(),
+        Update::Queue { state, .. } => state.items.iter().map(|i| draft_weight(&i.draft)).sum(),
+        Update::QueueRemoved { item, .. } | Update::QueueEditStarted { item, .. } => draft_weight(&item.draft),
+        Update::Taken { draft, .. } => draft_weight(draft),
         Update::Session(b) => b.weight(),
         Update::CommandResult { rows, .. } => rows.iter().flatten().map(|s| s.capacity() + 24).sum(),
         Update::ProviderCommands { names, .. } => names.iter().map(|name| name.capacity() + 24).sum(),
@@ -1147,9 +1213,60 @@ fn weight(u: &Update) -> usize {
         Update::IconSource { info: Some(info), .. } => info.path.len() + info.format.len() + size_of::<IconInfo>(),
         Update::FileImage { image, file, .. } => image.rgba.len() + file.path.len() + file.base.len(),
         Update::AttachmentPreview { image: Ok(i), .. } | Update::Image { image: Ok(i), .. } => i.rgba.len(),
-        Update::Index { metas, .. } => metas.len() * 12,
-        _ => size_of::<Update>(),
-    }
+        Update::Index { metas, .. } => metas.capacity() * size_of::<syntra_core::document::BlockMeta>(),
+        Update::Project(project) => project_weight(project),
+        Update::ProjectOrderSaved { order, .. } => order.capacity() * size_of::<ProjectId>(),
+        Update::SessionMeta(meta) => meta_weight(meta),
+        Update::ReviewCreated { meta, .. } => size_of::<SessionMeta>() + meta_weight(meta),
+        Update::Attached { attachments, .. } => attachments_weight(attachments),
+        Update::TuningRejected { requested, accepted, .. } => settings_weight(requested) + settings_weight(accepted),
+        Update::SettingsSaved { settled, .. } => settled.as_ref().map_or(0, settings_weight),
+        Update::Quota(cache) => quota_weight(cache),
+        Update::ChatRoot { root, .. } => root.as_ref().map_or(0, |root| root.path.len()),
+        Update::Targets(targets) => targets.capacity() * size_of::<Target>(),
+        Update::Phone(PhoneStatus::Pairing { modules, .. }) => modules.len(),
+        Update::Setup { setup: ProviderSetup::Ready { models, .. }, .. } => models.iter().map(|m| size_of::<ModelInfo>() + m.id.capacity() + m.label.capacity() + m.description.capacity() + m.aliases.iter().chain(&m.efforts).map(String::capacity).sum::<usize>()).sum(),
+        Update::Utility { result: Err(message), .. }
+        | Update::ImportFailed { message, .. }
+        | Update::Failure { message, .. }
+        | Update::SuggestedTitle { title: message, .. }
+        | Update::GitData { data: Err(message), .. }
+        | Update::ImageStored { error: Some(message), .. }
+        | Update::Image { image: Err(message), .. }
+        | Update::AttachmentPreview { image: Err(message), .. }
+        | Update::Preview { preview: FilePreview::Failed(message), .. }
+        | Update::Host { status: HostStatus::Lost { reason: message }, .. } => message.capacity(),
+        Update::Maintenance { .. }
+        | Update::Exported { .. }
+        | Update::Phone(_)
+        | Update::RestartChecked(_)
+        | Update::TurnUsage { .. }
+        | Update::TurnDetails { preview: None, .. }
+        | Update::Compared { result: Err(_), .. }
+        | Update::Git { stats: None, .. }
+        | Update::QueueEditFinished { .. }
+        | Update::SubmissionResult { .. }
+        | Update::AttachmentsChecked { .. }
+        | Update::ClearResult { .. }
+        | Update::DeleteResult { .. }
+        | Update::FileSuggestions { paths: None, .. }
+        | Update::ProjectDeleted(_)
+        | Update::PlacementFailed(_)
+        | Update::ChatPlaced(_)
+        | Update::WorkspaceAdded { .. }
+        | Update::IconSource { info: None, .. }
+        | Update::Host { .. }
+        | Update::Setup { .. }
+        | Update::QuotaPolling { .. }
+        | Update::QuotaCooldown { .. }
+        | Update::QuotaChecked { .. }
+        | Update::GalleryIndex { entries: None, .. }
+        | Update::ImageStored { error: None, .. }
+        | Update::Link { .. }
+        | Update::Preview { preview: FilePreview::Empty | FilePreview::Binary, .. }
+        | Update::ShutdownComplete { .. } => 0,
+    };
+    size_of_val(u) + payload
 }
 
 fn icon_weight(icon: &IconState) -> usize {

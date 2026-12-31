@@ -51,6 +51,13 @@ fn catalogue_is_complete_with_matching_placeholders() {
 }
 
 #[test]
+fn missing_icon_names_the_project_menu_action() {
+    for l in [Lang(true), Lang(false)] {
+        assert!(l.t(Label::IconMissing).contains(l.t(Label::ChangeIcon)));
+    }
+}
+
+#[test]
 fn calendar_plural_and_decimal_follow_the_chosen_language() {
     let [en, ru] = [Lang(false), Lang(true)];
     assert_eq!(en.clock(-60_000, 0), "12-31 23:59");

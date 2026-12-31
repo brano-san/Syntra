@@ -47,6 +47,7 @@ mod accessibility;
 mod focus;
 mod history;
 mod input_audit;
+mod update_budget;
 use syntra_core::session::{SessionState, Resume};
 use syntra_gfx::paragraph::TextLayout;
 use syntra_gfx::testing::TestText;

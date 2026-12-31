@@ -16,6 +16,34 @@ fn invoke_with(app: &mut App, command: &str, cx: &mut Window) {
 }
 
 #[test]
+fn slash_choices_open_the_requested_settings_page() {
+    use preferences::Page;
+    for language in [Language::Russian, Language::English] {
+        for (command, page) in [("/theme", Page::Appearance), ("/notifications", Page::Alerts), ("/doctor", Page::Hosts), ("/checkup", Page::Hosts), ("/config", Page::General)] {
+            let mut a = scene(1);
+            a.settings.language = language;
+            let mut cx = Window::default();
+            let id = a.current().unwrap();
+            a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
+            frame(&mut a, 1280.);
+            a.event(Event::Text(command.into()), &mut cx);
+            assert!(a.suggestions.is_some(), "{command}");
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+            frame(&mut a, 1280.);
+            assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Settings);
+            let tab = button(&a, &Action::Setting(Setting::Page(page)));
+            let selected = a.surface.tree.nodes.iter().find(|n| n.role == Role::Tab && n.bounds == tab).unwrap();
+            assert_eq!(selected.selected, Some(true), "{command}");
+            if page == Page::Hosts && language == Language::English {
+                let registry = include_str!("../../../../../docs/providers/slash-commands.tsv");
+                let row = registry.lines().map(|line| line.split('\t').collect::<Vec<_>>()).find(|r| r[0] == "claude" && r[5] == command).unwrap();
+                assert_eq!(row[6], selected.name, "{command}");
+            }
+        }
+    }
+}
+
+#[test]
 fn export_copies_only_dialogue_and_refuses_partial_history_or_clipboard_failure() {
     for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let mut a = scene(1);
@@ -248,7 +276,8 @@ fn native_reports_render_local_context_activity_and_diagnostics_without_model_ca
         for width in [420., 1200.] {
             frame(&mut a, width);
             assert!(a.surface.tree.nodes.iter().any(|node| node.name == a.lang().t(L::SlashTokens) && node.value.as_deref() == Some("32 / 128")));
-            assert!(a.surface.tree.nodes.iter().any(|node| node.value.as_deref() == Some("96 · 75.0%")));
+            let remaining = if language == Language::Russian { "96 · 75,0%" } else { "96 · 75.0%" };
+            assert!(a.surface.tree.nodes.iter().any(|node| node.value.as_deref() == Some(remaining)));
         }
         for provider in [ProviderKind::Claude, ProviderKind::Codex] {
             a.chats.get_mut(&id).unwrap().meta.provider = provider;
@@ -306,7 +335,7 @@ fn context_button_opens_the_same_local_report_by_mouse_keyboard_and_slash() {
                 let popup = a.popup.as_ref().unwrap();
                 assert_eq!(Action::Open(popup.kind.clone()), action);
                 assert_eq!(popup.entries[0].value.as_deref(), Some("82 / 100"));
-                assert_eq!(popup.entries[1].value.as_deref(), Some("18 · 18.0%"));
+                assert_eq!(popup.entries[1].value.as_deref(), Some(if language == Language::Russian { "18 · 18,0%" } else { "18 · 18.0%" }));
                 assert_eq!(a.chats[&id].editor.draft.text, "draft");
                 assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_) | Effect::Submit(_) | Effect::RefreshQuota { .. } | Effect::RefreshSetup { .. })));
                 key(&mut a, &mut cx, Key::Escape, Mods::NONE);
@@ -334,7 +363,8 @@ fn context_handles_unknown_zero_overflow_pending_and_reported_models() {
                 let compact = percent.replace(".0%", "%");
                 let compact = if a.lang().0 { compact.replace('.', ",") } else { compact };
                 assert!(name.contains(&compact));
-                assert!(rows[1].value.as_ref().unwrap().ends_with(percent));
+                let expected = if a.lang().0 { percent.replace('.', ",") } else { percent.into() };
+                assert!(rows[1].value.as_ref().unwrap().ends_with(&expected));
             } else {
                 assert!(name.contains("82") && !name.contains('%'));
                 assert_eq!(rows.len(), 2);

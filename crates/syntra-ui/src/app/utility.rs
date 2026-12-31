@@ -269,8 +269,8 @@ impl App {
                 rows.push(Item::new(d.root.path.as_ref(), Action::Disabled));
                 rows.push(Item::new(format!("…-{name}"), Action::Disabled));
                 (
-                    say("Create a sibling Git worktree at HEAD (detached) and register it in this project. Checkout can run repository hooks.", "Создать соседнюю рабочую папку Git на HEAD без ветки и добавить в проект. Возможен запуск хуков Git."),
-                    say("Create worktree", "Создать рабочее дерево"),
+                    say("Create a sibling Git worktree at HEAD (detached) and register it in this project. Checkout can run repository hooks.", "Создать соседнюю рабочую копию Git на HEAD без ветки и добавить в проект. Возможен запуск хуков Git."),
+                    say("Create worktree", "Создать рабочую копию"),
                 )
             }
             Utility::Prompt(_) => return rows,

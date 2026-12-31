@@ -198,8 +198,8 @@ impl App {
             Page::Workspace => vec![
                 switch(say("Project icons", "Значки проектов"), say("Use custom icons in the sidebar and tabs", "Значки проектов на панели и вкладках"), v.project_icons, Setting::Icons),
                 switch(say("Keep close buttons visible", "Всегда показывать кнопку закрытия"), say("Show a close button on every tab", "Кнопка закрытия на каждой вкладке"), v.always_close, Setting::AlwaysClose),
-                switch(say("Working chats", "В работе"), say("Show active chats and unread results below projects", "Показывать активные чаты и непросмотренные результаты под списком проектов"), v.working, Setting::Working),
-                menu(say("Visible chats in the Active section", "Количество чатов в разделе «В работе»"), say("Maximum number of active chats shown in the sidebar", "Максимальное количество одновременно отображаемых чатов в боковой панели"), Select::WorkLimit),
+                switch(say("Working", "В работе"), say("Show active chats and unread results below projects", "Показывать активные чаты и непросмотренные результаты под списком проектов"), v.working, Setting::Working),
+                menu(say("Visible chats in the Working section", "Количество чатов в разделе «В работе»"), say("Maximum number of active chats shown in the sidebar", "Максимальное количество одновременно отображаемых чатов в боковой панели"), Select::WorkLimit),
                 switch(say("Recent chats", "Недавние чаты"), say("Show recently opened conversations in the sidebar", "Показать недавно открытые чаты в боковой панели"), v.sidebar.recent, Setting::Recent),
             ],
             Page::Providers => self.provider_rows(),
@@ -223,7 +223,7 @@ impl App {
                 menu(say("Refresh interval", "Интервал обновления"), say("New readings from the provider postpone the next check", "Новые данные провайдера откладывают следующую проверку"), Select::RefreshInterval),
             ],
             Page::Git => vec![
-                switch(say("Project changes", "Изменения проектов"), say("Lines added and removed since HEAD in the active worktree", "Добавленные и удалённые строки относительно HEAD в текущем рабочем дереве"), v.git_stats, Setting::Stats),
+                switch(say("Project changes", "Изменения проектов"), say("Lines added and removed since HEAD in the active worktree", "Добавленные и удалённые строки относительно HEAD в текущей рабочей копии"), v.git_stats, Setting::Stats),
                 switch(
                     say("Include untracked files", "Учитывать неотслеживаемые файлы"),
                     say("Applies to the changes list and project counts. Git exclusions still apply.", "Для списка изменений и счётчиков проектов. Исключения Git сохраняются."),
@@ -245,7 +245,12 @@ impl App {
                     v.notifications.show_titles(),
                     Setting::NotifyTitles,
                 ),
-                switch(say("Message previews", "Предпросмотр сообщений"), say("Show status and duration, never message or command text", "Статус и время работы без текста сообщений и команд"), v.notifications.previews, Setting::NotifyPreviews),
+                switch(
+                    say("Details and duration", "Подробности и время работы"),
+                    say("Explain the event or show the duration, never agent replies or commands", "Пояснение к событию или время работы без ответов агента и команд"),
+                    v.notifications.previews,
+                    Setting::NotifyPreviews,
+                ),
                 switch(say("Respect Do Not Disturb", "Учитывать режим «Не беспокоить»"), say("Skip delivery if detectable. System restrictions always apply.", "Пропускать при обнаружении. Ограничения ОС действуют всегда."), v.notifications.quiet, Setting::NotifyQuiet),
                 switch(say("Reply finished", "Ответ готов"), say("The main conversation has finished a turn", "Завершён ход в основном чате"), v.notifications.replies, Setting::NotifyReplies),
                 switch(say("Errors", "Ошибки"), say("Failed replies, delivery issues and lost connections", "Сбой ответа, отправки или соединения"), v.notifications.errors, Setting::NotifyErrors),

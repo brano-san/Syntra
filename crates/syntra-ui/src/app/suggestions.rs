@@ -292,12 +292,6 @@ impl App {
             c.editor.insert("", false);
         }
         self.run(action, Rect::default(), cx);
-        match lower.as_str() {
-            "theme" => self.category(preferences::Page::Appearance),
-            "notifications" => self.category(preferences::Page::Alerts),
-            "doctor" | "checkup" => self.category(preferences::Page::Diagnostics),
-            _ => {}
-        }
         if lower == "rename" && !args.trim().is_empty() {
             if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Rename(id)) {
                 p.editor.select_all();

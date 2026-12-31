@@ -21,6 +21,17 @@ fn record(app: &mut App, id: &str, key: Key, mods: Mods) {
 }
 
 #[test]
+fn palette_shows_current_bindings_for_attention_and_workspace_commands() {
+    let mut app = open(false);
+    app.settings.shortcuts.insert("attention".into(), "F9".into());
+    app.show(Panel::Palette, Rect::default());
+    for (label, shortcut) in [(L::NextAttention, "F9"), (L::New, "Ctrl+T"), (L::Sidebar, "Ctrl+B"), (L::SplitRight, "Ctrl+D")] {
+        let row = app.popup.as_ref().unwrap().entries.iter().find(|row| row.name == app.lang().t(label)).unwrap();
+        assert_eq!(row.value.as_deref(), Some(shortcut));
+    }
+}
+
+#[test]
 fn all_shortcuts_can_be_recorded_and_reset_individually() {
     let mut app = open(false);
     let mut ids = HashSet::new();

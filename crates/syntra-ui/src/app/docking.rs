@@ -45,7 +45,7 @@ impl App {
     pub(super) fn begin_drag(&mut self, origin: Action, x: f32, y: f32) {
         let mut tab = TabDrag::new(self.drag_source(&origin));
         tab.press(Point { x, y });
-        self.capture = Some(Capture::Drag(Drag { tab, origin, moving: false, dest: None, pair: None, needs_frame: false, unavailable: false, preview: None, line: None, last_frame: None }));
+        self.capture = Some(Capture::Drag(Box::new(Drag { tab, origin, moving: false, dest: None, pair: None, needs_frame: false, unavailable: false, preview: None, line: None, last_frame: None })));
     }
 
     pub(super) fn drag_target(&mut self, p: Point) -> f32 {
@@ -60,26 +60,32 @@ impl App {
         }
         let source = d.tab.source();
         let k = self.scale;
-        d.pair = self.solved.pair_target(p, k, d.pair);
-        if let Some(pair) = d.pair {
-            d.dest = None;
-            let min = MinSize { w: MIN.w * k, h: MIN.h * k };
-            d.preview = self.layout.propose_pair(source, pair, self.space, min, k).ok().map(|(_, _, bounds)| bounds);
-            d.unavailable = d.preview.is_none();
-            return 0.;
-        }
         let strips: Vec<_> = self
             .solved
             .panes
             .iter()
-            .filter_map(|&(pane, _)| {
+            .filter_map(|&(pane, visible)| {
                 let r = self.rails.get(&pane)?;
-                Some(Strip { pane, area: r.strip, body: r.body, tabs: &r.tabs })
+                let clip = |bounds| area(overlap(rect(bounds), rect(visible)));
+                Some(Strip { pane, area: clip(r.strip), body: clip(r.body), tabs: &r.tabs })
             })
             .collect();
+        let over_strip = strips.iter().any(|strip| strip.area.contains(p));
+        let previous = d.pair.take();
+        if !over_strip {
+            if let Some(pair) = self.solved.pair_target(p, k, previous) {
+                let min = MinSize { w: MIN.w * k, h: MIN.h * k };
+                if let Ok((_, _, bounds)) = self.layout.propose_pair(source, pair, self.space, min, k) {
+                    d.pair = Some(pair);
+                    d.dest = None;
+                    d.preview = Some(bounds);
+                    return 0.;
+                }
+            }
+        }
         let home = if let Action::Tab(t) = d.origin { self.layout.home(t) } else { None };
         let outer = outer_targets(self.space, k);
-        let root_targets = if strips.len() > 1 && !strips.iter().any(|strip| strip.area.contains(p)) { &outer[..] } else { &[] };
+        let root_targets = if strips.len() > 1 && !over_strip { &outer[..] } else { &[] };
         let geometry = StripGeometry { strips: &strips, root_targets, home };
         d.dest = d.tab.target_scaled(p, &geometry, k).or_else(|| {
             let divider = self.solved.dividers.iter().find(|divider| divider.area.contains(p))?;

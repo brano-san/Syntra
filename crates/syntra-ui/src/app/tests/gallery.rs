@@ -289,6 +289,23 @@ fn preview_distinguishes_empty_binary_and_failed_reads_and_drops_stale_errors() 
 }
 
 #[test]
+fn attachment_size_in_preview_uses_the_selected_decimal_separator() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let source = TargetPath { target: Target::Local, path: "preview.png".into() };
+    a.chats.get_mut(&id).unwrap().editor.draft.attachments.push(Attachment { source: source.clone(), image: true, media_type: "image/png".into() });
+    let mut gfx = frame(&mut a, 1280.);
+    let key = a.thumbnails[&source];
+    a.update(Update::AttachmentPreview { key, bytes: 1536, image: Ok(original(32, 32)) });
+    a.focused = Some(Action::Inspect(id, 0, a.chats[&id].editor.draft.revision));
+    for (language, expected) in [(Language::Russian, "1,5 КиБ"), (Language::English, "1.5 KiB")] {
+        a.settings.language = language;
+        a.frame(&mut gfx, info(1280., 720.));
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Status && n.name.ends_with(expected)), "{expected}");
+    }
+}
+
+#[test]
 fn failed_thumbnails_keep_the_attachment_and_show_the_localized_reason_on_inspect() {
     let mut a = scene(1);
     let id = a.current().unwrap();

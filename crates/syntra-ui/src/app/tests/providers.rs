@@ -167,6 +167,58 @@ fn refreshing_a_reordered_catalogue_keeps_the_highlight_on_the_same_model() {
 }
 
 #[test]
+fn workspace_controls_use_the_sidebar_working_section_name() {
+    let mut a = scene(1);
+    a.settings.language = Language::English;
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Workspace);
+    let items = &a.popup.as_ref().unwrap().entries;
+    let name = items.iter().find(|i| i.action == Action::Setting(Setting::Working)).unwrap();
+    assert_eq!(name.name, "Working");
+    let limit = items.iter().find(|i| i.action == Action::Setting(Setting::Menu(Select::WorkLimit))).unwrap();
+    assert!(limit.name.contains(&name.name));
+}
+
+#[test]
+fn provider_default_values_fit_the_combo_in_both_languages() {
+    for (language, expected) in [(Language::Russian, "Автоматически"), (Language::English, "Provider default")] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        a.show(Panel::Settings, Rect::default());
+        a.category(Page::Providers);
+        a.setting(Setting::Inspect(ProviderKind::Claude));
+        let mut g = frame(&mut a, 1280.);
+        let ui = &mut Ui { reading_width: 760., activity_detail: Default::default(), gfx: &mut g, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: a.lang().0, animate: false, next_frame: None };
+        let rows = &a.popup.as_ref().unwrap().entries;
+        for (field, label) in [(preferences::FieldKind::Model(ProviderKind::Claude), expected), (preferences::FieldKind::Effort(ProviderKind::Claude), a.lang().t(L::DefaultEffort))] {
+            let item = rows.iter().find(|i| i.action == Action::Setting(Setting::Menu(Select::Provider(field)))).unwrap();
+            assert_eq!(item.value.as_deref(), Some(label));
+            assert!(ui.measure(label, Style::Control) <= 220. - 37.);
+        }
+    }
+}
+
+#[test]
+fn permission_modes_explain_their_scope_before_selection() {
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        let id = a.current().unwrap();
+        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+            a.chats.get_mut(&id).unwrap().meta.provider = provider;
+            a.show(Panel::Select(id, Selector::Permission), Rect::default());
+            frame(&mut a, 340.);
+            for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::ReadOnly, PermissionMode::Full] {
+                if provider.supports_permission(mode) {
+                    let label = a.lang().permission(mode);
+                    assert!(a.surface.tree.nodes.iter().any(|n| n.name == label && n.show_help && n.help.as_deref() == Some(a.lang().permission_help(mode))), "{label}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn default_access_is_explicit_scoped_and_reversible() {
     let mut a = scene(1);
     let mut cx = Window::default();

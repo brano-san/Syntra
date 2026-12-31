@@ -145,10 +145,14 @@ impl App {
             14. * k,
             k,
         );
-        let suggestion = c.prompt_suggestion.as_ref().filter(|_| show_prompt).and_then(|s| s.text.as_deref());
+        let suggestion = c.prompt_suggestion.as_mut().filter(|_| show_prompt).and_then(|s| {
+            let width = prompt::badge_width(ui);
+            s.too_narrow = edit_width - width - 10. * k < 64. * k;
+            s.text.as_deref().filter(|_| !s.too_narrow).map(|text| (text, width))
+        });
         let field_index = self.surface.tree.nodes.len();
         let field = self.surface.put(input, Action::Field(Field::Composer(id)), Role::Edit, l.t(L::Prompt)).map(|node| {
-            if let Some(text) = suggestion {
+            if let Some((text, _)) = suggestion {
                 node.help = Some(format!("{text} · {}", ui.say("Tab to insert · Esc to dismiss", "Tab — вставить · Esc — скрыть")));
             } else if live.is_some() {
                 node.help = Some(ui.say("Messages wait for the next turn", "Сообщения ждут следующего хода").into());
@@ -181,8 +185,8 @@ impl App {
         }
         let inset = if spacious { 12. * k } else { (collapsed - chip - content) * 0.5 };
         let edit = Rect::new(x + left, top + blend(inset, 12. * k) + chip, edit_width, height - blend(padding, 60. * k) - chip);
-        let hint = if let Some(text) = suggestion {
-            prompt::draw(ui, edit, text);
+        let hint = if let Some((text, width)) = suggestion {
+            prompt::draw(ui, edit, text, width);
             ""
         } else if let Some(status) = folder {
             l.t(status)

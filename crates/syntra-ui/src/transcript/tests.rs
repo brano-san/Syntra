@@ -1145,7 +1145,7 @@ fn approval_buttons_say_what_is_allowed_and_for_how_long() {
     assert_eq!(name(rule.clone(), "Bash(git status:*) (localSettings)", false), "Allow Bash(git status:*) always in this project");
     assert_eq!(name(rule, "", false), "Allow rule Bash(git status:*)");
     assert_eq!(name(ApprovalChoice::AllowSession, "Bash (session)", true), "Разрешить Bash в этом чате");
-    assert_eq!(name(ApprovalChoice::AllowOnce, "", true), "Разрешить");
+    assert_eq!(name(ApprovalChoice::AllowOnce, "", true), "Разрешить один раз");
 }
 
 #[test]
@@ -1432,6 +1432,18 @@ fn code_controls_reflow_only_the_requested_block() {
 }
 
 #[test]
+fn turn_duration_and_timestamps_localize_milliseconds() {
+    for (ru, duration, start) in [(true, "1,005 с", ":00,123"), (false, "1.005 s", ":00.123")] {
+        let summary = syntra_core::transcript::TurnSummary { started_ms: 123, ended_ms: 1128, ..Default::default() };
+        let mut t = Test::new(vec![block(0, Body::Assistant { key: "test".into(), text: "Result".into(), complete: true, duration_ms: Some(1005), summary: Some(Arc::new(summary)) })]);
+        t.ru = ru;
+        t.view.interact.turn_details = Some(BlockId(0));
+        t.frame();
+        assert!(t.contains(duration) && t.contains(start));
+    }
+}
+
+#[test]
 fn compact_approval_actions_and_environment() {
     let mut req = pending();
     req.options.insert(1, ApprovalOption { id: "session".into(), kind: ApprovalChoice::AllowSession, detail: None });
@@ -1443,6 +1455,8 @@ fn compact_approval_actions_and_environment() {
         t.frame();
         let actions = t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::Reply(..))).map(|h| h.rect).collect::<Vec<_>>();
         assert_eq!(actions.len(), 3);
+        assert!(t.contains(if ru { "Разрешить один раз" } else { "Allow once" }));
+        assert!(actions.iter().all(|r| r.x >= 0. && r.right() <= t.area.w));
         assert!(actions.windows(2).all(|w| w[0].x == w[1].x && w[0].w == w[1].w && w[0].bottom() < w[1].y));
         assert!(t.contains("WSL · demo@Ubuntu") && t.contains("/work/syntra"));
     }

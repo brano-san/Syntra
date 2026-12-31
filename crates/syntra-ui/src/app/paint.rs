@@ -2,6 +2,8 @@ use super::*;
 mod side_panel;
 mod pane_tools;
 use std::fmt::Write;
+#[cfg(test)]
+mod tests;
 use std::hash::{Hash, Hasher, DefaultHasher};
 struct Identity<'a>(&'a mut DefaultHasher);
 impl Write for Identity<'_> {
@@ -27,7 +29,7 @@ pub(super) fn dialog_button<B: TextBackend>(ui: &mut Ui<'_, B>, area: Rect, labe
     let (fill, ink, border) = match tone {
         ButtonTone::Primary => (if hover { navigation::mix(p.accent, p.on_accent, 0.12) } else { p.accent }, p.on_accent, p.accent),
         ButtonTone::Secondary => (if hover { p.pressed } else { p.raised }, p.text, p.outline),
-        ButtonTone::Warning(color) => (color.alpha(if hover { 58 } else { 32 }), color, color.alpha(125)),
+        ButtonTone::Warning(color) => (color.alpha(if hover { 58 } else { 32 }), tinted_text(p, color), color.alpha(125)),
         ButtonTone::Busy => (p.input, p.secondary, p.border),
     };
     ui.gfx.dl.round_rect(area, fill, 7. * k);
@@ -74,7 +76,10 @@ impl Surface {
             None => clip,
         };
         self.clip = clip;
-        self.hits.set_clip(clip)
+        self.hits.set_clip(match self.hit_clip {
+            Some(pane) => Some(clip.map_or(pane, |c| overlap(c, pane))),
+            None => clip,
+        })
     }
     pub(super) fn group(&mut self, role: Role, name: &str, r: Rect, region: Region, key: u64) {
         let parent = if role == Role::TabList { self.parent } else { 1 };
@@ -285,6 +290,7 @@ impl App {
         };
         self.follow_link(&mut ui);
         let mut ime = None;
+        let mut entering_clip = None;
         if self.reset_scroll_cursor {
             ui.animate();
         }
@@ -460,15 +466,18 @@ impl App {
             for i in 0..self.solved.panes.len() {
                 let (id, area) = self.solved.panes[i];
                 let visible = rect(area);
-                if visible.w < 1. || visible.h < 1. {
+                let entering = self.layout.focused() == id && self.splits.entering(i);
+                if !entering && (visible.w < 1. || visible.h < 1.) {
                     continue;
                 }
                 let (target, opacity) = self.splits.pane(i);
-                let r = Rect { w: visible.w.max(target.w.min(min.w)), h: visible.h.max(target.h.min(min.h)), ..visible };
+                let r = if entering { rect(target) } else { Rect { w: visible.w.max(target.w.min(min.w)), h: visible.h.max(target.h.min(min.h)), ..visible } };
                 let pane_pointer = ui.pointer;
                 ui.pointer = pane_pointer.filter(|&(x, y)| visible.contains(x, y));
-                self.surface.pane_clip = (r != visible).then_some(visible);
+                self.surface.pane_clip = (!entering && r != visible).then_some(visible);
+                self.surface.hit_clip = entering.then_some(visible);
                 self.surface.clip(Some(r));
+                let first_node = self.surface.tree.nodes.len();
                 self.surface.group(Role::Pane, l.t(L::Pane), r, Region::Tabs, id.0);
                 self.surface.put(r, Action::Focus(id), Role::Pane, l.t(L::Pane));
                 let session = self.layout.pane(id).ok().and_then(|p| p.active).and_then(|t| self.session(t));
@@ -503,6 +512,9 @@ impl App {
                     }
                     self.draw_side(&mut ui, s, &mut ime);
                 }
+                if entering {
+                    entering_clip = Some((first_node..self.surface.tree.nodes.len(), visible));
+                }
                 ui.gfx.dl.confine(first, visible);
                 self.splits.record(i, first..ui.gfx.dl.instances.len());
                 if opacity < 1. {
@@ -510,6 +522,7 @@ impl App {
                 }
                 ui.pointer = pane_pointer;
                 self.surface.pane_clip = None;
+                self.surface.hit_clip = None;
                 self.surface.clip(None)
             }
             self.navigation.badges.retain(|_, badge| badge.last == ui.now);
@@ -565,7 +578,7 @@ impl App {
             ui.pointer = self.pointer;
             self.draw_gallery(&mut ui, info.maximized);
         } else {
-            self.focus_and_tip(&mut ui);
+            self.focus_and_tip(&mut ui, entering_clip);
             self.copy_notice(&mut ui);
         }
         self.finish_frame(ui, ime)
@@ -683,7 +696,7 @@ impl App {
             ui.wake_in(out - elapsed)
         }
     }
-    fn focus_and_tip<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
+    fn focus_and_tip<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, entering_clip: Option<(Range<usize>, Rect)>) {
         let k = ui.scale;
         let p = ui.palette;
         let desired = match self.holder() {
@@ -695,8 +708,12 @@ impl App {
         if let Some((id, a, _)) = self.surface.actions.iter().filter(|(_, a, _)| Some(a) == desired.as_ref()).max_by_key(|(id, _, _)| Some(*id) == self.focus_node) {
             self.surface.tree.focus = Some(*id);
             if self.focused.as_ref() == Some(a) && !matches!(a, Action::Field(_)) && (self.tabbed || !matches!(a, Action::Doc(_))) && self.popup.is_none() {
-                if let Some(n) = self.surface.tree.nodes.iter().find(|n| n.id == *id) {
-                    ui.gfx.dl.outline(n.bounds.inset(1., 1.), p.focus, 4. * k, 1.5 * k)
+                if let Some((index, n)) = self.surface.tree.nodes.iter().enumerate().find(|(_, n)| n.id == *id) {
+                    let first = ui.gfx.dl.instances.len();
+                    ui.gfx.dl.outline(n.bounds.inset(1., 1.), p.focus, 4. * k, 1.5 * k);
+                    if let Some((_, visible)) = entering_clip.filter(|(nodes, _)| nodes.contains(&index)) {
+                        ui.gfx.dl.confine(first, visible);
+                    }
                 }
             }
         }
@@ -894,7 +911,7 @@ impl App {
                 let color = mark_color(ui, status);
                 let badge = self.navigation.badges.entry(t.id).or_insert_with(|| navigation::Badge::new(ui.now, status));
                 let color = badge.update(ui, status, color);
-                status_dot(ui, color, label.right() - 6. * k, label.y + label.h * 0.5);
+                tab_mark(ui, status, color, label.right() - 7. * k, label.y + label.h * 0.5);
                 label.w -= 16. * k;
                 ui.animate = motion;
             }
@@ -1174,13 +1191,27 @@ fn reserve_status<B: TextBackend>(ui: &mut Ui<'_, B>, title: &mut Rect, state: O
     }
 }
 
+pub(super) fn tinted_text(p: crate::theme::Palette, color: Color) -> Color {
+    if p.dark {
+        color
+    } else {
+        navigation::mix(color, p.text, 0.4)
+    }
+}
+
 fn prompt_label<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, label: L, text: &str) -> f32 {
     let k = ui.scale;
     let amber = ui.palette.amber;
-    let cy = r.y + r.h * 0.5;
-    let ring = Rect::new(r.x, cy - 7. * k, 14. * k, 14. * k);
-    ui.gfx.dl.ring(ring, amber, 1.35 * k);
-    let x = ring.x + 7. * k;
+    prompt_icon(ui, label, amber, r.x + 7. * k, r.y + r.h * 0.5);
+    if text.is_empty() {
+        return 14. * k;
+    }
+    18. * k + ui.label(Rect::new(r.x + 18. * k, r.y, (r.w - 18. * k).max(0.), r.h), text, Style::Caption, tinted_text(ui.palette, amber))
+}
+
+fn prompt_icon<B: TextBackend>(ui: &mut Ui<'_, B>, label: L, amber: Color, x: f32, cy: f32) {
+    let k = ui.scale;
+    ui.gfx.dl.ring(Rect::new(x - 7. * k, cy - 7. * k, 14. * k, 14. * k), amber, 1.35 * k);
     if label == L::NeedsReply {
         let points = [(-2., -2.), (-1.6, -3.), (-0.4, -3.6), (1., -3.5), (2., -2.6), (2., -1.3), (0., 0.4), (0., 1.3)].map(|(dx, dy)| (x + dx * k, cy + dy * k));
         ui.gfx.dl.polyline(&points, 1.35 * k, amber);
@@ -1188,10 +1219,19 @@ fn prompt_label<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, label: L, text: &st
         ui.gfx.dl.round_rect(Rect::new(x - 0.8 * k, cy - 4. * k, 1.6 * k, 5.4 * k), amber, 0.8 * k);
     }
     ui.gfx.dl.circle(Rect::new(x - k, cy + 2.4 * k, 2. * k, 2. * k), amber);
-    if text.is_empty() {
-        return ring.w;
+}
+
+fn tab_mark<B: TextBackend>(ui: &mut Ui<'_, B>, state: Option<L>, color: Color, x: f32, y: f32) {
+    let k = ui.scale;
+    match state {
+        Some(label @ (L::NeedsReply | L::NeedsPermission)) => prompt_icon(ui, label, color, x, y),
+        Some(L::ChatFailed) => {
+            let points = [(0., -6.), (6., 5.), (-6., 5.), (0., -6.)].map(|(dx, dy)| (x + dx * k, y + dy * k));
+            ui.gfx.dl.polyline(&points, 1.7 * k, color);
+        }
+        Some(L::Running) => ui.gfx.dl.ring(Rect::new(x - 5. * k, y - 5. * k, 10. * k, 10. * k), color, 2. * k),
+        _ => status_dot(ui, color, x, y),
     }
-    18. * k + ui.label(Rect::new(r.x + 18. * k, r.y, (r.w - 18. * k).max(0.), r.h), text, Style::Caption, amber)
 }
 
 fn mark_color<B: TextBackend>(ui: &mut Ui<'_, B>, state: Option<L>) -> Color {
