@@ -45,7 +45,9 @@ fn missing_claude_offers_local_installers_and_switches_to_ready_codex() {
     s.click(Role::MenuItem, "Check installation");
     s.wait("recheck complete with repair still available", |tree| tree.nodes.iter().any(|n| n.role == Role::MenuItem && n.name.contains("Check installation")) && tree.nodes.iter().any(|n| n.name.contains(repair)));
     s.key(Key::Escape, Mods::NONE);
+    s.wait("missing Claude after the recheck", |tree| has(tree, Role::Button, "CLI not found"));
     s.click(Role::Button, "CLI not found");
+    s.wait("ready Codex after the recheck", |tree| has(tree, Role::MenuItem, "Switch to Codex"));
     s.click(Role::MenuItem, "Switch to Codex");
     s.node(Role::Button, "Model · Codex");
     s.click(Role::Button, "Settings");
