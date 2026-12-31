@@ -1089,6 +1089,25 @@ fn inline_image_error(error: Error) -> Error {
     Error::Service(message.into())
 }
 
+#[cfg(windows)]
+fn same_windows_image(path: &str, resolved: &str) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+    let path = path.replace('/', "\\");
+    let resolved = resolved.replace('/', "\\");
+    if path.eq_ignore_ascii_case(&resolved) {
+        return true;
+    }
+    if !path.contains('~') || !Path::new(&path).is_absolute() || path.split('\\').any(|part| part == "..") {
+        return false;
+    }
+    let short: Vec<_> = path.encode_utf16().chain([0]).collect();
+    let mut expanded = vec![0u16; 32768];
+    // SAFETY: The input is NUL-terminated and the output slice is writable for its entire length.
+    let len = unsafe { GetLongPathNameW(PCWSTR(short.as_ptr()), Some(&mut expanded)) } as usize;
+    len > 0 && len < expanded.len() && String::from_utf16(&expanded[..len]).is_ok_and(|long| long.eq_ignore_ascii_case(&resolved))
+}
+
 enum ImageAccess {
     Allowed(TargetPath, String, u64),
     External(TargetPath),
@@ -1121,7 +1140,10 @@ fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limi
         return Err(Error::TooLarge);
     }
     if !within(target, &root, &info.path) {
-        let same_file = if cfg!(windows) && target.is_local() { path.replace('/', "\\").eq_ignore_ascii_case(&info.path.replace('/', "\\")) } else { path == info.path };
+        #[cfg(windows)]
+        let same_file = if target.is_local() { same_windows_image(path, &info.path) } else { path == info.path };
+        #[cfg(not(windows))]
+        let same_file = path == info.path;
         if !same_file || !syntra_ui::effect::image_path(path) {
             return Err(Error::Service(phrase!("This image path points outside the project. Use the full path to the image.", "Путь ведёт за пределы проекта. Укажите полный путь к изображению.").into()));
         }

@@ -95,7 +95,11 @@ fn cancelled_copy_reports_what_stays_on_disk_and_deletes_nothing() {
     drop(hosts);
     assert_eq!(std::fs::read_to_string(copy.join("own.txt")).unwrap(), "mine");
     assert!(copy.join(".git").is_file() && copy.join("1.txt").is_file());
-    std::fs::remove_dir_all(dir).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while let Err(error) = std::fs::remove_dir_all(&dir) {
+        assert!(error.raw_os_error() == Some(32) && Instant::now() < deadline, "{error}");
+        thread::sleep(POLL);
+    }
 }
 
 #[test]
