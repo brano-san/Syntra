@@ -9,8 +9,7 @@ mod discovery;
 #[cfg(windows)]
 mod registry;
 mod search;
-pub(crate) use discovery::inventory;
-pub(crate) use search::{agent_path, prepare, prepare_default};
+pub(crate) use search::{Installation, own_path, prepare, prepare_default};
 
 pub fn facts() -> TargetFacts {
     #[cfg(unix)]
@@ -20,13 +19,19 @@ pub fn facts() -> TargetFacts {
     TargetFacts { os: env::consts::OS.into(), registration: None, distro, user, uid, home, helper_version: env!("CARGO_PKG_VERSION").into() }
 }
 
-pub(crate) fn install_tools(launch: &Launch) -> InstallTools {
-    let Some((_, Some(path))) = launch.env.iter().rev().find(|(key, _)| key == "PATH") else { return InstallTools::default() };
-    let dirs: Vec<_> = env::split_paths(path).filter(|dir| dir.is_absolute()).collect();
+#[cfg(windows)]
+pub(crate) fn winget_installer() -> Option<PathBuf> {
+    let path = PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Microsoft/WindowsApps/winget.exe");
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
+pub(crate) fn install_tools(name: &str, path: Option<String>) -> InstallTools {
+    let Ok(Installation { launch, dirs, .. }) = Installation::new(name, path, false) else { return InstallTools::default() };
     #[cfg(windows)]
     {
+        let _ = launch;
         let has = |name: &str| dirs.iter().any(|dir| dir.join(name).is_file());
-        InstallTools { npm: has("npm.exe") || has("npm.cmd") && has("node.exe"), winget: has("winget.exe") }
+        InstallTools { npm: has("npm.exe") || has("npm.cmd") && has("node.exe"), winget: winget_installer().is_some() }
     }
     #[cfg(unix)]
     {
@@ -174,10 +179,6 @@ mod linux {
         let home = env::var("HOME").unwrap_or(home);
         let launch = Launch { program: Program::Path(shell.clone()), args: vec!["-lc".into(), r#"printf '\n%s\n' "$PATH""#.into()], env: Vec::new(), cwd: home };
         crate::process::capture(&shell, &launch, MAX_CHUNK, Duration::from_secs(2), &AtomicBool::new(false)).ok().filter(|(_, t)| !*t).and_then(|(b, _)| String::from_utf8(b).ok()).and_then(|s| s.lines().next_back().filter(|s| !s.is_empty()).map(str::to_owned))
-    }
-
-    pub(super) fn home() -> PathBuf {
-        env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| account().2.into())
     }
 
     pub(super) fn nvm_bin(home: &Path, name: &str) -> Option<PathBuf> {

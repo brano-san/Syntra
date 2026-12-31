@@ -422,6 +422,7 @@ impl Engine {
             }
             p.adapter.retry_interrupt(id, turn);
         }
+        let replaces = continuation::replaces_wait(&command);
         p.adapter.command(self.ms, id, command, &mut out);
         if !out.events.iter().any(|r| r.session == id && matches!(r.event, AgentEvent::CommandRejected { .. } | AgentEvent::ApprovalReplyFailed { .. })) {
             if let Some((id, answers)) = reply {
@@ -430,20 +431,31 @@ impl Engine {
             }
             if let Some(turn) = interrupt {
                 s.state.interrupting(&turn);
+                s.stopped_turn = Some((connection, turn.clone()));
                 s.stop = Some(lifecycle::Stop::new(self.now, connection, turn));
                 self.pause_queue(id, QueuePause::Stop);
+            }
+            if replaces {
+                self.replace_wait(id);
             }
         }
         self.route(connection, out);
     }
 
-    pub(super) fn stop_requested_turn(&mut self, id: SessionId) {
-        let Some(s) = self.sessions.get_mut(&id) else { return };
-        let Some((connection, _)) = s.stop_message.clone().filter(|(connection, message)| s.connection() == Some(*connection) && s.answering(message)) else { return };
-        s.stop_message = None;
-        let Some(turn) = s.state.status().turn.as_ref().filter(|t| !t.interrupting).map(|t| t.id.clone()) else { return };
-        syntra_gfx::diagnostics::event("stop.after_delivery", connection.0);
-        self.command(CommandEnvelope { session: id, connection, command: AgentCommand::Interrupt { turn } });
+    fn claim_stop(&mut self, id: SessionId, connection: ConnectionId) -> Option<NativeId> {
+        let s = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(connection))?;
+        let turn = s.state.status().turn.as_ref()?;
+        let TurnOrigin::User { message } = &turn.origin else { return None };
+        let index = s.stops.iter().position(|(source, known)| *source == connection && known == message)?;
+        let turn = Some(turn).filter(|t| !t.interrupting).map(|t| t.id.clone());
+        s.stops.remove(index);
+        let turn = turn?;
+        s.state.interrupting(&turn);
+        s.stopped_turn = Some((connection, turn.clone()));
+        s.stop = Some(lifecycle::Stop::new(self.now, connection, turn.clone()));
+        self.pause_queue(id, QueuePause::Stop);
+        self.replace_wait(id);
+        Some(turn)
     }
 
     pub(super) fn call(&mut self, conn: ConnectionId, f: impl FnOnce(&mut dyn Adapter, &mut Outbox)) {
@@ -560,9 +572,7 @@ impl Engine {
             if matches!(routed.event, AgentEvent::TurnEnded { .. } | AgentEvent::MessageAccepted { .. }) {
                 attached.push(id);
             }
-            if matches!(routed.event, AgentEvent::TurnStarted { .. } | AgentEvent::UserTurnConfirmed { .. }) && self.sessions.get(&id).is_some_and(|s| s.stop_message.is_some()) {
-                stopping.push(id);
-            }
+            let names_turn = routed.scope == Scope::Foreground && matches!(routed.event, AgentEvent::TurnStarted { .. } | AgentEvent::UserTurnConfirmed { .. });
             let interrupted = if routed.scope == Scope::Foreground {
                 if let AgentEvent::UsageLimit(limit) = routed.event {
                     self.limit_signal(id, conn, limit);
@@ -576,6 +586,9 @@ impl Engine {
                 None
             };
             self.apply(id, routed.scope, routed.event);
+            if names_turn {
+                stopping.extend(self.claim_stop(id, conn).map(|turn| (id, turn)));
+            }
             if let Some(wait) = interrupted {
                 self.interrupted(wait);
             }
@@ -660,8 +673,12 @@ impl Engine {
             self.decision(session, id, step);
         }
         self.pump(conn);
-        for id in stopping {
-            self.stop_requested_turn(id);
+        for (id, turn) in stopping {
+            if self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.during(&turn)) {
+                syntra_gfx::diagnostics::event("stop.after_delivery", conn.0);
+                let now = self.ms;
+                self.call(conn, |a, out| a.command(now, id, AgentCommand::Interrupt { turn }, out));
+            }
         }
         for id in attached {
             self.dispatch(id);
@@ -739,7 +756,7 @@ impl Engine {
             self.emit(Update::Setup { login: scope.login, target: scope.target.clone(), provider: scope.provider, setup });
         }
         if scope.provider == ProviderKind::Claude {
-            self.refresh_scope(scope);
+            self.refresh_process(conn, scope);
         }
     }
 

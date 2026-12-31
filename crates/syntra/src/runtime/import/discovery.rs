@@ -8,7 +8,7 @@ struct Cached {
     format: Format,
     size: u64,
     modified_ms: i64,
-    deferred_title: bool,
+    skipped: bool,
     row: Result<Arc<Preview>>,
     bytes: usize,
     seen: bool,
@@ -56,16 +56,16 @@ impl Roots {
         let modified_ms = stat.modified_ms;
         let in_project = |cwd: &str| workspaces.is_none_or(|projects| projects.iter().any(|w| w.root.target == file.target && path_eq(&file.target, &w.root.path, cwd)));
         if let Some(entry) = cache.as_deref_mut().and_then(|c| c.entries.get_mut(&file)) {
-            let need_title = entry.deferred_title && entry.row.as_ref().is_ok_and(|row| in_project(&row.source.directory));
-            if !need_title && entry.profile == self.profile && entry.format == self.format && entry.size == size && entry.modified_ms == modified_ms {
+            let reread = entry.skipped && entry.row.as_ref().is_ok_and(|row| in_project(&row.source.directory));
+            if !reread && entry.profile == self.profile && entry.format == self.format && entry.size == size && entry.modified_ms == modified_ms {
                 entry.seen = true;
                 return entry.row.clone();
             }
         }
         let mode = workspaces.map_or(ReadMode::Preview, ReadMode::Discovery);
-        let mut deferred_title = false;
+        let mut skipped = false;
         let row = self.parse_file(port, cancel, relative, stat, mode).and_then(|parsed| {
-            deferred_title = !parsed.complete && !parsed.parser.has_title() && parsed.parser.preview_directory().is_some_and(|cwd| !in_project(cwd));
+            skipped = !parsed.complete && parsed.parser.preview_directory().is_some_and(|cwd| !in_project(cwd));
             let mut row = parsed.parser.finish_preview(parsed.complete).map_err(parse_error)?;
             row.lineage.legacy_profiles = self.legacy.clone();
             Ok(Arc::new(row))
@@ -73,7 +73,7 @@ impl Roots {
         if let Some(cache) = cache.filter(|_| matches!(row, Ok(_) | Err(Error::InvalidData | Error::TooLarge))) {
             let bytes = row.as_ref().map_or(file.path.len() + 512, |r| weight(r));
             let key = row.as_ref().map_or(file, |r| r.file.clone());
-            cache.insert(key, Cached { profile: self.profile, format: self.format, size, modified_ms, deferred_title, row: row.clone(), bytes, seen: true });
+            cache.insert(key, Cached { profile: self.profile, format: self.format, size, modified_ms, skipped, row: row.clone(), bytes, seen: true });
         }
         row
     }

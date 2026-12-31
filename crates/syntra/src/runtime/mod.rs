@@ -256,7 +256,8 @@ struct Session {
     resuming: Option<Submission>,
     replacing: bool,
     waiting: Option<NativeId>,
-    stop_message: Option<(ConnectionId, NativeId)>,
+    stops: VecDeque<(ConnectionId, NativeId)>,
+    stopped_turn: Option<(ConnectionId, NativeId)>,
     unconfirmed: Option<queue::Unconfirmed>,
     permitted: Option<NativeId>,
     continuation_key: Option<NativeId>,
@@ -293,7 +294,8 @@ impl Session {
             resuming: None,
             replacing: false,
             waiting: None,
-            stop_message: None,
+            stops: VecDeque::new(),
+            stopped_turn: None,
             unconfirmed: None,
             permitted: None,
             continuation_key: None,
@@ -316,6 +318,30 @@ impl Session {
     }
     fn answering(&self, message: &NativeId) -> bool {
         self.state.status().turn.as_ref().is_some_and(|t| matches!(&t.origin, TurnOrigin::User { message: key } if key == message))
+    }
+
+    fn remember_stop(&mut self, connection: ConnectionId, message: NativeId) {
+        self.stops.retain(|(source, known)| *source == connection && *known != message);
+        if self.stops.len() == syntra_core::transcript::LATE_PROMPT_LIMIT {
+            self.stops.pop_front();
+        }
+        self.stops.push_back((connection, message));
+    }
+
+    fn stops_message(&self, connection: ConnectionId, message: &NativeId) -> bool {
+        self.stops.iter().any(|(source, known)| *source == connection && known == message)
+    }
+
+    fn stops_turn(&self, connection: ConnectionId, origin: &TurnOrigin) -> bool {
+        match (origin, &self.waiting) {
+            (TurnOrigin::User { message }, _) | (TurnOrigin::Unknown, Some(message)) => self.stops_message(connection, message),
+            (TurnOrigin::Unknown, None) => self.stops.iter().any(|(source, _)| *source == connection),
+            (TurnOrigin::Worker { .. }, _) => false,
+        }
+    }
+
+    fn was_stopped(&self, connection: ConnectionId, turn: &NativeId) -> bool {
+        self.stopped_turn.as_ref().is_some_and(|(source, stopped)| *source == connection && stopped == turn) || self.state.status().turn.as_ref().is_some_and(|t| t.id == *turn && (t.interrupting || self.stops_turn(connection, &t.origin)))
     }
 
     fn during(&self, turn: &NativeId) -> bool {
@@ -724,19 +750,23 @@ impl Engine {
             Effect::CancelNpmDownload(request) => self.pool.cancel_download(request),
             Effect::StopDeliveryWait { session, connection, message } => {
                 let Some(s) = self.sessions.get_mut(&session) else { return };
-                let undelivered = s.waiting.as_ref() == Some(&message) && s.state.transcript().is_sent_prompt(&message);
-                if s.connection() != Some(connection) || s.meta.provider != ProviderKind::Claude || !undelivered && !s.answering(&message) {
+                if s.connection() != Some(connection) || s.meta.provider != ProviderKind::Claude {
                     return;
                 }
-                s.stop_message = Some((connection, message.clone()));
-                if s.state.status().turn.is_some() {
-                    self.stop_requested_turn(session);
+                if s.answering(&message) {
+                    let Some(turn) = s.state.status().turn.as_ref().filter(|t| !t.interrupting).map(|t| t.id.clone()) else { return };
+                    self.command(CommandEnvelope { session, connection, command: AgentCommand::Interrupt { turn } });
                     return;
                 }
-                if self.processes.get(&connection).is_none_or(|p| p.adapter.response_deadline().is_none()) {
+                if s.waiting.as_ref() != Some(&message) || !s.state.transcript().is_sent_prompt(&message) {
                     return;
                 }
+                s.remember_stop(connection, message.clone());
+                let running = s.state.status().turn.is_some();
                 self.pause_queue(session, QueuePause::Stop);
+                if running {
+                    return;
+                }
                 for _ in 0..5 {
                     if self.sessions.get(&session).is_none_or(|s| s.connection() != Some(connection) || s.waiting.as_ref() != Some(&message)) {
                         return;

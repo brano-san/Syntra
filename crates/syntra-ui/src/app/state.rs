@@ -569,6 +569,7 @@ impl App {
             Update::ApprovalNotSent { session, id } => {
                 if let Some(c) = self.chat_for_update(session) {
                     c.questions.not_sent(id);
+                    c.streams.values_mut().for_each(|s| s.view.approval_not_sent(id));
                     if c.status.connection == Some(id.connection) {
                         c.answered.remove(&id);
                         if let Some(p) = c.status.approvals.iter_mut().find(|p| p.request.id == id) {

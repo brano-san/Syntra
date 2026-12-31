@@ -19,7 +19,7 @@ pub(crate) struct Probe {
 }
 
 enum Task {
-    Mark,
+    Mark { stopped_ms: i64 },
     Look { token: NativeId, mark: Option<SessionMark>, project: TargetPath, stopped_ms: i64 },
 }
 
@@ -51,7 +51,7 @@ struct Tail {
 
 impl Probe {
     pub(crate) fn mark(wait: &Interruption, home: &str, started: Instant) -> Self {
-        Self::new(wait, home, started, Task::Mark)
+        Self::new(wait, home, started, Task::Mark { stopped_ms: wait.interrupted_ms })
     }
 
     pub(crate) fn look(wait: &Interruption, home: &str, token: NativeId, started: Instant) -> Self {
@@ -65,19 +65,19 @@ impl Probe {
 
     pub(crate) fn token(&self) -> Option<&NativeId> {
         match &self.task {
-            Task::Mark => None,
+            Task::Mark { .. } => None,
             Task::Look { token, .. } => Some(token),
         }
     }
 
     pub(crate) fn run(&self, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Finding> {
         let found = Roots::for_login(self.home.clone(), &self.scope, port, cancel).and_then(|roots| match &self.task {
-            Task::Mark => roots.mark(port, cancel, &self.external, self.started).map(Finding::Marked),
+            Task::Mark { stopped_ms } => roots.mark(port, cancel, &self.external, self.started, *stopped_ms).map(Finding::Marked),
             Task::Look { mark, project, stopped_ms, .. } => roots.for_project(Some(project)).look(port, cancel, &self.external, mark.as_ref(), *stopped_ms, &self.generation).map(Finding::Looked),
         });
         match (found, &self.task) {
             (Err(Error::Cancelled), _) => Err(Error::Cancelled),
-            (Err(_), Task::Mark) => Ok(Finding::Unmarked),
+            (Err(_), Task::Mark { .. }) => Ok(Finding::Unmarked),
             (Err(_), Task::Look { .. }) => Ok(Finding::Looked(Look::default())),
             (found, _) => found,
         }
@@ -167,7 +167,7 @@ impl Roots {
         Ok((found, complete))
     }
 
-    pub(super) fn mark(&self, port: &dyn WorkPort, cancel: &Cancellation, session: &NativeId, started: Instant) -> Result<SessionMark> {
+    pub(super) fn mark(&self, port: &dyn WorkPort, cancel: &Cancellation, session: &NativeId, started: Instant, stopped_ms: i64) -> Result<SessionMark> {
         let (mut files, complete) = self.session_files(port, cancel, session)?;
         let relative = files.pop().filter(|_| complete && files.is_empty()).ok_or(Error::InvalidData)?;
         let mut first = None;
@@ -194,12 +194,28 @@ impl Roots {
             if first < start {
                 return Err(Error::InvalidData);
             }
-            let late = &recent[(first.min(size) - start) as usize..];
-            for line in late.split_inclusive(|byte| *byte == b'\n').filter(|line| !line.trim_ascii().is_empty()) {
+            let known = (first.min(size) - start) as usize;
+            let mut cut = start > 0;
+            let mut begin = 0;
+            let mut at = None;
+            for line in recent.split_inclusive(|byte| *byte == b'\n') {
+                let late = begin >= known;
+                let partial = start > 0 && begin == 0 && !late;
+                begin += line.len();
+                if partial || line.trim_ascii().is_empty() {
+                    continue;
+                }
                 let entry = self.format.entry(line).map_err(parse_error)?;
-                if matches!(entry.kind, EntryKind::Prompt | EntryKind::Command | EntryKind::Started) {
+                at = entry.at_ms.or(at);
+                let after = at.is_some_and(|at| at > stopped_ms);
+                let missed = cut && after;
+                cut &= at.is_none();
+                if missed || (late || after) && matches!(entry.kind, EntryKind::Prompt | EntryKind::Command | EntryKind::Started) {
                     return Err(Error::InvalidData);
                 }
+            }
+            if cut {
+                return Err(Error::InvalidData);
             }
             return Ok(SessionMark { relative, size, tail: current.1 });
         }
@@ -266,7 +282,7 @@ impl Roots {
                     }
                 }
             }
-            if overflow {
+            if overflow || cut && at.is_none() {
                 activity.prompts += 1;
                 activity.steps += 1;
                 look.records.clear();

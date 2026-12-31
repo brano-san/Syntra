@@ -683,3 +683,65 @@ fn claude_review_stack_and_warning_lines_do_not_mask_explicit_network_errors() {
         assert!(out.events.iter().any(|r| matches!(&r.event, AgentEvent::Disconnected { detail, .. } if detail.contains(hint) && !detail.contains(tail))), "{tail}");
     }
 }
+
+fn expired_prompt(a: &mut ClaudeAdapter, key: &str) -> Value {
+    let uuid = written_prompt(a, key);
+    let mut expired = Outbox::default();
+    a.expire_response(a.response_deadline().unwrap(), &mut expired);
+    assert!(matches!(&expired.events[..], [event] if matches!(&event.event, AgentEvent::MessageUnconfirmed { key: unconfirmed } if unconfirmed.as_str() == key)));
+    uuid
+}
+
+fn confirmed(out: &Outbox) -> Vec<(&str, &str)> {
+    out.events.iter().filter_map(|r| if let AgentEvent::UserTurnConfirmed { turn, message } = &r.event { Some((turn.as_str(), message.as_str())) } else { None }).collect()
+}
+
+fn ended(out: &Outbox) -> Vec<&str> {
+    out.events.iter().filter_map(|r| if let AgentEvent::TurnEnded { turn, .. } = &r.event { Some(turn.as_str()) } else { None }).collect()
+}
+
+#[test]
+fn a_turn_answering_an_earlier_prompt_keeps_its_owner_while_another_prompt_waits() {
+    for opened in [false, true] {
+        for source in ["assistant", "stream_event", "result"] {
+            for replay in ["during", "after", "never"] {
+                let label = format!("opened={opened} source={source} replay={replay}");
+                let mut a = initialized();
+                let first = expired_prompt(&mut a, "first");
+                let second = written_prompt(&mut a, "second");
+                let echo = json!({"type":"user","uuid":second,"isReplay":true,"session_id":a.external.as_str(),"message":{"role":"user"}});
+                if opened {
+                    input(&mut a, json!({"type":"system","subtype":"init"}));
+                }
+                if source != "result" {
+                    let answer = match source {
+                        "assistant" => json!({"type":"assistant","message":{"id":"one","content":[{"type":"text","text":"First"}]},"user_message_uuid":first}),
+                        _ => json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"one"}},"user_message_uuid":first}),
+                    };
+                    let out = input(&mut a, answer);
+                    assert_eq!(accepted(&out), ["first"], "{label}");
+                    assert_eq!(confirmed(&out), [("t1", "first")], "{label}");
+                }
+                if replay == "during" && source != "result" {
+                    let out = input(&mut a, echo.clone());
+                    assert_eq!(accepted(&out), ["second"], "{label}");
+                    assert!(confirmed(&out).is_empty(), "{label}");
+                }
+                let out = input(&mut a, json!({"type":"result","subtype":"success","result_index":0,"user_message_uuid":first}));
+                if source == "result" {
+                    assert_eq!(confirmed(&out), [("t1", "first")], "{label}");
+                }
+                assert_eq!(ended(&out), ["t1"], "{label}");
+                assert!(!out.events.iter().any(|r| matches!(r.event, AgentEvent::BackgroundTurn { .. })), "{label}");
+                if replay == "after" {
+                    assert_eq!(accepted(&input(&mut a, echo)), ["second"], "{label}");
+                }
+                input(&mut a, json!({"type":"system","subtype":"init"}));
+                let out = input(&mut a, json!({"type":"assistant","message":{"id":"two","content":[{"type":"text","text":"Second"}]},"user_message_uuid":second}));
+                assert_eq!(confirmed(&out), [("t2", "second")], "{label}");
+                assert_eq!(ended(&input(&mut a, json!({"type":"result","subtype":"success","result_index":1,"user_message_uuid":second}))), ["t2"], "{label}");
+                assert!(a.is_idle(), "{label}");
+            }
+        }
+    }
+}

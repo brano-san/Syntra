@@ -398,7 +398,7 @@ impl Engine {
                 (QueueOrigin::Paused(reason), _) => Gate::Paused(reason),
                 (QueueOrigin::Turn(conn, turn), Some(session)) if session.connection() == Some(conn) && session.during(&turn) => {
                     let status = session.state.status();
-                    if status.turn.as_ref().is_none_or(|t| t.interrupting) {
+                    if session.was_stopped(conn, &turn) {
                         Gate::Paused(QueuePause::Stop)
                     } else if status.link != Link::Ready || session.replacing || session.failed || !session.bound || session.meta.history.issue.is_some() {
                         Gate::Paused(QueuePause::Connection)

@@ -41,10 +41,6 @@ pub(super) struct Probe<'a> {
 }
 
 fn responds(probe: &Probe) -> bool {
-    #[cfg(windows)]
-    if !console(Path::new(probe.executable)) {
-        return false;
-    }
     let Some(provider) = probe.provider else { return true };
     let launch = Launch { program: Program::Path(probe.executable.into()), args: vec!["--version".into()], cwd: probe.home.to_string_lossy().into_owned(), env: vec![("PATH".into(), Some(probe.path.into())), ("DISABLE_UPDATES".into(), Some("1".into()))] };
     crate::process::isolated(probe.executable, &launch, 1024, probe.timeout, &AtomicBool::new(false)).ok().and_then(|bytes| crate::requests::parse_version(provider, &bytes)).is_some()
@@ -196,12 +192,10 @@ impl Sources {
     }
 }
 
-pub(crate) fn inventory(name: &str) -> syntra_core::maintenance::Inventory {
-    let places = Places::current();
-    let sources = Sources::new(name, &agent_path(), &places, &places.home, true);
+pub(super) fn inventory(search: Search) -> syntra_core::maintenance::Inventory {
+    let Search { name, scope, dirs, sources, .. } = search;
     let mut locations = Vec::new();
-    let scope = Scope::new(places.home.canonicalize().unwrap_or_default(), &places.home, places.home.canonicalize().unwrap_or_default());
-    for path in sources.files.into_iter().chain(sources.dirs.into_iter().filter(|dir| scope.allows(dir)).map(|d| d.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }))).filter(|p| scope.safe_path(p)).take(MAX_DIRS) {
+    for path in sources.files.into_iter().chain(dirs.into_iter().map(|d| d.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }))).filter(|p| scope.safe_path(p)).take(MAX_DIRS) {
         let path = if cfg!(windows) && !path.is_file() && path.with_extension("cmd").is_file() { path.with_extension("cmd") } else { path };
         let found = path.is_file();
         let text = path.to_string_lossy();
@@ -218,17 +212,24 @@ pub(super) struct Scope {
     project: PathBuf,
     home: PathBuf,
     personal: Vec<PathBuf>,
+    bin: Option<PathBuf>,
 }
 
 impl Scope {
     pub fn new(project: PathBuf, profile: &Path, home: PathBuf) -> Self {
         let shared = project.ancestors().find(|p| p.join(".git").exists()).is_some_and(|root| home.starts_with(root));
         let personal = if shared { Vec::new() } else { [profile, &home].map(|p| p.join("node_modules/.bin")).into() };
-        Self { project, home, personal }
+        let bin = home.join("node_modules/.bin").canonicalize().ok().filter(|bin| !shared && local_modules(bin) && bin.parent().and_then(Path::parent) == Some(&home));
+        Self { project, home, personal, bin }
     }
 
     fn personal(&self, path: &Path) -> bool {
         self.personal.iter().any(|bin| path.starts_with(bin))
+    }
+
+    fn truly_personal(&self, path: &Path, real: &Path) -> bool {
+        let Some(bin) = self.bin.as_ref().filter(|_| self.personal(path)) else { return false };
+        real.starts_with(bin) || bin.parent().is_some_and(|modules| real.starts_with(modules)) && path.parent().and_then(|folder| folder.canonicalize().ok()).is_some_and(|folder| folder.starts_with(bin))
     }
 
     fn safe_path(&self, path: &Path) -> bool {
@@ -240,7 +241,7 @@ impl Scope {
     }
 
     pub fn allows(&self, path: &Path) -> bool {
-        self.safe_path(path) && path.canonicalize().is_ok_and(|p| self.personal(path) || !local_modules(&p) && (!p.starts_with(&self.project) || self.project == self.home && p != self.project && !p.starts_with(self.home.join("node_modules"))))
+        self.safe_path(path) && path.canonicalize().is_ok_and(|p| self.truly_personal(path, &p) || !local_modules(&p) && (!p.starts_with(&self.project) || self.project == self.home && p != self.project && !p.starts_with(self.home.join("node_modules"))))
     }
 
     fn allows_target(&self, launcher: &Path, target: &Path) -> bool {
@@ -319,7 +320,7 @@ pub(super) struct Search<'a> {
     name: &'a str,
     scope: Scope,
     cwd: &'a Path,
-    dirs: Vec<PathBuf>,
+    pub dirs: Vec<PathBuf>,
     sources: Sources,
     usable: fn(&Probe) -> bool,
     deadline: Instant,
@@ -352,6 +353,11 @@ impl<'a> Search<'a> {
         self.scope.allows(file)
     }
 
+    #[cfg(windows)]
+    fn desktop(&self, file: &Path) -> bool {
+        !self.sources.gui.is_empty() && file.canonicalize().is_ok_and(|p| self.sources.gui.contains(&p))
+    }
+
     pub fn candidate(&mut self, file: &Path, verify: bool, args: &mut Vec<String>) -> Result<String, HostError> {
         if !self.scope.allows(file) {
             return Err(incompatible());
@@ -371,6 +377,14 @@ impl<'a> Search<'a> {
             check(file, &self.dirs, self.cwd, 0)?
         };
         if !self.scope.allows_target(file, &exe) {
+            return Err(incompatible());
+        }
+        #[cfg(windows)]
+        if self.desktop(file) || self.desktop(&exe) {
+            return Err(self.missing());
+        }
+        #[cfg(windows)]
+        if !console(&exe) {
             return Err(incompatible());
         }
         let executable = exe.into_os_string().into_string().map_err(|_| incompatible())?;
@@ -411,7 +425,7 @@ impl<'a> Search<'a> {
                 continue;
             }
             #[cfg(windows)]
-            if !self.sources.gui.is_empty() && file.canonicalize().is_ok_and(|p| self.sources.gui.contains(&p)) {
+            if self.desktop(&file) {
                 continue;
             }
             match self.candidate(&file, true, args) {
@@ -447,4 +461,15 @@ pub(super) fn places(home: &Path) -> Places {
         system: false,
         usable: |_| true,
     }
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn program(subsystem: u8) -> Vec<u8> {
+    let mut image = vec![0; 64 + 94];
+    image[..2].copy_from_slice(b"MZ");
+    image[60] = 64;
+    image[64..68].copy_from_slice(b"PE\0\0");
+    image[64 + 24..64 + 26].copy_from_slice(&0x20bu16.to_le_bytes());
+    image[64 + 92] = subsystem;
+    image
 }

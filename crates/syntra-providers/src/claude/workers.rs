@@ -11,6 +11,7 @@ pub(super) struct Registry {
     current: HashMap<NativeId, String>,
     children: HashMap<NativeId, u32>,
     previous: VecDeque<(NativeId, String)>,
+    announced: VecDeque<String>,
     notified: HashMap<NativeId, u32>,
     foreground: HashSet<NativeId>,
     inline: HashSet<NativeId>,
@@ -27,6 +28,20 @@ impl Registry {
 
     pub fn prior_run(&self, run: &str) -> bool {
         self.previous.iter().any(|(_, id)| id == run) || self.current.iter().any(|(id, token)| token == run && !self.children.contains_key(id))
+    }
+
+    fn announce(&mut self, id: &NativeId) {
+        let Some(run) = self.current.get(id).filter(|run| !self.announced.contains(run)) else { return };
+        if self.announced.len() == LIMIT {
+            self.announced.pop_front();
+        }
+        self.announced.push_back(run.clone());
+    }
+
+    pub fn take_announced(&mut self, run: &str) -> bool {
+        let count = self.announced.len();
+        self.announced.retain(|known| known != run);
+        self.announced.len() != count
     }
 
     fn track_child(&mut self, w: &Worker) {
@@ -375,6 +390,7 @@ impl ClaudeAdapter {
                     self.parent.notify(self.workers.run_id(&id));
                 }
             } else {
+                self.workers.announce(&id);
                 self.notification = Some(id)
             }
         }

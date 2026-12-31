@@ -626,6 +626,8 @@ impl Engine {
             Arc::make_mut(&mut slot.meta.history).claude_unwritten = false;
         }
         slot.stop = None;
+        slot.stops.clear();
+        slot.stopped_turn = None;
         slot.refresh_context = false;
         slot.replacing = false;
         slot.wakeup_due = None;
@@ -759,7 +761,7 @@ impl Engine {
             self.attach(conn, id);
         }
         if scope.provider == ProviderKind::Codex {
-            self.refresh_scope(scope);
+            self.refresh_process(conn, scope);
         }
     }
 

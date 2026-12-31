@@ -42,6 +42,7 @@ struct Card {
     scroll: f32,
     focus: Option<usize>,
     failed: bool,
+    closure_shown: bool,
 }
 
 impl Card {
@@ -61,7 +62,7 @@ impl Card {
                 Input { editor: Editor::from_draft(Draft { text, cursor: value.cursor, ..Default::default() }), choice, choices }
             })
             .collect();
-        Self { data, request, fields, sending: None, uncertain_message: None, scroll: 0., focus: None, failed: false }
+        Self { data, request, fields, sending: None, uncertain_message: None, scroll: 0., focus: None, failed: false, closure_shown: false }
     }
 
     fn snapshot(&self) -> QuestionGroup {
@@ -76,6 +77,10 @@ impl Card {
             })
             .collect();
         data
+    }
+
+    fn occupied(&self, request: Option<ApprovalId>) -> bool {
+        self.data.form && self.request.zip(request).is_some_and(|(old, new)| old != new && old.connection == new.connection)
     }
 
     fn live(&self, status: &SessionStatus) -> Option<ApprovalId> {
@@ -173,6 +178,10 @@ fn identity(key: &NativeId, structured: bool, items: &[Question]) -> NativeId {
     format!("q-{:016x}", hash.finish()).into()
 }
 
+fn simultaneous(key: &NativeId, id: ApprovalId) -> NativeId {
+    format!("{}-{}-{}", key.as_str(), id.connection.0, id.serial).into()
+}
+
 impl Panel {
     pub(super) fn restore(saved: Option<&QuestionStack>) -> Self {
         let Some(saved) = saved else { return Self::default() };
@@ -235,6 +244,10 @@ impl Panel {
         })
     }
 
+    fn unnoticed_closure(&self, status: &SessionStatus) -> Option<usize> {
+        self.pages().position(|(i, _)| i != self.current && self.cards[i].data.structured && !self.cards[i].closure_shown && self.cards[i].live(status).is_none())
+    }
+
     fn remove(&mut self, index: usize) {
         let key = self.cards.remove(index).data.key;
         if self.closed.len() >= 128 {
@@ -250,7 +263,11 @@ impl Panel {
     pub(super) fn receive(&mut self, event: &QuestionChange) {
         match event {
             QuestionChange::Asked { block, key, request, items, form } => {
-                let key = identity(key, request.is_some(), items);
+                let mut key = identity(key, request.is_some(), items);
+                let shared = self.cards.iter().any(|c| c.data.key == key && c.occupied(*request));
+                if let Some(id) = request.filter(|id| shared || self.cards.iter().any(|c| c.request == Some(*id) && c.data.key == simultaneous(&key, *id))) {
+                    key = simultaneous(&key, id);
+                }
                 if self.closed.contains(&key) || items.is_empty() || items.iter().any(|q| q.secret) {
                     return;
                 }
@@ -258,6 +275,7 @@ impl Panel {
                     let same = card.data.items.len() == items.len() && card.data.items.iter().zip(items.iter()).all(|(old, new)| old == &Question { optional: old.optional, ..new.clone() });
                     if same && card.data.structured == request.is_some() && card.sending.is_none() {
                         card.request = *request;
+                        card.closure_shown = false;
                         card.data.block = *block;
                         card.data.items = items.clone();
                         self.dirty = true;
@@ -427,6 +445,15 @@ impl App {
             }
             return;
         }
+        if let Some(closed) = panel.unnoticed_closure(&chat.status) {
+            if panel.navigate(closed) {
+                let card = &mut panel.cards[panel.current];
+                card.closure_shown = true;
+                self.focused = Some(Action::Question(id, card.data.block, Op::Next(closed)));
+                self.focus = Region::Composer;
+            }
+            return;
+        }
         let mut pairs = Vec::new();
         let mut commands = Vec::new();
         let mut follow = Vec::new();
@@ -447,12 +474,12 @@ impl App {
         if !pairs.is_empty() {
             let reply = Arc::new(QuestionReply { session: id, pairs, delivery: Delivery::Queued });
             let text = reply.follow_up();
-            if op == Op::Insert {
-                self.append_answer(id, text);
-                return;
-            }
             if side::sensitive(&text) {
                 self.error(self.lang().t(L::SideSensitive));
+                return;
+            }
+            if op == Op::Insert {
+                self.append_answer(id, text);
                 return;
             }
             let queue = op == Op::Queue || !commands.is_empty() || chat.live().is_some() && !chat.can_steer();
@@ -493,7 +520,8 @@ impl App {
                 return;
             }
             let token = identity(&key, true, items);
-            panel.closed.retain(|k| *k != token);
+            let own = simultaneous(&token, r);
+            panel.closed.retain(|k| *k != token && *k != own);
             panel.dismissed.retain(|b| *b != block);
             panel.receive(&QuestionChange::Asked { key, form: !p.request.conversational(), block, request: Some(r), items: items.clone().into() });
             if let Some(i) = panel.cards.iter().position(|card| card.request == Some(r)) {

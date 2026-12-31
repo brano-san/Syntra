@@ -96,6 +96,44 @@ fn found_chats_open_on_the_import_page_and_go_to_the_folder_they_were_found_in()
 }
 
 #[test]
+fn found_chats_of_a_folder_in_two_projects_wait_for_a_choice_and_the_last_group_stays_reachable() {
+    let mut app = scene(1);
+    let mut cx = Window::default();
+    app.setting(preferences::Setting::DiscoverHistory);
+    app.hosts.clear();
+    let mut twin = app.projects.iter().find(|p| !p.archived && p.workspaces.iter().any(|w| w.root.target.is_local())).unwrap().clone();
+    let shared = twin.workspaces.iter().find(|w| w.root.target.is_local()).unwrap().clone();
+    twin.id = ProjectId(9_001);
+    twin.workspaces = vec![Workspace { id: WorkspaceId(9_001), ..shared.clone() }];
+    app.projects.push(twin);
+    app.event(Event::Focus(false), &mut cx);
+    app.event(Event::Focus(true), &mut cx);
+    let request = app.take_effects().into_iter().find_map(|e| if let Effect::DiscoverHistory { request, .. } = e { Some(request) } else { None }).unwrap();
+    let other = app.projects.iter().filter(|p| !p.archived).flat_map(|p| &p.workspaces).find(|w| w.root.target.is_local() && w.root.path != shared.root.path).unwrap().clone();
+    let groups = [&shared, &other].map(|workspace| crate::effect::CliHistory { provider: ProviderKind::Codex, workspace: workspace.clone(), listing: import_listing_rows(&[&workspace.root.path]) });
+    let mut groups = groups;
+    Arc::make_mut(&mut groups[1].listing.rows[0]).source.session = "other".into();
+    app.update(Update::DiscoveredHistory { request, groups: groups.into() });
+    app.drain();
+    app.run(Action::OpenDiscovered, Rect::default(), &mut cx);
+    frame(&mut app, 1200.);
+    assert!(app.surface.tree.nodes.iter().any(|n| n.name.contains("Несколько совпадений")));
+    let switcher = |app: &App| app.surface.actions.iter().any(|(_, action, _)| *action == Action::Import(Pick::Menu(import::Menu::Discovered)));
+    assert!(switcher(&app));
+    let mut imported = app.chats.values().next().unwrap().meta.clone();
+    imported.provider = ProviderKind::Codex;
+    imported.root = shared.root.clone();
+    Arc::make_mut(&mut imported.history).source = Some(HistorySource { session: "key-0".into(), profile: 8, directory: shared.root.path.to_string(), agent: None });
+    app.discovered.remove(&imported);
+    frame(&mut app, 1200.);
+    assert!(switcher(&app));
+    app.choose_import(Pick::Discovered(0));
+    frame(&mut app, 1200.);
+    assert!(!switcher(&app));
+    assert!(!app.surface.tree.nodes.iter().any(|n| n.name.contains("Несколько совпадений")));
+}
+
+#[test]
 fn import_paging_selected_filter_cancel_and_late_results() {
     let mut a = scene(1);
     a.settings.claude = false;

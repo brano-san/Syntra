@@ -353,6 +353,13 @@ impl TranscriptView {
         self.flights.push(Flight::new(message, revision, source, queued));
     }
 
+    pub(crate) fn approval_not_sent(&mut self, id: ApprovalId) {
+        if let Some(block) = self.interact.questions.not_sent(id) {
+            self.scroll.invalidate(block);
+            self.idle = None;
+        }
+    }
+
     pub(crate) fn set_dismissed_questions(&mut self, dismissed: &[BlockId]) {
         if self.interact.dismissed_questions != dismissed {
             for id in self.interact.dismissed_questions.iter().chain(dismissed) {

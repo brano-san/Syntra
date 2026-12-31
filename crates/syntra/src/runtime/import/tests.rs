@@ -156,7 +156,7 @@ impl Fixture {
         }
     }
     fn mark(&self) -> Result<syntra_core::quota::SessionMark> {
-        self.roots.mark(&self.port, &Cancellation::default(), &SESSION.into(), Instant::now())
+        self.roots.mark(&self.port, &Cancellation::default(), &SESSION.into(), Instant::now(), STOP)
     }
     fn look(&self, mark: Option<&syntra_core::quota::SessionMark>) -> Look {
         self.roots.look(&self.port, &Cancellation::default(), &SESSION.into(), mark, STOP, &"wait".into()).unwrap()

@@ -507,13 +507,72 @@ fn missing_cli_reports_only_tools_on_the_filtered_path_without_running_them() {
     plan.program = Program::Named("claude".into());
     plan.env.push(("Path".into(), Some(temp.0.to_str().unwrap().into())));
     let (host, rx) = start(true);
-    for (name, npm, winget) in [("npm.cmd", false, false), ("node.exe", true, false), ("winget.exe", true, true)] {
+    let winget = std::env::var_os("LOCALAPPDATA").is_some_and(|local| PathBuf::from(local).join("Microsoft/WindowsApps/winget.exe").is_file());
+    for (name, npm) in [("npm.cmd", false), ("node.exe", true), ("winget.exe", true)] {
         fs::write(temp.0.join(name), []).unwrap();
         host.spawn(plan.clone());
         let HostEvent::SpawnFailed { error, .. } = rx.recv_timeout(WAIT).unwrap() else { panic!() };
         assert_eq!(error.kind, HostErrorKind::CliMissing(syntra_core::maintenance::InstallTools { npm, winget }));
     }
     shutdown(&host, &rx);
+}
+
+#[cfg(windows)]
+#[test]
+fn winget_is_detected_previewed_and_run_only_from_windows_apps() {
+    use syntra_core::event::ProviderKind::Codex;
+    use syntra_core::maintenance::{InstallError, InstallTools, Installer};
+    let temp = Temp::new("winget");
+    let decoy = temp.0.join("earlier");
+    let apps = temp.0.join("Microsoft/WindowsApps");
+    for dir in [&decoy, &apps] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(decoy.join("winget.exe"), []).unwrap();
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_syntra-hostd"))
+        .arg("serve")
+        .envs([("PATH", &decoy), ("USERPROFILE", &temp.0), ("LOCALAPPDATA", &temp.0), ("APPDATA", &temp.0)])
+        .env("SYNTRA_ISOLATED_DISCOVERY", "1")
+        .env_remove("SYNTRA_PATH_ONLY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut writer = helper.stdin.take().unwrap();
+    let mut reader = helper.stdout.take().unwrap();
+    frame::handshake_client(&mut reader, &mut writer).unwrap();
+    let mut recv = || frame::read_frame::<FromHost>(&mut reader, &mut Vec::new()).unwrap();
+    let mut send = |msg: ToHost| frame::write_frame(&mut writer, &msg, &mut Vec::new()).unwrap();
+    assert!(matches!(recv(), FromHost::Welcome { .. }));
+    let plan = Launch { program: Program::Named("codex".into()), cwd: temp.0.to_str().unwrap().into(), args: vec![], env: vec![] };
+    let mut inspect = |id| {
+        send(ToHost::Spawn { process: ProcessId(id), launch: plan.clone() });
+        let FromHost::SpawnFailed { error, .. } = recv() else { panic!() };
+        let HostErrorKind::CliMissing(InstallTools { winget, .. }) = error.kind else { panic!("{error:?}") };
+        send(ToHost::Request { id: RequestId(id.into()), request: Request::InspectInstall(Codex) });
+        let FromHost::Reply { result: Ok(Reply::Inventory(inventory)), .. } = recv() else { panic!() };
+        (winget, inventory.commands.into_iter().find(|(installer, _)| *installer == Installer::WinGet).map(|(_, preview)| preview))
+    };
+    assert_eq!(inspect(1), (false, None));
+    let trusted = apps.join("winget.exe");
+    fs::copy(child_path(), &trusted).unwrap();
+    let (detected, preview) = inspect(2);
+    let preview = preview.unwrap();
+    assert!(detected);
+    let path = preview.strip_prefix("& '").and_then(|text| text.split('\'').next()).unwrap();
+    assert_eq!(std::path::Path::new(path), trusted);
+    send(ToHost::Request { id: RequestId(3), request: Request::ReviewedInstall { provider: Codex, installer: Installer::WinGet, preview } });
+    let result = loop {
+        match recv() {
+            FromHost::Reply { result: Ok(Reply::InstallProgress(_)), .. } => {}
+            FromHost::Reply { result, .. } => break result.unwrap(),
+            _ => panic!("unexpected frame"),
+        }
+    };
+    assert!(matches!(result, Reply::InstallFailed(InstallError::Failed { code: Some(1), .. })), "{result:?}");
+    send(ToHost::Goodbye { grace_ms: 100 });
+    assert!(matches!(recv(), FromHost::Drained { .. }));
+    assert!(helper.wait().unwrap().success());
 }
 
 #[test]
