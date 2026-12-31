@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+mod questions;
 mod queue;
 mod prompt_navigation;
 mod submit_scroll;

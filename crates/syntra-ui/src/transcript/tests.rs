@@ -2407,6 +2407,26 @@ fn form_buttons_name_different_actions() {
 }
 
 #[test]
+fn a_reply_the_app_could_not_send_unlocks_the_form_before_the_next_frame() {
+    let mut t = form(vec![field("copies", false, false), field("pin", true, false)]);
+    type_into(&mut t, 0, "three");
+    type_into(&mut t, 1, "2468");
+    let reply = t.action(|a| matches!(a, Action::Reply(_, _, 0)));
+    t.event(Event::A11yInvoke(reply));
+    t.out.clear();
+    let id = t.status.approvals[0].request.id;
+    t.view.approval_not_sent(ApprovalId { serial: id.serial + 1, ..id });
+    t.frame();
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(..))));
+    t.view.approval_not_sent(id);
+    t.frame();
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(_, _, 0))));
+    type_into(&mut t, 1, "1357");
+    let answers = submitted(&mut t);
+    assert_eq!((&answers.0["copies"], &answers.0["pin"]), (&vec!["three".to_owned()], &vec!["1357".to_owned()]));
+}
+
+#[test]
 fn rejection_before_the_next_frame_unlocks_the_form() {
     let mut t = form(vec![field("copies", false, false)]);
     type_into(&mut t, 0, "three");

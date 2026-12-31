@@ -1,0 +1,95 @@
+use super::*;
+use crate::app::questions::Op;
+use syntra_core::session::{PendingApproval, QuestionChange};
+
+fn question(id: &str, text: &str) -> Question {
+    Question { id: id.into(), header: String::new(), text: text.into(), choices: Vec::new(), multiple: false, free_text: true, secret: false, optional: false }
+}
+
+fn ask(a: &mut App, id: SessionId, block: u32, items: Vec<Question>, live: bool) -> ApprovalId {
+    let c = a.chats.get_mut(&id).unwrap();
+    let request = ApprovalId { connection: c.status.connection.unwrap(), serial: 900 + block };
+    if live {
+        let option = |kind, id: &str| ApprovalOption { id: id.into(), kind, detail: None };
+        let request = ApprovalRequest { id: request, operation: None, blocking: true, reason: None, subject: ApprovalSubject::Questions(items.clone()), options: vec![option(ApprovalChoice::Answer, "codex-input"), option(ApprovalChoice::Deny, "decline")] };
+        c.status.approvals.push(PendingApproval { request, block: BlockId(block), worker: None, answered: false, failures: 0 });
+    }
+    c.questions.receive(&QuestionChange::Asked { block: BlockId(block), key: format!("key-{block}").into(), request: Some(request), items: items.into(), form: false });
+    request
+}
+
+fn quiet() -> (App, SessionId) {
+    let mut a = scene(1);
+    a.settings.reduce_motion = true;
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.status.turn = None;
+    c.status.approvals.clear();
+    c.questions = Default::default();
+    a.take_effects();
+    (a, id)
+}
+
+fn answer(a: &mut App, id: SessionId, block: u32, text: &str) {
+    let c = a.chats.get_mut(&id).unwrap();
+    c.questions.editor(BlockId(block), 0).unwrap().insert(text, false);
+    c.questions.edited(BlockId(block), 0);
+}
+
+#[test]
+fn an_answer_to_a_withdrawn_question_is_shown_before_it_becomes_a_message() {
+    let (mut a, id) = quiet();
+    let first = ask(&mut a, id, 1, vec![question("one", "First?")], true);
+    let second = ask(&mut a, id, 2, vec![question("two", "Second?")], true);
+    answer(&mut a, id, 1, "alpha");
+    a.question_action(id, BlockId(1), Op::Next(0));
+    answer(&mut a, id, 2, "beta");
+    let c = a.chats.get_mut(&id).unwrap();
+    c.status.approvals.retain(|p| p.request.id != first);
+    c.questions.receive(&QuestionChange::Failed(first));
+    a.question_action(id, BlockId(2), Op::Send(Some(second)));
+    assert!(a.take_effects().is_empty());
+    assert!(a.chats[&id].questions.input(BlockId(1), 0).is_some());
+    frame(&mut a, 1200.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Heading && n.name.starts_with("Запрос закрыт")));
+    a.question_action(id, BlockId(1), Op::Next(0));
+    a.question_action(id, BlockId(2), Op::Send(Some(second)));
+    let effects = a.take_effects();
+    let answered: Vec<_> = effects.iter().filter_map(|e| if let Effect::Agent(CommandEnvelope { command: AgentCommand::ResolveApproval { id, answers, .. }, .. }) = e { Some((*id, answers.0.clone())) } else { None }).collect();
+    assert_eq!(answered, [(second, [("two".to_owned(), vec!["beta".to_owned()])].into())]);
+    assert_eq!(effects.iter().filter(|e| matches!(e, Effect::Enqueue { .. } | Effect::Submit(_))).count(), 1);
+}
+
+#[test]
+fn a_secret_answer_never_reaches_the_composer_draft() {
+    let (mut a, id) = quiet();
+    ask(&mut a, id, 1, vec![question("one", "Which value?")], false);
+    answer(&mut a, id, 1, "password: correct-horse-battery");
+    let before = a.chats[&id].editor.draft.text.clone();
+    a.question_action(id, BlockId(1), Op::Insert);
+    assert_eq!(a.chats[&id].editor.draft.text, before);
+    let c = a.chats.get_mut(&id).unwrap();
+    c.questions.editor(BlockId(1), 0).unwrap().select_all();
+    answer(&mut a, id, 1, "blue");
+    a.question_action(id, BlockId(1), Op::Insert);
+    assert!(a.chats[&id].editor.draft.text.contains("blue"));
+}
+
+#[test]
+fn pinned_forms_name_their_fields_and_show_direction_controls() {
+    let (mut a, id) = quiet();
+    let mut items = vec![question("source", "Copy\u{202e} files"), question("destination", "Copy files")];
+    for item in &mut items {
+        item.header = item.id.clone();
+        item.choices = vec![QuestionChoice { label: "a\u{2066}b".into(), description: "c\u{202e}d".into() }];
+    }
+    let c = a.chats.get_mut(&id).unwrap();
+    c.questions.receive(&QuestionChange::Asked { block: BlockId(1), key: "form".into(), request: None, items: items.into(), form: true });
+    frame(&mut a, 1200.);
+    let nodes = &a.surface.tree.nodes;
+    assert!(nodes.iter().any(|n| n.role == Role::Text && n.name == "source\nCopy⟨U+202E⟩ files"));
+    assert!(nodes.iter().any(|n| n.role == Role::ToggleButton && n.name == "a⟨U+2066⟩b" && n.help.as_deref() == Some("c⟨U+202E⟩d")));
+    a.question_action(id, BlockId(1), Op::Next(0));
+    frame(&mut a, 1200.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "destination\nCopy files"));
+}

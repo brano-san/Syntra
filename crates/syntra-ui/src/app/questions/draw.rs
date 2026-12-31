@@ -22,6 +22,19 @@ fn lines<'a, B: TextBackend>(ui: &mut Ui<'_, B>, mut text: &'a str, w: f32) -> V
     result
 }
 
+fn displayed(items: &[Question], form: bool, russian: bool) -> Vec<Question> {
+    let show = |text: &str| crate::transcript::visible_controls(syntra_core::phrase::pick(text, russian).into_owned());
+    items
+        .iter()
+        .map(|q| {
+            let (header, text) = (show(&q.header), show(&q.text));
+            let named = form && !header.trim().is_empty() && header.trim() != text.trim();
+            let choices = q.choices.iter().map(|c| QuestionChoice { label: show(&c.label), description: show(&c.description) }).collect();
+            Question { text: if named { format!("{header}\n{text}") } else { text }, choices, header, ..q.clone() }
+        })
+        .collect()
+}
+
 fn rows<'a, B: TextBackend>(ui: &mut Ui<'_, B>, items: &'a [Question], page: usize, live: bool, w: f32) -> Vec<Row<'a>> {
     let (k, line) = (ui.scale, ui.line_height(Style::Control));
     let mut rows = Vec::new();
@@ -91,7 +104,9 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
     let foot = 34. * k;
     let reserve = if c.outbox.state.items.is_empty() { 0. } else { 66. * k };
     let max = (room.h * 0.57).clamp(176. * k, 350. * k).min((room.h - reserve - 8. * k).max(122. * k)).min(room.h - 6. * k);
-    let mut rows = rows(ui, &card.data.items, card.data.page, live.is_some(), w);
+    card.closure_shown |= live.is_none();
+    let shown = displayed(&card.data.items, card.data.form, ui.russian);
+    let mut rows = rows(ui, &shown, card.data.page, live.is_some(), w);
     let line = ui.line_height(Style::Prose);
     for row in rows.iter_mut().filter(|row| row.text.is_empty()) {
         let ed = &card.fields[row.index].editor;
@@ -235,7 +250,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
             crate::transcript::icons::Glyph::Choice { multiple: card.data.items[row.index].multiple, selected }.draw(ui, mark, ink, false);
             if let Some(n) = sf.put(rect, if sending { Action::Disabled } else { choice }, Role::ToggleButton, row.text) {
                 n.selected = Some(selected);
-                let desc = &card.data.items[row.index].choices[j].description;
+                let desc = &shown[row.index].choices[j].description;
                 if !desc.is_empty() {
                     n.help = Some(desc.clone());
                     n.show_help = true;

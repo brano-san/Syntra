@@ -65,6 +65,12 @@ impl Questions {
         }
     }
 
+    pub(super) fn not_sent(&mut self, id: ApprovalId) -> Option<BlockId> {
+        let block = self.sent.iter().find(|(_, sent)| sent.id == id).map(|(block, _)| *block)?;
+        self.sent.remove(&block);
+        Some(block)
+    }
+
     pub fn update(&mut self, status: &SessionStatus) {
         if let Some((id, _)) = self.focus {
             if !status.approvals.iter().any(|a| a.block == id && Some(a.request.id.connection) == status.connection && !a.answered) {

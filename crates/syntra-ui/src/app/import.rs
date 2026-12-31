@@ -82,7 +82,7 @@ pub(super) enum Choice {
 }
 #[derive(Default)]
 pub(super) struct State {
-    discovered: bool,
+    discovered: Option<(ProviderKind, WorkspaceId)>,
     source: Option<Target>,
     provider: Option<ProviderKind>,
     request: Option<u64>,
@@ -316,6 +316,10 @@ impl App {
         Some(format!("{n} {}", forms[l.plural(n)]))
     }
 
+    fn other_discovered(&self) -> bool {
+        self.importing.discovered.is_some_and(|opened| self.discovered.groups.iter().any(|g| (g.provider, g.workspace.id) != opened))
+    }
+
     pub(super) fn open_discovered(&mut self, index: usize) {
         if self.importing.blocks_restart() {
             return;
@@ -324,7 +328,11 @@ impl App {
         let Some(project) = self.discovery_project(group) else { return };
         self.discovered.request = None;
         let request = token();
-        self.importing = State { source: Some(group.workspace.root.target.clone()), batch: Destination::Folder(project, group.workspace.id), provider: Some(group.provider), request: Some(request), discovered: true, ..Default::default() };
+        let root = &group.workspace.root;
+        let path = normalized(&root.target, &root.path);
+        let owners = self.projects.iter().filter(|p| !p.archived && p.workspaces.iter().any(|w| w.root.target == root.target && normalized(&root.target, &w.root.path) == path)).count();
+        let batch = if owners == 1 { Destination::Folder(project, group.workspace.id) } else { Destination::Automatic };
+        self.importing = State { source: Some(root.target.clone()), batch, provider: Some(group.provider), request: Some(request), discovered: Some((group.provider, group.workspace.id)), ..Default::default() };
         let listing = group.listing.clone();
         self.import_listing(request, listing);
         self.open_import(None);
@@ -354,7 +362,7 @@ impl App {
         if let Some(request) = self.importing.request.take() {
             self.effects.push(Effect::CancelImport { request });
         }
-        if !refresh || self.importing.discovered {
+        if !refresh || self.importing.discovered.is_some() {
             self.importing = State { source: Some(target.clone()), provider, ..Default::default() };
         }
         let s = &mut self.importing;

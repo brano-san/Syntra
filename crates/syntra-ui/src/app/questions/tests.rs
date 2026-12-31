@@ -138,3 +138,20 @@ fn optional_questions_can_stay_empty_and_a_restored_card_learns_which_ones() {
     panel.cards[0].fields[0].choice = None;
     assert_eq!(panel.incomplete(&status), Some(0));
 }
+
+#[test]
+fn simultaneous_forms_with_one_tool_call_keep_their_own_answers() {
+    let ids = [1, 2].map(|serial| ApprovalId { connection: ConnectionId(1), serial });
+    let QuestionChange::Asked { items, .. } = ask(1, None, "one") else { return };
+    let asked = |i: usize| QuestionChange::Asked { form: true, items: items.clone(), key: "tool".into(), block: BlockId(i as u32), request: Some(ids[i]) };
+    let mut panel = Panel::default();
+    panel.receive(&asked(0));
+    panel.cards[0].fields[0].choice = Some(0);
+    panel.receive(&asked(1));
+    panel.receive(&asked(1));
+    panel.receive(&asked(0));
+    assert_eq!(panel.cards.iter().map(|c| (c.request, c.data.block, c.fields[0].choice)).collect::<Vec<_>>(), [(Some(ids[0]), BlockId(0), Some(0)), (Some(ids[1]), BlockId(1), None)]);
+    panel.receive(&QuestionChange::Failed(ids[0]));
+    panel.receive(&asked(1));
+    assert_eq!(panel.cards.iter().map(|c| c.request).collect::<Vec<_>>(), [Some(ids[1])]);
+}

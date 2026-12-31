@@ -401,7 +401,7 @@ impl App {
         let head = say("Source", "Источник");
         ui.label(Rect::new(x + 12. * k, y, 82. * k, 28. * k), head, Style::Strong, p.text);
         let detail_width = if warning { 122. * k } else { 0. };
-        let found = self.discovery_label().filter(|_| self.importing.discovered && self.discovered.groups.len() > 1);
+        let found = self.discovery_label().filter(|_| self.other_discovered());
         let found_width = found.as_ref().map_or(0., |label| (ui.measure(label, Style::Control) + 48. * k).min(w * 0.4));
         if let Some(label) = &found {
             self.import_dropdown(ui, Rect::new(panel.right() - detail_width - found_width - 4. * k, y, found_width, 28. * k), Menu::Discovered, label, None);
