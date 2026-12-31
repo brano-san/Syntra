@@ -493,19 +493,37 @@ fn a_keyboard_move_to_the_feed_of_another_pane_activates_that_pane() {
     assert_eq!(desk.cx.copied, "");
 }
 
-#[test]
-fn returning_to_the_feed_of_the_same_pane_keeps_the_message_button() {
+fn walk_to_feed(code: Key, mods: Mods) -> (Desk, bool) {
     let mut desk = arrive(&[AssistCopy(0), AssistComposer(0)]);
-    assert_ne!(desk.a.surface.tree.focus, desk.copy(0).map(|n| n.id));
-    for _ in 0..8 {
-        desk.make(Press(Key::F(6), SHIFT));
+    let mut crossed = false;
+    for _ in 0..200 {
+        desk.make(Press(code, mods));
+        crossed |= desk.a.current() != Some(desk.panes[0]);
         if desk.a.focused == Some(Action::Doc(desk.panes[0])) {
-            break;
+            return (desk, crossed);
         }
     }
-    assert_eq!(desk.a.surface.tree.focus, desk.copy(0).map(|n| n.id));
-    key(&mut desk.a, &mut desk.cx, Key::Enter, PLAIN);
-    assert_eq!(desk.cx.copied, "left question 0");
+    panic!("{code:?} {mods:?} never reaches the feed");
+}
+
+#[test]
+fn returning_to_the_feed_of_the_same_pane_keeps_the_message_button() {
+    for code in [Key::Tab, Key::F(6)] {
+        let (mut desk, crossed) = walk_to_feed(code, PLAIN);
+        assert!(!crossed);
+        assert_eq!(desk.a.surface.tree.focus, desk.copy(0).map(|n| n.id));
+        key(&mut desk.a, &mut desk.cx, Key::Enter, PLAIN);
+        assert_eq!(desk.cx.copied, "left question 0");
+    }
+}
+
+#[test]
+fn walking_back_through_the_prompts_of_both_panes_reaches_the_feed() {
+    for code in [Key::Tab, Key::F(6)] {
+        let (desk, crossed) = walk_to_feed(code, SHIFT);
+        assert!(crossed);
+        assert_eq!(desk.a.current(), Some(desk.panes[0]));
+    }
 }
 
 #[test]

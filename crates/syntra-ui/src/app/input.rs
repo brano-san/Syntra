@@ -865,6 +865,8 @@ impl App {
             if let Some(Action::DocumentItem(id, node)) = self.focused {
                 if self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.prompt_button(node)) {
                     self.focus_session(id);
+                    self.focus = Region::Document;
+                    self.focused = Some(Action::DocumentItem(id, node));
                     self.doc_event(id, &Event::A11yFocus(node), cx);
                 }
             }
