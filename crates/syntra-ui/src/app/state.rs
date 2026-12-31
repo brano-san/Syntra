@@ -361,7 +361,7 @@ impl App {
                 }
                 if matches!(self.popup.as_ref().map(|p| &p.kind), Some(Panel::Diff(_))) {
                     self.diff_result(request, data, reason);
-                } else if !self.copy_source(request, data.as_ref()) {
+                } else if !self.copy_source(request, data.as_ref(), reason.as_deref()) {
                     self.worktree_result(request, data, reason);
                 }
             }

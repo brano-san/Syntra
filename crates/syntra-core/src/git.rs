@@ -81,77 +81,25 @@ pub struct WorkingCopy {
     pub tree: Worktree,
     pub incomplete: bool,
     pub main: bool,
-    pub created: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kept {
-    Foreign,
-    Unproven,
-    Locked,
-    Staged,
-    Commits,
-    Files,
-    Operation,
-    Busy,
-    Changed,
-    Failed,
-    Branch,
-    Record,
-}
-
-impl Kept {
-    pub const ALL: [Self; 12] = [Self::Foreign, Self::Unproven, Self::Locked, Self::Staged, Self::Commits, Self::Files, Self::Operation, Self::Busy, Self::Changed, Self::Failed, Self::Branch, Self::Record];
-
-    pub fn reason(self) -> &'static str {
-        match self {
-            Self::Foreign => "Git worktree kept: foreign",
-            Self::Unproven => "Git worktree kept: unproven",
-            Self::Locked => "Git worktree kept: locked",
-            Self::Staged => "Git worktree kept: staged",
-            Self::Commits => "Git worktree kept: commits",
-            Self::Files => "Git worktree kept: files",
-            Self::Operation => "Git worktree kept: operation",
-            Self::Busy => "Git worktree kept: busy",
-            Self::Changed => "Git worktree kept: changed",
-            Self::Failed => "Git worktree kept: failed",
-            Self::Branch => "Git worktree kept: branch",
-            Self::Record => "Git worktree kept: record",
-        }
-    }
-
-    pub fn phrase(self) -> &'static str {
-        match self {
-            Self::Foreign => phrase!("Folder kept: it is not the one Syntra created, or it holds another repository.", "Папка сохранена: это не та папка, которую создала Syntra, или в ней другой репозиторий."),
-            Self::Unproven => phrase!("Folder kept: Syntra has no record of creating it. Remove it with git worktree remove.", "Папка сохранена: нет записи о том, что её создала Syntra. Удалите её командой git worktree remove."),
-            Self::Locked => phrase!("Folder kept: it is locked with git worktree lock.", "Папка сохранена: она заблокирована командой git worktree lock."),
-            Self::Staged => phrase!("Folder kept: it has staged changes.", "Папка сохранена: в ней есть подготовленные к коммиту изменения."),
-            Self::Commits => phrase!("Folder kept: it has commits that are not in a remote or another branch.", "Папка сохранена: в ней есть коммиты, которых нет ни на сервере, ни в другой ветке."),
-            Self::Files => phrase!("Folder kept: it has changed, new or ignored files, or links.", "Папка сохранена: в ней есть изменённые, новые или игнорируемые файлы либо ссылки."),
-            Self::Operation => phrase!("Folder kept: Git holds its own data for this copy, such as an unfinished operation or a submodule.", "Папка сохранена: Git хранит для этой копии отдельные данные, например незавершённую операцию или подмодуль."),
-            Self::Busy => phrase!("Folder kept: a chat or another program is using it. Close them and try again.", "Папка сохранена: её использует чат или другая программа. Закройте их и повторите."),
-            Self::Changed => phrase!(
-                "Removal stopped: the folder changed or is in use. Your files are kept. Files identical to the commit may be gone, git restore . returns them.",
-                "Удаление остановлено: папка изменилась или используется. Ваши файлы сохранены. Файлы, совпадающие с коммитом, могли быть удалены, их вернёт git restore ."
-            ),
-            Self::Failed => phrase!("Folder kept: Syntra could not check its contents.", "Папка сохранена: не удалось проверить её содержимое."),
-            Self::Branch => phrase!("The folder is removed. The new branch is kept because it changed or is in use.", "Папка удалена. Новая ветка сохранена: она изменилась или используется."),
-            Self::Record => phrase!("The folder is removed, but Git still lists it. Run git worktree prune.", "Папка удалена, но Git ещё показывает её в списке. Выполните git worktree prune."),
-        }
-    }
-}
-
-pub const COPY_CANCELLED: &str = phrase!("Creation cancelled. Nothing was left on disk.", "Создание отменено. На диске ничего не осталось.");
-pub const COPY_TIMED_OUT: &str = phrase!("Git did not finish the copy in 30 minutes. The incomplete folder is kept.", "Git не закончил копию за 30 минут. Незавершённая папка сохранена.");
-pub const COPY_FAILED: &str = phrase!("Git created the copy but reported an error, possibly from a hook. The folder is kept.", "Git создал копию, но сообщил об ошибке, возможно в хуке. Папка сохранена.");
+pub const COPY_CANCELLED: &str = phrase!("Creation cancelled. No folder or branch was created.", "Создание отменено. Папка и ветка не созданы.");
+pub const COPY_UNFINISHED: &str = phrase!("Git stopped before writing all files. An unfinished copy remains on disk.", "Git остановлен до окончания записи файлов. На диске осталась незавершённая копия.");
+pub const COPY_TIMED_OUT: &str = phrase!("Git did not finish in 30 minutes and was stopped. An unfinished copy remains on disk.", "Git не закончил за 30 минут и остановлен. На диске осталась незавершённая копия.");
+pub const COPY_FAILED: &str = phrase!("Git wrote all files but did not finish the last step, possibly a hook. The copy remains on disk.", "Git записал все файлы, но не завершил последний шаг, возможно хук. Копия осталась на диске.");
+pub const COPY_BRANCH_ONLY: &str = phrase!("Git did not create the folder, but the repository now has the branch.", "Git не создал папку, но ветка уже есть в репозитории.");
 pub const BRANCH_EXISTS: &str = phrase!("A branch with this or a conflicting name already exists. Choose another name.", "Ветка с таким или конфликтующим именем уже есть. Выберите другое имя.");
 
 pub fn settled(message: &str) -> bool {
-    [COPY_CANCELLED, BRANCH_EXISTS].contains(&message) || leaves_folder(message)
+    [COPY_CANCELLED, COPY_BRANCH_ONLY, BRANCH_EXISTS].contains(&message) || leaves_folder(message)
 }
 
 pub fn leaves_folder(message: &str) -> bool {
-    [COPY_TIMED_OUT, COPY_FAILED].contains(&message) || Kept::ALL.iter().any(|kept| kept.phrase() == message)
+    message == COPY_FAILED || leaves_unfinished(message)
+}
+
+pub fn leaves_unfinished(message: &str) -> bool {
+    [COPY_UNFINISHED, COPY_TIMED_OUT].contains(&message)
 }
 
 pub fn valid_branch(name: &str) -> bool {

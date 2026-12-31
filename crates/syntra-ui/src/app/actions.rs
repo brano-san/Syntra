@@ -643,7 +643,7 @@ impl App {
             if !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
                 return;
             }
-        } else if matches!(a, A::ApplySandbox(..) | A::CopyCommand(_) | A::Transcript(..) | A::Resend(..) | A::CodexExtra(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
+        } else if matches!(a, A::ApplySandbox(..) | A::CopyCommand(_) | A::OpenCopy(_) | A::Transcript(..) | A::Resend(..) | A::CodexExtra(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
             return;
         }
         if matches!(a, A::New(_) | A::NewIn(..) | A::Split(_)) && self.settings.preferred_provider().is_none() {
@@ -718,6 +718,7 @@ impl App {
                 | A::RunSeparateReview(..)
                 | A::Import(_)
                 | A::CopyCommand(_)
+                | A::OpenCopy(_)
                 | A::Provider(..)
                 | A::Setting(_)
                 | A::Connect(_)
@@ -918,6 +919,7 @@ impl App {
                     self.effects.push(Effect::OpenResource { target: root.target, path: root.path.to_string(), line: None, action: OpenAction::Open })
                 }
             }
+            A::OpenCopy(folder) => self.effects.push(Effect::OpenResource { target: folder.target, path: folder.path.to_string(), line: None, action: OpenAction::Open }),
             A::Reveal(id, b) => {
                 self.reveal(id, b);
                 if let (Some(b), Some(query), Some(s)) = (b, query, self.chats.get_mut(&id).and_then(Chat::current_mut)) {

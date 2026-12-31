@@ -33,7 +33,7 @@ fn local_ready_publishes_handle_before_use_and_shutdown_releases_it() {
 
 #[cfg(windows)]
 #[test]
-fn cancelled_copy_reports_the_confirmed_cleanup_instead_of_returning_early() {
+fn cancelled_copy_reports_what_stays_on_disk_and_deletes_nothing() {
     use syntra_core::command::Utility;
     let dir = std::env::temp_dir().join(NativeId::unique().as_str());
     let root = dir.join("main");
@@ -62,17 +62,21 @@ fn cancelled_copy_reports_the_confirmed_cleanup_instead_of_returning_early() {
         let request = Request::Utility { cwd: root.to_str().unwrap().into(), operation: Utility::WorktreeBranch("slow".into()) };
         let running = scope.spawn(|| hosts.request(&Target::Local, request, &cancel));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !copy.exists() {
+        while !copy.join("1.txt").exists() {
             assert!(Instant::now() < deadline);
             thread::sleep(POLL);
         }
+        std::fs::write(copy.join("own.txt"), "mine").unwrap();
         cancel.cancel();
         running.join().unwrap()
     });
-    assert_eq!(result.unwrap_err().to_string(), syntra_core::git::COPY_CANCELLED);
-    assert!(!copy.exists());
+    assert_eq!(result.unwrap_err().to_string(), syntra_core::git::COPY_UNFINISHED);
+    git(&["rev-parse", "--verify", "refs/heads/slow"]);
     hosts.send(HostCommand::Shutdown { generation, deadline: Instant::now() + Duration::from_secs(1) }).unwrap();
     assert!(matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(HostEvent::Drained { .. })));
+    drop(hosts);
+    assert_eq!(std::fs::read_to_string(copy.join("own.txt")).unwrap(), "mine");
+    assert!(copy.join(".git").is_file() && copy.join("1.txt").is_file());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

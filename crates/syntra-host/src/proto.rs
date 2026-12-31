@@ -107,7 +107,7 @@ pub enum Request {
 impl Request {
     pub(crate) fn needs_copies(&self) -> bool {
         use syntra_core::{command::Utility, git::GitQuery};
-        matches!(self, Self::ReadGit { query: GitQuery::Copies, .. } | Self::Utility { operation: Utility::WorktreeBranch(_) | Utility::RemoveWorktree(_), .. })
+        matches!(self, Self::ReadGit { query: GitQuery::Copies, .. } | Self::Utility { operation: Utility::WorktreeBranch(_), .. })
     }
 }
 

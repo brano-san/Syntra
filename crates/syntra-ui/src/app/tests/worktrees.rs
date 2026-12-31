@@ -1,6 +1,6 @@
 use super::*;
 use super::super::worktrees::Step;
-use syntra_core::git::{GitData, GitQuery, Kept, WorkingCopy, Worktree};
+use syntra_core::git::{GitData, GitQuery, WorkingCopy, Worktree, COPY_FAILED, COPY_UNFINISHED};
 
 fn click_tree(a: &mut App, step: Step) {
     let p = a.popup.as_ref().unwrap();
@@ -10,7 +10,7 @@ fn click_tree(a: &mut App, step: Step) {
 }
 
 fn copy(tree: &Worktree) -> WorkingCopy {
-    WorkingCopy { tree: tree.clone(), incomplete: false, main: false, created: true }
+    WorkingCopy { tree: tree.clone(), incomplete: false, main: false }
 }
 
 fn load(a: &mut App, source: &TargetPath, project: ProjectId, selected: &Worktree) {
@@ -98,100 +98,6 @@ fn local(a: &App) -> (SessionId, ProjectId, TargetPath, Worktree) {
     (c.meta.id, c.meta.project, c.meta.root.clone(), Worktree { path: path.into(), head: "a".repeat(40), branch: Some("topic".into()) })
 }
 
-#[test]
-fn an_unfinished_copy_is_explained_and_can_only_be_removed() {
-    let mut a = scene(1);
-    a.settings.chat_copies = true;
-    let (_, project, source, tree) = local(&a);
-    let part = WorkingCopy { incomplete: true, ..copy(&tree) };
-    browse(&mut a, &source, project, vec![part.clone()]);
-    assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.name == part.tree.path && i.value.as_deref() == Some("Не завершена")));
-    click_tree(&mut a, Step::Pick(0));
-    assert!(!steps(&a).contains(&Step::Connect));
-    click_tree(&mut a, Step::Remove);
-    assert!(a.take_effects().is_empty());
-    click_tree(&mut a, Step::Delete);
-    let effects = a.take_effects();
-    let [Effect::Utility { request, root, operation: Utility::RemoveWorktree(removed), .. }] = effects.as_slice() else { panic!("{effects:?}") };
-    assert_eq!((root, removed), (&source, &part.tree));
-    a.utility_result(*request, Err(Kept::Files.phrase().into()));
-    let shown = &a.toast.as_ref().unwrap().0;
-    assert!(shown.starts_with("Папка сохранена: в ней есть изменённые") && shown.ends_with(&part.tree.path), "{shown}");
-    browse(&mut a, &source, project, vec![part]);
-    assert!(!a.copy_operation());
-}
-
-#[test]
-fn removal_waits_for_connected_chats_and_forgets_only_an_unused_folder() {
-    let mut a = scene(1);
-    a.settings.chat_copies = true;
-    let (id, project, source, tree) = local(&a);
-    let workspace = WorkspaceId::fresh();
-    let folder = TargetPath { target: Target::Local, path: tree.path.as_str().into() };
-    a.projects.iter_mut().find(|p| p.id == project).unwrap().workspaces.push(Workspace { id: workspace, root: folder.clone() });
-    let main = WorkingCopy { main: true, ..copy(&Worktree { path: source.path.to_string(), ..tree.clone() }) };
-    let other = a.chats.values().find(|c| c.meta.id != id).unwrap().meta.id;
-    let previous = a.chats[&other].meta.clone();
-    let chat = a.chats.get_mut(&other).unwrap();
-    chat.meta.root = TargetPath { path: format!("{}/crates", tree.path.replace('\\', "/")).into(), ..folder };
-    chat.meta.workspace = workspace;
-    chat.status.connection = Some(ConnectionId::fresh());
-    browse(&mut a, &source, project, vec![main, copy(&tree)]);
-    assert_eq!(steps(&a).iter().filter(|s| matches!(s, Step::Pick(_))).collect::<Vec<_>>(), [&Step::Pick(1)]);
-    click_tree(&mut a, Step::Pick(1));
-    assert!(!steps(&a).contains(&Step::Connect));
-    click_tree(&mut a, Step::Remove);
-    if cfg!(windows) {
-        assert!(!steps(&a).contains(&Step::Delete));
-    }
-    let chat = a.chats.get_mut(&other).unwrap();
-    chat.status.connection = None;
-    chat.status.turn = None;
-    chat.workers = Workers::default();
-    a.refresh_choices();
-    if cfg!(windows) {
-        assert!(!steps(&a).contains(&Step::Delete));
-    }
-    a.chats.get_mut(&other).unwrap().meta = previous;
-    a.refresh_choices();
-    click_tree(&mut a, Step::Delete);
-    let request = a.take_effects().into_iter().find_map(|e| if let Effect::Utility { request, operation: Utility::RemoveWorktree(_), .. } = e { Some(request) } else { None }).unwrap();
-    assert!(a.utilities.blocks_restart());
-    a.utility_result(request, Ok("".into()));
-    assert!(a.effects.iter().any(|e| matches!(e, Effect::RemoveWorkspace { workspace: w, .. } if *w == workspace)));
-    assert!(!a.utilities.blocks_restart());
-}
-
-#[test]
-fn removal_is_offered_only_with_the_setting_and_for_copies_syntra_created() {
-    let mut a = scene(1);
-    assert!(!a.settings.chat_copies);
-    let (id, project, source, tree) = local(&a);
-    let created = copy(&tree);
-    for (enabled, copy, offered) in [(false, created.clone(), false), (true, WorkingCopy { created: false, ..created.clone() }, false), (true, created.clone(), true)] {
-        a.settings.chat_copies = enabled;
-        browse(&mut a, &source, project, vec![copy]);
-        click_tree(&mut a, Step::Pick(0));
-        assert_eq!(steps(&a).contains(&Step::Remove), offered);
-        a.popup = None;
-    }
-    a.settings.chat_copies = false;
-    let foreign = WorkingCopy { created: false, incomplete: true, ..created };
-    browse(&mut a, &source, project, vec![foreign]);
-    click_tree(&mut a, Step::Pick(0));
-    assert!(!steps(&a).contains(&Step::Remove));
-    assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.name.contains("git worktree remove")));
-    a.popup = None;
-    let (chat, _) = unstarted(&mut a);
-    assert_ne!(chat, id);
-    for enabled in [false, true] {
-        a.settings.chat_copies = enabled;
-        a.show(Panel::Select(chat, Selector::Project), Rect::default());
-        assert_eq!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::NewCopy(chat)), enabled);
-        a.popup = None;
-    }
-}
-
 fn unstarted(a: &mut App) -> (SessionId, SessionId) {
     let owner = a.current().unwrap();
     key(a, &mut Window::default(), Key::Char('t'), Mods::CTRL);
@@ -201,9 +107,16 @@ fn unstarted(a: &mut App) -> (SessionId, SessionId) {
     (id, owner)
 }
 
+fn find_root(a: &mut App, root: &str) {
+    let effects = a.take_effects();
+    let [Effect::ReadGit { request, query: GitQuery::Copies, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+    a.update(Update::GitData { request: *request, data: Ok(GitData::Copies { root: root.into(), copies: vec![] }) });
+    a.drain();
+}
+
 fn create(a: &mut App, id: SessionId, name: &str) -> u64 {
     a.run(Action::NewCopy(id), Rect::default(), &mut Window::default());
-    a.take_effects();
+    find_root(a, if cfg!(windows) { "D:\\Projects\\Syntra" } else { "/Projects/Syntra" });
     a.event(Event::Text(name.into()), &mut Window::default());
     a.refresh_choices();
     let popup = a.popup.as_ref().unwrap();
@@ -263,7 +176,7 @@ fn a_running_copy_can_be_reopened_and_cancelled_once() {
     a.utility_result(request, Err(syntra_core::git::COPY_CANCELLED.into()));
     assert!(a.popup.is_none() && a.folders.is_empty());
     assert_eq!(a.toast.as_ref().unwrap().0, syntra_core::phrase::pick(syntra_core::git::COPY_CANCELLED, true));
-    assert!(!a.copy_operation());
+    assert!(!a.creating_copy());
 }
 
 #[test]
@@ -278,12 +191,14 @@ fn lost_creation_reply_offers_manual_recovery_without_repeating_checkout() {
     a.take_effects();
     let dispatch = |a: &mut App| assert!(a.dispatch_slash(id, &mut Window::default()));
     dispatch(&mut a);
+    find_root(&mut a, &source.path);
     a.run_utility(a.popup.as_ref().unwrap().field);
     let effects = a.take_effects();
     let [Effect::Utility { request, operation: Utility::Worktree(_), .. }] = effects.as_slice() else { panic!() };
     a.utility_result(*request, Err(String::new()));
     assert!(a.toast.as_ref().unwrap().0.contains("Git"));
     dispatch(&mut a);
+    a.take_effects();
     let path = if cfg!(windows) { "D:/Projects/Syntra-test" } else { "/Projects/Syntra-test" };
     let tree = Worktree { path: path.into(), branch: None, head: "a".repeat(40) };
     load(&mut a, &source, project, &tree);
@@ -332,28 +247,155 @@ fn a_saved_draft_moves_with_the_chat_and_the_dialog_says_so() {
     assert!(a.entries(popup).iter().any(|i| i.name == "Готово. Чат теперь работает в копии."), "{:?}", a.entries(popup).iter().map(|i| i.name.clone()).collect::<Vec<_>>());
 }
 
-#[test]
-fn the_new_folder_is_known_without_git_statistics_and_named_when_it_is_kept() {
-    let mut a = scene(1);
-    a.settings.git_stats = false;
-    a.navigation.stats.clear();
-    let (id, _) = unstarted(&mut a);
-    a.run(Action::NewCopy(id), Rect::default(), &mut Window::default());
-    let effects = a.take_effects();
-    let [Effect::ReadGit { request, root, query: GitQuery::Copies }] = effects.as_slice() else { panic!("{effects:?}") };
-    assert_eq!(root, &a.chats[&id].meta.root);
-    let (top, expected) = if cfg!(windows) { ("D:\\Work\\app", "D:\\Work\\app-topic") } else { ("/work/app", "/work/app-topic") };
-    a.update(Update::GitData { request: *request, data: Ok(GitData::Copies { root: top.into(), copies: vec![] }) });
-    a.drain();
-    a.event(Event::Text("topic".into()), &mut Window::default());
-    a.refresh_choices();
+fn names(a: &App) -> Vec<String> {
     let popup = a.popup.as_ref().unwrap();
-    assert!(popup.entries.iter().any(|i| i.name == expected), "{:?}", popup.entries.iter().map(|i| i.name.clone()).collect::<Vec<_>>());
-    a.run_utility(popup.field);
+    a.entries(popup).iter().map(|i| i.name.to_string()).collect()
+}
+
+fn commands(a: &App) -> Vec<String> {
+    let popup = a.popup.as_ref().unwrap();
+    a.entries(popup).iter().filter_map(|i| if let Action::CopyCommand(command) = &i.action { Some(command.clone()) } else { None }).collect()
+}
+
+fn opened(a: &mut App, path: &str) {
+    let popup = a.popup.as_ref().unwrap();
+    let action = a.entries(popup).iter().find(|i| matches!(i.action, Action::OpenCopy(_))).unwrap().action.clone();
+    a.run(action, Rect::default(), &mut Window::default());
+    assert!(a.popup.is_some());
     let effects = a.take_effects();
-    let [Effect::Utility { request, .. }] = effects.as_slice() else { panic!("{effects:?}") };
-    a.run(Action::CancelCopy(*request), Rect::default(), &mut Window::default());
-    a.utility_result(*request, Err(Kept::Files.phrase().into()));
-    let shown = &a.toast.as_ref().unwrap().0;
-    assert!(shown.starts_with("Создание остановлено. Папка сохранена:") && shown.ends_with(expected), "{shown}");
+    assert!(matches!(effects.as_slice(), [Effect::OpenResource { path: opened, action: OpenAction::Open, .. }] if opened == path), "{effects:?}");
+}
+
+#[test]
+fn copies_offer_the_folder_and_the_users_own_git_command_but_never_removal() {
+    let mut a = scene(1);
+    assert!(!a.settings.chat_copies);
+    let (_, project, source, tree) = local(&a);
+    let main = WorkingCopy { main: true, ..copy(&Worktree { path: source.path.to_string(), ..tree.clone() }) };
+    let quoted = |args: &str, path: &str| format!("git -C '{}' worktree {args} '{path}'", source.path);
+    for incomplete in [false, true] {
+        browse(&mut a, &source, project, vec![main.clone(), WorkingCopy { incomplete, ..copy(&tree) }]);
+        assert_eq!(steps(&a).iter().filter(|s| matches!(s, Step::Pick(_))).collect::<Vec<_>>(), [&Step::Pick(1)]);
+        if incomplete {
+            assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.name == tree.path && i.value.as_deref() == Some("Не завершена")));
+        }
+        click_tree(&mut a, Step::Pick(1));
+        assert_eq!(steps(&a).contains(&Step::Connect), !incomplete);
+        let expected = if incomplete { vec![quoted("unlock", &tree.path), quoted("remove", &tree.path), format!("git -C '{}' worktree prune", source.path)] } else { vec![quoted("remove", &tree.path)] };
+        assert_eq!(commands(&a), expected);
+        assert!(!commands(&a).iter().any(|command| command.contains("force") || command.contains(" -f")));
+        opened(&mut a, &tree.path);
+        a.popup = None;
+    }
+}
+
+#[test]
+fn commands_for_wsl_and_unusual_paths_are_quoted_for_the_shell_that_runs_them() {
+    let mut a = scene(2);
+    let id = a.chats.values().find(|c| !c.meta.root.target.is_local() && a.layout.session_tab(c.meta.id).is_some()).unwrap().meta.id;
+    a.layout.activate(a.layout.session_tab(id).unwrap()).unwrap();
+    let (project, source) = (a.chats[&id].meta.project, a.chats[&id].meta.root.clone());
+    let Target::Wsl(wsl) = source.target.clone() else { panic!() };
+    let mut tree = Worktree { path: "/home/dev/it's $HOME; new".into(), head: "a".repeat(40), branch: None };
+    browse(&mut a, &source, project, vec![copy(&tree)]);
+    click_tree(&mut a, Step::Pick(0));
+    let path = "'/home/dev/it''s $HOME; new'";
+    assert_eq!(commands(&a), [format!("wsl.exe -d '{}' -u '{}' --exec git -C '{}' worktree remove {path}", wsl.distro, wsl.user, source.path)]);
+    a.popup = None;
+    tree.path = "/home/dev/a\"b".into();
+    browse(&mut a, &source, project, vec![copy(&tree)]);
+    click_tree(&mut a, Step::Pick(0));
+    assert!(commands(&a).is_empty());
+    assert!(names(&a).iter().any(|name| name == "git worktree remove"));
+}
+
+#[test]
+fn a_new_copy_is_offered_in_the_project_menu_only_with_the_setting() {
+    let mut a = scene(1);
+    let (chat, _) = unstarted(&mut a);
+    for enabled in [false, true] {
+        a.settings.chat_copies = enabled;
+        a.show(Panel::Select(chat, Selector::Project), Rect::default());
+        assert_eq!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::NewCopy(chat)), enabled);
+        a.popup = None;
+    }
+}
+
+#[test]
+fn creation_waits_for_the_real_folder_and_shows_why_it_is_unknown() {
+    for named in [true, false] {
+        let mut a = scene(1);
+        a.settings.git_stats = false;
+        a.navigation.stats.clear();
+        let id = if named { unstarted(&mut a).0 } else { a.current().unwrap() };
+        let open = |a: &mut App| {
+            if named {
+                a.run(Action::NewCopy(id), Rect::default(), &mut Window::default());
+                a.event(Event::Text("topic".into()), &mut Window::default());
+                a.refresh_choices();
+            } else {
+                assert!(a.dispatch_slash(id, &mut Window::default()));
+            }
+            let effects = a.take_effects();
+            let [Effect::ReadGit { request, query: GitQuery::Copies, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+            *request
+        };
+        if !named {
+            let c = a.chats.get_mut(&id).unwrap();
+            c.meta.provider = ProviderKind::Codex;
+            c.editor.insert("/worktree topic", false);
+            a.take_effects();
+        }
+        let blocked = |a: &mut App| {
+            let popup = a.popup.as_ref().unwrap();
+            let field = popup.field;
+            assert!(!a.entries(popup).iter().any(|i| matches!(i.action, Action::RunUtility(_)) || i.name.contains("…-")), "{:?}", names(a));
+            a.run_utility(field);
+            assert!(a.take_effects().is_empty() && a.popup.is_some());
+        };
+        let request = open(&mut a);
+        assert!(names(&a).contains(&a.lang().t(L::Checking).to_owned()));
+        blocked(&mut a);
+        a.update(Update::GitData { request, data: Err("Git is missing".into()) });
+        a.drain();
+        assert!(names(&a).contains(&"Git is missing".to_owned()));
+        blocked(&mut a);
+        a.popup = None;
+        let request = open(&mut a);
+        let (top, expected) = if cfg!(windows) { ("D:\\Work\\app", "D:\\Work\\app-topic") } else { ("/work/app", "/work/app-topic") };
+        a.update(Update::GitData { request, data: Ok(GitData::Copies { root: top.into(), copies: vec![] }) });
+        a.drain();
+        assert!(names(&a).contains(&expected.to_owned()));
+        a.run_utility(a.popup.as_ref().unwrap().field);
+        assert!(matches!(a.take_effects().as_slice(), [Effect::Utility { .. }]));
+    }
+}
+
+#[test]
+fn a_stopped_creation_names_the_copy_that_stays_on_disk() {
+    let expected = local(&scene(1)).3.path;
+    for (detail, unfinished) in [(COPY_UNFINISHED, true), (COPY_FAILED, false)] {
+        let mut a = scene(1);
+        let (id, owner) = unstarted(&mut a);
+        let request = create(&mut a, id, "topic");
+        a.run(Action::CancelCopy(request), Rect::default(), &mut Window::default());
+        assert!(names(&a).join(" ").contains("останутся на диске"));
+        a.take_effects();
+        a.utility_result(request, Err(detail.into()));
+        let shown = names(&a).join(" ");
+        for part in syntra_core::phrase::pick(detail, true).split_whitespace().chain([expected.as_str(), "topic"]) {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        assert_eq!(steps(&a).iter().any(|step| matches!(step, Step::Browse(..))), !unfinished);
+        assert_eq!(commands(&a).len(), if unfinished { 4 } else { 2 });
+        assert!(commands(&a).iter().any(|command| command.contains(" worktree remove ") && command.ends_with(&format!("'{expected}'"))));
+        opened(&mut a, &expected);
+        assert!(a.folders.is_empty() && !a.creating_copy());
+        a.popup = None;
+        let request = create(&mut a, id, "topic");
+        a.reveal(owner, None);
+        a.utility_result(request, Err(detail.into()));
+        let toast = &a.toast.as_ref().unwrap().0;
+        assert!(toast.ends_with(&expected), "{toast}");
+    }
 }

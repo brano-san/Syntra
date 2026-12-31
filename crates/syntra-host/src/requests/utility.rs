@@ -109,7 +109,7 @@ pub(super) fn execute(cwd: &str, operation: Utility, stop: &AtomicBool) -> Resul
     }
     let text = match operation {
         Utility::Prompt(name) => prompt(Path::new(&home), &name)?,
-        Utility::Worktree(_) | Utility::WorktreeBranch(_) | Utility::RemoveWorktree(_) => return Err(invalid("unsupported command or response")),
+        Utility::Worktree(_) | Utility::WorktreeBranch(_) => return Err(invalid("unsupported command or response")),
         Utility::Report { provider, description } => save(Path::new(&home), provider, &description)?,
         Utility::Logout(provider) => {
             match provider {

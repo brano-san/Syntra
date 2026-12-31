@@ -137,7 +137,6 @@ pub enum Effect {
     PlaceChat(syntra_core::records::ChatPlacement),
     DeleteProject { project: ProjectId },
     AddWorkspace { project: Option<ProjectId>, target: Target, path: String },
-    RemoveWorkspace { project: ProjectId, workspace: WorkspaceId },
     RestoreIcons(Vec<(ProjectId, u64)>),
     SetProjectIcon { project: ProjectId, source: Option<PathBuf> },
     DiscoverIcons { project: ProjectId },

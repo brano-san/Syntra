@@ -154,7 +154,7 @@ fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, fi
         Request::List { path, after, limit } => list(&path, after, limit, stop)?,
         Request::Search { root, query, limit } => search(&root, &query, limit, stop)?,
         Request::FileSuggestions { root, query, refresh } => files.search(root, query, refresh, stop)?,
-        Request::Utility { cwd, operation } if operation.changes_copies() => return changes::change_copies(&cwd, operation, changes, stop),
+        Request::Utility { cwd, operation } if operation.creates_copy() => changes::create_copy(&cwd, operation, stop)?,
         Request::Utility { cwd, operation } => utility::execute(&cwd, operation, stop)?,
         Request::GitStatus { path, limit } => git_status(path, limit, stop)?,
         Request::GitChanges { paths, include_untracked } => changes.poll(paths, include_untracked, stop)?,

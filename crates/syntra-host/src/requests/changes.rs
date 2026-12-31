@@ -18,7 +18,7 @@ use windows::Watch;
 mod scan;
 mod worktrees;
 mod copies;
-pub(super) use copies::execute as change_copies;
+pub(super) use copies::execute as create_copy;
 mod diff;
 mod edit;
 pub(super) use edit::review;
@@ -131,12 +131,6 @@ pub(super) fn inspect(cwd: &str, query: GitQuery, stop: &AtomicBool) -> Result<G
 }
 
 impl Cache {
-    fn forget(&self, folder: &Path) {
-        if let Ok(mut state) = self.0.lock() {
-            state.trees.retain(|root, _| !root.starts_with(folder));
-        }
-    }
-
     pub(super) fn poll(&self, paths: Vec<(String, Option<u64>)>, include_untracked: bool, stop: &AtomicBool) -> Result<Reply, HostError> {
         if paths.len() > MAX_ROOTS || paths.iter().any(|(path, _)| path.len() > MAX_PATH) {
             return Err(HostError::new(HostErrorKind::TooLarge, "too many workspaces"));

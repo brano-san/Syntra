@@ -218,6 +218,7 @@ enum Action {
     RunUtility(u64),
     NewCopy(SessionId),
     CancelCopy(u64),
+    OpenCopy(TargetPath),
     SelectPrompt(u64, String),
     RunSlash(u64),
     RunRemote(u64),

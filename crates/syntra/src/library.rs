@@ -137,12 +137,6 @@ impl Writer {
     fn save(&mut self, effect: Effect) -> Result<(Option<Ticket<()>>, After)> {
         let ticket = match effect {
             Effect::AddWorkspace { project, target, path } => return self.add_workspace(project, TargetPath { target, path: path.into() }),
-            Effect::RemoveWorkspace { project, workspace } => {
-                let removed = self.store.remove_workspace(project, workspace)?.wait().is_ok();
-                let Some(known) = self.projects.get_mut(&project).filter(|_| removed) else { return Ok((None, After::Nothing)) };
-                known.workspaces.retain(|known| known.id != workspace);
-                return Ok((None, After::Updates(vec![Update::Project(known.clone())])));
-            }
             Effect::EditSession { session, edit } => return Ok((Some(self.store.edit_session(session, edit)?), After::Meta(session))),
             Effect::ClearSession { session, revision, .. } => self.store.clear_session(session, revision)?,
             Effect::DeleteSession { session } => self.store.delete_session(session, now_ms())?,

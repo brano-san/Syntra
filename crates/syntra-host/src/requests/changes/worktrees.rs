@@ -2,13 +2,7 @@ use super::*;
 use scan::Git;
 use syntra_core::git::{WorkingCopy, Worktree};
 
-pub(super) struct Row {
-    pub(super) tree: Worktree,
-    pub(super) incomplete: bool,
-    pub(super) main: bool,
-}
-
-fn entry(fields: &[&str], main: bool) -> Option<Row> {
+fn entry(fields: &[&str], main: bool) -> Option<WorkingCopy> {
     if fields.iter().any(|s| *s == "bare" || s.starts_with("prunable") || s.chars().any(char::is_control)) {
         return None;
     }
@@ -19,19 +13,19 @@ fn entry(fields: &[&str], main: bool) -> Option<Row> {
     }
     let branch = fields.iter().find_map(|s| s.strip_prefix("branch refs/heads/")).map(str::to_owned);
     let path = if cfg!(windows) { path.replace('/', "\\") } else { path.to_owned() };
-    Some(Row { tree: Worktree { path, head: head.to_owned(), branch }, incomplete: fields.contains(&"locked initializing"), main })
+    let incomplete = !main && (fields.contains(&"locked initializing") || unwritten(Path::new(&path)));
+    Some(WorkingCopy { tree: Worktree { path, head: head.to_owned(), branch }, incomplete, main })
+}
+
+fn unwritten(path: &Path) -> bool {
+    linked_git_dir(path).is_some_and(|dir| dir.is_dir() && !dir.join("index").exists())
 }
 
 pub(super) fn list(git: &Git<'_>) -> Result<Vec<Worktree>, HostError> {
-    Ok(rows(git)?.into_iter().map(|row| row.tree).collect())
+    Ok(copies(git)?.into_iter().map(|row| row.tree).collect())
 }
 
 pub(super) fn copies(git: &Git<'_>) -> Result<Vec<WorkingCopy>, HostError> {
-    let common = common_dir(git)?;
-    Ok(rows(git)?.into_iter().map(|row| WorkingCopy { created: !row.main && copies::created(Path::new(&row.tree.path), &common), tree: row.tree, incomplete: row.incomplete, main: row.main }).collect())
-}
-
-pub(super) fn rows(git: &Git<'_>) -> Result<Vec<Row>, HostError> {
     let data = git.complete(&["worktree", "list", "--porcelain", "-z"])?;
     let data = std::str::from_utf8(&data).map_err(|_| invalid())?;
     let mut result = Vec::new();
@@ -49,7 +43,7 @@ pub(super) fn rows(git: &Git<'_>) -> Result<Vec<Row>, HostError> {
     Ok(result)
 }
 
-pub(super) fn common_dir(git: &Git<'_>) -> Result<PathBuf, HostError> {
+fn common_dir(git: &Git<'_>) -> Result<PathBuf, HostError> {
     let data = git.complete(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
     let path = std::str::from_utf8(&data).map_err(|_| invalid())?.trim_end_matches(['\r', '\n']);
     if !Path::new(path).is_absolute() || path.chars().any(char::is_control) || path.replace('\\', "/").starts_with("//") {
@@ -59,7 +53,7 @@ pub(super) fn common_dir(git: &Git<'_>) -> Result<PathBuf, HostError> {
 }
 
 pub(super) fn verify(source: &Git<'_>, tree: &Worktree, stop: &AtomicBool) -> Result<(), HostError> {
-    let row = rows(source)?.into_iter().find(|row| row.tree == *tree).ok_or_else(invalid)?;
+    let row = copies(source)?.into_iter().find(|row| row.tree == *tree).ok_or_else(invalid)?;
     if row.incomplete {
         return Err(HostError::new(HostErrorKind::Unsupported, "Git worktree incomplete"));
     }

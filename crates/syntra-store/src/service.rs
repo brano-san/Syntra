@@ -1,6 +1,6 @@
 use crate::*;
 use syntra_core::{
-    ids::{NativeId, ProjectId, WindowId, WorkspaceId},
+    ids::{NativeId, ProjectId, WindowId},
     session::Batch,
     layout::Layout,
     target::{Target, TargetFacts},
@@ -299,15 +299,6 @@ impl Store {
     }
     pub fn add_workspace(&self, p: ProjectId, w: Workspace) -> Result<Ticket<()>> {
         self.action(move |db| catalog::workspace(db, p, w))
-    }
-    pub fn remove_workspace(&self, p: ProjectId, w: WorkspaceId) -> Result<Ticket<()>> {
-        self.transaction(true, move |db| {
-            let unused = "DELETE FROM workspaces WHERE id=?1 AND project=?2 AND EXISTS(SELECT 1 FROM workspaces WHERE project=?2 AND id<>?1) AND NOT EXISTS(SELECT 1 FROM sessions WHERE workspace=?1)";
-            if db.execute(unused, (w.0, p.0))? == 0 {
-                return Err(Error::Missing);
-            }
-            Ok(())
-        })
     }
     pub fn delete_project(&self, p: ProjectId) -> Result<Ticket<()>> {
         self.transaction(true, move |db| {

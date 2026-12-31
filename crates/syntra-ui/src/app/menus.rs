@@ -1222,7 +1222,7 @@ impl App {
                 p.secondary
             } else if matches!(item.action, A::Pick(_, Choice::Permission(PermissionMode::Full))) {
                 p.amber
-            } else if matches!(item.action, A::Open(Panel::Delete(_)) | A::Delete(_) | A::DeleteProject(_) | A::StopGroup(..) | A::Diff(_, diff::Step::ConfirmReject) | A::Worktree(_, worktrees::Step::Remove | worktrees::Step::Delete)) {
+            } else if matches!(item.action, A::Open(Panel::Delete(_)) | A::Delete(_) | A::DeleteProject(_) | A::StopGroup(..) | A::Diff(_, diff::Step::ConfirmReject)) {
                 p.red
             } else {
                 p.text

@@ -1,13 +1,25 @@
 use super::*;
-use syntra_core::git::{copy_folder, leaves_folder, GitData, GitQuery};
+use syntra_core::git::{copy_folder, leaves_folder, leaves_unfinished, GitData, GitQuery, COPY_BRANCH_ONLY};
+
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Source {
+    request: u64,
+    found: Option<Result<String, String>>,
+}
+
+fn powershell(value: &str) -> Option<String> {
+    let safe = !value.is_empty() && !value.starts_with('-') && !value.chars().any(|c| c.is_control() || matches!(c, '"' | '\u{2018}'..='\u{201b}'));
+    safe.then(|| format!("'{}'", value.replace('\'', "''")))
+}
+
+fn posix(value: &str) -> Option<String> {
+    let safe = !value.is_empty() && !value.starts_with('-') && !value.chars().any(char::is_control);
+    safe.then(|| format!("'{}'", value.replace('\'', r"'\''")))
+}
 
 impl App {
     pub(in crate::app) fn can_copy(&self, c: &Chat) -> bool {
         !c.started && c.scope == Scope::Foreground && c.clearing.is_none() && !c.meta.root.path.is_empty() && self.settings.enabled(c.meta.provider) && registered_workspace(self, c)
-    }
-
-    pub(in crate::app) fn copy_operation(&self) -> bool {
-        self.utilities.removal.is_some() || self.creating_copy()
     }
 
     pub(in crate::app) fn creating_copy(&self) -> bool {
@@ -31,13 +43,11 @@ impl App {
             self.error(self.lang().t(L::SlashExpired));
             return;
         };
-        let lookup = token();
-        let root = c.meta.root.clone();
-        let dialog = Dialog {
+        let mut dialog = Dialog {
             title: L::CopyBranch,
             id,
             project: c.meta.project,
-            root: root.clone(),
+            root: c.meta.root.clone(),
             profile: profile(self, c),
             provider: c.meta.provider,
             operation: Utility::WorktreeBranch(String::new()),
@@ -46,15 +56,23 @@ impl App {
             args: String::new(),
             output: None,
             running: None,
-            source: (lookup, None),
+            source: Source::default(),
+            left: None,
         };
-        self.effects.push(Effect::ReadGit { request: lookup, root, query: GitQuery::Copies });
+        self.find_source(&mut dialog);
         self.show(Panel::Utility(Arc::new(dialog)), Rect::default());
     }
 
+    pub(super) fn find_source(&mut self, d: &mut Dialog) {
+        d.source = Source { request: token(), found: None };
+        self.effects.push(Effect::ReadGit { request: d.source.request, root: d.root.clone(), query: GitQuery::Copies });
+    }
+
     pub(super) fn track_copy(&mut self, request: u64, mut d: Arc<Dialog>) {
+        let top = self.copy_top(&d).map(str::to_owned);
         let edit = Arc::make_mut(&mut d);
         edit.running = Some((request, false));
+        edit.source.found = top.map(Ok);
         edit.input = false;
         self.utilities.pending.insert(request, d.clone());
         self.show(Panel::Utility(d), Rect::default());
@@ -71,14 +89,18 @@ impl App {
         self.show(Panel::Utility(d), Rect::default());
     }
 
-    pub(in crate::app) fn copy_source(&mut self, request: u64, data: Option<&GitData>) -> bool {
+    pub(in crate::app) fn copy_source(&mut self, request: u64, data: Option<&GitData>, reason: Option<&str>) -> bool {
         let open = self.popup.as_mut().and_then(|p| if let Panel::Utility(d) = &mut p.kind { Some(d) } else { None });
         let mut known = false;
-        for d in self.utilities.pending.values_mut().chain(open).filter(|d| d.source.0 == request) {
+        for d in self.utilities.pending.values_mut().chain(open).filter(|d| d.source.request == request) {
             known = true;
-            if let Some(GitData::Copies { root, .. }) = data {
-                Arc::make_mut(d).source.1 = Some(root.clone());
+            if d.running.is_some() {
+                continue;
             }
+            Arc::make_mut(d).source.found = Some(match data {
+                Some(GitData::Copies { root, .. }) => Ok(root.clone()),
+                _ => Err(reason.unwrap_or_default().to_owned()),
+            });
         }
         if known {
             self.refresh_choices();
@@ -94,36 +116,116 @@ impl App {
         self.refresh_choices();
     }
 
-    pub(super) fn copy_refused(&mut self, d: &Dialog, detail: &str) {
-        let l = self.lang();
-        let reason = l.pick(detail);
+    pub(super) fn copy_refused(&mut self, mut d: Arc<Dialog>, detail: &str) {
+        let reason = self.lang().pick(detail).into_owned();
         let (Utility::Worktree(name) | Utility::WorktreeBranch(name)) = &d.operation else { return self.error(reason) };
-        if !leaves_folder(detail) {
-            self.error(reason);
+        if detail == COPY_BRANCH_ONLY {
+            self.error(format!("{reason} {name}"));
             return;
         }
-        let stopped = if matches!(d.running, Some((_, true))) {
-            if l.0 {
-                "Создание остановлено. "
-            } else {
-                "Creation stopped. "
-            }
-        } else {
-            ""
-        };
-        self.error(format!("{stopped}{reason} {}", self.new_copy_path(d, name)));
+        let Some(path) = self.new_copy_path(&d, name).filter(|_| leaves_folder(detail)) else { return self.error(reason) };
+        if self.closing || self.current() != Some(d.id) || self.popup.is_some() {
+            self.error(format!("{reason} {path}"));
+            return;
+        }
+        let edit = Arc::make_mut(&mut d);
+        edit.output = Some(path.into());
+        edit.running = None;
+        edit.left = Some(detail.into());
+        self.toast = None;
+        self.show(Panel::Utility(d), Rect::default());
     }
 
-    fn new_copy_path(&self, d: &Dialog, name: &str) -> String {
-        let known = self.navigation.stats.get(&d.root).map(|stats| stats.worktree.as_str()).or(d.source.1.as_deref());
-        let top = known.map(|top| top.trim_end_matches(['/', '\\']));
-        let Some((at, stem)) = top.and_then(|top| top.rfind(['/', '\\']).map(|at| (&top[..=at], &top[at + 1..]))) else { return copy_folder("…", name) };
-        format!("{at}{}", copy_folder(stem, name))
+    fn copy_top<'a>(&'a self, d: &'a Dialog) -> Option<&'a str> {
+        d.source.found.as_ref().and_then(|found| found.as_deref().ok()).or_else(|| self.navigation.stats.get(&d.root).map(|stats| stats.worktree.as_str()))
+    }
+
+    pub(super) fn new_copy_path(&self, d: &Dialog, name: &str) -> Option<String> {
+        let top = self.copy_top(d)?.trim_end_matches(['/', '\\']);
+        let at = top.rfind(['/', '\\'])? + 1;
+        Some(format!("{}{}", &top[..at], copy_folder(&top[at..], name)))
+    }
+
+    pub(super) fn copy_place(&self, d: &Dialog, name: &str, rows: &mut Vec<Item>) -> bool {
+        let l = self.lang();
+        if let Some(path) = self.new_copy_path(d, name) {
+            rows.push(Item::new(path.as_str(), Action::Disabled).value(if l.0 { "Новая папка" } else { "New folder" }).help(&path));
+            return true;
+        }
+        match &d.source.found {
+            Some(Err(reason)) if !reason.is_empty() => lines(rows, &l.pick(reason)),
+            Some(_) => lines(rows, l.t(L::TreeList)),
+            None => rows.push(Item::new(l.t(L::Checking), Action::Disabled)),
+        }
+        rows.push(Item::new(l.t(L::Cancel), Action::Dismiss));
+        false
+    }
+
+    fn git_command(&self, target: &Target, root: &str, args: &str, path: Option<&str>) -> Option<String> {
+        let quote = if cfg!(windows) || !target.is_local() { powershell } else { posix };
+        let path = path.map_or(Some(String::new()), |path| quote(path).map(|path| format!(" {path}")))?;
+        let command = format!("git -C {} worktree {args}{path}", quote(root)?);
+        let Target::Wsl(wsl) = target else { return Some(command) };
+        if root.contains('\\') || path.contains('\\') {
+            return None;
+        }
+        Some(format!("wsl.exe -d {} -u {} --exec {command}", powershell(&wsl.distro)?, powershell(&wsl.user)?))
+    }
+
+    pub(in crate::app) fn own_removal_rows(&self, target: &Target, root: &str, path: &str, unfinished: bool, rows: &mut Vec<Item>) {
+        let l = self.lang();
+        let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
+        rows.push(Item::new(say("Open folder", "Открыть папку"), Action::OpenCopy(TargetPath { target: target.clone(), path: path.into() })));
+        let mut command = |args: &'static str, path: Option<&str>| {
+            let label = if cfg!(windows) { L::CopyPowerShell } else { L::Copy };
+            let shown = format!("git worktree {args}");
+            rows.push(match self.git_command(target, root, args, path) {
+                Some(full) => Item::new(shown, Action::CopyCommand(full.clone())).value(l.t(label)).tip(full).decor(Decor::Command),
+                None => Item::new(shown, Action::Disabled).decor(Decor::Diagnostic),
+            });
+        };
+        if unfinished {
+            command("unlock", Some(path));
+        }
+        command("remove", Some(path));
+        if unfinished {
+            command("prune", None);
+        }
+        lines(
+            rows,
+            if unfinished {
+                say(
+                    "Syntra does not delete working copies. First check the folder for files you need. Run unlock, then remove. Git refuses to remove a copy with missing files. In that case delete the folder yourself and run prune. The branch stays, commits outside any branch are lost.",
+                    "Syntra не удаляет рабочие копии. Сначала проверьте, нет ли в папке нужных файлов. Выполните unlock, затем remove. Git откажет, если в копии не хватает файлов. Тогда удалите папку сами и выполните prune. Ветка останется, коммиты вне веток потеряются.",
+                )
+            } else {
+                say(
+                    "Syntra does not delete working copies. The remove command refuses if there are changed or new files, but deletes ignored files such as .env and build output without a warning. The branch stays, commits outside any branch are lost.",
+                    "Syntra не удаляет рабочие копии. Команда remove откажет, если есть изменённые или новые файлы, но удалит без предупреждения игнорируемые, например .env и сборку. Ветка останется, коммиты вне веток потеряются.",
+                )
+            },
+        );
     }
 
     pub(super) fn copy_rows(&self, d: &Dialog, p: &Popup, rows: &mut Vec<Item>) {
         let l = self.lang();
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
+        if let (Some(path), Some(detail)) = (&d.output, &d.left) {
+            let unfinished = leaves_unfinished(detail);
+            lines(rows, &l.pick(detail));
+            rows.push(Item::new(path.as_ref(), Action::CopyCommand(path.to_string())).value(l.t(L::CopyPath)).help(path.as_ref()));
+            if let Utility::WorktreeBranch(name) = &d.operation {
+                rows.push(Item::new(name.as_str(), Action::Disabled).value(say("Branch", "Ветка")));
+            }
+            if unfinished {
+                lines(rows, say("Files are missing, so the copy cannot be connected.", "Часть файлов отсутствует, поэтому подключить копию нельзя."));
+            } else {
+                rows.push(Item::new(l.t(L::ExistingTree), Action::Worktree(p.field, worktrees::Step::Browse(d.project, d.root.clone()))));
+            }
+            self.own_removal_rows(&d.root.target, &d.root.path, path, unfinished, rows);
+            rows.push(Item::new(l.t(L::Close), Action::Dismiss));
+            return;
+        }
         if let Some(path) = &d.output {
             let moved = self.chats.get(&d.id).is_some_and(|c| c.meta.root.target == d.root.target && c.meta.root.path == *path);
             let waiting = self.folders.iter().any(|f| f.root.target == d.root.target && f.root.path == *path);
@@ -146,18 +248,22 @@ impl App {
             _ if typed.is_empty() => say("branch", "ветка"),
             _ => typed,
         };
-        let path = self.new_copy_path(d, name);
         rows.push(Item::new(d.root.path.as_ref(), Action::Disabled).help(d.root.path.as_ref()));
-        rows.push(Item::new(path.as_str(), Action::Disabled).value(say("New folder", "Новая папка")).help(&path));
+        if !self.copy_place(d, name, rows) {
+            return;
+        }
         match d.running {
             Some((_, true)) => {
-                lines(rows, say("Stopping Git and removing the files it created. This can take several minutes.", "Останавливаю Git и убираю созданные им файлы. Это может занять несколько минут."));
+                lines(rows, say("Stopping Git. Files already written stay on disk.", "Останавливаю Git. Уже записанные файлы останутся на диске."));
                 rows.push(Item::new(l.t(L::Close), Action::Dismiss));
             }
             Some((request, false)) => {
                 lines(
                     rows,
-                    say("Git is writing the files. A large repository can take several minutes, 30 at most. Quitting Syntra stops the creation.", "Git записывает файлы. Для большого репозитория нужно несколько минут, предел 30 минут. Выход из Syntra прервёт создание."),
+                    say(
+                        "Git is writing the files. A large repository can take several minutes, 30 at most. Cancelling or quitting Syntra stops Git and leaves an unfinished copy on disk.",
+                        "Git записывает файлы. Для большого репозитория нужно несколько минут, предел 30 минут. Отмена или выход из Syntra остановит Git, на диске останется незавершённая копия.",
+                    ),
                 );
                 rows.push(Item::new(say("Continue in background", "Продолжить в фоне"), Action::Dismiss));
                 rows.push(Item::new(say("Cancel creation", "Отменить создание"), Action::CancelCopy(request)));

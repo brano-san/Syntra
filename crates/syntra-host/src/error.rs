@@ -69,7 +69,8 @@ impl fmt::Display for HostError {
             "invalid environment key" | "invalid PATH" => phrase!("The launch environment is invalid. Check variable names and PATH.", "Неверные переменные окружения. Проверьте имена переменных и PATH."),
             "Git worktree unavailable" => phrase!("Cannot locate a Git worktree. Check that the selected folder belongs to a repository.", "Не найдена рабочая копия Git. Проверьте, что выбранная папка входит в репозиторий."),
             "Git worktree creation failed" => phrase!("Git could not create the worktree. Check HEAD and write access to the parent folder.", "Git не создал рабочую копию. Проверьте наличие коммита HEAD и права на запись в родительской папке."),
-            "Git worktree creation cancelled" => git::COPY_CANCELLED,
+            "Git worktree unfinished" => git::COPY_UNFINISHED,
+            "Git branch without worktree" => git::COPY_BRANCH_ONLY,
             "Git worktree created with errors" => git::COPY_FAILED,
             "Git worktree timed out" => git::COPY_TIMED_OUT,
             "Git branch exists" => git::BRANCH_EXISTS,
@@ -77,7 +78,7 @@ impl fmt::Display for HostError {
             "Git worktree incomplete" => {
                 phrase!("Git has not finished this copy, so files are missing. It cannot be connected.", "Git не закончил эту копию, часть файлов отсутствует. Подключить её нельзя.")
             }
-            "Git main worktree" => phrase!("This is the main working copy. Syntra does not remove it.", "Это основная рабочая копия. Syntra её не удаляет."),
+
             "Git command failed" => phrase!("Git returned an error. Check repository access and run git status in the selected environment.", "Git завершился с ошибкой. Проверьте доступ к репозиторию и выполните git status в выбранной среде."),
             "invalid or changed Git selection" => phrase!("The Git selection changed or is no longer available. Refresh changes and select it again.", "Выбранные данные Git изменились или недоступны. Обновите список изменений и повторите выбор."),
             "Git cache unavailable" => phrase!("The Git status cache is unavailable. Restart Syntra to reload it.", "Кэш состояния Git недоступен. Перезапустите Syntra для его обновления."),
@@ -126,7 +127,7 @@ impl fmt::Display for HostError {
             "incompatible host protocol" | "working copies require a newer host protocol" | "File review requires host protocol 5" | "Git inspection requires host protocol 4" | "Commands require host protocol 3" | "Git counters require host protocol 2" => {
                 phrase!("The helper protocol is incompatible. Update Syntra and reconnect the environment.", "Версия протокола помощника несовместима. Обновите Syntra и заново подключите среду.")
             }
-            reason => git::Kept::ALL.iter().find(|kept| kept.reason() == reason).map_or_else(|| fallback(self.kind), |kept| kept.phrase()),
+            _ => fallback(self.kind),
         })
     }
 }

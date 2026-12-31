@@ -10,7 +10,6 @@ const UNTRACKED_BYTES: u64 = 32 << 20;
 pub(super) struct Git<'a> {
     exe: String,
     launch: Launch,
-    unfiltered: usize,
     stop: &'a AtomicBool,
     deadline: Instant,
 }
@@ -46,7 +45,7 @@ impl<'a> Git<'a> {
         };
         launch.env.extend([("PATH", path.to_string_lossy().as_ref()), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("LC_ALL", "C")].map(|(key, value)| (key.into(), Some(value.into()))));
         let exe = resolve::prepare(&mut launch)?;
-        let mut git = Self { exe, unfiltered: launch.args.len(), launch, stop, deadline: Instant::now() + Duration::from_secs(10) };
+        let mut git = Self { exe, launch, stop, deadline: Instant::now() + Duration::from_secs(10) };
         let (keys, truncated) = git.run(&["config", "--name-only", "--list", "-z"])?;
         let mut filters = HashSet::new();
         for key in keys.split(|b| *b == 0).filter(|key| key.starts_with(b"filter.")) {
@@ -68,55 +67,10 @@ impl<'a> Git<'a> {
         Ok(git)
     }
 
-    pub(super) fn until(mut self, deadline: Instant) -> Self {
-        self.deadline = deadline;
-        self
-    }
-
-    pub(super) fn with_filters(mut self) -> Self {
-        self.launch.args.truncate(self.unfiltered);
-        self
-    }
-
-    pub(super) fn set(&mut self, name: &str, value: &str) {
-        self.launch.env.push((name.into(), Some(value.into())));
-    }
-
-    pub(super) fn deadline(&self) -> Instant {
-        self.deadline
-    }
-
-    fn launch(&self, args: &[&str]) -> Launch {
+    pub(super) fn run(&self, args: &[&str]) -> Result<(Vec<u8>, bool), HostError> {
         let mut launch = self.launch.clone();
         launch.args.extend(args.iter().map(|arg| (*arg).into()));
-        launch
-    }
-
-    pub(super) fn run(&self, args: &[&str]) -> Result<(Vec<u8>, bool), HostError> {
-        self.limited(args, MAX_OUTPUT)
-    }
-
-    pub(super) fn limited(&self, args: &[&str], limit: usize) -> Result<(Vec<u8>, bool), HostError> {
-        process::capture(&self.exe, &self.launch(args), limit, self.deadline.saturating_duration_since(Instant::now()), self.stop)
-    }
-
-    pub(super) fn stream(&self, args: &[&str], input: Vec<u8>) -> Result<Stream<'a>, HostError> {
-        let mut tree = process::Tree::start(&self.exe, &self.launch(args), true, false)?;
-        let mut stdin = tree.child.stdin.take().ok_or_else(|| io::Error::other("no stdin"))?;
-        let mut stdout = tree.child.stdout.take().ok_or_else(|| io::Error::other("no stdout"))?;
-        std::thread::Builder::new().spawn(move || stdin.write_all(&input))?;
-        let (tx, output) = bounded(4);
-        std::thread::Builder::new().spawn(move || loop {
-            let mut chunk = vec![0; 64 << 10];
-            match stdout.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => chunk.truncate(n),
-            }
-            if tx.send(chunk).is_err() {
-                break;
-            }
-        })?;
-        Ok(Stream { tree, output, chunk: Vec::new(), at: 0, stop: self.stop, deadline: self.deadline })
+        process::capture(&self.exe, &launch, MAX_OUTPUT, self.deadline.saturating_duration_since(Instant::now()), self.stop)
     }
 
     pub(super) fn complete(&self, args: &[&str]) -> Result<Vec<u8>, HostError> {
@@ -125,55 +79,6 @@ impl<'a> Git<'a> {
             return Err(HostError::new(HostErrorKind::TooLarge, "Git output too large"));
         }
         Ok(bytes)
-    }
-}
-
-pub(super) struct Stream<'a> {
-    tree: process::Tree,
-    output: Receiver<Vec<u8>>,
-    chunk: Vec<u8>,
-    at: usize,
-    stop: &'a AtomicBool,
-    deadline: Instant,
-}
-
-impl Stream<'_> {
-    fn available(&mut self) -> Result<&[u8], HostError> {
-        while self.at == self.chunk.len() {
-            check(self.stop)?;
-            if Instant::now() >= self.deadline {
-                return Err(HostError::new(HostErrorKind::Io, "command timed out"));
-            }
-            match self.output.recv_timeout(Duration::from_millis(50)) {
-                Ok(chunk) => (self.chunk, self.at) = (chunk, 0),
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Ok(&[]),
-            }
-        }
-        Ok(&self.chunk[self.at..])
-    }
-
-    pub(super) fn matches(&mut self, mut expected: &[u8]) -> Result<bool, HostError> {
-        while !expected.is_empty() {
-            let available = self.available()?;
-            let size = available.len().min(expected.len());
-            if size == 0 || available[..size] != expected[..size] {
-                return Ok(false);
-            }
-            self.at += size;
-            expected = &expected[size..];
-        }
-        Ok(true)
-    }
-
-    pub(super) fn ended(&mut self) -> Result<bool, HostError> {
-        Ok(self.available()?.is_empty())
-    }
-}
-
-impl Drop for Stream<'_> {
-    fn drop(&mut self) {
-        self.tree.stop(true);
     }
 }
 

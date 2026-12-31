@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(50);
 const COPY_WAIT: Duration = Duration::from_secs(2160);
-const CLEANUP_WAIT: Duration = Duration::from_secs(300);
+const STOP_WAIT: Duration = Duration::from_secs(120);
 fn wire_tag(tag: Option<NativeId>) -> NativeId {
     tag.map_or_else(|| NativeId::from(""), |tag| format!("+{}", tag.as_str()).into())
 }
@@ -287,7 +287,7 @@ impl Hosts {
                 Err(RecvTimeoutError::Timeout) => {
                     if !cancelled && cancel.check().is_err() {
                         cancelled = true;
-                        deadline = Instant::now() + CLEANUP_WAIT;
+                        deadline = Instant::now() + STOP_WAIT;
                         if !handle.send(ToHost::Cancel { id }) {
                             return Err(Error::Host(unknown()));
                         }
@@ -329,7 +329,7 @@ impl Hosts {
             Request::Maintenance { .. } => Duration::from_secs(240),
             _ => REPLY_WAIT,
         };
-        let copies = matches!(&request, Request::Utility { operation, .. } if operation.changes_copies());
+        let copies = matches!(&request, Request::Utility { operation, .. } if operation.creates_copy());
         let id = handle.request(request);
         if copies {
             return Self::settle(&handle, id, &requests.expect(id), cancel, COPY_WAIT);

@@ -225,8 +225,8 @@ impl App {
                     Setting::Untracked,
                 ),
                 switch(
-                    say("Manage working copies", "Управление рабочими копиями"),
-                    say("Create a Git working copy from the project menu of a new chat, and remove copies that Syntra created", "Создание рабочей копии Git из меню проекта в новом чате и удаление копий, созданных Syntra"),
+                    say("Create working copies", "Создание рабочих копий"),
+                    say("Offer a Git working copy with its own branch in the project menu of a new chat", "Предлагать рабочую копию Git с отдельной веткой в меню проекта нового чата"),
                     v.chat_copies,
                     Setting::ChatCopies,
                 ),

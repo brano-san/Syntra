@@ -15,15 +15,11 @@ pub enum Utility {
     Daemon(String),
     Cloud { environment: String, prompt: String },
     WorktreeBranch(String),
-    RemoveWorktree(crate::git::Worktree),
 }
 
 impl Utility {
     pub fn creates_copy(&self) -> bool {
         matches!(self, Self::Worktree(_) | Self::WorktreeBranch(_))
-    }
-    pub fn changes_copies(&self) -> bool {
-        self.creates_copy() || matches!(self, Self::RemoveWorktree(_))
     }
     pub fn account_bound(&self) -> bool {
         matches!(self, Self::Cloud { .. } | Self::Logout(_)) || matches!(self,Self::Daemon(name) if name!="version")

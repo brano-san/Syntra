@@ -89,12 +89,7 @@ fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspecti
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let id = host.request(Request::ProcessUsage);
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
-    let tree = syntra_core::git::Worktree { path: "/copy".into(), head: "a".repeat(40), branch: None };
-    for request in [
-        Request::ReadGit { cwd: "/repo".into(), query: GitQuery::Copies },
-        Request::Utility { cwd: "/repo".into(), operation: syntra_core::command::Utility::WorktreeBranch("one".into()) },
-        Request::Utility { cwd: "/repo".into(), operation: syntra_core::command::Utility::RemoveWorktree(tree) },
-    ] {
+    for request in [Request::ReadGit { cwd: "/repo".into(), query: GitQuery::Copies }, Request::Utility { cwd: "/repo".into(), operation: syntra_core::command::Utility::WorktreeBranch("one".into()) }] {
         let id = host.request(request);
         assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     }
