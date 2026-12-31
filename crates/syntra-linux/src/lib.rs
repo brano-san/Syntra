@@ -43,16 +43,16 @@ pub use window::run;
 
 const OPENER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
 
-pub fn open_path(path: &std::path::Path) -> bool {
-    atspi::portal::open_path("", path, OPENER_PATIENCE)
+pub fn open_path(path: &std::path::Path, late: impl FnOnce() + Send + 'static) -> bool {
+    atspi::portal::open_path("", path, OPENER_PATIENCE, late)
 }
 
-pub fn reveal_path(path: &std::path::Path) -> bool {
-    atspi::portal::reveal(path, OPENER_PATIENCE)
+pub fn reveal_path(path: &std::path::Path, late: impl FnOnce() + Send + 'static) -> bool {
+    atspi::portal::reveal(path, OPENER_PATIENCE, late)
 }
 
-pub fn open_url(url: &str) -> bool {
-    atspi::portal::open_url("", url, OPENER_PATIENCE)
+pub fn open_url(url: &str, late: impl FnOnce() + Send + 'static) -> bool {
+    atspi::portal::open_url("", url, OPENER_PATIENCE, late)
 }
 
 pub fn notify(title: &str, body: &str) -> bool {

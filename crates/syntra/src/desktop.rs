@@ -33,8 +33,35 @@ pub enum SaveSource {
 }
 
 pub enum Ask {
+    Failed(&'static str),
     CopyPng(Vec<u8>),
     SaveAs { source: SaveSource, name: String },
+}
+
+enum Launch<'a> {
+    Url(&'a str),
+    Path(&'a Path),
+    Reveal(&'a Path),
+}
+
+impl Launch<'_> {
+    #[cfg(target_os = "linux")]
+    fn start(self, late: impl FnOnce() + Send + 'static) -> bool {
+        match self {
+            Self::Url(url) => platform::open_url(url, late),
+            Self::Path(path) => platform::open_path(path, late),
+            Self::Reveal(path) => platform::reveal_path(path, late),
+        }
+    }
+
+    #[cfg(windows)]
+    fn start(self, _: impl FnOnce() + Send + 'static) -> bool {
+        match self {
+            Self::Url(url) => platform::open_url(url),
+            Self::Path(path) => platform::open_path(path),
+            Self::Reveal(path) => platform::reveal_path(path),
+        }
+    }
 }
 
 pub struct Desktop {
@@ -140,28 +167,31 @@ pub fn save_copy(hosts: &Hosts, source: &SaveSource, destination: &Path) -> Resu
     result
 }
 
+fn send(asks: &Sender<Ask>, waker: &dyn Waker, ask: Ask) -> Result<()> {
+    asks.try_send(ask).map_err(|e| if e.is_full() { Error::Busy } else { Error::Closed })?;
+    waker.wake();
+    Ok(())
+}
+
 impl Desktop {
     fn ask(&self, ask: Ask) -> Result<()> {
-        self.asks.try_send(ask).map_err(|e| if e.is_full() { Error::Busy } else { Error::Closed })?;
-        self.waker.wake();
-        Ok(())
+        send(&self.asks, self.waker.as_ref(), ask)
+    }
+
+    fn launch(&self, target: Launch<'_>, message: &'static str) -> Result<()> {
+        let (asks, waker) = (self.asks.clone(), self.waker.clone());
+        opened(target.start(move || drop(send(&asks, waker.as_ref(), Ask::Failed(message)))), message)
     }
 }
 
-fn executable(shown: bool) -> Error {
-    let reason = if shown {
-        phrase!(
-            "The file is marked as executable, so Syntra shows it in the file manager instead of opening it. Clear the executable permission to open it here.",
-            "Файл помечен как исполняемый, поэтому Syntra показывает его в файловом менеджере и не открывает. Чтобы открыть файл отсюда, снимите разрешение на выполнение."
-        )
-    } else {
-        phrase!(
-            "The file is marked as executable, so Syntra does not open it, and the file manager could not show it. Clear the executable permission to open it here.",
-            "Файл помечен как исполняемый, поэтому Syntra его не открывает, а файловый менеджер не смог его показать. Чтобы открыть файл отсюда, снимите разрешение на выполнение."
-        )
-    };
-    Error::Service(reason.into())
-}
+const EXECUTABLE_SHOWN: &str = phrase!(
+    "The file is marked as executable, so Syntra shows it in the file manager instead of opening it. Clear the executable permission to open it here.",
+    "Файл помечен как исполняемый, поэтому Syntra показывает его в файловом менеджере и не открывает. Чтобы открыть файл отсюда, снимите разрешение на выполнение."
+);
+const EXECUTABLE_HIDDEN: &str = phrase!(
+    "The file is marked as executable, so Syntra does not open it, and the file manager could not show it. Clear the executable permission to open it here.",
+    "Файл помечен как исполняемый, поэтому Syntra его не открывает, а файловый менеджер не смог его показать. Чтобы открыть файл отсюда, снимите разрешение на выполнение."
+);
 
 fn opened(success: bool, message: &'static str) -> Result<()> {
     if success {
@@ -249,9 +279,9 @@ impl WorkPort for Desktop {
     fn resource(&self, source: TargetPath, action: OpenAction, _line: Option<u32>, image: Option<DecodedImage>, _cancel: &Cancellation) -> Result<()> {
         let path = native_path(&source)?;
         match action {
-            OpenAction::Open if open_document(&path) || path.is_dir() => opened(platform::open_path(&path), phrase!("Check access and the default application for this file type.", "Проверьте права доступа и приложение по умолчанию для этого типа файлов.")),
-            OpenAction::Open if executable_text(&path) => Err(executable(platform::reveal_path(&path))),
-            OpenAction::Open | OpenAction::Reveal => opened(platform::reveal_path(&path), phrase!("The file manager could not show this item. Check that the folder still exists.", "Файловый менеджер не смог показать объект. Проверьте, существует ли папка.")),
+            OpenAction::Open if open_document(&path) || path.is_dir() => self.launch(Launch::Path(&path), phrase!("Check access and the default application for this file type.", "Проверьте права доступа и приложение по умолчанию для этого типа файлов.")),
+            OpenAction::Open if executable_text(&path) => self.launch(Launch::Reveal(&path), EXECUTABLE_HIDDEN).and(Err(Error::Service(EXECUTABLE_SHOWN.into()))),
+            OpenAction::Open | OpenAction::Reveal => self.launch(Launch::Reveal(&path), phrase!("The file manager could not show this item. Check that the folder still exists.", "Файловый менеджер не смог показать объект. Проверьте, существует ли папка.")),
             OpenAction::Preview(_) => Err(Error::Unsupported),
             OpenAction::CopyImage => self.ask(Ask::CopyPng(encode_png(&image.ok_or(Error::InvalidData)?)?)),
             OpenAction::Save => {
@@ -267,7 +297,7 @@ impl WorkPort for Desktop {
         } else {
             phrase!("The browser did not open. Check your default browser settings.", "Браузер не открылся. Проверьте настройки браузера по умолчанию.")
         };
-        opened(platform::open_url(url), reason)
+        self.launch(Launch::Url(url), reason)
     }
 }
 

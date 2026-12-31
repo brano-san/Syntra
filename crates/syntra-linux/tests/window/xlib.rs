@@ -36,6 +36,8 @@ functions! {
     unmap = c"XUnmapWindow": fn(*mut c_void, c_ulong) -> c_int;
     resize = c"XMoveResizeWindow": fn(*mut c_void, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int;
     window = c"XCreateSimpleWindow": fn(*mut c_void, c_ulong, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong) -> c_ulong;
+    owner = c"XGetSelectionOwner": fn(*mut c_void, c_ulong) -> c_ulong;
+    destroy = c"XDestroyWindow": fn(*mut c_void, c_ulong) -> c_int;
     own = c"XSetSelectionOwner": fn(*mut c_void, c_ulong, c_ulong, c_ulong) -> c_int;
     convert = c"XConvertSelection": fn(*mut c_void, c_ulong, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int;
     change = c"XChangeProperty": fn(*mut c_void, c_ulong, c_ulong, c_ulong, c_int, c_int, *const u8, c_int) -> c_int;
@@ -68,5 +70,36 @@ impl Client {
         // SAFETY: The buffer has the size of an XEvent.
         unsafe { (self.x.next)(self.display, &mut event) };
         (event[0] as c_int, event)
+    }
+
+    pub fn window(&self) -> c_ulong {
+        // SAFETY: The display is open and creates a window owned by this client.
+        unsafe {
+            let window = (self.x.window)(self.display, (self.x.root)(self.display), 0, 0, 1, 1, 0, 0, 0);
+            (self.x.select)(self.display, window, PROPERTY_CHANGES);
+            (self.x.flush)(self.display);
+            window
+        }
+    }
+
+    pub fn time(&self, window: c_ulong) -> c_ulong {
+        let clock = self.atom(c"PROBE_CLOCK");
+        // SAFETY: The display is open and a zero-length value needs no data.
+        unsafe { (self.x.change)(self.display, window, clock, 4, 32, 0, std::ptr::null(), 0) };
+        loop {
+            let (kind, event) = self.next();
+            if kind == PROPERTY_NOTIFY && event[5] as c_ulong == clock {
+                return event[6] as c_ulong;
+            }
+        }
+    }
+
+    pub fn claim(&self, window: c_ulong, time: c_ulong) -> bool {
+        let clipboard = self.atom(c"CLIPBOARD");
+        // SAFETY: The display is open and the window belongs to this client.
+        unsafe {
+            (self.x.own)(self.display, clipboard, window, time);
+            (self.x.owner)(self.display, clipboard) == window
+        }
     }
 }

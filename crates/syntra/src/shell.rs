@@ -263,6 +263,10 @@ impl Shell {
         }
         while let Some(ask) = self.asks.as_ref().and_then(|asks| asks.try_recv().ok()) {
             match ask {
+                Ask::Failed(message) => {
+                    self.app.update(Update::Failure { session: None, message: message.into() });
+                    cx.request_frame();
+                }
                 Ask::CopyPng(png) => {
                     if !cx.set_clipboard_png(&png) {
                         let message = phrase!("Could not put the image on the clipboard. Close any clipboard dialog and try again.", "Не удалось поместить изображение в буфер обмена. Закройте окно буфера обмена и повторите попытку.");
@@ -461,15 +465,41 @@ impl Shell {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn open_diagnostics(&self, folder: &'static Path, _: &mut dyn WindowCx) {
+        let publish = self.runtime.as_ref().map(Runtime::publisher);
+        let failed = move || {
+            syntra_gfx::diagnostics::folder_failed();
+            if let Some(publish) = &publish {
+                let message = phrase!("The log folder did not open. Check your file manager and install xdg-desktop-portal or xdg-utils.", "Папка журналов не открылась. Проверьте файловый менеджер и установите xdg-desktop-portal или xdg-utils.");
+                publish(Update::Failure { session: None, message: message.into() });
+            }
+        };
+        let late = failed.clone();
+        let started = thread::Builder::new().name("syntra-open-folder".into()).spawn(move || {
+            if !syntra_linux::open_path(folder, late.clone()) {
+                late();
+            }
+        });
+        if started.is_err() {
+            failed();
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn open_diagnostics(&self, folder: &'static Path, cx: &mut dyn WindowCx) {
+        if !cx.open_path(folder) {
+            syntra_gfx::diagnostics::folder_failed()
+        }
+    }
+
     fn settle(&mut self, cx: &mut dyn WindowCx) {
         if let Some(window) = self.pending_window.take() {
             cx.restore_placement(window);
             cx.request_frame();
         }
         if let Some(folder) = syntra_gfx::diagnostics::take_folder() {
-            if !cx.open_path(folder) {
-                syntra_gfx::diagnostics::folder_failed()
-            }
+            self.open_diagnostics(folder, cx);
         }
         if self.app.drain_background() || !self.shown && self.runtime.is_some() && self.updates.as_ref().is_some_and(|rx| !rx.is_empty()) {
             if let Some(waker) = &self.waker {

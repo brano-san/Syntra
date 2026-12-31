@@ -19,6 +19,7 @@ const SCENARIO: &str = "SYNTRA_WINDOW_SCENARIO";
 const HIDDEN_ON_WAYLAND: &str = "minimize_hides_the_window_without_frame_callbacks";
 const INHERITED_SOCKET: &str = "broken_inherited_socket_falls_back_to_x11";
 const FROZEN_COMPOSITOR: &str = "frames_stopped_later_hide_the_window";
+const CONTINUOUS_DRAWING: &str = "continuous_drawing_stays_visible";
 const SCENARIOS: &[(&str, fn())] = &[
     ("refused_minimize_keeps_drawing", refused_minimize_keeps_drawing),
     ("minimize_reports_each_visibility_change_once", minimize_reports_each_visibility_change_once),
@@ -27,11 +28,16 @@ const SCENARIOS: &[(&str, fn())] = &[
     ("clipboard_is_saved_by_the_manager_before_exit", clipboard_is_saved_by_the_manager_before_exit),
     ("clipboard_is_saved_through_multiple", clipboard_is_saved_through_multiple),
     ("large_image_is_saved_before_exit", large_image_is_saved_before_exit),
+    ("a_copy_made_right_before_exit_is_saved", a_copy_made_right_before_exit_is_saved),
+    ("exit_leaves_the_clipboard_of_another_program", exit_leaves_the_clipboard_of_another_program),
+    ("a_vanished_requestor_does_not_spoil_the_exit", a_vanished_requestor_does_not_spoil_the_exit),
+    ("another_program_can_copy_during_the_exit", another_program_can_copy_during_the_exit),
     ("exit_is_immediate_without_a_clipboard_manager", exit_is_immediate_without_a_clipboard_manager),
     ("sigterm_ends_the_session", sigterm_ends_the_session),
     ("sigterm_survives_a_full_queue", sigterm_survives_a_full_queue),
     ("failed_opener_is_reported", failed_opener_is_reported),
     (INHERITED_SOCKET, broken_wayland_falls_back_to_x11),
+    (CONTINUOUS_DRAWING, continuous_drawing_stays_visible),
     (FROZEN_COMPOSITOR, frames_stopped_later_hide_the_window),
     (HIDDEN_ON_WAYLAND, minimize_hides_the_window_without_frame_callbacks),
 ];
@@ -98,7 +104,7 @@ pub fn main() {
             let (inherited, _) = std::os::unix::net::UnixStream::pair().unwrap();
             child.env_remove("WAYLAND_DISPLAY").env("WAYLAND_SOCKET", "0").stdin(Stdio::from(std::os::fd::OwnedFd::from(inherited)));
         }
-        if [HIDDEN_ON_WAYLAND, FROZEN_COMPOSITOR].contains(name) {
+        if [HIDDEN_ON_WAYLAND, CONTINUOUS_DRAWING, FROZEN_COMPOSITOR].contains(name) {
             weston = compositor(&tools);
             if weston.is_none() {
                 println!("window scenario {name} skipped: weston is not installed");
@@ -133,15 +139,20 @@ struct Probe {
     frames: Vec<Instant>,
     events: Vec<Event>,
     steps: Vec<(Duration, Step)>,
+    pace: Duration,
     report: Sender<(Vec<Instant>, Vec<Event>)>,
 }
 
 impl Probe {
     fn run(steps: Vec<(u64, Step)>) -> (Vec<Instant>, Vec<Event>) {
+        Self::run_at(Duration::from_millis(50), steps)
+    }
+
+    fn run_at(pace: Duration, steps: Vec<(u64, Step)>) -> (Vec<Instant>, Vec<Event>) {
         let (report, result) = channel();
         let steps = steps.into_iter().map(|(at, step)| (Duration::from_millis(at), step)).collect();
         let options = WindowOptions { title: "Probe".into(), width: 320., height: 240., min_width: 100., min_height: 100., placement: None, visible: true };
-        syntra_linux::run(Self { began: Instant::now(), frames: Vec::new(), events: Vec::new(), steps, report }, options).unwrap();
+        syntra_linux::run(Self { began: Instant::now(), frames: Vec::new(), events: Vec::new(), steps, pace, report }, options).unwrap();
         result.try_recv().unwrap()
     }
 }
@@ -174,7 +185,7 @@ impl Application for Probe {
     }
     fn frame<B: TextBackend>(&mut self, _: &mut Gfx<B>, _: FrameInfo) -> FrameOutcome {
         self.frames.push(Instant::now());
-        FrameOutcome { next: Some(Duration::from_millis(50)), ime: None }
+        FrameOutcome { next: Some(self.pace), ime: None }
     }
     fn accessibility(&mut self) -> Option<Tree> {
         None
@@ -336,14 +347,12 @@ fn keep_clipboard(target: &'static CStr, fetch: Fetch) -> std::sync::mpsc::Recei
     let client = Client::connect();
     let (manager, clipboard, target) = (client.atom(c"CLIPBOARD_MANAGER"), client.atom(c"CLIPBOARD"), client.atom(target));
     let (store, pairs, incremental) = (client.atom(c"PROBE_STORE"), client.atom(c"PROBE_PAIRS"), client.atom(c"INCR"));
-    // SAFETY: The display is open and creates a window owned by this client.
-    let window = unsafe {
-        let window = (client.x.window)(client.display, (client.x.root)(client.display), 0, 0, 1, 1, 0, 0, 0);
-        (client.x.select)(client.display, window, PROPERTY_CHANGES);
+    let window = client.window();
+    // SAFETY: The display is open and the window belongs to this client.
+    unsafe {
         (client.x.own)(client.display, manager, window, 0);
         (client.x.flush)(client.display);
-        window
-    };
+    }
     let (sender, saved) = channel();
     let client = Managed(client);
     std::thread::spawn(move || {
@@ -354,8 +363,7 @@ fn keep_clipboard(target: &'static CStr, fetch: Fetch) -> std::sync::mpsc::Recei
             // SAFETY: Windows and atoms come from the server, output slots are valid and the reply has the XEvent layout.
             unsafe {
                 let ready = match kind {
-                    SELECTION_REQUEST => {
-                        assert_eq!(event[7] as c_ulong, client.atom(c"SAVE_TARGETS"));
+                    SELECTION_REQUEST if event[7] as c_ulong == client.atom(c"SAVE_TARGETS") => {
                         request = Some(event);
                         if fetch == Fetch::Multiple {
                             (client.x.change)(client.display, window, pairs, client.atom(c"ATOM_PAIR"), 32, 0, [target, store].as_ptr().cast(), 2);
@@ -370,6 +378,9 @@ fn keep_clipboard(target: &'static CStr, fetch: Fetch) -> std::sync::mpsc::Recei
                     _ => false,
                 };
                 if ready {
+                    if kind == SELECTION_NOTIFY && fetch == Fetch::Multiple {
+                        assert!(client.claim(window, 0));
+                    }
                     let (mut kind, mut format, mut count, mut left, mut data) = (0, 0, 0, 0, std::ptr::null_mut());
                     (client.x.read)(client.display, window, store, 0, 1 << 24, 1, 0, &mut kind, &mut format, &mut count, &mut left, &mut data);
                     if kind == incremental {
@@ -396,6 +407,10 @@ fn keep_clipboard(target: &'static CStr, fetch: Fetch) -> std::sync::mpsc::Recei
 }
 
 fn quit_after(copy: impl FnOnce(&mut dyn WindowCx) + 'static) -> Duration {
+    quit_after_with(copy, || {})
+}
+
+fn quit_after_with(copy: impl FnOnce(&mut dyn WindowCx) + 'static, before: impl FnOnce() + 'static) -> Duration {
     let (sender, leaving) = channel();
     Probe::run(vec![
         (300, Box::new(move |_, cx| copy(cx))),
@@ -403,6 +418,7 @@ fn quit_after(copy: impl FnOnce(&mut dyn WindowCx) + 'static) -> Duration {
             600,
             Box::new(move |_, cx| {
                 cx.hide();
+                before();
                 sender.send(Instant::now()).unwrap();
                 cx.quit();
             }),
@@ -438,6 +454,76 @@ fn large_image_is_saved_before_exit() {
     let took = quit_after(move |cx| assert!(cx.set_clipboard_png(&copied)));
     assert!(saved.try_recv().unwrap() == png);
     assert!(took < Duration::from_millis(900), "{took:?}");
+}
+
+fn a_copy_made_right_before_exit_is_saved() {
+    let saved = keep_clipboard(c"UTF8_STRING", Fetch::Multiple);
+    Probe::run(vec![(
+        400,
+        Box::new(|_, cx| {
+            assert!(cx.set_clipboard_text("Привет"));
+            cx.quit();
+        }),
+    )]);
+    assert_eq!(saved.try_recv().unwrap(), "Привет".as_bytes());
+}
+
+fn exit_leaves_the_clipboard_of_another_program() {
+    let saved = keep_clipboard(c"UTF8_STRING", Fetch::Single);
+    let (copying, other) = (Client::connect(), Client::connect());
+    let window = copying.window();
+    let quitting = quit_after_with(|cx| assert!(cx.set_clipboard_text("old")), move || assert!(copying.claim(window, 0)));
+    // SAFETY: The display stays open until the end of the scenario.
+    let owner = unsafe { (other.x.owner)(other.display, other.atom(c"CLIPBOARD")) };
+    assert_eq!(owner, window, "{quitting:?}");
+    assert!(saved.try_recv().is_err());
+}
+
+fn a_vanished_requestor_does_not_spoil_the_exit() {
+    let client = Client::connect();
+    let (window, manager) = (client.window(), client.atom(c"CLIPBOARD_MANAGER"));
+    // SAFETY: The display is open and the window belongs to this client.
+    unsafe {
+        (client.x.own)(client.display, manager, window, 0);
+        (client.x.flush)(client.display);
+    }
+    let client = Managed(client);
+    std::thread::spawn(move || {
+        let Managed(client) = { client };
+        while client.next().0 != SELECTION_REQUEST {}
+        let requestor = client.window();
+        // SAFETY: The display is open and the requestor belongs to this client.
+        unsafe {
+            (client.x.convert)(client.display, client.atom(c"CLIPBOARD"), client.atom(c"UTF8_STRING"), client.atom(c"PROBE_STORE"), requestor, 0);
+            (client.x.destroy)(client.display, requestor);
+            (client.x.flush)(client.display);
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    });
+    copy_and_quit();
+}
+
+fn another_program_can_copy_during_the_exit() {
+    let (sender, copied) = channel();
+    let (answer, kept) = channel();
+    let client = Client::connect();
+    let window = client.window();
+    // SAFETY: The display is open and the window belongs to this client.
+    unsafe {
+        (client.x.own)(client.display, client.atom(c"CLIPBOARD_MANAGER"), window, 0);
+        (client.x.flush)(client.display);
+    }
+    let client = Managed(client);
+    std::thread::spawn(move || {
+        let Managed(client) = { client };
+        while client.next().0 != SELECTION_REQUEST {}
+        answer.send(client.claim(window, copied.recv().unwrap())).unwrap();
+        std::mem::forget(client);
+        std::thread::sleep(Duration::from_secs(5));
+    });
+    let clock = Client::connect();
+    Probe::run(vec![(300, Box::new(|_, cx| assert!(cx.set_clipboard_text("old")))), (450, Box::new(move |_, _| sender.send(clock.time(clock.window())).unwrap())), (600, Box::new(|_, cx| cx.quit()))]);
+    assert!(kept.recv_timeout(Duration::from_secs(2)).unwrap());
 }
 
 fn exit_is_immediate_without_a_clipboard_manager() {
@@ -485,14 +571,18 @@ fn opener(script: &str) {
 }
 
 fn failed_opener_is_reported() {
+    let (sender, failures) = channel();
+    let late = move || sender.send(()).unwrap();
     opener("sleep 0.2; exit 3");
-    assert!(!syntra_linux::open_url("https://example.com/"));
+    assert!(!syntra_linux::open_url("https://example.com/", late.clone()));
     opener("exit 0");
-    assert!(syntra_linux::open_url("https://example.com/"));
-    opener("exec sleep 8");
+    assert!(syntra_linux::open_url("https://example.com/", late.clone()));
+    assert!(failures.try_recv().is_err());
+    opener("sleep 4; exit 3");
     let began = Instant::now();
-    assert!(syntra_linux::open_url("https://example.com/"));
-    assert!(began.elapsed() < Duration::from_secs(5));
+    assert!(syntra_linux::open_url("https://example.com/", late.clone()));
+    assert!(began.elapsed() < Duration::from_millis(3900));
+    assert!(failures.recv_timeout(Duration::from_secs(3)).is_ok());
 }
 
 fn frames_stopped_later_hide_the_window() {
@@ -501,4 +591,10 @@ fn frames_stopped_later_hide_the_window() {
     let signal = move |signal| unsafe { assert_eq!(libc::kill(compositor, signal), 0) };
     let (_, events) = Probe::run(vec![(2500, Box::new(move |_, _| signal(libc::SIGSTOP))), (4500, Box::new(move |_, _| signal(libc::SIGCONT))), (6000, Box::new(|_, cx| cx.quit()))]);
     assert_eq!(visibility(&events), [true, false, true], "{events:?}");
+}
+
+fn continuous_drawing_stays_visible() {
+    let (frames, events) = Probe::run_at(Duration::ZERO, vec![(5000, Box::new(|_, cx| cx.quit()))]);
+    assert!(frames.len() > 100, "{} frames", frames.len());
+    assert_eq!(visibility(&events), [true], "{events:?}");
 }

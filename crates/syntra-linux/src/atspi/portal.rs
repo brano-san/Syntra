@@ -7,6 +7,7 @@ const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const CHOOSER_WAIT: Duration = Duration::from_secs(3600);
 const CANCELLED: i64 = 1;
+const LATE_ERRORS: Duration = Duration::from_secs(30);
 
 pub(crate) fn request_path(unique_name: &str, token: &str) -> String {
     format!("{PORTAL_PATH}/request/{}/{token}", unique_name.trim_start_matches(':').replace('.', "_"))
@@ -27,11 +28,17 @@ fn open_request(parent: &str, method: &str, target: V) -> Result<(), Refusal> {
         connection.request(PORTAL, PORTAL_PATH, "org.freedesktop.portal.OpenURI", method, &[V::S(parent.into()), target, V::Props(Vec::new())]).map(|_| ())
     })
 }
-fn open_directly(target: &str, patience: Duration) -> bool {
+fn open_directly(target: &str, patience: Duration, late: impl FnOnce() + Send + 'static) -> bool {
     use std::process::{Command, Stdio};
     let Ok(mut child) = Command::new("xdg-open").arg(target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
-    let (sender, finished) = crossbeam_channel::bounded(1);
-    let _ = std::thread::Builder::new().name("syntra-open".into()).spawn(move || sender.send(child.wait().is_ok_and(|status| status.success())));
+    let began = Instant::now();
+    let (sender, finished) = crossbeam_channel::bounded(0);
+    let _ = std::thread::Builder::new().name("syntra-open".into()).spawn(move || {
+        let opened = child.wait().is_ok_and(|status| status.success());
+        if sender.send(opened).is_err() && !opened && began.elapsed() < LATE_ERRORS {
+            late();
+        }
+    });
     finished.recv_timeout(patience).unwrap_or(true)
 }
 
@@ -83,15 +90,15 @@ pub(super) fn settings(bus: &Conn, motion: &mut Motion, post: &dyn Fn(Event)) {
     }
 }
 
-pub fn open_url(parent: &str, url: &str, patience: Duration) -> bool {
+pub fn open_url(parent: &str, url: &str, patience: Duration, late: impl FnOnce() + Send + 'static) -> bool {
     uri::web_url(url)
         && match open_request(parent, "OpenURI", V::S(url.to_owned())) {
             Ok(()) => true,
-            Err(Refusal::Missing) => open_directly(url, patience),
+            Err(Refusal::Missing) => open_directly(url, patience, late),
             Err(Refusal::Failed) => false,
         }
 }
-pub fn open_path(parent: &str, path: &Path, patience: Duration) -> bool {
+pub fn open_path(parent: &str, path: &Path, patience: Duration, late: impl FnOnce() + Send + 'static) -> bool {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let Ok(file) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path) else {
@@ -102,18 +109,18 @@ pub fn open_path(parent: &str, path: &Path, patience: Duration) -> bool {
     }
     match open_request(parent, "OpenFile", V::Fd(file.as_raw_fd())) {
         Ok(()) => true,
-        Err(Refusal::Missing) => uri::file_uri(path).is_some_and(|uri| open_directly(&uri, patience)),
+        Err(Refusal::Missing) => uri::file_uri(path).is_some_and(|uri| open_directly(&uri, patience, late)),
         Err(Refusal::Failed) => false,
     }
 }
-pub fn reveal(path: &Path, patience: Duration) -> bool {
+pub fn reveal(path: &Path, patience: Duration, late: impl FnOnce() + Send + 'static) -> bool {
     let Some(uri) = uri::file_uri(path) else {
         return false;
     };
     let name = "org.freedesktop.FileManager1";
     match session().ok_or(Refusal::Missing).and_then(|c| c.request(name, "/org/freedesktop/FileManager1", name, "ShowItems", &[V::Strs(vec![uri]), V::S(String::new())])) {
         Ok(_) => true,
-        Err(Refusal::Missing) => path.exists() && path.parent().and_then(uri::file_uri).is_some_and(|folder| open_directly(&folder, patience)),
+        Err(Refusal::Missing) => path.exists() && path.parent().and_then(uri::file_uri).is_some_and(|folder| open_directly(&folder, patience, late)),
         Err(Refusal::Failed) => false,
     }
 }

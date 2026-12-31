@@ -1,6 +1,6 @@
 use super::{Payload, PNG};
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CStr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::event_loop::EventLoopProxy;
@@ -12,7 +12,6 @@ const REPLACE: c_int = 0;
 const PROPERTY_NOTIFY: c_int = 28;
 const PROPERTY_DELETED: c_int = 1;
 const PROPERTY_CHANGES: c_long = 1 << 22;
-const SELECTION_CLEAR: c_int = 29;
 const SELECTION_REQUEST: c_int = 30;
 const SELECTION_NOTIFY: c_int = 31;
 const CHUNK: usize = 64 << 10;
@@ -30,6 +29,9 @@ library_api!(Xlib, "libX11.so.6", {
     free = c"XFree": fn(*mut c_void) -> c_int;
     select = c"XSelectInput": fn(*mut c_void, c_ulong, c_long) -> c_int;
     own = c"XSetSelectionOwner": fn(*mut c_void, c_ulong, c_ulong, c_ulong) -> c_int;
+    sync = c"XSync": fn(*mut c_void, c_int) -> c_int;
+    grab = c"XGrabServer": fn(*mut c_void) -> c_int;
+    ungrab = c"XUngrabServer": fn(*mut c_void) -> c_int;
     send = c"XSendEvent": fn(*mut c_void, c_ulong, c_int, c_long, *mut XEvent) -> c_int;
     convert = c"XConvertSelection": fn(*mut c_void, c_ulong, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int;
     pending = c"XPending": fn(*mut c_void) -> c_int;
@@ -43,6 +45,8 @@ pub(crate) union XEvent {
     space: [c_long; 24],
 }
 
+static PRIVATE_DISPLAY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
 struct Display<'a>(&'a Xlib, *mut c_void);
 
 impl Drop for Display<'_> {
@@ -52,20 +56,26 @@ impl Drop for Display<'_> {
     }
 }
 
+pub(super) struct Copied {
+    pub payload: Arc<Payload>,
+    pub at: Instant,
+    pub window: c_ulong,
+}
+
 pub(crate) struct Handoff {
     done: Arc<AtomicBool>,
     until: Instant,
 }
 
 impl Handoff {
-    pub(super) fn start(proxy: EventLoopProxy, payload: Arc<Payload>) -> Option<Self> {
+    pub(super) fn start(proxy: EventLoopProxy, copied: Copied) -> Option<Self> {
         let done = Arc::new(AtomicBool::new(false));
         let until = Instant::now() + LIMIT;
         let finished = done.clone();
         std::thread::Builder::new()
             .name("syntra-clipboard-save".into())
             .spawn(move || {
-                save(&payload, until);
+                save(&copied, until);
                 finished.store(true, Ordering::Release);
                 proxy.wake_up();
             })
@@ -185,7 +195,58 @@ impl Owner<'_> {
     }
 }
 
-fn save(payload: &Payload, until: Instant) -> bool {
+impl Owner<'_> {
+    unsafe fn server_time(&self) -> Option<c_ulong> {
+        // SAFETY: The caller keeps the display open, the empty value needs no data and only queued events are read.
+        unsafe {
+            (self.x.select)(self.display, self.window, PROPERTY_CHANGES);
+            self.write(self.window, self.atoms.clipboard, XA_ATOM, &[]);
+            (self.x.sync)(self.display, 0);
+            let mut time = None;
+            while (self.x.pending)(self.display) > 0 {
+                let mut event = XEvent { space: [0; 24] };
+                (self.x.next)(self.display, &mut event);
+                if event.kind == PROPERTY_NOTIFY {
+                    time = Some(event.space[6] as c_ulong);
+                }
+            }
+            time
+        }
+    }
+
+    unsafe fn take_over(&self, previous: c_ulong, copied: Instant) -> bool {
+        // SAFETY: The caller keeps the display open and the server grab ends before returning.
+        unsafe {
+            (self.x.grab)(self.display);
+            let taken = (self.x.owner)(self.display, self.atoms.clipboard) == previous && self.server_time().is_some_and(|now| self.claim(now, copied.elapsed()));
+            (self.x.ungrab)(self.display);
+            (self.x.sync)(self.display, 0);
+            taken
+        }
+    }
+
+    unsafe fn claim(&self, now: c_ulong, age: Duration) -> bool {
+        let age = u32::try_from(age.as_millis()).unwrap_or(u32::MAX).min(u32::MAX / 4);
+        let mut delay = 0;
+        loop {
+            let time = (now as u32).wrapping_sub(age - delay).max(1);
+            // SAFETY: The caller keeps the display open and the window belongs to it.
+            unsafe {
+                (self.x.own)(self.display, self.atoms.clipboard, self.window, time.into());
+                if (self.x.owner)(self.display, self.atoms.clipboard) == self.window {
+                    return true;
+                }
+            }
+            if delay == age {
+                return false;
+            }
+            delay = (delay * 2 + 1).min(age);
+        }
+    }
+}
+
+fn save(copied: &Copied, until: Instant) -> bool {
+    let payload = &*copied.payload;
     let Some(x) = Xlib::load() else { return false };
     let formats: &[&CStr] = if payload.kind == PNG { &[c"image/png"] } else { &[c"UTF8_STRING", c"text/plain;charset=utf-8", c"text/plain"] };
     // SAFETY: The connection is private to this thread, every pointer outlives its call and XNextEvent runs only when an event is queued.
@@ -195,6 +256,8 @@ fn save(payload: &Payload, until: Instant) -> bool {
             return false;
         }
         let display = Display(&x, raw);
+        PRIVATE_DISPLAY.store(raw, Ordering::Release);
+        winit::platform::x11::register_xlib_error_hook(Box::new(|display, _| display == PRIVATE_DISPLAY.load(Ordering::Acquire)));
         let d = display.1;
         let atom = |name: &CStr| (x.intern)(d, name.as_ptr(), 0);
         let manager = atom(c"CLIPBOARD_MANAGER");
@@ -204,10 +267,13 @@ fn save(payload: &Payload, until: Instant) -> bool {
         let window = (x.window)(d, (x.root)(d), 0, 0, 1, 1, 0, 0, 0);
         let atoms = Atoms { clipboard: atom(c"CLIPBOARD"), targets: atom(c"TARGETS"), multiple: atom(c"MULTIPLE"), pair: atom(c"ATOM_PAIR"), incremental: atom(c"INCR") };
         let mut owner = Owner { x: &x, display: d, window, atoms, formats: formats.iter().map(|name| atom(name)).collect(), bytes: &payload.bytes, transfers: Vec::new() };
-        (x.own)(d, owner.atoms.clipboard, window, 0);
+        if !owner.take_over(copied.window, copied.at) {
+            return false;
+        }
         let property = atom(c"SYNTRA_SAVE_TARGETS");
         owner.write(window, property, XA_ATOM, &owner.formats);
         (x.convert)(d, manager, atom(c"SAVE_TARGETS"), property, window, 0);
+        let mut confirmed = false;
         loop {
             while (x.pending)(d) > 0 {
                 let mut event = XEvent { space: [0; 24] };
@@ -215,10 +281,12 @@ fn save(payload: &Payload, until: Instant) -> bool {
                 match event.kind {
                     SELECTION_REQUEST => owner.answer(&event.space),
                     PROPERTY_NOTIFY if event.space[7] as c_int == PROPERTY_DELETED => owner.advance(event.space[4] as c_ulong, event.space[5] as c_ulong),
-                    SELECTION_CLEAR => return false,
-                    SELECTION_NOTIFY if event.space[4] as c_ulong == owner.window => return event.space[7] != 0,
+                    SELECTION_NOTIFY if event.space[4] as c_ulong == owner.window => confirmed = true,
                     _ => {}
                 }
+            }
+            if confirmed && owner.transfers.is_empty() {
+                return true;
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {

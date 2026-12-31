@@ -41,6 +41,7 @@ library_api!(X11, "libX11.so.6", {
     change = c"XChangeProperty": fn(*mut c_void, c_ulong, c_ulong, c_ulong, c_int, c_int, *const u8, c_int) -> c_int;
     delete = c"XDeleteProperty": fn(*mut c_void, c_ulong, c_ulong) -> c_int;
     flush = c"XFlush": fn(*mut c_void) -> c_int;
+    sync = c"XSync": fn(*mut c_void, c_int) -> c_int;
     geometry = c"XGetGeometry": fn(*mut c_void, c_ulong, *mut c_ulong, *mut c_int, *mut c_int, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> c_int;
 });
 
@@ -116,6 +117,13 @@ fn set_x11_blur(display: DisplayHandle<'_>, window: c_ulong, enabled: bool) {
         }
         (api.flush)(d);
     }
+}
+
+fn settled_x11_window(window: &dyn Window) -> Option<c_ulong> {
+    let (RawDisplayHandle::Xlib(display), RawWindowHandle::Xlib(handle)) = (window.display_handle().ok()?.as_raw(), window.window_handle().ok()?.as_raw()) else { return None };
+    // SAFETY: The borrowed window keeps the display open during the call.
+    unsafe { (X11::load()?.sync)(display.display?.as_ptr(), 0) };
+    Some(handle.window)
 }
 
 fn alpha_visual(window: &dyn Window) -> bool {
@@ -295,6 +303,12 @@ impl State {
                 self.probe.get_or_insert_with(|| Probe { due: Instant::now() + PROBE_STEP, left: 1, missed: 0 });
             }
         }
+    }
+    fn frame_arrived(&mut self) -> bool {
+        if let Some(probe) = &mut self.probe {
+            probe.missed = 0;
+        }
+        std::mem::take(&mut self.awaiting_frame) && self.wayland
     }
     fn watch_visibility(&mut self) {
         if self.visible && !self.minimized {
@@ -489,20 +503,20 @@ impl WindowCx for Cx<'_> {
         self.state.clipboard.write(self.el, TypeHint::Image { extension_hint: Some("png") }, png)
     }
     fn open_url(&mut self, url: &str) -> bool {
-        atspi::open_url(&self.state.parent, url, Duration::ZERO)
+        atspi::open_url(&self.state.parent, url, Duration::ZERO, opener_failed)
     }
     fn open_path(&mut self, path: &Path) -> bool {
-        atspi::open_path(&self.state.parent, path, Duration::ZERO)
+        atspi::open_path(&self.state.parent, path, Duration::ZERO, opener_failed)
     }
     fn reveal_path(&mut self, path: &Path) -> bool {
-        atspi::reveal(path, Duration::ZERO)
+        atspi::reveal(path, Duration::ZERO, opener_failed)
     }
     fn announce(&mut self, text: &str, urgent: bool) {
         atspi::announce(text, urgent);
     }
     fn quit(&mut self) {
         if self.state.leaving.is_none() {
-            self.state.leaving = self.state.clipboard.hand_over(self.el);
+            self.state.leaving = settled_x11_window(&*self.state.window).and_then(|window| self.state.clipboard.hand_over(self.el, window));
             if self.state.leaving.is_none() {
                 self.el.exit();
             }
@@ -678,7 +692,7 @@ impl Cx<'_> {
     fn event(&mut self, app: &mut impl Application, event: WindowEvent) -> Result<(), LinuxError> {
         let mods = self.state.mods;
         let returned = match event {
-            WindowEvent::RedrawRequested => std::mem::take(&mut self.state.awaiting_frame) && self.el.is_wayland(),
+            WindowEvent::RedrawRequested => self.state.frame_arrived(),
             WindowEvent::KeyboardInput { is_synthetic: false, .. } | WindowEvent::PointerMoved { .. } | WindowEvent::PointerButton { .. } => true,
             _ => false,
         };
@@ -834,6 +848,9 @@ struct Runner<A> {
     events: crossbeam_channel::Receiver<Event>,
     sender: crossbeam_channel::Sender<Event>,
     waker: Arc<Proxy>,
+}
+fn opener_failed() {
+    syntra_gfx::diagnostics::warn("desktop.open_failed");
 }
 fn window_error(e: impl std::fmt::Display) -> LinuxError {
     LinuxError::Window(e.to_string())
