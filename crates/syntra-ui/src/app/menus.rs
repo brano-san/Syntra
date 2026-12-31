@@ -661,22 +661,26 @@ impl App {
                         Selector::Permission => {
                             let applied = c.applied().permissions;
                             let live = c.live().filter(|_| m.provider == ProviderKind::Claude);
-                            if c.status.turn.is_some() {
+                            if c.status.turn.is_some() || m.provider.is_acp() {
                                 let scope = match m.provider {
                                     ProviderKind::Claude if l.0 => "Только этот чат · с текущего хода",
                                     ProviderKind::Claude => "This chat only · starting now",
                                     ProviderKind::Codex if l.0 => "Codex · со следующего хода этого чата",
                                     ProviderKind::Codex => "Codex · next turn in this chat",
-                                    ProviderKind::Acp(_) if l.0 => "ACP · доступен только запрос разрешения",
-                                    ProviderKind::Acp(_) => "ACP · only Ask is available",
+                                    ProviderKind::Acp(_) if l.0 => "CLI может действовать без запроса",
+                                    ProviderKind::Acp(_) => "The CLI may act without asking",
                                 };
                                 rows.push(Item::new(scope, A::Disabled).decor(Decor::Diagnostic));
+                                if let Some(mode) = c.status.acp_mode.as_deref().filter(|_| m.provider.is_acp()) {
+                                    let label = if l.0 { "Режим агента" } else { "Agent mode" };
+                                    rows.push(Item::new(format!("{label} · {mode}"), A::Disabled).decor(Decor::Diagnostic));
+                                }
                                 if !c.status.approvals.is_empty() {
                                     rows.push(Item::new(if l.0 { "Текущий запрос требует отдельного ответа" } else { "Answer the pending request separately" }, A::Disabled).decor(Decor::Diagnostic));
                                 }
                             }
                             if applied != m.settings.permissions {
-                                rows.push(Item::new(format!("{} · {}", t(L::Applied), l.permission(applied)), A::Disabled).decor(Decor::Diagnostic));
+                                rows.push(Item::new(format!("{} · {}", t(L::Applied), l.provider_permission(m.provider.is_acp(), applied)), A::Disabled).decor(Decor::Diagnostic));
                             }
                             for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::ReadOnly, PermissionMode::Full] {
                                 if !m.provider.supports_permission(mode) {
@@ -689,7 +693,7 @@ impl App {
                                     PermissionMode::Full => A::Dismiss,
                                     _ => live.clone().map_or(A::Pick(id, Choice::Permission(mode)), |(conn, turn)| A::LiveMode(id, conn, turn, mode)),
                                 };
-                                let mut item = Item::new(l.permission(mode), action);
+                                let mut item = Item::new(l.provider_permission(m.provider.is_acp(), mode), action);
                                 item.checked = Some(active);
                                 rows.push(item);
                             }
@@ -699,22 +703,43 @@ impl App {
             }
             Panel::Approval(id, approval) => {
                 if let Some(a) = self.chats.get(&id).and_then(|c| c.status.approvals.iter().find(|a| a.request.id == approval && !a.answered && !c.answered.contains(&approval))) {
+                    let acp = self.chats.get(&id).is_some_and(|chat| chat.meta.provider.is_acp());
                     let desc = match &a.request.subject {
-                        ApprovalSubject::Command { command, cwd, extra, .. } => format!("{} · {command} {}", cwd.as_deref().unwrap_or_default(), extra.join(" ")),
+                        ApprovalSubject::Command { command, .. } => command.clone(),
                         ApprovalSubject::Edit { changes } => changes.iter().map(|v| v.path.as_str()).collect::<Vec<_>>().join(", "),
-                        ApprovalSubject::Tool { name, input } => format!("{name} · {input}"),
+                        ApprovalSubject::Tool { name, .. } if acp => l.pick(name).into_owned(),
+                        ApprovalSubject::Tool { name, input } => format!("{} · {}", l.pick(name), l.pick(input)),
                         ApprovalSubject::Questions(_) => t(L::Review).into(),
                     };
-                    rows.push(Item::new(desc, A::Reveal(id, Some(a.block))));
+                    rows.push(Item::new(crate::transcript::visible_controls(desc), A::Reveal(id, Some(a.block))));
+                    if let ApprovalSubject::Command { cwd, extra, .. } = &a.request.subject {
+                        for line in cwd.iter().chain(extra) {
+                            rows.push(Item::new(crate::transcript::visible_controls(l.pick(line).into_owned()), A::Reveal(id, Some(a.block))));
+                        }
+                    }
+                    let mut full_review = false;
+                    if let ApprovalSubject::Tool { input, .. } = &a.request.subject {
+                        if acp {
+                            let input = l.pick(input);
+                            let mut lines = input.lines();
+                            for line in lines.by_ref().take(32) {
+                                rows.push(Item::new(crate::transcript::visible_controls(line.to_owned()), A::Reveal(id, Some(a.block))));
+                            }
+                            if lines.next().is_some() {
+                                full_review = true;
+                                rows.push(Item::new(t(L::Review), A::Reveal(id, Some(a.block))));
+                            }
+                        }
+                    }
                     if !matches!(a.request.subject, ApprovalSubject::Questions(_)) {
                         if let Some(chat) = self.chats.get(&id) {
-                            rows.push(Item::new(t(L::Permissions), A::ApprovalMode(id)).value(l.permission(chat.applied().permissions)));
+                            rows.push(Item::new(t(L::Permissions), A::ApprovalMode(id)).value(l.provider_permission(chat.meta.provider.is_acp(), chat.applied().permissions)));
                         }
                     }
                     if let Some(reason) = &a.request.reason {
-                        rows.push(Item::new(reason, A::Disabled))
+                        rows.push(Item::new(crate::transcript::visible_controls(l.pick(reason).into_owned()), A::Disabled))
                     }
-                    if !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. }) {
+                    if !full_review && !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. }) {
                         for option in &a.request.options {
                             if option.kind != ApprovalChoice::Answer {
                                 rows.push(Item::new(l.option(option), A::Answer(id, approval, option.id.clone())))

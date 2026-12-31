@@ -110,7 +110,7 @@ impl AcpAdapter {
         Some(Scope::Worker(id))
     }
 
-    pub(super) fn update(&mut self, v: &Value, out: &mut Outbox) {
+    pub(super) fn update(&mut self, v: &Value, source: tools::Source, out: &mut Outbox) {
         let kind = field(v, "sessionUpdate");
         let meta = &v["_meta"];
         if parent_update(v) {
@@ -137,8 +137,13 @@ impl AcpAdapter {
                     self.config_update(v, out);
                     return;
                 }
-                "current_mode_update" if config::unsafe_mode(field(v, "currentModeId")) => {
-                    self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
+                "current_mode_update" => {
+                    let mode = field(v, "currentModeId");
+                    if config::unsafe_mode(mode) {
+                        self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
+                    } else {
+                        self.emit(out, AgentEvent::AcpMode(identifier(mode).map(str::to_owned)));
+                    }
                     return;
                 }
                 _ => {}
@@ -185,7 +190,7 @@ impl AcpAdapter {
             }
             "tool_call" | "tool_call_update" => {
                 stream.close(self.session, &scope, out);
-                self.tool(scope, v, false, out);
+                self.tool(scope, v, source, out);
             }
             "plan" if v["entries"].is_array() => {
                 stream.close(self.session, &scope, out);

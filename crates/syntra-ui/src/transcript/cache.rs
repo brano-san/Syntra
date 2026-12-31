@@ -154,8 +154,9 @@ pub(super) struct Laid {
 pub(super) enum LayoutText<'a> {
     Styled(&'a Rich),
     Plain(&'a str, usize),
+    Approval(&'a str, usize),
     Title(&'a str, usize),
-    Code { line: &'a str, start: usize, bounds: (usize, usize), tokens: &'a [(u32, u32, crate::markdown::syntax::Tone)], links: bool },
+    Code { line: &'a str, start: usize, bounds: (usize, usize), tokens: &'a [(u32, u32, crate::markdown::syntax::Tone)], links: bool, review: bool },
     Wrapped { text: &'a str, base: usize, language: &'a str },
 }
 
@@ -163,8 +164,10 @@ impl<'a> LayoutText<'a> {
     fn rich(self, syntax: &mut crate::markdown::tokens::Tokens) -> Cow<'a, Rich> {
         Cow::Owned(match self {
             Self::Styled(rich) => return Cow::Borrowed(rich),
-            Self::Title(text, _) => Rich::plain(text, 0),
+            Self::Title(text, _) => cards::review_text(text, 0),
+            Self::Approval(text, start) => cards::review_text(text, start),
             Self::Plain(text, start) => Rich::plain(text, start),
+            Self::Code { line, start, review: true, .. } if line.contains(cards::direction_control) => cards::review_text(line, start),
             Self::Code { line, start, tokens, links, .. } => code::styled_line(line, start, tokens, links),
             Self::Wrapped { text, base, language } => code::styled_listing(text, base, language, syntax),
         })

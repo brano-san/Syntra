@@ -17,6 +17,7 @@ pub struct SessionStatus {
     pub connection: Option<ConnectionId>,
     pub ready: Option<SessionReady>,
     pub applied: Option<ProviderSettings>,
+    pub acp_mode: Option<String>,
     pub effective_model: Option<String>,
     pub turn: Option<Turn>,
     pub last_outcome: Option<TurnOutcome>,
@@ -378,6 +379,7 @@ impl SessionState {
         self.status.turn_files = None;
         self.edits = Edits::default();
         self.status.applied = None;
+        self.status.acp_mode = None;
         self.status.effective_model = None;
         self.status.context = None;
         self.closed_approvals.clear();
@@ -436,6 +438,12 @@ impl SessionState {
                 self.status.applied = Some(ready.settings.clone());
                 self.status.ready = Some(ready);
                 self.status_dirty = true;
+            }
+            AgentEvent::AcpMode(mode) => {
+                if foreground && self.status.acp_mode != mode {
+                    self.status.acp_mode = mode;
+                    self.status_dirty = true;
+                }
             }
             AgentEvent::EffectiveModel(id) => {
                 if foreground && self.main.turn.is_some() {
@@ -853,6 +861,7 @@ impl SessionState {
             });
         }
         self.status.link = if quiet { Link::Idle } else { Link::Lost { reason, detail, resumable } };
+        self.status.acp_mode = None;
         self.status.connection = None;
         self.status.last_finished_turn = None;
         self.status.turn_files = None;

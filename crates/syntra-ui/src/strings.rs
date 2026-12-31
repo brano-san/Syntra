@@ -540,6 +540,17 @@ impl Lang {
         };
         self.pick(&label).into_owned()
     }
+    pub fn provider_permission(self, acp: bool, mode: PermissionMode) -> &'static str {
+        if acp && mode == PermissionMode::Ask {
+            if self.0 {
+                "По правилам CLI"
+            } else {
+                "CLI policy"
+            }
+        } else {
+            self.permission(mode)
+        }
+    }
     pub fn permission(self, p: PermissionMode) -> &'static str {
         self.t(match p {
             PermissionMode::Full => Full,
@@ -567,6 +578,7 @@ impl Lang {
             (ApprovalChoice::AllowRule { rule }, _) => format!("{} {}", say(phrase!("Allow rule", "Разрешить правило")), say(rule)),
             (ApprovalChoice::Grant { access, whole_session }, _) => format!("{} · {}", say(access), say(if *whole_session { phrase!("For this chat", "Для этого чата") } else { phrase!("Once", "Один раз") })),
             (ApprovalChoice::Deny, _) => say(phrase!("Deny", "Отклонить")),
+            (ApprovalChoice::DenyAlways, _) => say(phrase!("Always deny", "Всегда отклонять")),
             (ApprovalChoice::DenyAndStop, _) => say(phrase!("Deny and stop", "Отклонить и остановить")),
             (ApprovalChoice::Answer, _) => say(phrase!("Answer", "Ответить")),
         };

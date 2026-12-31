@@ -535,7 +535,7 @@ impl App {
             let rest = Rect::new(button.right(), row.y, w - button.w, row.h);
             let choices = &a.request.options;
             let summary = match &a.request.subject {
-                ApprovalSubject::Command { command, kind: CommandRequest::Run, extra, cwd: None } if extra.is_empty() && !command.contains(['\n', '\r']) => Some(l.pick(command)),
+                ApprovalSubject::Command { command, kind: CommandRequest::Run, extra, cwd: None } if extra.is_empty() && !command.contains(['\n', '\r']) => Some(crate::transcript::visible_controls(l.pick(command).into_owned())),
                 _ => None,
             };
             let option_width = choices.iter().map(|o| ui.measure(&l.option(o), Style::Control) + 24. * k).sum::<f32>();

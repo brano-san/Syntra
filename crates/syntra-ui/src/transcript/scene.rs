@@ -170,6 +170,8 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
     pub fn plain(&mut self, text: &str, role: TextRole, c: Color, x: f32, w: f32, base: usize) {
         if text.len() > 16384 {
             self.window_text(text, role, c, x, w, base);
+        } else if matches!(self.block.body, Body::Approval { .. }) {
+            self.text(LayoutText::Approval(text, base), role, c, x, w, Leaf::Text)
         } else {
             self.text(LayoutText::Plain(text, base), role, c, x, w, Leaf::Text)
         }

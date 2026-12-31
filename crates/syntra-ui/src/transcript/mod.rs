@@ -21,6 +21,7 @@ pub(crate) mod selection;
 mod work;
 mod activity;
 mod cards;
+pub(crate) use cards::visible_controls;
 mod prompts;
 mod messages;
 pub(crate) mod metrics;
@@ -211,6 +212,7 @@ type Region = (BlockId, Leaf, usize);
 #[derive(Default)]
 struct Interactions {
     codex: bool,
+    acp: bool,
     disclosure: Option<(Expanded, Instant)>,
     prompt_motion: Option<prompts::Motion>,
     prompt_search: Option<prompts::Search>,
@@ -266,11 +268,12 @@ pub struct TranscriptView {
 impl TranscriptView {
     pub fn set_provider(&mut self, provider: ProviderKind) -> bool {
         let codex = provider == ProviderKind::Codex;
-        if self.interact.codex == codex {
+        if self.interact.codex == codex && self.interact.acp == provider.is_acp() {
             return false;
         }
         self.release_layout();
         self.interact.codex = codex;
+        self.interact.acp = provider.is_acp();
         true
     }
 

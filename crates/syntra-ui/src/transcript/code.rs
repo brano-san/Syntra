@@ -130,7 +130,7 @@ struct Columns {
 }
 
 impl Columns {
-    fn page(&mut self, raw: &str, column: usize, width: usize, budget: &LayoutBudget) -> Option<(Range<usize>, usize)> {
+    fn page(&mut self, raw: &str, column: usize, width: usize, review: bool, budget: &LayoutBudget) -> Option<(Range<usize>, usize)> {
         if self.length != raw.len() {
             *self = Self { length: raw.len(), ..Self::default() }
         }
@@ -148,7 +148,11 @@ impl Columns {
                 break;
             }
             at += g.len();
-            x += if g == "\t" { 4 - x % 4 } else { 1 };
+            x += match g {
+                "\t" => 4 - x % 4,
+                _ if review && g.starts_with(cards::direction_control) => 8,
+                _ => 1,
+            };
             if at - checkpoint >= 512 {
                 if next == self.checkpoints.len() {
                     self.checkpoints.push((at, x))
@@ -538,6 +542,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let index = self.cache.lines.entry((leaf, base)).or_default();
         let count = index.update(text, lines);
         let diff = matches!(language, "diff" | "patch");
+        let review = diff || matches!(leaf, Leaf::Operation { field: OperationField::Input, .. });
         let numbered = self.interact.code_options.contains(&(region, OptionKind::Numbers));
         let fold = fold && diff && count > 10;
         let open = self.interact.diffs.contains(&region);
@@ -612,7 +617,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     idx.columns.pop_first();
                 }
                 let page = idx.columns.entry(i).or_default();
-                let result = page.page(raw, ((sx / em) as usize).saturating_sub(8), ((clip.w / em) as usize + 20).clamp(16, 2048), self.context.budget);
+                let result = page.page(raw, ((sx / em) as usize).saturating_sub(8), ((clip.w / em) as usize + 20).clamp(16, 2048), review, self.context.budget);
                 let Some(result) = result else {
                     self.stats.pending = true;
                     break;
@@ -654,7 +659,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let start = base + range.start + column;
             let links = matches!(leaf, Leaf::Operation { field: OperationField::Output | OperationField::Error, .. });
             let bounds = (base + range.start, base + range.start + raw.len());
-            let rich = LayoutText::Code { line, start, bounds, tokens: &tokens, links };
+            let rich = LayoutText::Code { line, start, bounds, tokens: &tokens, links, review };
             if diff {
                 let first = self.scene.items.len();
                 if raw.starts_with("@@ ") {

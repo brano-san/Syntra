@@ -103,6 +103,7 @@ pub enum AgentEvent {
         workers: Vec<Worker>,
     },
     SettingsApplied(ProviderSettings),
+    AcpMode(Option<String>),
     EffectiveModel(String),
     TuningRejected {
         requested: ProviderSettings,
@@ -455,6 +456,7 @@ pub enum ApprovalChoice {
     Answer,
     Deny,
     DenyAndStop,
+    DenyAlways,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

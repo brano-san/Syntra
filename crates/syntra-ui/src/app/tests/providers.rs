@@ -479,6 +479,81 @@ fn acp_opt_in_keeps_stored_effort_and_uses_conservative_access() {
 }
 
 #[test]
+fn followup_acp_popup_separates_tool_details() {
+    let mut a = scene(3);
+    let chat = a.chats.values_mut().find(|c| !c.status.approvals.is_empty()).unwrap();
+    chat.meta.provider = ProviderKind::Acp(syntra_core::event::AcpAgent::Qwen);
+    let id = chat.meta.id;
+    let request = &mut chat.status.approvals[0].request;
+    let approval = request.id;
+    request.subject = ApprovalSubject::Tool { name: "Delete".into(), input: "{\"recursive\":true}\na.txt\nb.txt\nRemove files".into() };
+    a.show(Panel::Approval(id, approval), Rect::default());
+    frame(&mut a, 850.);
+    let entries = &a.popup.as_ref().unwrap().entries;
+    for (i, s) in ["Delete", "{\"recursive\":true}", "a.txt", "b.txt", "Remove files"].into_iter().enumerate() {
+        assert_eq!(entries[i].name, s);
+        assert!(matches!(entries[i].action, Action::Reveal(..) | Action::Disabled));
+    }
+    let subject = &mut a.chats.get_mut(&id).unwrap().status.approvals[0].request.subject;
+    *subject = ApprovalSubject::Tool { name: "Delete".into(), input: (0..40).map(|i| format!("f{i}.txt")).collect::<Vec<_>>().join("\n") };
+    a.show(Panel::Approval(id, approval), Rect::default());
+    frame(&mut a, 850.);
+    let entries = &a.popup.as_ref().unwrap().entries;
+    assert!(matches!(entries[33].action, Action::Reveal(..)));
+    assert!(!entries.iter().any(|entry| matches!(entry.action, Action::Answer(..))));
+}
+
+#[test]
+fn review_acp_popup_separates_command_details() {
+    let mut a = scene(3);
+    let chat = a.chats.values_mut().find(|c| !c.status.approvals.is_empty()).unwrap();
+    chat.meta.provider = ProviderKind::Acp(syntra_core::event::AcpAgent::Qwen);
+    let id = chat.meta.id;
+    let request = &mut chat.status.approvals[0].request;
+    let approval = request.id;
+    request.subject = ApprovalSubject::Command { command: "make clean".into(), cwd: Some("/srv/other".into()), kind: CommandRequest::Run, extra: vec!["is_background: true".into(), "args: [\"clean\"]".into()] };
+    a.show(Panel::Approval(id, approval), Rect::default());
+    frame(&mut a, 850.);
+    let entries = &a.popup.as_ref().unwrap().entries;
+    for (i, s) in ["make clean", "/srv/other", "is_background: true", "args: [\"clean\"]"].into_iter().enumerate() {
+        assert_eq!(entries[i].name, s);
+        assert!(matches!(entries[i].action, Action::Reveal(..) | Action::Disabled));
+    }
+}
+
+#[test]
+fn acp_permissions_explain_cli_policy_before_and_during_turns() {
+    let agent = syntra_core::event::AcpAgent::Qwen;
+    for (language, label, warning) in [(Language::Russian, "По правилам CLI", "CLI может действовать без запроса"), (Language::English, "CLI policy", "The CLI may act without asking")] {
+        for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Acp(agent)] {
+            for (scene_id, width) in [(0, 360.), (1, 960.)] {
+                let mut a = scene(scene_id);
+                a.settings.language = language;
+                a.settings.sidebar_open = false;
+                a.settings.acp.insert(agent);
+                let id = a.current().unwrap();
+                let chat = a.chats.get_mut(&id).unwrap();
+                chat.meta.provider = provider;
+                chat.status.acp_mode = provider.is_acp().then(|| "build".to_owned());
+                frame(&mut a, width);
+                let panel = Panel::Select(id, Selector::Permission);
+                let anchor = button(&a, &Action::Open(panel.clone()));
+                a.show(panel, anchor);
+                frame(&mut a, width);
+                let entries = &a.popup.as_ref().unwrap().entries;
+                let expected = if provider.is_acp() { label } else { a.lang().permission(PermissionMode::Ask) };
+                assert!(entries.iter().any(|e| e.name == expected && e.checked == Some(true)));
+                assert_eq!(entries.iter().any(|e| e.name == warning), provider.is_acp());
+                assert_eq!(entries.iter().any(|e| e.name.contains("build")), provider.is_acp());
+                if provider.is_acp() {
+                    assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains(warning)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn disabling_acp_releases_pending_check_and_rebinds_blank_chat() {
     let mut a = scene(0);
     let p = ProviderKind::Acp(syntra_core::event::AcpAgent::Qwen);
