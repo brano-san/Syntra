@@ -115,6 +115,12 @@ enum Region {
     Composer,
     Menu,
 }
+#[derive(Clone, PartialEq, Debug)]
+enum Holder {
+    Field(Field),
+    Feed(SessionId),
+    Control(Action),
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Field {
     Composer(SessionId),

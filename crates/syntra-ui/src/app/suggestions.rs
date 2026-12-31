@@ -305,7 +305,7 @@ impl App {
 
     pub(super) fn validate_suggestions(&mut self) {
         if let Some(s) = &self.suggestions {
-            if self.field() != Some(Field::Composer(s.session)) || !self.chats.get(&s.session).is_some_and(|c| s.valid(c)) {
+            if self.holder() != Some(Holder::Field(Field::Composer(s.session))) || !self.chats.get(&s.session).is_some_and(|c| s.valid(c)) {
                 self.suggestions = None;
             }
         }

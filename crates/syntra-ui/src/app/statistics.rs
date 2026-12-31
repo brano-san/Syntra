@@ -349,6 +349,7 @@ impl App {
     pub(super) fn stats_event(&mut self, event: &Event, cx: &mut dyn WindowCx) -> bool {
         let d = &mut self.stats;
         let editing = matches!(d.menu, Some((Menu::Search | Menu::Custom | Menu::Values(_), _)));
+        let typing = editing && matches!(self.focused, None | Some(Action::Stats(Op::Field)));
         match *event {
             Event::Wheel { x, y, dx, dy, mods, .. } if d.area.contains(x, y) => {
                 if d.menu.is_some() {
@@ -398,8 +399,9 @@ impl App {
                         d.offset = 0;
                         return true;
                     }
-                    Key::Enter if editing && !matches!(d.menu, Some((Menu::Values(_), _))) => Op::Apply,
-                    Key::Tab | Key::Enter | Key::Up | Key::Down | Key::Space if !editing || matches!(d.menu, Some((Menu::Values(_), _))) => {
+                    Key::Enter | Key::Space if self.focused.as_ref().is_some_and(|a| !matches!(a, Action::Stats(_))) => return false,
+                    Key::Enter if typing && !matches!(d.menu, Some((Menu::Values(_), _))) => Op::Apply,
+                    Key::Tab | Key::Enter | Key::Up | Key::Down | Key::Space if !typing || matches!(d.menu, Some((Menu::Values(_), _))) => {
                         let is_menu = d.menu.is_some();
                         let region = if is_menu { Region::Menu } else { Region::Document };
                         let ops = self.surface.actions.iter().filter(|(_, a, r)| matches!(a, Action::Stats(op) if *op != Op::Field) && *r == region).collect::<Vec<_>>();

@@ -187,9 +187,7 @@ impl TranscriptView {
                 if let Some(Action::Navigate(command)) = self.interact.hits.iter().find(|h| h.id == id).map(|h| &h.action) {
                     if let Command::Jump(prompt) = command {
                         nav.focus = Some(*prompt);
-                        if matches!(event, Event::A11yFocus(_)) {
-                            self.interact.release();
-                        }
+                        self.interact.release();
                     }
                     return true;
                 }
@@ -220,8 +218,7 @@ impl TranscriptView {
                 };
                 self.navigator.focus = Some(prompts[i]);
                 self.navigator.show(i, prompts.len());
-                self.interact.keyboard = None;
-                self.interact.assisted = None;
+                self.interact.release();
                 return true;
             }
             _ => {}

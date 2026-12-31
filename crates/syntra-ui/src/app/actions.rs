@@ -2,6 +2,9 @@ use super::*;
 impl App {
     pub(super) fn changed_layout(&mut self, old: Option<TabId>) {
         self.suggestions = None;
+        if let Some(stream) = old.and_then(|tab| self.session(tab)).and_then(|id| self.chats.get_mut(&id)).and_then(Chat::current_mut) {
+            stream.view.leave_prompts();
+        }
         if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Link(..))) {
             self.popup = None;
         }
@@ -1154,7 +1157,7 @@ impl App {
                 self.focused = Some(A::Doc(id));
                 self.doc_event(id, &Event::A11yInvoke(node), cx);
             }
-            A::Doc(_) => self.focus = Region::Document,
+            A::Doc(id) => self.focus_feed(id),
             A::Dismiss | A::Disabled | A::Window(_) | A::Divider(..) | A::Resize => {}
         }
     }

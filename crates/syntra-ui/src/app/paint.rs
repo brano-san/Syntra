@@ -695,27 +695,28 @@ impl App {
                 pop.entries.get(pop.selected).map(|i| i.action.clone())
             }
         } else {
-            self.focused.clone().or_else(|| self.current().map(|id| if self.focus == Region::Document { Action::Doc(id) } else { Action::Field(Field::Composer(id)) }))
+            match self.holder() {
+                Some(Holder::Field(field)) => Some(Action::Field(field)),
+                Some(Holder::Feed(id)) => Some(Action::Doc(id)),
+                Some(Holder::Control(action)) => Some(action),
+                None => self.focused.clone(),
+            }
         };
         if let Some((id, a, _)) = self.surface.actions.iter().filter(|(_, a, _)| Some(a) == desired.as_ref()).max_by_key(|(id, _, _)| Some(*id) == self.focus_node) {
             self.surface.tree.focus = Some(*id);
-            if self.focused.is_some() && !matches!(a, Action::Field(_)) && (self.tabbed || !matches!(a, Action::Doc(_))) && self.popup.is_none() {
+            if self.focused.as_ref() == Some(a) && !matches!(a, Action::Field(_)) && (self.tabbed || !matches!(a, Action::Doc(_))) && self.popup.is_none() {
                 if let Some(n) = self.surface.tree.nodes.iter().find(|n| n.id == *id) {
                     ui.gfx.dl.outline(n.bounds.inset(1., 1.), p.focus, 4. * k, 1.5 * k)
                 }
             }
         }
-        if self.popup.is_none() {
-            let reading = !self.stats.open
-                && self.focus == Region::Document
-                && match self.focused {
-                    None => true,
-                    Some(Action::Doc(id)) => self.current() == Some(id),
-                    _ => false,
-                };
-            if let Some(node) = self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).and_then(|s| s.view.focused_prompt().or_else(|| s.view.focused_node().filter(|_| reading))) {
-                self.surface.tree.focus = Some(node);
-            }
+        let inner = match &self.popup {
+            Some(pop) => pop.viewer.as_ref().and_then(|v| v.inner_focus()),
+            None if desired.as_ref().is_some_and(|a| matches!(a, Action::Doc(_))) => self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).and_then(|s| s.view.focused_prompt().or_else(|| s.view.focused_node())),
+            None => None,
+        };
+        if inner.is_some() {
+            self.surface.tree.focus = inner;
         }
         if self.popup.as_ref().is_some_and(|pop| matches!(pop.kind, Panel::Workers(..) | Panel::Confirm(..))) {
             self.worker_tip(ui);

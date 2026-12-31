@@ -240,6 +240,23 @@ impl Viewer {
     }
 }
 
+impl Viewer {
+    pub(in crate::app) fn inner_focus(&self) -> Option<u64> {
+        if self.find || !self.page.rendered || self.content.as_ref().is_some_and(|c| c.focused.is_some()) {
+            return None;
+        }
+        self.rich.as_ref()?.view.focused_node()
+    }
+    pub(in crate::app) fn focus_step(&mut self, key: u64, step: Step) {
+        if let Some(content) = self.content.as_mut().filter(|_| self.page.key == key) {
+            content.focused = Some(step);
+            if let Some(rich) = &mut self.rich {
+                rich.view.focus_feed();
+            }
+        }
+    }
+}
+
 impl App {
     pub(in crate::app) fn open_content(&mut self, block: Content, source: TargetPath) {
         let key = token();

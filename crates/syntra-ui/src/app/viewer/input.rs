@@ -272,6 +272,9 @@ impl App {
         if matches!(e, Event::MouseDown { .. } | Event::MouseMove { .. }) {
             cx.set_cursor(response.cursor);
         }
+        if let Some(content) = v.content.as_mut().filter(|_| response.handled && matches!(e, Event::A11yFocus(_))) {
+            content.focused = None;
+        }
         if response.capture {
             cx.capture_pointer(true);
             v.captured = true;

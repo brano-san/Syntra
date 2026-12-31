@@ -15,6 +15,9 @@ impl Interactions {
         self.assisted = None;
         self.questions.blur();
     }
+    fn answer_field(&self) -> Option<(BlockId, &Hit)> {
+        self.hits.iter().find_map(|h| if let Action::Edit(block, q) = h.action { self.questions.is_editing(block, q).then_some((block, h)) } else { None })
+    }
     pub fn bytes(&self) -> usize {
         self.hits.capacity() * size_of::<Hit>()
             + self.texts.capacity() * size_of::<TextHit>()
@@ -182,9 +185,12 @@ impl TranscriptView {
         self.interact.hits.iter().find(|h| h.id == key).map(|h| h.rect)
     }
     pub(crate) fn focused_node(&self) -> Option<u64> {
+        if let Some((_, field)) = self.interact.answer_field() {
+            return Some(field.id);
+        }
         let assisted = self.interact.assisted;
         let Some(action) = &self.interact.keyboard else { return assisted.filter(|id| self.interact.nodes.iter().any(|n| n.id == *id)) };
-        let mut hits = self.interact.hits.iter().filter(|h| &h.action == action);
+        let mut hits = self.interact.hits.iter().filter(|h| &h.action == action && h.rect.w > 0. && h.rect.h > 0.);
         hits.clone().find(|h| Some(h.id) == assisted).or_else(|| hits.next()).map(|h| h.id)
     }
     pub(crate) fn scroll_thumbs(&self) -> impl Iterator<Item = Rect> + '_ {
@@ -503,7 +509,7 @@ impl TranscriptView {
                 }
             }
             if matches!(key, Key::Enter | Key::Space) && !repeat && !mods.ctrl {
-                let action = match self.interact.questions.editing() {
+                let action = match self.interact.answer_field().map(|(block, _)| block) {
                     Some(block) if key == Key::Enter => self.interact.hits.iter().find_map(|h| match h.action {
                         Action::DraftReply(id) if id == block => Some(h.action.clone()),
                         Action::Reply(id, _, i) if id == block && doc.block(id).is_some_and(|b| matches!(&b.body,Body::Approval{request,..} if request.options.get(i).is_some_and(|o|o.kind==ApprovalChoice::Answer))) => Some(h.action.clone()),
@@ -618,8 +624,7 @@ impl TranscriptView {
             Event::Focus(false) | Event::CaptureLost | Event::Visible(false) => {
                 self.interact.drag = None;
                 self.interact.pressed = None;
-                self.interact.keyboard = None;
-                self.interact.questions.blur()
+                self.interact.release()
             }
             Event::MouseLeave => {
                 self.interact.hint = None;
@@ -663,7 +668,12 @@ impl TranscriptView {
                 let hit = self.interact.hits.iter().find(|h| h.id == id);
                 let bounds = hit.map_or(node.bounds, |h| h.reach);
                 if matches!(event, Event::A11yFocus(_)) {
-                    self.interact.keyboard = hit.map(|h| h.action.clone());
+                    let action = hit.map(|h| h.action.clone());
+                    self.interact.release();
+                    if let Some(Action::Edit(block, q)) = action {
+                        self.interact.questions.focus_edit(block, q);
+                    }
+                    self.interact.keyboard = action;
                     self.interact.assisted = Some(id);
                 }
                 let (above, below) = (bounds.y - area.y, bounds.bottom() - area.bottom());

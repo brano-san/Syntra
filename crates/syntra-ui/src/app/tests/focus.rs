@@ -1,0 +1,563 @@
+use super::*;
+use syntra_core::document::BlockMeta;
+use syntra_core::event::{ApprovalResolution, Question, QuestionChoice};
+use syntra_core::session::PendingApproval;
+use syntra_core::transcript::Block;
+use std::collections::BTreeSet;
+
+const PLAIN: Mods = Mods::NONE;
+const ALT: Mods = Mods { alt: true, ..Mods::NONE };
+const SHIFT: Mods = Mods { shift: true, ..Mods::NONE };
+const CTRL_ALT: Mods = Mods { ctrl: true, alt: true, ..Mods::NONE };
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Move {
+    Press(Key, Mods),
+    Type,
+    AssistCopy(usize),
+    AssistText(usize),
+    AssistFeed(usize),
+    AssistComposer(usize),
+    AssistPrompt(usize),
+    AssistAnswer,
+    AssistSidebar,
+    AssistSideFeed,
+    RevealCopy(usize),
+    InvokeComposer(usize),
+    InvokeFeed(usize),
+    SetAnswer,
+    ClickFeed(usize),
+    ClickComposer(usize),
+    ClickAnswer,
+    Wheel,
+    Blur,
+    Ask,
+    Resolve,
+    QueueStart,
+    QueueStop,
+    SideOpen,
+    SideClose,
+    Menu,
+    Options,
+    Search,
+    AssistMenu,
+}
+use Move::*;
+
+const MOVES: &[Move] = &[
+    Press(Key::Tab, PLAIN),
+    Press(Key::Tab, SHIFT),
+    Press(Key::F(6), PLAIN),
+    Press(Key::F(6), SHIFT),
+    Press(Key::Up, ALT),
+    Press(Key::Down, ALT),
+    Press(Key::Up, PLAIN),
+    Press(Key::Down, PLAIN),
+    Press(Key::Escape, PLAIN),
+    Press(Key::Left, CTRL_ALT),
+    Press(Key::Right, CTRL_ALT),
+    Type,
+    AssistCopy(0),
+    AssistCopy(1),
+    AssistText(0),
+    AssistFeed(0),
+    AssistFeed(1),
+    AssistComposer(0),
+    AssistComposer(1),
+    AssistPrompt(0),
+    AssistPrompt(1),
+    AssistAnswer,
+    AssistSidebar,
+    AssistSideFeed,
+    RevealCopy(0),
+    InvokeComposer(0),
+    InvokeFeed(1),
+    SetAnswer,
+    ClickFeed(0),
+    ClickFeed(1),
+    ClickComposer(0),
+    ClickAnswer,
+    Wheel,
+    Blur,
+    Ask,
+    Resolve,
+    QueueStart,
+    QueueStop,
+    SideOpen,
+    SideClose,
+    Menu,
+    Options,
+    Search,
+    AssistMenu,
+];
+
+struct Desk {
+    a: App,
+    cx: Window,
+    gfx: Gfx<TestText>,
+    panes: [SessionId; 2],
+}
+
+fn feed(side: &str) -> Vec<Arc<Block>> {
+    (0..4)
+        .map(|i| {
+            let body = if i % 2 == 0 {
+                Body::User { key: format!("q{i}").as_str().into(), text: format!("{side} question {i}").into(), attachments: vec![], steering: false, delivery: Delivery::Accepted }
+            } else {
+                Body::Assistant { key: format!("a{i}").as_str().into(), text: format!("{side} answer {i}"), complete: true, summary: None, duration_ms: None }
+            };
+            Arc::new(Block { id: BlockId(i), at_ms: 0, revision: 1, body })
+        })
+        .collect()
+}
+
+impl Desk {
+    fn new() -> Self {
+        let mut a = scene(2);
+        a.settings.reduce_motion = true;
+        frame(&mut a, 1800.);
+        let mut panes: Vec<_> = a.visible_session_ids().collect();
+        panes.sort_by(|x, y| a.chats[x].current().unwrap().bounds.x.total_cmp(&a.chats[y].current().unwrap().bounds.x));
+        let panes = [panes[0], panes[1]];
+        for (id, side) in panes.iter().zip(["left", "right"]) {
+            let chat = a.chats.get_mut(id).unwrap();
+            chat.status.turn = None;
+            chat.meta.provider = ProviderKind::Claude;
+            chat.editor.insert(&format!("{side} draft"), false);
+            let stream = chat.current_mut().unwrap();
+            let blocks = feed(side);
+            stream.document = Document::new(blocks.iter().map(|b| BlockMeta::of(b)).collect());
+            stream.document.supply(blocks);
+        }
+        a.refresh_docs = true;
+        let mut desk = Self { a, cx: Window::default(), gfx: Gfx::new(TestText, 1024), panes };
+        desk.settle();
+        desk
+    }
+
+    fn settle(&mut self) {
+        self.a.frame(&mut self.gfx, info(1800., 720.));
+    }
+
+    fn put(&mut self, resolution: Option<ApprovalResolution>) {
+        let id = self.panes[0];
+        let chat = self.a.chats.get_mut(&id).unwrap();
+        let request = ApprovalRequest {
+            id: ApprovalId { connection: chat.status.connection.unwrap(), serial: 9 },
+            operation: None,
+            blocking: true,
+            subject: ApprovalSubject::Questions(vec![Question {
+                id: "pick".into(),
+                header: "Pick".into(),
+                text: "Choose".into(),
+                multiple: false,
+                free_text: true,
+                secret: false,
+                choices: vec![QuestionChoice { label: "English".into(), description: "Use English".into() }],
+            }]),
+            reason: None,
+            options: vec![ApprovalOption { id: "answer".into(), kind: ApprovalChoice::Answer, detail: None }, ApprovalOption { id: "deny".into(), kind: ApprovalChoice::Deny, detail: None }],
+        };
+        chat.status.approvals = if resolution.is_none() { vec![PendingApproval { request: request.clone(), worker: None, block: BlockId(4), answered: false }] } else { vec![] };
+        let stream = chat.current_mut().unwrap();
+        let block = Arc::new(Block { id: BlockId(4), at_ms: 0, revision: 1 + u32::from(resolution.is_some()), body: Body::Approval { request, worker: None, resolution } });
+        let applied = stream.document.apply(Patch::Put { meta: BlockMeta::of(&block), block });
+        stream.view.sync(applied, &stream.document);
+        self.a.refresh_docs = true;
+    }
+
+    fn node(&self, pane: Option<usize>, test: impl Fn(&Node) -> bool) -> Option<Node> {
+        let nodes = &self.a.surface.tree.nodes;
+        nodes.iter().find(|n| pane.map(|i| self.panes[i]) == self.a.doc_nodes.get(&n.id).copied() && n.bounds.h > 0. && test(n)).cloned()
+    }
+    fn action(&self, test: impl Fn(&Action) -> bool) -> Option<Node> {
+        let id = self.a.surface.actions.iter().find(|(_, act, _)| test(act))?.0;
+        self.a.surface.tree.nodes.iter().find(|n| n.id == id).cloned()
+    }
+    fn copy(&self, pane: usize) -> Option<Node> {
+        self.node(Some(pane), |n| n.role == Role::Button && n.name.contains("Копировать сообщение"))
+    }
+    fn answer(&self) -> Option<Node> {
+        self.node(Some(0), |n| n.role == Role::Edit)
+    }
+    fn send(&mut self, node: Option<Node>, event: impl Fn(u64) -> Event) {
+        if let Some(node) = node {
+            self.a.event(event(node.id), &mut self.cx)
+        }
+    }
+    fn click(&mut self, at: Option<(f32, f32)>) {
+        let Some((x, y)) = at.filter(|_| self.a.popup.is_none()) else { return };
+        self.a.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: PLAIN }, &mut self.cx);
+        self.a.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: PLAIN }, &mut self.cx);
+    }
+
+    fn make(&mut self, step: Move) {
+        let center = |n: Node| (n.bounds.x + n.bounds.w * 0.5, n.bounds.y + n.bounds.h * 0.5);
+        let panes = self.panes;
+        let doc = |i: usize| move |act: &Action| *act == Action::Doc(panes[i]);
+        let composer = |i: usize| move |act: &Action| *act == Action::Field(Field::Composer(panes[i]));
+        match step {
+            Press(code, mods) => key(&mut self.a, &mut self.cx, code, mods),
+            Type => self.a.event(Event::Text("typed".into()), &mut self.cx),
+            AssistCopy(i) => self.send(self.copy(i), Event::A11yFocus),
+            AssistText(i) => self.send(self.node(Some(i), |n| n.role == Role::ListItem), Event::A11yFocus),
+            AssistFeed(i) => self.send(self.action(doc(i)), Event::A11yFocus),
+            AssistComposer(i) => self.send(self.action(composer(i)), Event::A11yFocus),
+            AssistPrompt(i) => self.send(self.node(Some(i), |n| n.name.starts_with("Запрос ") && n.name.contains(" / ")), Event::A11yFocus),
+            AssistAnswer => self.send(self.answer(), Event::A11yFocus),
+            AssistSidebar => self.send(self.action(|act| matches!(act, Action::Expand(_))), Event::A11yFocus),
+            AssistSideFeed => self.send(self.action(|act| matches!(act, Action::Side(_, side::Op::Body))), Event::A11yFocus),
+            RevealCopy(i) => self.send(self.copy(i), Event::A11yReveal),
+            InvokeComposer(i) => self.send(self.action(composer(i)), Event::A11yInvoke),
+            InvokeFeed(i) => self.send(self.action(doc(i)), Event::A11yInvoke),
+            SetAnswer => self.send(self.answer(), |id| Event::A11ySetValue { id, value: "filled".into() }),
+            ClickFeed(i) => {
+                let area = self.a.chats[&panes[i]].current().unwrap().bounds;
+                self.click(Some((area.right() - 60., area.bottom() - 8.)))
+            }
+            ClickComposer(i) => self.click(self.action(composer(i)).map(center)),
+            ClickAnswer => self.click(self.answer().map(center)),
+            Wheel => {
+                let area = self.a.chats[&panes[0]].current().unwrap().bounds;
+                self.a.event(Event::Wheel { x: area.x + area.w * 0.5, y: area.y + area.h * 0.5, dx: 0., dy: 2., mods: PLAIN, precise: false }, &mut self.cx)
+            }
+            Blur => {
+                self.a.event(Event::Focus(false), &mut self.cx);
+                self.a.event(Event::Focus(true), &mut self.cx)
+            }
+            Ask => self.put(None),
+            Resolve => {
+                if !self.a.chats[&panes[0]].status.approvals.is_empty() {
+                    self.put(Some(ApprovalResolution::Allowed))
+                }
+            }
+            QueueStart => {
+                let item = syntra_core::records::QueueItem { message: "queued".into(), draft: Draft { text: "queued".into(), ..Default::default() } };
+                self.a.update(Update::QueueEditStarted { session: panes[0], item: Arc::new(item) })
+            }
+            QueueStop => self.a.update(Update::QueueEditFinished { session: panes[0], message: "queued".into(), success: true }),
+            SideOpen => {
+                if self.a.popup.is_none() {
+                    let question = if self.a.sides.contains_key(&panes[1]) { "" } else { "Question" };
+                    self.a.open_side(panes[1], question);
+                    if let Some(request) = self.a.take_effects().iter().find_map(|e| if let Effect::SideAsk { request, .. } = e { Some(*request) } else { None }) {
+                        self.a.side_reply(panes[1], request, "side answer".into(), true, false)
+                    }
+                }
+            }
+            SideClose => self.a.side_action(panes[1], side::Op::Close),
+            Menu => self.a.show(Panel::Chat(panes[0]), Rect::new(400., 200., 20., 20.)),
+            Options => {
+                self.a.show(Panel::Settings, Rect::default());
+                self.a.category(preferences::Page::Appearance)
+            }
+            Search => self.a.show(Panel::Palette, Rect::default()),
+            AssistMenu => {
+                let entry = self.a.popup.as_ref().and_then(|p| p.entries.iter().rev().find(|e| e.action != Action::Disabled)).map(|e| e.action.clone());
+                self.send(entry.and_then(|entry| self.action(|act| *act == entry)), Event::A11yFocus)
+            }
+        }
+        self.settle();
+    }
+
+    fn outcome(&mut self) -> String {
+        let quiet = ["Save", "Load", "Prepare", "Release", "Watch", "Decode", "Check", "Refresh", "SuggestPrompt"];
+        let effects: Vec<_> = self.a.take_effects().iter().map(|e| format!("{e:?}")).filter(|e| !quiet.iter().any(|q| e.starts_with(q))).collect();
+        let mut text = format!("{effects:?}");
+        for (name, id) in ["left", "right"].iter().zip(self.panes) {
+            let chat = &self.a.chats[&id];
+            let view = chat.current().map(|s| (s.view.history_available(), s.view.state().bookmarks.clone()));
+            text += &format!(" {name}: {:?} {view:?};", chat.editor.draft.text);
+            text = text.replace(&id.0.to_string(), name);
+        }
+        let side = self.a.sides.values().map(|t| (t.visible, t.editor.draft.text.clone())).collect::<Vec<_>>();
+        let popup = self.a.popup.as_ref().map(|p| (std::mem::discriminant(&p.kind), p.entries.iter().map(|e| (e.name.clone(), e.checked)).collect::<Vec<_>>()));
+        let folded = self.a.projects.iter().map(|p| p.collapsed).collect::<Vec<_>>();
+        text += &format!(" copied {:?} popup {popup:?} projects {folded:?} side {side:?} bar {}", self.cx.copied, self.a.settings.sidebar_open);
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        let mut plain = String::new();
+        for part in text.split_inclusive(|c: char| !word(c)) {
+            let unique = part.matches('-').count() == 4 || part.chars().filter(char::is_ascii_digit).count() > 9;
+            plain.push_str(if unique { "#" } else { part });
+        }
+        plain
+    }
+}
+
+fn arrive(path: &[Move]) -> Desk {
+    let mut desk = Desk::new();
+    for step in path {
+        desk.make(*step);
+    }
+    desk.a.take_effects();
+    desk.cx.copied.clear();
+    desk
+}
+
+fn press(path: &[Move], code: Key) -> (Desk, String) {
+    let mut desk = arrive(path);
+    key(&mut desk.a, &mut desk.cx, code, PLAIN);
+    if code == Key::Space {
+        desk.a.event(Event::Text(" ".into()), &mut desk.cx);
+    }
+    let outcome = desk.outcome();
+    (desk, outcome)
+}
+
+fn broken(path: &[Move], seen: &mut BTreeSet<String>) -> Option<String> {
+    let mut desk = arrive(path);
+    let still = desk.outcome();
+    let tree = &desk.a.surface.tree;
+    let focus = tree.focus.and_then(|id| tree.nodes.iter().find(|n| n.id == id)).cloned();
+    let shown = focus.as_ref().map_or("nothing".to_owned(), |n| format!("{:?} {:?}", n.role, n.name));
+    if tree.focus.is_some() != focus.is_some() {
+        return Some("focus is on a node that is not in the tree".into());
+    }
+    let action = focus.as_ref().and_then(|n| desk.a.surface.actions.iter().find(|v| v.0 == n.id)).map(|v| v.1.clone());
+    seen.insert(match (&action, &focus) {
+        (_, None) => "nothing".into(),
+        (Some(Action::Field(field)), _) => format!("field {}", desk.slot(*field)),
+        (Some(Action::Doc(_)), _) => "feed".into(),
+        (Some(Action::Side(_, side::Op::Body)), _) => "side feed".into(),
+        (_, Some(node)) if node.name.starts_with("Запрос ") && node.role == Role::Button => "prompt".into(),
+        (_, Some(node)) if desk.a.doc_nodes.contains_key(&node.id) => format!("message {:?}", node.role),
+        (_, Some(node)) => format!("{:?}", node.role),
+    });
+    let (_, enter) = press(path, Key::Enter);
+    let fail = |expected: &str, got: &str| Some(format!("focus on {shown}\n expected {expected}\n got      {got}"));
+    match action {
+        Some(Action::Field(field)) => {
+            let (mut after, _) = press(path, Key::Space);
+            let (before, after) = (desk.texts(), after.texts());
+            let slot = desk.slot(field);
+            if matches!(field, Field::Queue(id, generation) if !desk.a.chats[&id].outbox.active(generation)) {
+                return (before != after || enter != still).then(|| fail("a field that is being saved to stay as it is", &enter)).flatten();
+            }
+            for (i, (old, new)) in before.iter().zip(&after).enumerate() {
+                if i == slot && new.len() != old.len() + 1 || i != slot && old != new {
+                    return fail("a space in the focused field only", &format!("{before:?} -> {after:?}"));
+                }
+            }
+            let (mut after, _) = press(path, Key::Enter);
+            let changed: Vec<_> = before.iter().zip(after.texts()).enumerate().filter(|(_, (old, new))| **old != *new).map(|(i, _)| i).collect();
+            if changed.iter().any(|i| *i != slot) || enter.contains("ResolveApproval") || !enter.contains("copied \"\"") {
+                return fail("only the focused field to react", &enter);
+            }
+            None
+        }
+        Some(Action::Doc(_) | Action::Side(_, side::Op::Body)) | None if focus.as_ref().is_none_or(|n| !desk.a.doc_nodes.contains_key(&n.id)) => {
+            let (_, space) = press(path, Key::Space);
+            (enter != still || space != still).then(|| fail(&still, if enter != still { &enter } else { &space })).flatten()
+        }
+        _ => {
+            let node = focus?;
+            if node.role == Role::Edit {
+                let filled = enter.contains("ResolveApproval");
+                return (enter != still && !filled).then(|| fail("the answer to be sent", &enter)).flatten();
+            }
+            let mut invoked = arrive(path);
+            let Some(target) = invoked.a.surface.tree.focus else { return fail("the same node on a second run", "nothing") };
+            if node.role != Role::ListItem {
+                invoked.a.event(Event::A11yInvoke(target), &mut invoked.cx);
+            }
+            let expected = invoked.outcome();
+            if enter != expected {
+                return fail(&expected, &enter);
+            }
+            let (_, space) = press(path, Key::Space);
+            let bookmark = node.name.starts_with("Запрос ") && desk.a.chats[&desk.a.current()?].current()?.view.keyboard_preview();
+            (space != expected && !bookmark).then(|| fail(&expected, &format!("(Space) {space}"))).flatten()
+        }
+    }
+}
+
+impl Desk {
+    fn texts(&mut self) -> [String; 5] {
+        let [left, right] = self.panes.map(|id| self.a.chats[&id].editor.draft.text.clone());
+        let side = self.a.sides.get(&self.panes[1]).map_or(String::new(), |t| t.editor.draft.text.clone());
+        let queue = self.a.surface.actions.iter().find_map(|(_, act, _)| if let Action::Field(Field::Queue(_, generation)) = act { Some(*generation) } else { None });
+        let queue = queue.and_then(|generation| self.a.chats.get_mut(&self.panes[0])?.outbox.editor(generation)).map_or(String::new(), |e| e.draft.text.clone());
+        let dialog = self.a.popup.as_ref().map_or(String::new(), |p| p.editor.draft.text.clone());
+        [left, right, side, queue, dialog]
+    }
+    fn slot(&self, field: Field) -> usize {
+        match field {
+            Field::Composer(id) => self.panes.iter().position(|p| *p == id).unwrap(),
+            Field::Side(_) => 2,
+            Field::Queue(..) => 3,
+            Field::Dialog(_) => 4,
+        }
+    }
+}
+
+const HOLDERS: &[&[Move]] = &[
+    &[ClickComposer(0)],
+    &[ClickComposer(1)],
+    &[AssistCopy(0)],
+    &[AssistCopy(1)],
+    &[Press(Key::Up, ALT)],
+    &[Ask, SetAnswer],
+    &[Ask, ClickAnswer, Type],
+    &[Ask, AssistAnswer, Type],
+    &[QueueStart],
+    &[SideOpen, Type],
+    &[Menu],
+    &[Options, Press(Key::Down, PLAIN)],
+    &[Search],
+    &[SideOpen, AssistSideFeed],
+    &[AssistSidebar],
+];
+
+fn check(paths: Vec<Vec<Move>>) -> BTreeSet<String> {
+    let run = |part: &[Vec<Move>]| {
+        let (mut failures, mut seen) = (vec![], BTreeSet::new());
+        for path in part {
+            if let Some(reason) = broken(path, &mut seen) {
+                failures.push(format!("{path:?}\n {reason}"));
+            }
+        }
+        (failures, seen)
+    };
+    let (mut failures, mut seen) = (vec![], BTreeSet::new());
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = paths.chunks(paths.len().div_ceil(4)).map(|part| scope.spawn(move || run(part))).collect();
+        for part in parts {
+            let (failed, met) = part.join().unwrap();
+            failures.extend(failed);
+            seen.extend(met);
+        }
+    });
+    let count = failures.len();
+    failures.truncate(12);
+    assert!(count == 0, "{count} of {} paths\n{}", paths.len(), failures.join("\n"));
+    seen
+}
+
+fn walks(mut seed: u64, count: usize) -> Vec<Vec<Move>> {
+    let mut pick = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    (0..count)
+        .map(|_| {
+            let mut path = HOLDERS[pick(HOLDERS.len())].to_vec();
+            path.extend((0..2 + pick(5)).map(|_| MOVES[pick(MOVES.len())]));
+            path
+        })
+        .collect()
+}
+
+#[test]
+fn enter_and_space_act_on_the_reported_node_after_every_single_move() {
+    let seen = check(HOLDERS.iter().flat_map(|start| MOVES.iter().map(|step| [*start, &[*step]].concat())).collect());
+    for holder in ["field 0", "field 1", "field 2", "field 3", "field 4", "feed", "side feed", "prompt", "message Button", "message Edit", "message ListItem", "Button", "MenuItem", "Tab"] {
+        assert!(seen.contains(holder), "{holder} is missing in {seen:?}");
+    }
+}
+
+#[test]
+fn enter_and_space_act_on_the_reported_node_after_longer_walks() {
+    check(walks(7, 150));
+}
+
+#[test]
+#[ignore = "several thousand random focus walks"]
+fn enter_and_space_act_on_the_reported_node_after_many_walks() {
+    check(walks(99, 6000));
+}
+
+#[test]
+fn leaving_an_answer_through_the_prompt_navigator_does_not_send_it() {
+    let (desk, outcome) = press(&[Ask, SetAnswer, Press(Key::Up, ALT), AssistCopy(0)], Key::Enter);
+    assert!(!outcome.contains("ResolveApproval"), "{outcome}");
+    assert_eq!(desk.cx.copied, "left question 0");
+    let mut desk = arrive(&[Ask, SetAnswer, AssistCopy(0), AssistAnswer]);
+    assert_eq!(desk.a.surface.tree.focus, desk.answer().map(|n| n.id));
+    key(&mut desk.a, &mut desk.cx, Key::Enter, PLAIN);
+    assert!(desk.outcome().contains("ResolveApproval"));
+}
+
+#[test]
+fn a_keyboard_move_to_the_feed_of_another_pane_activates_that_pane() {
+    let mut desk = arrive(&[AssistCopy(1), AssistComposer(1)]);
+    for _ in 0..8 {
+        desk.make(Press(Key::F(6), SHIFT));
+        if desk.a.focused == Some(Action::Doc(desk.panes[0])) {
+            break;
+        }
+    }
+    assert_eq!(desk.a.focused, Some(Action::Doc(desk.panes[0])));
+    assert_eq!(desk.a.current(), Some(desk.panes[0]));
+    assert_eq!(desk.a.surface.tree.focus, desk.action(|act| *act == Action::Doc(desk.panes[0])).map(|n| n.id));
+    key(&mut desk.a, &mut desk.cx, Key::Enter, PLAIN);
+    assert_eq!(desk.cx.copied, "");
+}
+
+#[test]
+fn returning_to_the_feed_of_the_same_pane_keeps_the_message_button() {
+    let mut desk = arrive(&[AssistCopy(0), AssistComposer(0)]);
+    assert_ne!(desk.a.surface.tree.focus, desk.copy(0).map(|n| n.id));
+    for _ in 0..8 {
+        desk.make(Press(Key::F(6), SHIFT));
+        if desk.a.focused == Some(Action::Doc(desk.panes[0])) {
+            break;
+        }
+    }
+    assert_eq!(desk.a.surface.tree.focus, desk.copy(0).map(|n| n.id));
+    key(&mut desk.a, &mut desk.cx, Key::Enter, PLAIN);
+    assert_eq!(desk.cx.copied, "left question 0");
+}
+
+#[test]
+fn a_control_that_has_gone_is_neither_reported_nor_pressed() {
+    let mut desk = arrive(&[Menu, AssistMenu]);
+    let entry = desk.a.popup.as_ref().map(|p| p.entries[p.selected].action.clone()).unwrap();
+    assert_eq!(desk.a.surface.tree.focus, desk.action(|act| *act == entry).map(|n| n.id));
+    desk.make(Press(Key::Escape, PLAIN));
+    assert!(matches!(desk.a.holder(), Some(Holder::Field(Field::Composer(_)))));
+    let project = Action::Expand(ProjectId(1));
+    desk.a.focus = Region::Sidebar;
+    desk.a.focused = Some(project.clone());
+    desk.settle();
+    assert_eq!(desk.a.surface.tree.focus, desk.action(|act| *act == project).map(|n| n.id));
+    desk.a.settings.sidebar_open = false;
+    desk.a.focused = Some(Action::Side(desk.panes[0], side::Op::Clear));
+    desk.settle();
+    assert_eq!(desk.a.surface.tree.focus, None);
+    let still = desk.outcome();
+    key(&mut desk.a, &mut desk.cx, Key::Enter, PLAIN);
+    assert_eq!(desk.outcome(), still);
+}
+
+#[test]
+fn a_focused_statistics_button_is_pressed_instead_of_the_open_search() {
+    use super::super::statistics::{Menu as Filters, Op};
+    let mut desk = Desk::new();
+    desk.a.stats_action(Op::Toggle, Rect::default(), &mut desk.cx);
+    desk.settle();
+    desk.a.stats_action(Op::Menu(Filters::Search), Rect::new(600., 100., 90., 28.), &mut desk.cx);
+    desk.settle();
+    let project = desk.action(|act| matches!(act, Action::Expand(_))).unwrap();
+    desk.a.event(Event::A11yFocus(project.id), &mut desk.cx);
+    desk.settle();
+    assert_eq!(desk.a.surface.tree.focus, Some(project.id));
+    let before = desk.a.projects.iter().filter(|p| p.collapsed).count();
+    key(&mut desk.a, &mut desk.cx, Key::Enter, PLAIN);
+    assert_ne!(desk.a.projects.iter().filter(|p| p.collapsed).count(), before);
+    assert!(desk.a.stats.open);
+}
+
+#[test]
+fn a_link_focused_in_a_file_preview_is_reported_and_opened() {
+    let mut desk = Desk::new();
+    desk.a.show(Panel::Preview(71, TargetPath { target: Target::Local, path: "D:/Projects/Syntra/readme.md".into() }, None), Rect::default());
+    desk.a.popup.as_mut().unwrap().viewer.as_mut().unwrap().loaded(71, FilePreview::Text { text: "# Intro\n\n[guide](guide.md)".into(), truncated: false });
+    desk.settle();
+    let link = desk.a.surface.tree.nodes.iter().find(|n| n.role == Role::Link).unwrap().id;
+    desk.a.event(Event::A11yFocus(link), &mut desk.cx);
+    desk.settle();
+    assert_eq!(desk.a.surface.tree.focus, Some(link));
+    desk.a.take_effects();
+    key(&mut desk.a, &mut desk.cx, Key::Enter, PLAIN);
+    assert!(desk.a.take_effects().iter().any(|e| matches!(e, Effect::ResolveLink { link, .. } if link.contains("guide.md"))));
+}

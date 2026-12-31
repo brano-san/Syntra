@@ -101,7 +101,7 @@ impl App {
                         v.cycle(mods.shift);
                         None
                     }
-                    Key::Enter | Key::Space if !repeat => v.focus,
+                    Key::Enter | Key::Space if !repeat => v.focus.filter(|a| v.controls.iter().any(|(shown, _, enabled)| shown == a && *enabled)),
                     _ => None,
                 }
             }
