@@ -57,12 +57,12 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
     if !acp {
         add("fast", L::FastUsage, Action::Open(Panel::Select(session, Selector::Effort)));
     }
-    add("theme", L::Theme, Action::Open(Panel::Settings));
+    add("theme", L::Theme, Action::OpenSettings(preferences::Page::Appearance));
     if chat.persisted {
         add("copy", L::Copy, Action::Disabled);
     }
     add("help", L::SlashCommands, Action::Open(Panel::Commands(session, Listing::Help)));
-    add("resume", L::Find, Action::Open(Panel::Palette));
+    add("resume", L::Search, Action::Open(Panel::Palette));
     add("status", L::SessionInfo, Action::Open(Panel::Commands(session, Listing::Status)));
     if !acp {
         add("plan", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
@@ -92,13 +92,13 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
         }
     } else if !acp {
         add("reset", L::New, Action::New(pane));
-        add("notifications", L::Settings, Action::Open(Panel::Settings));
-        add("doctor", L::Setup, Action::Open(Panel::Settings));
-        add("checkup", L::Setup, Action::Open(Panel::Settings));
+        add("notifications", L::Notifications, Action::OpenSettings(preferences::Page::Alerts));
+        add("doctor", L::Setup, Action::OpenSettings(preferences::Page::Hosts));
+        add("checkup", L::Setup, Action::OpenSettings(preferences::Page::Hosts));
         add("keybindings", L::Shortcuts, Action::Open(Panel::Shortcuts));
         add("tasks", L::Background, Action::Open(Panel::Workers(session, None)));
         add("settings", L::Settings, Action::Open(Panel::Settings));
-        add("continue", L::Find, Action::Open(Panel::Palette));
+        add("continue", L::Search, Action::Open(Panel::Palette));
         add("allowed-tools", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
         for name in ["cost", "stats"] {
             add(name, L::Quota, Action::Open(Panel::Quota));

@@ -29,7 +29,7 @@ impl Engine {
             return;
         }
         for (id, (scope, running)) in &self.pool.maintenance {
-            if *running && &scope.target == target && scope.provider == provider {
+            if *running && self.pool.installs.contains(id) && &scope.target == target && scope.provider == provider {
                 if let Some((Key::Maintenance(r), cancel, _)) = self.pool.pending.get(id) {
                     if request == *r {
                         cancel.cancel();
@@ -39,15 +39,21 @@ impl Engine {
         }
     }
 
-    pub(super) fn maintain(&mut self, request: u64, scope: QuotaScope, install: Option<Operation>) -> Result<()> {
-        if self.pool.maintenance.len() >= 2 || self.pool.maintenance.values().any(|(active, installing)| active.target == scope.target && (active.provider == scope.provider || *installing && matches!(install, Some(Operation::Update(_) | Operation::Install(..))))) {
+    pub(super) fn maintain(&mut self, effect: Effect) -> Result<()> {
+        let key = Key::of(&effect);
+        let (request, target, provider, installing) = match &effect {
+            Effect::Maintain { install: Some(Operation::Update(ticket)), provider, .. } if ticket.provider != *provider => return Err(Error::Unsupported),
+            Effect::Maintain { request, target, provider, install } => (*request, target.clone(), *provider, matches!(install, Some(Operation::Install(..) | Operation::Update(_)))),
+            Effect::DownloadNpm { request, target, ticket } => (*request, target.clone(), ticket.provider, false),
+            _ => return Err(Error::Unsupported),
+        };
+        let scope = QuotaScope { target, provider, login: None };
+        if self.pool.maintenance.len() >= 2 || self.pool.maintenance.values().any(|(active, writing)| active.target == scope.target && (active.provider == provider || *writing && installing)) {
             return Err(Error::Busy);
         }
-        let provider = scope.provider;
-        if !self.settings.enabled(provider) || matches!(&install, Some(Operation::Update(ticket)) if ticket.provider != provider) {
+        if !self.settings.enabled(provider) {
             return Err(Error::Unsupported);
         }
-        let installing = matches!(install, Some(Operation::Install(..) | Operation::Update(_)));
         if installing && self.installation_busy(&scope) {
             self.emit(Update::Maintenance { request, result: Err(MaintenanceFailure::InUse) });
             return Ok(());
@@ -56,9 +62,11 @@ impl Engine {
         let adapter = self.ports.adapters.create(ConnectionId::fresh(), &scope, None)?;
         let mut plan = adapter.launch();
         self.apply_provider_override(&scope, &mut plan);
-        let operation = match install {
-            Some(Operation::Inspect) => Request::InspectInstall(provider),
-            Some(Operation::Install(installer, preview)) => {
+        let launch = Launch { program: Program::Named(plan.program.clone()), args: Vec::new(), env: plan.env.clone(), cwd: home };
+        let operation = match effect {
+            Effect::DownloadNpm { ticket, .. } => Request::NpmDownload { launch, ticket },
+            Effect::Maintain { install: Some(Operation::Inspect), .. } => Request::InspectInstall(provider),
+            Effect::Maintain { install: Some(Operation::Install(installer, preview)), .. } => {
                 let windows = cfg!(windows) && scope.target.is_local();
                 if preview.is_empty()
                     || self.settings.provider_path(provider, &scope.target).is_some()
@@ -70,11 +78,9 @@ impl Engine {
                 }
                 Request::ReviewedInstall { provider, installer, preview }
             }
-            Some(Operation::Cancel) => return Err(Error::Unsupported),
-            other => {
-                let launch = Launch { program: Program::Named(plan.program), args: Vec::new(), env: plan.env, cwd: home };
-                Request::Maintenance { launch, provider, install: if let Some(Operation::Update(ticket)) = other { Some(ticket) } else { None } }
-            }
+            Effect::Maintain { install: Some(Operation::Update(ticket)), .. } => Request::Maintenance { launch, provider, install: Some(ticket) },
+            Effect::Maintain { install: None, .. } => Request::Maintenance { launch, provider, install: None },
+            _ => return Err(Error::Unsupported),
         };
         let fresh = matches!(operation, Request::ReviewedInstall { .. });
         let target = scope.target.clone();
@@ -87,12 +93,17 @@ impl Engine {
         thread::Builder::new().name("provider-update".into()).spawn(move || {
             let mut progress = |event| {
                 let result = Ok(Output::from(Update::Installing { request, event }));
-                let _ = sender.send(Completed { id, result });
+                let _ = sender.send(Completed { id, result, failed_read: None });
             };
             let result = match port.request_progress(&target, operation, &guard, &mut progress) {
                 Ok(Reply::Inventory(inventory)) => {
                     let result = Ok(Output::from(Update::Inventory { request, inventory }));
-                    let _ = sender.send(Completed { id, result });
+                    let _ = sender.send(Completed { id, result, failed_read: None });
+                    return;
+                }
+                Ok(Reply::NpmDownloaded { prefix }) if matches!(key, Key::Download(_)) => {
+                    let result = Ok(Output::from(Update::NpmDownloaded { request, prefix }));
+                    let _ = sender.send(Completed { id, result, failed_read: None });
                     return;
                 }
                 Ok(Reply::InstallFailed(failure)) => Err(MaintenanceFailure::Install(failure)),
@@ -101,10 +112,13 @@ impl Engine {
                 Err(error) => Err(Self::maintenance_failure(error, fresh)),
             };
             let result = Ok(Output::from(Update::Maintenance { request, result }));
-            let _ = sender.send(Completed { id, result });
+            let _ = sender.send(Completed { id, result, failed_read: None });
         })?;
+        if fresh {
+            self.pool.installs.insert(id);
+        }
         self.pool.maintenance.insert(id, (scope, installing));
-        self.pool.pending.insert(id, (Key::Maintenance(request), cancel, 0));
+        self.pool.pending.insert(id, (key, cancel, 0));
         Ok(())
     }
 
@@ -124,10 +138,10 @@ impl Engine {
                 HostErrorKind::AlreadyExists if fresh => AlreadyInstalled,
                 HostErrorKind::Io if fresh => Verification,
                 HostErrorKind::TooLarge if fresh => Busy,
-                HostErrorKind::NotFound => Missing,
+                HostErrorKind::NotFound | HostErrorKind::CliMissing(_) => Missing,
                 HostErrorKind::Cancelled => Cancelled,
                 HostErrorKind::PermissionDenied => Permission,
-                HostErrorKind::ForeignExecutable | HostErrorKind::Unsupported => Unsupported,
+                HostErrorKind::ForeignExecutable | HostErrorKind::CliForeign(_) | HostErrorKind::Unsupported => Unsupported,
                 HostErrorKind::TargetMismatch => Environment,
                 _ => Interrupted,
             },

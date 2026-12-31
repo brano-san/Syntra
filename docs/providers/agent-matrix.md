@@ -10,6 +10,16 @@
 
 Действующие интеграции остаются отдельными. [Codex app-server](https://developers.openai.com/codex/app-server) сохраняет собственные идентификаторы потоков, ходов, запросов и лимитов. [Claude Code](https://code.claude.com/docs/en/cli-reference) использует двусторонний поток сообщений и управляющие запросы. Прошлые проверки с Codex 0.177.4 и Claude Code 2.1.347 описаны в [статусе проекта](../STATUS.md). Возможности [профилей](accounts.md), [моделей](model-catalog.md) и [обслуживания CLI](../architecture/provider-maintenance.md) нельзя автоматически переносить на ACP.
 
+Syntra requires Claude Code 2.1.211 or later for [`--forward-subagent-text`](https://code.claude.com/docs/en/cli-reference). If startup reports an unknown option, update Claude Code in the selected environment and reconnect.
+
+Claude Code confirms delivery by UUID, including when a background task started the turn. Until the connection echoes a prompt UUID, Syntra can also accept a completed turn that started after the write, provided no earlier prompt remains unconfirmed. This fallback requires a human origin or an absent origin with no pending background notification. A notification alone makes an unlabelled result ambiguous. Syntra marks the delivery unconfirmed immediately and pauses the queue.
+
+After a write or an unrelated background result, Syntra waits up to two minutes of inactivity for a turn. Hook progress and compaction renew that wait. An active turn has no delivery timeout. During the wait, Stop or Esc in the composer ends the wait locally. Claude may still process the message. Expiration and Stop mark delivery unconfirmed and pause the queue. A late matching UUID on the same connection corrects the original message in place. After a timeout, the queue can continue once that turn completes successfully under the usual checks. A manual stop keeps the queue paused. Syntra never resends the original message.
+
+Claude Code accepts a clarification during a turn. Syntra sends it with a fresh UUID and waits for a matching `isReplay` frame in the same session. A stop before confirmation leaves delivery uncertain and restores the text to the draft. Review the conversation before resending. The queue stays separate.
+
+The checks use the lab's stand-in CLI. An isolated run with a real CLI is still needed to confirm that the replay marks consumption at a tool boundary, preserves the UUID, never interrupts the original turn and also arrives if the clarification reaches the next turn.
+
 ## Как читать результаты
 
 | Код | Значение |

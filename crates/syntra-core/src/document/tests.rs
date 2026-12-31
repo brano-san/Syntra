@@ -91,6 +91,82 @@ fn output_mirrors_keep_the_same_bounded_tail() {
 }
 
 #[test]
+fn output_while_loading_or_after_shed_requires_every_operation_to_catch_up() {
+    for shed in [false, true] {
+        let id = BlockId(0);
+        let mut transcript = Transcript::default();
+        for name in ["a", "b"] {
+            transcript.operation_started(1, &key(name), command());
+            transcript.operation_output(&key(name), "line 1\n");
+        }
+        transcript.take_patches();
+        let stale = transcript.block(id).unwrap().clone();
+        let mut document = Document::new(vec![BlockMeta::of(&stale)]);
+        if shed {
+            assert!(document.supply([stale.clone()]));
+            document.shed(0, 0..0);
+        }
+        transcript.operation_output(&key("a"), "ERROR 2\n");
+        let partial = transcript.block(id).unwrap().clone();
+        transcript.operation_output(&key("b"), "other\n");
+        for patch in transcript.take_patches() {
+            assert_eq!(document.apply(patch), Applied::Missing(id));
+        }
+        assert!(!document.supply([stale]));
+        assert!(!document.supply([partial]));
+        assert_eq!(document.missing(0..1), Some(0..1));
+        assert!(document.supply([transcript.block(id).unwrap().clone()]));
+        transcript.operation_output(&key("a"), "line 3\n");
+        apply_all(&mut transcript, &mut document);
+        assert_mirrors(&transcript, &document);
+    }
+}
+
+#[test]
+fn continuous_output_becomes_visible_while_reads_are_always_one_chunk_behind() {
+    let id = BlockId(0);
+    let mut transcript = Transcript::default();
+    transcript.operation_started(1, &key("a"), command());
+    transcript.operation_output(&key("a"), "start\n");
+    transcript.take_patches();
+    let mut document = Document::new(vec![BlockMeta::of(transcript.block(id).unwrap())]);
+    for step in 0..16 {
+        let previous = transcript.block(id).unwrap().clone();
+        transcript.operation_output(&key("a"), &format!("line {step}\n"));
+        apply_all(&mut transcript, &mut document);
+        if document.missing(0..1).is_some() {
+            assert!(!document.supply([previous.clone()]));
+        }
+        if step >= 2 {
+            assert_eq!(document.block(id), Some(&previous));
+        }
+    }
+    assert!(document.output_refresh(id).is_some());
+    assert!(document.supply([transcript.block(id).unwrap().clone()]));
+    assert_eq!(document.missing(0..1), None);
+    assert!(document.output_refresh(id).is_none());
+    assert_mirrors(&transcript, &document);
+}
+
+#[test]
+fn output_gap_reloads_instead_of_truncating_the_tail() {
+    let mut transcript = Transcript::default();
+    let mut document = Document::default();
+    transcript.operation_started(1, &key("a"), command());
+    transcript.operation_output(&key("a"), "one");
+    apply_all(&mut transcript, &mut document);
+    transcript.operation_output(&key("a"), "two");
+    transcript.take_patches();
+    let stale = transcript.block(BlockId(0)).unwrap().clone();
+    transcript.operation_output(&key("a"), "three");
+    assert_eq!(document.apply(transcript.take_patches().pop().unwrap()), Applied::Missing(BlockId(0)));
+    assert!(!document.supply([stale]));
+    transcript.operation_finished(2, &key("a"), OperationResult { output: Some("new".into()), status: OperationStatus::Succeeded, ..OperationResult::running() });
+    assert!(document.supply([transcript.block(BlockId(0)).unwrap().clone()]));
+    assert_mirrors(&transcript, &document);
+}
+
+#[test]
 fn a_body_older_than_a_dropped_change_is_refused() {
     let mut transcript = Transcript::default();
     let mut document = Document::default();
@@ -147,4 +223,32 @@ fn first_new_prompt_keeps_large_history_indexes_compact() {
     assert_eq!(&document.prompts()[49_999..], &[BlockId(99_998), BlockId(99_999), BlockId(100_000)]);
     document.set_meta(BlockId(99_999), reply);
     assert_eq!(&document.prompts()[49_999..], &[BlockId(99_998), BlockId(100_000)]);
+}
+
+#[test]
+fn a_late_confirmation_links_the_answers_of_an_unloaded_prompt() {
+    use crate::records::{QuestionPair, QuestionReply};
+    use crate::transcript::Delivery;
+    for loaded in [true, false] {
+        let pair = QuestionPair { request: key("ask"), source: BlockId(0), question: "q".into(), order: 0, text: "Which?".into(), answer: "Left".into() };
+        let reply = QuestionReply { session: crate::ids::SessionId(1), pairs: vec![pair], delivery: Delivery::Unconfirmed };
+        let mut block = Block { id: BlockId(1), at_ms: 1, revision: 4, body: Body::User { answers: Some(Arc::new(reply)), key: key("m"), text: "Left".into(), attachments: vec![], steering: false, delivery: Delivery::Unconfirmed } };
+        let meta = BlockMeta::of(&block);
+        let mut document = Document::new(vec![meta, meta]);
+        if loaded {
+            document.supply([Arc::new(block.clone())]);
+        }
+        assert!(document.answered_question(BlockId(0)).is_none());
+        let applied = document.apply(Patch::ConfirmDelivery { block: BlockId(1), revision: 5, key: key("m") });
+        assert_eq!(applied, if loaded { Applied::Changed(BlockId(1)) } else { Applied::Missing(BlockId(1)) });
+        if !loaded {
+            assert!(block.body.confirm_delivery(&key("m")));
+            assert!(!block.body.confirm_delivery(&key("m")));
+            block.revision = 5;
+            assert!(document.supply([Arc::new(block)]));
+        }
+        assert_eq!(document.answered_question(BlockId(0)).unwrap().answer, "Left");
+        let Body::User { answers: Some(reply), delivery, .. } = &document.block(BlockId(1)).unwrap().body else { panic!() };
+        assert_eq!((reply.delivery, *delivery), (Delivery::Accepted, Delivery::Accepted));
+    }
 }

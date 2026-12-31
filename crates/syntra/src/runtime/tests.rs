@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 mod queue;
+mod lifecycle;
 mod claude_slash;
 mod login;
 mod owner;
@@ -40,10 +41,19 @@ struct Log {
     limit_account: AtomicUsize,
     pages: AtomicUsize,
     reads: AtomicUsize,
+    utility: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     git: AtomicUsize,
+    git_reads: Mutex<Option<git::GitReads>>,
     history_file: Mutex<Option<Result<Vec<u8>>>>,
+    history_reads: AtomicUsize,
+    history_bytes: AtomicUsize,
+    history_modified: AtomicUsize,
+    history_worker: AtomicBool,
     history_blocks: Mutex<Vec<Arc<Block>>>,
     history_growing: AtomicBool,
+    session_file: Mutex<Option<String>>,
+    session_copies: AtomicUsize,
+    session_modified: AtomicUsize,
 }
 
 impl HostPort for Arc<Log> {
@@ -72,13 +82,38 @@ impl UiSink for Arc<Log> {
 impl WorkPort for Log {
     fn request(&self, target: &Target, request: Request, _: &Cancellation) -> Result<Reply> {
         if matches!(target, Target::Wsl(wsl) if wsl.registration.as_ref() == "fixture-history") {
-            return history::reply(request, self.history_file.lock().unwrap().as_ref(), self.history_growing.load(Ordering::Relaxed));
+            if matches!(request, Request::Read { .. }) {
+                self.history_worker.store(thread::current().name() == Some("cli-history"), Ordering::Relaxed);
+                self.history_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut reply = history::reply(request, self.history_file.lock().unwrap().as_ref(), self.history_growing.load(Ordering::Relaxed))?;
+            if let Reply::Bytes { bytes, .. } = &reply {
+                self.history_bytes.fetch_add(bytes.0.len(), Ordering::Relaxed);
+            }
+            if let Reply::Stat(stat) = &mut reply {
+                stat.modified_ms = self.history_modified.load(Ordering::Relaxed) as i64;
+            }
+            return Ok(reply);
+        }
+        if let Some(text) = self.session_file.lock().unwrap().as_ref().filter(|_| matches!(&request, Request::List { .. }) || matches!(&request, Request::Stat { path, .. } | Request::Read { path, .. } if path.contains("/projects") || path.contains("/sessions/"))) {
+            return Ok(limits::session_file(request, text.as_bytes(), self.session_copies.load(Ordering::Acquire), self.session_modified.load(Ordering::Acquire) as i64));
         }
         match request {
+            Request::ReadGit { query, .. } => {
+                let reads = self.git_reads.lock().unwrap().clone().ok_or(Error::Unsupported)?;
+                reads.read(query)
+            }
+            Request::Utility { .. } => {
+                let (started, release) = self.utility.lock().unwrap().clone().ok_or(Error::Unsupported)?;
+                started.send(()).map_err(|_| Error::Closed)?;
+                release.recv_timeout(Duration::from_secs(10)).map_err(|_| Error::Closed)?;
+                Ok(Reply::Text { text: "done".into(), truncated: false })
+            }
             Request::GitChanges { paths, .. } if target.is_local() => {
                 self.git.fetch_add(1, Ordering::Relaxed);
                 if paths.len() == 1 && paths[0].1.is_none() {
-                    Ok(Reply::GitChanges { index: 0, revision: 1, stats: Some(syntra_core::git::GitStats::default()) })
+                    let stats = syntra_core::git::GitStats { worktree: paths[0].0.clone(), baseline: Some("a".repeat(40)), ..Default::default() };
+                    Ok(Reply::GitChanges { index: 0, revision: 1, stats: Some(stats) })
                 } else {
                     Ok(Reply::GitIdle)
                 }
@@ -106,6 +141,14 @@ impl WorkPort for Log {
         self.reads.fetch_add(1, Ordering::Relaxed);
         match effect {
             Effect::LoadIndex { session, stream } => Ok(Update::Index { session, stream, through: 1, metas: Vec::new() }),
+            Effect::LoadBlocks { session, stream, blocks } => {
+                let history = self.history_blocks.lock().unwrap();
+                if history.is_empty() {
+                    return Err(Error::Busy);
+                }
+                let page = history.iter().filter(|b| blocks.contains(&b.id.0)).cloned().collect();
+                Ok(Update::Blocks { session, stream, requested: blocks, blocks: page })
+            }
             _ => Err(Error::Unsupported),
         }
     }
@@ -271,6 +314,7 @@ fn facts() -> TargetFacts {
 
 fn ack(e: &mut Engine, ticket: u64) {
     e.ack(Ack { ticket, result: Ok(Vec::new()) });
+    limits::renew(e);
 }
 
 impl Log {
@@ -352,12 +396,11 @@ fn event(e: &mut Engine, id: SessionId, event: AgentEvent) {
     e.route(e.sessions[&id].connection().unwrap(), out);
 }
 
-mod lifecycle;
-
 fn advance(e: &mut Engine, ms: u64) {
     e.now += Duration::from_millis(ms);
     e.ms += ms as i64;
     e.tick();
+    limits::renew(e);
 }
 
 fn sent(e: &Engine, id: SessionId) -> Delivery {
@@ -565,6 +608,25 @@ fn idle_deadline_only_when_needed_and_wakes_coalesce() {
 }
 
 #[test]
+fn failed_transcript_reads_report_the_original_stream_and_range() {
+    use syntra_core::transcript::BlockId;
+    use syntra_ui::model::Leaf;
+    let (mut e, log) = engine();
+    let stream = Scope::Worker("child".into());
+    let load = || Effect::LoadBlocks { session: A, stream: stream.clone(), blocks: 40..41 };
+    e.effect(load());
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::BlocksFailed { session: A, stream: s, requested } if *s == stream && requested == &(40..41))));
+    log.history_blocks.lock().unwrap().push(Arc::new(Block { id: BlockId(40), revision: 1, at_ms: 0, body: Body::Boundary { compacted: false, automatic: false } }));
+    e.effect(load());
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert!(matches!(log.ui.lock().unwrap().last(), Some(Update::Blocks { session: A, stream: s, blocks, .. }) if *s == stream && blocks[0].id == BlockId(40)));
+    e.effect(Effect::LoadLeaf { session: B, stream: Scope::Foreground, block: BlockId(3), leaf: Leaf::Text, from: 65536, limit: 65536 });
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::LeafFailed { session: B, stream: Scope::Foreground, block: BlockId(3), leaf: Leaf::Text, from: 65536 })));
+}
+
+#[test]
 fn visible_sessions_first_and_reads_wait_for_commit() {
     let (mut e, log) = engine();
     start(&mut e, &log, A, ProviderKind::Codex);
@@ -728,6 +790,92 @@ fn shutdown_collects_survivors() {
     e.tick();
     ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
     assert_eq!(e.report.left_running, Some(3));
+}
+
+#[test]
+fn an_earlier_disconnect_does_not_block_a_clean_restart() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    e.host_event(HostEvent::Exited { connection: conn, code: Some(1), signal: None, stderr_tail: String::new(), truncated: true, cleanup: Cleanup::Left(2) });
+    let lost = e.hosts[&Target::Local].generation;
+    e.host_event(HostEvent::Lost { generation: lost, reason: "lost".into() });
+    assert_eq!(e.report.left_running, Some(0));
+    e.effect(Effect::ConnectTarget { target: Target::Local });
+    ready(&mut e);
+    e.effect(Effect::Update(syntra_core::update::Request::Restart));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Checkpoint)));
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::RestartChecked(Ok(())))));
+    let generation = e.hosts[&Target::Local].generation;
+    assert_ne!(generation, lost);
+    e.shutdown();
+    e.host_event(HostEvent::Drained { generation, cleanup: Cleanup::Complete });
+    e.tick();
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
+    assert_eq!(e.report.left_running, Some(0));
+    assert!(!e.report.truncated && e.report.store_flushed && e.report.workspace_saved);
+}
+
+#[test]
+fn a_process_left_earlier_on_the_same_host_does_not_block_a_clean_restart() {
+    for cleanup in [Cleanup::Left(2), Cleanup::Unknown] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, ProviderKind::Claude);
+        e.host_event(HostEvent::Exited { connection, code: Some(1), signal: None, stderr_tail: String::new(), truncated: true, cleanup });
+        let generation = e.hosts[&Target::Local].generation;
+        e.shutdown();
+        e.host_event(HostEvent::Drained { generation, cleanup: Cleanup::Complete });
+        e.tick();
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
+        assert_eq!(e.report.left_running, Some(0));
+        assert!(!e.report.truncated);
+    }
+}
+
+fn exited(connection: ConnectionId, cleanup: Cleanup) -> HostEvent {
+    HostEvent::Exited { connection, code: Some(0), signal: None, stderr_tail: String::new(), truncated: false, cleanup }
+}
+
+#[test]
+fn an_exit_during_closing_is_counted_once_on_either_side_of_goodbye() {
+    use Cleanup::{Complete, Left, Unknown};
+    for (exits, drained, left) in [
+        ([Complete, Complete], Complete, Some(0)),
+        ([Left(2), Complete], Complete, Some(2)),
+        ([Left(2), Left(3)], Complete, Some(5)),
+        ([Unknown, Complete], Complete, None),
+        ([Left(1), Complete], Unknown, None),
+        ([Left(2), Left(3)], Left(5), Some(5)),
+        ([Left(2), Left(3)], Left(3), Some(5)),
+        ([Unknown, Left(1)], Left(1), None),
+        ([Unknown, Complete], Unknown, None),
+    ] {
+        let (mut e, log) = engine();
+        let connections = [start(&mut e, &log, A, ProviderKind::Claude), start(&mut e, &log, B, ProviderKind::Claude)];
+        let generation = e.hosts[&Target::Local].generation;
+        e.shutdown();
+        for (connection, cleanup) in connections.into_iter().zip(exits) {
+            e.host_event(exited(connection, cleanup));
+        }
+        e.host_event(HostEvent::Drained { generation, cleanup: drained });
+        e.tick();
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
+        assert_eq!(e.report.left_running, left, "{exits:?} {drained:?}");
+    }
+}
+
+#[test]
+fn a_closed_chat_still_stopping_is_counted_during_closing() {
+    for (cleanup, left) in [(Cleanup::Left(2), Some(2)), (Cleanup::Unknown, None)] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, ProviderKind::Claude);
+        let generation = e.hosts[&Target::Local].generation;
+        e.release(A);
+        assert!(!e.processes.contains_key(&connection));
+        e.shutdown();
+        e.host_event(exited(connection, cleanup));
+        e.host_event(HostEvent::Drained { generation, cleanup: Cleanup::Complete });
+        assert_eq!(e.report.left_running, left);
+    }
 }
 
 #[test]
@@ -1745,6 +1893,57 @@ fn hidden_text_batches_flush_on_visibility_or_control_events() {
     event(&mut e, A, AgentEvent::TurnEnded { turn: "one".into(), outcome: TurnOutcome::Completed });
     advance(&mut e, 8);
     assert!(!e.sessions[&A].state.has_changes());
+}
+
+#[test]
+fn an_unfinished_copy_is_not_added_as_an_ordinary_folder() {
+    let folder = std::env::temp_dir().join(NativeId::unique().as_str());
+    let (copy, admin) = (folder.join("copy"), folder.join("worktrees/copy"));
+    std::fs::create_dir_all(copy.join("deep")).unwrap();
+    std::fs::create_dir_all(&admin).unwrap();
+    std::fs::write(copy.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    let db = Arc::new(syntra_store::Store::open(folder.join("history.db")).unwrap());
+    let (send, receive) = bounded(4);
+    let mut library = crate::library::Library::new(db, &[], send).unwrap();
+    let mut add = |path: &std::path::Path| {
+        library.send(1, Write::Save(Effect::AddWorkspace { project: None, target: Target::Local, path: path.to_str().unwrap().into() })).unwrap();
+        receive.recv_timeout(GRACE).unwrap().result
+    };
+    for path in [&copy, &copy.join("deep")] {
+        assert!(add(path).unwrap_err().to_string().contains("Git has not finished this working copy"));
+    }
+    assert!(add(&folder).is_ok());
+    std::fs::write(admin.join("index"), "").unwrap();
+    let opened = |updates: Vec<Update>| updates.into_iter().find_map(|update| if let Update::WorkspaceAdded { workspace, .. } = update { Some(workspace) } else { None }).unwrap();
+    let known = opened(add(&copy).unwrap());
+    assert_eq!(opened(add(&copy).unwrap()), known);
+    std::fs::remove_file(admin.join("index")).unwrap();
+    assert!(add(&copy).unwrap_err().to_string().contains("Git has not finished this working copy"));
+    std::fs::write(admin.join("index"), "").unwrap();
+    assert_eq!(opened(add(&copy).unwrap()), known);
+    std::fs::remove_dir_all(&copy).unwrap();
+    assert_eq!(opened(add(&copy).unwrap()), known);
+    drop(library);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn cancelling_a_copy_always_reports_one_result() {
+    use syntra_core::command::Utility;
+    let (mut e, log) = engine();
+    let effect = |request, target| Effect::Utility { request, root: TargetPath { target, path: "/project".into() }, provider: ProviderKind::Claude, profile: Default::default(), operation: Utility::Worktree("copy".into()) };
+    let results = |log: &Log| log.ui.lock().unwrap().iter().filter_map(|u| if let Update::Utility { request, result: Err(reason), .. } = u { Some((*request, reason.clone())) } else { None }).collect::<Vec<_>>();
+    e.job(effect(1, Target::wsl("guid", "Ubuntu", "me")));
+    assert!(results(&log).is_empty());
+    e.cancel_utility(1);
+    e.cancel_utility(1);
+    assert_eq!(results(&log), [(1, syntra_core::git::COPY_CANCELLED.to_owned())]);
+    e.job(effect(2, Target::Local));
+    e.cancel_utility(2);
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    let results = results(&log);
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[1].0, 2);
 }
 
 #[test]

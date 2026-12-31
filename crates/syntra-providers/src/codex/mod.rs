@@ -26,6 +26,7 @@ use rpc::{Pending, RpcId};
 use threads::{Route, Stream};
 
 const MAX_PENDING: usize = 1024;
+const MAX_FORMER: usize = 64;
 const MAX_INPUT: usize = 256 << 10;
 const MAX_BUFFER: usize = 512 << 10;
 const IGNORED_NOTIFICATIONS: &[&str] = &["remoteControl/status/changed", "mcpServer/startupStatus/updated", "turn/diff/updated", "rawResponseItem/completed", "rawResponse/completed", "item/reasoning/textDelta", "item/reasoning/summaryPartAdded", "item/plan/delta"];
@@ -72,10 +73,14 @@ pub struct CodexAdapter {
     models: Vec<ModelDefaults>,
     streams: HashMap<Arc<str>, Stream>,
     detached: VecDeque<Arc<str>>,
+    retired: VecDeque<workers::Retired>,
+    child_added: bool,
+    earlier: VecDeque<(Arc<str>, threads::Earlier)>,
     buffered: VecDeque<threads::Deferred>,
     buffered_bytes: usize,
     approvals: approvals::Approvals,
     account: account::Account,
+    refresh_abandoned: bool,
     owner_epoch: u64,
     terminals_unavailable: bool,
     supports_177: bool,
@@ -123,10 +128,14 @@ impl CodexAdapter {
             models: Vec::new(),
             streams: HashMap::new(),
             detached: VecDeque::new(),
+            retired: VecDeque::new(),
+            child_added: false,
+            earlier: VecDeque::new(),
             buffered: VecDeque::new(),
             buffered_bytes: 0,
             approvals: Default::default(),
             account: Default::default(),
+            refresh_abandoned: false,
             owner_epoch: 0,
             terminals_unavailable: false,
             supports_177: false,
@@ -152,20 +161,44 @@ impl CodexAdapter {
             if let Some(command) = state.queued {
                 reject(out, session, message_key(&command), RejectReason::Refused, None);
             }
+            let mut threads: Vec<_> = self.retired.iter().filter(|old| old.session == session).map(|old| old.worker.id.0.clone()).collect();
+            self.retired.retain(|old| old.session != session);
+            if let Some(thread) = &state.thread {
+                for known in self.streams.get_mut(&thread.0).map(Stream::known_turns).unwrap_or_default() {
+                    self.remember_turn(&thread.0, known);
+                }
+            }
             self.streams.retain(|thread, stream| {
                 if stream.route.session != session {
                     return true;
                 }
-                if self.detached.len() == 4096 {
-                    self.detached.pop_front();
-                }
-                self.detached.push_back(thread.clone());
+                threads.push(thread.clone());
                 false
             });
+            for thread in threads {
+                self.forget(thread);
+            }
             self.approvals.detach(session, out);
+            for pending in self.pending.values_mut().filter(|p| p.session() == Some(session)) {
+                if let (Pending::Start(..) | Pending::LateStart(..), Some(thread)) = (&*pending, &state.thread) {
+                    *pending = Pending::FormerStart(thread.clone());
+                }
+            }
             self.pending.retain(|_, p| p.session() != Some(session));
+            let mut former: Vec<_> = self.pending.iter().filter_map(|(&id, p)| matches!(p, Pending::FormerStart(_)).then_some(id)).collect();
+            former.sort_unstable_by(|a, b| b.cmp(a));
+            for id in former.into_iter().skip(MAX_FORMER) {
+                self.pending.remove(&id);
+            }
             out.emit(session, Scope::Foreground, AgentEvent::Disconnected { reason, detail, resumable });
         }
+    }
+
+    fn forget(&mut self, thread: Arc<str>) {
+        if self.detached.len() == 4096 {
+            self.detached.pop_front();
+        }
+        self.detached.push_back(thread);
     }
 
     fn close(&mut self, reason: DisconnectReason, detail: String, out: &mut Outbox) {
@@ -182,6 +215,10 @@ impl CodexAdapter {
 }
 
 impl Adapter for CodexAdapter {
+    fn unread(&self) -> crate::Unread {
+        crate::Unread { unknown: self.diagnostics.unknown, malformed: self.diagnostics.malformed }
+    }
+
     fn history() -> crate::history::Capability {
         crate::history::Capability::Local { format: crate::history::Format::Codex, resume: crate::history::Resume::NewThread }
     }
@@ -190,6 +227,9 @@ impl Adapter for CodexAdapter {
     }
     fn continuation_account(&self) -> Option<u64> {
         self.account.tag.filter(|_| self.account.verified && self.account.chatgpt && !self.account.stale && !self.account.signed_out)
+    }
+    fn account_unconfirmed(&self) -> bool {
+        self.phase == Phase::Ready && self.account.checked && !self.account.verified && !self.account.stale && !self.account.signed_out
     }
     fn legacy_account_tag(&self) -> Option<u64> {
         self.account.legacy_tag
@@ -262,6 +302,29 @@ impl Adapter for CodexAdapter {
         }
     }
 
+    fn answered_elsewhere(&self, session: SessionId, message: &NativeId, turn: &NativeId) -> bool {
+        let Some(thread) = self.sessions.get(&session).and_then(|s| s.thread.as_ref()) else { return false };
+        self.streams.get(&thread.0).and_then(|stream| stream.starting.as_ref()).is_some_and(|start| start.message == *message && start.answered.contains(turn))
+    }
+
+    fn unanswered_end(&self, session: SessionId, message: &NativeId) -> Option<(NativeId, TurnOutcome)> {
+        let thread = self.sessions.get(&session)?.thread.as_ref()?;
+        let stream = self.streams.get(&thread.0)?;
+        let starting = stream.starting.as_ref().filter(|start| start.message == *message)?;
+        stream.closed.iter().rev().find_map(|turn| starting.completions.get(&turn.0).map(|(outcome, _)| (turn.clone(), outcome.clone())))
+    }
+
+    fn forget_reply(&mut self, session: SessionId, message: &NativeId) {
+        for pending in self.pending.values_mut() {
+            if matches!(pending, Pending::Start(id, key) if *id == session && key == message) {
+                *pending = Pending::LateStart(session, message.clone());
+            }
+        }
+        for stream in self.streams.values_mut().filter(|s| s.starting.as_ref().is_some_and(|start| start.message == *message)) {
+            stream.starting = None;
+        }
+    }
+
     fn probe_turn(&mut self, session: SessionId, turn: &NativeId, out: &mut Outbox) {
         let Some(thread) = self.sessions.get(&session).and_then(|s| s.thread.clone()) else { return };
         if self.streams.get(&thread.0).is_some_and(|s| s.active.as_ref() == Some(turn)) {
@@ -313,18 +376,24 @@ impl Adapter for CodexAdapter {
         }
     }
 
+    fn abandon_refresh(&mut self) {
+        self.pending.retain(|_, p| !matches!(p, Pending::Limits(_)));
+        self.account.deferred = None;
+        self.refresh_abandoned = true;
+    }
+
     fn line(&mut self, now_ms: i64, line: &[u8], out: &mut Outbox) {
         if self.phase != Phase::Closed {
-            let count = self.streams.len();
+            self.child_added = false;
             self.receive(now_ms, line, out);
-            if self.streams.len() > count && !self.buffered.is_empty() {
+            if self.child_added && !self.buffered.is_empty() {
                 self.replay(out);
             }
         }
     }
 
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {
-        let cause = if self.approvals.secret_sent { None } else { crate::diagnostic::cause(stderr_tail) };
+        let cause = if self.approvals.secret_sent { None } else { crate::diagnostic::stderr_cause(stderr_tail) };
         let detail = crate::diagnostic::exit("Codex", code, cause);
         self.close(DisconnectReason::ProcessExited, detail, out);
     }

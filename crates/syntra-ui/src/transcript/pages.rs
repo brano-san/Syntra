@@ -164,7 +164,11 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         } else {
             let part = &text[a..b];
             let line = if b < text.len() { part.strip_suffix("\r\n").or_else(|| part.strip_suffix('\n')).unwrap_or(part) } else { part };
-            LayoutText::Plain(line, base + a)
+            if matches!(self.block.body, Body::Approval { .. }) {
+                LayoutText::Approval(line, base + a)
+            } else {
+                LayoutText::Plain(line, base + a)
+            }
         };
         let laid = self.cache.layout(self.ui, rich, format, None, self.stats);
         self.context.budget.charge(start);

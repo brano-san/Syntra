@@ -26,6 +26,7 @@ impl Engine {
             s.open = Open::Resume(key);
         }
         let scope = s.scope();
+        self.replace_wait(id);
         self.start(scope, Some(id));
     }
 
@@ -81,6 +82,7 @@ impl Engine {
         let Some(expected) = slot.meta.external_id.clone() else { return };
         let mut meta = Box::new(slot.meta.clone());
         let history = Arc::make_mut(&mut meta.history);
+        history.claude_unwritten = meta.provider == ProviderKind::Claude;
         history.previous.push((expected.clone(), history.account));
         history.account = current;
         history.issue = None;
@@ -103,7 +105,7 @@ impl Engine {
             slot.bound = true;
             slot.binding = None;
             if let Some(external) = &meta.external_id {
-                slot.open = Open::Resume(external.clone());
+                slot.open = super::connections::reopen(&meta, external);
             }
             slot.published = slot.published.max(boundary.through);
             &mut slot.meta

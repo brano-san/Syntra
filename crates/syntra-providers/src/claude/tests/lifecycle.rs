@@ -14,8 +14,9 @@ fn live() -> (ClaudeAdapter, SessionState) {
     let mut state = SessionState::new(SESSION, Default::default());
     state.connecting(CONNECTION);
     state.queue_message(0, "root".into(), "review".into(), vec![], false);
-    assert_eq!(cmd(&mut a, send("root", Default::default())).lines.len(), 1);
-    feed(&mut a, &mut state, 10, json!({"type":"system","subtype":"init"}));
+    let sent = cmd(&mut a, send("root", Default::default()));
+    assert_eq!(sent.lines.len(), 1);
+    feed(&mut a, &mut state, 10, json!({"type":"system","subtype":"init","user_message_uuid":parsed(&sent.lines[0])["uuid"]}));
     (a, state)
 }
 
@@ -51,6 +52,33 @@ fn terminal_result_with_orphaned_notifications_does_not_leave_a_live_turn() {
     feed(&mut a, &mut s, 3017, completed(0));
     assert_eq!(s.status().finished_turns, 1);
     assert!(a.is_idle() && s.status().turn.is_none());
+}
+
+#[test]
+fn an_agent_that_finishes_during_the_wait_restarts_it_and_keeps_its_answer_in_the_parent_turn() {
+    let (mut a, mut s) = live();
+    for index in 1..=2 {
+        feed(&mut a, &mut s, 12, agent(index));
+    }
+    feed(&mut a, &mut s, 13, assistant("started", json!([{"type":"text","text":"Started"}])));
+    feed(&mut a, &mut s, 14, completed(0));
+    let first = a.response_deadline().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    feed(&mut a, &mut s, 2990, done(1));
+    let mut out = Outbox::default();
+    a.expire_response(first, &mut out);
+    assert!(out.events.is_empty());
+    for index in 1..=2 {
+        feed(&mut a, &mut s, 3010, done(index));
+        feed(&mut a, &mut s, 3020, json!({"type":"system","subtype":"init"}));
+        feed(&mut a, &mut s, 3030, assistant(&format!("after{index}"), json!([{"type":"text","text":format!("Agent {index} finished")}])));
+        let mut result = completed(index);
+        result["origin"] = json!({"kind":"task-notification","runId":format!("r{index}")});
+        feed(&mut a, &mut s, 3040, result);
+        assert_eq!(s.status().finished_turns, u32::from(index == 2));
+    }
+    assert!(s.transcript().live().any(|b| matches!(&b.body, Body::Assistant { text, .. } if text == "Agent 1 finished")));
+    assert!(a.is_idle() && a.response_deadline().is_none());
 }
 
 #[test]
@@ -144,7 +172,10 @@ fn fifty_concurrent_agents_keep_one_parent_turn_and_all_parent_commentary() {
                     let summary = summary.as_ref().unwrap();
                     assert_eq!(summary.agents, Some(50));
                     assert_eq!(summary.completed_agents, Some(50));
-                    assert_eq!(summary.usage.unwrap().token_count(), Some(306));
+                    let usage = summary.usage.unwrap();
+                    assert!(usage.partial);
+                    assert_eq!(usage.main_agent_tokens, Some(306));
+                    assert_eq!(usage.token_count(), None);
                 }
             }
             Body::Work(_) => groups += 1,
@@ -352,7 +383,7 @@ fn completed_followup_without_started_confirms_once_after_result() {
 
 #[test]
 fn delayed_worker_result_cannot_complete_a_subsequent_user_turn() {
-    for snapshot in [false, true] {
+    for (snapshot, identified) in [(false, false), (false, true), (true, false), (true, true)] {
         let (mut a, mut s) = live();
         feed(&mut a, &mut s, 12, agent(1));
         feed(&mut a, &mut s, 15, completed(0));
@@ -368,8 +399,14 @@ fn delayed_worker_result_cannot_complete_a_subsequent_user_turn() {
             assert_eq!(s.workers().active().agents, 0);
         }
         s.queue_message(4500, "next".into(), "second".into(), vec![], false);
-        assert_eq!(cmd(&mut a, send("next", Default::default())).lines.len(), 1);
-        feed(&mut a, &mut s, 5000, json!({"type":"system","subtype":"init"}));
+        let sent = cmd(&mut a, send("next", Default::default()));
+        assert_eq!(sent.lines.len(), 1);
+        let prompt = parsed(&sent.lines[0])["uuid"].clone();
+        let mut init = json!({"type":"system","subtype":"init"});
+        if identified {
+            init["user_message_uuid"] = prompt.clone();
+        }
+        feed(&mut a, &mut s, 5000, init);
         feed(&mut a, &mut s, 5001, assistant("next-answer", json!([{"type":"text","text":"Second started"}])));
         let active = s.status().turn.clone();
         assert!(active.is_some());
@@ -380,7 +417,13 @@ fn delayed_worker_result_cannot_complete_a_subsequent_user_turn() {
         feed(&mut a, &mut s, 9003, result);
         assert_eq!(s.status().turn, active);
         assert_eq!(s.status().finished_turns, 1);
-        feed(&mut a, &mut s, 9004, completed(2));
+        let mut end = completed(2);
+        if !identified {
+            end["user_message_uuid"] = prompt;
+            end["origin"] = json!({"kind":"task-notification","runId":"r1"});
+        }
+        feed(&mut a, &mut s, 9004, end);
+        assert!(matches!(s.transcript().live().filter(|b| matches!(b.body, Body::User { .. })).last().unwrap().body, Body::User { delivery: Delivery::Accepted, .. }));
         assert_eq!(s.status().finished_turns, 2);
         assert_eq!(s.workers().active().agents, 0);
     }

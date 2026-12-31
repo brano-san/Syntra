@@ -2,6 +2,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use std::thread;
 use syntra_gfx::shell::Waker;
 use sha2::{Sha256, Digest};
@@ -12,7 +13,8 @@ mod endpoint;
 
 pub struct Owner {
     channel: Arc<endpoint::Channel>,
-    activation: Arc<AtomicBool>,
+    requests: Sender<String>,
+    activation: Receiver<String>,
     stopping: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -20,19 +22,20 @@ pub struct Owner {
 impl Owner {
     pub fn claim() -> io::Result<Option<Self>> {
         let folder = crate::data_folder().ok_or(io::ErrorKind::NotFound)?;
-        std::fs::create_dir_all(&folder)?;
+        crate::prepare_data_folder(&folder)?;
         Self::open(&folder.canonicalize()?)
     }
 
-    fn open(folder: &Path) -> io::Result<Option<Self>> {
+    pub(crate) fn open(folder: &Path) -> io::Result<Option<Self>> {
         let key = format!("Syntra.1.{:x}", Sha256::digest(folder.as_os_str().as_encoded_bytes()));
         let Some(channel) = endpoint::Channel::open(&key)? else { return Ok(None) };
-        Ok(Some(Self { channel: Arc::new(channel), activation: Arc::default(), stopping: Arc::default(), worker: None }))
+        let (requests, activation) = bounded(1);
+        Ok(Some(Self { channel: Arc::new(channel), requests, activation, stopping: Arc::default(), worker: None }))
     }
 
     pub(crate) fn listen(&mut self, waker: Arc<dyn Waker>) -> io::Result<()> {
         let channel = self.channel.clone();
-        let activation = self.activation.clone();
+        let requests = self.requests.clone();
         let stopping = self.stopping.clone();
         self.worker = Some(thread::Builder::new().name("syntra-activation".into()).spawn(move || loop {
             let received = channel.wait();
@@ -40,10 +43,10 @@ impl Owner {
                 break;
             }
             match received {
-                Ok(false) => continue,
-                Ok(true) => {
+                Ok(None) => continue,
+                Ok(Some(token)) => {
                     syntra_gfx::diagnostics::event("window.ipc_received", 0);
-                    activation.store(true, Ordering::Release);
+                    let _ = requests.try_send(token);
                     waker.wake();
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -58,8 +61,8 @@ impl Owner {
         Ok(())
     }
 
-    pub(crate) fn activated(&self) -> bool {
-        self.activation.swap(false, Ordering::AcqRel)
+    pub(crate) fn activated(&self) -> Option<String> {
+        self.activation.try_recv().ok()
     }
 
     pub(crate) fn ready(&self) -> bool {

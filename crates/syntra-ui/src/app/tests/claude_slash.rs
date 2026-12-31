@@ -24,7 +24,8 @@ fn review() -> (App, SessionId, Action) {
 #[test]
 fn command_refusal_reports_the_specific_blocker_and_preserves_input() {
     for russian in [false, true] {
-        for (case, en, ru) in [(0, "connection changed", "Подключение"), (1, "command list", "список команд"), (2, "message queue", "очередь сообщений"), (3, "selecting or pasting", "выбор или вставку")] {
+        for (case, en, ru) in [(0, "connection changed", "Подключение"), (1, "command list", "список команд"), (2, "message queue", "очередь сообщений"), (3, "selecting or pasting", "выбор или вставку"), (4, "Sign-in required", "Требуется вход")]
+        {
             let (mut a, id, _) = review();
             a.popup = None;
             a.settings.language = if russian { Language::Russian } else { Language::English };
@@ -34,7 +35,10 @@ fn command_refusal_reports_the_specific_blocker_and_preserves_input() {
                 0 => chat.status.connection = Some(ConnectionId::fresh()),
                 1 => chat.commands = None,
                 2 => chat.outbox.state.busy = true,
-                _ => chat.attaching = 1,
+                3 => chat.attaching = 1,
+                _ => {
+                    a.setup.insert((ProviderKind::Claude, chat.meta.root.target.clone(), None), ProviderSetup::SignedOut { executable: "cli".into(), command: "claude auth login".into(), version: None });
+                }
             }
             a.confirm_slash(id, conn, "orchard:check", &mut Window::default());
             let text = &a.toast.as_ref().unwrap().0;
@@ -112,6 +116,23 @@ fn acp_slash_with_leading_whitespace_never_reaches_submission() {
     assert!(app.dispatch_slash(id, &mut Window::default()));
     assert_eq!(app.chats[&id].editor.draft.text, "  /review");
     assert!(app.toast.is_some() && app.chats[&id].pending.is_none());
+}
+
+#[test]
+fn loop_review_warns_about_the_idle_timeout() {
+    for russian in [true, false] {
+        let mut a = scene(1);
+        a.settings.language = if russian { Language::Russian } else { Language::English };
+        let id = a.current().unwrap();
+        let c = a.chats.get_mut(&id).unwrap();
+        c.meta.provider = ProviderKind::Claude;
+        c.status.turn = None;
+        let conn = c.status.connection.unwrap();
+        c.commands = Some((conn, vec!["loop".into()]));
+        c.editor.insert("/loop 30m check", false);
+        a.confirm_slash(id, conn, "loop", &mut Window::default());
+        assert!(a.popup.as_ref().unwrap().entries.iter().any(|item| item.name.contains(if russian { "10 минут" } else { "10 idle minutes" })));
+    }
 }
 
 fn claude_app(text: &str, busy: bool) -> (App, SessionId) {

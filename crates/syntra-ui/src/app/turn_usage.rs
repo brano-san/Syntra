@@ -29,6 +29,18 @@ fn formatted(value: u64) -> String {
     result
 }
 
+fn source(usage: &TurnUsage, ru: bool) -> Item {
+    let text = match (usage.usage_source, ru) {
+        (Some(UsageSource::ModelTotals), true) => "Итог по всем моделям",
+        (Some(UsageSource::ModelTotals), false) => "Total across all models",
+        (Some(UsageSource::Mixed), true) => "Часть данных только по основному агенту",
+        (Some(UsageSource::Mixed), false) => "Some results cover only the main agent",
+        (_, true) => "Только основной агент",
+        (_, false) => "Main agent only",
+    };
+    Item::new(text, Action::Disabled).decor(Decor::Footnote)
+}
+
 impl App {
     pub(super) fn show_turn_metrics(&mut self, session: SessionId, block: BlockId, provider: ProviderKind, target: &Target, summary: Arc<TurnSummary>, anchor: Rect) {
         let report = Report::Detailed(Arc::new(Details { provider, target: target.clone(), summary }));
@@ -48,7 +60,7 @@ impl App {
     pub(super) fn turn_usage_rows(&self, id: SessionId, block: BlockId, report: Report) -> Vec<Item> {
         if let Report::Detailed(details) = &report {
             let copied = self.chats.get(&id).and_then(|c| c.meta.history.branch.as_ref()).is_some_and(|point| block.0 < point.messages);
-            return details.rows(self.lang(), self.utc_offset_ms, copied);
+            return details.rows(self.lang(), &self.zone, copied);
         }
         let l = self.lang();
         let say = |en, ru| if l.0 { ru } else { en };
@@ -70,6 +82,12 @@ impl App {
                     rows.push(counter(say("Included in cache writes", "Из них записано в кеш"), u.cache_write));
                 }
                 rows.push(counter(say("Output tokens", "Выходные токены"), u.output));
+                if c.meta.provider == ProviderKind::Claude {
+                    if u.main_agent_tokens.is_some() {
+                        rows.push(counter(say("Main agent", "Основной агент"), u.main_agent_tokens));
+                    }
+                    rows.push(source(&u, l.0));
+                }
                 if u.partial {
                     rows.push(Item::new(say("Some counters are unavailable.", "Часть счётчиков недоступна."), Action::Disabled).decor(Decor::Footnote));
                 }
@@ -89,7 +107,7 @@ impl App {
 }
 
 impl Details {
-    fn rows(&self, language: Lang, offset: i64, copied: bool) -> Vec<Item> {
+    fn rows(&self, language: Lang, zone: &crate::zone::Zone, copied: bool) -> Vec<Item> {
         let ru = language.0;
         let s = &self.summary;
         let say = |en, russian| if ru { russian } else { en };
@@ -98,7 +116,7 @@ impl Details {
         let duration = |ms: u64| if ms < 1000 { format!("{ms} {}", say("ms", "мс")) } else { crate::duration::elapsed(ms, ru) };
         let millis = |ms: u64| format!("{} {}", formatted(ms), say("ms", "мс"));
         let stamp = |ms: i64| {
-            let (_, full) = crate::transcript::stamp(ms, offset, ru);
+            let (_, full) = crate::transcript::stamp(ms, zone.offset(ms), ru);
             let date = full.split_once(" UTC").map_or(full.as_str(), |(text, _)| text);
             format!("{date}:{:02}.{:03}", ms.div_euclid(1000).rem_euclid(60), ms.rem_euclid(1000))
         };
@@ -117,6 +135,7 @@ impl Details {
             rows.push(heading(say("Tokens", "Токены")));
             let counts = [
                 (say("Total", "Всего"), usage.token_count()),
+                (say("Main agent", "Основной агент"), usage.main_agent_tokens),
                 (say("Input", "Входящие"), usage.input),
                 (say("From cache", "Из кеша"), usage.cached_input),
                 (say("Written to cache", "Записано в кеш"), usage.cache_write),
@@ -130,6 +149,9 @@ impl Details {
                     exact.push((name, n));
                     copy_tokens.push(format!("{name}\t{n}"));
                 }
+            }
+            if self.provider == ProviderKind::Claude {
+                rows.push(source(&usage, ru));
             }
             if let Some(hit) = usage.hit_rate() {
                 rows.push(metric(say("Cache hit", "Попадание в кеш"), format!("{}%", decimal(hit, ru))));
@@ -151,8 +173,8 @@ impl Details {
             if let Some(t) = s.wait_ms {
                 rows.push(metric(say("Awaiting decisions", "Ожидание решений"), duration(t)).tip(millis(t)));
             }
-            rows.push(metric(say("Started", "Начало"), stamp(s.started_ms)).tip(crate::transcript::stamp(s.started_ms, offset, ru).1));
-            rows.push(metric(say("Finished", "Окончание"), stamp(s.ended_ms)).tip(crate::transcript::stamp(s.ended_ms, offset, ru).1));
+            rows.push(metric(say("Started", "Начало"), stamp(s.started_ms)).tip(crate::transcript::stamp(s.started_ms, zone.offset(s.started_ms), ru).1));
+            rows.push(metric(say("Finished", "Окончание"), stamp(s.ended_ms)).tip(crate::transcript::stamp(s.ended_ms, zone.offset(s.ended_ms), ru).1));
             if let Some(n) = s.usage.filter(|u| !u.partial && ms > 0).and_then(|u| u.output) {
                 let speed = decimal(n as f64 * 1000. / ms as f64, ru);
                 rows.push(metric(say("Output over entire turn", "Выход за весь ход"), format!("{speed} {}", say("tok/s", "ток/с"))).tip(say("Includes tools and waiting time", "С учётом инструментов и ожидания")));

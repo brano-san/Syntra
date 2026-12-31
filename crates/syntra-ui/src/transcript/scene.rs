@@ -14,6 +14,7 @@ pub(super) enum Action {
     FoldFile(BlockId, Leaf),
     CodeOption(Region, code::OptionKind),
     Page(BlockId, Leaf, u64),
+    RetryLoad(BlockId),
     Link(String, Option<String>),
     Picture(Rc<Picture>),
     RetryImage(Rc<Picture>),
@@ -39,6 +40,43 @@ pub(super) enum Action {
     EditPrompt(BlockId),
 }
 
+impl Action {
+    pub fn key(&self, parent: u64, index: usize) -> u64 {
+        let place = (parent, index, std::mem::discriminant(self));
+        match self {
+            Self::CopyTable(block, _, range, tsv) => cache::hash((place, block, range.start, tsv)),
+            Self::Enlarge(block, _, source) => {
+                let start = match source {
+                    expanded::Source::Table(range) | expanded::Source::Formula(range) | expanded::Source::Code(range, _) => Some(range.start),
+                    expanded::Source::Field(_, range) => range.as_ref().map(|r| r.start),
+                };
+                cache::hash((place, block, start))
+            }
+            Self::Navigate(command) => cache::hash((place, command)),
+            Self::Expand(e) => cache::hash((place, e.block, e.operation, e.section)),
+            Self::Agent(id) | Self::LocateImage(id) => cache::hash((place, id)),
+            Self::More(block, index) | Self::RawInput(block, index) => cache::hash((place, block, index)),
+            Self::Diff(region) => cache::hash((place, region)),
+            Self::FoldFile(block, leaf) => cache::hash((place, block, leaf)),
+            Self::CodeOption(region, option) => cache::hash((place, region, option)),
+            Self::Page(block, leaf, from) => cache::hash((place, block, leaf, from)),
+            Self::Link(url, cwd) => cache::hash((place, url, cwd)),
+            Self::Picture(picture) | Self::RetryImage(picture) => cache::hash((place, picture.key)),
+            Self::ImageDetails(image) => cache::hash((place, image)),
+            Self::Reply(block, approval, option) | Self::ConfirmRule(block, approval, option) => cache::hash((parent, std::mem::discriminant(self), block, approval, option)),
+            Self::BackToOptions(block, approval) => cache::hash((parent, std::mem::discriminant(self), block, approval)),
+            Self::CopyPreview(region, at) => cache::hash((place, region, at)),
+            Self::ApprovalMode(approval) | Self::Grant(approval) => cache::hash((place, approval)),
+            Self::Choice(block, question, option) => cache::hash((place, block, question, option)),
+            Self::Edit(block, question) => cache::hash((parent, std::mem::discriminant(self), block, question)),
+            Self::CopyPath(path) => cache::hash((place, path)),
+            Self::Copy(from, _) => cache::hash((place, from.block, from.leaf, from.byte)),
+            Self::EditPrompt(block) | Self::RetryLoad(block) | Self::CopyMessage(block) | Self::Timestamp(block) | Self::TurnDetails(block) | Self::Metrics(block) | Self::Retry(block) => cache::hash((place, block)),
+            Self::Quota => cache::hash(place),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct Picture {
     pub key: u64,
@@ -57,6 +95,7 @@ pub(super) struct TextHit {
 
 pub(super) struct Hit {
     pub rect: Rect,
+    pub reach: Rect,
     pub action: Action,
     pub id: u64,
 }
@@ -107,6 +146,7 @@ pub(super) struct Scene {
     pub items: Vec<Item>,
     pub work_selection: Option<Vec<copy::Span>>,
     pub bars: Vec<Bar>,
+    pub outputs: Vec<(Leaf, OutputPosition, f32)>,
     pub height: f32,
     pub operation_anchor: Option<f32>,
     pub expand_prompt: bool,
@@ -123,7 +163,7 @@ pub(super) struct Builder<'a, 'd, 'g, B: TextBackend> {
     pub state: &'a ViewState,
     pub session: SessionId,
     pub interact: &'a Interactions,
-    pub utc_offset_ms: i64,
+    pub zone: &'a crate::zone::Zone,
     pub cache: &'a mut cache::Cache,
     pub stats: &'a mut FrameStats,
     pub scene: Scene,
@@ -178,6 +218,8 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
     pub fn plain(&mut self, text: &str, role: TextRole, c: Color, x: f32, w: f32, base: usize) {
         if text.len() > 16384 {
             self.window_text(text, role, c, x, w, base);
+        } else if matches!(self.block.body, Body::Approval { .. }) {
+            self.text(LayoutText::Approval(text, base), role, c, x, w, Leaf::Text)
         } else {
             self.text(LayoutText::Plain(text, base), role, c, x, w, Leaf::Text)
         }
@@ -208,14 +250,19 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                     self.scene.height = self.px(1.);
                     return;
                 }
+                if text.is_empty() && *complete && !self.interact.dismissed_questions.contains(&self.block.id) {
+                    self.scene.height = 0.;
+                    return;
+                }
                 let text = self.cache.assistant(text, self.interact.codex, !complete, self.ui.russian);
                 if text.len() > 65536 && !self.cache.large_table(text) {
-                    if let Some(f) = code::large_fence(text, self.meta.lines) {
+                    self.cache.fences.scan(text);
+                    if let Some(f) = code::large_fence(text, self.meta.lines, &self.cache.fences) {
                         if f.prefix > 0 {
                             self.markdown(&self.cache.assistant_range(text, 0..f.prefix), text);
                             self.y += self.px(12.);
                         }
-                        self.fence(&text[f.content.clone()], f.content.start, &f.language, Some(f.lines));
+                        self.fence(&text[f.content.clone()], f.content.start, &f.language, Some(f.lines), None);
                         if f.suffix < text.len() {
                             self.y += self.px(12.);
                             self.markdown(&self.cache.assistant_range(text, f.suffix..text.len()), text);
@@ -277,14 +324,14 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                     let image = pictures::markdown_source(url);
                     self.picture(image, &part.rich.text, x, self.w - x, i);
                 }
-                Kind::Code { language, content } if part.rich.text.is_empty() => {
+                Kind::Code { language, content } => {
                     let _span = syntra_gfx::diagnostics::span("code.fence");
-                    self.fence(&text[content.clone()], content.start, language, None)
+                    let mapping = (!part.rich.text.is_empty()).then_some(&part.rich);
+                    self.fence(mapping.map_or(&text[content.clone()], |r| r.text.as_str()), content.start, language, None, mapping)
                 }
                 _ => {
                     let role = match part.kind {
                         Kind::Heading(n) => TextRole::Heading(n),
-                        Kind::Code { .. } => TextRole::Code,
                         _ => TextRole::Prose,
                     };
                     let color = if part.quote > 0 { p.secondary } else { p.text };

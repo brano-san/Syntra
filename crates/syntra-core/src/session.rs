@@ -1,10 +1,10 @@
 use crate::command::{Attachment, ProviderSettings};
 use crate::event::*;
 use crate::failure::FailureKind;
-use crate::git::{AgentEdit, EditDecision, GitStats, MAX_PATCH_BYTES, MAX_PATCHES};
+use crate::git::{AgentEdit, EditDecision, GitCoverage, GitStats, TurnGit, MAX_PATCH_BYTES, MAX_PATCHES};
 use crate::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use crate::phrase;
-use crate::transcript::{BlockId, Delivery, Patch, Transcript};
+use crate::transcript::{Block, BlockId, Delivery, Patch, Transcript};
 use crate::workers::Workers;
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
@@ -17,8 +17,11 @@ pub struct SessionStatus {
     pub connection: Option<ConnectionId>,
     pub ready: Option<SessionReady>,
     pub applied: Option<ProviderSettings>,
+    pub acp_mode: Option<String>,
     pub effective_model: Option<String>,
     pub turn: Option<Turn>,
+    pub interrupt_rejections: u64,
+    pub wakeup_ms: Option<i64>,
     pub last_outcome: Option<TurnOutcome>,
     pub failure: Option<FailureKind>,
     pub last_finished_turn: Option<NativeId>,
@@ -47,6 +50,7 @@ pub struct TurnFiles {
 #[derive(Default, Debug)]
 struct Edits {
     base: Option<Arc<GitStats>>,
+    start: Option<TurnGit>,
     patches: BTreeMap<Arc<str>, Option<Vec<Arc<str>>>>,
     bytes: usize,
 }
@@ -131,6 +135,7 @@ pub struct PendingApproval {
     pub worker: Option<NativeId>,
     pub block: BlockId,
     pub answered: bool,
+    pub failures: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +175,8 @@ impl SessionStatus {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<TurnGit>,
     pub turn: NativeId,
     pub source: Option<NativeId>,
     pub first: u32,
@@ -220,7 +227,7 @@ impl Batch {
                 Change::Question(QuestionChange::Asked { items, .. }) => items.iter().map(|q| q.text.len() + q.header.len() + q.id.len() + q.choices.iter().map(|o| o.label.len() + o.description.len()).sum::<usize>()).sum(),
                 Change::Question(_) => size_of::<Change>(),
                 Change::Workers(_) => size_of::<Change>(),
-                Change::Turn(turn) => size_of::<Change>() + turn.summary.as_ref().map_or(0, |summary| summary.weight()),
+                Change::Turn(turn) => size_of::<Change>() + turn.summary.as_ref().map_or(0, |summary| summary.weight()) + turn.git.as_ref().map_or(0, |git| git.head.capacity() + git.worktree.capacity()),
                 Change::Status(s) => size_of::<SessionStatus>() + s.turn_files.as_ref().map_or(0, |files| files.bytes + (files.files.len() + files.review.len()) * 64),
             })
             .sum()
@@ -229,6 +236,7 @@ impl Batch {
 
 const LIVE_BLOCKS: usize = 16;
 const LIVE_BYTES: usize = 512 << 10;
+const UNFINISHED_BYTES: usize = 8 << 20;
 
 #[derive(Debug, Default)]
 struct Stream {
@@ -237,6 +245,7 @@ struct Stream {
     closed: std::collections::VecDeque<NativeId>,
     errors: Vec<BlockId>,
     run: Option<u32>,
+    written: u64,
 }
 
 impl Stream {
@@ -268,6 +277,7 @@ pub struct SessionState {
     status: SessionStatus,
     first_turn_block: usize,
     turn_start: u32,
+    deferred_prompt: Option<NativeId>,
     recorded_end: u32,
     questions: Vec<QuestionChange>,
     finished: Vec<TurnRecord>,
@@ -288,6 +298,7 @@ pub struct SessionState {
 #[derive(Debug, Default)]
 pub struct Resume {
     pub through: u64,
+    pub last_outcome: Option<TurnOutcome>,
     pub failure: Option<FailureKind>,
     pub next_block: u32,
     pub streams: Vec<(NativeId, u32)>,
@@ -301,9 +312,10 @@ impl SessionState {
             main: Stream::at(resume.next_block),
             streams: resume.streams.into_iter().map(|(worker, next)| (worker, Stream::at(next))).collect(),
             workers: resume.workers,
-            status: SessionStatus { failure: resume.failure, ..SessionStatus::default() },
+            status: SessionStatus { failure: resume.failure, last_outcome: resume.last_outcome, ..SessionStatus::default() },
             first_turn_block: 0,
             turn_start: 0,
+            deferred_prompt: None,
             recorded_end: resume.next_block,
             questions: Vec::new(),
             finished: vec![],
@@ -331,9 +343,20 @@ impl SessionState {
     }
 
     pub fn capture_git(&mut self, git: Arc<GitStats>) {
-        if self.status.turn.is_some() && self.status.turn_files.is_none() && self.edits.base.is_none() && !git.partial && git.changed as usize == git.files.len() && git.baseline.as_ref().is_some_and(|id| matches!(id.len(), 40 | 64)) {
+        if self.status.turn.is_none() || self.status.turn_files.is_some() || self.edits.base.is_some() {
+            return;
+        }
+        if git.coverage != GitCoverage::IncompleteList && git.changed as usize == git.files.len() && git.baseline.as_ref().is_some_and(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())) {
             self.edits.base = Some(git);
         }
+    }
+
+    pub fn remember_turn_git(&mut self, git: &GitStats) {
+        if self.status.turn.is_none() || self.status.turn_files.is_some() || self.edits.start.is_some() {
+            return;
+        }
+        let Some(head) = git.baseline.as_ref().filter(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())) else { return };
+        self.edits.start = Some(TurnGit { worktree: git.worktree.clone(), head: head.clone(), dirty: git.changed > 0 || git.coverage != GitCoverage::Complete });
     }
 
     pub fn agent_edit(&self, connection: ConnectionId, turn: &NativeId, path: &str) -> Option<AgentEdit> {
@@ -406,6 +429,7 @@ impl SessionState {
         self.status.turn_files = None;
         self.edits = Edits::default();
         self.status.applied = None;
+        self.status.acp_mode = None;
         self.status.effective_model = None;
         self.status.context = None;
         self.closed_approvals.clear();
@@ -451,15 +475,31 @@ impl SessionState {
         true
     }
 
-    pub fn answered(&mut self, id: ApprovalId) -> bool {
-        self.mark_answered(id, true)
+    pub fn unconfirmed(&mut self, message: &NativeId) {
+        self.revision += 1;
+        self.main.transcript.delivered(message, Delivery::Unconfirmed);
     }
 
-    fn mark_answered(&mut self, id: ApprovalId, answered: bool) -> bool {
-        let Some(pending) = self.status.approvals.iter_mut().find(|pending| pending.request.id == id && pending.answered != answered) else { return false };
-        pending.answered = answered;
+    pub fn wakeup(&mut self, at_ms: Option<i64>) {
+        if self.status.wakeup_ms != at_ms {
+            self.status.wakeup_ms = at_ms;
+            self.changed_status();
+        }
+    }
+
+    pub fn answered(&mut self, id: ApprovalId) -> bool {
+        let Some(pending) = self.status.approvals.iter_mut().find(|pending| pending.request.id == id && !pending.answered) else { return false };
+        pending.answered = true;
         self.changed_status();
         true
+    }
+
+    fn reply_failed(&mut self, id: ApprovalId) {
+        if let Some(pending) = self.status.approvals.iter_mut().find(|pending| pending.request.id == id) {
+            pending.answered = false;
+            pending.failures = pending.failures.wrapping_add(1);
+            self.changed_status();
+        }
     }
 
     pub fn apply(&mut self, envelope: SessionEvent) -> bool {
@@ -498,6 +538,12 @@ impl SessionState {
                 self.status.applied = Some(ready.settings.clone());
                 self.status.ready = Some(ready);
                 self.status_dirty = true;
+            }
+            AgentEvent::AcpMode(mode) => {
+                if foreground && self.status.acp_mode != mode {
+                    self.status.acp_mode = mode;
+                    self.status_dirty = true;
+                }
             }
             AgentEvent::EffectiveModel(id) => {
                 if foreground && self.main.turn.is_some() {
@@ -577,7 +623,7 @@ impl SessionState {
             AgentEvent::ApprovalResolved { id, resolution } => self.close_approval(at_ms, id, resolution),
             AgentEvent::ApprovalReplyFailed { id, retryable: true } => {
                 self.questions.push(QuestionChange::Failed(id));
-                self.mark_answered(id, false);
+                self.reply_failed(id);
             }
             AgentEvent::ApprovalReplyFailed { id, .. } => self.close_approval(at_ms, id, ApprovalResolution::Withdrawn),
             AgentEvent::WorkerHistory { run, state } => {
@@ -620,8 +666,34 @@ impl SessionState {
                     self.status_dirty = true;
                 }
             }
+            AgentEvent::BackgroundTurn { turn, id, pending } => {
+                if let Some(active) = self.status.turn.as_mut().filter(|a| foreground && a.id == turn && matches!(a.origin, TurnOrigin::Unknown)) {
+                    if let Some(id) = id {
+                        active.origin = TurnOrigin::Worker { id };
+                    }
+                    self.main.transcript.turn_prompt(None);
+                    self.deferred_prompt = Some(pending);
+                    self.status_dirty = true;
+                }
+            }
+            AgentEvent::AssistantSuperseded { turn, key } => {
+                let stream = self.stream_mut(scope);
+                if stream.turn.as_ref() == Some(&turn) {
+                    stream.transcript.supersede(&key);
+                }
+            }
             AgentEvent::MessageSent { key } => self.main.transcript.delivered(&key, Delivery::Sent),
+            AgentEvent::MessageUnconfirmed { key } if foreground => self.main.transcript.delivered(&key, Delivery::Unconfirmed),
             AgentEvent::MessageAccepted { key } => self.main.transcript.delivered(&key, Delivery::Accepted),
+            AgentEvent::InterruptRejected { turn, detail } => {
+                if let Some(active) = self.status.turn.as_mut().filter(|t| foreground && t.id == turn && t.interrupting) {
+                    active.interrupting = false;
+                    self.status.interrupt_rejections = self.status.interrupt_rejections.wrapping_add(1);
+                    self.status.stop_unconfirmed = false;
+                    self.status_dirty = true;
+                    self.main.transcript.notice(at_ms, Severity::Warning, detail, None);
+                }
+            }
             AgentEvent::CommandRejected { message, detail, reason } => {
                 let failed = foreground && message.is_some() && detail.is_some() && self.main.turn.is_none() && reason == crate::command::RejectReason::Refused;
                 let prompt = message.as_ref().and_then(|key| self.main.transcript.message_id(key));
@@ -712,6 +784,7 @@ impl SessionState {
                 self.main.transcript.delivered(message, Delivery::Accepted);
             }
             self.usage = None;
+            self.deferred_prompt = None;
             self.status.async_questions = None;
             self.status.reply_question = None;
             self.turn_settings = self.status.applied.clone();
@@ -784,6 +857,14 @@ impl SessionState {
                 self.main.transcript.question_delivery(id, Delivery::Unconfirmed);
                 self.questions.push(QuestionChange::Failed(id));
             }
+            if self.deferred_prompt.is_some() && self.main.transcript.len() == self.first_turn_block && outcome == TurnOutcome::Completed {
+                self.deferred_prompt = None;
+                self.status.compacting = false;
+                self.status.stop_unconfirmed = false;
+                self.status.turn = None;
+                self.status_dirty = true;
+                return;
+            }
             let after_failure = self.status.failure.is_some() && self.status.turn.as_ref().is_some_and(|t| matches!(t.origin, TurnOrigin::Worker { .. }));
             let summary = self.status.turn.as_ref().and_then(|current| {
                 let duration = u64::try_from(at_ms.checked_sub(current.started_ms)?).ok()?;
@@ -805,6 +886,11 @@ impl SessionState {
                 Some(summary)
             });
             let end = self.main.transcript.len() as u32;
+            if let Some(key) = self.deferred_prompt.take() {
+                if let Some(id) = self.main.transcript.defer_prompt(&key, self.recorded_end) {
+                    self.turn_start = id.0;
+                }
+            }
             if end > self.turn_start {
                 self.recorded_end = end;
                 let user_prompt = self.status.turn.as_ref().and_then(|current| match current.origin {
@@ -813,6 +899,7 @@ impl SessionState {
                     TurnOrigin::Unknown => None,
                 });
                 self.finished.push(TurnRecord {
+                    git: self.edits.start.take(),
                     usage: self.usage.take(),
                     summary,
                     user_prompt,
@@ -863,7 +950,7 @@ impl SessionState {
                 self.questions.push(QuestionChange::Asked { block, key: request.question_key(), request: Some(request.id), items: items.clone().into(), form: !request.conversational() });
             }
         }
-        self.status.approvals.push(PendingApproval { request, worker, block, answered: false });
+        self.status.approvals.push(PendingApproval { request, worker, block, answered: false, failures: 0 });
         self.status_dirty = true;
     }
 
@@ -974,7 +1061,12 @@ impl SessionState {
             stream.transcript.close();
         }
         if self.status.turn.is_some() {
-            self.note(at_ms, phrase!("Interrupted: the connection was lost", "Прервано: связь потеряна"));
+            let text = if reason == DisconnectReason::Requested {
+                phrase!("Interrupted: Syntra closed the connection. Nothing was sent again.", "Прервано: Syntra закрыла подключение. Повторной отправки не было.")
+            } else {
+                phrase!("Interrupted: the connection was lost", "Прервано: связь потеряна")
+            };
+            self.note(at_ms, text);
         }
         self.input_receipts.clear();
         if !self.unwritten_replies.is_empty() {
@@ -991,6 +1083,8 @@ impl SessionState {
             });
         }
         self.status.link = if quiet { Link::Idle } else { Link::Lost { reason, detail, resumable } };
+        self.status.acp_mode = None;
+        self.status.wakeup_ms = None;
         self.status.compacting = false;
         self.status.connection = None;
         self.status.stop_unconfirmed = false;
@@ -1015,6 +1109,9 @@ impl SessionState {
         let mut changes = Vec::new();
         let streams = self.streams.iter_mut().map(|(worker, stream)| (Scope::Worker(worker.clone()), stream));
         for (scope, stream) in streams.chain([(Scope::Foreground, &mut self.main)]) {
+            if stream.transcript.is_dirty() {
+                stream.written = self.revision;
+            }
             changes.extend(stream.transcript.take_patches().into_iter().map(|patch| Change::Block { stream: scope.clone(), patch }));
             stream.transcript.evict(LIVE_BLOCKS, LIVE_BYTES);
         }
@@ -1028,6 +1125,37 @@ impl SessionState {
         }
         let from = std::mem::replace(&mut self.flushed, self.revision);
         Some(Batch { session: self.id, from, through: self.revision, changes: Arc::new(changes) })
+    }
+}
+
+impl SessionState {
+    pub fn release_saved(&mut self, through: u64) {
+        let (workers, offline) = (&self.workers, self.status.connection.is_none());
+        let finished = |id: &NativeId| {
+            workers.get(id).is_none_or(|worker| match worker.status {
+                WorkerStatus::Completed | WorkerStatus::Failed | WorkerStatus::Stopped | WorkerStatus::Paused => true,
+                WorkerStatus::Lost => offline,
+                _ => false,
+            })
+        };
+        let mut unfinished = Vec::new();
+        for (id, stream) in &mut self.streams {
+            if stream.turn.is_none() && stream.written <= through && !stream.transcript.is_dirty() && stream.transcript.live().next().is_some() && finished(id) {
+                stream.transcript.release();
+                if stream.transcript.live().next().is_some() {
+                    unfinished.push((stream.written, stream));
+                }
+            }
+        }
+        unfinished.sort_unstable_by_key(|(written, _)| std::cmp::Reverse(*written));
+        let mut bytes = 0;
+        for (_, stream) in unfinished {
+            bytes += stream.transcript.live().map(Block::weight).sum::<usize>();
+            if bytes > UNFINISHED_BYTES {
+                stream.transcript.close();
+                stream.transcript.release();
+            }
+        }
     }
 }
 

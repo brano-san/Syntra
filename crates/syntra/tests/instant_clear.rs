@@ -53,6 +53,7 @@ fn active_clear_and_immediate_follow_up_use_a_new_remote_session_and_survive_res
     s.shot("clear-fresh");
     s.close();
     let next = saved(&shop, ProviderKind::Claude);
+    assert_eq!(next.title, "text Fresh");
     assert_eq!((next.id, next.project, next.workspace, &next.settings), (old.id, old.project, old.workspace, &old.settings));
     assert_ne!(next.title, old.title);
     assert!(!next.title.is_empty());

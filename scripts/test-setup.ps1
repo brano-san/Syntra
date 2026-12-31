@@ -42,6 +42,9 @@ function Test-SyntraInstall([string]$Setup, [string]$Binary) {
     $installed = Get-ItemProperty -LiteralPath $registry
     if ($installed.InstallLocation.TrimEnd('\') -ne $app) { throw 'Wrong install location' }
     if (!(Test-Path -LiteralPath $link) -or (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -ne $exe) { throw 'Missing shortcut' }
+    $folder = (New-Object -ComObject Shell.Application).NameSpace((Split-Path -Parent $link))
+    $modelId = $folder.ParseName((Split-Path -Leaf $link)).ExtendedProperty('System.AppUserModel.ID')
+    if ($modelId -cne 'io.github.brano-san.syntra') { throw 'Wrong shortcut AppUserModelID' }
     Invoke-SyntraTrial $exe '--version'
     if ($Launch) {
         $database = Join-Path $profilePath 'syntra.db'

@@ -106,6 +106,14 @@ impl Viewer {
         }
     }
 
+    pub(in crate::app) fn range_failed(&mut self, session: SessionId, stream: &Scope, block: syntra_core::transcript::BlockId, leaf: crate::model::Leaf, from: u64) {
+        if let Some(page) = self.content.as_mut().and_then(|expanded| expanded.block.pages.as_mut()) {
+            if session == page.session && *stream == page.stream && block == page.block && leaf == page.leaf && page.pending == Some(from) {
+                page.pending = None;
+            }
+        }
+    }
+
     pub(in crate::app) fn receive_range(&mut self, session: SessionId, stream: &Scope, range: &doc::LeafPage) {
         let Some(block) = self.content.as_mut().map(|expanded| &mut expanded.block) else { return };
         let Some(page) = &mut block.pages else { return };
@@ -225,10 +233,33 @@ impl Viewer {
                     ui.gfx.dl.outline(node.bounds.inset(k, k), p.focus, 5. * k, k);
                     sf.tree.focus = Some(*id);
                 }
+            } else if let Some(expanded) = &mut self.content {
+                expanded.focused = None;
             }
         }
         ui.gfx.dl.rect(Rect::new(r.x, y, r.w, k), p.border);
         y + 10. * k
+    }
+}
+
+impl Viewer {
+    pub(in crate::app) fn inner_focus(&self) -> Option<u64> {
+        if self.find || !self.page.rendered || self.content.as_ref().is_some_and(|c| c.focused.is_some()) {
+            return None;
+        }
+        self.rich.as_ref()?.view.focused_node()
+    }
+    pub(in crate::app) fn content_focus(&self) -> Option<Action> {
+        let content = self.content.as_ref()?;
+        Some(Action::Viewer(self.page.key, content.focused.unwrap_or(Step::Content(Command::Close))))
+    }
+    pub(in crate::app) fn focus_step(&mut self, key: u64, step: Step) {
+        if let Some(content) = self.content.as_mut().filter(|_| self.page.key == key) {
+            content.focused = Some(step);
+            if let Some(rich) = &mut self.rich {
+                rich.view.focus_feed();
+            }
+        }
     }
 }
 
@@ -267,7 +298,9 @@ impl App {
             }
             Command::Wrap if expanded.can_wrap() => expanded.wrap = !expanded.wrap,
             Command::CopySource | Command::CopyPlain | Command::CopyTsv => {
-                let text = if command == Command::CopySource { cx.set_clipboard_text(&expanded.block.source) } else { cx.set_clipboard_text(&expanded.block.copy(command == Command::CopyTsv)) };
+                let result = (command != Command::CopySource).then(|| expanded.block.copy(command == Command::CopyTsv));
+                let value = result.as_deref().unwrap_or(&expanded.block.source);
+                let text = !value.is_empty() && cx.set_clipboard_text(value);
                 let action = Action::Viewer(v.page.key, Step::Content(command));
                 self.copy_source = None;
                 self.copied = self.surface.hits.iter().find(|h| text && self.surface.actions[h.action].1 == action).map(|h| (h.area, Instant::now()));

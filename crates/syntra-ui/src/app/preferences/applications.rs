@@ -1,20 +1,28 @@
 use super::*;
 use crate::effect::MaintenanceFailure;
-use syntra_core::maintenance::{Installer, Inventory, Issue, Method, Operation, Report, Ticket, InstallError, InstallCause, InstallProgress, desktop_url};
+use syntra_core::maintenance::{Installer, Inventory, Issue, Method, NpmRepair, Operation, Report, Ticket, InstallError, InstallCause, InstallProgress, desktop_url};
 
 #[derive(Default)]
 pub(in crate::app) struct Applications(HashMap<(ProviderKind, Target), Entry>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Check,
+    Download,
+    Install,
+}
+
 #[derive(Default)]
 struct Entry {
     deprecations: Vec<(Option<u64>, String, Option<String>)>,
-    pending: Option<(u64, bool)>,
+    pending: Option<(u64, Stage)>,
     inventory: Option<Inventory>,
     expanded: bool,
     choice: Option<Installer>,
     website: bool,
     waiting: bool,
     browser: bool,
+    opening: bool,
     details: bool,
     logs: bool,
     inspecting: bool,
@@ -32,6 +40,16 @@ struct Entry {
     checked: Option<Instant>,
 }
 
+impl Entry {
+    fn installing(&self) -> bool {
+        matches!(self.pending, Some((_, Stage::Install)))
+    }
+
+    fn updating(&self) -> bool {
+        self.installer.is_none() && matches!(self.pending, Some((_, Stage::Download | Stage::Install)))
+    }
+}
+
 fn progress_text(event: InstallProgress, ru: bool) -> String {
     use InstallProgress::*;
     let say = |en: &'static str, text: &'static str| if ru { text } else { en };
@@ -47,8 +65,8 @@ fn progress_text(event: InstallProgress, ru: bool) -> String {
         Diagnostic(InstallCause::Tool) => say("Prerequisite missing", "Отсутствует необходимая утилита"),
         Diagnostic(InstallCause::Cancelled) => say("Installation cancelled", "Установка отменена"),
         Diagnostic(InstallCause::Unknown) => say("Installer error", "Ошибка установщика"),
-        Exit(Some(code)) => return format!("{} {code}", say("Exit code", "Код завершения")),
-        Exit(None) => say("No exit code", "Нет кода завершения"),
+        Exit(Some(code)) => return format!("{} {code}", say("Exit code", "Код выхода")),
+        Exit(None) => say("No exit code", "Нет кода выхода"),
     }
     .into()
 }
@@ -73,7 +91,7 @@ impl Applications {
     }
 
     pub(in crate::app) fn progress(&mut self, request: u64, event: InstallProgress) {
-        if let Some(entry) = self.0.values_mut().find(|e| e.pending == Some((request, true)) && e.installer.is_some()) {
+        if let Some(entry) = self.0.values_mut().find(|e| e.pending == Some((request, Stage::Install)) && e.installer.is_some()) {
             if entry.events.len() < InstallProgress::LIMIT && !entry.events.contains(&event) {
                 entry.events.push(event);
                 entry.timestamps.push(entry.began.map(|start| start.elapsed()).unwrap_or_default());
@@ -82,7 +100,7 @@ impl Applications {
     }
 
     pub(in crate::app) fn inventory(&mut self, request: u64, inventory: Inventory) {
-        let Some(entry) = self.0.values_mut().find(|e| e.pending == Some((request, false)) && e.inspecting) else { return };
+        let Some(entry) = self.0.values_mut().find(|e| e.pending == Some((request, Stage::Check)) && e.inspecting) else { return };
         entry.inspecting = false;
         entry.pending = None;
         entry.checked = Some(Instant::now());
@@ -131,43 +149,15 @@ impl Applications {
     }
 
     pub(in crate::app) fn installing(&self) -> bool {
-        self.0.values().any(|e| e.verifying || e.pending.is_some_and(|(_, install)| install))
-    }
-
-    pub(in crate::app) fn finished(&mut self, request: u64, result: Result<Box<Report>, MaintenanceFailure>) {
-        let Some(entry) = self.0.values_mut().find(|e| e.pending.is_some_and(|(id, _)| id == request)) else { return };
-        let installing = entry.pending.take().is_some_and(|(_, install)| install);
-        entry.cancelling = false;
-        if std::mem::take(&mut entry.inspecting) {
-            entry.inventory = None;
-            entry.failure = result.err();
-            entry.checked = Some(Instant::now());
-            return;
-        }
-        entry.elapsed = entry.began.map(|start| start.elapsed()).unwrap_or_default();
-        entry.checked = Some(Instant::now());
-        match result {
-            Ok(report) => {
-                entry.verifying = entry.installer.is_some() && installing && report.issue.is_none();
-                entry.updated = !entry.verifying && installing && report.issue.is_none();
-                entry.report = Some(report);
-                entry.failure = None;
-            }
-            Err(failure) => {
-                if !matches!(failure, MaintenanceFailure::InUse | MaintenanceFailure::Busy) {
-                    entry.report = None;
-                }
-                entry.failure = Some(failure);
-            }
-        }
+        self.0.values().any(|e| e.verifying || e.installing())
     }
 
     pub(in crate::app) fn installing_at(&self, provider: ProviderKind, target: Target) -> bool {
-        self.0.get(&(provider, target)).is_some_and(|entry| entry.verifying || entry.pending.is_some_and(|(_, install)| install))
+        self.0.get(&(provider, target)).is_some_and(|entry| entry.verifying || entry.installing())
     }
 
     pub(super) fn provider_busy(&self, provider: ProviderKind) -> bool {
-        self.0.iter().any(|((p, _), entry)| *p == provider && (entry.verifying || entry.pending.is_some_and(|(_, install)| install)))
+        self.0.iter().any(|((p, _), entry)| *p == provider && (entry.verifying || entry.installing()))
     }
 
     pub(super) fn ticket(&self, provider: ProviderKind, target: &Target) -> Option<&Ticket> {
@@ -180,6 +170,133 @@ impl Applications {
 }
 
 impl App {
+    pub(in crate::app) fn finish_maintenance(&mut self, request: u64, result: Result<Box<Report>, MaintenanceFailure>) {
+        let Some(((provider, target), entry)) = self.maintenance.0.iter_mut().find(|(_, e)| e.pending.is_some_and(|(id, _)| id == request)) else { return };
+        let (provider, target) = (*provider, target.clone());
+        let installing = entry.installing();
+        entry.pending = None;
+        entry.cancelling = false;
+        entry.checked = Some(Instant::now());
+        if std::mem::take(&mut entry.inspecting) {
+            entry.inventory = None;
+            entry.failure = result.err();
+            return;
+        }
+        entry.elapsed = entry.began.map(|start| start.elapsed()).unwrap_or_default();
+        match result {
+            Ok(report) => {
+                entry.verifying = entry.installer.is_some() && installing && report.issue.is_none();
+                entry.updated = !entry.verifying && installing && report.issue.is_none();
+                entry.failure = None;
+                let info = entry.report.insert(report);
+                match (&info.issue, &info.latest) {
+                    (Some(Issue::NpmTimeout { prefix } | Issue::NpmInterrupted { prefix }), Some(version)) => {
+                        let repair = NpmRepair { provider, target, prefix: prefix.clone(), version: version.clone() };
+                        self.remember_repair(repair);
+                    }
+                    _ if info.installed.is_some() => self.clear_repair(provider, &target),
+                    _ => {}
+                }
+            }
+            Err(failure) => {
+                let refused = matches!(failure, MaintenanceFailure::InUse | MaintenanceFailure::Busy);
+                if !refused {
+                    entry.report = None;
+                }
+                entry.failure = Some(failure);
+                if installing && refused && entry.installer.is_none() {
+                    self.clear_repair(provider, &target);
+                }
+            }
+        }
+    }
+
+    fn remember_repair(&mut self, repair: NpmRepair) {
+        let repairs = &mut self.settings.npm_repairs;
+        if repairs.contains(&repair) {
+            return;
+        }
+        repairs.retain(|r| r.provider != repair.provider || r.target != repair.target);
+        repairs.insert(0, repair);
+        repairs.truncate(128);
+        self.save_settings();
+    }
+
+    pub(in crate::app) fn clear_repair(&mut self, provider: ProviderKind, target: &Target) {
+        if self.installing_provider(provider, target) {
+            return;
+        }
+        let repairs = &mut self.settings.npm_repairs;
+        let before = repairs.len();
+        repairs.retain(|r| r.provider != provider || &r.target != target);
+        if repairs.len() != before {
+            if let Some(entry) = self.maintenance.0.get_mut(&(provider, target.clone())) {
+                if matches!(entry.report.as_deref().and_then(|r| r.issue.as_ref()), Some(Issue::NpmTimeout { .. } | Issue::NpmInterrupted { .. })) {
+                    entry.report = None;
+                }
+                if entry.failure == Some(MaintenanceFailure::Missing) {
+                    entry.failure = None;
+                }
+            }
+            self.save_settings();
+        }
+    }
+
+    pub(in crate::app) fn npm_downloaded(&mut self, request: u64, prefix: String) {
+        let Some(((provider, target), entry)) = self.maintenance.0.iter_mut().find(|(_, e)| e.pending == Some((request, Stage::Download))) else { return };
+        entry.pending = None;
+        if self.closing || !self.settings.enabled(*provider) {
+            return;
+        }
+        let Some(ticket) = entry.report.as_ref().and_then(|report| report.ticket.clone()) else { return };
+        let (provider, target) = (*provider, target.clone());
+        let request = token();
+        entry.pending = Some((request, Stage::Install));
+        entry.began = Some(Instant::now());
+        self.remember_repair(NpmRepair { provider, target: target.clone(), prefix, version: ticket.latest.clone() });
+        self.effects.push(Effect::Maintain { request, target, provider, install: Some(Operation::Update(Box::new(ticket))) });
+    }
+
+    pub(super) fn cancel_npm_download(&mut self, request: u64) {
+        if let Some(entry) = self.maintenance.0.values_mut().find(|e| e.pending == Some((request, Stage::Download))) {
+            entry.pending = None;
+            self.effects.push(Effect::CancelNpmDownload(request));
+        }
+    }
+
+    fn installing_provider(&self, provider: ProviderKind, target: &Target) -> bool {
+        self.maintenance.0.get(&(provider, target.clone())).is_some_and(Entry::installing)
+    }
+
+    pub(in crate::app) fn npm_recovery(&self, provider: ProviderKind, target: &Target) -> Option<Item> {
+        if self.installing_provider(provider, target) {
+            return None;
+        }
+        let NpmRepair { prefix, version, .. } = self.settings.npm_repairs.iter().find(|r| r.provider == provider && &r.target == target)?;
+        syntra_core::maintenance::version(version)?;
+        let install = provider.install_command()?.trim_end_matches("@latest");
+        let windows = target.is_local() && cfg!(windows);
+        let mut command = format!("{install}@{version}");
+        let ru = self.lang().0;
+        let help = if prefix.is_empty() || prefix.chars().any(char::is_control) {
+            return None;
+        } else if windows && prefix.contains(['%', '!', '&', '^', '"', '‘', '’', '‚', '‛']) {
+            let hint = if ru { "Восстановление только если npm prefix -g показывает" } else { "Restore only if npm prefix -g shows" };
+            format!("{hint} {prefix}")
+        } else {
+            let path = prefix.replace('\'', if windows { "''" } else { "'\\''" });
+            command.push_str(&format!(" --prefix '{path}'"));
+            match (windows, ru) {
+                (true, true) => "Для восстановления выполните в PowerShell",
+                (true, false) => "Run in PowerShell to restore the CLI",
+                (false, true) => "Для восстановления выполните в терминале этой среды",
+                (false, false) => "Run in this environment’s terminal to restore the CLI",
+            }
+            .into()
+        };
+        Some(Item::new(command.clone(), A::CopyCommand(command)).value(self.lang().t(L::Copy)).help(help).decor(Decor::Command))
+    }
+
     pub(super) fn can_install(&self, provider: ProviderKind, target: &Target) -> bool {
         if provider.is_acp() || !self.settings.enabled(provider) || !target.is_local() && !self.targets.contains(target) || self.settings.provider_path(provider, target).is_some() {
             return false;
@@ -225,12 +342,19 @@ impl App {
     pub(in crate::app) fn installer_return(&mut self) {
         let mut returning = Vec::new();
         for ((provider, target), entry) in &mut self.maintenance.0 {
+            entry.opening = false;
             if std::mem::take(&mut entry.browser) {
                 returning.push((*provider, target.clone()));
             }
         }
         for (provider, target) in returning {
             self.recheck_provider(provider, target);
+        }
+    }
+
+    pub(in crate::app) fn installer_site_failed(&mut self) {
+        for entry in self.maintenance.0.values_mut() {
+            entry.opening = false;
         }
     }
 
@@ -244,13 +368,11 @@ impl App {
         }
         if website {
             let Some(url) = desktop_url(provider) else { return };
-            let Some(entry) = self.maintenance.0.get_mut(&(provider, target)).filter(|e| e.expanded && e.website && !e.browser) else { return };
-            if cx.open_url(url) {
-                entry.browser = true;
-                entry.waiting = true;
-            } else {
-                self.error(if self.lang().0 { "Не удалось открыть сайт. Проверьте браузер по умолчанию." } else { "Could not open the official site. Check your default browser." });
-            }
+            let Some(entry) = self.maintenance.0.get_mut(&(provider, target)).filter(|e| e.expanded && e.website && !e.opening) else { return };
+            entry.opening = true;
+            entry.browser = true;
+            entry.waiting = true;
+            self.effects.push(Effect::OpenUrl { url: url.into() });
         } else if let Some(id) = self.request(Request::Program(provider, target)) {
             cx.pick_file(id, if self.lang().0 { "Выберите исполняемый файл" } else { "Choose executable" }, if cfg!(windows) { &["exe", "cmd"] } else { &[] });
         }
@@ -276,7 +398,9 @@ impl App {
         }
         self.save_settings();
         self.installation.remove(&(provider, target.clone()));
-        self.maintenance.0.remove(&(provider, target.clone()));
+        if let Some(Entry { pending: Some((request, Stage::Download)), .. }) = self.maintenance.0.remove(&(provider, target.clone())) {
+            self.effects.push(Effect::CancelNpmDownload(request));
+        }
         self.maintenance.0.entry((provider, target.clone())).or_default().details = true;
         self.recheck_provider(provider, target);
     }
@@ -305,6 +429,7 @@ impl App {
                 entry.expanded = false;
                 entry.waiting = false;
                 entry.browser = false;
+                entry.opening = false;
             }
             Setting::ProviderDiagnostics => entry.details = !entry.details,
             Setting::InstallLog => entry.logs = !entry.logs,
@@ -312,7 +437,7 @@ impl App {
             Setting::CheckProvider => self.recheck_provider(provider, target),
             Setting::ConfirmInstall if entry.expanded && !entry.website => {
                 let Some((method, preview)) = entry.inventory.as_ref().and_then(|i| i.commands.iter().find(|(k, _)| Some(*k) == entry.choice)).cloned() else { return };
-                if self.can_install(provider, &target) {
+                if self.can_install(provider, &target) && (method != Installer::Npm || self.npm_recovery(provider, &target).is_none()) {
                     self.maintain_provider(provider, Some(Operation::Install(method, preview)));
                 }
             }
@@ -323,7 +448,7 @@ impl App {
     pub(super) fn cancel_install(&mut self, provider: ProviderKind, request: u64) {
         let target = self.settings_target();
         let Some(entry) = self.maintenance.0.get_mut(&(provider, target.clone())) else { return };
-        if entry.pending == Some((request, true)) && entry.installer.is_some() && !entry.cancelling {
+        if entry.pending == Some((request, Stage::Install)) && entry.installer.is_some() && !entry.cancelling {
             entry.cancelling = true;
             self.effects.push(Effect::Maintain { request, target, provider, install: Some(Operation::Cancel) });
         }
@@ -347,7 +472,7 @@ impl App {
         }
         let request = token();
         entry.inspecting = matches!(install, Some(Operation::Inspect));
-        entry.pending = Some((request, !entry.inspecting && install.is_some()));
+        entry.pending = Some((request, Stage::Check));
         if entry.inspecting {
             self.effects.push(Effect::Maintain { request, target, provider, install });
             return;
@@ -359,7 +484,18 @@ impl App {
         entry.failure = None;
         entry.installer = if let Some(Operation::Install(installer, _)) = install { Some(installer) } else { None };
         entry.updated = false;
-        self.effects.push(Effect::Maintain { request, target, provider, install });
+        match install {
+            Some(Operation::Update(ticket)) if ticket.method == Method::Npm => {
+                entry.pending = Some((request, Stage::Download));
+                self.effects.push(Effect::DownloadNpm { request, target, ticket });
+            }
+            install => {
+                if install.is_some() {
+                    entry.pending = Some((request, Stage::Install));
+                }
+                self.effects.push(Effect::Maintain { request, target, provider, install });
+            }
+        }
     }
 
     pub(super) fn provider_status(&self, provider: ProviderKind, target: &Target) -> Vec<Item> {
@@ -377,7 +513,7 @@ impl App {
             .last
             .as_ref()
             .map(|(at, _)| {
-                let sec = at.saturating_add(self.utc_offset_ms).div_euclid(1000).rem_euclid(86400);
+                let sec = self.zone.local(*at).div_euclid(1000).rem_euclid(86400);
                 format!("{:02}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60)
             })
             .unwrap_or_else(|| "—".into());
@@ -392,9 +528,9 @@ impl App {
             }
             Some(ProviderSetup::Incompatible { reason }) => (l.t(L::IncompatibleCli), l.pick(reason).into_owned()),
             Some(ProviderSetup::Desktop { reason }) => (l.t(L::DesktopDetected), l.pick(reason).into_owned()),
-            Some(ProviderSetup::Foreign { found }) => (l.t(L::Foreign), l.pick(found).into_owned()),
+            Some(ProviderSetup::Foreign { found, .. }) => (l.t(L::Foreign), l.pick(found).into_owned()),
             Some(ProviderSetup::Failed { reason }) => (l.t(L::CheckFailed), l.pick(reason).into_owned()),
-            Some(ProviderSetup::Missing { searched }) => (l.t(L::Missing), l.pick(searched).into_owned()),
+            Some(ProviderSetup::Missing { searched, .. }) => (l.t(L::Missing), l.pick(searched).into_owned()),
             Some(ProviderSetup::Checking) => (l.t(L::Checking), String::new()),
             _ => (l.t(L::NoData), String::new()),
         };
@@ -450,12 +586,12 @@ impl App {
             _ => None,
         };
         let explicit = self.settings.provider_path(provider, target);
-        if entry.pending.is_some_and(|(_, install)| install) || entry.verifying || self.sign_in.provider_busy(provider) {
+        if entry.installing() || entry.verifying || self.sign_in.provider_busy(provider) {
             return rows;
         }
         let installed = exe.is_some();
         let label = if installed { say("Change installation", "Изменить установку") } else { say("Advanced", "Дополнительно") };
-        rows.push(Item::new(label, A::Setting(Setting::ProviderDiagnostics)).value(if entry.details { say("Hide details", "Скрыть сведения") } else { say("Details", "Сведения") }));
+        rows.push(Item::new(label, A::Setting(Setting::ProviderDiagnostics)).value(if entry.details { say("Hide details", "Скрыть подробности") } else { say("Details", "Подробнее") }));
         if entry.details {
             if let Some(path) = explicit.or(exe) {
                 let label = if explicit.is_some() { say("Selected executable", "Выбранный файл") } else { say("Executable", "Исполняемый файл") };
@@ -487,14 +623,19 @@ impl App {
         let empty = Entry::default();
         let entry = self.maintenance.0.get(&(provider, target.clone())).unwrap_or(&empty);
         let mut rows = Vec::new();
-        let busy = entry.pending.is_some_and(|(_, install)| install) || entry.verifying;
+        let busy = entry.installing() || entry.verifying;
+        let mut recovery = self.npm_recovery(provider, target);
+        let recovering = recovery.is_some();
         let current = self.setup.get(&(provider, target.clone(), None));
-        if !entry.expanded && entry.installer.is_none() {
-            if self.can_install(provider, target) {
+        if !entry.expanded && entry.installer.is_none() || entry.updating() {
+            let fresh = self.can_install(provider, target);
+            if fresh {
                 rows.push(Item::new(format!("{} {}", say("Install", "Установить"), provider.display_name()), A::Setting(Setting::ExpandInstall)).value(say("Install", "Установить")));
-            } else if !entry.inspecting && !matches!(current, Some(ProviderSetup::SignedOut { .. })) {
+            }
+            if recovering || !fresh && !entry.inspecting && !matches!(current, Some(ProviderSetup::SignedOut { .. })) {
                 rows.push(self.application_row(provider, target));
             }
+            rows.extend(recovery);
             return rows;
         }
         let windows = cfg!(windows) && target.is_local();
@@ -510,7 +651,7 @@ impl App {
                     Installer::WinGet => ("WinGet", say("App Installer · Install the CLI package from WinGet", "Установщик приложений · Получить пакет CLI из WinGet")),
                     Installer::Npm => ("npm", say("Node.js 18+, npm < 12 · Install in the user prefix with the public registry", "Node.js 18+, npm < 12 · Установить для пользователя из публичного реестра")),
                 };
-                let preview = entry.inventory.as_ref().and_then(|i| i.commands.iter().find(|(k, _)| *k == method));
+                let preview = entry.inventory.as_ref().and_then(|i| i.commands.iter().find(|(k, _)| *k == method)).filter(|_| method != Installer::Npm || !recovering);
                 let checked = !entry.website && entry.choice == Some(method);
                 if checked {
                     selected = preview;
@@ -521,6 +662,7 @@ impl App {
                 row.checked = Some(checked);
                 rows.push(row);
             }
+            rows.extend(recovery.take());
             let website = desktop_url(provider).filter(|_| target.is_local());
             let mut row = Item::new(say("Desktop app · Official website", "Приложение · Официальный сайт"), if website.is_some() && !busy { A::Setting(Setting::SelectInstaller(None)) } else { A::Disabled })
                 .help(if target.is_local() {
@@ -590,11 +732,11 @@ impl App {
             };
             let complete = entry.updated && !busy;
             let name = if complete { say("Installation log", "Журнал установки") } else { stage };
-            let heading = format!("{name} · {installer} · {:.1} {}", elapsed.as_secs_f32(), say("s", "с"));
+            let heading = format!("{name} · {installer} · {} {}", l.decimal(elapsed.as_secs_f64()), say("s", "с"));
             rows.push(Item::new(heading, A::Setting(Setting::InstallLog)).help(if complete { "" } else { detail.as_str() }).value(if entry.logs { say("Hide log", "Скрыть журнал") } else { say("Show log", "Показать журнал") }));
             if entry.logs {
                 let mut log = vec![say("Preparing", "Подготовка").to_owned()];
-                log.extend(entry.events.iter().zip(&entry.timestamps).map(|(event, stamp)| format!("+{:.1}s  {}", stamp.as_secs_f32(), progress_text(*event, l.0))));
+                log.extend(entry.events.iter().zip(&entry.timestamps).map(|(event, stamp)| format!("+{} {}  {}", l.fixed_decimal(stamp.as_secs_f64()), say("s", "с"), progress_text(*event, l.0))));
                 if success {
                     log.push(say("Verifying", "Проверка").into());
                 }
@@ -606,12 +748,13 @@ impl App {
             }
         }
         if busy {
-            if let Some((request, true)) = entry.pending {
+            if let Some((request, Stage::Install)) = entry.pending.filter(|_| entry.installer.is_some()) {
                 rows.push(Item::new(say("Cancel installation", "Отменить установку"), if entry.cancelling { A::Disabled } else { A::Setting(Setting::CancelInstall(provider, request)) }).value(l.t(L::Cancel)));
             }
             return rows;
         }
         if !entry.expanded {
+            rows.extend(recovery.take());
             if matches!(current, Some(ProviderSetup::Ready { .. })) && (!entry.updated || entry.details) {
                 rows.push(self.application_row(provider, target));
             }
@@ -665,8 +808,8 @@ impl App {
                 }
             }
         }
-        if let Some((request, install)) = entry.pending {
-            if entry.installer.is_some() && !entry.inspecting {
+        if let Some((request, stage)) = entry.pending.filter(|_| !entry.inspecting) {
+            if entry.installer.is_some() {
                 let title = if entry.cancelling {
                     say("Stopping…", "Остановка…")
                 } else if entry.events.is_empty() {
@@ -678,11 +821,15 @@ impl App {
                 let action = if entry.cancelling { A::Disabled } else { A::Setting(Setting::CancelInstall(provider, request)) };
                 return Item::new(title, action).help(format!("{} · {help}", self.install_target(target))).value(l.t(L::Cancel));
             }
-            let status = if install { say("Updating…", "Обновление…") } else { say("Checking…", "Проверка…") };
+            if stage == Stage::Download {
+                detail.push(say("Downloading npm packages…", "Загрузка пакетов npm…").into());
+                return Item::new(name, A::Setting(Setting::CancelDownload(request))).help(detail.join(" · ")).value(say("Cancel", "Отменить"));
+            }
+            let status = if stage == Stage::Install { say("Updating…", "Обновление…") } else { say("Checking…", "Проверка…") };
             return Item::new(name, A::Disabled).help(detail.join(" · ")).value(status);
         }
         let check = A::Setting(Setting::CheckVersion(provider));
-        let (action, label) = if let Some(ticket) = self.maintenance.ticket(provider, target) {
+        let (mut action, label) = if let Some(ticket) = self.maintenance.ticket(provider, target) {
             let button = if ticket.method == Method::Native {
                 detail.push(format!("{} {}", say("Expected version", "Ожидаемая версия"), ticket.latest));
                 say("Update", "Обновить").into()
@@ -693,6 +840,9 @@ impl App {
         } else {
             (check, say("Check for updates", "Проверить обновления").into())
         };
+        if entry.inspecting {
+            action = A::Disabled;
+        }
         let status = if let Some(error) = entry.failure {
             use MaintenanceFailure::*;
             match error {
@@ -709,6 +859,7 @@ impl App {
                 InUse => say("Provider in use. Close active sessions first.", "Провайдер используется. Завершите активные сеансы."),
                 Busy => say("Another operation is in progress. Try again shortly.", "Идёт другая операция. Повторите позже."),
                 Environment => say("Check the environment connection", "Проверьте подключение к среде"),
+                Missing if self.settings.npm_repairs.iter().any(|r| r.provider == provider && &r.target == target) => say("CLI not found. Use the recovery command below.", "CLI не найден. Используйте команду восстановления ниже."),
                 Missing => say("CLI not found. Check PATH in this environment.", "CLI не найден. Проверьте PATH в этой среде."),
                 Permission => say("Access denied. Check installation permissions.", "Нет доступа. Проверьте права на установку."),
                 Unsupported => say("Use the installer for this environment", "Используйте установщик для этой среды"),
@@ -719,13 +870,16 @@ impl App {
                 Interrupted => say("Could not verify the version. Check again.", "Версия не подтверждена. Повторите проверку."),
             }
         } else if let Some(info) = report {
-            match info.issue {
+            match &info.issue {
                 Some(Issue::Version) => say("Unknown version. Check the CLI installation.", "Версия неизвестна. Проверьте установку CLI."),
                 Some(Issue::Network) => say("Cannot check releases. Check your connection.", "Выпуски недоступны. Проверьте соединение."),
                 Some(Issue::Channel) => say("Check your release channel in the CLI", "Проверьте канал обновлений в CLI"),
                 Some(Issue::Manual) => say("Update with the original package manager or installer", "Обновите через исходный менеджер пакетов или установщик"),
                 Some(Issue::Changed) => say("Installation or release changed. Check again.", "Установка или выпуск изменились. Проверьте ещё раз."),
                 Some(Issue::Update) => say("Update failed. Check access and package manager.", "Сбой обновления. Проверьте права и менеджер пакетов."),
+                Some(Issue::NpmDownload) => say("npm download failed. Installation did not start.", "Не удалось загрузить пакеты npm. Установка не началась."),
+                Some(Issue::NpmTimeout { .. }) => say("npm timed out. If the CLI is broken, use the recovery command below.", "Время установки npm истекло. Если CLI не запускается, используйте команду восстановления ниже."),
+                Some(Issue::NpmInterrupted { .. }) => say("CLI unavailable after npm install. Use the recovery command below.", "После установки npm CLI недоступен. Используйте команду восстановления ниже."),
                 Some(Issue::Verification) => say("Update not verified. Check the CLI installation.", "Обновление не подтверждено. Проверьте установку CLI."),
                 None if entry.updated && entry.installer.is_some() => say("Installed and verified", "Установлено и проверено"),
                 None if entry.updated => say("Updated", "Обновлено"),

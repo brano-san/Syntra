@@ -6,6 +6,46 @@ use syntra_core::event::ProviderKind;
 const MAX_DIRS: usize = 384;
 const MAX_CHECKS: usize = 5;
 
+pub(super) struct Places {
+    pub home: PathBuf,
+    #[cfg(windows)]
+    pub local: Option<PathBuf>,
+    #[cfg(windows)]
+    pub roaming: Option<PathBuf>,
+    pub system: bool,
+    pub usable: fn(&Probe) -> bool,
+}
+
+impl Places {
+    pub fn current() -> Self {
+        #[cfg(windows)]
+        let folder = |name| env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+        Self {
+            home: facts().home.into(),
+            #[cfg(windows)]
+            local: folder("LOCALAPPDATA"),
+            #[cfg(windows)]
+            roaming: folder("APPDATA"),
+            system: env::var_os("SYNTRA_ISOLATED_DISCOVERY").is_none(),
+            usable: responds,
+        }
+    }
+}
+
+pub(super) struct Probe<'a> {
+    pub provider: Option<ProviderKind>,
+    pub executable: &'a str,
+    pub path: &'a str,
+    pub home: &'a Path,
+    pub timeout: Duration,
+}
+
+fn responds(probe: &Probe) -> bool {
+    let Some(provider) = probe.provider else { return true };
+    let launch = Launch { program: Program::Path(probe.executable.into()), args: vec!["--version".into()], cwd: probe.home.to_string_lossy().into_owned(), env: vec![("PATH".into(), Some(probe.path.into())), ("DISABLE_UPDATES".into(), Some("1".into()))] };
+    crate::process::isolated(probe.executable, &launch, 1024, probe.timeout, &AtomicBool::new(false)).ok().and_then(|bytes| crate::requests::parse_version(provider, &bytes)).is_some()
+}
+
 #[derive(Default)]
 struct Sources {
     dirs: Vec<PathBuf>,
@@ -16,11 +56,13 @@ struct Sources {
 }
 
 impl Sources {
-    fn new(name: &str, path: &str, home: &Path, cwd: &Path, default_search: bool) -> Self {
+    fn new(name: &str, path: &str, places: &Places, cwd: &Path, default_search: bool) -> Self {
+        let home = &places.home;
+        #[cfg(unix)]
+        let system = places.system;
         let mut sources = Self::default();
         sources.dirs.extend(env::split_paths(path).take(128));
         if default_search {
-            let system = env::var_os("SYNTRA_ISOLATED_DISCOVERY").is_none();
             sources.dirs.extend([".local/bin", ".cargo/bin", ".bun/bin", ".volta/bin"].map(|p| home.join(p)));
             let vendor = match name {
                 "opencode" => Some(".opencode/bin"),
@@ -44,10 +86,11 @@ impl Sources {
                 sources.dirs.insert(0, configured);
             }
             #[cfg(windows)]
-            sources.windows(name, cwd, system);
+            sources.windows(name, cwd, places);
             #[cfg(unix)]
             {
                 let _ = cwd;
+                sources.dirs.extend(linux::nvm_bin(home, name));
                 sources.dirs.extend([".npm-global/bin", ".local/share/pnpm", ".local/share/mise/shims"].map(|p| home.join(p)));
                 if system {
                     sources.dirs.extend(["/usr/local/bin", "/usr/bin", "/home/linuxbrew/.linuxbrew/bin", "/snap/bin"].map(PathBuf::from));
@@ -71,11 +114,11 @@ impl Sources {
     }
 
     #[cfg(windows)]
-    fn windows(&mut self, name: &str, cwd: &Path, system: bool) {
-        if system {
+    fn windows(&mut self, name: &str, cwd: &Path, places: &Places) {
+        if places.system {
             registry::locations(name, &mut self.dirs, &mut self.files);
         }
-        if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        if let Some(local) = &places.local {
             self.dirs.extend(["Microsoft/WinGet/Links", "Microsoft/WindowsApps", "pnpm", "Volta/bin"].map(|p| local.join(p)));
             match name {
                 "codex" => {
@@ -83,7 +126,7 @@ impl Sources {
                     for p in ["Programs/OpenAI/Codex/Codex.exe", "Programs/Codex/Codex.exe", "Microsoft/WindowsApps/chatgpt-desktop.exe"] {
                         self.desktop_path(local.join(p));
                     }
-                    self.files.extend(winget(&local, cwd));
+                    self.files.extend(winget(local, cwd));
                 }
                 "claude" => {
                     for p in ["AnthropicClaude/Claude.exe", "Programs/Claude/Claude.exe", "Claude/Claude.exe", "Microsoft/WindowsApps/claude-desktop.exe"] {
@@ -95,10 +138,10 @@ impl Sources {
                 _ => {}
             }
         }
-        if let Some(roaming) = env::var_os("APPDATA") {
-            self.dirs.push(PathBuf::from(roaming).join("npm"));
+        if let Some(roaming) = &places.roaming {
+            self.dirs.push(roaming.join("npm"));
         }
-        if !system {
+        if !places.system {
             return;
         }
         for base in ["ProgramFiles", "ProgramFiles(x86)"].into_iter().filter_map(env::var_os).map(PathBuf::from) {
@@ -149,12 +192,10 @@ impl Sources {
     }
 }
 
-pub(crate) fn inventory(name: &str, home: &str) -> syntra_core::maintenance::Inventory {
-    let home = Path::new(home);
-    let sources = Sources::new(name, &agent_path(), home, home, true);
+pub(super) fn inventory(search: Search) -> syntra_core::maintenance::Inventory {
+    let Search { name, scope, dirs, sources, .. } = search;
     let mut locations = Vec::new();
-    let scope = Scope { project: home.canonicalize().unwrap_or_default(), home: home.canonicalize().unwrap_or_default() };
-    for path in sources.files.into_iter().chain(sources.dirs.into_iter().filter(|dir| scope.allows(dir)).map(|d| d.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }))).filter(|p| Scope::safe_path(p)).take(MAX_DIRS) {
+    for path in sources.files.into_iter().chain(dirs.into_iter().map(|d| d.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }))).filter(|p| scope.safe_path(p)).take(MAX_DIRS) {
         let path = if cfg!(windows) && !path.is_file() && path.with_extension("cmd").is_file() { path.with_extension("cmd") } else { path };
         let found = path.is_file();
         let text = path.to_string_lossy();
@@ -167,30 +208,57 @@ pub(crate) fn inventory(name: &str, home: &str) -> syntra_core::maintenance::Inv
     syntra_core::maintenance::Inventory { desktop: sources.desktop, locations, commands: Vec::new() }
 }
 
-struct Scope {
+pub(super) struct Scope {
     project: PathBuf,
     home: PathBuf,
+    personal: Vec<PathBuf>,
+    bin: Option<PathBuf>,
 }
 
 impl Scope {
-    fn safe_path(path: &Path) -> bool {
+    pub fn new(project: PathBuf, profile: &Path, home: PathBuf) -> Self {
+        let shared = project.ancestors().find(|p| p.join(".git").exists()).is_some_and(|root| home.starts_with(root));
+        let personal = if shared { Vec::new() } else { [profile, &home].map(|p| p.join("node_modules/.bin")).into() };
+        let bin = home.join("node_modules/.bin").canonicalize().ok().filter(|bin| !shared && local_modules(bin) && bin.parent().and_then(Path::parent) == Some(&home));
+        Self { project, home, personal, bin }
+    }
+
+    fn personal(&self, path: &Path) -> bool {
+        self.personal.iter().any(|bin| path.starts_with(bin))
+    }
+
+    fn truly_personal(&self, path: &Path, real: &Path) -> bool {
+        let Some(bin) = self.bin.as_ref().filter(|_| self.personal(path)) else { return false };
+        real.starts_with(bin) || bin.parent().is_some_and(|modules| real.starts_with(modules)) && path.parent().and_then(|folder| folder.canonicalize().ok()).is_some_and(|folder| folder.starts_with(bin))
+    }
+
+    fn safe_path(&self, path: &Path) -> bool {
         #[cfg(windows)]
         if !matches!(path.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))) {
             return false;
         }
-        path.is_absolute() && !path.ancestors().any(|p| p.ends_with("node_modules/.bin"))
+        path.is_absolute() && (self.personal(path) || !local_modules(path))
     }
 
-    fn allows(&self, path: &Path) -> bool {
-        Self::safe_path(path) && path.canonicalize().is_ok_and(|p| !p.starts_with(&self.project) || self.project == self.home && p != self.project && !p.starts_with(self.home.join("node_modules")))
+    pub fn allows(&self, path: &Path) -> bool {
+        self.safe_path(path) && path.canonicalize().is_ok_and(|p| self.truly_personal(path, &p) || !local_modules(&p) && (!p.starts_with(&self.project) || self.project == self.home && p != self.project && !p.starts_with(self.home.join("node_modules"))))
     }
+
+    fn allows_target(&self, launcher: &Path, target: &Path) -> bool {
+        self.allows(target) || self.personal(launcher) && target.canonicalize().is_ok_and(|p| p.starts_with(self.home.join("node_modules")))
+    }
+}
+
+fn local_modules(path: &Path) -> bool {
+    let named = |path: &Path, name: &str| path.file_name().is_some_and(|part| part.eq_ignore_ascii_case(name));
+    path.ancestors().any(|p| named(p, ".bin") && p.parent().is_some_and(|p| named(p, "node_modules")))
 }
 
 fn incompatible() -> HostError {
     HostError::new(HostErrorKind::Unsupported, "incompatible provider executable")
 }
 
-fn override_error() -> HostError {
+pub(super) fn override_error() -> HostError {
     HostError::new(HostErrorKind::Unsupported, "invalid provider override")
 }
 
@@ -248,18 +316,49 @@ fn script(name: &str, file: &Path, scope: &Scope) -> Option<PathBuf> {
     (shim.contains(&format!("node_modules/{package}/{entry}")) && script.is_file() && scope.allows(&script) && script.canonicalize().ok()?.starts_with(root.canonicalize().ok()?)).then_some(script)
 }
 
-struct Search<'a> {
+pub(super) struct Search<'a> {
     name: &'a str,
     scope: Scope,
     cwd: &'a Path,
-    dirs: Vec<PathBuf>,
-    path: String,
+    pub dirs: Vec<PathBuf>,
+    sources: Sources,
+    usable: fn(&Probe) -> bool,
     deadline: Instant,
     probes: usize,
+    pub path: String,
 }
 
-impl Search<'_> {
-    fn candidate(&mut self, file: &Path, args: &mut Vec<String>) -> Result<String, HostError> {
+impl<'a> Search<'a> {
+    pub fn new(name: &'a str, cwd: &'a Path, path: &str, default_search: bool, places: &Places) -> Result<Self, HostError> {
+        if !places.home.is_absolute() {
+            return Err(HostError::new(HostErrorKind::Unsupported, "invalid home folder"));
+        }
+        let scope = Scope::new(cwd.canonicalize()?, &places.home, places.home.canonicalize()?);
+        let mut sources = Sources::new(name, path, places, cwd, default_search);
+        let mut dirs = Vec::new();
+        for dir in sources.dirs.drain(..).take(MAX_DIRS) {
+            if !dirs.contains(&dir) && scope.allows(&dir) && dir.is_dir() {
+                dirs.push(dir);
+            }
+        }
+        let path = env::join_paths(&dirs).ok().and_then(|v| v.into_string().ok()).ok_or_else(|| HostError::new(HostErrorKind::Unsupported, "invalid agent path"))?;
+        Ok(Self { name, scope, cwd, dirs, sources, usable: places.usable, deadline: Instant::now() + Duration::from_secs(7), probes: 0, path })
+    }
+
+    pub fn missing(&self) -> HostError {
+        self.sources.missing(self.name)
+    }
+
+    pub fn trusts(&self, file: &Path) -> bool {
+        self.scope.allows(file)
+    }
+
+    #[cfg(windows)]
+    fn desktop(&self, file: &Path) -> bool {
+        !self.sources.gui.is_empty() && file.canonicalize().is_ok_and(|p| self.sources.gui.contains(&p))
+    }
+
+    pub fn candidate(&mut self, file: &Path, verify: bool, args: &mut Vec<String>) -> Result<String, HostError> {
         if !self.scope.allows(file) {
             return Err(incompatible());
         }
@@ -277,25 +376,27 @@ impl Search<'_> {
         } else {
             check(file, &self.dirs, self.cwd, 0)?
         };
-        if !self.scope.allows(&exe) {
+        if !self.scope.allows_target(file, &exe) {
             return Err(incompatible());
+        }
+        #[cfg(windows)]
+        if self.desktop(file) || self.desktop(&exe) {
+            return Err(self.missing());
         }
         #[cfg(windows)]
         if !console(&exe) {
             return Err(incompatible());
         }
         let executable = exe.into_os_string().into_string().map_err(|_| incompatible())?;
-        let provider = match self.name {
-            "claude" => Some(ProviderKind::Claude),
-            "codex" => Some(ProviderKind::Codex),
-            _ => None,
-        };
-        if let Some(provider) = provider {
-            self.probes += 1;
-            let probe = Launch { program: Program::Path(executable.clone()), args: vec!["--version".into()], cwd: self.scope.home.to_string_lossy().into_owned(), env: vec![("PATH".into(), Some(self.path.clone())), ("DISABLE_UPDATES".into(), Some("1".into()))] };
+        if verify {
+            let provider = match self.name {
+                "claude" => Some(ProviderKind::Claude),
+                "codex" => Some(ProviderKind::Codex),
+                _ => None,
+            };
+            self.probes += usize::from(provider.is_some());
             let timeout = self.deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(3));
-            let version = crate::process::isolated(&executable, &probe, 1024, timeout, &AtomicBool::new(false)).ok().and_then(|bytes| crate::requests::parse_version(provider, &bytes));
-            if version.is_none() {
+            if !(self.usable)(&Probe { provider, executable: &executable, path: &self.path, home: &self.scope.home, timeout }) {
                 return Err(incompatible());
             }
         }
@@ -304,60 +405,71 @@ impl Search<'_> {
         }
         Ok(executable)
     }
+
+    pub fn find(&mut self, args: &mut Vec<String>) -> Result<(String, PathBuf), HostError> {
+        let name = self.name;
+        let mut error = None;
+        let mut candidates = Vec::new();
+        for dir in &self.dirs {
+            #[cfg(windows)]
+            candidates.extend([dir.join(format!("{name}.exe")), dir.join(format!("{name}.cmd"))]);
+            #[cfg(unix)]
+            candidates.push(dir.join(name));
+        }
+        candidates.append(&mut self.sources.files);
+        for file in candidates {
+            if self.probes >= MAX_CHECKS || Instant::now() >= self.deadline {
+                break;
+            }
+            if !self.scope.safe_path(&file) || !file.is_file() {
+                continue;
+            }
+            #[cfg(windows)]
+            if self.desktop(&file) {
+                continue;
+            }
+            match self.candidate(&file, true, args) {
+                Ok(exe) => return Ok((exe, file)),
+                Err(e) if error.as_ref().is_none_or(|old: &HostError| old.kind == HostErrorKind::ForeignExecutable) => error = Some(e),
+                Err(_) => {}
+            }
+        }
+        #[cfg(unix)]
+        if error.is_none() && self.dirs.iter().any(|dir| ["exe", "cmd"].iter().any(|suffix| dir.join(format!("{name}.{suffix}")).is_file())) {
+            return Err(HostError::new(HostErrorKind::ForeignExecutable, "Windows executable in Linux"));
+        }
+        Err(error.unwrap_or_else(|| self.missing()))
+    }
 }
 
-pub(super) fn resolve(name: &str, cwd: &Path, path: &str, default_search: bool, envs: &mut Vec<(String, Option<String>)>, args: &mut Vec<String>) -> Result<String, HostError> {
-    let home = PathBuf::from(facts().home);
-    if !home.is_absolute() {
-        return Err(HostError::new(HostErrorKind::Unsupported, "invalid home folder"));
-    }
-    let scope = Scope { project: cwd.canonicalize()?, home: home.canonicalize()? };
+pub(super) fn explicit(name: &str, envs: &[(String, Option<String>)], environment: bool) -> Option<PathBuf> {
     let key = format!("SYNTRA_{}_PATH", name.to_ascii_uppercase().replace('-', "_"));
-    let explicit =
-        envs.iter().rev().find(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case(&key) } else { k == &key }).map_or_else(|| env::var_os(key).filter(|_| env::var_os("SYNTRA_ISOLATED_DISCOVERY").is_none()).map(PathBuf::from), |(_, v)| v.as_ref().map(PathBuf::from));
-    let mut sources = Sources::new(name, path, &home, cwd, default_search && explicit.is_none());
-    let mut dirs = Vec::new();
-    for dir in sources.dirs.drain(..).take(MAX_DIRS) {
-        if !dirs.contains(&dir) && scope.allows(&dir) && dir.is_dir() {
-            dirs.push(dir);
-        }
+    match envs.iter().rev().find(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case(&key) } else { k == &key }) {
+        Some((_, value)) => value.as_ref().map(PathBuf::from),
+        None => env::var_os(key).filter(|_| environment).map(PathBuf::from),
     }
-    let filtered = env::join_paths(&dirs).ok().and_then(|v| v.into_string().ok()).ok_or_else(|| HostError::new(HostErrorKind::Unsupported, "invalid agent path"))?;
-    envs.retain(|(k, _)| if cfg!(windows) { !k.eq_ignore_ascii_case("PATH") } else { k != "PATH" });
-    envs.push(("PATH".into(), Some(filtered.clone())));
-    let mut search = Search { name, scope, cwd, dirs, path: filtered, deadline: Instant::now() + Duration::from_secs(7), probes: 0 };
-    if let Some(file) = explicit {
-        return search.candidate(&file, args).map_err(|_| override_error());
-    }
-    let mut error = None;
-    let mut candidates = Vec::new();
-    for dir in &search.dirs {
+}
+
+#[cfg(test)]
+pub(super) fn places(home: &Path) -> Places {
+    Places {
+        home: home.to_owned(),
         #[cfg(windows)]
-        candidates.extend([dir.join(format!("{name}.exe")), dir.join(format!("{name}.cmd"))]);
-        #[cfg(unix)]
-        candidates.push(dir.join(name));
-    }
-    candidates.append(&mut sources.files);
-    for file in candidates {
-        if search.probes >= MAX_CHECKS || Instant::now() >= search.deadline {
-            break;
-        }
-        if !Scope::safe_path(&file) || !file.is_file() {
-            continue;
-        }
+        local: None,
         #[cfg(windows)]
-        if !sources.gui.is_empty() && file.canonicalize().is_ok_and(|p| sources.gui.contains(&p)) {
-            continue;
-        }
-        match search.candidate(&file, args) {
-            Ok(exe) => return Ok(exe),
-            Err(e) if error.as_ref().is_none_or(|old: &HostError| old.kind == HostErrorKind::ForeignExecutable) => error = Some(e),
-            Err(_) => {}
-        }
+        roaming: None,
+        system: false,
+        usable: |_| true,
     }
-    #[cfg(unix)]
-    if error.is_none() && search.dirs.iter().any(|dir| ["exe", "cmd"].iter().any(|suffix| dir.join(format!("{name}.{suffix}")).is_file())) {
-        return Err(HostError::new(HostErrorKind::ForeignExecutable, "Windows executable in Linux"));
-    }
-    Err(error.unwrap_or_else(|| sources.missing(name)))
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn program(subsystem: u8) -> Vec<u8> {
+    let mut image = vec![0; 64 + 94];
+    image[..2].copy_from_slice(b"MZ");
+    image[60] = 64;
+    image[64..68].copy_from_slice(b"PE\0\0");
+    image[64 + 24..64 + 26].copy_from_slice(&0x20bu16.to_le_bytes());
+    image[64 + 92] = subsystem;
+    image
 }

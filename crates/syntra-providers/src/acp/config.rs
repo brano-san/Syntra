@@ -184,6 +184,10 @@ impl AcpAdapter {
         match Catalog::parse(self.agent, v) {
             Ok(catalog) => {
                 self.config = catalog;
+                let mode = items(&v["configOptions"]).iter().find(|c| c["category"] == "mode" || c["id"] == "mode").map(|c| &c["currentValue"]).or_else(|| v["modes"].get("currentModeId"));
+                if let Some(mode) = mode.filter(|_| !self.probe) {
+                    self.emit(out, AgentEvent::AcpMode(mode.as_str().and_then(identifier).map(str::to_owned)));
+                }
                 self.refresh_models(out)
             }
             Err(detail) => self.disconnect(DisconnectReason::ProtocolError, detail, out),

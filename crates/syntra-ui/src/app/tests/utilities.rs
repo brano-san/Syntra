@@ -10,6 +10,28 @@ fn invoke(a: &mut App, command: &str) -> SessionId {
     id
 }
 
+fn only_the_copy_folder_is_looked_up(a: &mut App, command: &str) -> bool {
+    let effects = a.take_effects();
+    if command.starts_with("/worktree") {
+        return matches!(effects.as_slice(), [Effect::ReadGit { query: syntra_core::git::GitQuery::Copies, .. }]);
+    }
+    effects.is_empty()
+}
+
+#[test]
+fn daemon_start_and_restart_only_offer_terminal_commands() {
+    for op in ["start", "restart"] {
+        let mut app = scene(1);
+        app.take_effects();
+        invoke(&mut app, &format!("/daemon {op}"));
+        let popup = app.popup.as_ref().unwrap();
+        assert!(popup.entries.iter().any(|r| r.action == Action::CopyCommand(format!("codex app-server daemon {op}"))));
+        assert!(!popup.entries.iter().any(|r| matches!(r.action, Action::RunUtility(_))));
+        app.run_utility(popup.field);
+        assert!(app.take_effects().is_empty());
+    }
+}
+
 #[test]
 fn confirmation_is_bound_to_the_source_and_draft() {
     for command in ["/logout", "/worktree test", "/cloud run test", "/feedback message", "/daemon stop"] {
@@ -17,7 +39,7 @@ fn confirmation_is_bound_to_the_source_and_draft() {
         a.take_effects();
         let id = invoke(&mut a, command);
         let token = a.popup.as_ref().unwrap().field;
-        assert!(a.take_effects().is_empty());
+        assert!(only_the_copy_folder_is_looked_up(&mut a, command));
         a.chats.get_mut(&id).unwrap().editor.insert(" changed", false);
         a.run_utility(token);
         assert!(a.take_effects().is_empty());
@@ -96,7 +118,7 @@ fn utility_validation_explains_the_specific_argument_and_never_queues_it() {
         a.settings.language = language;
         a.take_effects();
         for (command, en, ru) in
-            [("/daemon bogus", "version, start", "version, start"), ("/worktree .bad", "128 bytes", "128 байт"), ("/cloud-environment", "environment ID", "ID среды"), ("/feedback", "local report", "локального отчёта"), ("/logout", "queued messages", "очередь")]
+            [("/daemon bogus", "/daemon stop", "/daemon stop"), ("/worktree .bad", "128 bytes", "128 байт"), ("/cloud-environment", "environment ID", "ID среды"), ("/feedback", "local report", "локального отчёта"), ("/logout", "queued messages", "очередь")]
         {
             a.popup = None;
             a.toast = None;
@@ -104,7 +126,7 @@ fn utility_validation_explains_the_specific_argument_and_never_queues_it() {
             a.run_utility(a.popup.as_ref().unwrap().field);
             let message = &a.toast.as_ref().unwrap().0;
             assert!(message.contains(if a.lang().0 { ru } else { en }), "{command}: {message}");
-            assert!(a.take_effects().is_empty());
+            assert!(only_the_copy_folder_is_looked_up(&mut a, command));
             assert_eq!(a.chats[&id].editor.draft.text, command);
         }
     }

@@ -18,6 +18,10 @@ impl RemoteResult {
     pub(in crate::app) fn waiting(&self, connection: Option<ConnectionId>) -> bool {
         self.success.is_none() && Some(self.op.connection) == connection
     }
+
+    pub(in crate::app) fn connected(&self, connection: Option<ConnectionId>) -> bool {
+        self.op.enabled && self.success == Some(true) && Some(self.op.connection) == connection
+    }
 }
 
 impl App {

@@ -32,7 +32,11 @@ fn unavailable_suggestions_hold_drafts_until_explicit_choice_or_real_discovery()
         assert_eq!(a.chats[&id].editor.draft.text, "held");
         let setup = |target, setup| Update::Setup { login: None, provider: kind, target, setup };
         a.update(setup(Target::wsl("guid", "Ubuntu", "dev"), discovery(kind)));
-        a.update(setup(Target::Local, model_setup("Other")));
+        let mut other = model_setup("Other");
+        if let ProviderSetup::Ready { models, .. } = &mut other {
+            models.remove(0);
+        }
+        a.update(setup(Target::Local, other));
         frame(&mut a, 1280.);
         assert!(a.chats[&id].meta.settings.awaiting_catalog);
         a.choose(id, Choice::Model(kind, Some("id2".into())));
@@ -92,7 +96,7 @@ fn stable_model_tabs_scroll_and_async_status() {
         let setup = match i % 3 {
             0 => ProviderSetup::Checking,
             1 => ProviderSetup::Failed { reason: "fixture".into() },
-            _ => ProviderSetup::Missing { searched: "test".into() },
+            _ => ProviderSetup::Missing { searched: "test".into(), tools: None },
         };
         a.setup.insert((ProviderKind::Codex, Target::Local, None), setup);
         key(&mut a, &mut cx, if i % 2 == 0 { Key::Right } else { Key::Left }, Mods::NONE);
@@ -164,6 +168,58 @@ fn refreshing_a_reordered_catalogue_keeps_the_highlight_on_the_same_model() {
     frame(&mut a, 1280.);
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
     assert_eq!(a.settings.defaults(provider).model, DefaultModel::Id("id0".into()));
+}
+
+#[test]
+fn workspace_controls_use_the_sidebar_working_section_name() {
+    let mut a = scene(1);
+    a.settings.language = Language::English;
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Workspace);
+    let items = &a.popup.as_ref().unwrap().entries;
+    let name = items.iter().find(|i| i.action == Action::Setting(Setting::Working)).unwrap();
+    assert_eq!(name.name, "Working");
+    let limit = items.iter().find(|i| i.action == Action::Setting(Setting::Menu(Select::WorkLimit))).unwrap();
+    assert!(limit.name.contains(&name.name));
+}
+
+#[test]
+fn provider_default_values_fit_the_combo_in_both_languages() {
+    for (language, expected) in [(Language::Russian, "Автоматически"), (Language::English, "Provider default")] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        a.show(Panel::Settings, Rect::default());
+        a.category(Page::Providers);
+        a.setting(Setting::Inspect(ProviderKind::Claude));
+        let mut g = frame(&mut a, 1280.);
+        let ui = &mut Ui { reading_width: 760., activity_detail: Default::default(), gfx: &mut g, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: a.lang().0, animate: false, next_frame: None };
+        let rows = &a.popup.as_ref().unwrap().entries;
+        for (field, label) in [(preferences::FieldKind::Model(ProviderKind::Claude), expected), (preferences::FieldKind::Effort(ProviderKind::Claude), a.lang().t(L::DefaultEffort))] {
+            let item = rows.iter().find(|i| i.action == Action::Setting(Setting::Menu(Select::Provider(field)))).unwrap();
+            assert_eq!(item.value.as_deref(), Some(label));
+            assert!(ui.measure(label, Style::Control) <= 220. - 37.);
+        }
+    }
+}
+
+#[test]
+fn permission_modes_explain_their_scope_before_selection() {
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        let id = a.current().unwrap();
+        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+            a.chats.get_mut(&id).unwrap().meta.provider = provider;
+            a.show(Panel::Select(id, Selector::Permission), Rect::default());
+            frame(&mut a, 340.);
+            for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::ReadOnly, PermissionMode::Full] {
+                if provider.supports_permission(mode) {
+                    let label = a.lang().permission(mode);
+                    assert!(a.surface.tree.nodes.iter().any(|n| n.name == label && n.show_help && n.help.as_deref() == Some(a.lang().permission_help(mode))), "{label}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -244,10 +300,10 @@ fn unavailable_suggested_model_remains_in_the_settings_menu() {
     let Action::Setting(Setting::Menu(field)) = item.action else { panic!() };
     a.setting(Setting::Menu(field));
     frame(&mut a, 1280.);
-    let options: Vec<_> = a.surface.tree.nodes.iter().filter(|n| n.role == Role::MenuItem).map(|n| (&n.name, n.selected)).collect();
+    let options: Vec<_> = a.surface.tree.nodes.iter().filter(|n| n.role == Role::MenuItem).map(|n| (&n.name, n.mark)).collect();
     assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Heading && n.name == "Выбор модели"));
     assert!(options.iter().any(|(s, _)| s.contains("Не удалось проверить")));
-    assert_eq!(options.iter().filter(|(s, checked)| s.contains("Opus 5.6") && *checked == Some(true)).count(), 1);
+    assert_eq!(options.iter().filter(|(s, checked)| s.contains("Opus 5.6") && *checked == Some(syntra_gfx::a11y::Mark::Choice(true))).count(), 1);
 }
 
 #[test]
@@ -423,13 +479,10 @@ fn missing_project_model_or_effort_holds_the_draft_until_a_user_selection() {
     }
 }
 
-#[test]
-fn provider_install_requires_explicit_selection_and_blocks_ordinary_exit() {
+fn begin_npm_download() -> (App, u64, syntra_core::maintenance::Ticket) {
     use syntra_core::maintenance::{Method, Report, Ticket};
-    use crate::effect::MaintenanceFailure;
     let mut a = scene(0);
     let provider = ProviderKind::Codex;
-    let mut cx = Window::default();
     a.take_effects();
     a.setting(Setting::CheckVersion(provider));
     a.setting(Setting::CheckVersion(provider));
@@ -444,8 +497,26 @@ fn provider_install_requires_explicit_selection_and_blocks_ordinary_exit() {
     assert!(a.take_effects().is_empty());
     a.setting(Setting::Pick(field, 0));
     let effects = a.take_effects();
-    let [Effect::Maintain { request, install: Some(syntra_core::maintenance::Operation::Update(confirmed)), .. }] = effects.as_slice() else { panic!("{effects:?}") };
+    let [Effect::DownloadNpm { request, ticket: confirmed, .. }] = effects.as_slice() else { panic!("{effects:?}") };
     assert_eq!(**confirmed, ticket);
+    assert!(!a.maintenance.installing());
+    (a, *request, ticket)
+}
+
+#[test]
+fn review_provider_install_requires_explicit_selection_and_blocks_only_during_install() {
+    use crate::effect::MaintenanceFailure;
+    let (mut a, download, ticket) = begin_npm_download();
+    let mut cx = Window::default();
+    a.update(Update::NpmDownloaded { request: download, prefix: "tools folder".into() });
+    a.drain();
+    let effects = a.take_effects();
+    let [Effect::SaveSettings(saved), Effect::Maintain { request, install: Some(syntra_core::maintenance::Operation::Update(confirmed)), .. }] = effects.as_slice() else { panic!("{effects:?}") };
+    assert_eq!(saved.npm_repairs[0].prefix, "tools folder");
+    assert_eq!(**confirmed, ticket);
+    assert_ne!(*request, download);
+    a.setting(Setting::CancelDownload(download));
+    assert!(a.take_effects().is_empty());
     a.update(Update::Maintenance { request: request + 1, result: Err(MaintenanceFailure::Interrupted) });
     a.drain();
     assert!(a.maintenance.installing() && a.update_busy());
@@ -454,8 +525,131 @@ fn provider_install_requires_explicit_selection_and_blocks_ordinary_exit() {
     a.update(Update::Maintenance { request: *request, result: Err(MaintenanceFailure::InUse) });
     a.drain();
     assert!(!a.maintenance.installing());
+    assert!(a.settings.npm_repairs.is_empty());
     a.event(Event::CloseRequested, &mut cx);
     assert!(a.closing);
+}
+
+#[test]
+fn review_npm_cancel_close_and_download_error_never_start_install() {
+    use syntra_core::maintenance::{Issue, Method, Report};
+    for mode in ["cancel", "close", "failed"] {
+        let (mut a, request, ticket) = begin_npm_download();
+        a.show(Panel::Settings, Rect::default());
+        a.category(preferences::Page::Providers);
+        a.setting(Setting::Inspect(ticket.provider));
+        frame(&mut a, 1280.);
+        assert!(a.popup.as_ref().unwrap().entries.iter().any(|r| r.action == Action::Setting(Setting::CancelDownload(request))));
+        if mode == "cancel" {
+            a.setting(Setting::CancelDownload(request));
+            assert!(a.take_effects().contains(&Effect::CancelNpmDownload(request)));
+        } else if mode == "close" {
+            a.shutdown();
+            assert!(a.closing);
+        } else {
+            let report = Report { executable: ticket.executable, installed: Some(ticket.installed), latest: Some(ticket.latest), method: Method::Npm, channel: None, issue: Some(Issue::NpmDownload), ticket: None };
+            a.update(Update::Maintenance { request, result: Ok(Box::new(report)) });
+            a.drain();
+        }
+        a.update(Update::NpmDownloaded { request, prefix: "tools folder".into() });
+        a.drain();
+        assert!(a.settings.npm_repairs.is_empty());
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Maintain { .. })));
+    }
+}
+
+#[test]
+fn choosing_another_executable_cancels_the_running_npm_download() {
+    let (mut a, request, ticket) = begin_npm_download();
+    a.show(Panel::Settings, Rect::default());
+    a.category(preferences::Page::Providers);
+    a.setting(Setting::Inspect(ticket.provider));
+    a.take_effects();
+    let path = std::env::temp_dir().join("codex.exe");
+    a.provider_path(ticket.provider, Target::Local, Some(&path));
+    let effects = a.take_effects();
+    assert!(effects.contains(&Effect::CancelNpmDownload(request)));
+    assert!(effects.iter().any(|e| matches!(e, Effect::RecheckProvider { provider, target: Target::Local } if *provider == ticket.provider)));
+    a.update(Update::NpmDownloaded { request, prefix: "tools folder".into() });
+    a.drain();
+    assert!(a.settings.npm_repairs.is_empty());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Maintain { install: Some(syntra_core::maintenance::Operation::Update(_)), .. })));
+}
+
+#[test]
+fn saved_npm_repair_replaces_the_plain_npm_installer() {
+    use syntra_core::maintenance::{Installer, Inventory, NpmRepair, Operation};
+    let mut a = scene(0);
+    let provider = ProviderKind::Codex;
+    a.settings.npm_repairs.push(NpmRepair { provider, target: Target::Local, prefix: "tools folder".into(), version: "2.0.0".into() });
+    a.setup.insert((provider, Target::Local, None), ProviderSetup::Missing { searched: "PATH".into(), tools: None });
+    a.show(Panel::Settings, Rect::default());
+    a.category(preferences::Page::Providers);
+    a.setting(Setting::Inspect(provider));
+    let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, install: Some(Operation::Inspect), .. } = e { Some(request) } else { None }).unwrap();
+    a.update(Update::Inventory { request, inventory: Inventory { commands: vec![(Installer::Npm, "npm install".into())], ..Default::default() } });
+    a.drain();
+    let repair = Action::CopyCommand("npm install -g @openai/codex@2.0.0 --prefix 'tools folder'".into());
+    for expanded in [false, true] {
+        if expanded {
+            a.setting(Setting::ExpandInstall);
+        }
+        frame(&mut a, 1280.);
+        let rows = &a.popup.as_ref().unwrap().entries;
+        assert_eq!(rows.iter().filter(|r| r.action == repair).count(), 1);
+        assert!(!rows.iter().any(|r| matches!(r.action, Action::Setting(Setting::ConfirmInstall | Setting::SelectInstaller(Some(_))))));
+    }
+    a.setting(Setting::ConfirmInstall);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Maintain { .. })));
+    assert!(!a.maintenance.installing());
+}
+
+#[test]
+fn review_npm_repair_survives_missing_check_and_restart_until_cli_works() {
+    use syntra_core::maintenance::{Issue, Method, Report};
+    for language in [Language::English, Language::Russian] {
+        let mut a = scene(0);
+        a.settings.language = language;
+        let provider = ProviderKind::Codex;
+        a.take_effects();
+        a.setting(Setting::CheckVersion(provider));
+        let effects = a.take_effects();
+        let [Effect::Maintain { request, .. }] = effects.as_slice() else { panic!() };
+        let report = Report { executable: "cli".into(), installed: None, latest: Some("2.0.0".into()), method: Method::Npm, channel: None, issue: Some(Issue::NpmTimeout { prefix: "tools folder".into() }), ticket: None };
+        a.update(Update::Maintenance { request: *request, result: Ok(Box::new(report)) });
+        a.drain();
+        a.show(Panel::Settings, Rect::default());
+        a.category(preferences::Page::Providers);
+        a.setting(Setting::Inspect(provider));
+        frame(&mut a, 1280.);
+        let rows = &a.popup.as_ref().unwrap().entries;
+        assert!(rows.iter().any(|r| r.detail.contains(if a.lang().0 { "Время установки npm истекло" } else { "npm timed out" })));
+        let command = "npm install -g @openai/codex@2.0.0 --prefix 'tools folder'";
+        assert!(rows.iter().any(|row| row.action == Action::CopyCommand(command.into())));
+        assert!(!a.maintenance.installing());
+        let installs: Vec<_> = a.take_effects().into_iter().filter_map(|e| if let Effect::Maintain { request, install, .. } = e { Some((request, install)) } else { None }).collect();
+        let [(request, Some(syntra_core::maintenance::Operation::Inspect))] = installs.as_slice() else { panic!("{installs:?}") };
+        a.update(Update::Inventory { request: *request, inventory: Default::default() });
+        a.drain();
+        a.setting(Setting::CheckVersion(provider));
+        let effects = a.take_effects();
+        let [Effect::Maintain { request, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        a.update(Update::Maintenance { request: *request, result: Err(crate::effect::MaintenanceFailure::Missing) });
+        a.drain();
+        frame(&mut a, 1280.);
+        assert!(a.popup.as_ref().unwrap().entries.iter().any(|row| row.action == Action::CopyCommand(command.into())));
+        let mut restarted = scene(0);
+        restarted.settings = serde_json::from_slice(&serde_json::to_vec(&a.settings).unwrap()).unwrap();
+        restarted.show(Panel::Settings, Rect::default());
+        restarted.category(preferences::Page::Providers);
+        restarted.setting(Setting::Inspect(provider));
+        frame(&mut restarted, 1280.);
+        assert!(restarted.popup.as_ref().unwrap().entries.iter().any(|row| row.action == Action::CopyCommand(command.into())));
+        restarted.update(Update::Setup { login: None, provider, target: Target::Local, setup: model_setup("GPT") });
+        restarted.drain();
+        frame(&mut restarted, 1280.);
+        assert!(!restarted.popup.as_ref().unwrap().entries.iter().any(|row| row.action == Action::CopyCommand(command.into())));
+    }
 }
 
 #[test]
@@ -475,6 +669,81 @@ fn acp_opt_in_keeps_stored_effort_and_uses_conservative_access() {
         assert!(!restored.quota_providers().any(|q| q == p));
         assert_eq!(restored.for_new_chat(p, &[]).effort.as_deref(), Some("medium"));
         assert_eq!(p.switched_access(PermissionMode::Full, true), PermissionMode::Ask);
+    }
+}
+
+#[test]
+fn followup_acp_popup_separates_tool_details() {
+    let mut a = scene(3);
+    let chat = a.chats.values_mut().find(|c| !c.status.approvals.is_empty()).unwrap();
+    chat.meta.provider = ProviderKind::Acp(syntra_core::event::AcpAgent::Qwen);
+    let id = chat.meta.id;
+    let request = &mut chat.status.approvals[0].request;
+    let approval = request.id;
+    request.subject = ApprovalSubject::Tool { name: "Delete".into(), input: "{\"recursive\":true}\na.txt\nb.txt\nRemove files".into() };
+    a.show(Panel::Approval(id, approval), Rect::default());
+    frame(&mut a, 850.);
+    let entries = &a.popup.as_ref().unwrap().entries;
+    for (i, s) in ["Delete", "{\"recursive\":true}", "a.txt", "b.txt", "Remove files"].into_iter().enumerate() {
+        assert_eq!(entries[i].name, s);
+        assert!(matches!(entries[i].action, Action::Reveal(..) | Action::Disabled));
+    }
+    let subject = &mut a.chats.get_mut(&id).unwrap().status.approvals[0].request.subject;
+    *subject = ApprovalSubject::Tool { name: "Delete".into(), input: (0..40).map(|i| format!("f{i}.txt")).collect::<Vec<_>>().join("\n") };
+    a.show(Panel::Approval(id, approval), Rect::default());
+    frame(&mut a, 850.);
+    let entries = &a.popup.as_ref().unwrap().entries;
+    assert!(entries.iter().any(|entry| entry.name == if a.lang().0 { "Открыть запрос полностью" } else { "Open the full request" } && matches!(entry.action, Action::Reveal(..))));
+    assert!(!entries.iter().any(|entry| matches!(entry.action, Action::Answer(..))));
+}
+
+#[test]
+fn review_acp_popup_separates_command_details() {
+    let mut a = scene(3);
+    let chat = a.chats.values_mut().find(|c| !c.status.approvals.is_empty()).unwrap();
+    chat.meta.provider = ProviderKind::Acp(syntra_core::event::AcpAgent::Qwen);
+    let id = chat.meta.id;
+    let request = &mut chat.status.approvals[0].request;
+    let approval = request.id;
+    request.subject = ApprovalSubject::Command { command: "make clean".into(), cwd: Some("/srv/other".into()), kind: CommandRequest::Run, extra: vec!["is_background: true".into(), "args: [\"clean\"]".into()] };
+    a.show(Panel::Approval(id, approval), Rect::default());
+    frame(&mut a, 850.);
+    let entries = &a.popup.as_ref().unwrap().entries;
+    for (i, s) in ["make clean", "/srv/other", "is_background: true", "args: [\"clean\"]"].into_iter().enumerate() {
+        assert_eq!(entries[i].name, s);
+        assert!(matches!(entries[i].action, Action::Reveal(..) | Action::Disabled));
+    }
+}
+
+#[test]
+fn acp_permissions_explain_cli_policy_before_and_during_turns() {
+    let agent = syntra_core::event::AcpAgent::Qwen;
+    for (language, label, warning) in [(Language::Russian, "По правилам CLI", "CLI может действовать без запроса"), (Language::English, "CLI policy", "The CLI may act without asking")] {
+        for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Acp(agent)] {
+            for (scene_id, width) in [(0, 360.), (1, 960.)] {
+                let mut a = scene(scene_id);
+                a.settings.language = language;
+                a.settings.sidebar_open = false;
+                a.settings.acp.insert(agent);
+                let id = a.current().unwrap();
+                let chat = a.chats.get_mut(&id).unwrap();
+                chat.meta.provider = provider;
+                chat.status.acp_mode = provider.is_acp().then(|| "build".to_owned());
+                frame(&mut a, width);
+                let panel = Panel::Select(id, Selector::Permission);
+                let anchor = button(&a, &Action::Open(panel.clone()));
+                a.show(panel, anchor);
+                frame(&mut a, width);
+                let entries = &a.popup.as_ref().unwrap().entries;
+                let expected = if provider.is_acp() { label } else { a.lang().permission(PermissionMode::Ask) };
+                assert!(entries.iter().any(|e| e.name == expected && e.checked == Some(true)));
+                assert_eq!(entries.iter().any(|e| e.name == warning), provider.is_acp());
+                assert_eq!(entries.iter().any(|e| e.name.contains("build")), provider.is_acp());
+                if provider.is_acp() {
+                    assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains(warning)));
+                }
+            }
+        }
     }
 }
 
@@ -501,7 +770,7 @@ fn fresh_install_is_bound_to_the_selected_target_and_requires_confirmation() {
     let target = Target::wsl("guid", "Ubuntu", "dev");
     a.show(Panel::Settings, Rect::default());
     a.category(Page::Providers);
-    a.setup.insert((provider, target.clone(), None), ProviderSetup::Foreign { found: "Windows".into() });
+    a.setup.insert((provider, target.clone(), None), ProviderSetup::Foreign { found: "Windows".into(), tools: None });
     a.setting(Setting::InspectHost(provider, 1));
     let jobs = a.take_effects();
     let request = jobs.iter().find_map(|e| if let Effect::Maintain { request, install: Some(Operation::Inspect), .. } = e { Some(*request) } else { None }).unwrap();
@@ -545,7 +814,7 @@ fn installer_does_not_invent_steps_before_launch_or_after_failure() {
     let target = Target::wsl("guid", "Ubuntu", "dev");
     a.show(Panel::Settings, Rect::default());
     a.category(Page::Providers);
-    a.setup.insert((provider, target.clone(), None), ProviderSetup::Missing { searched: "CLI".into() });
+    a.setup.insert((provider, target.clone(), None), ProviderSetup::Missing { searched: "CLI".into(), tools: None });
     a.setting(Setting::InspectHost(provider, 1));
     let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, install: Some(Operation::Inspect), .. } = e { Some(request) } else { None }).unwrap();
     a.update(Update::Inventory { request, inventory: Inventory { commands: vec![(Installer::Official, "install".into())], ..Default::default() } });
@@ -578,7 +847,7 @@ fn installer_waits_for_same_environment_protocol_and_authentication() {
         let mut a = scene(0);
         a.show(Panel::Settings, Rect::default());
         a.category(Page::Providers);
-        a.setup.insert((provider, target.clone(), None), ProviderSetup::Missing { searched: "CLI".into() });
+        a.setup.insert((provider, target.clone(), None), ProviderSetup::Missing { searched: "CLI".into(), tools: None });
         a.setting(Setting::InspectHost(provider, 1));
         let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, install: Some(Operation::Inspect), .. } = e { Some(request) } else { None }).unwrap();
         a.update(Update::Inventory { request, inventory: Inventory { commands: vec![(Installer::Official, "install".into())], ..Default::default() } });
@@ -636,4 +905,32 @@ fn ready_shortcut_opens_settings_for_the_chat_environment() {
     let p = a.popup.unwrap();
     assert_eq!(p.kind, Panel::Settings);
     assert!(p.entries.iter().any(|i| i.action == Action::Setting(Setting::Provider(provider)) && i.detail.contains("Ubuntu")));
+}
+
+#[test]
+fn the_official_site_opens_in_the_background_and_a_return_checks_the_cli() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let provider = ProviderKind::Claude;
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Providers);
+    a.setup.insert((provider, Target::Local, None), ProviderSetup::Missing { searched: "CLI".into(), tools: None });
+    a.setting(Setting::InspectHost(provider, 0));
+    let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, .. } = e { Some(request) } else { None }).unwrap();
+    a.update(Update::Inventory { request, inventory: Default::default() });
+    a.drain();
+    a.setting(Setting::ExpandInstall);
+    a.setting(Setting::SelectInstaller(None));
+    a.take_effects();
+    let mut visit = |a: &mut App| {
+        a.run(Action::ConfigureProvider(provider, true), Rect::default(), &mut cx);
+        a.take_effects().into_iter().filter(|e| matches!(e, Effect::OpenUrl { url } if url == "https://claude.com/download")).count()
+    };
+    assert_eq!([visit(&mut a), visit(&mut a)], [1, 0]);
+    a.update(Update::Failure { session: None, message: "The browser did not open.".into() });
+    a.drain();
+    assert_eq!([visit(&mut a), visit(&mut a)], [1, 0]);
+    a.event(Event::Focus(false), &mut Window::default());
+    a.event(Event::Focus(true), &mut Window::default());
+    assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::RecheckProvider { target: Target::Local, provider: ProviderKind::Claude })).count(), 1);
 }

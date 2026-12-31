@@ -3,9 +3,6 @@ use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options:
 use zune_jpeg::{JpegDecoder, JpegScale};
 
 pub(super) fn decode(bytes: &[u8], side: u32) -> Result<DecodedImage> {
-    if !bytes.ends_with(&[0xff, 0xd9]) {
-        return Err(Error::InvalidData);
-    }
     let options = DecoderOptions::default().set_strict_mode(true).set_use_unsafe(false).set_max_width(65535).set_max_height(65535).jpeg_set_max_scans(100);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     decoder.decode_headers().map_err(invalid)?;
@@ -58,7 +55,7 @@ fn check_scans(mut bytes: &[u8], components: &[u8]) -> Result<()> {
             continue;
         }
         if marker == 0xd9 {
-            return if rest.is_empty() && bands[..components.len()].iter().all(|&b| b == u64::MAX) { Ok(()) } else { Err(Error::InvalidData) };
+            return if bands[..components.len()].iter().all(|&b| b == u64::MAX) { Ok(()) } else { Err(Error::InvalidData) };
         }
         let len = u16::from_be_bytes(rest.first_chunk().copied().ok_or(Error::InvalidData)?) as usize;
         let data = rest.get(2..len).ok_or(Error::InvalidData)?;

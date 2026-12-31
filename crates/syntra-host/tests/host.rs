@@ -433,6 +433,148 @@ fn atomic_files_cancellation_and_unicode() {
     shutdown(&host, &rx);
 }
 
+#[cfg(windows)]
+#[test]
+fn followup_probe_finds_a_moved_cli_in_the_same_host() {
+    let temp = Temp::new("probe");
+    let first = temp.0.join("first");
+    let second = temp.0.join("second");
+    for dir in [&first, &second] {
+        fs::create_dir(dir).unwrap();
+        fs::copy(child_path(), dir.join("codex.exe")).unwrap();
+    }
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_syntra-hostd")).arg("serve").env("PATH", std::env::join_paths([&first, &second]).unwrap()).env("USERPROFILE", &temp.0).env_remove("SYNTRA_PATH_ONLY").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut writer = helper.stdin.take().unwrap();
+    let mut reader = helper.stdout.take().unwrap();
+    frame::handshake_client(&mut reader, &mut writer).unwrap();
+    let mut recv = || frame::read_frame::<FromHost>(&mut reader, &mut Vec::new()).unwrap();
+    let mut send = |msg: ToHost| frame::write_frame(&mut writer, &msg, &mut Vec::new()).unwrap();
+    assert!(matches!(recv(), FromHost::Welcome { .. }));
+    let launch = Launch { program: Program::Named("codex.exe".into()), cwd: temp.0.to_str().unwrap().into(), args: vec!["--version".into()], env: vec![] };
+    send(ToHost::Request { id: RequestId(1), request: Request::Resolve { launch: launch.clone() } });
+    assert!(matches!(recv(), FromHost::Reply { result: Ok(Reply::Resolved { executable, .. }), .. } if std::path::Path::new(&executable) == first.join("codex.exe")));
+    fs::remove_file(first.join("codex.exe")).unwrap();
+    send(ToHost::Probe { process: ProcessId(2), launch });
+    assert!(matches!(recv(), FromHost::Spawned { executable, .. } if std::path::Path::new(&executable) == second.join("codex.exe")));
+    while !matches!(recv(), FromHost::Exited { .. }) {}
+    send(ToHost::Goodbye { grace_ms: 100 });
+    assert!(matches!(recv(), FromHost::Drained { .. }));
+    assert!(helper.wait().unwrap().success());
+}
+
+#[test]
+fn providers_ignore_project_paths_and_empty_search_entries() {
+    let temp = Temp::new("trusted");
+    let project = temp.0.join("repo");
+    let modules = project.join("node_modules/.bin");
+    let tools = temp.0.join("tools");
+    fs::create_dir_all(&modules).unwrap();
+    fs::create_dir(&tools).unwrap();
+    let path = std::env::join_paths([std::path::Path::new(""), std::path::Path::new("./node_modules/.bin"), &project, &modules, &tools]).unwrap().into_string().unwrap();
+    let (host, rx) = start(true);
+    for program in ["claude", "codex", "qwen"] {
+        let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+        for dir in [&project, &modules, &tools] {
+            fs::copy(child_path(), dir.join(&name)).unwrap();
+        }
+        let mut plan = launch(&["arg", "safe"]);
+        plan.cwd = project.to_str().unwrap().into();
+        plan.program = Program::Named(program.into());
+        plan.env.push(("PATH".into(), Some(path.clone())));
+        let Reply::Resolved { executable, .. } = reply(&rx, host.request(Request::Resolve { launch: plan })).unwrap() else { panic!() };
+        assert_eq!(PathBuf::from(executable).canonicalize().unwrap(), tools.join(name).canonicalize().unwrap());
+    }
+    shutdown(&host, &rx);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_host_starts_from_the_running_image_after_replacement() {
+    let temp = Temp::new("unlinked");
+    let image = temp.0.join("app");
+    fs::copy(child_path(), &image).unwrap();
+    let mut child = Command::new(&image).arg("local-after-replacement").env_remove("SYNTRA_HOST").stdin(Stdio::piped()).spawn().unwrap();
+    fs::remove_file(image).unwrap();
+    child.stdin.take().unwrap().write_all(b"x").unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(windows)]
+#[test]
+fn missing_cli_reports_only_tools_on_the_filtered_path_without_running_them() {
+    let temp = Temp::new("install-tools");
+    let mut plan = launch(&[]);
+    plan.program = Program::Named("claude".into());
+    plan.env.push(("Path".into(), Some(temp.0.to_str().unwrap().into())));
+    let (host, rx) = start(true);
+    let winget = std::env::var_os("LOCALAPPDATA").is_some_and(|local| PathBuf::from(local).join("Microsoft/WindowsApps/winget.exe").is_file());
+    for (name, npm) in [("npm.cmd", false), ("node.exe", true), ("winget.exe", true)] {
+        fs::write(temp.0.join(name), []).unwrap();
+        host.spawn(plan.clone());
+        let HostEvent::SpawnFailed { error, .. } = rx.recv_timeout(WAIT).unwrap() else { panic!() };
+        assert_eq!(error.kind, HostErrorKind::CliMissing(syntra_core::maintenance::InstallTools { npm, winget }));
+    }
+    shutdown(&host, &rx);
+}
+
+#[cfg(windows)]
+#[test]
+fn winget_is_detected_previewed_and_run_only_from_windows_apps() {
+    use syntra_core::event::ProviderKind::Codex;
+    use syntra_core::maintenance::{InstallError, InstallTools, Installer};
+    let temp = Temp::new("winget");
+    let decoy = temp.0.join("earlier");
+    let apps = temp.0.join("Microsoft/WindowsApps");
+    for dir in [&decoy, &apps] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(decoy.join("winget.exe"), []).unwrap();
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_syntra-hostd"))
+        .arg("serve")
+        .envs([("PATH", &decoy), ("USERPROFILE", &temp.0), ("LOCALAPPDATA", &temp.0), ("APPDATA", &temp.0)])
+        .env("SYNTRA_ISOLATED_DISCOVERY", "1")
+        .env_remove("SYNTRA_PATH_ONLY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut writer = helper.stdin.take().unwrap();
+    let mut reader = helper.stdout.take().unwrap();
+    frame::handshake_client(&mut reader, &mut writer).unwrap();
+    let mut recv = || frame::read_frame::<FromHost>(&mut reader, &mut Vec::new()).unwrap();
+    let mut send = |msg: ToHost| frame::write_frame(&mut writer, &msg, &mut Vec::new()).unwrap();
+    assert!(matches!(recv(), FromHost::Welcome { .. }));
+    let plan = Launch { program: Program::Named("codex".into()), cwd: temp.0.to_str().unwrap().into(), args: vec![], env: vec![] };
+    let mut inspect = |id| {
+        send(ToHost::Spawn { process: ProcessId(id), launch: plan.clone() });
+        let FromHost::SpawnFailed { error, .. } = recv() else { panic!() };
+        let HostErrorKind::CliMissing(InstallTools { winget, .. }) = error.kind else { panic!("{error:?}") };
+        send(ToHost::Request { id: RequestId(id.into()), request: Request::InspectInstall(Codex) });
+        let FromHost::Reply { result: Ok(Reply::Inventory(inventory)), .. } = recv() else { panic!() };
+        (winget, inventory.commands.into_iter().find(|(installer, _)| *installer == Installer::WinGet).map(|(_, preview)| preview))
+    };
+    assert_eq!(inspect(1), (false, None));
+    let trusted = apps.join("winget.exe");
+    fs::copy(child_path(), &trusted).unwrap();
+    let (detected, preview) = inspect(2);
+    let preview = preview.unwrap();
+    assert!(detected);
+    let path = preview.strip_prefix("& '").and_then(|text| text.split('\'').next()).unwrap();
+    assert_eq!(std::path::Path::new(path), trusted);
+    send(ToHost::Request { id: RequestId(3), request: Request::ReviewedInstall { provider: Codex, installer: Installer::WinGet, preview } });
+    let result = loop {
+        match recv() {
+            FromHost::Reply { result: Ok(Reply::InstallProgress(_)), .. } => {}
+            FromHost::Reply { result, .. } => break result.unwrap(),
+            _ => panic!("unexpected frame"),
+        }
+    };
+    assert!(matches!(result, Reply::InstallFailed(InstallError::Failed { code: Some(1), .. })), "{result:?}");
+    send(ToHost::Goodbye { grace_ms: 100 });
+    assert!(matches!(recv(), FromHost::Drained { .. }));
+    assert!(helper.wait().unwrap().success());
+}
+
 #[test]
 fn resolve_and_spawn_agree_without_shell_quoting() {
     let temp = Temp::new("resolve");
@@ -827,4 +969,44 @@ fn qwen_npm_uses_node_and_never_executes_the_command_script() {
     assert!(matches!(next(&rx),HostEvent::Line{bytes,..} if bytes==br#"["--acp"]"#));
     assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), .. }));
     shutdown(&host, &rx);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unconfirmed_exit_is_reported_once_before_or_after_goodbye() {
+    for goodbye_first in [false, true] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_syntra-hostd")).arg("serve").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut writer = child.stdin.take().unwrap();
+        let mut reader = child.stdout.take().unwrap();
+        frame::handshake_client(&mut reader, &mut writer).unwrap();
+        let mut recv = || frame::read_frame::<FromHost>(&mut reader, &mut Vec::new()).unwrap();
+        let mut send = |msg| frame::write_frame(&mut writer, &msg, &mut Vec::new()).unwrap();
+        assert!(matches!(recv(), FromHost::Welcome { .. }));
+        send(ToHost::Spawn { process: ProcessId(1), launch: launch(&["echo"]) });
+        let FromHost::Spawned { os_pid, .. } = recv() else { panic!("not spawned") };
+        let stat = fs::read_to_string(format!("/proc/{os_pid}/stat")).unwrap();
+        let owner = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(1).unwrap();
+        let signal = |name: &str| assert!(Command::new("kill").args([name, owner]).status().unwrap().success());
+        signal("-STOP");
+        if goodbye_first {
+            send(ToHost::Goodbye { grace_ms: 2000 });
+            while !matches!(recv(), FromHost::StdinClosed { .. }) {}
+        }
+        signal("-KILL");
+        loop {
+            match recv() {
+                FromHost::Exited { cleanup, .. } => {
+                    assert_eq!(cleanup, Cleanup::Unknown);
+                    break;
+                }
+                FromHost::Drained { .. } => panic!("exit not reported"),
+                _ => {}
+            }
+        }
+        if !goodbye_first {
+            send(ToHost::Goodbye { grace_ms: 100 });
+        }
+        assert_eq!(recv(), FromHost::Drained { cleanup: Cleanup::Complete });
+        assert!(child.wait().unwrap().success());
+    }
 }

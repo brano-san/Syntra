@@ -1,5 +1,5 @@
 use super::*;
-use syntra_core::update::{Failure, Phase, Request as UpdateRequest, Status};
+use syntra_core::update::{Failure, Obstacle, Phase, Request as UpdateRequest, Status};
 
 impl Chat {
     fn running(&self) -> bool {
@@ -18,7 +18,8 @@ impl Chat {
             || self.attaching > 0
             || self.saving_settings > 0
             || !self.waiting.is_empty()
-            || (self.status.link == Link::Ready && (self.command_result.as_ref().is_some_and(|r| r.waiting(self.status.connection)) || self.remote_command.as_ref().is_some_and(|r| r.waiting(self.status.connection))))
+            || (self.status.link == Link::Ready && (self.command_result.as_ref().is_some_and(|r| r.waiting(self.status.connection)) || self.remote_command.as_ref().is_some_and(|r| r.waiting(self.status.connection) || r.connected(self.status.connection))))
+            || self.status.connection.is_some() && self.status.wakeup_ms.is_some()
     }
     fn unsaved(&self) -> bool {
         let draft = &self.editor.draft;
@@ -45,7 +46,7 @@ impl App {
     }
 
     pub(in crate::app) fn update_available(&self) -> bool {
-        matches!(self.updates.phase, Phase::Available | Phase::Ready | Phase::RolledBack | Phase::Deferred | Phase::Scheduled | Phase::Retry(..) | Phase::Failed(Failure::Save))
+        matches!(self.updates.phase, Phase::Available | Phase::Ready | Phase::RolledBack | Phase::Deferred | Phase::Scheduled | Phase::Retry(..)) || self.updates.save_failed()
     }
 
     pub fn auto_updates(&self) -> bool {
@@ -94,6 +95,9 @@ impl App {
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
         let request = |r| A::Setting(Setting::Update(r));
         let status = &self.updates;
+        if matches!(status.obstacle, Some(Obstacle::Replaced(_))) {
+            return Item::new(say("Check for updates", "Проверить обновления"), A::Disabled);
+        }
         match status.phase {
             Phase::Checking => Item::new(say("Checking…", "Проверка…"), A::Disabled),
             Phase::Downloading { .. } => Item::new(say("Downloading…", "Загрузка…"), A::Disabled),
@@ -109,7 +113,7 @@ impl App {
                 };
                 Item::new(name, request(UpdateRequest::Download))
             }
-            Phase::Ready | Phase::RolledBack | Phase::Deferred | Phase::Failed(Failure::Save) if !status.managed => {
+            Phase::Ready | Phase::RolledBack | Phase::Deferred | Phase::Failed(Failure::Save) if !status.managed && (status.phase != Phase::Failed(Failure::Save) || status.save_failed()) => {
                 if self.update_busy() {
                     Item::new(say("Update when safe", "Обновить после завершения задач"), request(UpdateRequest::WhenSafe))
                 } else {
@@ -145,7 +149,7 @@ impl App {
     }
 
     fn restart_effects(&mut self) {
-        if self.updates.phase == Phase::Failed(Failure::Save) {
+        if self.updates.save_failed() {
             for c in self.chats.values_mut().filter(|c| c.persisted && c.editor.draft.revision > 0 && c.pending.is_none()) {
                 c.editor.due = Some(Instant::now());
             }
@@ -292,7 +296,16 @@ impl App {
         let request = |r| A::Setting(Setting::Update(r));
         let status = &self.updates;
         let mut rows = vec![Item::new(say("Updates", "Обновления"), A::Disabled).decor(Decor::Heading)];
-        if status.managed {
+        if let Some(obstacle @ (Obstacle::Permissions(path) | Obstacle::SpecialBits(path) | Obstacle::Owner(path))) = &status.obstacle {
+            let title = say("Automatic updates are off", "Автоматические обновления отключены");
+            let reason = match obstacle {
+                Obstacle::Permissions(_) => say("Other users can change Syntra files. Run this command, then reopen Syntra:", "Файлы Syntra могут изменить другие пользователи. Выполните команду и перезапустите Syntra:"),
+                Obstacle::SpecialBits(_) => say("The setuid or setgid bit is set on Syntra files. Run this command, then reopen Syntra:", "У файлов Syntra установлен бит setuid или setgid. Выполните команду и перезапустите Syntra:"),
+                _ => say("Another user owns these files. Reinstall Syntra from your account:", "Файлы принадлежат другому пользователю. Переустановите Syntra из своей учётной записи:"),
+            };
+            let detail = if matches!(obstacle, Obstacle::Owner(_)) { path.clone() } else { format!("chmod go-w,ug-s '{}'", path.replace('\'', "'\\''")) };
+            rows.push(Item::new(title, A::Disabled).help(format!("{reason} {detail}")).decor(Decor::Footnote));
+        } else if status.managed {
             rows.push(Item::new(say("Managed installation", "Установка через пакетный менеджер"), A::Disabled).help(say("Use your package manager to update Syntra.", "Обновляйте Syntra через пакетный менеджер.")));
         } else {
             let on = self.auto_updates();
@@ -302,11 +315,19 @@ impl App {
             toggle.checked = Some(on);
             rows.push(toggle);
         }
+        if let Some(Obstacle::Replaced(path)) = &status.obstacle {
+            let mut help = format!("{} {path}", say("Syntra was replaced by hand during an update. Finishing keeps this build and removes update leftovers:", "Во время обновления Syntra заменили вручную. Завершение сохранит эту сборку и удалит остатки обновления:"));
+            if let Phase::Failed(err) = status.phase {
+                help = format!("{}. {} {help}", failure(err, l).trim_end_matches('.'), recovery(err, l));
+            }
+            rows.push(Item::new(say("Previous update is unfinished", "Прошлое обновление не завершено"), request(UpdateRequest::Settle)).value(say("Finish update", "Завершить")).help(help).decor(Decor::Footnote));
+            return rows;
+        }
         let last = status.checked.map_or_else(
             || say("Never checked", "Проверок ещё не было").to_owned(),
             |t| {
                 let ms = i64::try_from(t.saturating_mul(1000)).unwrap_or(i64::MAX);
-                let date = crate::transcript::stamp(ms, self.utc_offset_ms, l.0).1;
+                let date = crate::transcript::stamp(ms, self.zone.offset(ms), l.0).1;
                 format!("{} · {date}", say("Last checked", "Последняя проверка"))
             },
         );
@@ -336,7 +357,7 @@ impl App {
         if let Phase::Downloading { received, total } = status.phase {
             rows.push(Item::new(say("Download progress", "Ход загрузки"), request(UpdateRequest::Cancel)).help(progress(received, total, l)).value(say("Cancel", "Отменить")));
         }
-        if matches!(status.phase, Phase::Ready | Phase::RolledBack | Phase::Scheduled | Phase::Deferred | Phase::Failed(Failure::Save)) {
+        if matches!(status.phase, Phase::Ready | Phase::RolledBack | Phase::Scheduled | Phase::Deferred) || status.save_failed() {
             if let Some(reason) = self.restart_blocker() {
                 rows.push(Item::new(reason, A::Disabled));
                 self.blocker_rows(&mut rows);
@@ -397,6 +418,8 @@ pub(in crate::app) fn recovery(error: Failure, l: Lang) -> &'static str {
         Failure::Busy => ("Finish work in the other window, then retry.", "Завершите работу в другом окне и повторите попытку."),
         Failure::Restart => ("Save your work, reopen Syntra and check for updates.", "Сохраните работу, откройте Syntra заново и проверьте обновления."),
         Failure::Save => ("Keep Syntra open. Check disk space and write permissions, then retry.", "Оставьте Syntra открытой. Проверьте место на диске и права на запись, затем повторите попытку."),
+        Failure::Output => ("The update was not installed. Check the latest messages, then check for updates again.", "Обновление не установлено. Проверьте последние сообщения и повторите проверку обновлений."),
+        Failure::Processes => ("The update was not installed. Close leftover agent processes, then check for updates again.", "Обновление не установлено. Завершите оставшиеся процессы агентов и проверьте обновления снова."),
     };
     if l.0 {
         ru
@@ -416,6 +439,8 @@ pub(in crate::app) fn failure(error: Failure, l: Lang) -> &'static str {
         Failure::Busy => ("Another Syntra window is busy", "Другое окно Syntra занято"),
         Failure::Restart => ("Could not restart Syntra", "Не удалось перезапустить Syntra"),
         Failure::Save => ("Could not save workspace", "Не удалось сохранить рабочее пространство"),
+        Failure::Output => ("Some agent output was lost while closing", "Часть вывода агентов потеряна при закрытии"),
+        Failure::Processes => ("Could not confirm that all agents stopped", "Не удалось подтвердить остановку всех агентов"),
     };
     if l.0 {
         ru

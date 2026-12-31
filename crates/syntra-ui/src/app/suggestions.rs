@@ -3,6 +3,7 @@ mod slash;
 mod external;
 mod native;
 mod codex;
+mod targets;
 pub(super) use codex::CodexResult;
 pub(super) use native::Report;
 
@@ -87,6 +88,7 @@ pub(super) struct Suggestions {
     status: Option<L>,
     bounds: Rect,
     commands: Vec<slash::Command>,
+    review: Option<targets::Review>,
     navigated: bool,
 }
 
@@ -107,6 +109,7 @@ impl Suggestions {
             status: None,
             bounds: Rect::default(),
             commands: Vec::new(),
+            review: None,
             navigated: false,
         }
     }
@@ -121,13 +124,24 @@ impl Suggestions {
         let draft = &chat.editor.draft;
         chat.meta.root == self.root && draft.revision == self.revision && draft.cursor == self.end && chat.editor.selection().is_empty()
     }
+    fn highlighted(&self) -> bool {
+        self.review.is_none() || self.navigated || self.query.is_empty()
+    }
     fn step(&mut self, by: isize) {
+        if !self.highlighted() {
+            self.navigated = true;
+            return;
+        }
         self.navigated = true;
         self.selected = self.selected.saturating_add_signed(by).min(self.rows.len().saturating_sub(1));
     }
 }
 
 impl App {
+    pub(super) fn typed_stop(&self, id: SessionId) -> bool {
+        let command = self.chats.get(&id).and_then(|c| slash::parse(&c.editor.draft.text));
+        command.is_some_and(|(word, args)| word.eq_ignore_ascii_case("stop") && args.trim().is_empty())
+    }
     pub(super) fn dispatch_slash(&mut self, id: SessionId, cx: &mut dyn WindowCx) -> bool {
         let Some(chat) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return true };
         let draft = &chat.editor.draft.text;
@@ -300,12 +314,6 @@ impl App {
             c.editor.insert("", false);
         }
         self.run(action, Rect::default(), cx);
-        match lower.as_str() {
-            "theme" => self.start_category(preferences::Page::Appearance),
-            "notifications" => self.start_category(preferences::Page::Alerts),
-            "doctor" | "checkup" => self.start_category(preferences::Page::Diagnostics),
-            _ => {}
-        }
         if lower == "rename" && !args.trim().is_empty() {
             if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Rename(id)) {
                 p.editor.select_all();
@@ -317,7 +325,7 @@ impl App {
 
     pub(super) fn validate_suggestions(&mut self) {
         if let Some(s) = &self.suggestions {
-            if self.field() != Some(Field::Composer(s.session)) || !self.chats.get(&s.session).is_some_and(|c| s.valid(c)) {
+            if self.holder() != Some(Holder::Field(Field::Composer(s.session))) || !self.chats.get(&s.session).is_some_and(|c| s.valid(c)) {
                 self.suggestions = None;
             }
         }
@@ -327,6 +335,11 @@ impl App {
         if self.field() != Some(Field::Composer(session)) {
             return;
         }
+        let Some(chat) = self.chats.get_mut(&session) else { return };
+        let draft = &chat.editor.draft;
+        if inserted >= draft.cursor || !draft.text.starts_with(['/', '$']) {
+            chat.commands_closed = false;
+        }
         let Some(chat) = self.chats.get(&session) else { return };
         let draft = &chat.editor.draft;
         let end = draft.cursor;
@@ -335,9 +348,19 @@ impl App {
         if !self.settings.enabled(chat.meta.provider) || !chat.editor.selection().is_empty() {
             return;
         }
+        if self.suggest_review(session, inserted, &mut previous) {
+            return;
+        }
+        previous = previous.filter(|p| p.review.is_none());
+        let Some(chat) = self.chats.get(&session) else { return };
+        let draft = &chat.editor.draft;
+        let root = &chat.meta.root;
         let prefix = &draft.text[..end];
         let skill = prefix.starts_with('$') && chat.meta.provider == ProviderKind::Codex;
         if end == draft.text.len() && end <= 97 && (skill || prefix.starts_with('/')) && !prefix.contains(char::is_whitespace) {
+            if chat.commands_closed {
+                return;
+            }
             let mut menu = Suggestions::new(session, chat, 0);
             menu.query = prefix[usize::from(!skill)..].to_lowercase();
             let l = self.lang();
@@ -446,7 +469,14 @@ impl App {
             return false;
         }
         match key {
-            Key::Escape => self.suggestions = None,
+            Key::Escape => {
+                if !p.commands.is_empty() {
+                    if let Some(chat) = self.chats.get_mut(&p.session) {
+                        chat.commands_closed = true;
+                    }
+                }
+                self.suggestions = None;
+            }
             Key::Down | Key::Up => {
                 p.step(if key == Key::Down { 1 } else { -1 });
                 if let Some(text) = p.rows.get(p.selected) {
@@ -465,8 +495,33 @@ impl App {
                             }
                         }
                     }
+                    let (session, review) = (p.session, cmd.name() == "review");
                     self.suggestions = None;
+                    if review {
+                        self.suggest_review(session, usize::MAX, &mut None);
+                    }
                     return true;
+                }
+                if p.review.is_some() {
+                    if key == Key::Enter && !p.navigated {
+                        self.suggestions = None;
+                        return false;
+                    }
+                    if key == Key::Tab && (repeat || !p.highlighted()) {
+                        p.navigated = true;
+                        return true;
+                    }
+                    let (session, row) = (p.session, p.selected);
+                    if key == Key::Tab {
+                        if let Some(review) = self.suggestions.take().and_then(|p| p.review) {
+                            self.complete_review(session, &review, row);
+                        }
+                        return true;
+                    }
+                }
+                if key == Key::Enter && !p.pending && p.rows.is_empty() {
+                    self.suggestions = None;
+                    return false;
                 }
                 if key == Key::Enter && !p.navigated && p.commands.get(p.selected).is_some_and(|c| !c.name().eq_ignore_ascii_case(&p.query)) {
                     self.suggestions = None;
@@ -501,6 +556,10 @@ impl App {
         if self.suggestions.as_ref().is_none_or(|s| s.request != id || row >= s.rows.len()) {
             return;
         }
+        let command = self.suggestions.as_ref().filter(|s| s.commands.get(row).is_some_and(|c| c.name() != "stop")).map(|s| s.session);
+        if command.is_some_and(|id| self.refuse_paste_commit(PasteTarget::Chat(id))) {
+            return;
+        }
         let Some(p) = self.suggestions.take() else { return };
         let l = self.lang();
         let Some(chat) = self.chats.get_mut(&p.session) else { return };
@@ -517,6 +576,12 @@ impl App {
                 chat.editor.complete(0, &format!("{} ", command.trigger()));
             } else {
                 chat.editor.complete(0, &command.trigger());
+                self.dispatch_slash(p.session, cx);
+            }
+            return;
+        }
+        if let Some(review) = &p.review {
+            if self.complete_review(p.session, review, row) {
                 self.dispatch_slash(p.session, cx);
             }
             return;
@@ -557,13 +622,16 @@ impl App {
         ui.gfx.dl.round_rect(rect, p.input, 10. * k);
         ui.gfx.dl.outline(rect, p.border, 10. * k, k);
         let (label, help) = if s.commands.is_empty() { (L::MentionFiles, L::MentionHelp) } else { (L::SlashCommands, L::SlashHelp) };
-        let status = l.t(s.status.unwrap_or(help));
-        self.surface.group(Role::List, l.t(label), rect, Region::Composer, s.request);
+        let review = s.review.as_ref().map(|review| (review.status(l), review.failed()));
+        let status = review.as_ref().map_or_else(|| l.t(s.status.unwrap_or(help)), |(status, _)| status.as_str());
+        let failed = s.status == Some(L::MentionFailed) || review.as_ref().is_some_and(|(_, failed)| *failed);
+        let title = if review.is_none() { l.t(label) } else { ui.say("Review target", "Что проверить") };
+        self.surface.group(Role::List, title, rect, Region::Composer, s.request);
         self.surface.put(rect, Action::Disabled, Role::Status, status);
         s.first = s.first.min(s.selected).max((s.selected + 1).saturating_sub(count)).min(s.rows.len().saturating_sub(count));
         for (i, path) in s.rows.iter().enumerate().skip(s.first).take(count) {
             let r = Rect::new(rect.x + 4. * k, rect.y + 4. * k + row * (i - s.first) as f32, rect.w - 8. * k, row);
-            let selected = i == s.selected;
+            let selected = i == s.selected && s.highlighted();
             if selected || ui.hovered(r) {
                 ui.gfx.dl.round_rect(r, if selected { p.selection } else { p.hover }, 6. * k)
             }
@@ -573,7 +641,7 @@ impl App {
                 let (name, detail) = path.split_once(" · ").unwrap_or((command.name(), ""));
                 ui.label(Rect::new(text.x, text.y, column - 6. * k, text.h), name, Style::Control, p.text);
                 ui.label(Rect::new(text.x + column, text.y, text.w - column, text.h), detail, Style::Control, if selected { p.text } else { p.secondary });
-            } else if let Some((dir, name)) = path.rsplit_once('/') {
+            } else if let Some((dir, name)) = path.rsplit_once('/').filter(|_| s.review.is_none()) {
                 let file_width = ui.measure(name, Style::Control).min(text.w);
                 let folder_width = ui.measure(&path[..dir.len() + 1], Style::Control).min((text.w - file_width - 2. * k).max(0.));
                 let dir_color = if selected { p.text } else { p.secondary };
@@ -596,7 +664,7 @@ impl App {
                 width = (width - w - 8. * k).max(0.);
                 ui.label(Rect::new(r.right() - w, r.y, w, r.h), &position, Style::Caption, p.secondary);
             }
-            ui.label(Rect::new(r.x, r.y, width, r.h), status, Style::Caption, if s.status == Some(L::MentionFailed) { p.red } else { p.secondary });
+            ui.label(Rect::new(r.x, r.y, width, r.h), status, Style::Caption, if failed { p.red } else { p.secondary });
         }
     }
 }

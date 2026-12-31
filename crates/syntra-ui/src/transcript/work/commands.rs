@@ -73,7 +73,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             Cancelled => (self.say("Cancelled", "Отменено"), p.neutral),
             Unknown => (self.say("No result", "Без результата"), p.neutral),
         };
-        let command = title(&record.operation, &self.context.root.path, self.ui.russian);
+        let command = visible_controls(title(&record.operation, &self.context.root.path, self.ui.russian));
         let row = self.rect(26.);
         let gap = self.px(6.);
         let duration = self.duration(record).map(|d| format!(" · {d}")).unwrap_or_default();

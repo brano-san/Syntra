@@ -43,7 +43,7 @@ fn history(c: &Chat, w: &Worker) -> Option<WorkerHistory> {
     c.status.worker_history.get(&w.id).filter(|(run, _)| *run == w.run).map(|(_, state)| *state)
 }
 
-fn details<B: TextBackend>(ui: &mut Ui<'_, B>, c: &Chat, w: &Worker, offset: i64) -> String {
+fn details<B: TextBackend>(ui: &mut Ui<'_, B>, c: &Chat, w: &Worker, zone: &crate::zone::Zone) -> String {
     let l = Lang(ui.russian);
     let Some(s) = c.current() else { return ui.say("History unavailable", "История недоступна").into() };
     let doc = &s.document;
@@ -78,13 +78,13 @@ fn details<B: TextBackend>(ui: &mut Ui<'_, B>, c: &Chat, w: &Worker, offset: i64
         parts.push(label.to_owned());
     }
     if let Some(at) = w.ended_ms.or_else(|| last.map(|b| b.at_ms)).or(w.started_ms).filter(|t| *t > 0) {
-        let minutes = at.saturating_add(offset).div_euclid(60000).rem_euclid(1440);
+        let minutes = zone.local(at).div_euclid(60000).rem_euclid(1440);
         parts.push(format!("{} {:02}:{:02}", ui.say("Last activity", "Активность"), minutes / 60, minutes % 60));
     }
     parts.join(" · ")
 }
 
-pub(super) fn inspector<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Chat, r: Rect, input: Rect, offset: i64) -> f32 {
+pub(super) fn inspector<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Chat, r: Rect, input: Rect, zone: &crate::zone::Zone) -> f32 {
     let k = ui.scale;
     let p = ui.palette;
     let l = Lang(ui.russian);
@@ -104,7 +104,7 @@ pub(super) fn inspector<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surfac
     ui.label(heading, &title, Style::Control, p.text);
     surface.put(heading, A::Disabled, Role::Heading, &title);
     let mut y = b.bottom() + 6. * k;
-    let status = w.map(|w| details(ui, c, w, offset)).unwrap_or_else(|| ui.say("History unavailable", "История недоступна").to_owned());
+    let status = w.map(|w| details(ui, c, w, zone)).unwrap_or_else(|| ui.say("History unavailable", "История недоступна").to_owned());
     let caption = ui.line_height(Style::Caption);
     let (first, rest) = paint::wrap_line(ui, &status, r.w, Style::Caption);
     let two = !rest.is_empty() && input.y - y > 2. * caption + 84. * k;

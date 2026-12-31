@@ -50,7 +50,7 @@ Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\THIRD-PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\{#Product}"; Filename: "{app}\syntra.exe"; WorkingDir: "{app}"
+Name: "{userprograms}\{#Product}"; Filename: "{app}\syntra.exe"; WorkingDir: "{app}"; AppUserModelID: "io.github.brano-san.syntra"
 
 [UninstallDelete]
 Type: files; Name: "{app}\.syntra-running.lock"

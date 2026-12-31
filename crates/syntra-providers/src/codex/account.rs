@@ -6,7 +6,7 @@ use syntra_core::phrase;
 pub(super) struct Account {
     id: Option<String>,
     user: Option<String>,
-    checked: bool,
+    pub(super) checked: bool,
     pub(super) verified: bool,
     pub(super) tag: Option<u64>,
     pub(super) legacy_tag: Option<u64>,
@@ -15,7 +15,7 @@ pub(super) struct Account {
     pub(super) signed_out: bool,
     pub(super) stale: bool,
     refresh_pending: bool,
-    deferred: Option<QuotaObservation>,
+    pub(super) deferred: Option<QuotaObservation>,
     patches: VecDeque<QuotaObservation>,
     pub(super) chatgpt: bool,
     windows: BTreeMap<String, Meter>,
@@ -172,13 +172,20 @@ impl CodexAdapter {
         }
     }
 
+    fn refreshing(&self) -> bool {
+        !self.refresh_abandoned && self.pending.values().any(|p| matches!(p, Pending::Limits(_) | Pending::Account))
+    }
+
     pub(super) fn read_account(&mut self, now: i64, out: &mut Outbox) {
-        if self.pending.values().any(|p| matches!(p, Pending::Limits(_) | Pending::Account)) {
+        if self.refreshing() {
             if self.account.signed_out && self.account.stale {
                 self.account.refresh_pending = true;
             }
             return;
         }
+        self.pending.retain(|_, p| !matches!(p, Pending::Account));
+        self.refresh_abandoned = false;
+        self.account.refresh_pending = false;
         self.account.stale = false;
         self.account.verified = false;
         self.call(Pending::Account, "account/read", json!({"refreshToken":false}), out);
@@ -186,7 +193,7 @@ impl CodexAdapter {
     }
 
     pub(super) fn account_followup(&mut self, now: i64, out: &mut Outbox) {
-        if self.account.refresh_pending && !self.pending.values().any(|p| matches!(p, Pending::Account | Pending::Limits(_))) {
+        if self.account.refresh_pending && !self.refreshing() {
             self.account.refresh_pending = false;
             self.read_account(now, out);
         }

@@ -22,6 +22,19 @@ fn lines<'a, B: TextBackend>(ui: &mut Ui<'_, B>, mut text: &'a str, w: f32) -> V
     result
 }
 
+fn displayed(items: &[Question], form: bool, russian: bool) -> Vec<Question> {
+    let show = |text: &str| crate::transcript::visible_controls(syntra_core::phrase::pick(text, russian).into_owned());
+    items
+        .iter()
+        .map(|q| {
+            let (header, text) = (show(&q.header), show(&q.text));
+            let named = form && !header.trim().is_empty() && header.trim() != text.trim();
+            let choices = q.choices.iter().map(|c| QuestionChoice { label: show(&c.label), description: show(&c.description) }).collect();
+            Question { text: if named { format!("{header}\n{text}") } else { text }, choices, header, ..q.clone() }
+        })
+        .collect()
+}
+
 fn rows<'a, B: TextBackend>(ui: &mut Ui<'_, B>, items: &'a [Question], page: usize, live: bool, w: f32) -> Vec<Row<'a>> {
     let (k, line) = (ui.scale, ui.line_height(Style::Control));
     let mut rows = Vec::new();
@@ -91,7 +104,8 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
     let foot = 34. * k;
     let reserve = if c.outbox.state.items.is_empty() { 0. } else { 66. * k };
     let max = (room.h * 0.57).clamp(176. * k, 350. * k).min((room.h - reserve - 8. * k).max(122. * k)).min(room.h - 6. * k);
-    let mut rows = rows(ui, &card.data.items, card.data.page, live.is_some(), w);
+    let shown = displayed(&card.data.items, card.data.form, ui.russian);
+    let mut rows = rows(ui, &shown, card.data.page, live.is_some(), w);
     let line = ui.line_height(Style::Prose);
     for row in rows.iter_mut().filter(|row| row.text.is_empty()) {
         let ed = &card.fields[row.index].editor;
@@ -100,13 +114,19 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
     }
     let content = rows.iter().map(|r| r.h).sum::<f32>();
     let missing = panel.incomplete == Some((block, card.data.page));
+    let closed = live.is_none() && card.data.structured && !card.data.form;
+    card.closure_shown |= closed && !missing && !sending;
     let empty_other = card.fields.get(card.data.page).is_some_and(|f| f.other && f.editor.draft.text.trim().is_empty());
-    let title = if empty_other {
+    let title = if empty_other && (!closed || missing) {
         ui.say("Type an answer or choose an option", "Введите ответ или выберите вариант")
     } else if missing {
         ui.say("Answer required", "Заполните ответ")
     } else if sending {
         ui.say("Sending…", "Отправка…")
+    } else if closed && card.data.uncertain {
+        ui.say("Request closed · retry may duplicate", "Запрос закрыт · возможен повтор")
+    } else if closed {
+        ui.say("Request closed · send as follow-up", "Запрос закрыт · ответ отдельным сообщением")
     } else if card.data.uncertain {
         ui.say("Unconfirmed · retry may duplicate", "Нет подтверждения · возможен повтор")
     } else if card.failed {
@@ -115,12 +135,11 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
         ui.say("Answer requested", "Нужен ответ")
     } else if card.data.form {
         ui.say("Form closed", "Форма закрыта")
-    } else if card.data.structured {
-        ui.say("Request closed · send as follow-up", "Запрос закрыт · ответ отдельным сообщением")
     } else {
         ui.say("Question", "Вопрос")
     };
-    let header = title.to_owned();
+    let optional = card.data.items.get(card.data.page).is_some_and(|q| q.optional);
+    let header = if optional { format!("{title} · {}", ui.say("optional", "необязательно")) } else { title.to_owned() };
     let height = (head + content + foot + 6. * k).min(max);
     let area = Rect::new(room.x, room.bottom() - height - 5. * k, room.w, height);
     panel.area = area;
@@ -215,7 +234,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
             crate::transcript::icons::Glyph::Choice { multiple: card.data.items[row.index].multiple, selected }.draw(ui, mark, ink, false);
             if let Some(n) = sf.put(rect, if sending { Action::Disabled } else { choice }, Role::ToggleButton, row.text) {
                 n.selected = Some(selected);
-                let desc = &card.data.items[row.index].choices[j].description;
+                let desc = &shown[row.index].choices[j].description;
                 if !desc.is_empty() {
                     n.help = Some(desc.clone());
                     n.show_help = true;
@@ -240,8 +259,12 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
                 input.x += w;
                 input.w = (input.w - w).max(k);
             }
+            let hint = ui.say("Other", "Другое");
+            if let Some(caret) = field.editor.draw(ui, Rect::new(bounds.x + 29. * k, bounds.y + 5. * k, (bounds.w - 38. * k).max(1.), bounds.h - 10. * k), active, hint) {
+                *ime = Some(caret);
+            }
             if let Some(n) = sf.put(input, if sending { Action::Disabled } else { Action::Field(f) }, Role::Edit, ui.say("Your answer · Other", "Ваш ответ · Другое")) {
-                field.editor.describe(n, 4096);
+                field.editor.describe(n, composer::EXPOSED_DRAFT);
                 n.selected = Some(field.other);
                 n.help = Some(
                     if last {
@@ -251,10 +274,6 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
                     }
                     .into(),
                 );
-            }
-            let hint = ui.say("Other", "Другое");
-            if let Some(caret) = field.editor.draw(ui, Rect::new(bounds.x + 29. * k, bounds.y + 5. * k, (bounds.w - 38. * k).max(1.), bounds.h - 10. * k), active, hint) {
-                *ime = Some(caret);
             }
             continue;
         } else {

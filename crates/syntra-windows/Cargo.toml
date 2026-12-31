@@ -14,6 +14,7 @@ windows-collections = "0.101"
 windows-future = "0.101"
 windows-numerics = "0.101"
 unicode-bidi.workspace = true
+unicode-segmentation.workspace = true
 windows = { workspace = true, features = [
     "Graphics_Effects",
     "System",
@@ -55,9 +56,6 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging"
 ] }
-
-[target.'cfg(windows)'.dev-dependencies]
-unicode-segmentation.workspace = true
 
 [lints]
 workspace = true

@@ -220,24 +220,24 @@ fn opening_a_sheet_replaces_the_viewport_and_stops_before_moving_the_hidden_chat
 }
 
 #[test]
-fn late_primary_selection_cannot_land_in_another_chat() {
+fn late_primary_selection_lands_in_its_own_chat() {
     let mut t = Test::new(Some(Side::Right));
     let other = t.app.visible_session_ids().find(|&id| id != t.id).unwrap();
     let area = button(&t.app, &Action::Field(Field::Composer(t.id)));
     let middle = Event::MouseDown { x: area.x + 5., y: area.y + 5., button: MouseButton::Middle, clicks: 1, mods: Mods::NONE };
     t.app.event(middle.clone(), &mut t.cx);
-    let request = t.app.primary_paste.as_ref().unwrap().0;
+    let request = t.cx.token;
     let paste = |token| Event::Clipboard { token, content: ClipboardContent { text: Some("selected".into()), ..Default::default() } };
     t.app.event(paste(request), &mut t.cx);
     let original = t.app.chats[&t.id].editor.draft.clone();
     assert!(original.text.contains("selected"));
     t.app.event(middle, &mut t.cx);
-    let stale = t.app.primary_paste.as_ref().unwrap().0;
+    let late = t.cx.token;
     t.app.focus_field(Field::Composer(other));
     let untouched = t.app.chats[&other].editor.draft.clone();
-    t.app.event(paste(stale), &mut t.cx);
+    t.app.event(paste(late), &mut t.cx);
     assert_eq!(t.app.chats[&other].editor.draft, untouched);
-    assert_eq!(t.app.chats[&t.id].editor.draft.text, original.text);
+    assert_eq!(t.app.chats[&t.id].editor.draft.text.len(), original.text.len() + "selected".len());
 }
 
 #[test]

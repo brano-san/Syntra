@@ -25,7 +25,7 @@ fn async_choices_insert_an_editable_draft_and_lists_stay_plain() {
     s.key(Key::Char('a'), Mods::CTRL);
     s.key(Key::Backspace, Mods::NONE);
     s.say(0, "text Notes\n\n- Item one\n- Item two");
-    s.wait("ordinary list", |t| has(t, Role::Text, "Item two") && has(t, Role::Button, "Send") && !has(t, Role::Button, "Stop"));
+    s.wait("ordinary list", |t| nodes(t, Role::Text).iter().any(|n| n.name == "Item two") && has(t, Role::Button, "Send") && !has(t, Role::Button, "Stop"));
     assert!(!has(&s.tree(), Role::ToggleButton, "Item one"));
     assert!(!has(&s.tree(), Role::Button, "Insert into composer"));
     for action in ["Send", "Queue"] {

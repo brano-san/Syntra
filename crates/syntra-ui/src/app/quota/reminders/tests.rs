@@ -108,3 +108,62 @@ fn stale_and_undated_windows_cannot_start_a_reminder() {
         assert_eq!(row.action, Action::Disabled);
     }
 }
+
+#[test]
+fn removing_a_profile_deletes_its_reminders() {
+    let (mut app, key) = schedule();
+    app.settings.logins.push(syntra_core::quota::SavedLogin { scope: key.scope.clone(), name: "Team".into(), preferred: false });
+    app.edit_account(accounts::Edit::Confirm(key.scope.clone()));
+    app.edit_account(accounts::Edit::Remove(key.scope.clone()));
+    assert_eq!(app.settings.hidden_logins, std::slice::from_ref(&key.scope));
+    assert!(app.resets.pending.is_empty());
+    app.settings.hidden_logins.clear();
+    app.attention.event(&Event::Focus(false));
+    app.remind_resets(12_000);
+    assert!(alerts(&mut app).is_empty());
+}
+
+fn alerts(app: &mut App) -> Vec<notifications::Alert> {
+    std::iter::from_fn(|| app.next_notification()).filter_map(|request| if let notifications::Request::Show(alert) = request { Some(alert) } else { None }).collect()
+}
+
+#[test]
+fn a_background_window_sends_one_system_notification_per_deadline() {
+    let (mut app, _) = schedule();
+    assert_eq!(app.remind_resets(9_000), Some(10_000));
+    assert_eq!(app.remind_resets(10_000), None);
+    assert!(alerts(&mut app).is_empty());
+    app.attention.event(&Event::Visible(false));
+    assert_eq!(app.remind_resets(9_999), Some(10_000));
+    assert!(alerts(&mut app).is_empty());
+    for now in [10_000, 10_001, 90_000] {
+        assert_eq!(app.remind_resets(now), None);
+        app.poll_resets(now, Instant::now(), true);
+    }
+    let sent = alerts(&mut app);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].destination.is_none());
+    assert!(sent[0].title.starts_with("Codex · ") && sent[0].title.contains(Lang(false).t(L::Local)), "{sent:?}");
+    assert!(sent[0].body.contains("estimated") && sent[0].body.contains("not been checked"));
+    assert!(app.attention_pending());
+    app.attention.event(&Event::Visible(true));
+    assert!(app.poll_resets(90_001, Instant::now(), true).is_some());
+    assert!(app.resets.notice.is_some());
+    assert!(app.take_effects().is_empty());
+}
+
+#[test]
+fn disabled_provider_changed_profile_and_disabled_notifications_send_nothing() {
+    for case in 0..4 {
+        let (mut app, key) = schedule();
+        app.attention.event(&Event::Focus(false));
+        match case {
+            0 => app.settings.codex = false,
+            1 => app.replace_quota(cache("second", 31, Some(10_000))),
+            2 => app.settings.notifications.desktop = false,
+            _ => app.settings.hidden_logins.push(key.scope.clone()),
+        }
+        app.remind_resets(12_000);
+        assert!(alerts(&mut app).is_empty(), "{case}");
+    }
+}

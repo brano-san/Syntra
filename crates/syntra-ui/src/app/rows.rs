@@ -67,7 +67,7 @@ impl Surface {
                 ui.label(Rect::new(r.x + 26. * k, r.y, r.w - 32. * k, r.h), name, Style::Control, p.secondary);
             }
             Decor::Plain | Decor::InstallRadio | Decor::InstallCommand | Decor::InstallLog | Decor::ProviderStatus(_) => return false,
-            Decor::Process(resources) => process_usage::row(ui, r, name, *resources, item.value.is_none()),
+            Decor::Process(resources) => process_usage::row(ui, r, name, *resources, item.value.is_none(), item.indent),
             Decor::Header(title) | Decor::Usage(_, title) => {
                 let icon = matches!(item.decor, Decor::Usage(..));
                 let width = if icon {
@@ -236,7 +236,15 @@ impl Surface {
                 let width = if command { (ui.measure(value, Style::Caption) + 10. * k).min(t.w * 0.33) } else { (t.w * 0.69).min(ui.measure(value, Style::Control) + k) };
                 let left = Rect::new(t.x, t.y, t.w - width - 8. * k, t.h);
                 let right = Rect::new(t.right() - width, t.y, width, t.h);
-                ui.label(left, name, if command { Style::Code } else { Style::Control }, if command { p.secondary } else { p.text });
+                if let Some(at) = name.find(" --prefix ").filter(|_| command && left.h >= 2. * ui.line_height(Style::Code) && ui.measure(name, Style::Code) > left.w) {
+                    let line = Rect::new(left.x, left.y, left.w, left.h / 2.);
+                    let install = middle(ui, &name[..at], line.w, Style::Code);
+                    let prefix = middle(ui, &name[at + 1..], line.w, Style::Code);
+                    ui.label(line, &install, Style::Code, p.secondary);
+                    ui.label(Rect::new(line.x, line.bottom(), line.w, line.h), &prefix, Style::Code, p.secondary);
+                } else {
+                    ui.label(left, name, if command { Style::Code } else { Style::Control }, if command { p.secondary } else { p.text });
+                }
                 let style = if command { Style::Caption } else { Style::Control };
                 let text = middle(ui, value, width, style);
                 ui.label(right, &text, style, if command { p.blue } else { p.secondary });

@@ -16,9 +16,6 @@ pub fn start(sink: Sink) -> Result<HostHandle, HostError> {
 
 #[cfg(unix)]
 pub fn start(sink: Sink) -> Result<HostHandle, HostError> {
-    let program = match std::env::var_os(PROGRAM_VARIABLE) {
-        Some(program) => program.into(),
-        None => std::env::current_exe()?,
-    };
+    let program = std::env::var_os(PROGRAM_VARIABLE).unwrap_or_else(|| "/proc/self/exe".into());
     client::spawned(program, sink)
 }

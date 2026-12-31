@@ -1,6 +1,73 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+use super::discovery::{places, program, Scope};
+use super::search::{prepare_with, SearchPaths};
 use std::fs;
+
+#[test]
+fn review_provider_in_subfolder_rejects_ancestor_node_modules() {
+    let repo = env::temp_dir().join(format!("syntra-ancestor-{}", std::process::id()));
+    let project = repo.join("packages/app");
+    let modules = repo.join("node_modules/.bin");
+    let nested = repo.join("packages/node_modules/.bin");
+    for dir in [&project, &modules, &nested, &repo.join(".git")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let cwd = project.canonicalize().unwrap();
+    let scope = Scope::new(cwd, &repo, repo.canonicalize().unwrap());
+    let trusted = [&modules, &nested].map(|dir| scope.allows(dir));
+    fs::remove_dir_all(repo).unwrap();
+    assert_eq!(trusted, [false, false]);
+}
+
+#[test]
+fn refreshed_registry_path_preserves_process_precedence_and_filters_projects() {
+    let root = env::temp_dir().join(format!("syntra-path-{}", std::process::id()));
+    let project = root.join("repo");
+    let modules = project.join("node_modules/.bin");
+    let first = root.join("tools");
+    let installed = root.join("new");
+    for dir in [&modules, &first, &installed] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    for dir in [&project, &modules] {
+        fs::write(dir.join("codex.exe"), []).unwrap();
+    }
+    let mut launch = Launch { program: Program::Named("codex.exe".into()), cwd: project.to_str().unwrap().into(), args: vec![], env: vec![] };
+    let process = first.to_str().unwrap().to_string();
+    let system = env::join_paths([&project, &modules, &first]).unwrap().into_string().unwrap();
+    let path = |user: Option<String>| [Some(process.clone()), Some(system.clone()), user].into_iter().flatten().collect::<Vec<_>>().join(";");
+    let cache = SearchPaths::default();
+    let places = places(&root);
+    assert_eq!(prepare_with(&mut launch.clone(), &cache, false, || Some(path(None)), &places).unwrap_err().kind, HostErrorKind::NotFound);
+    fs::write(installed.join("codex.exe"), program(3)).unwrap();
+    let refresh = || Some(path(Some(installed.to_str().unwrap().into())));
+    let mut updated = launch.clone();
+    assert_eq!(Path::new(&prepare_with(&mut updated, &cache, false, refresh, &places).unwrap()), installed.join("codex.exe"));
+    let child_path = updated.env[0].1.as_ref().unwrap();
+    assert_eq!(env::split_paths(child_path).collect::<Vec<_>>(), [first.clone(), installed.clone()]);
+    fs::write(first.join("codex.exe"), program(3)).unwrap();
+    assert_eq!(Path::new(&prepare_with(&mut launch.clone(), &cache, true, refresh, &places).unwrap()), installed.join("codex.exe"));
+    assert_eq!(Path::new(&prepare_with(&mut launch, &SearchPaths::default(), true, refresh, &places).unwrap()), first.join("codex.exe"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn native_claude_is_a_fallback_only_for_default_search() {
+    let home = env::temp_dir().join(format!("syntra-native-{}", std::process::id()));
+    let bin = home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("claude.exe");
+    fs::write(&exe, program(3)).unwrap();
+    let mut launch = Launch { program: Program::Named("claude".into()), cwd: home.to_str().unwrap().into(), args: vec![], env: vec![] };
+    let cache = SearchPaths::default();
+    let prepare = |launch: &mut Launch| prepare_with(launch, &cache, false, || Some(String::new()), &places(&home));
+    assert_eq!(Path::new(&prepare(&mut launch.clone()).unwrap()), exe);
+    launch.env.push(("Path".into(), Some(String::new())));
+    assert_eq!(prepare(&mut launch).unwrap_err().kind, HostErrorKind::NotFound);
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn feedback_16_winget_shim_resolves_native_only_and_rejects_stale_files() {
     let root = std::env::temp_dir().join(format!("syntra-установка codex-{}", std::process::id()));
@@ -32,8 +99,7 @@ fn installed_windows_provider_sources() {
         let candidate = PathBuf::from(prepare(&mut launch).unwrap());
         assert!(candidate.ends_with(format!("{name}.exe")));
         assert!(candidate.components().any(|c| c.as_os_str() == "node_modules"));
-        let mut envs = vec![];
-        let stale = discovery::resolve(name, Path::new(&facts().home), "", true, &mut envs, &mut vec![]).unwrap();
+        let stale = prepare_with(&mut Launch { program: Program::Named(name.into()), args: vec![], env: vec![], cwd: facts().home }, &SearchPaths::default(), true, || Some(String::new()), &discovery::Places::current()).unwrap();
         assert_eq!(candidate, PathBuf::from(stale));
     }
     let mut launch = Launch { program: Program::Named("codex".into()), args: vec!["app-server".into()], env: vec![("SYNTRA_CODEX_PATH".into(), Some(codex.to_string_lossy().into()))], cwd: facts().home };

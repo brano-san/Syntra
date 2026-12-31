@@ -106,6 +106,13 @@ pub enum AuthResult {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct CliHistory {
+    pub workspace: syntra_core::records::Workspace,
+    pub provider: ProviderKind,
+    pub listing: syntra_core::history::Listing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Authenticate { request: u64, scope: syntra_core::quota::QuotaScope, method: AuthMethod, executable: String },
     CancelAuthentication { request: u64 },
@@ -113,19 +120,23 @@ pub enum Effect {
     Statistics { request: u64, query: Box<syntra_core::statistics::Query>, task: syntra_core::statistics::Task },
     ExportChat { request: u64, chat: ExportChat, path: PathBuf },
     CancelExport(u64),
+    CancelUtility(u64),
     Phone(PhoneRequest),
     SuggestPrompt { session: SessionId, connection: ConnectionId, turn: NativeId },
     Update(syntra_core::update::Request),
     Utility { request: u64, root: TargetPath, provider: ProviderKind, profile: syntra_core::quota::QuotaProfile, operation: syntra_core::command::Utility },
     LoadTurnUsage { session: SessionId, block: BlockId, request: u64 },
+    LoadTurnGit { session: SessionId, block: BlockId, request: u64 },
     InspectTurn { session: SessionId, block: BlockId, request: u64, native: bool, russian: bool },
     ForkSession(Box<ForkRequest>),
-    ReviewSession { parent: SessionId, connection: ConnectionId, request: u64, source: NativeId, profile: syntra_core::quota::QuotaProfile },
+    ReviewSession { parent: SessionId, connection: ConnectionId, request: u64, source: NativeId, profile: syntra_core::quota::QuotaProfile, args: String },
     SandboxClaude { session: SessionId, connection: ConnectionId, enforce: bool },
+    CancelWakeupWait { session: SessionId, connection: ConnectionId, at_ms: i64 },
     RestartClaude { session: SessionId, connection: ConnectionId },
     SideAsk { codex: Option<NativeId>, session: SessionId, parent: ConnectionId, request: u64, prompt: Arc<str>, profile: syntra_core::quota::QuotaProfile },
     SideCancel { session: SessionId, request: u64 },
     BrowseImport { request: u64, provider: ProviderKind, target: Target },
+    DiscoverHistory { request: u64, workspaces: Vec<syntra_core::records::Workspace> },
     CompareHistory { request: u64, session: SessionId, profile: syntra_core::quota::QuotaProfile },
     ImportOne { request: u64, entry: Arc<syntra_core::history::Preview>, project: ProjectId, workspace: syntra_core::records::Workspace },
     CancelImport { request: u64 },
@@ -136,9 +147,10 @@ pub enum Effect {
     Submit(Submission),
     ConfirmedSlash { connection: ConnectionId, revision: u64, submission: Submission },
     CheckAttachments { request: u64, target: Target, files: Vec<TargetPath> },
-    Enqueue { session: SessionId, item: Arc<syntra_core::records::QueueItem>, during: Option<(ConnectionId, NativeId)> },
-    Queue { session: SessionId, message: NativeId, action: QueueAction },
+    Enqueue { session: SessionId, item: Arc<syntra_core::records::QueueItem>, during: Option<(ConnectionId, NativeId)>, settings: ProviderSettings },
+    Queue { session: SessionId, message: NativeId, action: QueueAction, settings: ProviderSettings },
     Agent(CommandEnvelope),
+    StopDeliveryWait { session: SessionId, connection: ConnectionId, message: NativeId },
     EndUnconfirmed { session: SessionId, connection: ConnectionId, turn: NativeId },
     RefreshContext { session: SessionId, connection: ConnectionId },
     Reconnect { session: SessionId },
@@ -149,6 +161,8 @@ pub enum Effect {
     ReleasePreparedCodex { target: Target },
     CheckProfile(syntra_core::quota::QuotaScope),
     Maintain { request: u64, target: Target, provider: ProviderKind, install: Option<syntra_core::maintenance::Operation> },
+    DownloadNpm { request: u64, target: Target, ticket: Box<syntra_core::maintenance::Ticket> },
+    CancelNpmDownload(u64),
     RefreshSetup { target: Target },
     RecheckProvider { target: Target, provider: ProviderKind },
     LimitChoice { session: SessionId, generation: NativeId, choice: syntra_core::quota::LimitChoice },
@@ -230,6 +244,13 @@ pub enum OpenAction {
     Preview(u64),
 }
 
+const DOCUMENTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "pdf", "txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "rs", "c", "cpp", "h", "css"];
+
+pub fn opens_directly(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(stem, extension)| !stem.is_empty() && DOCUMENTS.iter().any(|known| known.eq_ignore_ascii_case(extension)))
+}
+
 #[derive(Clone, Debug)]
 pub enum FilePreview {
     Text { text: Arc<str>, truncated: bool },
@@ -256,6 +277,8 @@ pub enum MaintenanceFailure {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    HistoryBackups(Vec<syntra_core::records::HistoryBackup>),
+    IconSaved { project: ProjectId, revision: u32, has_icon: bool },
     Authentication { request: u64, result: AuthResult },
     AccountRequired { scope: syntra_core::quota::QuotaScope, required: bool },
     CodexDeprecation { scope: syntra_core::quota::QuotaScope, summary: String, detail: Option<String> },
@@ -264,6 +287,7 @@ pub enum Update {
     Installing { request: u64, event: syntra_core::maintenance::InstallProgress },
     ChatRoot { session: SessionId, workspace: WorkspaceId, root: Option<TargetPath> },
     Maintenance { request: u64, result: Result<Box<syntra_core::maintenance::Report>, MaintenanceFailure> },
+    NpmDownloaded { request: u64, prefix: String },
     Statistics { request: u64, report: Option<Arc<syntra_core::statistics::Report>> },
     Exported { request: u64, result: ExportResult },
     Phone(PhoneStatus),
@@ -272,10 +296,12 @@ pub enum Update {
     RestartChecked(Result<(), syntra_core::update::Failure>),
     Utility { request: u64, result: Result<Arc<str>, String>, logout: Option<syntra_core::quota::QuotaScope> },
     TurnUsage { request: u64, usage: Option<syntra_core::event::TurnUsage> },
+    TurnGit { request: u64, git: Option<syntra_core::git::TurnGit> },
     TurnDetails { request: u64, preview: Option<Box<syntra_core::records::TurnPreview>> },
     Forked { parent: SessionId, revision: u64, created: Option<Box<StoredSession>>, background: bool, prompt: Option<Box<Submission>> },
     SideReply { session: SessionId, request: u64, text: String, done: bool, failed: bool },
     ImportListing { request: u64, listing: syntra_core::history::Listing },
+    DiscoveredHistory { request: u64, groups: Vec<CliHistory> },
     Compared { request: u64, result: syntra_core::history::ComparisonResult },
     ImportFailed { request: u64, message: String },
     Imported { request: u64, session: Option<Box<StoredSession>>, warnings: u32 },
@@ -296,11 +322,15 @@ pub enum Update {
     CommandResult { session: SessionId, connection: ConnectionId, request: u64, rows: Option<Vec<String>> },
     ReviewCreated { parent: SessionId, connection: ConnectionId, request: u64, meta: Box<SessionMeta> },
     ProviderCommands { session: SessionId, connection: ConnectionId, revision: u64, names: Vec<String> },
+    HistoryFailed(SessionId),
+    HistoryReloaded { stored: Box<StoredSession>, streams: Vec<(NativeId, u32)>, failure: Option<syntra_core::failure::FailureKind> },
     SessionMeta(SessionMeta),
     TuningRejected { session: SessionId, connection: ConnectionId, requested: ProviderSettings, accepted: ProviderSettings },
     SettingsSaved { session: SessionId, settled: Option<ProviderSettings>, success: bool },
     Index { session: SessionId, stream: Scope, through: u64, metas: Vec<BlockMeta> },
     Blocks { session: SessionId, stream: Scope, requested: Range<u32>, blocks: Vec<Arc<Block>> },
+    BlocksFailed { session: SessionId, stream: Scope, requested: Range<u32> },
+    LeafFailed { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, from: u64 },
     Leaf { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, revision: u32, from: u64, text: Arc<str>, total: u64 },
     Copied { request: u64, text: Arc<str> },
     HistoryHits { query: String, hits: Vec<HistoryHit>, complete: bool },
@@ -498,6 +528,7 @@ pub enum QueueAction {
     Remove,
     Take(u64),
     Continue,
+    Stop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -512,6 +543,7 @@ pub enum QueuePause {
     Approval,
     Storage,
     ChangedTurn,
+    Unanswered,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -524,5 +556,6 @@ pub enum QueueOrigin {
 pub struct QueueView {
     pub items: Vec<Arc<syntra_core::records::QueueItem>>,
     pub pause: Option<QueuePause>,
+    pub waiting: bool,
     pub busy: bool,
 }

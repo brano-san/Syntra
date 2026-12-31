@@ -286,7 +286,7 @@ fn parts(g: &WorkGroup, summary: &Summary, ru: bool, root: &str) -> Vec<String> 
         } else if op.kind == OperationKind::Command {
             let cmd = input(op, "", ru);
             let name = if cmd.is_empty() { pick(&op.title, ru) } else { cmd };
-            format!("{} {}", if ru { "выполняет" } else { "running" }, short(&describe(&name).command, 128)).trim_end().to_string()
+            visible_controls(format!("{} {}", if ru { "выполняет" } else { "running" }, short(&describe(&name).command, 128)).trim_end().to_string())
         } else if op.kind == OperationKind::Tool {
             service(&op.title).map_or_else(|| if ru { "использует инструмент" } else { "using a tool" }.to_owned(), |name| if ru { format!("использует {name}") } else { format!("using {name}") })
         } else if !op.title.is_empty() {
@@ -328,7 +328,7 @@ fn parts(g: &WorkGroup, summary: &Summary, ru: bool, root: &str) -> Vec<String> 
     if list.is_empty() && totals.failed > 0 {
         if let Some(record) = g.operations.last() {
             let title = title(&record.operation, root, ru);
-            let title = short(relative(&title, root), 128);
+            let title = visible_controls(short(relative(&title, root), 128));
             list.push(if ru { format!("Действие · {title}") } else { format!("Action · {title}") });
         }
     }
@@ -649,15 +649,15 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             self.icon(Rect::new(self.w - row.h, self.y, row.h, row.h), Glyph::Copy, action);
             self.y += row.h;
         }
-        let page = self.interact.pages.get(&(block, leaf)).copied();
-        let loaded = page.and_then(|from| self.context.page(block, leaf, self.block.revision, from));
+        let page = self.interact.pages.get(&(block, leaf));
+        let loaded = page.and_then(|page| page.resolve(self.context, self.block, leaf));
         let (shown, offset) = loaded.map_or((text, base), |p| (p.text.as_ref(), p.from));
-        let content = if language == "diff" { copy::changed_lines(shown) } else { shown };
+        let content = if language == "diff" && offset == 0 { copy::changed_lines(shown) } else { shown };
         let file = match (&self.block.body, leaf) {
             (Body::Work(group), Leaf::Operation { index, field: OperationField::Diff, part }) => group.operations.get(index as usize).and_then(|r| r.result.changes.get(part as usize)).map(|c| c.moved_to.as_deref().unwrap_or(&c.path)),
             _ => None,
         };
-        self.listing(Listing { text: content, leaf, base: offset as usize + shown.len() - content.len(), language, file, lines: None, max_height: Some(self.px(240.)), fold: true });
+        self.mapped_listing(Listing { text: content, leaf, base: offset as usize + shown.len() - content.len(), language, file, lines: None, max_height: Some(self.px(240.)), fold: true }, None, offset != 0);
         let partial = match leaf {
             Leaf::Operation { field: OperationField::Output, .. } => base > 0,
             _ => (65533..=65536).contains(&text.len()),
@@ -669,6 +669,10 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let gap = self.px(6.);
         if page.is_none() {
             self.button(row, self.say("Show all", "Показать полностью"), Action::Page(block, leaf, 0));
+        } else if let Some(failed) = page.filter(|p| p.failed) {
+            let w = (row.w - gap) / 2.;
+            self.button(Rect { w, ..row }, self.say("Retry loading", "Повторить загрузку"), Action::Page(block, leaf, failed.from));
+            self.button(Rect { x: row.x + w + gap, w, ..row }, self.say("Close", "Закрыть"), Action::Page(block, leaf, u64::MAX));
         } else if let Some(page) = loaded {
             let w = (row.w - 2. * gap) / 3.;
             if offset > 0 {

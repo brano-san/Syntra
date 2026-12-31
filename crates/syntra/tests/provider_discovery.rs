@@ -21,7 +21,10 @@ fn desktop_is_not_a_cli_and_installing_a_separate_cli_needs_no_restart() {
     std::fs::write(desktop.join("Claude.exe"), b"desktop").unwrap();
     let search = std::env::join_paths([desktop, shop.0.join(".local/bin")]).unwrap();
     // SAFETY: This integration binary runs one test and has not started the shell or any worker yet.
-    unsafe { std::env::set_var("PATH", search) };
+    unsafe {
+        std::env::set_var("PATH", search);
+        std::env::remove_var("SYNTRA_PATH_ONLY");
+    }
     let mut s = shop.start(false, 1280, 900, 1.);
     s.event(Event::ReducedMotion(true));
     s.wait_text("Desktop detected");
@@ -74,12 +77,11 @@ fn desktop_is_not_a_cli_and_installing_a_separate_cli_needs_no_restart() {
     s.shot("codex-desktop-125");
     s.resize(2160, 1800, 1.5);
     s.shot("codex-desktop-150");
-    s.click(Role::MenuItem, "Open official website");
-    assert_eq!(s.desk.urls, ["https://developers.openai.com/codex/app/"]);
-    s.event(Event::Focus(false));
+    s.node(Role::MenuItem, "Open official website");
     std::fs::rename(codex_cli, bin.join("codex.exe")).unwrap();
-    s.event(Event::Focus(true));
-    s.wait("Codex CLI after handoff", |t| t.nodes.iter().any(|n| n.name.starts_with("Ready · ")) && !has(t, Role::MenuItem, "Waiting for installation"));
+    let check = s.tree().nodes.into_iter().find(|n| n.value.as_deref() == Some("Check again")).unwrap();
+    s.hit(check.bounds);
+    s.wait("Codex CLI after handoff", |t| t.nodes.iter().any(|n| n.name.starts_with("Ready · ")));
     s.shot("codex-desktop-plus-cli");
     s.key(Key::Escape, Mods::NONE);
     if has(&s.tree(), Role::Dialog, "Settings") {

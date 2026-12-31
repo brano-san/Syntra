@@ -3,6 +3,7 @@ use windows::core::{PCWSTR, w};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HLOCAL, LocalFree, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0};
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject, INFINITE};
 
 pub(super) struct Channel(usize);
@@ -23,6 +24,7 @@ impl Channel {
             let _ = LocalFree(Some(HLOCAL(descriptor.0)));
             let channel = Self(handle.map_err(io::Error::other)?.0 as usize);
             if existed {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
                 channel.signal()?;
                 Ok(None)
             } else {
@@ -30,10 +32,10 @@ impl Channel {
             }
         }
     }
-    pub(super) fn wait(&self) -> io::Result<bool> {
+    pub(super) fn wait(&self) -> io::Result<Option<String>> {
         // SAFETY: The worker holds an Arc to this event throughout the wait.
         if unsafe { WaitForSingleObject(self.handle(), INFINITE) } == WAIT_OBJECT_0 {
-            Ok(true)
+            Ok(Some(String::new()))
         } else {
             Err(io::Error::last_os_error())
         }

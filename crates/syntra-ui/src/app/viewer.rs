@@ -100,7 +100,7 @@ impl RichFile {
         let block = Arc::new(Block { id: BlockId(0), revision: 1, at_ms: 0, body: Body::Plan { key: "document".into(), steps: vec![], proposal: Some(text) } });
         let mut doc = Document::new(vec![BlockMeta::of(&block)]);
         doc.supply([block]);
-        Self { view: TranscriptView::new(SessionId(key), ViewState { scroll, ..Default::default() }), doc }
+        Self { view: TranscriptView::of_file(SessionId(key), ViewState { scroll, ..Default::default() }), doc }
     }
 }
 

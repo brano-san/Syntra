@@ -11,11 +11,15 @@ pub(super) fn opening(meta: &SessionMeta, source: NativeId) -> Open {
 }
 
 pub(super) fn idle(s: &Session) -> bool {
-    settled(s) && s.state.status().turn.is_none()
+    settled(s) && s.waiting.is_none() && s.state.status().turn.is_none()
 }
 
-pub(super) fn settled(s: &Session) -> bool {
-    !s.failed && !s.replacing && s.pending.is_none() && s.waiting.is_none() && s.binding.is_none() && s.resuming.is_none() && s.state.status().approvals.is_empty()
+pub(super) fn can_clear_active(s: &Session) -> bool {
+    settled(s) && s.waiting.as_ref().is_none_or(|key| s.meta.provider == ProviderKind::Claude && s.state.transcript().is_sent_prompt(key))
+}
+
+fn settled(s: &Session) -> bool {
+    !s.failed && s.restarting.is_none() && !s.replacing && s.pending.is_none() && s.binding.is_none() && s.resuming.is_none() && s.state.status().approvals.is_empty()
 }
 
 impl Engine {
@@ -38,13 +42,16 @@ impl Engine {
             self.reject(id, None, RejectReason::Busy);
             return;
         }
+        self.replace_wait(id);
         if let Some(value) = enforce {
             if let Some(s) = self.sessions.get_mut(&id) {
                 s.enforce_sandbox = value;
             }
         }
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.restarting = Some((connection, self.now + GRACE + Duration::from_secs(2)));
+        }
         self.disconnect(id, DisconnectReason::Requested, String::new());
-        self.reconnect(id);
     }
 
     fn fork_parent(&self, parent: SessionId, connection: Option<ConnectionId>, source: &NativeId) -> Option<(&SessionMeta, u32)> {
@@ -66,7 +73,8 @@ impl Engine {
         let ForkRequest { parent, connection, revision, source, settings, name, prompt, background, branch } = request;
         if let Some(point) = branch {
             let original = if let Some(s) = self.sessions.get(&parent) {
-                (s.connection() == connection && !s.failed && !s.replacing && (!point.native || s.state.status().ready.as_ref().is_some_and(|r| r.capabilities.fork_at_turn && r.external_id == source))).then_some((&s.meta, s.state.transcript().len() as u32))
+                (s.connection() == connection && !s.failed && s.restarting.is_none() && !s.replacing && (!point.native || s.state.status().ready.as_ref().is_some_and(|r| r.capabilities.fork_at_turn && r.external_id == source)))
+                    .then_some((&s.meta, s.state.transcript().len() as u32))
             } else {
                 self.saved.get(&parent).filter(|_| connection.is_none() && !point.native).map(|(m, r)| (m, r.next_block))
             };

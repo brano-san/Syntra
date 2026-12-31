@@ -7,9 +7,9 @@ use crate::notifications::Desktop;
 use syntra_ui::app::notifications::Request as NotificationRequest;
 use crate::locale;
 use crate::runtime::Runtime;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use crate::runtime::ports::Error;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use syntra_core::ids::SessionId;
 use syntra_core::phrase;
 use syntra_core::target::Target;
@@ -21,6 +21,7 @@ use syntra_gfx::text::{Gfx, TextBackend};
 use syntra_ui::app::App;
 use syntra_ui::effect::{Effect, Update};
 use syntra_ui::model::HostStatus;
+use syntra_ui::zone::Zone;
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
@@ -31,11 +32,59 @@ const SAVE_TOKEN: u64 = u64::MAX;
 const RETRY: Duration = Duration::from_millis(4);
 const SHOW_WITHIN: Duration = Duration::from_millis(500);
 const ASK_PROVIDERS_AFTER: Duration = Duration::from_millis(1200);
+const ZONE_LIFETIME_MS: u64 = 86_400_000;
+const ALARM_STEP_MS: i64 = 60_000;
+
+fn wall_clock() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+struct Alarm {
+    deadline: i64,
+    _cancel: Sender<()>,
+}
+
+impl Alarm {
+    fn set(deadline: i64, waker: Arc<dyn Waker>) -> std::io::Result<Self> {
+        let (cancel, cancelled) = bounded(0);
+        thread::Builder::new().name("reset-reminder".into()).spawn(move || loop {
+            let left = deadline.saturating_sub(wall_clock());
+            if left <= 0 {
+                waker.wake();
+                return;
+            }
+            if cancelled.recv_timeout(Duration::from_millis(left.min(ALARM_STEP_MS) as u64)) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+        })?;
+        Ok(Self { deadline, _cancel: cancel })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Closing {
+    Quit,
+    Unreachable,
+    Detach,
+    Keep,
+    Confirm,
+}
+
+fn closing(working: bool, can_reopen: bool, reachable: bool, kept: bool) -> Closing {
+    match (working, can_reopen) {
+        (false, _) => Closing::Quit,
+        (true, true) if reachable => Closing::Detach,
+        (true, true) => Closing::Unreachable,
+        (true, false) if kept => Closing::Confirm,
+        (true, false) => Closing::Keep,
+    }
+}
 
 pub struct Shell {
     app: App,
     desktop: Option<Desktop>,
     updater: Option<crate::update::Port>,
+    update_failure: Failure,
     runtime: Option<Runtime>,
     hosts: Option<Hosts>,
     monitor: Option<Monitor>,
@@ -49,6 +98,8 @@ pub struct Shell {
     began: Instant,
     asked: HashSet<Target>,
     local_due: Option<Instant>,
+    zone: Option<(i64, Zone)>,
+    alarm: Option<Alarm>,
     initialized: bool,
     russian_system: bool,
     russian: bool,
@@ -63,6 +114,7 @@ pub struct Shell {
     shown: bool,
     hidden: bool,
     detached: bool,
+    kept: bool,
     close_pending: bool,
     owner: Option<crate::owner::Owner>,
     standalone: bool,
@@ -75,6 +127,7 @@ impl Shell {
             app: App::new(russian_system),
             desktop: None,
             updater: None,
+            update_failure: Failure::Io,
             runtime: None,
             hosts: None,
             monitor: None,
@@ -88,6 +141,8 @@ impl Shell {
             began: Instant::now(),
             asked: HashSet::new(),
             local_due: None,
+            zone: None,
+            alarm: None,
             initialized: false,
             russian_system,
             russian: false,
@@ -102,6 +157,7 @@ impl Shell {
             shown: true,
             hidden: false,
             detached: false,
+            kept: false,
             close_pending: false,
             owner: None,
             standalone: false,
@@ -115,7 +171,7 @@ impl Shell {
         self
     }
 
-    fn reattach(&mut self, cx: &mut dyn WindowCx) {
+    fn reattach(&mut self, token: &str, cx: &mut dyn WindowCx) {
         if self.hidden || self.app.should_hide() {
             return;
         }
@@ -125,7 +181,11 @@ impl Shell {
             cx.background_indicator(None);
             self.app.event(Event::Visible(true), cx);
         }
-        cx.activate();
+        if token.is_empty() {
+            cx.activate();
+        } else {
+            cx.activate_with(token);
+        }
         cx.request_frame();
     }
 
@@ -138,27 +198,40 @@ impl Shell {
             cx.request_frame();
             return;
         }
-        if self.standalone && self.initialized && self.app.background_enabled() && (cfg!(windows) || self.app.has_managed_work()) {
-            if self.runtime.is_none() || !self.owner.as_ref().is_some_and(crate::owner::Owner::ready) {
+        let keeps_running = self.standalone && !self.hidden && self.initialized && self.app.background_enabled() && (cfg!(windows) && cx.can_reopen() || self.app.has_managed_work());
+        let reachable = self.runtime.is_some() && self.owner.as_ref().is_some_and(crate::owner::Owner::ready);
+        match closing(keeps_running, cx.can_reopen(), reachable, self.kept) {
+            Closing::Quit => self.app.event(Event::CloseRequested, cx),
+            Closing::Unreachable => {
                 self.app.background_unavailable();
                 cx.request_frame();
-                return;
             }
-            if !cx.background_indicator(Some(if self.russian { "Syntra · Открыть Syntra" } else { "Syntra · Open Syntra" })) {
-                self.app.tray_unavailable();
+            Closing::Detach => {
+                if !cx.background_indicator(Some(if self.russian { "Syntra · Открыть Syntra" } else { "Syntra · Open Syntra" })) {
+                    self.app.tray_unavailable();
+                    cx.request_frame();
+                    return;
+                }
+                if self.owner.as_ref().and_then(crate::owner::Owner::activated).is_some() {
+                    syntra_gfx::diagnostics::event("window.stale_ipc", 0);
+                }
+                self.detached = true;
+                self.shown = false;
+                self.app.event(Event::Visible(false), cx);
+                self.app.detach_window(cx);
+                cx.hide();
+            }
+            Closing::Keep => {
+                self.kept = true;
+                self.app.keep_window();
                 cx.request_frame();
-                return;
+                cx.minimize();
             }
-            if self.owner.as_ref().is_some_and(crate::owner::Owner::activated) {
-                syntra_gfx::diagnostics::event("window.stale_ipc", 0);
+            Closing::Confirm => {
+                self.app.confirm_close();
+                cx.request_frame();
+                cx.attention();
             }
-            self.detached = true;
-            self.shown = false;
-            self.app.event(Event::Visible(false), cx);
-            self.app.detach_window(cx);
-            cx.hide();
-        } else {
-            self.app.event(Event::CloseRequested, cx);
         }
     }
 
@@ -180,6 +253,7 @@ impl Shell {
     }
 
     pub fn without_updates(mut self, error: Failure) -> Self {
+        self.update_failure = error;
         self.app.update_status(Status { phase: Phase::Failed(error), ..Status::default() });
         self
     }
@@ -249,15 +323,31 @@ impl Shell {
         }
     }
 
+    fn startup_text(&self, message: &str) -> String {
+        phrase::pick(message, if self.loaded { self.russian } else { self.russian_system }).into_owned()
+    }
+
     fn follow_clock(&mut self) {
-        let seconds = locale::utc_offset_seconds();
-        self.app.set_utc_offset(Duration::from_secs(seconds.unsigned_abs()), seconds < 0);
+        let now = wall_clock();
+        let current = self.zone.as_ref().is_some_and(|(at, zone)| now.abs_diff(*at) < ZONE_LIFETIME_MS && zone.offset(now) == locale::utc_offset_ms(now));
+        if !current {
+            let zone = Zone::around(now, locale::utc_offset_ms);
+            self.app.set_zone(zone.clone());
+            self.zone = Some((now, zone));
+        }
+    }
+
+    fn follow_reminders(&mut self) {
+        let deadline = self.app.remind_resets(wall_clock());
+        if self.alarm.as_ref().map(|alarm| alarm.deadline) != deadline {
+            self.alarm = deadline.zip(self.waker.clone()).and_then(|(deadline, waker)| Alarm::set(deadline, waker).ok());
+        }
     }
 
     fn receive(&mut self, cx: &mut dyn WindowCx) {
-        if self.owner.as_ref().is_some_and(crate::owner::Owner::activated) && !self.close_pending {
+        if let Some(token) = self.owner.as_ref().and_then(crate::owner::Owner::activated).filter(|_| !self.close_pending) {
             syntra_gfx::diagnostics::event("window.activate_ipc", 0);
-            self.reattach(cx);
+            self.reattach(&token, cx);
         }
         if let Some(reading) = self.monitor.as_ref().and_then(Monitor::receive) {
             self.app.set_process_usage(Some(reading));
@@ -277,8 +367,7 @@ impl Shell {
                 return;
             }
             Some(Boot::Failed(message)) => {
-                let message = syntra_core::phrase::pick(&message, self.russian).into_owned();
-                self.app.hold(Some(message));
+                self.app.hold(Some(self.startup_text(&message)));
                 self.boot = None;
                 cx.request_frame();
             }
@@ -310,6 +399,10 @@ impl Shell {
         }
         while let Some(ask) = self.asks.as_ref().and_then(|asks| asks.try_recv().ok()) {
             match ask {
+                Ask::Failed(message) => {
+                    self.app.update(Update::Failure { session: None, message: message.into() });
+                    cx.request_frame();
+                }
                 Ask::CopyPng(png) => {
                     if !cx.set_clipboard_png(&png) {
                         let message = phrase!("Could not put the image on the clipboard. Close any clipboard dialog and try again.", "Не удалось поместить изображение в буфер обмена. Закройте окно буфера обмена и повторите попытку.");
@@ -362,7 +455,7 @@ impl Shell {
         for effect in effects {
             if let Effect::Update(request) = effect {
                 let Some(port) = &mut self.updater else {
-                    self.app.update_status(Status { phase: Phase::Failed(Failure::Io), ..Status::default() });
+                    self.app.update_status(Status { phase: Phase::Failed(self.update_failure), ..Status::default() });
                     continue;
                 };
                 if request != Request::Restart {
@@ -384,16 +477,16 @@ impl Shell {
             if self.waiting.len() >= 256 && !closing {
                 let message = syntra_core::phrase::pick(&Error::Busy.to_string(), self.russian).into_owned();
                 let session = match &effect {
-                    Effect::CheckAttachments { request, .. } => {
-                        self.app.update(Update::AttachmentsChecked { request: *request, available: false });
+                    Effect::Maintain { request, .. } | Effect::DownloadNpm { request, .. } => {
+                        self.app.update(Update::Maintenance { request: *request, result: Err(syntra_ui::effect::MaintenanceFailure::Busy) });
                         None
                     }
                     Effect::Authenticate { request, .. } => {
                         self.app.update(Update::Authentication { request: *request, result: syntra_ui::effect::AuthResult::Busy });
                         None
                     }
-                    Effect::Maintain { request, .. } => {
-                        self.app.update(Update::Maintenance { request: *request, result: Err(syntra_ui::effect::MaintenanceFailure::Busy) });
+                    Effect::CheckAttachments { request, .. } => {
+                        self.app.update(Update::AttachmentsChecked { request: *request, available: false });
                         None
                     }
                     Effect::RecheckProvider { target, provider } => {
@@ -412,11 +505,11 @@ impl Shell {
                         self.app.update(Update::SubmissionResult { session: *session, message: item.message.clone(), stored: false });
                         Some(*session)
                     }
-                    Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Take(_) } => {
+                    Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Take(_), .. } => {
                         self.app.update(Update::SubmissionResult { session: *session, message: message.clone(), stored: false });
                         Some(*session)
                     }
-                    Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Finish(_) } => {
+                    Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Finish(_), .. } => {
                         self.app.update(Update::QueueEditFinished { session: *session, message: message.clone(), success: false });
                         Some(*session)
                     }
@@ -499,7 +592,7 @@ impl Shell {
         let shown = self.shown && !self.hidden;
         self.next_visible.clear();
         self.next_visible.extend(self.app.visible_session_ids());
-        if (shown != self.visible.0 || self.next_visible != self.visible.1) && runtime.visible(shown, self.next_visible.clone()).is_ok() {
+        if (shown != self.visible.0 || self.next_visible != self.visible.1) && runtime.visible_with_drafts(shown, self.next_visible.clone(), self.app.draft_session_ids()).is_ok() {
             self.visible.0 = shown;
             std::mem::swap(&mut self.visible.1, &mut self.next_visible);
         }
@@ -523,7 +616,40 @@ impl Shell {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn open_diagnostics(&self, folder: &'static Path, _: &mut dyn WindowCx) {
+        let publish = self.runtime.as_ref().map(Runtime::publisher);
+        syntra_gfx::diagnostics::folder_opened(true);
+        let failed = move || {
+            syntra_gfx::diagnostics::folder_opened(false);
+            if let Some(publish) = &publish {
+                let message = phrase!("The log folder did not open. Check your file manager and install xdg-desktop-portal or xdg-utils.", "Папка журналов не открылась. Проверьте файловый менеджер и установите xdg-desktop-portal или xdg-utils.");
+                publish(Update::Failure { session: None, message: message.into() });
+            }
+        };
+        let late = failed.clone();
+        let started = thread::Builder::new().name("syntra-open-folder".into()).spawn(move || {
+            if !syntra_linux::open_path(folder, late.clone()) {
+                late();
+            }
+        });
+        if started.is_err() {
+            failed();
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn open_diagnostics(&self, folder: &'static Path, cx: &mut dyn WindowCx) {
+        syntra_gfx::diagnostics::folder_opened(cx.open_path(folder));
+    }
+
     fn settle(&mut self, cx: &mut dyn WindowCx) {
+        #[cfg(windows)]
+        if self.loaded && !self.hidden && syntra_gfx::diagnostics::take_interrupted() {
+            let message = phrase!("Syntra closed unexpectedly last time. Check your recent messages and drafts.", "В прошлый раз Syntra завершилась неожиданно. Проверьте последние сообщения и черновики.");
+            self.app.update(Update::Failure { session: None, message: message.into() });
+            cx.request_frame();
+        }
         if self.close_pending && (self.initialized || self.boot.is_none() && self.runtime.is_none()) {
             self.close_pending = false;
             self.close_window(cx);
@@ -534,9 +660,7 @@ impl Shell {
             cx.request_frame();
         }
         if let Some(folder) = syntra_gfx::diagnostics::take_folder() {
-            if !cx.open_path(folder) {
-                syntra_gfx::diagnostics::folder_failed()
-            }
+            self.open_diagnostics(folder, cx);
         }
         if self.app.drain_background() || !self.shown && self.runtime.is_some() && self.updates.as_ref().is_some_and(|rx| !rx.is_empty()) {
             if let Some(waker) = &self.waker {
@@ -545,7 +669,7 @@ impl Shell {
         }
         if !cfg!(windows) && self.detached && !self.app.should_hide() {
             if self.runtime.is_none() || !self.owner.as_ref().is_some_and(crate::owner::Owner::ready) {
-                self.reattach(cx);
+                self.reattach("", cx);
             } else if !self.app.has_managed_work() && self.updates.as_ref().is_none_or(Receiver::is_empty) && self.waiting.is_empty() {
                 self.app.event(Event::CloseRequested, cx);
             }
@@ -557,14 +681,16 @@ impl Shell {
                 cx.background_indicator(None);
                 self.detached = false;
             }
+            self.owner = None;
             cx.hide();
         }
         self.sync_monitor();
+        self.follow_reminders();
         if let Some(desktop) = &mut self.desktop {
             desktop.post(&mut self.app, self.waker.as_ref());
-            if desktop.receive(&mut self.app, cx) {
+            if let Some(token) = desktop.receive(&mut self.app, cx) {
                 syntra_gfx::diagnostics::event("window.activate_toast", 0);
-                self.reattach(cx);
+                self.reattach(&token, cx);
             }
         }
         self.app.flush_window(cx);
@@ -600,7 +726,7 @@ impl Application for Shell {
         let loader = self.loader.take().unwrap_or_else(prepare);
         match loader.and_then(|sender| sender.try_send(outlets).map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))) {
             Ok(()) => self.boot = Some(boot_rx),
-            Err(error) => self.app.hold(Some(phrase::pick(&Error::from(error).context(phrase!("Could not start Syntra’s background service.", "Не удалось запустить фоновую службу Syntra.")).to_string(), self.russian).into_owned())),
+            Err(error) => self.app.hold(Some(self.startup_text(&Error::from(error).context(phrase!("Could not start Syntra’s background service.", "Не удалось запустить фоновую службу Syntra.")).to_string()))),
         }
     }
 
@@ -614,6 +740,7 @@ impl Application for Shell {
                     | Event::Key { pressed: true, .. }
                     | Event::Text(_)
                     | Event::Preedit(_)
+                    | Event::Commit(_)
                     | Event::Clipboard { .. }
                     | Event::Picked { .. }
                     | Event::Files { .. }
@@ -631,10 +758,15 @@ impl Application for Shell {
                 Some(path) => self.save(path),
                 None => self.saving = None,
             },
+            Event::PickFailed { token: SAVE_TOKEN } => {
+                self.saving = None;
+                self.app.dialog_unavailable();
+                cx.request_frame();
+            }
             Event::Wake => self.receive(cx),
             Event::CloseRequested => self.close_window(cx),
-            Event::TrayOpen if self.detached => self.reattach(cx),
-            Event::Visible(true) if !cfg!(windows) && self.detached => self.reattach(cx),
+            Event::TrayOpen if self.detached => self.reattach("", cx),
+            Event::Visible(true) if !cfg!(windows) && self.detached => self.reattach("", cx),
             Event::Visible(true) if self.detached => syntra_gfx::diagnostics::event("window.ignored_resize", 0),
             _ if !self.initialized && !self.startup_event(&event) => {}
             other => {
@@ -643,6 +775,7 @@ impl Application for Shell {
                 }
                 if let Event::Visible(shown) = other {
                     self.shown = shown;
+                    self.kept &= !shown;
                 }
                 self.app.event(other, cx);
             }

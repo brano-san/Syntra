@@ -288,8 +288,8 @@ fn long_running_turn_shows_minutes_and_seconds() {
     }
     let pixels = screen.shot(&mut scene).unwrap();
     let tree = scene.accessibility().unwrap();
-    assert!(stage::has(&tree, Role::Status, "Работаю · 31 мин "));
-    assert!(!stage::has(&tree, Role::Status, "1897 с"));
+    assert!(stage::has(&tree, Role::Status, "Работаю") && stage::has(&tree, Role::Text, "31 мин "));
+    assert!(!stage::has(&tree, Role::Text, "1897 с"));
     if let Some(folder) = env::var_os("SYNTRA_SHOTS") {
         std::fs::create_dir_all(&folder).unwrap();
         let file = std::fs::File::create(std::path::Path::new(&folder).join("duration-ru.png")).unwrap();

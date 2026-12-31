@@ -48,7 +48,7 @@ impl Review {
         };
         let mut rows = vec![
             Item::new(format!("/{} · {}", self.name, self.provider.label()), Action::Disabled),
-            Item::new(format!("{} · {} · {}", l.target(&self.root.target), self.model, l.permission(self.settings.permissions)), Action::Disabled),
+            Item::new(format!("{} · {} · {}", l.target(&self.root.target), self.model, l.provider_permission(self.provider.is_acp(), self.settings.permissions)), Action::Disabled),
             Item::new(self.root.path.as_ref(), Action::Disabled),
             Item::new(warning, Action::Disabled),
         ];
@@ -56,6 +56,8 @@ impl Review {
         let extra = match (self.name.as_str(), l.0) {
             ("ship", true) if args.trim() != "stop" => Some("Может создать коммит, отправить код, открыть пул-реквест и публиковать исправления в ходе наблюдения."),
             ("ship", false) if args.trim() != "stop" => Some("May commit and push code, open a pull request and keep publishing fixes while monitoring it."),
+            ("loop", true) => Some("После 10 минут простоя Syntra может остановить Claude. Запланированные запуски могут быть пропущены."),
+            ("loop", false) => Some("Syntra may stop Claude after 10 idle minutes. Scheduled runs may be missed."),
             ("schedule" | "routines", true) => Some("Команда может создать или запустить облачную задачу, которая расходует лимит даже при закрытой Syntra."),
             ("schedule" | "routines", false) => Some("This may create or start a cloud task that uses quota even when Syntra is closed."),
             ("auto-mode-setup", true) if !args.contains("scope=project depth=here") => Some("Проверьте область анализа. Она может включать историю команд, другие проекты и недавние чаты. Claude предложит правила и не применит их автоматически."),
@@ -115,7 +117,7 @@ impl App {
             return Err(l.t(L::Choose));
         }
         match self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login)) {
-            Some(ProviderSetup::SignedOut { .. }) => return Err(l.t(L::Login)),
+            Some(ProviderSetup::SignedOut { .. }) => return Err(l.t(L::LoginRequired)),
             Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. }) => return Err(l.t(L::Install)),
             Some(ProviderSetup::Incompatible { .. }) => return Err(l.t(L::IncompatibleCli)),
             Some(ProviderSetup::Foreign { .. }) => return Err(l.t(L::Foreign)),
@@ -136,7 +138,7 @@ impl App {
         if c.outbox.adding.is_some() || c.outbox.taking.is_some() || c.outbox.state.busy || !c.outbox.state.items.is_empty() || c.outbox.claude.as_ref().is_some_and(|p| p.queued.is_some()) {
             return Err(phrase!("Wait for the message queue to clear before running an agent command.", "Перед запуском команды агента дождитесь, пока очередь сообщений опустеет."));
         }
-        if c.attaching > 0 || self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id)) {
+        if c.attaching > 0 || self.requests.values().any(|r| matches!(r, Request::Clipboard(Recipient::Composer(s)) | Request::Files(s) if *s == id)) {
             return Err(phrase!("Finish selecting or pasting files before running the command.", "Сначала завершите выбор или вставку файлов."));
         }
         let draft = &c.editor.draft;

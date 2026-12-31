@@ -284,7 +284,12 @@ impl TranscriptView {
         let distance = |t: &TextHit| (y - t.rect.bottom() as f64).max(t.rect.y as f64 - y).max(0.);
         let nested =
             |t: &TextHit| self.interact.bars.iter().any(|b| !b.horizontal && b.region.is_some_and(|(id, leaf, _)| id == t.block && leaf == t.leaf) && b.area.x < t.clip.right() && b.area.y < t.clip.bottom() && t.clip.x < b.area.right() && t.clip.y < b.area.bottom());
-        let Some(t) = self.interact.texts.iter().filter(|t| t.block == block && t.laid.rich.origin().is_some() && t.laid.layout.is_complete() && !nested(t)).min_by(|a, b| distance(a).total_cmp(&distance(b))) else {
+        let missing = self.interact.missing.iter().any(|(_, id)| *id == block);
+        let candidate = |t: &&TextHit| {
+            let visible = if missing { t.block > block && t.rect.y < self.scroll.area.bottom() && t.rect.y.max(t.clip.y) < t.rect.bottom().min(t.clip.bottom()) } else { t.block == block };
+            visible && t.laid.rich.origin().is_some() && t.laid.layout.is_complete() && !nested(t)
+        };
+        let Some(t) = self.interact.texts.iter().filter(candidate).min_by(|a, b| distance(a).total_cmp(&distance(b))) else {
             return fallback;
         };
         let rich = &t.laid.rich;
@@ -296,9 +301,9 @@ impl TranscriptView {
         if rich.visible(source) != row.range.start {
             return fallback;
         }
-        let mut at = pos(block, t.leaf, source as u64);
-        at.after = at == first(block);
-        let offset = (top - self.heights.top(i)) - (t.local_y + layout.caret(row.range.start, false).y) as f64 / scale;
+        let mut at = pos(t.block, t.leaf, source as u64);
+        at.after = at == first(t.block);
+        let offset = (top - self.heights.top(t.block.0 as usize)) - (t.local_y + layout.caret(row.range.start, false).y) as f64 / scale;
         Scroll::Reading { at, offset }
     }
 
@@ -394,9 +399,18 @@ impl TranscriptView {
         }
         let fraction = drag.fraction();
         if drag.bar.region.is_some() {
-            self.pan(drag.bar, fraction * drag.bar.max, input);
+            self.pan(drag.bar, drag.target(fraction, drag.bar.max), input);
         } else {
             self.seek(drag.target(fraction, self.scroll.max), fraction == 1., input)
+        }
+    }
+
+    pub(super) fn refresh_nested_drag(&mut self, bar: Bar) {
+        if let Some(Drag::Bar(drag)) = &mut self.interact.drag {
+            if drag.bar.region == bar.region && !drag.bar.horizontal && !bar.horizontal && drag.bar.max != bar.max {
+                drag.bar = bar;
+                drag.pivot = Some((drag.fraction(), bar.position));
+            }
         }
     }
 

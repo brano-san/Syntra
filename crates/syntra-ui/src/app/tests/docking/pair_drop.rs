@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn pair_drop_keeps_both_tab_strip_edges_for_reordering() {
+    for right in [true, false] {
+        let mut a = scene(2);
+        let mut cx = Window::default();
+        frame(&mut a, 1920.);
+        let (pane, r) = a.solved.panes[usize::from(right)];
+        a.run(Action::New(pane), Rect::default(), &mut cx);
+        let tab = a.active().unwrap();
+        a.run(Action::New(pane), Rect::default(), &mut cx);
+        frame(&mut a, 1920.);
+        let x = if right { r.x + 8. } else { r.x + r.w - 8. };
+        drag(&mut a, &mut cx, Action::Tab(tab), x, r.y + 15., None);
+        assert_eq!(a.layout.focus_history().len(), 2);
+        assert_eq!(a.layout.pane(pane).unwrap().tabs[if right { 0 } else { 2 }].id, tab);
+    }
+}
+
+#[test]
+fn pair_drop_falls_back_to_column_for_uneven_neighbours() {
+    let mut a = scene(2);
+    let mut cx = Window::default();
+    frame(&mut a, 1920.);
+    a.run(Action::Focus(a.solved.panes[1].0), Rect::default(), &mut cx);
+    a.run(Action::Split(Side::Bottom), Rect::default(), &mut cx);
+    frame(&mut a, 1920.);
+    assert_eq!(a.solved.panes.len(), 3);
+    let r = a.solved.dividers.iter().find(|d| d.axis == Axis::Horizontal).unwrap().area;
+    let (x, y) = (r.x, r.y + r.h - 30.);
+    let pane = a.layout.focused();
+    sidebar_press(&mut a, &mut cx, Action::New(pane));
+    a.event(Event::MouseMove { x, y, mods: Mods::NONE }, &mut cx);
+    assert!(matches!(&a.capture, Some(Capture::Drag(d)) if d.pair.is_none() && matches!(d.dest, Some(Destination::Edge { .. })) && d.preview.is_some()));
+    release(&mut a, &mut cx, x, y);
+    assert_eq!(a.layout.focus_history().len(), 4);
+}
+
+#[test]
 fn pair_drop_preview_is_the_committed_rectangle_and_zoom_restores_it() {
     for above in [true, false] {
         let mut a = scene(3);

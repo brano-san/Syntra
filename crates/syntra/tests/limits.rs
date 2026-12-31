@@ -15,7 +15,8 @@ fn verify(info: &str, start: u64, end: u64) {
     for (minutes, window) in [(300, "5h · used 70%, left 30%"), (10080, "7d · used 35%, left 65%")] {
         assert!(
             (start..=end).any(|at| {
-                let reset = (at + minutes).strict_add_signed(syntra::locale::utc_offset_seconds() / 60);
+                let reset = at + minutes;
+                let reset = reset.strict_add_signed(syntra::locale::utc_offset_ms(reset as i64 * 60_000) / 60_000);
                 let line = info.lines().find(|line| line.contains(window)).unwrap_or_default();
                 line.ends_with(&format!("{:02}:{:02}", (reset / 60) % 24, reset % 60)) && !line.contains("UTC")
             }),

@@ -27,7 +27,7 @@ impl Cancellation {
         }
     }
 
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
 }
@@ -35,18 +35,23 @@ impl Cancellation {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
     Git,
+    TurnStart(SessionId, ConnectionId),
     ReadGit(u64),
     Edit(SessionId, u64),
     Copy,
     History,
     Import(u64, ProviderKind),
+    Discover(u64),
     Compare(u64),
+    Session(SessionId),
     Export(u64),
     InspectTurn(u64),
     Statistics(u64),
     TurnUsage(u64),
+    TurnGit(u64),
     Utility(u64),
     Maintenance(u64),
+    Download(u64),
     Authentication(ConnectionId),
     Fonts(u64),
     FileSuggestions(u64),
@@ -77,12 +82,15 @@ impl Key {
             Effect::Statistics { request, .. } => Key::Statistics(*request),
             Effect::SearchHistory { .. } => Key::History,
             Effect::BrowseImport { request, provider, .. } => Key::Import(*request, *provider),
+            Effect::DiscoverHistory { request, .. } => Key::Discover(*request),
             Effect::CompareHistory { request, .. } => Key::Compare(*request),
             Effect::ExportChat { request, .. } => Key::Export(*request),
             Effect::InspectTurn { request, .. } => Key::InspectTurn(*request),
             Effect::LoadTurnUsage { request, .. } => Key::TurnUsage(*request),
+            Effect::LoadTurnGit { request, .. } => Key::TurnGit(*request),
             Effect::ImportOne { request, entry, .. } => Key::Import(*request, entry.provider),
             Effect::Maintain { request, .. } => Key::Maintenance(*request),
+            Effect::DownloadNpm { request, .. } => Key::Download(*request),
             Effect::Utility { request, .. } => Key::Utility(*request),
             Effect::ListFonts(request) => Key::Fonts(*request),
             Effect::FileSuggestions { request, .. } => Key::FileSuggestions(*request),
@@ -113,9 +121,19 @@ impl Key {
 }
 
 enum Check {
+    TurnStart(SessionId, ConnectionId),
     Icon(icons::Task),
     History(Box<import::Check>),
+    Session(Box<import::Probe>),
     Edit(Box<AgentEdit>),
+}
+
+struct DiscoveryJob {
+    id: u64,
+    request: u64,
+    workspaces: Vec<syntra_core::records::Workspace>,
+    check: Box<import::Discovery>,
+    cancel: Cancellation,
 }
 
 struct Job {
@@ -131,6 +149,16 @@ struct Job {
 pub(super) struct Completed {
     id: u64,
     result: Result<Output>,
+    failed_read: Option<Box<Update>>,
+}
+
+pub(super) fn read_failure(effect: &Effect) -> Option<Update> {
+    match effect {
+        Effect::LoadBlocks { session, stream, blocks } => Some(Update::BlocksFailed { session: *session, stream: stream.clone(), requested: blocks.clone() }),
+        Effect::LoadLeaf { session, stream, block, leaf, from, .. } => Some(Update::LeafFailed { session: *session, stream: stream.clone(), block: *block, leaf: *leaf, from: *from }),
+        Effect::LoadTurnGit { request, .. } => Some(Update::TurnGit { request: *request, git: None }),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -138,6 +166,7 @@ struct Output {
     edit: Option<(SessionId, ConnectionId, NativeId, String)>,
     archive: Option<Box<import::Imported>>,
     comparison: Option<(Box<import::Check>, syntra_core::history::ComparisonResult)>,
+    session: Option<(Box<import::Probe>, import::Finding)>,
     git: Option<Box<Reply>>,
     update: Option<Update>,
     icon: Option<(ProjectId, Box<icons::Outcome>)>,
@@ -151,7 +180,10 @@ impl From<Update> for Output {
 
 pub(super) struct Pool {
     git: git::Monitor,
+    turn_heads: Sender<Job>,
+    discovery: Option<Sender<DiscoveryJob>>,
     jobs: Sender<Job>,
+    utility_jobs: Sender<Job>,
     captures: Sender<capture::Capture>,
     capture_keys: HashMap<u64, (SessionId, NativeId)>,
     image_requests: VecDeque<(u64, Effect)>,
@@ -159,6 +191,7 @@ pub(super) struct Pool {
     pub results: Receiver<Completed>,
     sender: Sender<Completed>,
     maintenance: HashMap<u64, (QuotaScope, bool)>,
+    installs: HashSet<u64>,
     utilities: HashMap<u64, (ProviderKind, Target)>,
     pending: HashMap<u64, (Key, Cancellation, usize)>,
     next: u64,
@@ -167,19 +200,19 @@ pub(super) struct Pool {
 impl Pool {
     pub(super) fn blocks_restart(&self) -> bool {
         self.pending.values().any(|(key, _, _)| matches!(key, Key::Capture(_) | Key::Import(..) | Key::Export(_) | Key::Edit(..) | Key::Utility(_) | Key::Maintenance(_) | Key::Authentication(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other(_)))
-            || !self.deferred.is_empty()
+            || self.deferred.iter().any(|(_, effect, _)| !matches!(effect, Effect::DownloadNpm { .. }))
     }
 
     pub(super) fn depths(&self) -> [usize; 4] {
-        [self.jobs.len(), self.deferred.len(), self.pending.values().map(|(_, _, b)| b).sum(), self.deferred.iter().map(|(_, _, b)| b).sum()]
+        [self.jobs.len() + self.turn_heads.len() + self.utility_jobs.len(), self.deferred.len(), self.pending.values().map(|(_, _, b)| b).sum(), self.deferred.iter().map(|(_, _, b)| b).sum()]
     }
     pub fn new(port: Arc<dyn WorkPort>) -> std::io::Result<Self> {
         let (jobs, rx) = bounded::<Job>(64);
+        let (utility_jobs, utilities_rx) = bounded::<Job>(8);
         let (captures, images) = bounded::<capture::Capture>(32);
         let (tx, results) = bounded(8);
-        for i in 0..2 {
-            let rx = rx.clone();
-            let images = images.clone();
+        for (i, rx) in [rx.clone(), rx, utilities_rx.clone(), utilities_rx].into_iter().enumerate() {
+            let images = if i < 2 { images.clone() } else { crossbeam_channel::never() };
             let tx = tx.clone();
             let port = port.clone();
             thread::Builder::new().name(format!("work-{i}")).spawn(move || loop {
@@ -190,9 +223,7 @@ impl Pool {
                     },
                     recv(rx) -> job => {
                         let Ok(job) = job else { break };
-                        let id = job.id;
-                        let result = job.cancel.check().and_then(|_| job.execute(port.as_ref()));
-                        Completed { id, result }
+                        job.complete(port.as_ref())
                     },
                 };
                 if tx.send(completed).is_err() {
@@ -200,7 +231,33 @@ impl Pool {
                 }
             })?;
         }
-        Ok(Self { sender: tx, maintenance: HashMap::new(), utilities: HashMap::new(), git: git::Monitor::default(), jobs, captures, capture_keys: HashMap::new(), image_requests: VecDeque::new(), results, deferred: VecDeque::new(), pending: HashMap::new(), next: 0 })
+        let (turn_heads, heads) = bounded::<Job>(8);
+        let completed = tx.clone();
+        thread::Builder::new().name("git-head".into()).spawn(move || {
+            for job in heads {
+                if completed.send(job.complete(port.as_ref())).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self {
+            sender: tx,
+            discovery: None,
+            maintenance: HashMap::new(),
+            installs: HashSet::new(),
+            utilities: HashMap::new(),
+            git: git::Monitor::default(),
+            turn_heads,
+            jobs,
+            utility_jobs,
+            captures,
+            capture_keys: HashMap::new(),
+            image_requests: VecDeque::new(),
+            results,
+            deferred: VecDeque::new(),
+            pending: HashMap::new(),
+            next: 0,
+        })
     }
 
     pub(super) fn cancel_login(&self, connection: ConnectionId) {
@@ -215,7 +272,7 @@ impl Pool {
         let guard = cancel.clone();
         thread::Builder::new().name("provider-login".into()).spawn(move || {
             let result = work(&guard).map(|_| Output::default());
-            let _ = sender.send(Completed { id, result });
+            let _ = sender.send(Completed { id, result, failed_read: None });
         })?;
         self.pending.insert(id, (Key::Authentication(connection), cancel, 0));
         Ok(())
@@ -253,6 +310,11 @@ impl Pool {
         self.cancel(Key::Export(request));
     }
 
+    pub(super) fn cancel_download(&mut self, request: u64) {
+        self.deferred.retain(|(_, e, _)| !matches!(e, Effect::DownloadNpm { request: id, .. } if *id == request));
+        self.cancel(Key::Download(request));
+    }
+
     pub(super) fn cancel_import(&mut self, request: Option<u64>) {
         let matches = |key| matches!(key, Key::Import(r, _) | Key::Compare(r) if request.is_none_or(|id| id == r));
         self.deferred.retain(|(_, e, _)| !matches(Key::of(e)));
@@ -261,6 +323,51 @@ impl Pool {
                 c.cancel();
             }
         }
+    }
+
+    pub(super) fn cancel_discovery(&mut self) {
+        self.deferred.retain(|(_, e, _)| !matches!(e, Effect::DiscoverHistory { .. }));
+        for (key, cancel, _) in self.pending.values() {
+            if matches!(key, Key::Discover(_)) {
+                cancel.cancel();
+            }
+        }
+    }
+
+    pub(super) fn forget_discovery(&mut self) {
+        self.cancel_discovery();
+        self.discovery = None;
+    }
+
+    fn discover(&mut self, port: Arc<dyn WorkPort>, request: u64, workspaces: Vec<syntra_core::records::Workspace>, check: Box<import::Discovery>) -> Result<()> {
+        if self.discovery.is_none() {
+            let (tx, rx) = bounded::<DiscoveryJob>(1);
+            let results = self.sender.clone();
+            thread::Builder::new().name("cli-history".into()).spawn(move || {
+                let mut cache = import::PreviewCache::default();
+                let mut next = Instant::now();
+                while let Ok(job) = rx.recv() {
+                    if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                        thread::sleep(wait);
+                    }
+                    let result = job.cancel.check().and_then(|_| {
+                        next = Instant::now() + Duration::from_secs(1);
+                        let groups = job.check.scan(port.as_ref(), &job.cancel, &job.workspaces, &mut cache)?;
+                        Ok(Update::DiscoveredHistory { request: job.request, groups }.into())
+                    });
+                    if results.send(Completed { id: job.id, result, failed_read: None }).is_err() {
+                        break;
+                    }
+                }
+            })?;
+            self.discovery = Some(tx);
+        }
+        let cancel = Cancellation::default();
+        self.next += 1;
+        let job = DiscoveryJob { id: self.next, request, workspaces, check, cancel: cancel.clone() };
+        self.discovery.as_ref().ok_or(Error::Closed)?.try_send(job).map_err(|_| Error::Busy)?;
+        self.pending.insert(self.next, (Key::Discover(request), cancel, 0));
+        Ok(())
     }
 
     pub fn cancel_all(&self) {
@@ -277,7 +384,9 @@ impl Pool {
 
     fn queue_with_check(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target], check: Option<Check>) -> Result<()> {
         let key = match (&effect, &check) {
+            (_, Some(Check::TurnStart(id, connection))) => Key::TurnStart(*id, *connection),
             (Effect::RefreshIcon(project), Some(Check::Icon(task))) if task.automatic => Key::AutoIcon(*project),
+            (_, Some(Check::Session(probe))) => Key::Session(probe.session),
             _ => Key::of(&effect),
         };
         if !matches!(key, Key::Other(_) | Key::Attach(_) | Key::Transcript(_)) {
@@ -298,7 +407,7 @@ impl Pool {
         let cancel = Cancellation::default();
         let id = self.next;
         let revisions = match &effect {
-            Effect::WatchGit { roots, .. } => roots.iter().map(|root| self.git.known.get(root).copied()).collect(),
+            Effect::WatchGit { roots, .. } => roots.iter().map(|root| if self.git.refresh.remove(root) { None } else { self.git.known.get(root).copied() }).collect(),
             _ => Vec::new(),
         };
         let utility = match &effect {
@@ -306,7 +415,12 @@ impl Pool {
             _ => None,
         };
         let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone(), revisions, check };
-        self.jobs.try_send(job).map_err(|_| Error::Busy)?;
+        let queue = match key {
+            Key::TurnStart(..) => &self.turn_heads,
+            _ if utility.is_some() => &self.utility_jobs,
+            _ => &self.jobs,
+        };
+        queue.try_send(job).map_err(|_| Error::Busy)?;
         if let Some(scope) = utility {
             self.utilities.insert(id, scope);
         }
@@ -376,6 +490,7 @@ impl Engine {
             Key::InspectTurn(request) => self.emit(Update::TurnDetails { request, preview: None }),
             Key::Statistics(request) => self.emit(Update::Statistics { request, report: None }),
             Key::TurnUsage(request) => self.emit(Update::TurnUsage { request, usage: None }),
+            Key::TurnGit(request) => self.emit(Update::TurnGit { request, git: None }),
             Key::Compare(request) => {
                 use syntra_core::history::ComparisonIssue;
                 let issue = if matches!(error, Error::Closed) { ComparisonIssue::Offline } else { ComparisonIssue::Unreadable };
@@ -394,7 +509,7 @@ impl Engine {
                 self.emit(Update::ImportFailed { request, message });
                 return;
             }
-            Key::Maintenance(request) => {
+            Key::Maintenance(request) | Key::Download(request) => {
                 self.maintenance_error(request, error);
                 return;
             }
@@ -436,8 +551,9 @@ impl Engine {
             Key::Image(_) => phrase!("Could not load the image.", "Не удалось загрузить изображение."),
             Key::GalleryIndex(_) | Key::GalleryPage(_) => phrase!("Could not load images from this chat.", "Не удалось загрузить изображения чата."),
             Key::History => phrase!("Could not search chat history.", "Не удалось выполнить поиск по истории чатов."),
+            Key::Discover(_) => phrase!("Could not check for new CLI chats.", "Не удалось проверить новые чаты CLI."),
             Key::Find(_) => phrase!("Could not search this chat.", "Не удалось выполнить поиск в чате."),
-            Key::InspectTurn(_) => phrase!("Could not load turn details.", "Не удалось загрузить подробности хода."),
+            Key::InspectTurn(_) | Key::TurnGit(_) => phrase!("Could not load turn details.", "Не удалось загрузить подробности хода."),
             Key::Statistics(_) => phrase!("Cannot load statistics.", "Не удалось загрузить статистику."),
             Key::TurnUsage(_) => phrase!("Could not load token usage for this turn.", "Не удалось загрузить расход токенов за этот ход."),
             Key::Transcript(_) => phrase!("Could not load the conversation.", "Не удалось загрузить историю чата."),
@@ -458,6 +574,26 @@ impl Engine {
     }
     pub(super) fn job(&mut self, effect: Effect) {
         let key = Key::of(&effect);
+        if let Effect::DiscoverHistory { request, workspaces } = effect {
+            if self.settings.discover_cli_history && self.closing.is_none() && !workspaces.is_empty() {
+                if self.pool.pending.values().any(|(pending, cancel, _)| *pending == key && cancel.check().is_ok()) {
+                    return;
+                }
+                self.pool.cancel_discovery();
+                if workspaces.iter().any(|w| w.root.target.is_local()) && !self.hosts.get(&Target::Local).is_some_and(|host| host.ready) {
+                    if self.pool.deferred.len() < 64 {
+                        self.pool.deferred.push_back((Target::Local, Effect::DiscoverHistory { request, workspaces }, 0));
+                        self.connect(Target::Local);
+                    }
+                    return;
+                }
+                let check = self.discovery(&workspaces);
+                if let Err(error) = self.pool.discover(self.ports.work.clone(), request, workspaces, check) {
+                    self.work_failed(key, error);
+                }
+            }
+            return;
+        }
         if let Effect::Maintain { request, target, provider, install: Some(syntra_core::maintenance::Operation::Cancel) } = &effect {
             self.cancel_install(*request, target, *provider);
             return;
@@ -605,6 +741,7 @@ impl Engine {
             return;
         }
         if let Key::Import(_, provider) = key {
+            self.pool.cancel_discovery();
             if !self.settings.enabled(provider) {
                 self.work_failed(key, Error::Unsupported);
                 return;
@@ -618,7 +755,7 @@ impl Engine {
             _ => None,
         };
         let needs_host = match &effect {
-            Effect::Maintain { target, .. } | Effect::CheckAttachments { target, .. } => Some(target),
+            Effect::Maintain { target, .. } | Effect::DownloadNpm { target, .. } | Effect::CheckAttachments { target, .. } => Some(target),
             Effect::BrowseImport { target, .. } => Some(target),
             Effect::ImportOne { entry, .. } => Some(&entry.file.target),
             Effect::Utility { root, .. } | Effect::FileSuggestions { root, .. } | Effect::ReadGit { root, .. } => Some(&root.target),
@@ -627,7 +764,7 @@ impl Engine {
             Effect::DecodeImage { target, source: ImageSource::Path(_), .. } => Some(target),
             _ => None,
         };
-        let offline = |target: &Target| (!target.is_local() || matches!(key, Key::Import(..) | Key::Maintenance(_))) && !self.hosts.get(target).is_some_and(|h| h.ready);
+        let offline = |target: &Target| (!target.is_local() || matches!(key, Key::Import(..) | Key::Maintenance(_) | Key::Download(_))) && !self.hosts.get(target).is_some_and(|h| h.ready);
         let source = match &effect {
             Effect::AttachFiles { paths, .. } => paths.iter().filter_map(|path| picked(&self.targets, Target::Local, path.to_str()?).ok()).map(|p| p.target).find(offline),
             _ => None,
@@ -645,15 +782,24 @@ impl Engine {
             self.connect(target);
             return;
         }
-        if let Effect::Maintain { request, target, provider, install } = effect {
-            if let Err(error) = self.maintain(request, QuotaScope { login: None, target, provider }, install) {
+        if matches!(key, Key::Maintenance(_) | Key::Download(_)) {
+            if let Err(error) = self.maintain(effect) {
                 self.work_failed(key, error);
             }
             return;
         }
+        let read = read_failure(&effect);
         if let Err(e) = self.pool.queue(effect, root, &self.targets) {
+            if let Some(update) = read {
+                self.emit(update);
+            }
             self.work_failed(key, e);
         }
+    }
+
+    pub(super) fn probe_session(&mut self, probe: import::Probe) -> Result<()> {
+        let effect = Effect::CompareHistory { request: 0, session: probe.session, profile: Default::default() };
+        self.pool.queue_with_check(effect, None, &[], Some(Check::Session(Box::new(probe))))
     }
 
     pub(super) fn forget_history(&mut self, session: SessionId) {
@@ -681,6 +827,17 @@ impl Engine {
         }
     }
 
+    pub(super) fn cancel_utility(&mut self, request: u64) {
+        let key = Key::Utility(request);
+        let waiting = self.pool.deferred.len();
+        self.pool.deferred.retain(|(_, effect, _)| Key::of(effect) != key);
+        if self.pool.deferred.len() < waiting {
+            self.work_failed(key, Error::Service(syntra_core::git::COPY_CANCELLED.into()));
+        } else {
+            self.pool.cancel(key);
+        }
+    }
+
     pub(super) fn completed(&mut self, job: Completed) {
         if let Ok(Output { update: Some(Update::Installing { request, event }), .. }) = &job.result {
             if matches!(self.pool.pending.get(&job.id), Some((Key::Maintenance(id), cancel, _)) if id == request && cancel.check().is_ok()) {
@@ -694,8 +851,11 @@ impl Engine {
             return;
         }
         self.pool.utilities.remove(&job.id);
+        self.pool.installs.remove(&job.id);
         if let Some((scope, install)) = self.pool.maintenance.remove(&job.id) {
-            self.finish_maintenance(key, scope, install, job.result);
+            if cancel.check().is_ok() || matches!(key, Key::Maintenance(_)) {
+                self.finish_maintenance(key, scope, install, job.result);
+            }
             return;
         }
         if self.pool.capture_keys.remove(&job.id).is_some() {
@@ -710,15 +870,37 @@ impl Engine {
                 }
             }
         }
-        if cancel.check().is_err() && !matches!(key, Key::Export(_)) {
+        if cancel.check().is_err() && !matches!(key, Key::Export(_) | Key::Utility(_)) {
             return;
+        }
+        if cancel.check().is_err() && matches!((&key, &job.result), (Key::Utility(_), Err(Error::Cancelled))) {
+            self.work_failed(key, Error::Service(syntra_core::git::COPY_CANCELLED.into()));
+            return;
+        }
+        if let Some(update) = job.failed_read {
+            self.emit(*update);
         }
         if key == Key::Git {
             self.git_reply(job.result.ok().and_then(|output| output.git).map(|reply| *reply));
             return;
         }
+        if let Key::TurnStart(id, connection) = key {
+            let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(connection)) else { return };
+            let Some(pending) = s.pending.as_mut() else { return };
+            let GitPreparation::Reading { job: expected, deadline } = pending.git else { return };
+            if expected != job.id {
+                return;
+            }
+            let base = match job.result.ok().and_then(|out| out.update) {
+                Some(Update::GitData { data: Ok(GitData::Files(stats)), .. }) if self.now < deadline && self.settings.git_turns => Some(Arc::from(stats)),
+                _ => None,
+            };
+            pending.git = GitPreparation::Done(base);
+            self.dispatch(id);
+            return;
+        }
         match job.result {
-            Ok(Output { update, icon, archive, comparison, edit, .. }) => {
+            Ok(Output { update, icon, archive, comparison, session, edit, .. }) => {
                 if let (Some((id, connection, turn, path)), Some(Update::GitData { data: Ok(GitData::Edit(result)), .. })) = (edit, &update) {
                     if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(connection) && s.state.status().last_finished_turn.as_ref() == Some(&turn)) {
                         match &**result {
@@ -733,6 +915,9 @@ impl Engine {
                 }
                 if let Some((check, result)) = comparison {
                     self.finish_comparison(*check, result);
+                }
+                if let Some((probe, finding)) = session {
+                    self.session_checked(&probe, finding);
                 }
                 if let Some(archive) = archive {
                     self.import_archive(*archive);
@@ -758,7 +943,7 @@ impl Engine {
                             self.sign_out(id);
                             self.stop(id, DisconnectReason::SignedOut, String::new())
                         }
-                        self.setup(scope.target.clone());
+                        self.setup_providers(scope.target.clone(), false);
                     }
                     if matches!(&update,Update::Attached{session,..} if !self.sessions.contains_key(session)&&!self.saved.contains_key(session)) {
                         return;
@@ -942,7 +1127,17 @@ fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limi
         }
         return Ok(ImageAccess::External(TargetPath { target: target.clone(), path: info.path.into() }));
     }
-    let relative = Path::new(path).strip_prefix(base).ok().and_then(Path::to_str).filter(|s| !s.is_empty()).unwrap_or(path);
+    let relative = if path == base {
+        root.clone()
+    } else {
+        let absolute = path.starts_with('/') || Path::new(path).is_absolute();
+        let textual = [base, root.as_str()].into_iter().find_map(|root| below(target, root, path));
+        match textual {
+            Some(textual) => textual,
+            None if absolute => aliased(port, target, &root, path, cancel)?.unwrap_or_else(|| path.to_owned()),
+            None => path.to_owned(),
+        }
+    };
     let name = if relative.split(['/', '\\']).any(|s| s == "..") {
         let mut parts = Vec::new();
         for part in relative.split(['/', '\\']) {
@@ -956,7 +1151,7 @@ fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limi
         }
         parts.join("/")
     } else {
-        relative.to_owned()
+        relative
     };
     Ok(ImageAccess::Allowed(TargetPath { target: target.clone(), path: root.into() }, name, info.size))
 }
@@ -1003,6 +1198,36 @@ fn inside(port: &dyn WorkPort, target: &Target, base: &str, path: &str, cancel: 
         Err(Error::Cancelled) => Err(Error::Cancelled),
         Err(_) => Ok(false),
     }
+}
+
+fn slash(target: &Target) -> impl Fn(char) -> bool {
+    let windows = cfg!(windows) && target.is_local();
+    move |c| c == '/' || windows && c == '\\'
+}
+
+fn below(target: &Target, root: &str, path: &str) -> Option<String> {
+    let windows = cfg!(windows) && target.is_local();
+    if path.starts_with('/') != root.starts_with('/') {
+        return None;
+    }
+    let parts = |path: &str| path.split(slash(target)).filter(|part| !matches!(*part, "" | ".")).map(str::to_owned).collect::<Vec<_>>();
+    let (root, path) = (parts(root), parts(path));
+    let same = |(one, other): (&String, &String)| one == other || windows && one.to_lowercase() == other.to_lowercase();
+    if path.len() <= root.len() || !root.iter().zip(&path).all(same) {
+        return None;
+    }
+    Some(path[root.len()..].join("/"))
+}
+
+fn aliased(port: &dyn WorkPort, target: &Target, root: &str, path: &str, cancel: &Cancellation) -> Result<Option<String>> {
+    for (at, _) in path.match_indices(slash(target)).skip(1).take(64) {
+        match stat(port, target, path[..at].to_owned(), None, cancel) {
+            Ok(found) if found.directory && within(target, root, &found.path) => return Ok(if within(target, &found.path, root) { below(target, &path[..at], path) } else { None }),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn within(target: &Target, root: &str, path: &str) -> bool {
@@ -1139,6 +1364,14 @@ fn attachment(source: TargetPath) -> Attachment {
 }
 
 impl Job {
+    fn complete(self, port: &dyn WorkPort) -> Completed {
+        let id = self.id;
+        let read = read_failure(&self.effect);
+        let result = self.cancel.check().and_then(|_| self.execute(port));
+        let failed_read = if result.is_err() { read.map(Box::new) } else { None };
+        Completed { id, result, failed_read }
+    }
+
     fn execute(self, port: &dyn WorkPort) -> Result<Output> {
         let c = &self.cancel;
         let effect = match self.effect {
@@ -1151,16 +1384,20 @@ impl Job {
         };
         let update = match effect {
             Effect::CompareHistory { .. } => {
+                if let Some(Check::Session(probe)) = self.check {
+                    let finding = probe.run(port, c)?;
+                    return Ok(Output { session: Some((probe, finding)), ..Output::default() });
+                }
                 let Some(Check::History(check)) = self.check else { return Err(Error::InvalidData) };
                 let result = check.compare(port, c);
                 return Ok(Output { comparison: Some((check, result)), ..Output::default() });
             }
             Effect::BrowseImport { request, provider, .. } => {
-                let listing = import::Roots::new(self.root.ok_or(Error::InvalidData)?, provider)?.scan(port, c).map_err(import_error)?;
+                let listing = import::Roots::browse(self.root.ok_or(Error::InvalidData)?, provider, port, c).map_err(import_error)?;
                 Update::ImportListing { request, listing }
             }
             Effect::ImportOne { request, entry, project, workspace } => {
-                let (mut archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider)?.for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
+                let (mut archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider, port, c)?.for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
                 if archive.preview.title.is_empty() {
                     archive.preview.title.clone_from(&entry.title);
                 }

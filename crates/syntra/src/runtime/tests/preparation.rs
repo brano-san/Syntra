@@ -74,7 +74,7 @@ fn preparing_the_transport_neither_creates_a_thread_nor_sends_a_draft() {
         assert!(e.sessions.is_empty());
         assert!(e.processes[&conn].members.is_empty());
         assert!(log.commands.lock().unwrap().is_empty());
-        assert!(log.host.lock().unwrap().iter().any(|cmd| matches!(cmd, HostCommand::Spawn { launch, .. } if launch.cwd.is_empty())));
+        assert!(log.host.lock().unwrap().iter().any(|cmd| matches!(cmd, HostCommand::Spawn { launch, refresh_path: false, .. } if launch.cwd.is_empty())));
         assert_eq!(start(&mut e, &log, A, ProviderKind::Codex), conn);
         advance(&mut e, 31_000);
         assert_eq!(e.sessions[&A].connection(), Some(conn));

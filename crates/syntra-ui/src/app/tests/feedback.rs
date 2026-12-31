@@ -1,4 +1,18 @@
 use super::*;
+
+#[test]
+fn paste_reports_a_failed_read_but_ignores_empty_and_stale_replies() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    for failed in [false, true] {
+        key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+        let content = ClipboardContent { failed, ..Default::default() };
+        a.event(Event::Clipboard { token: cx.token, content }, &mut cx);
+        assert_eq!(a.toast.take().map(|t| t.0), failed.then(|| a.lang().t(L::ClipboardRead).to_owned()));
+        a.event(Event::Clipboard { token: cx.token, content: ClipboardContent { failed: true, ..Default::default() } }, &mut cx);
+        assert!(a.toast.is_none());
+    }
+}
 use syntra_core::document::BlockMeta;
 use syntra_core::transcript::Block;
 
@@ -207,7 +221,8 @@ fn times_show_local_day_and_zone_only_for_dated_prompts_and_finished_answers() {
     {
         let (mut a, id) = conversation(Delivery::Accepted, vec![], false);
         a.settings.language = language;
-        a.set_utc_offset(Duration::from_secs(3 * 3600 + 30 * 60), behind);
+        let offset = (3 * 3600 + 30 * 60) * 1000;
+        a.set_zone(crate::zone::Zone::fixed(if behind { -offset } else { offset }));
         let doc = &mut a.chats.get_mut(&id).unwrap().current_mut().unwrap().document;
         for (index, time, complete) in [(2, 0, true), (3, 1_709_251_300_000, false)] {
             let block = Arc::new(Block { id: BlockId(index), revision: 1, at_ms: time, body: Body::Assistant { key: index.to_string().into(), text: "more".into(), complete, summary: None, duration_ms: None } });
@@ -276,7 +291,7 @@ fn rejected_resend_does_not_restore_history_into_an_empty_editor() {
     let patch = Patch::Put { meta: BlockMeta::of(&block), block };
     let from = a.chats[&id].revision;
     a.update(Update::Session(Batch { session: id, from, through: from + 1, changes: Arc::new(vec![Change::Block { stream: Scope::Foreground, patch }]) }));
-    a.drain();
+    apply_all(&mut a);
     assert!(matches!(&a.chats[&id].current().unwrap().document.block(BlockId(2)).unwrap().body, Body::User { delivery: Delivery::Rejected, .. }));
     assert_draft(&a, id, &Draft::default());
 }
@@ -298,7 +313,7 @@ fn busy_resend_requires_confirmation_and_never_queues_the_editor_contents() {
         a.run(confirm.clone(), Rect::default(), &mut cx);
     }
     let effects = a.take_effects();
-    let [Effect::Enqueue { session, item, during }] = effects.as_slice() else { panic!() };
+    let [Effect::Enqueue { session, item, during, .. }] = effects.as_slice() else { panic!() };
     assert_eq!(*session, id);
     assert_eq!(*during, a.chats[&id].live());
     assert!(during.is_some());
@@ -337,7 +352,7 @@ fn attachment_checks_are_bound_to_one_request_and_never_resubmit_after_a_failure
         assert!(a.take_effects().is_empty());
         a.update(Update::AttachmentsChecked { request, available });
         a.update(Update::AttachmentsChecked { request, available: true });
-        a.drain();
+        apply_all(&mut a);
         let effects = a.take_effects();
         if available {
             let [Effect::Submit(sub)] = effects.as_slice() else { panic!() };
@@ -367,7 +382,7 @@ fn resend_revalidates_the_session_after_attachment_checks() {
                 a.setup.insert(scope, model_setup("Other"));
             }
             "setup" => {
-                a.setup.insert(scope, ProviderSetup::Missing { searched: "fixture".into() });
+                a.setup.insert(scope, ProviderSetup::Missing { searched: "fixture".into(), tools: None });
             }
             "permissions" => chat.meta.settings.permissions = PermissionMode::Full,
             _ => unreachable!(),
@@ -406,12 +421,14 @@ fn unavailable_targets_and_unsettled_prompts_cannot_be_resent() {
 
 #[test]
 fn feedback25_clear_confirms_in_place_and_never_opens_an_extra_tab() {
-    for success in [false, true] {
+    for (success, manual) in [(false, false), (true, false), (true, true)] {
         let (mut app, id) = conversation(Delivery::Accepted, vec![], false);
         let chat = app.chats.get_mut(&id).unwrap();
         chat.status = SessionStatus::default();
         chat.workers = Default::default();
         chat.meta.external_id = Some("old-remote".into());
+        chat.meta.title = "Old topic".into();
+        chat.meta.titled_by_user = manual;
         chat.opened = true;
         chat.title_request = Some((736, ConnectionId(15)));
         chat.editor.select_all();
@@ -439,6 +456,7 @@ fn feedback25_clear_confirms_in_place_and_never_opens_an_extra_tab() {
         assert_eq!(chat.meta.root, original.root);
         assert_eq!(chat.meta.provider, original.provider);
         assert_eq!(chat.meta.external_id.is_none(), success);
+        assert_eq!(chat.meta.title, if success && !manual { "" } else { "Old topic" });
         assert_eq!(chat.current().unwrap().document.is_empty(), success);
         assert!(chat.clearing.is_none());
         assert_eq!(chat.opened, !success);
@@ -500,7 +518,7 @@ fn clear_rollback_keeps_followup_unsubmitted_until_a_new_context_or_explicit_cho
                 app.update(Update::ClearResult { session: id, revision: Some(revision + 2), released: true });
             }
             app.update(Update::Session(late));
-            app.drain();
+            apply_all(&mut app);
             assert!(app.chats[&id].current().unwrap().document.is_empty());
             let effects = app.take_effects();
             assert_eq!(effects.iter().filter(|e| matches!(e,Effect::Submit(p) if p.text.as_ref()=="next draft")).count(), 1);

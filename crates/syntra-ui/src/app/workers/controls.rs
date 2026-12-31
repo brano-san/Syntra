@@ -8,6 +8,10 @@ impl List {
         self.focus = Some(Op::Search);
     }
 
+    pub(in crate::app) fn focus_rows(&mut self) {
+        self.focus = None;
+    }
+
     pub(in crate::app) fn control(&self, field: u64) -> Option<Action> {
         self.menu.as_ref().or(self.focus.as_ref()).map(|op| match op {
             Op::Search => A::Field(Field::Dialog(field)),

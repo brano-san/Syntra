@@ -1,4 +1,5 @@
 use super::*;
+use syntra_core::command::ProviderSettings;
 use syntra_core::phrase;
 use syntra_core::transcript::Body;
 use syntra_store::{Decision, DecisionStep};
@@ -12,7 +13,9 @@ pub(super) const ATTACHMENT: &str = phrase!("An attachment belongs to a differen
 pub(super) const HISTORY: &str = phrase!("Cannot continue without the original chat history. Check access to the history or start a new chat.", "Для продолжения нужна исходная история чата. Проверьте доступ к истории или начните новый чат.");
 const CONFLICT: &str = phrase!("The provider returned an ID linked to another chat or history. Reopen the original chat before sending.", "Провайдер вернул идентификатор другого чата или другой истории. Откройте исходный чат перед отправкой.");
 
-fn rejection(reason: RejectReason) -> &'static str {
+pub(super) const SETTINGS_CANCELLED: &str = phrase!("Message not sent because chat settings changed. Review the settings before resending.", "Сообщение не отправлено из-за изменения настроек чата. Проверьте настройки перед повторной отправкой.");
+
+pub(super) fn rejection(reason: RejectReason) -> &'static str {
     match reason {
         RejectReason::StaleConnection => phrase!("The chat connection changed. Wait for reconnection and retry.", "Подключение чата изменилось. Дождитесь восстановления связи и повторите попытку."),
         RejectReason::StaleTurn => phrase!("This turn has finished or is stopping. Check the latest response before continuing.", "Ход уже завершён или останавливается. Проверьте последний ответ перед продолжением."),
@@ -23,6 +26,13 @@ fn rejection(reason: RejectReason) -> &'static str {
         RejectReason::Unconfirmed => phrase!("Delivery was not confirmed. Check the conversation before resending.", "Доставка не подтверждена. Перед повторной отправкой проверьте переписку."),
         RejectReason::Refused => phrase!("The command was rejected. Check the chat settings and permissions before retrying.", "Команда отклонена. Проверьте настройки чата и разрешения перед повторной попыткой."),
     }
+}
+
+pub(super) const SETTINGS_CHANGED: &str =
+    phrase!("Chat settings changed before sending. Review the model, reasoning effort and permissions, then resend.", "Настройки чата изменились до отправки. Проверьте модель, уровень усилия и разрешения, затем отправьте сообщение заново.");
+
+pub(super) fn settings_changed(current: &ProviderSettings, chosen: &ProviderSettings) -> bool {
+    current.model.is_some() && chosen.model != current.model || current.effort.as_deref().is_some_and(|e| e != "default") && chosen.effort != current.effort || current.permissions != chosen.permissions || current.fast != chosen.fast
 }
 
 impl Engine {
@@ -43,6 +53,7 @@ impl Engine {
                 Some(text) => localize(text),
                 None => *detail = Some(self.local(rejection(*reason))),
             },
+            AgentEvent::InterruptRejected { detail, .. } => localize(detail),
             AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { message }, .. } => localize(message),
             _ => {}
         }
@@ -51,22 +62,54 @@ impl Engine {
                 self.continuation_rejected(id, key);
             }
         }
+        if scope == Scope::Foreground && matches!(&event, AgentEvent::MessageSent { .. } | AgentEvent::MessageAccepted { .. } | AgentEvent::TurnStarted { .. }) {
+            if let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection().is_some() && s.meta.history.claude_unwritten) {
+                Arc::make_mut(&mut slot.meta.history).claude_unwritten = false;
+                if let Some(external) = &slot.meta.external_id {
+                    slot.open = Open::Resume(external.clone());
+                    self.save_history(id);
+                }
+            }
+        }
         self.queue_event(id, &scope, &event);
         self.capture_image(id, &mut event);
+        let now = self.now;
         let Some(slot) = self.sessions.get_mut(&id) else { return };
         if let Some(connection) = slot.connection() {
             if scope == Scope::Foreground {
                 let key = match &event {
-                    AgentEvent::MessageAccepted { key } | AgentEvent::CommandRejected { message: Some(key), .. } | AgentEvent::TurnStarted { origin: TurnOrigin::User { message: key }, .. } => Some(key),
+                    AgentEvent::MessageAccepted { key } | AgentEvent::MessageUnconfirmed { key } | AgentEvent::CommandRejected { message: Some(key), .. } | AgentEvent::TurnStarted { origin: TurnOrigin::User { message: key }, .. } => Some(key),
                     _ => None,
                 };
                 if key.is_some() && key == slot.waiting.as_ref() {
                     slot.waiting = None;
                     slot.permitted = None;
                 }
+                let settled = match &event {
+                    AgentEvent::MessageAccepted { .. } if slot.meta.provider == ProviderKind::Codex => false,
+                    AgentEvent::UserTurnConfirmed { message, .. } => slot.unconfirmed.as_ref().is_some_and(|u| u.message == *message),
+                    AgentEvent::TurnEnded { turn, outcome } => match slot.state.status().turn.as_ref().filter(|t| t.id == *turn && t.origin == TurnOrigin::Unknown) {
+                        Some(active) if slot.meta.provider == ProviderKind::Codex => {
+                            if let Some(unconfirmed) = slot.unconfirmed.as_mut() {
+                                unconfirmed.ended = Some(queue::Ended::new(turn.clone(), active.interrupting, outcome, now));
+                            }
+                            false
+                        }
+                        Some(_) => slot.meta.provider != ProviderKind::Claude || slot.waiting.as_ref() != slot.unconfirmed.as_ref().map(|u| &u.message),
+                        None => false,
+                    },
+                    _ => key.is_some_and(|key| slot.unconfirmed.as_ref().is_some_and(|u| u.message == *key)),
+                };
+                if settled {
+                    slot.unconfirmed = None;
+                }
             }
             slot.text_only = matches!(event, AgentEvent::TextDelta { .. }) && (slot.text_only || !slot.state.has_changes());
             let capture = scope == Scope::Foreground && matches!(&event, AgentEvent::TurnStarted { turn, .. } if !slot.state.during(&scope, turn));
+            if capture || scope == Scope::Foreground && matches!(&event, AgentEvent::TurnEnded { turn, .. } if slot.during(turn)) {
+                self.pool.git_activity(&slot.meta.root);
+            }
+            let confirm = scope == Scope::Foreground && matches!(&event, AgentEvent::UserTurnConfirmed { turn, .. } if slot.during(turn));
             if scope == Scope::Foreground {
                 match &event {
                     AgentEvent::TurnEnded { turn, .. } if slot.during(turn) => {
@@ -80,13 +123,29 @@ impl Engine {
             }
             metrics::event(&event);
             slot.state.apply(SessionEvent { connection, session: id, scope, event, at_ms: self.ms });
-            if capture {
+            if !slot.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
+                slot.stop = None;
+            }
+            let fresh = if capture || confirm {
+                slot.turn_git.take_if(|(conn, message, _)| *conn == connection && slot.state.status().turn.as_ref().is_some_and(|t| matches!(&t.origin, TurnOrigin::User { message: key } if key == message))).map(|(_, _, stats)| stats)
+            } else {
+                None
+            };
+            if let Some(base) = fresh.as_ref().filter(|_| self.settings.git_turns) {
+                slot.state.remember_turn_git(base);
+            }
+            if capture && slot.state.status().turn.is_some() {
+                if let Some(pending) = slot.pending.as_mut().filter(|p| matches!(p.git, GitPreparation::Reading { .. })) {
+                    self.pool.cancel_turn_git(pending);
+                    pending.git = GitPreparation::WaitingForTurn;
+                }
                 slot.edit_preview = None;
                 if let Some(base) = self.pool.git_base(&slot.meta.root) {
                     slot.state.capture_git(base);
                 }
             }
         }
+        self.show_wait(id);
     }
 
     pub(super) fn reject(&mut self, id: SessionId, message: Option<NativeId>, reason: RejectReason) {
@@ -122,12 +181,8 @@ impl Engine {
             Some(DISABLED)
         } else if s.meta.settings.awaiting_catalog || sub.settings.awaiting_catalog {
             Some(CATALOG)
-        } else if s.meta.settings.model.is_some() && sub.settings.model != s.meta.settings.model
-            || s.meta.settings.effort.as_deref().is_some_and(|e| e != "default") && sub.settings.effort != s.meta.settings.effort
-            || s.meta.settings.permissions != sub.settings.permissions
-            || s.meta.settings.fast != sub.settings.fast
-        {
-            Some(phrase!("Chat settings changed before sending. Review the model, reasoning effort and permissions, then resend.", "Настройки чата изменились до отправки. Проверьте модель, уровень усилия и разрешения, затем отправьте сообщение заново."))
+        } else if settings_changed(&s.meta.settings, &sub.settings) {
+            Some(SETTINGS_CHANGED)
         } else if sub.attachments.iter().any(|a| a.source.target != s.meta.root.target) {
             Some(ATTACHMENT)
         } else if s.messages.contains(&sub.message) || s.state.transcript().live().any(|b| matches!(&b.body,Body::User{key,..} if key==&sub.message)) {
@@ -188,18 +243,24 @@ impl Engine {
         if let Some(answers) = &sub.answers {
             s.state.question_message(&sub.message, answers.clone());
         }
-        s.pending = Some(Pending { submission: sub, confirmed_slash, through, submitted: false, acknowledged: false });
+        s.pending = Some(Pending { submission: sub, confirmed_slash, through, submitted: false, acknowledged: false, git: GitPreparation::Initial });
+        self.suspend_check(id);
         self.publish_one(id);
     }
 
     pub(super) fn cancel_unwritten(&mut self, id: SessionId) {
+        self.cancel_unwritten_because(id, rejection(RejectReason::Busy));
+    }
+
+    pub(super) fn cancel_unwritten_because(&mut self, id: SessionId, detail: &str) {
         let Some(s) = self.sessions.get_mut(&id) else { return };
         let Some(conn) = s.connection() else { return };
         if let Some(pending) = s.pending.take() {
+            self.pool.cancel_turn_git(&pending);
             if let Some(p) = self.processes.get_mut(&conn) {
                 p.deferred.retain(|session| *session != id);
             }
-            self.reject(id, Some(pending.submission.message), RejectReason::Busy);
+            self.reject_with(id, Some(pending.submission.message), RejectReason::Busy, detail);
             return;
         }
         let Some(key) = s.waiting.as_ref() else { return };
@@ -207,7 +268,7 @@ impl Engine {
         if s.permitted.is_some() || buffered {
             let key = s.waiting.take();
             s.permitted = None;
-            self.reject(id, key, RejectReason::Busy);
+            self.reject_with(id, key, RejectReason::Busy, detail);
             self.disconnect(id, DisconnectReason::Requested, String::new());
         }
     }
@@ -235,7 +296,18 @@ impl Engine {
             }
             return;
         }
-        let Some(Pending { submission: Submission { steer, text, attachments, message, mut settings, .. }, confirmed_slash, .. }) = s.pending.take() else { return };
+        if let Some(pending) = s.pending.as_mut().filter(|p| p.submission.steer.is_none()) {
+            if self.settings.git_turns && matches!(pending.git, GitPreparation::Initial) {
+                if let Some(job) = self.pool.prepare_turn_git(id, conn, &s.meta.root) {
+                    pending.git = GitPreparation::Reading { job, deadline: self.now + Duration::from_secs(1) };
+                }
+            }
+            if matches!(pending.git, GitPreparation::Reading { .. }) || matches!(pending.git, GitPreparation::WaitingForTurn) && s.state.status().turn.is_some() {
+                return;
+            }
+        }
+        let Some(Pending { submission: Submission { steer, text, attachments, message, mut settings, .. }, confirmed_slash, git, .. }) = s.pending.take() else { return };
+        let steering = steer.is_some();
         let command = if let Some((expected, turn)) = steer {
             if expected != conn || !s.during(&turn) || s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
                 self.reject(id, Some(message), RejectReason::StaleTurn);
@@ -264,10 +336,24 @@ impl Engine {
                 AgentCommand::Send { message: message.clone(), text, attachments, settings }
             }
         };
+        if !matches!(command, AgentCommand::Steer { .. }) {
+            s.turn_git = match git {
+                GitPreparation::Done(Some(base)) if self.settings.git_turns => Some((conn, message.clone(), base)),
+                _ => None,
+            };
+        }
         s.permitted = Some(message.clone());
-        s.waiting = Some(message);
-        let now = self.ms;
-        self.call(conn, |a, out| a.command(now, id, command, out));
+        if !steering {
+            s.unconfirmed = Some(queue::Unconfirmed::new(message.clone()));
+        }
+        s.waiting = Some(message.clone());
+        let Some(p) = self.processes.get_mut(&conn) else { return };
+        let mut out = Outbox::default();
+        p.adapter.command(self.ms, id, command, &mut out);
+        if !out.events.iter().any(|r| r.session == id && matches!(&r.event, AgentEvent::CommandRejected { message: Some(key), .. } if *key == message)) {
+            self.replace_wait(id);
+        }
+        self.route(conn, out);
     }
 
     pub(super) fn command(&mut self, envelope: CommandEnvelope) {
@@ -344,6 +430,7 @@ impl Engine {
             }
             p.adapter.retry_interrupt(id, turn);
         }
+        let replaces = continuation::replaces_wait(&command);
         p.adapter.command(self.ms, id, command, &mut out);
         if !out.events.iter().any(|r| r.session == id && matches!(r.event, AgentEvent::CommandRejected { .. } | AgentEvent::ApprovalReplyFailed { .. })) {
             if let Some((id, answers)) = reply {
@@ -352,11 +439,31 @@ impl Engine {
             }
             if let Some(turn) = interrupt {
                 s.state.interrupting(&turn);
+                s.stopped_turn = Some((connection, turn.clone()));
                 s.stop = Some(lifecycle::Stop::new(self.now, connection, turn));
                 self.pause_queue(id, QueuePause::Stop);
             }
+            if replaces && !out.events.iter().any(|r| r.session == id && matches!(r.event, AgentEvent::CommandResult { rows: None, .. })) {
+                self.replace_wait(id);
+            }
         }
         self.route(connection, out);
+    }
+
+    fn claim_stop(&mut self, id: SessionId, connection: ConnectionId) -> Option<NativeId> {
+        let s = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(connection))?;
+        let turn = s.state.status().turn.as_ref()?;
+        let TurnOrigin::User { message } = &turn.origin else { return None };
+        let index = s.stops.iter().position(|(source, known)| *source == connection && known == message)?;
+        let turn = Some(turn).filter(|t| !t.interrupting).map(|t| t.id.clone());
+        s.stops.remove(index);
+        let turn = turn?;
+        s.state.interrupting(&turn);
+        s.stopped_turn = Some((connection, turn.clone()));
+        s.stop = Some(lifecycle::Stop::new(self.now, connection, turn.clone()));
+        self.pause_queue(id, QueuePause::Stop);
+        self.replace_wait(id);
+        Some(turn)
     }
 
     pub(super) fn call(&mut self, conn: ConnectionId, f: impl FnOnce(&mut dyn Adapter, &mut Outbox)) {
@@ -373,6 +480,7 @@ impl Engine {
     pub(super) fn route(&mut self, conn: ConnectionId, out: Outbox) {
         let mut journal = Vec::new();
         let mut attached = Vec::new();
+        let mut stopping = Vec::new();
         if let Some(required) = out.account_required {
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner) {
                 self.emit(Update::AccountRequired { scope: p.scope.clone(), required });
@@ -434,6 +542,24 @@ impl Engine {
             }
             if routed.scope == Scope::Foreground {
                 match routed.event {
+                    AgentEvent::WakeupCancelled => {
+                        if self.wakeups {
+                            if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.meta.provider == ProviderKind::Claude) {
+                                s.wakeup_due = None;
+                                s.state.wakeup(None);
+                            }
+                        }
+                        continue;
+                    }
+                    AgentEvent::WakeupScheduled { at_ms } => {
+                        if self.wakeups && at_ms > self.ms && at_ms <= self.ms.saturating_add(3_600_000) {
+                            if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.meta.provider == ProviderKind::Claude) {
+                                s.wakeup_due = Some(self.now + Duration::from_millis((at_ms - self.ms) as u64));
+                                s.state.wakeup(Some(at_ms));
+                            }
+                        }
+                        continue;
+                    }
                     AgentEvent::Ready(ready) => {
                         self.attached(conn, id, ready);
                         attached.push(id);
@@ -469,6 +595,7 @@ impl Engine {
             if matches!(routed.event, AgentEvent::TurnEnded { .. } | AgentEvent::MessageAccepted { .. }) {
                 attached.push(id);
             }
+            let names_turn = routed.scope == Scope::Foreground && matches!(routed.event, AgentEvent::TurnStarted { .. } | AgentEvent::UserTurnConfirmed { .. });
             let interrupted = if routed.scope == Scope::Foreground {
                 if let AgentEvent::UsageLimit(limit) = routed.event {
                     self.limit_signal(id, conn, limit);
@@ -482,6 +609,9 @@ impl Engine {
                 None
             };
             self.apply(id, routed.scope, routed.event);
+            if names_turn {
+                stopping.extend(self.claim_stop(id, conn).map(|turn| (id, turn)));
+            }
             if let Some(wait) = interrupted {
                 self.interrupted(wait);
             }
@@ -566,6 +696,13 @@ impl Engine {
             self.decision(session, id, step);
         }
         self.pump(conn);
+        for (id, turn) in stopping {
+            if self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.during(&turn)) {
+                syntra_gfx::diagnostics::event("stop.after_delivery", conn.0);
+                let now = self.ms;
+                self.call(conn, |a, out| a.command(now, id, AgentCommand::Interrupt { turn }, out));
+            }
+        }
         for id in attached {
             self.dispatch(id);
             self.drive_queue(id);
@@ -642,7 +779,7 @@ impl Engine {
             self.emit(Update::Setup { login: scope.login, target: scope.target.clone(), provider: scope.provider, setup });
         }
         if scope.provider == ProviderKind::Claude {
-            self.refresh_scope(scope);
+            self.refresh_process(conn, scope);
         }
     }
 
@@ -744,6 +881,7 @@ impl Engine {
             let tag = line.message.or_else(|| approval.map(|_| NativeId::unique()));
             p.writing = Some((line.session, tag.clone(), approval));
             if let Err(e) = self.ports.host.send(HostCommand::Write { connection: conn, bytes: line.bytes, urgent: line.urgent, tag }) {
+                p.writing = None;
                 self.stop(conn, DisconnectReason::ProcessExited, e.context(phrase!("Could not pass the request to the provider.", "Не удалось передать запрос провайдеру.")).to_string());
             }
             return;

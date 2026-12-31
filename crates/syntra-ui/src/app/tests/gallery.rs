@@ -25,9 +25,7 @@ fn visible_files_are_checked_after_focus_and_failures_remove_old_and_pending_tex
     for other in 1..1100 {
         app.update(Update::Image { key: key ^ other, image: Err("NotFound".into()) });
     }
-    while !app.queue.is_empty() {
-        app.drain();
-    }
+    apply_all(&mut app);
     app.frame(&mut gfx, info(1280., 720.));
     assert_eq!(app.image_info.len(), 1024);
     assert_eq!(gfx.textures.get(key), Some(resident));
@@ -36,12 +34,14 @@ fn visible_files_are_checked_after_focus_and_failures_remove_old_and_pending_tex
     assert!(app.take_effects().iter().any(|e| matches!(e, Effect::CheckImage { key: k, .. } if *k == key)));
     app.update(success());
     app.update(failure());
+    apply_all(&mut app);
     app.frame(&mut gfx, info(1280., 720.));
     assert!(gfx.textures.get(key).is_none());
     assert!(!app.image_files.tracks(key));
     assert!(!app.surface.tree.nodes.iter().any(|n| n.role == Role::Image && n.name == "Photo"));
     app.update(failure());
     app.update(success());
+    apply_all(&mut app);
     app.frame(&mut gfx, info(1280., 720.));
     assert!(gfx.textures.visible_keys().any(|k| k == key));
     assert!(app.image_files.tracks(key));
@@ -61,13 +61,96 @@ fn stored_image_arriving_after_preview_failure_reloads_only_its_session() {
         app.update(Update::Image { key: id, image: Err("missing".into()) });
     }
     app.update(Update::ImageStored { session: SessionId(session.0 + 1), key: key.clone(), error: None });
-    app.drain();
+    apply_all(&mut app);
     assert!(app.image_info.iter().any(|i| i.key == texture && i.error.is_some()));
     assert!(app.take_effects().is_empty());
     app.update(Update::ImageStored { session, key, error: None });
     app.drain();
     assert!(!app.image_info.iter().any(|i| i.key == texture));
     assert_eq!(take_original(&mut app), viewer);
+}
+
+fn show_pictures(app: &mut App, id: SessionId, count: u32) {
+    let blocks = (0..count)
+        .map(|n| Arc::new(syntra_core::transcript::Block { id: BlockId(n), revision: 1, at_ms: 0, body: Body::Assistant { key: "photo".into(), text: format!("![Photo {n}](photo-{n}.png)"), complete: true, summary: None, duration_ms: None } }))
+        .collect::<Vec<_>>();
+    let stream = app.chats.get_mut(&id).unwrap().current_mut().unwrap();
+    stream.document = Document::new(blocks.iter().map(|block| syntra_core::document::BlockMeta::of(block)).collect());
+    stream.document.supply(blocks);
+    stream.view = TranscriptView::new(id, ViewState::default());
+}
+
+fn requested(app: &mut App) -> Vec<u64> {
+    app.take_effects().into_iter().filter_map(|e| if let Effect::DecodeImage { key, max_side: 640, .. } = e { Some(key) } else { None }).collect()
+}
+
+#[test]
+fn a_picture_finished_behind_a_worker_view_is_requested_again_after_its_texture_is_gone() {
+    for lost in [false, true] {
+        let mut app = scene(1);
+        let id = app.current().unwrap();
+        show_pictures(&mut app, id, 1);
+        let mut gfx = frame(&mut app, 1280.);
+        let keys = requested(&mut app);
+        assert_eq!(keys.len(), 1);
+        app.run(Action::Stream(id, Some("builder".into())), Rect::default(), &mut Window::default());
+        assert!(matches!(app.chats[&id].scope, Scope::Worker(_)));
+        if lost {
+            gfx.device_lost();
+            app.event(Event::DeviceLost, &mut Window::default());
+        } else {
+            app.update(Update::Image { key: keys[0], image: Ok(original(8, 8)) });
+            app.frame(&mut gfx, info(1280., 720.));
+            gfx.textures.set_budget(0);
+            gfx.textures.begin_frame();
+            assert!(gfx.textures.get(keys[0]).is_none());
+            gfx.textures.set_budget(96 << 20);
+        }
+        app.take_effects();
+        app.run(Action::Stream(id, None), Rect::default(), &mut Window::default());
+        let mut again = vec![];
+        for _ in 0..3 {
+            app.frame(&mut gfx, info(1280., 720.));
+            again.extend(requested(&mut app));
+        }
+        assert_eq!(again, keys, "device lost: {lost}");
+    }
+}
+
+#[test]
+fn thumbnails_return_after_a_large_picture_viewer_is_closed() {
+    let mut app = scene(3);
+    let mut gfx = Gfx::new(TestText, 1024);
+    let mut monitor = info(3840., 2160.);
+    app.frame(&mut gfx, monitor);
+    for id in app.visible_session_ids().collect::<Vec<_>>() {
+        show_pictures(&mut app, id, 30);
+    }
+    let settle = |app: &mut App, gfx: &mut Gfx<TestText>, monitor: &mut FrameInfo| {
+        app.take_effects();
+        for _ in 0..12 {
+            monitor.now += Duration::from_millis(50);
+            app.frame(gfx, *monitor);
+            for key in requested(app) {
+                app.update(Update::Image { key, image: Ok(original(640, 640)) });
+            }
+            app.drain();
+        }
+    };
+    settle(&mut app, &mut gfx, &mut monitor);
+    let shown = gfx.textures.visible_keys().count();
+    assert!(shown > 20, "{shown}");
+    assert!(app.image_info.iter().all(|info| info.error.is_none()));
+    app.open_gallery(entry(0), None);
+    let viewer = take_original(&mut app);
+    app.update(Update::Image { key: viewer, image: Ok(original(4096, 4096)) });
+    settle(&mut app, &mut gfx, &mut monitor);
+    assert!(gfx.textures.get(viewer).is_some());
+    assert!(app.image_info.iter().any(|info| info.error.as_deref() == Some(crate::app::gallery::IMAGE_MEMORY)));
+    key(&mut app, &mut Window::default(), Key::Escape, Mods::NONE);
+    settle(&mut app, &mut gfx, &mut monitor);
+    assert!(app.image_info.iter().all(|info| info.error.is_none()));
+    assert_eq!(gfx.textures.visible_keys().count(), shown);
 }
 
 pub(super) fn entry(block: u32) -> GalleryImage {
@@ -292,6 +375,23 @@ fn preview_distinguishes_empty_binary_and_failed_reads_and_drops_stale_errors() 
 }
 
 #[test]
+fn attachment_size_in_preview_uses_the_selected_decimal_separator() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let source = TargetPath { target: Target::Local, path: "preview.png".into() };
+    a.chats.get_mut(&id).unwrap().editor.draft.attachments.push(Attachment { source: source.clone(), image: true, media_type: "image/png".into() });
+    let mut gfx = frame(&mut a, 1280.);
+    let key = a.thumbnails[&source];
+    a.update(Update::AttachmentPreview { key, bytes: 1536, image: Ok(original(32, 32)) });
+    a.focused = Some(Action::Inspect(id, 0, a.chats[&id].editor.draft.revision));
+    for (language, expected) in [(Language::Russian, "1,5 КиБ"), (Language::English, "1.5 KiB")] {
+        a.settings.language = language;
+        a.frame(&mut gfx, info(1280., 720.));
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Status && n.name.ends_with(expected)), "{expected}");
+    }
+}
+
+#[test]
 fn failed_thumbnails_keep_the_attachment_and_show_the_localized_reason_on_inspect() {
     let mut a = scene(1);
     let id = a.current().unwrap();
@@ -333,6 +433,7 @@ fn split_during_streaming_keeps_resident_images_and_following() {
     for &key in &keys {
         app.update(Update::Image { key, image: Ok(original(128, 64)) });
     }
+    apply_all(&mut app);
     app.frame(&mut gfx, base);
     let resident = keys.iter().map(|&k| gfx.textures.get(k).unwrap()).collect::<Vec<_>>();
     let mut cx = Window::default();
@@ -358,6 +459,61 @@ fn split_during_streaming_keeps_resident_images_and_following() {
             assert!(gfx.dl.instances.iter().any(|i| i.texture_id() == Some(texture)), "frame {frame}");
         }
     }
+}
+
+#[test]
+fn a_picture_finished_behind_an_expanded_pane_is_requested_again() {
+    let mut app = scene(2);
+    frame(&mut app, 1280.);
+    let hidden = app.visible_session_ids().find(|id| Some(*id) != app.current()).unwrap();
+    show_pictures(&mut app, hidden, 1);
+    let mut gfx = frame(&mut app, 1280.);
+    let keys = requested(&mut app);
+    assert_eq!(keys.len(), 1);
+    key(&mut app, &mut Window::default(), Key::Char('m'), Mods::CTRL_SHIFT);
+    app.frame(&mut gfx, info(1280., 720.));
+    assert!(!app.visible_session_ids().any(|id| id == hidden));
+    app.update(Update::Image { key: keys[0], image: Ok(original(8, 8)) });
+    app.frame(&mut gfx, info(1280., 720.));
+    gfx.textures.set_budget(0);
+    gfx.textures.begin_frame();
+    assert!(gfx.textures.get(keys[0]).is_none());
+    gfx.textures.set_budget(96 << 20);
+    app.take_effects();
+    key(&mut app, &mut Window::default(), Key::Char('m'), Mods::CTRL_SHIFT);
+    let mut again = vec![];
+    for _ in 0..3 {
+        app.frame(&mut gfx, info(1280., 720.));
+        again.extend(requested(&mut app));
+    }
+    assert!(app.visible_session_ids().any(|id| id == hidden));
+    assert_eq!(again, keys);
+}
+
+#[test]
+fn enter_does_not_press_a_button_of_the_closed_gallery_menu() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    a.open_gallery(entry(0), None);
+    let image = take_original(&mut a);
+    a.update(Update::Image { key: image, image: Ok(original(200, 111)) });
+    frame(&mut a, 1300.);
+    let button = |a: &App, name: &str| a.surface.tree.nodes.iter().find(|n| n.name == name).map(|n| n.id);
+    let copy = |a: &App| button(a, "Копировать изображение");
+    let more = button(&a, "Другие действия").unwrap();
+    a.event(Event::A11yInvoke(more), &mut cx);
+    frame(&mut a, 1300.);
+    let id = copy(&a).unwrap();
+    a.event(Event::A11yFocus(id), &mut cx);
+    frame(&mut a, 1300.);
+    assert_eq!(a.surface.tree.focus, Some(id));
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    frame(&mut a, 1300.);
+    assert!(a.gallery.visible() && copy(&a).is_none());
+    assert_ne!(a.surface.tree.focus, Some(id));
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(a.take_effects().is_empty());
 }
 
 #[test]

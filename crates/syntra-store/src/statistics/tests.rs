@@ -34,6 +34,43 @@ fn fixture(i: u64, at: i64) -> Entry {
         summary: TurnSummary { model: Some(format!("Model {}", i % 37)), effort: Some("high".into()), started_ms: at - 3600000, ended_ms: at, usage: Some(tokens), commands: 4, files: Some(2), ..Default::default() },
     }
 }
+
+#[test]
+fn statistics_decode_legacy_and_model_totals_and_count_only_complete_turns() {
+    let mut entry = fixture(1, 1500);
+    for prompt in [None, Some(true), Some(false)] {
+        let usage = (Some(8u64), Some(6u64), Some(2u64), Some(1u64), None::<u64>, false, None::<u64>, None::<u64>);
+        let old = Entry {
+            prompt,
+            provider: entry.provider,
+            session: entry.session,
+            project: entry.project,
+            block: entry.block,
+            account: None,
+            status: entry.status.clone(),
+            environment: entry.environment.clone(),
+            date: entry.date.clone(),
+            at: entry.at,
+            activity_known: true,
+            summary: TurnSummary { usage: Some(usage), agents: Some(2), ..Default::default() },
+        };
+        let decoded = read_entry(&encode(&old).unwrap()).unwrap();
+        assert_eq!(decoded.prompt, prompt);
+        assert_eq!(decoded.summary.usage.unwrap().token_count(), Some(14));
+        assert_eq!(decoded.summary.usage.unwrap().usage_source, None);
+        assert_eq!(decoded.summary.agents, Some(2));
+    }
+    let mut totals = Totals::default();
+    for complete in [true, false] {
+        let usage = TurnUsage { input: Some(if complete { 28988 } else { 0 }), output: Some(if complete { 250 } else { 0 }), partial: !complete, main_agent_tokens: Some(0), usage_source: Some(syntra_core::event::UsageSource::ModelTotals), ..Default::default() };
+        entry.summary.usage = Some(usage);
+        let decoded = read_entry(&encode(&(ENTRY_VERSION, &entry)).unwrap()).unwrap();
+        assert_eq!(decoded.summary.usage, Some(usage));
+        aggregate::record(&mut totals, &decoded);
+    }
+    assert_eq!((totals.tokens, totals.measured, totals.partial), (Some(29238), 1, 1));
+}
+
 fn make(count: usize) -> Connection {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE finished_turns(block INTEGER);CREATE TABLE schema_version(version INTEGER);CREATE TABLE sessions(id INTEGER PRIMARY KEY, title TEXT,project INTEGER,deleted_ms INTEGER);CREATE TABLE projects(id INTEGER PRIMARY KEY,name TEXT);")
@@ -59,7 +96,7 @@ fn make(count: usize) -> Connection {
                     usage.partial = true;
                 }
             }
-            stmt.execute((entry.session, entry.block, entry.at, encode(&entry).unwrap())).unwrap();
+            stmt.execute((entry.session, entry.block, entry.at, encode(&(ENTRY_VERSION, &entry)).unwrap())).unwrap();
         }
     }
     begin_coverage(&tx, Timestamp::now().as_millisecond()).unwrap();

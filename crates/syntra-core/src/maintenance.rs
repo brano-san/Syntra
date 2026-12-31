@@ -1,6 +1,14 @@
 use crate::event::ProviderKind;
 use serde::{Deserialize, Serialize};
 
+pub const NPM_STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InstallTools {
+    pub npm: bool,
+    pub winget: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Method {
     Npm,
@@ -8,7 +16,7 @@ pub enum Method {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Issue {
     Version,
     Network,
@@ -17,6 +25,17 @@ pub enum Issue {
     Changed,
     Update,
     Verification,
+    NpmDownload,
+    NpmTimeout { prefix: String },
+    NpmInterrupted { prefix: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NpmRepair {
+    pub target: crate::target::Target,
+    pub provider: ProviderKind,
+    pub prefix: String,
+    pub version: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -91,7 +110,7 @@ impl Installer {
             (Self::Official, ProviderKind::Claude, false) => Some("curl -q -fsSL --proto =https https://claude.ai/install.sh | bash"),
             (Self::WinGet, ProviderKind::Codex, true) => Some("winget install --id OpenAI.Codex --exact --source winget --no-upgrade --disable-interactivity"),
             (Self::WinGet, ProviderKind::Claude, true) => Some("winget install --id Anthropic.ClaudeCode --exact --source winget --no-upgrade --disable-interactivity"),
-            (Self::Npm, ProviderKind::Claude | ProviderKind::Codex, _) => Some(provider.install_command()),
+            (Self::Npm, ProviderKind::Claude | ProviderKind::Codex, _) => provider.install_command(),
             _ => None,
         }
     }

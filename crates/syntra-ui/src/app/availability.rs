@@ -13,7 +13,7 @@ pub(super) struct Review {
     model: Option<String>,
     profile: QuotaProfile,
     generation: u64,
-    reason: L,
+    pub(super) reason: L,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,6 +22,8 @@ pub(super) enum Step {
     Connect,
     Check,
     Model,
+    Environments,
+    Switch(ProviderKind),
 }
 
 impl State {
@@ -94,7 +96,7 @@ impl App {
                             _ => L::UnverifiedModel,
                         }
                     } else {
-                        return None;
+                        self.unexpected_model(c, models)?
                     }
                 }
                 _ if provider.is_acp() => L::Setup,
@@ -102,6 +104,19 @@ impl App {
             },
         };
         Some(Arc::new(Review { id: c.meta.id, model: c.meta.settings.model.clone(), profile: self.quota.profile(&scope), scope, generation: self.availability.generation, reason }))
+    }
+
+    fn unexpected_model(&self, c: &Chat, models: &[ModelInfo]) -> Option<L> {
+        let provider = c.meta.provider;
+        if c.chosen_model || models.is_empty() || self.settings.project_model(&c.meta).is_some() || self.settings.defaults(provider).model != DefaultModel::Suggested {
+            return None;
+        }
+        let selected = ModelInfo::lookup(models, c.meta.settings.model.as_deref()).map(|m| &m.id);
+        match provider.suggestion(models) {
+            Some(suggested) => (c.inherited_model && selected != Some(&suggested.id)).then_some(L::ModelDiffers),
+            None if selected == ModelInfo::flagged_default(models).map(|m| &m.id) => Some(L::ModelSubstituted),
+            None => Some(L::ModelDiffers),
+        }
     }
 
     pub(super) fn checking_install(&self, target: &Target) -> bool {
@@ -141,12 +156,103 @@ impl App {
         }
         match step {
             Step::Connect => self.effects.push(Effect::ConnectTarget { target }),
+            Step::Check if review.scope.login.is_some() => self.check_login(review.scope.clone()),
             Step::Check if matches!(review.reason, L::DesktopDetected | L::IncompatibleCli | L::CliMissing | L::CliForeign | L::CheckFailed) => self.recheck_provider(review.scope.provider, target),
             Step::Check if review.scope.provider.is_acp() => self.check_login(review.scope.clone()),
             Step::Check => self.check_install(target),
             Step::Model => self.show(Panel::Select(id, Selector::Model), Rect::default()),
+            Step::Environments => {
+                self.show(Panel::Settings, Rect::default());
+                self.category(preferences::Page::Hosts);
+                if let Some(index) = self.targets.iter().position(|t| t == &target) {
+                    self.setting(Setting::Details(index));
+                    self.refresh_choices();
+                }
+            }
+            Step::Switch(provider) => {
+                if self.ready_alternative(review.scope.provider, &target) == Some(provider) {
+                    self.popup = None;
+                    self.choose(id, Choice::Model(provider, None));
+                    if let Some(current) = self.current() {
+                        self.focus_field(Field::Composer(current));
+                    }
+                }
+            }
             Step::Inspect => {}
         }
+    }
+
+    fn ready_alternative(&self, current: ProviderKind, target: &Target) -> Option<ProviderKind> {
+        self.settings.quota_providers().find(|&provider| {
+            let login = self.settings.default_login(provider, target);
+            let scope = QuotaScope { provider, login, target: target.clone() };
+            provider != current && !self.availability.stale.contains_key(&scope) && matches!(self.setup.get(&(provider, target.clone(), login)), Some(ProviderSetup::Ready { .. }))
+        })
+    }
+
+    pub(super) fn install_rows(&self, rows: &mut Vec<Item>, provider: ProviderKind, target: &Target, tools: Option<syntra_core::maintenance::InstallTools>) {
+        let l = self.lang();
+        let windows = target.is_local() && cfg!(windows);
+        if !windows {
+            let hint = if l.0 { "Для nvm добавьте папку Node в PATH оболочки входа или разместите CLI в ~/.local/bin." } else { "For nvm, add the Node directory to your login PATH or put the CLI in ~/.local/bin." };
+            rows.push(Item::new(hint, Action::Disabled).decor(Decor::Footnote));
+        }
+        let Some(npm) = provider.install_command() else { return };
+        let copy = |text: &str| Item::new(text, Action::CopyCommand(text.into())).value(l.t(L::Copy)).decor(Decor::Command);
+        let repair = self.npm_recovery(provider, target);
+        let recovering = repair.is_some();
+        rows.extend(repair);
+        if let Some(tools) = tools {
+            let winget = tools.winget && windows;
+            if !tools.npm {
+                rows.push(Item::new(if l.0 { "В этой среде не найден npm с Node.js." } else { "npm with Node.js was not found in this environment." }, Action::Disabled).decor(Decor::Footnote));
+            } else if winget && !recovering {
+                rows.push(Item::new(if l.0 { "Выберите один способ установки." } else { "Choose one installation method." }, Action::Disabled).decor(Decor::Footnote));
+            }
+            if winget {
+                if let Some(command) = provider.winget_command() {
+                    rows.push(copy(command));
+                }
+            }
+            if tools.npm && !recovering {
+                rows.push(copy(npm));
+            }
+            if winget || tools.npm {
+                return;
+            }
+        } else if recovering {
+            return;
+        }
+        let url = match provider {
+            ProviderKind::Claude => "https://code.claude.com/docs/en/setup",
+            ProviderKind::Codex => "https://github.com/openai/codex#quickstart",
+            ProviderKind::Acp(_) => return,
+        };
+        rows.push(copy(url).help(if l.0 { "Инструкция по установке" } else { "Installation guide" }));
+    }
+
+    fn install_help(&self, provider: ProviderKind, target: &Target, setup: Option<&ProviderSetup>, review: Option<&Arc<Review>>) -> Vec<Item> {
+        let l = self.lang();
+        let tools = match setup {
+            Some(ProviderSetup::Missing { tools, .. } | ProviderSetup::Foreign { tools, .. }) => *tools,
+            Some(ProviderSetup::Desktop { .. }) => None,
+            _ => return Vec::new(),
+        };
+        let mut rows = Vec::new();
+        if let Some(repair) = self.npm_recovery(provider, target) {
+            rows.push(Item::new(repair.detail, Action::Disabled).decor(Decor::Footnote));
+        }
+        self.install_rows(&mut rows, provider, target, tools);
+        let Some(review) = review else {
+            rows.push(Item::new(l.t(L::Settings), Action::Open(Panel::Settings)));
+            return rows;
+        };
+        if let Some(other) = self.ready_alternative(provider, target) {
+            let label = if l.0 { "Перейти на" } else { "Switch to" };
+            rows.push(Item::new(format!("{label} {}", other.display_name()), Action::Diagnose(review.clone(), Step::Switch(other))));
+        }
+        rows.push(Item::new(preferences::Page::Hosts.label(l), Action::Diagnose(review.clone(), Step::Environments)));
+        rows
     }
 
     pub(super) fn setup_items(&self, chat: &Chat) -> Vec<Item> {
@@ -170,13 +276,13 @@ impl App {
             let current = if matches!(setup, Some(ProviderSetup::Checking)) && self.checking_install(target) { self.maintenance.last_setup(provider, target) } else { setup };
             let diagnosis = match current {
                 Some(ProviderSetup::Desktop { reason } | ProviderSetup::Incompatible { reason } | ProviderSetup::Failed { reason }) => Some(reason.as_str()),
-                Some(ProviderSetup::Missing { searched }) => Some(searched.as_str()),
-                Some(ProviderSetup::Foreign { found }) => Some(found.as_str()),
+                Some(ProviderSetup::Missing { searched, .. }) => Some(searched.as_str()),
+                Some(ProviderSetup::Foreign { found, .. }) => Some(found.as_str()),
                 _ => None,
             };
             if let Some(reason) = diagnosis {
                 rows.push(Item::new(l.pick(reason), Action::Disabled).decor(Decor::Diagnostic));
-                let check = if self.checking_install(target) { Action::Disabled } else { review.map_or_else(|| Action::Check(target.clone()), |r| Action::Diagnose(r, Step::Check)) };
+                let check = if self.checking_install(target) { Action::Disabled } else { review.as_ref().map_or_else(|| Action::Check(target.clone()), |r| Action::Diagnose(r.clone(), Step::Check)) };
                 rows.push(Item::new(
                     if self.checking_install(target) {
                         l.t(L::Checking)
@@ -188,12 +294,13 @@ impl App {
                     check,
                 ));
                 rows.push(Item::new(if l.0 { "Настроить провайдера" } else { "Configure provider" }, Action::Setting(Setting::Inspect(provider))));
+                rows.extend(self.install_help(provider, target, current, review.as_ref()));
                 return rows;
             }
         }
         if self.checking_install(target) {
             rows.push(row(L::Checking, Action::Disabled));
-            rows.push(row(L::Settings, Action::Open(Panel::Settings)));
+            rows.push(row(L::Settings, Action::OpenSettings(preferences::Page::Hosts)));
             return rows;
         }
         let mut check = L::Setup;
@@ -208,22 +315,23 @@ impl App {
                     }
                     rows.push(row(L::Connect, Action::Diagnose(r.clone(), Step::Connect)));
                 }
-                rows.push(row(L::Settings, Action::Open(Panel::Settings)));
+                rows.push(row(L::Settings, Action::OpenSettings(preferences::Page::Hosts)));
                 return rows;
             }
         }
-        if chat.meta.history.login.is_some() {
+        let setup = self.setup.get(&(provider, target.clone(), chat.meta.history.login));
+        if chat.meta.history.login.is_some() && !matches!(setup, Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Incompatible { .. } | ProviderSetup::Foreign { .. })) {
             let scope = chat.meta.quota_scope();
             rows.push(Item::new(self.login_name(&scope), Action::Open(Panel::Login(scope.clone()))));
             rows.extend(self.login_rows(&scope).into_iter().filter(|row| matches!(row.action, Action::LoginRefresh(_) | Action::CopyCommand(_))));
             return rows;
         }
-        match self.setup.get(&(provider, target.clone(), None)) {
+        match setup {
             Some(ProviderSetup::SignedOut { executable, command, .. }) => {
                 rows.extend(self.sign_in_rows(&chat.meta.quota_scope()));
                 let login = self.login_item(target, provider, executable, command);
                 if target.is_local() {
-                    rows.push(row(L::Login, Action::Disabled));
+                    rows.push(row(L::LoginThenCheck, Action::Disabled));
                 } else if login.action != Action::Disabled {
                     rows.push(row(L::PowerShellLogin, Action::Disabled));
                 }
@@ -232,12 +340,12 @@ impl App {
             }
             Some(ProviderSetup::Desktop { reason }) => rows.push(row(L::Install, Action::Setting(Setting::Inspect(provider))).help(l.pick(reason))),
             Some(ProviderSetup::Incompatible { reason }) => rows.push(row(L::IncompatibleCli, Action::Setting(Setting::Inspect(provider))).help(l.pick(reason))),
-            Some(ProviderSetup::Missing { searched }) => rows.push(row(L::Install, Action::Setting(Setting::Inspect(provider))).help(l.pick(searched))),
-            Some(ProviderSetup::Foreign { found }) => rows.push(row(L::Foreign, Action::Disabled).help(l.pick(found))),
+            Some(ProviderSetup::Missing { searched, .. }) => rows.push(row(L::Install, Action::Setting(Setting::Inspect(provider))).help(l.pick(searched))),
+            Some(ProviderSetup::Foreign { found, .. }) => rows.push(row(L::Foreign, Action::Disabled).help(l.pick(found))),
             Some(ProviderSetup::Ready { .. }) => {
                 if let Some(r) = &review {
                     rows.push(row(r.reason, Action::Disabled).value(&self.model_names(chat).0));
-                    if matches!(r.reason, L::UnavailableModel | L::UnverifiedModel | L::ModelUnavailable) {
+                    if matches!(r.reason, L::UnavailableModel | L::UnverifiedModel | L::ModelUnavailable | L::ModelSubstituted | L::ModelDiffers) {
                         rows.push(row(L::ChooseModel, Action::Diagnose(r.clone(), Step::Model)));
                     }
                 } else {
@@ -247,8 +355,11 @@ impl App {
             Some(ProviderSetup::Failed { reason }) => rows.push(Item::new(l.pick(reason), Action::Disabled).decor(Decor::Footnote)),
             _ => rows.push(row(L::Checking, Action::Disabled)),
         }
-        rows.push(row(check, review.map_or_else(|| if provider.is_acp() { Action::LoginRefresh(chat.meta.quota_scope()) } else { Action::Check(target.clone()) }, |r| Action::Diagnose(r, Step::Check))));
-        rows.push(row(L::Settings, Action::Open(Panel::Settings)));
+        let help = self.install_help(provider, target, setup, review.as_ref());
+        let settings = help.is_empty().then(|| row(L::Settings, Action::OpenSettings(preferences::Page::Hosts)));
+        rows.extend(help);
+        rows.push(row(check, review.map_or_else(|| if provider.is_acp() || chat.meta.history.login.is_some() { Action::LoginRefresh(chat.meta.quota_scope()) } else { Action::Check(target.clone()) }, |r| Action::Diagnose(r, Step::Check))));
+        rows.extend(settings);
         rows
     }
 }
@@ -389,7 +500,7 @@ impl App {
         if !matches!(popup.kind, Panel::Setup(_)) {
             return false;
         }
-        let [title, reason, check, configure] = popup.entries.as_slice() else { return false };
+        let [title, reason, check, configure, more @ ..] = popup.entries.as_slice() else { return false };
         if !matches!(reason.decor, Decor::Diagnostic) {
             return false;
         }
@@ -410,7 +521,9 @@ impl App {
         let stacked = check_width + primary_width + 8. * k > width;
         let button = line + 15. * k;
         let footer = (if stacked { 2. * button + 8. * k } else { button }) + 36. * k;
-        let amount = line * lines.len() as f32;
+        let text = line * lines.len() as f32;
+        let (gap, option) = (10. * k, 44. * k * ui.text_scale.max(1.));
+        let amount = text + if more.is_empty() { 0. } else { gap + option * more.len() as f32 };
         let h = (head + footer + amount + 20. * k).min(self.size.h - 16. * k);
         let r = Rect::new(((self.size.w - w) * 0.5).round(), ((self.size.h - h) * 0.5).round(), w, h);
         let sf = &mut self.surface;
@@ -426,6 +539,12 @@ impl App {
         sf.put(heading, Action::Disabled, Role::Heading, &title.name);
         sf.button(ui, Rect::new(r.right() - 42. * k, heading.y + (head - 32. * k) * 0.5, 32. * k, 32. * k), Action::Dismiss, l.t(L::Close), "×");
         let body = Rect::new(heading.x, heading.bottom() + 6. * k, width, (h - head - footer - 20. * k).max(k));
+        if std::mem::take(&mut popup.reveal) {
+            if let Some(index) = popup.selected.checked_sub(4).filter(|i| *i < more.len()) {
+                let at = text + gap + option * index as f32;
+                popup.scroll = popup.scroll.min(at).max(at + option - body.h);
+            }
+        }
         popup.scroll = popup.scroll.min((amount - body.h).max(0.)).max(0.);
         let first = ui.gfx.dl.instances.len();
         let row = Rect::new(body.x, body.y - popup.scroll, width, line);
@@ -433,8 +552,25 @@ impl App {
         for (i, part) in lines.iter().enumerate() {
             ui.label(Rect { y: row.y + i as f32 * line, ..row }, part, Style::Control, p.secondary);
         }
-        ui.gfx.dl.confine(first, body);
         sf.put(body, Action::Disabled, Role::Text, &reason.name);
+        sf.clip(Some(body));
+        for (i, item) in more.iter().enumerate() {
+            let area = Rect::new(body.x, row.y + text + gap + option * i as f32, width, option);
+            if area.bottom() <= body.y || area.y >= body.bottom() {
+                continue;
+            }
+            let active = self.tabbed && popup.selected == i + 4;
+            if sf.row(ui, area, item, active, None) {
+                continue;
+            }
+            let button = area.inset(0., 5. * k);
+            paint::dialog_button(ui, button, &item.name, paint::ButtonTone::Secondary, active);
+            if let Some(node) = sf.put(button, item.action.clone(), Role::MenuItem, &item.name) {
+                node.selected = Some(active);
+            }
+        }
+        sf.clip(None);
+        ui.gfx.dl.confine(first, body);
         let primary = Rect::new(if stacked { body.x } else { body.right() - primary_width }, r.bottom() - button - 16. * k, if stacked { body.w } else { primary_width }, button);
         let secondary = if stacked { Rect { y: primary.y - button - 8. * k, ..primary } } else { Rect::new(primary.x - check_width - 8. * k, primary.y, check_width, button) };
         for (index, item, rect, tone) in [(2, check, secondary, paint::ButtonTone::Secondary), (3, configure, primary, paint::ButtonTone::Primary)] {

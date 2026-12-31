@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+mod questions;
 mod queue;
+mod paste;
 mod prompt_navigation;
 mod submit_scroll;
 mod prompt_suggestions;
@@ -42,9 +44,18 @@ mod icons;
 mod providers;
 mod accounts;
 mod desktop;
+mod accessibility;
+mod focus;
 mod history;
+mod workload;
+mod first_run;
+mod input_audit;
+mod port_review;
+mod update_budget;
 use syntra_core::session::{SessionState, Resume};
+use syntra_gfx::paragraph::TextLayout;
 use syntra_gfx::testing::TestText;
+use syntra_gfx::text::FontStyle;
 use syntra_gfx::shell::Placement;
 use std::path::Path;
 #[derive(Default)]
@@ -58,18 +69,29 @@ pub(super) struct Window {
     token: u64,
     copied: String,
     clipboard_failed: bool,
+    held_after_failed_paste: bool,
+    input_held: bool,
+    marks: usize,
     announcement: String,
+    compositions_cancelled: usize,
 }
 impl WindowCx for Window {
+    fn text_layout(&mut self, text: &str, style: FontStyle, width: f32, line_height: f32, cut: Option<(f32, f32, f32)>) -> Option<TextLayout> {
+        Some(TextLayout::plain(&mut Gfx::new(TestText, 1024), text, style, width, line_height, cut))
+    }
     fn hide(&mut self) {}
+    fn cancel_composition(&mut self) {
+        self.compositions_cancelled += 1
+    }
     fn request_frame(&mut self) {
         self.frames += 1
     }
     fn set_cursor(&mut self, cursor: CursorIcon) {
         self.cursor = cursor
     }
-    fn paste_primary(&mut self, _token: u64) -> bool {
+    fn paste_primary(&mut self, token: u64) -> bool {
         self.primary += 1;
+        self.token = token;
         true
     }
     fn capture_pointer(&mut self, v: bool) {
@@ -86,6 +108,13 @@ impl WindowCx for Window {
     }
     fn request_clipboard(&mut self, t: u64) {
         self.token = t
+    }
+    fn held_after_failed_paste(&self) -> bool {
+        self.held_after_failed_paste
+    }
+    fn mark_held_input(&mut self) -> bool {
+        self.marks += usize::from(self.input_held);
+        self.input_held
     }
     fn set_clipboard_text(&mut self, text: &str) -> bool {
         if self.clipboard_failed {
@@ -122,8 +151,14 @@ impl WindowCx for Window {
 fn info(w: f32, h: f32) -> FrameInfo {
     FrameInfo { width: w, height: h, scale: 1., now: Instant::now(), maximized: false, focused: true }
 }
+fn apply_all(a: &mut App) {
+    while !a.queue.is_empty() {
+        a.drain();
+    }
+}
 fn frame(a: &mut App, w: f32) -> Gfx<TestText> {
     let mut g = Gfx::new(TestText, 1024);
+    apply_all(a);
     a.frame(&mut g, info(w, 720.));
     g
 }
@@ -174,7 +209,7 @@ fn quotas() -> QuotaCache {
 fn worker(id: &str, title: &str, kind: WorkerKind, parent: Option<&str>) -> Worker {
     Worker { id: id.into(), run: 1, kind, parent: parent.map(Into::into), operation: None, title: title.into(), role: None, status: WorkerStatus::Running, started_ms: None, ended_ms: None, summary: None, output_path: None, can_stop: true, can_message: false }
 }
-fn scene(index: usize) -> App {
+pub(super) fn scene(index: usize) -> App {
     let mut app = App::new(index != 0);
     let mut layout = Layout::new();
     let projects = vec![project(1, "Syntra"), project(2, "Atlas"), project(3, "Studio")];
@@ -291,9 +326,7 @@ fn scene(index: usize) -> App {
     for b in batches {
         app.update(Update::Session(b))
     }
-    while !app.queue.is_empty() {
-        app.drain()
-    }
+    apply_all(&mut app);
     app.take_effects();
     app
 }
@@ -630,12 +663,10 @@ fn index_waits_for_matching_revision_and_drops_hidden_layout() {
     let batch = |from, changes| Update::Session(Batch { session: id, from, through: from + 1, changes: Arc::new(changes) });
     app.update(batch(from, vec![Change::Status(Box::new(before)), Change::Block { stream: Scope::Foreground, patch: Patch::AppendText { block: BlockId(0), revision: 2, at: 1, text: "x".into(), lines: 0 } }]));
     app.update(batch(from + 1, vec![Change::Status(Box::new(after.clone())), Change::Workers(Workers::default()), Change::Block { stream: Scope::Foreground, patch: Patch::AppendText { block: BlockId(0), revision: 3, at: 12, text: "z".into(), lines: 0 } }]));
-    app.drain();
+    apply_all(&mut app);
     assert!(app.chats[&id].status.turn.is_some());
     app.update(Update::Index { session: id, stream: Scope::Foreground, through: from + 1, metas: vec![BlockMeta { kind: BlockKind::Assistant, bytes: 12, lines: 1 }] });
-    while !app.queue.is_empty() {
-        app.drain()
-    }
+    apply_all(&mut app);
     let c = &app.chats[&id];
     assert_eq!(c.status, after);
     assert!(c.workers.all().is_empty());
@@ -657,7 +688,7 @@ fn approval_once_and_worker_snapshot() {
     a.show(Panel::Workers(main, None), Rect::default());
     let action = a.popup.as_ref().unwrap().entries.iter().find(|i| matches!(i.action, Action::Open(Panel::Confirm(_, _, WorkerKind::Agent, _)))).unwrap().action.clone();
     a.run(action, Rect::default(), &mut cx);
-    let confirm = a.popup.as_ref().unwrap().entries[0].action.clone();
+    let confirm = a.popup.as_ref().unwrap().entries[1].action.clone();
     assert!(a.effects.is_empty());
     a.chats.get_mut(&main).unwrap().workers.upsert(worker("late", "Late", WorkerKind::Agent, None));
     a.run(confirm.clone(), Rect::default(), &mut cx);
@@ -777,6 +808,10 @@ fn quota_only_frame_reuses_visible_glyphs() {
     let outcome = a.frame(&mut g, info(1280., 720.));
     assert!(outcome.next.is_none());
     assert!(g.dl.instances.windows(before.len()).any(|items| items.iter().zip(&before).all(|(a, b)| a.rect == b.rect && a.color == b.color && a.uv == b.uv)))
+}
+
+fn finish_edit(a: &App, id: SessionId, save: bool) -> Action {
+    Action::QueueFinish(id, a.chats[&id].outbox.generation(), save)
 }
 
 fn button(a: &App, action: &Action) -> Rect {
@@ -1042,7 +1077,7 @@ fn workspace_waits_for_discovery_once_and_keeps_original_tab() {
         let wrong = project(42, "Мой проект");
         a.update(Update::Project(wrong));
         a.update(Update::WorkspaceAdded { project: ProjectId(42), workspace: WorkspaceId(42) });
-        a.drain();
+        apply_all(&mut a);
         assert!(a.chats[&id].meta.root.path.is_empty());
         a.run(Action::Submit(id, None), Rect::default(), &mut cx);
         assert!(a.take_effects().is_empty());
@@ -1057,6 +1092,96 @@ fn workspace_waits_for_discovery_once_and_keeps_original_tab() {
         assert_eq!(a.chats[&id].meta.root.target, target);
         assert!(a.chats[&other].meta.root.path.is_empty());
     }
+}
+
+#[test]
+fn history_backups_are_listed_and_revealed_from_diagnostics() {
+    for (language, date, size) in [(Language::English, "2024-01-01", "2 MiB"), (Language::Russian, "01.01.2024", "2 МиБ")] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        a.set_zone(crate::zone::Zone::fixed(0));
+        let mut copies: Vec<_> = (0..3).map(|number| syntra_core::records::HistoryBackup { path: format!("/data/syntra.db.backup.{number}"), number, damaged: false, size: 2 << 20, modified_ms: 1704110400000 }).collect();
+        copies.push(syntra_core::records::HistoryBackup { path: "/data/syntra.db.damaged.2".into(), damaged: true, ..copies[2].clone() });
+        a.update(Update::HistoryBackups(copies));
+        a.drain();
+        a.show(Panel::Settings, Rect::default());
+        a.category(preferences::Page::Diagnostics);
+        for width in [1280., 640.] {
+            frame(&mut a, width);
+            let rows = &a.popup.as_ref().unwrap().entries;
+            let backups: Vec<_> = rows.iter().filter(|row| matches!(row.action, Action::Setting(Setting::RevealBackup(_)))).collect();
+            assert_eq!(backups.len(), 4);
+            assert!(backups[3].detail.contains(if language == Language::English { "Damaged database" } else { "Повреждённая база" }));
+            assert!(backups.iter().all(|row| row.detail.contains(date) && row.detail.contains(size)));
+        }
+        a.setting(Setting::RevealBackup(2));
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::OpenResource { target: Target::Local, action: OpenAction::Reveal, path, .. } if path == "/data/syntra.db.backup.2")));
+        a.setting(Setting::RevealBackup(3));
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::OpenResource { target: Target::Local, action: OpenAction::Reveal, path, .. } if path == "/data/syntra.db.damaged.2")));
+    }
+}
+
+#[test]
+fn icon_ack_preserves_pending_project_edits_and_ignores_older_versions() {
+    let mut a = scene(1);
+    let p = &mut a.projects[0];
+    let id = p.id;
+    p.name = "Renamed".into();
+    p.collapsed = true;
+    let expected = Project { icon_revision: 3, has_icon: true, ..p.clone() };
+    a.update(Update::IconSaved { project: id, revision: 3, has_icon: true });
+    a.update(Update::IconSaved { project: id, revision: 2, has_icon: false });
+    a.drain();
+    assert_eq!(a.projects[0], expected);
+}
+
+#[test]
+fn repeated_session_query_does_not_duplicate_late_hits() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let session = a.current().unwrap();
+    let response = || Update::SessionHits { session, query: "abc".into(), blocks: vec![BlockId(1), BlockId(2)], complete: true };
+    key(&mut a, &mut cx, Key::Char('f'), Mods::CTRL);
+    a.event(Event::Text("abc".into()), &mut cx);
+    let later = Instant::now() + Duration::from_secs(1);
+    a.save_due(later, false);
+    a.event(Event::Text("d".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Backspace, Mods::NONE);
+    a.update(response());
+    a.drain();
+    a.save_due(later, false);
+    a.update(response());
+    a.drain();
+    assert_eq!(a.found, [BlockId(1), BlockId(2)]);
+}
+
+#[test]
+fn session_search_waits_for_a_pause_and_cancels_when_closed() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    key(&mut a, &mut cx, Key::Char('f'), Mods::CTRL);
+    for letter in ["a", "b", "c"] {
+        a.event(Event::Text(letter.into()), &mut cx);
+        a.save_due(Instant::now(), false);
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::FindInSession { .. })));
+    }
+    let later = Instant::now() + Duration::from_secs(1);
+    a.save_due(later, false);
+    a.save_due(later, false);
+    let searches = a
+        .take_effects()
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::FindInSession { session, query } => Some((session, query)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(searches, [(id, "abc".into())]);
+    a.event(Event::Text("d".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    a.save_due(later, false);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::FindInSession { .. })));
 }
 
 #[test]

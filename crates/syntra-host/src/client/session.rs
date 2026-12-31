@@ -1,6 +1,7 @@
 use super::*;
 use crossbeam_channel::{never, Select};
 use lines::Lines;
+use syntra_core::git::GitQuery;
 
 const PERIOD: Duration = Duration::from_secs(5);
 
@@ -42,9 +43,7 @@ impl Heartbeat {
         if self.waiting == Some(nonce) {
             self.waiting = None;
             self.missed = 0;
-            if shared.suspended.swap(false, Ordering::AcqRel) {
-                shared.wake()
-            }
+            shared.suspended.store(false, Ordering::Release);
         }
     }
 }
@@ -191,9 +190,26 @@ impl Session {
                 if let FromHost::Drained { cleanup } = msg {
                     return Ok(cleanup);
                 }
-                self.message(msg)?;
+                self.message(msg.for_version(transport.version.load(Ordering::Acquire)))?;
             } else if Some(index) == command {
                 match op.recv(&commands) {
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::ReadProfileImage { .. } })) if transport.version.load(Ordering::Acquire) < 11 => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Profile images require host protocol 11")) })?;
+                    }
+                    Ok(Action::Frame(ToHost::Request { id, request })) if request.needs_copies() && transport.version.load(Ordering::Acquire) < COPIES_VERSION => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "working copies require a newer host protocol")) })?;
+                    }
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::ReadGit { query: syntra_core::git::GitQuery::Since { .. } | syntra_core::git::GitQuery::Untracked { .. } | syntra_core::git::GitQuery::TurnStart, .. } }))
+                        if transport.version.load(Ordering::Acquire) < 11 =>
+                    {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) })?;
+                    }
+                    Ok(Action::Frame(ToHost::Probe { process, launch })) if transport.version.load(Ordering::Acquire) < 11 => {
+                        self.action(Action::Frame(ToHost::Spawn { process, launch }));
+                    }
+                    Ok(Action::Frame(ToHost::Request { id, ref request })) if transport.version.load(Ordering::Acquire) < 11 && request.requires_npm_protection() => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) })?;
+                    }
                     Ok(Action::Frame(ToHost::Request { id, request: Request::InspectInstall(_) | Request::ReviewedInstall { .. } })) if transport.version.load(Ordering::Acquire) < 10 => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Reviewed installation requires host protocol 10")) })?;
                     }
@@ -211,6 +227,9 @@ impl Session {
                     }
                     Ok(Action::Frame(ToHost::Request { id, request: Request::ReviewEdit { .. } })) if transport.version.load(Ordering::Acquire) < 5 => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "File review requires host protocol 5")) })?;
+                    }
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::ReadGit { query: GitQuery::ReviewTargets | GitQuery::ReviewBase, .. } })) if transport.version.load(Ordering::Acquire) < 11 => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Review targets require host protocol 11")) })?;
                     }
                     Ok(Action::Frame(ToHost::Request { id, request: Request::ReadGit { .. } })) if transport.version.load(Ordering::Acquire) < 4 => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Git inspection requires host protocol 4")) })?;
@@ -245,7 +264,7 @@ impl Session {
             }
             Action::Frame(frame) => {
                 if let ToHost::Kill { process, .. } = frame {
-                    if let Some(index) = self.pending.iter().position(|msg| matches!(msg, ToHost::Spawn { process: id, .. } if *id == process)) {
+                    if let Some(index) = self.pending.iter().position(|msg| msg.spawning() == Some(process)) {
                         self.pending.remove(index);
                         self.shared.lock().spawning.remove(&process);
                         self.shared.emit(HostEvent::SpawnFailed { process, error: HostError::cancelled() });
@@ -392,8 +411,6 @@ impl Session {
                             }
                             if let Some(tag) = line.tag {
                                 shared.emit(HostEvent::Written { process, tag })
-                            } else {
-                                shared.wake()
                             }
                         }
                     }
@@ -411,7 +428,6 @@ impl Session {
                     }
                     input.lines.clear();
                 }
-                shared.wake();
             }
             FromHost::Exited { process, code, signal, truncated, cleanup } => {
                 shared.lock().inputs.remove(&process);

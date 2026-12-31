@@ -9,6 +9,19 @@ mod export;
 #[cfg(test)]
 mod tests;
 
+const ENTRY_VERSION: u8 = 2;
+
+fn read_entry(bytes: &[u8]) -> Result<Entry> {
+    match bytes.split_first() {
+        Some((&ENTRY_VERSION, rest)) => decode(rest),
+        Some((0 | 1, _)) => {
+            let Entry { prompt, session, project, block, provider, environment, account, status, date, at, summary, activity_known } = decode::<Entry<blocks::UsageV5>>(bytes)?;
+            Ok(Entry { prompt, session, project, block, provider, environment, account, status, date, at, summary: blocks::upgrade_summary(summary), activity_known })
+        }
+        _ => Err(Error::InvalidData),
+    }
+}
+
 pub(crate) fn begin_coverage(db: &Connection, now: i64) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS statistics_coverage(id INTEGER PRIMARY KEY CHECK(id=1),started INTEGER NOT NULL)")?;
     db.execute("INSERT INTO statistics_coverage(id,started) VALUES(1,min(?,coalesce((SELECT min(stamp) FROM statistics),?))) ON CONFLICT(id) DO UPDATE SET started=min(started,excluded.started) WHERE started>excluded.started", (now, now))?;
@@ -54,7 +67,7 @@ pub(crate) fn index(db: &Connection, session: SessionId, turn: &TurnRecord, hist
     .to_owned();
     let entry = Entry { prompt: turn.user_prompt, session: session.0, project: meta.project.0, block: turn.end.saturating_sub(1), provider: meta.provider, account, environment, status, at, date: String::new(), summary, activity_known: known };
     db.prepare_cached("UPDATE statistics_coverage SET started=?1 WHERE id=1 AND started>?1")?.execute([at])?;
-    db.prepare_cached("INSERT OR IGNORE INTO statistics(session,block,stamp,data) VALUES(?,?,?,?)")?.execute((session.0, entry.block, at, encode(&entry)?))?;
+    db.prepare_cached("INSERT OR IGNORE INTO statistics(session,block,stamp,data) VALUES(?,?,?,?)")?.execute((session.0, entry.block, at, encode(&(ENTRY_VERSION, &entry))?))?;
     Ok(())
 }
 
@@ -152,7 +165,7 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
             return Err(Error::Cancelled);
         }
         n += 1;
-        let mut e: Entry = decode(row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidData)?)?;
+        let mut e = read_entry(row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidData)?)?;
         e.project = row.get(3)?;
         e.summary.model = e.summary.model.as_deref().map(str::trim).filter(|m| !matches!(*m, "" | "—" | "-")).map(str::to_owned);
         let current = (window.start..window.end).contains(&e.at);

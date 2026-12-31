@@ -179,7 +179,7 @@ impl Engine {
                 Ok(())
             })
         } else {
-            self.ports.host.send(HostCommand::Spawn { generation: login.generation, connection, provider, launch: plan })
+            self.ports.host.send(HostCommand::Spawn { generation: login.generation, connection, provider, launch: plan, refresh_path: true })
         };
         if result.is_err() {
             self.emit(Update::Authentication { request: login.request, result: Status::Failed });

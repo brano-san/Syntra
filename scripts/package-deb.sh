@@ -29,8 +29,8 @@ Architecture: amd64
 Maintainer: Syntra <brano-san@users.noreply.github.com>
 Homepage: https://github.com/brano-san/syntra
 Installed-Size: $(du -sk "$stage/usr" | cut -f1)
-Depends: ${libs#shlibs:Depends=}, ca-certificates, libdbus-1-3, libegl1, libfontconfig1, libgl1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6, libx11-xcb1, libxkbcommon-x11-0, hicolor-icon-theme
-Recommends: fonts-dejavu-core, fonts-noto-color-emoji, libgl1-mesa-dri, git, xdg-utils
+Depends: ${libs#shlibs:Depends=}, ca-certificates, libdbus-1-3, libegl1, libfontconfig1, libgl1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6, libx11-xcb1, libxfixes3, libxi6, libxkbcommon-x11-0, hicolor-icon-theme
+Recommends: fonts-dejavu-core, fonts-noto-color-emoji, libgl1-mesa-dri, git, xdg-desktop-portal, xdg-utils
 Description: Native desktop client for Claude Code and Codex
  Work with multiple agent chats in a shared window. Provider command-line
  tools and accounts are configured separately by each user.
@@ -41,5 +41,6 @@ dpkg-deb --raw-extract "$temp/syntra.deb" "$temp/check"
 (cd "$temp/check" && md5sum --quiet -c DEBIAN/md5sums)
 cmp "$temp/check/usr/bin/syntra" "$binary"
 test -s "$temp/check/usr/share/icons/hicolor/512x512/apps/syntra.png"
+test ! -e "$temp/check/usr/share/icons/hicolor/1024x1024"
 install -m644 "$temp/syntra.deb" "$output"
 sha256sum "$output"

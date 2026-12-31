@@ -21,6 +21,7 @@ pub(crate) mod selection;
 mod work;
 mod activity;
 mod cards;
+pub(crate) use cards::visible_controls;
 mod prompts;
 mod messages;
 pub(crate) mod metrics;
@@ -40,8 +41,8 @@ use syntra_core::ids::{ApprovalId, SessionId};
 use syntra_core::phrase::pick;
 use syntra_core::session::SessionStatus;
 use syntra_core::target::TargetPath;
-use syntra_core::transcript::{Block, BlockId, Body};
-use syntra_gfx::a11y::{Node, Role};
+use syntra_core::transcript::{Block, BlockId, BlockKind, Body};
+use syntra_gfx::a11y::{Node, Role, SetPosition};
 use syntra_gfx::input::{CursorIcon, Event};
 use syntra_gfx::render::{Color, Rect};
 use syntra_gfx::text::TextBackend;
@@ -150,6 +151,7 @@ pub struct Response {
     pub pending: Option<u64>,
     pub retry: Option<BlockId>,
     pub(crate) edit_prompt: Option<BlockId>,
+    pub(crate) refused: Option<BlockId>,
     pub(crate) approval_mode: bool,
     pub(crate) grant: Option<ApprovalId>,
     pub(crate) metrics: Option<(BlockId, Arc<syntra_core::transcript::TurnSummary>)>,
@@ -209,10 +211,71 @@ fn next() -> u64 {
 
 type Region = (BlockId, Leaf, usize);
 
+enum PageSource {
+    Output(u32),
+    Input(Arc<str>),
+    Diff(Arc<str>),
+    Error(String),
+}
+
+struct OpenPage {
+    from: u64,
+    revision: u32,
+    source: PageSource,
+    failed: bool,
+}
+
+fn output_generation(block: &Block, leaf: Leaf) -> Option<u32> {
+    let (Body::Work(group), Leaf::Operation { index, field: OperationField::Output, .. }) = (&block.body, leaf) else { return None };
+    Some(group.operations.get(index as usize)?.output.generation)
+}
+
+impl OpenPage {
+    fn new(block: &Block, leaf: Leaf, from: u64) -> Option<Self> {
+        let (Body::Work(group), Leaf::Operation { index, field, part }) = (&block.body, leaf) else { return None };
+        let record = group.operations.get(index as usize)?;
+        let source = match field {
+            OperationField::Output => PageSource::Output(record.output.generation),
+            OperationField::Input => PageSource::Input(record.operation.input.clone()?),
+            OperationField::Diff => PageSource::Diff(record.result.changes.get(part as usize)?.diff.clone()?),
+            OperationField::Error => PageSource::Error(record.result.error.clone()?),
+            OperationField::Title => return None,
+        };
+        Some(Self { from, revision: block.revision, source, failed: false })
+    }
+
+    fn matches(&self, block: &Block, leaf: Leaf) -> bool {
+        let (Body::Work(group), Leaf::Operation { index, part, .. }) = (&block.body, leaf) else { return false };
+        let Some(record) = group.operations.get(index as usize) else { return false };
+        match &self.source {
+            PageSource::Output(generation) => record.output.generation == *generation,
+            PageSource::Input(input) => record.operation.input.as_ref() == Some(input),
+            PageSource::Diff(diff) => record.result.changes.get(part as usize).and_then(|change| change.diff.as_ref()) == Some(diff),
+            PageSource::Error(error) => record.result.error.as_ref() == Some(error),
+        }
+    }
+
+    fn resolve<'a>(&self, context: &'a DocContext, block: &Block, leaf: Leaf) -> Option<&'a LeafPage> {
+        if !self.matches(block, leaf) {
+            return None;
+        }
+        context.page(block.id, leaf, block.revision, self.from).or_else(|| context.page(block.id, leaf, self.revision, self.from))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OutputPosition {
+    generation: u32,
+    base: usize,
+    byte: usize,
+    inset: f32,
+}
+
 #[derive(Default)]
 struct Interactions {
     dismissed_questions: Vec<BlockId>,
     codex: bool,
+    acp: bool,
     can_grant: bool,
     pane_height: f32,
     disclosure: Option<(Expanded, Instant)>,
@@ -231,13 +294,16 @@ struct Interactions {
     hover: Option<u64>,
     hint: Option<(u64, Instant)>,
     keyboard: Option<Action>,
+    assisted: Option<u64>,
     pan: HashMap<Region, (f32, f32)>,
+    outputs: HashMap<(BlockId, Leaf), OutputPosition>,
     diffs: HashSet<Region>,
     folded_files: HashSet<(BlockId, Leaf)>,
     code_options: HashSet<(Region, code::OptionKind)>,
     more: HashSet<(BlockId, u32)>,
-    pages: HashMap<(BlockId, Leaf), u64>,
+    pages: HashMap<(BlockId, Leaf), OpenPage>,
     questions: cards::Questions,
+    returning: u8,
     images: HashSet<u64>,
     image_details: Option<(BlockId, usize)>,
     expanded_content: Option<expanded::Layout>,
@@ -260,6 +326,8 @@ pub struct TranscriptView {
     pub(crate) airborne: Vec<syntra_gfx::render::Instance>,
     session: SessionId,
     id: u64,
+    provider: Option<ProviderKind>,
+    file: bool,
     state: ViewState,
     heights: heights::Heights,
     metrics: [f32; 7],
@@ -268,7 +336,7 @@ pub struct TranscriptView {
     unread: (Range<usize>, usize),
     root: Arc<str>,
     russian: bool,
-    pub(crate) utc_offset_ms: i64,
+    pub(crate) zone: crate::zone::Zone,
     tab_focus: Option<u64>,
     idle: Option<frame::Idle>,
     progress: Option<progress::Progress>,
@@ -276,6 +344,7 @@ pub struct TranscriptView {
     scroll: scroll::Controller,
     navigator: navigator::Navigator,
     requests: HashSet<u32>,
+    failed_blocks: HashSet<u32>,
     queued: Option<Effect>,
     interact: Interactions,
 }
@@ -285,6 +354,13 @@ impl TranscriptView {
         self.flights.clear();
         self.idle = None;
         self.flights.push(Flight::new(message, revision, source, queued));
+    }
+
+    pub(crate) fn approval_not_sent(&mut self, id: ApprovalId) {
+        if let Some(block) = self.interact.questions.not_sent(id) {
+            self.scroll.invalidate(block);
+            self.idle = None;
+        }
     }
 
     pub(crate) fn set_dismissed_questions(&mut self, dismissed: &[BlockId]) {
@@ -307,13 +383,17 @@ impl TranscriptView {
     }
 
     pub fn set_provider(&mut self, provider: ProviderKind) -> bool {
+        if self.provider.replace(provider) != Some(provider) {
+            self.idle = None;
+        }
         let codex = provider == ProviderKind::Codex;
         let can_grant = provider.supports_permission(syntra_core::command::PermissionMode::Full);
-        if self.interact.codex == codex && self.interact.can_grant == can_grant {
+        if self.interact.codex == codex && self.interact.acp == provider.is_acp() && self.interact.can_grant == can_grant {
             return false;
         }
         self.release_layout();
         self.interact.codex = codex;
+        self.interact.acp = provider.is_acp();
         self.interact.can_grant = can_grant;
         true
     }
@@ -342,6 +422,8 @@ impl TranscriptView {
         Self {
             session,
             id: next(),
+            provider: None,
+            file: false,
             state: view,
             heights: heights::Heights::default(),
             metrics: [0.; 7],
@@ -350,7 +432,7 @@ impl TranscriptView {
             unread: (0..0, 0),
             root: "".into(),
             russian: false,
-            utc_offset_ms: 0,
+            zone: Default::default(),
             tab_focus: None,
             idle: None,
             progress: None,
@@ -360,9 +442,16 @@ impl TranscriptView {
             scroll: scroll::Controller::default(),
             navigator: navigator::Navigator::default(),
             requests: HashSet::new(),
+            failed_blocks: HashSet::new(),
             queued: None,
             interact: Interactions::default(),
         }
+    }
+
+    pub(crate) fn of_file(session: SessionId, view: ViewState) -> Self {
+        let mut it = Self::new(session, view);
+        it.file = true;
+        it
     }
 
     fn scope(&self) -> Scope {
@@ -375,6 +464,18 @@ impl TranscriptView {
         }
         self.idle = None;
         self.count = document.len();
+        if let Applied::Missing(id) | Applied::Appended(id) | Applied::Changed(id) | Applied::Output { block: id, .. } = applied {
+            let current = document.block(id).map(Arc::as_ref);
+            self.interact.pages.retain(|&(b, leaf), page| b != id || current.is_some_and(|block| page.matches(block, leaf)));
+            let it = &mut self.interact;
+            it.outputs.retain(|&(b, leaf), position| {
+                if b != id || current.and_then(|block| output_generation(block, leaf)) == Some(position.generation) {
+                    return true;
+                }
+                it.pan.remove(&(b, leaf, 0));
+                false
+            });
+        }
         match applied {
             Applied::Missing(id) | Applied::Appended(id) | Applied::Changed(id) => {
                 if self.unread.0.contains(&(id.0 as usize)) {
@@ -384,10 +485,12 @@ impl TranscriptView {
                 if (id.0 as usize) < self.heights.len() {
                     self.scroll.invalidate(id);
                 }
-                self.requests.remove(&id.0);
+                if !matches!(applied, Applied::Missing(_)) {
+                    self.requests.remove(&id.0);
+                }
+                self.failed_blocks.remove(&id.0);
                 cache::discard(self.id, id);
                 self.interact.loading.retain(|(b, ..)| *b != id);
-                self.interact.pages.retain(|(b, _), _| *b != id);
                 if let Some(b) = document.block(id) {
                     if let Body::User { answers: Some(reply), .. } = &b.body {
                         for pair in &reply.pairs {
@@ -413,6 +516,31 @@ impl TranscriptView {
     pub fn loaded(&mut self, requested: Range<u32>) {
         self.idle = None;
         self.requests.retain(|id| !requested.contains(id));
+        self.failed_blocks.retain(|id| !requested.contains(id));
+    }
+
+    pub(crate) fn blocks_failed(&mut self, requested: Range<u32>) {
+        self.idle = None;
+        if self.failed_blocks.len() + self.requests.len() > 4096 {
+            let visible: HashSet<_> = self.interact.missing.iter().map(|(_, id)| id.0).collect();
+            self.failed_blocks.retain(|b| visible.contains(b));
+        }
+        self.requests.retain(|id| {
+            if !requested.contains(id) {
+                return true;
+            }
+            self.failed_blocks.insert(*id);
+            false
+        });
+    }
+
+    pub(crate) fn leaf_failed(&mut self, block: BlockId, leaf: Leaf, from: u64) {
+        self.idle = None;
+        let it = &mut self.interact;
+        it.loading.retain(|&(b, l, offset, _)| (b, l, offset) != (block, leaf, from));
+        if let Some(page) = it.pages.get_mut(&(block, leaf)).filter(|page| page.from == from) {
+            page.failed = true;
+        }
     }
 
     pub(crate) fn document_anchor(&mut self, scroll: Scroll) {
@@ -443,13 +571,24 @@ impl TranscriptView {
         let start = self.state.read_until.map_or(0, |b| b.0 as usize + 1).min(doc.len());
         let next = start..doc.len();
         let (old, n) = &mut self.unread;
-        let replies = |range: Range<usize>| doc.metas()[range].iter().filter(|m| m.kind == syntra_core::transcript::BlockKind::Assistant && m.bytes > 0).count();
+        let replies = |range: Range<usize>| doc.metas()[range].iter().filter(|m| m.kind == BlockKind::Assistant && m.bytes > 0).count();
         if start < old.start || start >= old.end || old.end > next.end || start - old.start > next.len() {
             *n = replies(next.clone());
         } else {
             *n = n.saturating_sub(replies(old.start..start)) + replies(old.end..next.end);
         }
         *old = next;
+    }
+    #[cfg(test)]
+    pub(crate) fn typed_answers(&self) -> impl Iterator<Item = ((BlockId, usize), &str)> {
+        self.interact.questions.typed()
+    }
+    #[cfg(test)]
+    pub(crate) fn typed_answer(&self) -> String {
+        self.typed_answers().map(|(_, text)| text).collect()
+    }
+    pub(crate) fn answering(&self) -> Option<(BlockId, usize)> {
+        self.interact.questions.editing()
     }
     pub fn takes_text(&self) -> bool {
         self.interact.questions.editing().is_some()
@@ -462,10 +601,11 @@ impl TranscriptView {
         self.heights = heights::Heights::default();
         self.metrics = [0.; 7];
         self.requests = HashSet::new();
+        self.failed_blocks = HashSet::new();
         self.scroll.clear_layout();
         self.navigator = navigator::Navigator::default();
         let questions = std::mem::take(&mut self.interact.questions);
-        self.interact = Interactions { codex: self.interact.codex, can_grant: self.interact.can_grant, questions, ..Interactions::default() };
+        self.interact = Interactions { codex: self.interact.codex, acp: self.interact.acp, can_grant: self.interact.can_grant, questions, ..Interactions::default() };
     }
 
     pub fn heap_bytes(&self) -> usize {
@@ -478,7 +618,7 @@ impl TranscriptView {
             + cache::bytes(self.id)
             + self.interact.bytes()
             + self.state.expanded.capacity() * size_of::<Expanded>()
-            + self.requests.capacity() * 8
+            + (self.requests.capacity() + self.failed_blocks.capacity()) * 8
     }
 
     pub(crate) fn nodes(&self) -> &[Node] {

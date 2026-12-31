@@ -23,12 +23,19 @@ pub struct Preview {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lineage {
+    pub legacy_profiles: Arc<[u64]>,
     pub parent: Option<NativeId>,
     pub forked_from: Option<NativeId>,
     pub segments: Vec<(TargetPath, u64)>,
     pub agents: Vec<Preview>,
     pub recovered: bool,
     pub outcome: Option<crate::event::WorkerStatus>,
+}
+
+impl Preview {
+    pub fn profiles(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::once(self.source.profile).chain(self.lineage.legacy_profiles.iter().copied())
+    }
 }
 
 pub const PAGE: usize = 20;

@@ -55,17 +55,18 @@ impl ClaudeAdapter {
         } else if self.mode_unconfirmed || desired.permissions != self.applied.permissions {
             self.control(out, Control::Mode(desired.permissions), json!({"subtype":"set_permission_mode","mode":mode(desired.permissions)}));
         } else {
+            let uuid = NativeId::unique();
+            let line = user_line(&pending.text, &uuid);
             if let Some(name) = slash {
                 if self.slash_messages.len() >= 256 {
                     self.slash_messages.pop_front();
                 }
                 self.slash_messages.push_back(pending.key.clone());
-                self.slash_result = true;
-                out.write_slash(self.session, Some(pending.key.clone()), name, user_line(&pending.text));
+                out.write_slash(self.session, Some(pending.key.clone()), name, line);
             } else {
-                out.write_message(self.session, pending.key.clone(), None, user_line(&pending.text));
+                out.write_message(self.session, pending.key.clone(), None, line);
             }
-            self.sent = Some(pending.key);
+            self.sent = Some(Sent { key: pending.key, uuid, written: false });
             return;
         }
         self.pending = Some(pending);
@@ -160,6 +161,7 @@ impl ClaudeAdapter {
                     images: true,
                     sandbox_enabled: data["sandbox_enabled"].as_bool(),
                     remote_control_available: data["remote_control_available"].as_bool(),
+                    api_key_billing: account["apiKeySource"] == "ANTHROPIC_API_KEY",
                     remote_control_auto_enable: data["remote_control_auto_enable"].as_bool(),
                     ..Capabilities::default()
                 },
@@ -252,7 +254,12 @@ impl ClaudeAdapter {
                 }
             }
             Control::Usage(asked) => self.usage(asked, success, data, error, out),
-            Control::Remote(request) => self.emit(out, AgentEvent::CommandResult { request, rows: success.then(Vec::new) }),
+            Control::Remote(request, enabled) => {
+                if success {
+                    self.remote_enabled = enabled;
+                }
+                self.emit(out, AgentEvent::CommandResult { request, rows: success.then(Vec::new) })
+            }
             Control::LiveMode(mode, request) => {
                 self.mode_unconfirmed = !success;
                 if success {
@@ -304,7 +311,8 @@ impl ClaudeAdapter {
             Control::Interrupt(turn) => {
                 if !success && self.interrupt.as_ref() == Some(&turn) {
                     self.interrupt = None;
-                    self.reject(out, None, RejectReason::Refused, reason.or(Some(phrase!("Claude Code did not confirm the stop request. Check whether the turn is still running.", "Claude Code не подтвердил остановку. Проверьте, продолжается ли ход."))))
+                    let detail = reason.unwrap_or(phrase!("Claude Code did not confirm the stop request. Check whether the turn is still running.", "Claude Code не подтвердил остановку. Проверьте, продолжается ли ход."));
+                    self.emit(out, AgentEvent::InterruptRejected { turn, detail: detail.into() })
                 }
             }
             Control::Stop(_) if !success => self.reject(out, None, RejectReason::Refused, reason.or(Some(phrase!("Claude Code could not stop the agent. Check whether it is still running.", "Claude Code не смог остановить агента. Проверьте, продолжает ли он работу.")))),

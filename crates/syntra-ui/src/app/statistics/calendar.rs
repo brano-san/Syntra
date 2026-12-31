@@ -75,7 +75,7 @@ impl App {
                 }
             }
         }
-        if let Some(node) = self.surface.put(r, action, Role::Button, label) {
+        if let Some(node) = self.surface.put(r, action, Role::ToggleButton, label) {
             node.selected = Some(active);
             node.show_help = true;
             node.help = Some(label.into());

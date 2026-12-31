@@ -8,6 +8,7 @@ struct Check {
     turn: Option<NativeId>,
     provider: ProviderKind,
     root: TargetPath,
+    unsent: bool,
 }
 
 fn unavailable(setup: Option<&ProviderSetup>) -> bool {
@@ -32,6 +33,10 @@ pub(super) struct State {
 impl State {
     pub(super) fn blocks_restart(&self) -> bool {
         self.checking.is_some()
+    }
+
+    pub(super) fn awaits(&self, session: SessionId, range: &std::ops::Range<u32>) -> bool {
+        self.edit.as_ref().is_some_and(|edit| edit.session == session && range.contains(&edit.prompt.0) && edit.started.elapsed() < Duration::from_secs(10))
     }
 }
 
@@ -93,6 +98,9 @@ impl App {
     }
 
     pub(super) fn repeat_prompt(&mut self, id: SessionId, block: BlockId, confirmed: Option<bool>) {
+        if self.refuse_paste_commit(PasteTarget::Chat(id)) {
+            return;
+        }
         let Some(chat) = self.chats.get(&id) else { return };
         if self.resend.checking.is_some() || self.closing || chat.scope != Scope::Foreground || chat.meta.archived || chat.pending.is_some() || chat.outbox.adding.is_some() || chat.outbox.taking.is_some() {
             return;
@@ -112,7 +120,7 @@ impl App {
             self.error(if self.lang().0 { "Скопируйте команду в поле ввода и подтвердите запуск." } else { "Copy this command into the composer and confirm it there." });
             return;
         }
-        let queue = chat.status.turn.is_some() || !chat.outbox.state.items.is_empty();
+        let queue = chat.must_queue();
         if (queue || *delivery == Delivery::Unconfirmed) && confirmed.is_none() {
             self.show(Panel::Resend(id, block, queue), Rect::default());
             return;
@@ -139,6 +147,7 @@ impl App {
             self.show(Panel::Select(id, Selector::Permission), Rect::default());
             return;
         }
+        let unsent = matches!(delivery, Delivery::Rejected | Delivery::Unconfirmed);
         let submission = Submission {
             answers: answers.clone().map(|mut reply| {
                 Arc::make_mut(&mut reply).delivery = Delivery::Queued;
@@ -161,7 +170,7 @@ impl App {
         let request = token();
         let files: Vec<_> = submission.attachments.iter().map(|a| a.source.clone()).collect();
         self.resend.last = Some((id, block, Instant::now()));
-        self.resend.checking = Some(Check { token: request, submission, queue, connection, turn, provider, root });
+        self.resend.checking = Some(Check { token: request, submission, queue, connection, turn, provider, root, unsent });
         if files.is_empty() {
             self.checked_prompt(request, true)
         } else {
@@ -173,7 +182,7 @@ impl App {
         if self.resend.checking.as_ref().is_none_or(|c| c.token != request) {
             return;
         }
-        let Some(Check { submission, queue, connection, turn, provider, root, .. }) = self.resend.checking.take() else { return };
+        let Some(Check { mut submission, queue, connection, turn, provider, root, unsent, .. }) = self.resend.checking.take() else { return };
         if !available {
             self.error(if self.lang().0 {
                 "Вложение недоступно. Запрос не отправлен. Проверьте файл и права на чтение."
@@ -184,7 +193,7 @@ impl App {
         }
         let session = submission.session;
         let Some(c) = self.chats.get_mut(&session) else { return };
-        let busy = c.status.turn.is_some() || !c.outbox.state.items.is_empty();
+        let busy = c.must_queue();
         let models = models::catalogue(&self.setup, &c.meta);
         if self.closing
             || busy != queue
@@ -205,12 +214,16 @@ impl App {
             self.error(self.lang().t(L::ResendChanged));
             return;
         }
+        let draft = &c.editor.draft;
+        if unsent && draft.text == *submission.text && draft.attachments == submission.attachments {
+            submission.draft_revision = draft.revision;
+        }
         if !queue {
             self.route(Effect::Submit(submission));
             return;
         }
-        let item = Arc::new(QueueItem { answers: submission.answers, message: submission.message, draft: Draft { text: submission.text.to_string(), attachments: submission.attachments, ..Default::default() } });
+        let item = Arc::new(QueueItem { answers: submission.answers, message: submission.message, draft: Draft { revision: submission.draft_revision, text: submission.text.to_string(), attachments: submission.attachments, ..Default::default() } });
         c.outbox.adding = Some(item.clone());
-        self.effects.push(Effect::Enqueue { session, item, during: c.live() });
+        self.effects.push(Effect::Enqueue { session, item, during: c.live(), settings: c.meta.settings.clone() });
     }
 }

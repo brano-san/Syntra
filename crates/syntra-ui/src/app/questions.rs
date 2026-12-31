@@ -44,6 +44,7 @@ struct Card {
     scroll: f32,
     focus: Option<usize>,
     failed: bool,
+    closure_shown: bool,
 }
 
 impl Card {
@@ -63,7 +64,7 @@ impl Card {
                 Input { other: choice.is_none() && value.other.unwrap_or(!text.is_empty()), editor: Editor::from_draft(Draft { text, cursor: value.cursor, ..Default::default() }), choice, choices }
             })
             .collect();
-        Self { data, request, fields, sending: None, uncertain_message: None, scroll: 0., focus: None, failed: false }
+        Self { data, request, fields, sending: None, uncertain_message: None, scroll: 0., focus: None, failed: false, closure_shown: false }
     }
 
     fn snapshot(&self) -> QuestionGroup {
@@ -78,6 +79,10 @@ impl Card {
             })
             .collect();
         data
+    }
+
+    fn occupied(&self, request: Option<ApprovalId>) -> bool {
+        self.data.form && self.request.zip(request).is_some_and(|(old, new)| old != new && old.connection == new.connection)
     }
 
     fn live(&self, status: &SessionStatus) -> Option<ApprovalId> {
@@ -107,14 +112,22 @@ impl Card {
     fn answers(&self, live: bool) -> Option<Answers> {
         let mut answers = Answers::default();
         for (i, q) in self.data.items.iter().enumerate() {
-            answers.0.insert(q.id.clone(), self.values(i, live)?);
+            match self.values(i, live) {
+                Some(values) => answers.0.insert(q.id.clone(), values),
+                None if q.optional => continue,
+                None => return None,
+            };
         }
         Some(answers)
     }
 
     fn follow_up(&self, pairs: &mut Vec<QuestionPair>) -> Option<()> {
         for (order, q) in self.data.items.iter().enumerate() {
-            let answer = self.values(order, false)?.join(", ");
+            let answer = match self.values(order, false) {
+                Some(values) => values.join(", "),
+                None if q.optional => continue,
+                None => return None,
+            };
             pairs.push(QuestionPair { request: self.data.key.clone(), source: self.data.block, question: q.id.clone(), order, text: q.text.clone(), answer });
         }
         Some(())
@@ -168,6 +181,10 @@ fn identity(key: &NativeId, structured: bool, items: &[Question]) -> NativeId {
         }
     }
     format!("q-{:016x}", hash.finish()).into()
+}
+
+fn simultaneous(key: &NativeId, id: ApprovalId) -> NativeId {
+    format!("{}-{}-{}", key.as_str(), id.connection.0, id.serial).into()
 }
 
 impl Panel {
@@ -228,8 +245,16 @@ impl Panel {
     fn incomplete(&self, status: &SessionStatus) -> Option<usize> {
         self.pages().position(|(i, j)| {
             let c = &self.cards[i];
-            c.sending.is_none() && (c.values(j, c.live(status).is_some()).is_none() || !c.fields[j].editor.preedit.text.is_empty())
+            c.sending.is_none() && (!c.data.items[j].optional && c.values(j, c.live(status).is_some()).is_none() || !c.fields[j].editor.preedit.text.is_empty())
         })
+    }
+
+    fn unnoticed_closure(&self, status: &SessionStatus) -> Option<usize> {
+        let unnoticed = |card: &Card| card.data.structured && !card.closure_shown && card.live(status).is_none();
+        if self.cards.get(self.current).is_some_and(unnoticed) {
+            return Some(self.page());
+        }
+        self.pages().position(|(i, _)| unnoticed(&self.cards[i]))
     }
 
     fn remove(&mut self, index: usize) {
@@ -247,14 +272,21 @@ impl Panel {
     pub(super) fn receive(&mut self, event: &QuestionChange) {
         match event {
             QuestionChange::Asked { block, key, request, items, form } => {
-                let key = identity(key, request.is_some(), items);
+                let mut key = identity(key, request.is_some(), items);
+                let shared = self.cards.iter().any(|c| c.data.key == key && c.occupied(*request));
+                if let Some(id) = request.filter(|id| shared || self.cards.iter().any(|c| c.request == Some(*id) && c.data.key == simultaneous(&key, *id))) {
+                    key = simultaneous(&key, id);
+                }
                 if self.closed.contains(&key) || items.is_empty() || items.iter().any(|q| q.secret) {
                     return;
                 }
                 if let Some(card) = self.cards.iter_mut().find(|c| c.data.key == key) {
-                    if card.data.items == *items && card.data.structured == request.is_some() && card.sending.is_none() {
+                    let same = card.data.items.len() == items.len() && card.data.items.iter().zip(items.iter()).all(|(old, new)| old == &Question { optional: old.optional, ..new.clone() });
+                    if same && card.data.structured == request.is_some() && card.sending.is_none() {
                         card.request = *request;
+                        card.closure_shown = false;
                         card.data.block = *block;
+                        card.data.items = items.clone();
                         self.dirty = true;
                     }
                     return;
@@ -342,6 +374,16 @@ impl Panel {
         Some(&mut card.fields.get_mut(i)?.editor)
     }
 
+    fn owner(&mut self, block: BlockId, i: usize) -> Option<&mut Card> {
+        let fits = |c: &Card| c.data.block == block && c.sending.is_none() && c.fields.len() > i;
+        let index = Some(self.current).filter(|at| self.cards.get(*at).is_some_and(fits)).or_else(|| self.cards.iter().position(fits))?;
+        self.cards.get_mut(index)
+    }
+
+    pub(super) fn recipient(&mut self, block: BlockId, i: usize) -> Option<&mut Editor> {
+        self.owner(block, i).map(|card| &mut card.fields[i].editor)
+    }
+
     pub(super) fn focus_editor(&mut self, block: BlockId, i: usize) {
         if let Some(card) = self.cards.get_mut(self.current).filter(|c| c.data.block == block && c.sending.is_none()) {
             if let Some(field) = card.fields.get_mut(i) {
@@ -355,7 +397,7 @@ impl Panel {
     }
 
     pub(super) fn edited(&mut self, block: BlockId, i: usize) {
-        if let Some(field) = self.cards.get_mut(self.current).filter(|c| c.data.block == block && c.sending.is_none()).and_then(|c| c.fields.get_mut(i)) {
+        if let Some(field) = self.owner(block, i).and_then(|c| c.fields.get_mut(i)) {
             field.choice = None;
             field.other = true;
             self.incomplete = None;
@@ -413,6 +455,14 @@ impl App {
             }
             return;
         }
+        if let Some(closed) = panel.unnoticed_closure(&chat.status) {
+            if closed != page && panel.navigate(closed) {
+                let card = &panel.cards[panel.current];
+                self.focused = Some(Action::Question(id, card.data.block, Op::Next(closed)));
+                self.focus = Region::Composer;
+            }
+            return;
+        }
         let mut pairs = Vec::new();
         let mut commands = Vec::new();
         let mut follow = Vec::new();
@@ -433,12 +483,12 @@ impl App {
         if !pairs.is_empty() {
             let reply = Arc::new(QuestionReply { session: id, pairs, delivery: Delivery::Queued });
             let text = reply.follow_up();
-            if op == Op::Insert {
-                self.append_answer(id, text);
-                return;
-            }
             if side::sensitive(&text) {
                 self.error(self.lang().t(L::SideSensitive));
+                return;
+            }
+            if op == Op::Insert {
+                self.append_answer(id, text);
                 return;
             }
             let queue = op == Op::Queue || !commands.is_empty() || chat.live().is_some() && !chat.can_steer();
@@ -465,6 +515,9 @@ impl App {
     }
 
     pub(super) fn question_action(&mut self, id: SessionId, block: BlockId, op: Op) {
+        if matches!(op, Op::Send(_) | Op::Insert | Op::Queue) && self.refuse_paste_commit(PasteTarget::Question(id)) {
+            return;
+        }
         let Some(chat) = self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground && c.clearing.is_none()) else { return };
         let panel = &mut chat.questions;
         let index = panel.current;
@@ -476,7 +529,8 @@ impl App {
                 return;
             }
             let token = identity(&key, true, items);
-            panel.closed.retain(|k| *k != token);
+            let own = simultaneous(&token, r);
+            panel.closed.retain(|k| *k != token && *k != own);
             panel.dismissed.retain(|b| *b != block);
             panel.receive(&QuestionChange::Asked { key, form: !p.request.conversational(), block, request: Some(r), items: items.clone().into() });
             if let Some(i) = panel.cards.iter().position(|card| card.request == Some(r)) {
@@ -553,7 +607,7 @@ impl App {
                         field.choices.sort_unstable();
                     }
                 } else {
-                    field.choice = Some(j);
+                    field.choice = if card.data.items[i].optional && field.choice == Some(j) { None } else { Some(j) };
                     field.other = false;
                 }
                 field.editor.preedit = Default::default();

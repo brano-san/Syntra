@@ -1,9 +1,13 @@
 use super::*;
 use std::path::Path;
-use syntra_core::git::GitStats;
+use syntra_core::git::{GitStats, GitFileKind, GitCoverage, DiffNotice};
 use syntra_core::git::{GitData, GitQuery};
 #[path = "git/edits.rs"]
 mod edits;
+#[path = "git/copies.rs"]
+mod copies;
+#[path = "git/changes.rs"]
+mod changes;
 
 fn git(root: &Path, args: &[&str]) {
     let output = Command::new("git").current_dir(root).args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=Syntra", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
@@ -139,7 +143,9 @@ fn line_review_proves_both_sides_and_invalidates_renames_insertions_and_head_cha
     assert_eq!(untracked.lines[1].after, Some(2));
     fs::write(root.join("binary"), b"a\0b").unwrap();
     fs::write(root.join("control"), "test\u{1e}text").unwrap();
-    for path in ["binary", "control", "../manual", ".git/config", "/outside-fixture", ".", ""] {
+    let query = GitQuery::Diff { worktree: stats.worktree.clone(), path: "control".into() };
+    assert_eq!(reply(&rx, host.request(Request::ReadGit { cwd: cwd.clone(), query })).unwrap(), Reply::GitData(GitData::Notice(DiffNotice::Controls)));
+    for path in ["binary", "../manual", ".git/config", "/outside-fixture", ".", ""] {
         assert!(preview(path).is_none());
     }
     shutdown(&host, &rx);
@@ -165,8 +171,8 @@ fn git_counts_follow_worktree_and_do_not_mutate_index() {
     assert_eq!((stats.additions, stats.deletions, stats.changed, stats.staged, stats.untracked), (9, 0, 6, 4, 2));
     assert_eq!(stats.branch, "main");
     assert_eq!(stats.baseline, None);
-    assert!(!stats.partial);
-    assert!(stats.files.iter().any(|f| f.path == "binary" && f.binary));
+    assert_eq!(stats.coverage, GitCoverage::Complete);
+    assert!(stats.files.iter().any(|f| f.path == "binary" && f.kind == GitFileKind::Binary));
     assert_eq!(probe.poll(root, Some(version), true), Reply::GitIdle);
     git(root, &["commit", "-m", "baseline"]);
     fs::write(root.join("src/файл 1"), "a\nb\nc\nd\ne\n").unwrap();
@@ -336,4 +342,83 @@ with tempfile.TemporaryDirectory(prefix='syntra-git-') as root:
     assert_eq!(review(EditAction::Decide(EditDecision::Reject, Box::new(version))), EditResult::Decided(EditDecision::Reject));
     shutdown(&probe.host, &probe.rx);
     assert!(fixture.wait().unwrap().success());
+}
+
+fn revision(root: &Path, name: &str) -> String {
+    let output = Command::new("git").current_dir(root).args(["rev-parse", name]).output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn review_targets_list_branches_and_recent_commits_within_bounds() {
+    let sandbox = Temp::new("review-targets");
+    let root = &sandbox.0;
+    git(root, &["init", "-b", "main"]);
+    let (host, rx) = start(true);
+    let fetch = || match reply(&rx, host.request(Request::ReadGit { cwd: root.to_str().unwrap().into(), query: GitQuery::ReviewTargets })).unwrap() {
+        Reply::GitData(GitData::ReviewTargets(targets)) => targets,
+        other => panic!("{other:?}"),
+    };
+    let empty = fetch();
+    assert!(empty.branches.is_empty() && empty.commits.is_empty() && !empty.partial);
+    for index in 0..22 {
+        git(root, &["commit", "--allow-empty", "-m", &format!("Правка {index}")]);
+    }
+    git(root, &["branch", "feature/index"]);
+    let targets = fetch();
+    let mut names = targets.branches.clone();
+    names.sort();
+    assert_eq!(names, ["feature/index", "main"]);
+    assert_eq!(targets.commits.len(), 20);
+    assert_eq!((targets.commits[0].sha.clone(), targets.commits[0].title.as_str()), (revision(root, "HEAD"), "Правка 21"));
+    for index in 0..70 {
+        git(root, &["update-ref", &format!("refs/heads/many-{index}"), "HEAD"]);
+    }
+    let targets = fetch();
+    assert!(targets.partial && targets.branches.len() == 64);
+    shutdown(&host, &rx);
+}
+
+#[test]
+fn review_base_is_the_fork_point_from_the_default_branch() {
+    let sandbox = Temp::new("review-base");
+    let root = &sandbox.0;
+    git(root, &["init", "-b", "main"]);
+    let (host, rx) = start(true);
+    let fetch = || match reply(&rx, host.request(Request::ReadGit { cwd: root.to_str().unwrap().into(), query: GitQuery::ReviewBase })) {
+        Ok(Reply::GitData(GitData::ReviewBase(base))) => Ok((base.commit, base.against)),
+        Err(error) => Err(error.kind),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(fetch(), Err(HostErrorKind::NotFound));
+    git(root, &["commit", "--allow-empty", "-m", "first"]);
+    let first = revision(root, "HEAD");
+    assert_eq!(fetch(), Ok((first.clone(), "main".into())));
+    git(root, &["checkout", "-b", "work"]);
+    git(root, &["commit", "--allow-empty", "-m", "change"]);
+    git(root, &["checkout", "main"]);
+    git(root, &["commit", "--allow-empty", "-m", "later"]);
+    let later = revision(root, "HEAD");
+    git(root, &["checkout", "work"]);
+    assert_eq!(fetch(), Ok((first.clone(), "main".into())));
+    git(root, &["update-ref", "refs/heads/master", &later]);
+    assert_eq!(fetch(), Err(HostErrorKind::NotFound));
+    git(root, &["update-ref", "refs/remotes/origin/trunk", &first]);
+    git(root, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]);
+    assert_eq!(fetch(), Ok((first.clone(), "origin/trunk".into())));
+    git(root, &["checkout", "-b", "left", &first]);
+    git(root, &["commit", "--allow-empty", "-m", "left"]);
+    git(root, &["checkout", "-b", "right", &first]);
+    git(root, &["commit", "--allow-empty", "-m", "right"]);
+    git(root, &["merge", "--no-ff", "-m", "right with left", "left"]);
+    git(root, &["checkout", "left"]);
+    git(root, &["merge", "--no-ff", "-m", "left with right", "right~1"]);
+    git(root, &["update-ref", "refs/remotes/origin/trunk", "right"]);
+    assert_eq!(fetch(), Err(HostErrorKind::NotFound));
+    git(root, &["update-ref", "refs/remotes/origin/trunk", &first]);
+    git(root, &["checkout", "--orphan", "other"]);
+    git(root, &["commit", "--allow-empty", "-m", "unrelated"]);
+    assert_eq!(fetch(), Err(HostErrorKind::NotFound));
+    shutdown(&host, &rx);
 }

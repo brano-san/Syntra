@@ -1,7 +1,7 @@
 use crate::frame::FrameError;
 use crate::proto::{HostError, HostErrorKind};
 use std::{fmt, io};
-use syntra_core::phrase;
+use syntra_core::{git, phrase};
 
 impl From<io::Error> for HostError {
     fn from(error: io::Error) -> Self {
@@ -41,6 +41,9 @@ impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self.message.as_str() {
             "CLI maintenance requires host protocol 7" => phrase!("Update the Syntra helper to check CLI versions.", "Обновите помощник Syntra для проверки версий CLI."),
+            "review base unavailable" => {
+                phrase!("Could not find the commit to compare with. The project needs a main or master branch that shares history with the current one.", "Не удалось определить коммит для сравнения. В проекте нужна ветка main или master с общей историей.")
+            }
             "file not found" => phrase!("File or folder not found. Check whether it was moved or deleted.", "Файл или папка не найдены. Проверьте, не переместили ли их или не удалили."),
             "working folder unavailable" => phrase!("Cannot open the working folder. Check its location and permissions in the selected environment.", "Рабочая папка недоступна. Проверьте её расположение и права в выбранной среде."),
             "storage full" => phrase!("No space left. Free space on the destination drive or check your quota.", "Нет места для записи. Освободите место на целевом диске или проверьте квоту."),
@@ -77,6 +80,17 @@ impl fmt::Display for HostError {
             "invalid environment key" | "invalid PATH" => phrase!("The launch environment is invalid. Check variable names and PATH.", "Неверные переменные окружения. Проверьте имена переменных и PATH."),
             "Git worktree unavailable" => phrase!("Cannot locate a Git worktree. Check that the selected folder belongs to a repository.", "Не найдена рабочая копия Git. Проверьте, что выбранная папка входит в репозиторий."),
             "Git worktree creation failed" => phrase!("Git could not create the worktree. Check HEAD and write access to the parent folder.", "Git не создал рабочую копию. Проверьте наличие коммита HEAD и права на запись в родительской папке."),
+            "Git worktree unfinished" => git::COPY_UNFINISHED,
+            "Git worktree has existing files" => git::COPY_CONFLICT,
+            "Git branch without worktree" => git::COPY_BRANCH_ONLY,
+            "Git worktree created with errors" => git::COPY_FAILED,
+            "Git worktree timed out" => git::COPY_TIMED_OUT,
+            "Git branch exists" => git::BRANCH_EXISTS,
+            "invalid branch name" => phrase!("Git does not accept this branch name. Use letters, digits, dots, dashes, underscores and slashes.", "Git не примет такое имя ветки. Используйте буквы, цифры, точки, дефисы, подчёркивания и косую черту."),
+            "Git worktree incomplete" => {
+                phrase!("Git has not finished this copy, so files are missing. It cannot be connected.", "Git не закончил эту копию, часть файлов отсутствует. Подключить её нельзя.")
+            }
+
             "Git command failed" => phrase!("Git returned an error. Check repository access and run git status in the selected environment.", "Git завершился с ошибкой. Проверьте доступ к репозиторию и выполните git status в выбранной среде."),
             "invalid or changed Git selection" => phrase!("The Git selection changed or is no longer available. Refresh changes and select it again.", "Выбранные данные Git изменились или недоступны. Обновите список изменений и повторите выбор."),
             "Git cache unavailable" => phrase!("The Git status cache is unavailable. Restart Syntra to reload it.", "Кэш состояния Git недоступен. Перезапустите Syntra для его обновления."),
@@ -110,7 +124,7 @@ impl fmt::Display for HostError {
             "invalid report text" => phrase!("Enter a report description of up to 8192 bytes.", "Введите описание проблемы объёмом до 8192 байт."),
             "invalid system time" => phrase!("The system clock is set before 1970. Correct the date to save the report.", "Системные часы показывают год до 1970. Для сохранения отчёта исправьте дату."),
             "utility output too large" => phrase!("The command returned more than 1 MiB. Check the output in the terminal.", "Команда вернула больше 1 МиБ. Проверьте результат в терминале."),
-            "invalid daemon command" => phrase!("Use version, start, stop or restart for the Codex daemon.", "Для службы Codex используйте version, start, stop или restart."),
+            "invalid daemon command" => phrase!("Use version or stop. Start or restart the Codex daemon in a terminal.", "Используйте version или stop. Запускайте и перезапускайте службу Codex в терминале."),
             "invalid cloud request" => phrase!("Check the cloud environment name and enter a prompt of up to 16 KiB.", "Проверьте имя облачного окружения и введите запрос до 16 КиБ."),
             "cloud response invalid" => phrase!("Codex Cloud returned no complete reply within 64 KiB. Check the task in Codex.", "Codex Cloud не вернул полный ответ в пределах 64 КиБ. Проверьте задачу в Codex."),
             "unsupported command or response" => phrase!("Unsupported command or unreadable CLI response. Check the arguments and CLI version.", "Команда не поддерживается или ответ CLI не читается. Проверьте аргументы и версию CLI."),
@@ -122,7 +136,16 @@ impl fmt::Display for HostError {
             "host closed or queue full" | "request already active or upload capacity exhausted" | "request queue full" | "process limit or duplicate id" => {
                 phrase!("The host cannot start another task. Wait for active tasks to finish and check the connection.", "Исполнитель не может запустить ещё одну задачу. Дождитесь окончания текущих задач и проверьте подключение.")
             }
-            "incompatible host protocol" | "File review requires host protocol 5" | "Git inspection requires host protocol 4" | "Commands require host protocol 3" | "Git counters require host protocol 2" => {
+            "incompatible host protocol"
+            | "working copies require a newer host protocol"
+            | "Profile images require host protocol 11"
+            | "Reviewed installation requires host protocol 10"
+            | "CLI installation requires host protocol 9"
+            | "Review targets require host protocol 11"
+            | "File review requires host protocol 5"
+            | "Git inspection requires host protocol 4"
+            | "Commands require host protocol 3"
+            | "Git counters require host protocol 2" => {
                 phrase!("The helper protocol is incompatible. Update Syntra and reconnect the environment.", "Версия протокола помощника несовместима. Обновите Syntra и заново подключите среду.")
             }
             _ => fallback(self.kind),
@@ -132,10 +155,10 @@ impl fmt::Display for HostError {
 
 fn fallback(kind: HostErrorKind) -> &'static str {
     match kind {
-        HostErrorKind::NotFound => phrase!("File or program not found. Check its location and PATH in the selected environment.", "Файл или программа не найдены. Проверьте расположение и PATH в выбранной среде."),
+        HostErrorKind::NotFound | HostErrorKind::CliMissing(_) => phrase!("File or program not found. Check its location and PATH in the selected environment.", "Файл или программа не найдены. Проверьте расположение и PATH в выбранной среде."),
         HostErrorKind::PermissionDenied => phrase!("Access denied. Check file and folder permissions in the selected environment.", "Нет доступа. Проверьте права на файл и папку в выбранной среде."),
         HostErrorKind::AlreadyExists => phrase!("The destination already exists. Choose a new name.", "Объект с таким именем уже существует. Выберите другое имя."),
-        HostErrorKind::ForeignExecutable => phrase!("The program belongs to another operating system. Install the CLI for the selected environment.", "Программа предназначена для другой ОС. Установите CLI для выбранной среды."),
+        HostErrorKind::ForeignExecutable | HostErrorKind::CliForeign(_) => phrase!("The program belongs to another operating system. Install the CLI for the selected environment.", "Программа предназначена для другой ОС. Установите CLI для выбранной среды."),
         HostErrorKind::TargetMismatch => phrase!("The WSL distribution or user changed. Reconnect using the original distribution and account.", "Изменился дистрибутив или пользователь WSL. Подключитесь с исходным дистрибутивом и учётной записью."),
         HostErrorKind::TooLarge => phrase!("The request exceeds the host limit. Reduce the selection or file size.", "Запрос превышает лимит исполнителя. Выберите меньше объектов или файл поменьше."),
         HostErrorKind::Cancelled => phrase!("Operation cancelled", "Операция отменена"),

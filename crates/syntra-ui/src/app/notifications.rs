@@ -93,12 +93,12 @@ pub(super) struct Progress {
 }
 
 fn final_reply(before: &SessionStatus, after: &SessionStatus, batch: &Batch) -> Option<(BlockId, u64)> {
-    if after.turn.is_some() || after.finished_turns <= before.finished_turns || after.last_outcome != Some(TurnOutcome::Completed) || before.turn.as_ref().is_some_and(|t| t.interrupting || matches!(t.origin, TurnOrigin::Worker { .. })) {
+    if after.turn.is_some() || after.finished_turns <= before.finished_turns || after.last_outcome != Some(TurnOutcome::Completed) || before.turn.as_ref().is_some_and(|t| t.interrupting) {
         return None;
     }
     let id = after.last_finished_turn.as_ref()?;
     let turn = batch.changes.iter().find_map(|ch| match ch {
-        Change::Turn(t) if &t.turn == id && t.completed && t.user_prompt != Some(false) => Some(t),
+        Change::Turn(t) if &t.turn == id && t.completed => Some(t),
         _ => None,
     })?;
     batch.changes.iter().rev().find_map(|ch| {
@@ -153,10 +153,13 @@ impl Kind {
     }
 }
 
+const HELD_LIMIT: usize = 16;
+
 #[derive(Default)]
 pub(super) struct Inbox {
     access: Access,
     deferred: Option<Destination>,
+    held: VecDeque<Destination>,
     pending: VecDeque<Request>,
     seen: VecDeque<(SessionId, Key)>,
 }
@@ -185,9 +188,24 @@ impl App {
     }
 
     pub fn activate_notification(&mut self, dest: Destination, cx: &mut dyn WindowCx) {
-        if self.closing {
+        if self.closing || self.desktop.held.len() >= HELD_LIMIT {
             return;
         }
+        if cx.mark_held_input() {
+            self.desktop.held.push_back(dest);
+        } else {
+            self.follow_notification(dest, cx);
+        }
+    }
+
+    pub(super) fn follow_held_notification(&mut self, cx: &mut dyn WindowCx) {
+        if let Some(dest) = self.desktop.held.pop_front().filter(|_| !self.closing) {
+            self.follow_notification(dest, cx);
+            cx.request_frame();
+        }
+    }
+
+    fn follow_notification(&mut self, dest: Destination, cx: &mut dyn WindowCx) {
         if self.gallery.visible() {
             self.close_gallery(cx);
         }
@@ -249,7 +267,7 @@ impl App {
 
     pub(super) fn mute(&mut self, id: ScopeId, period: Period) {
         let now = now_ms();
-        let end = period.deadline(now, self.utc_offset_ms);
+        let end = period.deadline(now, self.zone.offset(now));
         let v = &mut self.settings;
         match id {
             ScopeId::Project(id) => {
@@ -341,7 +359,7 @@ impl App {
             if let Some(q) = self.quota.entry(&scope).filter(|q| q.availability == QuotaAvailability::Reported && q.blocked == Some(true)) {
                 let mut resets = q.buckets.iter().filter(|m| m.bucket.status == BucketStatus::Exhausted && now.saturating_sub(m.at_ms) < STALE_AFTER_MS);
                 if let Some(reset) = resets.next().and_then(|m| m.bucket.resets_at_ms).filter(|&t| t > now && resets.next().is_none()) {
-                    let at = l.clock(reset.saturating_add(self.utc_offset_ms), now.saturating_add(self.utc_offset_ms));
+                    let at = l.clock(self.zone.local(reset), self.zone.local(now));
                     body.push_str(&format!(" · {} {at}", l.t(L::Resets)));
                 }
             }
@@ -421,8 +439,8 @@ impl App {
             if let Some(block) = s.question_block().filter(|block| prefs.questions && before.question_block() != Some(*block)) {
                 events.push((Some(block), Key::Question(s.connection, block), Kind::Question));
             }
-            let ignored = before.turn.as_ref().is_some_and(|t| t.interrupting || matches!(t.origin, TurnOrigin::Worker { .. }));
-            if !ignored && s.finished_turns > before.finished_turns && matches!(s.last_outcome, Some(TurnOutcome::Failed { .. } | TurnOutcome::Unknown)) {
+            let interrupted = before.turn.as_ref().is_some_and(|t| t.interrupting);
+            if !interrupted && s.finished_turns > before.finished_turns && matches!(s.last_outcome, Some(TurnOutcome::Failed { .. } | TurnOutcome::Unknown)) {
                 if let Some(id) = &s.last_finished_turn {
                     let key = Key::Turn(s.connection, id.clone());
                     let turn = b.changes.iter().find_map(|ch| match ch {
@@ -433,10 +451,10 @@ impl App {
                     failure = Some((turn.and_then(|t| t.end.checked_sub(1)).map(BlockId), key, kind));
                 }
             }
-            if ignored || (s.finished_turns > before.finished_turns && s.last_outcome == Some(TurnOutcome::Interrupted)) {
+            if interrupted || (s.finished_turns > before.finished_turns && s.last_outcome == Some(TurnOutcome::Interrupted)) {
                 failure = None;
             } else if let Link::Lost { reason, .. } = &s.link {
-                if *reason != DisconnectReason::Requested && !matches!(before.link, Link::Lost { .. }) && failure.is_none() && before.turn.is_some() && before.failure.is_none() {
+                if *reason != DisconnectReason::Requested && !matches!(before.link, Link::Lost { .. }) && failure.is_none() && (before.turn.is_some() || workers_before().has_running_agents()) && before.failure.is_none() {
                     failure = Some((None, Key::Lost(before.connection), Kind::Lost));
                 }
             }

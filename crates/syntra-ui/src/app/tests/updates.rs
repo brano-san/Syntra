@@ -1,11 +1,11 @@
 use super::*;
 use preferences::Page;
-use syntra_core::update::{Failure, Phase, Release, Request as UpdateRequest, Status};
+use syntra_core::update::{Failure, Obstacle, Phase, Release, Request as UpdateRequest, Status};
 
 fn about(a: &mut App, phase: Phase) {
     a.show(Panel::Settings, Rect::default());
     a.category(Page::About);
-    a.update_status(Status { managed: false, checked: Some(0), phase, release: Some(Release { version: "1.0.0".into(), notes: "Release details".into() }) });
+    a.update_status(Status { managed: false, obstacle: None, checked: Some(0), phase, release: Some(Release { version: "1.0.0".into(), notes: "Release details".into() }) });
 }
 
 fn request(a: &mut App, r: UpdateRequest) -> Vec<Effect> {
@@ -52,7 +52,7 @@ fn progress_and_dates_render_in_both_languages_and_at_multiple_scales() {
         let mut a = App::new(ru);
         a.settings.language = Language::System;
         about(&mut a, Phase::Downloading { received: 3_000_000, total: 8_000_000 });
-        a.set_utc_offset(Duration::from_secs(3 * 60 * 60), false);
+        a.set_zone(crate::zone::Zone::fixed(3 * 60 * 60 * 1000));
         let mut gfx = Gfx::new(TestText, 1024);
         a.frame(&mut gfx, FrameInfo { scale: k, ..info(w * k, 850. * k) });
         let popup = a.popup.as_mut().unwrap();
@@ -112,7 +112,7 @@ fn invalid_actions_rejected_and_retry_checks_again() {
             assert!(request(&mut a, r).is_empty());
         }
     }
-    for failure in [Failure::Signature, Failure::Verifier, Failure::Network, Failure::Invalid, Failure::Unsupported, Failure::Io, Failure::Busy, Failure::Restart] {
+    for failure in [Failure::Signature, Failure::Verifier, Failure::Network, Failure::Invalid, Failure::Unsupported, Failure::Io, Failure::Busy, Failure::Restart, Failure::Processes, Failure::Output] {
         a.updates.phase = Phase::Failed(failure);
         assert!(request(&mut a, UpdateRequest::Restart).is_empty());
         assert!(matches!(request(&mut a, UpdateRequest::Check).as_slice(), [Effect::Update(UpdateRequest::Check)]));
@@ -147,6 +147,21 @@ fn restart_defers_for_agents_hidden_chats_and_unsaved_editors() {
     assert!(a.update_busy());
     about(&mut a, Phase::Deferred);
     assert!(!request(&mut a, UpdateRequest::Restart).iter().any(|e| matches!(e, Effect::Update(_))));
+}
+
+#[test]
+fn a_planned_wakeup_keeps_the_app_running_only_while_the_chat_is_connected() {
+    let mut a = scene(1);
+    for c in a.chats.values_mut() {
+        *c = Chat::stored(StoredSession { meta: c.meta.clone(), revision: c.revision, blocks: 0, workers: Default::default(), draft: Default::default(), view: Default::default() });
+    }
+    assert!(!a.has_managed_work());
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.status.wakeup_ms = Some(900_000);
+    assert!(!a.has_managed_work());
+    a.chats.get_mut(&id).unwrap().status.connection = Some(ConnectionId(4));
+    assert!(a.has_managed_work());
 }
 
 #[test]
@@ -206,6 +221,106 @@ fn updater_restores_workspace_once_without_changing_user_preference() {
     app.update(Update::Loaded(Box::new(snap)));
     app.drain();
     assert_ne!(app.layout.focused(), pane);
+}
+
+#[test]
+fn unsafe_folders_explain_the_problem_instead_of_naming_a_package_manager() {
+    for russian in [false, true] {
+        let mut a = App::new(russian);
+        a.settings.language = Language::System;
+        about(&mut a, Phase::Idle);
+        a.updates.release = None;
+        a.updates.managed = true;
+        let about_rows = |a: &mut App| {
+            frame(a, 1200.);
+            a.popup.as_ref().unwrap().entries.iter().map(|row| format!("{} {}", row.name, row.detail)).collect::<Vec<_>>().join("\n")
+        };
+        let packaged = about_rows(&mut a);
+        a.updates.obstacle = Some(Obstacle::Permissions("/home/me/it's/bin".into()));
+        let shared = about_rows(&mut a);
+        assert!(shared.contains(r"chmod go-w,ug-s '/home/me/it'\''s/bin'"), "{shared}");
+        a.updates.obstacle = Some(Obstacle::SpecialBits("/home/me/.local/bin".into()));
+        let special = about_rows(&mut a);
+        assert!(special.contains("setgid") && special.contains("chmod go-w,ug-s '/home/me/.local/bin'"));
+        assert!(!special.contains(if russian { "другие пользователи" } else { "Other users" }));
+        a.updates.obstacle = Some(Obstacle::Owner("/home/me/.local/bin".into()));
+        let owned = about_rows(&mut a);
+        assert!(owned.contains("/home/me/.local/bin") && !owned.contains("chmod"));
+        let manager = if russian { "пакетный менеджер" } else { "package manager" };
+        assert!(packaged.contains(manager) && !shared.contains(manager) && !owned.contains(manager));
+        assert!(!a.auto_updates());
+        assert!(request(&mut a, UpdateRequest::Download).is_empty());
+    }
+}
+
+#[test]
+fn a_manually_replaced_build_offers_only_to_finish_the_previous_update() {
+    let mut a = scene(0);
+    about(&mut a, Phase::Idle);
+    assert!(request(&mut a, UpdateRequest::Settle).is_empty());
+    a.updates.obstacle = Some(Obstacle::Replaced("C:/Apps/syntra.exe".into()));
+    for phase in [Phase::Idle, Phase::Failed(Failure::Busy)] {
+        a.updates.phase = phase;
+        frame(&mut a, 1200.);
+        let row = a.popup.as_ref().unwrap().entries.iter().find(|i| i.action == Action::Setting(Setting::Update(UpdateRequest::Settle))).unwrap().clone();
+        assert!(row.detail.contains("C:/Apps/syntra.exe"));
+        assert_eq!(row.detail.contains("Another Syntra window is busy"), phase != Phase::Idle);
+        a.take_effects();
+        for refused in [UpdateRequest::Check, UpdateRequest::Download, UpdateRequest::Restart] {
+            assert!(request(&mut a, refused).is_empty());
+        }
+        assert!(matches!(request(&mut a, UpdateRequest::Settle).as_slice(), [Effect::Update(UpdateRequest::Settle)]));
+    }
+}
+
+#[test]
+fn a_save_failure_reported_after_reopening_allows_another_check() {
+    let mut a = scene(0);
+    about(&mut a, Phase::Failed(Failure::Save));
+    a.updates.release = None;
+    assert!(!a.update_available());
+    assert!(request(&mut a, UpdateRequest::Restart).is_empty());
+    assert!(matches!(request(&mut a, UpdateRequest::Check).as_slice(), [Effect::Update(UpdateRequest::Check)]));
+}
+
+#[test]
+fn a_long_startup_message_wraps_inside_the_window() {
+    let message = "Install the latest version of Syntra. ".repeat(6) + "\nC:/Users/somebody/AppData/Local/Syntra";
+    for width in [480., 1200.] {
+        let mut a = App::new(false);
+        let mut gfx = Gfx::new(TestText, 1024);
+        a.hold(Some(String::new()));
+        a.frame(&mut gfx, info(width, 800.));
+        let empty = gfx.dl.instances.len();
+        a.hold(Some(message.clone()));
+        a.frame(&mut gfx, info(width, 800.));
+        let text = &gfx.dl.instances[empty..];
+        assert!(!text.is_empty());
+        assert!(text.iter().all(|glyph| glyph.rect[0] >= 0. && glyph.rect[0] + glyph.rect[2] <= width));
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Alert && n.name == message));
+    }
+}
+
+#[test]
+fn obstacle_paths_are_drawn_completely_in_a_narrow_window() {
+    let path = |tail: &str| format!("/home/somebody/{}/bin/syntra{tail}", "applications/portable".repeat(5));
+    for russian in [false, true] {
+        for obstacle in [Obstacle::Replaced as fn(String) -> Obstacle, Obstacle::Permissions, Obstacle::SpecialBits, Obstacle::Owner] {
+            let glyphs = |tail: &str| {
+                let mut a = App::new(russian);
+                a.settings.language = Language::System;
+                about(&mut a, Phase::Idle);
+                a.updates.release = None;
+                a.updates.obstacle = Some(obstacle(path(tail)));
+                let mut gfx = Gfx::new(TestText, 1024);
+                a.frame(&mut gfx, info(740., 1400.));
+                a.popup.as_mut().unwrap().scroll = 10_000.;
+                a.frame(&mut gfx, info(740., 1400.));
+                gfx.dl.instances.len()
+            };
+            assert_eq!(glyphs("abc"), glyphs("") + 3);
+        }
+    }
 }
 
 #[test]

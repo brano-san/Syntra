@@ -6,10 +6,12 @@ mod activity;
 mod reading_drift;
 mod diagram_math;
 mod expanded_content;
+mod transcript_audit;
 mod gestures;
 mod progress;
 mod prompts;
 mod image_stability;
+mod workload;
 use syntra_core::document::BlockMeta;
 use syntra_core::ids::{NativeId, ConnectionId};
 use syntra_core::target::Target;
@@ -75,10 +77,19 @@ impl Test {
         Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None }
     }
     fn frame(&mut self) -> FrameStats {
+        self.frame_at(Instant::now())
+    }
+    fn frame_at(&mut self, now: Instant) -> FrameStats {
+        self.frame_in(now, &[])
+    }
+    fn frame_with_leaves(&mut self, leaves: &[LeafPage]) -> FrameStats {
+        self.frame_in(Instant::now(), leaves)
+    }
+    fn frame_in(&mut self, now: Instant, leaves: &[LeafPage]) -> FrameStats {
         let palette = if self.ru { LIGHT } else { DARK };
         self.gfx.begin(palette.background);
-        let mut ui = Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None };
-        let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images: &[], leaves: &[] };
+        let mut ui = Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette, scale: 1., text_scale: 1., now, now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None };
+        let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images: &[], leaves };
         self.view.frame(&mut ui, self.area, &mut self.doc, &ctx, &mut self.out)
     }
     fn event(&mut self, event: Event) -> Response {
@@ -112,6 +123,22 @@ fn assert_same_layout(test: &Test, text: &str) {
         let place = |laid: &super::cache::Laid| laid.layout.lines().iter().map(|line| (line.range.clone(), line.width, line.runs.len())).collect::<Vec<_>>();
         assert_eq!(place(&actual.laid), place(&expected.laid));
     }
+}
+
+#[test]
+fn superseded_assistant_snapshot_disappears_without_a_gap() {
+    let mut test = Test::new(vec![prose(0, ""), prose(1, "Original")]);
+    test.frame();
+    let original_height = test.view.heights.measured_height();
+    for mut block in [prose(1, ""), prose(2, "Replacement")] {
+        Arc::make_mut(&mut block).revision = 2;
+        let applied = test.doc.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&block), block });
+        test.view.sync(applied, &test.doc);
+    }
+    test.frame();
+    assert_same_layout(&test, "Replacement");
+    assert_eq!(test.view.heights.height(1), 0.);
+    assert_eq!(test.view.heights.measured_height(), original_height);
 }
 
 #[test]
@@ -212,6 +239,40 @@ fn heights_grow_and_invalidate_across_group_boundaries() {
     }
     assert_eq!(h.top(usize::MAX), y);
     assert_eq!(h.at(y), values.len() - 1);
+}
+
+#[test]
+fn streaming_output_limits_reloads_while_painting_the_last_command() {
+    let id = BlockId(0);
+    let mut work = group(1);
+    let previous = block(0, Body::Work(work.clone()));
+    let mut t = Test::new(vec![previous.clone()]);
+    t.doc.shed(0, 0..0);
+    let at = work.operations[0].output.end();
+    let change = t.doc.apply(syntra_core::transcript::Patch::Output { block: id, operation: "0".into(), index: 0, generation: 0, at, text: "more".into() });
+    t.view.sync(change, &t.doc);
+    for _ in 0..3 {
+        t.frame();
+        assert!(matches!(t.out.as_slice(), [Effect::LoadBlocks { .. }]));
+        t.out.clear();
+        t.view.loaded(0..1);
+        assert!(!t.doc.supply([previous.clone()]));
+        t.view.sync(Applied::Changed(id), &t.doc);
+    }
+    let refresh = t.doc.output_refresh(id).unwrap();
+    t.frame_at(refresh - Duration::from_millis(1));
+    assert!(t.out.is_empty());
+    assert!(t.view.interact.missing.is_empty());
+    t.frame_at(refresh);
+    t.frame_at(refresh + Duration::from_millis(10));
+    assert!(matches!(t.out.as_slice(), [Effect::LoadBlocks { .. }]));
+    t.view.loaded(0..1);
+    Arc::make_mut(&mut work.operations[0]).output.push("more");
+    assert!(t.doc.supply([block(0, Body::Work(work))]));
+    t.view.sync(Applied::Changed(id), &t.doc);
+    t.out.clear();
+    t.frame_at(refresh + Duration::from_secs(1));
+    assert!(t.out.is_empty());
 }
 
 #[test]
@@ -482,11 +543,82 @@ fn long_code_line() {
 }
 
 #[test]
+fn followup_acp_file_label_marks_direction_controls() {
+    let path = "src/\u{202e}txt.rs";
+    let mut req = pending();
+    req.subject = ApprovalSubject::Edit { changes: vec![FileChange { path: path.into(), kind: ChangeKind::Add, moved_to: None, added: 1, removed: 0, diff: Some("+a\n".into()) }] };
+    let mut t = interactive(req);
+    t.frame();
+    assert!(t.contains("src/⟨U+202E⟩txt.rs"));
+    assert!(t.view.interact.nodes.iter().any(|n| n.help.as_deref() == Some("src/⟨U+202E⟩txt.rs")));
+    assert!(t.view.interact.hits.iter().any(|h| matches!(&h.action,Action::Link(s,_) if s==path)));
+}
+
+#[test]
+fn review_acp_diff_marks_direction_controls() {
+    let mut req = pending();
+    req.subject = ApprovalSubject::Edit { changes: vec![FileChange { path: "index.rs".into(), kind: ChangeKind::Add, moved_to: None, added: 1, removed: 0, diff: Some("@@ -0,0 +1 @@\n+echo \u{202e}olleh\u{202c}\n".into()) }] };
+    let mut t = interactive(req);
+    t.frame();
+    let line = &t.view.interact.texts.iter().find(|h| h.laid.rich.text.starts_with("+echo")).unwrap().laid.rich;
+    assert_eq!(line.text, "+echo ⟨U+202E⟩olleh⟨U+202C⟩");
+    assert_eq!(line.source(line.text.len(), true) - line.origin().unwrap(), "+echo \u{202e}olleh\u{202c}".len());
+}
+
+#[test]
+fn review_acp_expanded_command_marks_direction_controls() {
+    let mut g = group(1);
+    let r = Arc::make_mut(&mut g.operations[0]);
+    r.operation.input = Some("echo \u{202e}olleh\u{202c}".into());
+    r.operation.invocation = Some(Invocation::CommandLine);
+    let mut t = Test::new(vec![block(0, Body::Work(g))]);
+    t.view.set_provider(ProviderKind::Acp(AcpAgent::Qwen));
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded::new(BlockId(0), operation)).to_vec();
+    t.frame();
+    assert!(t.contains("Ran echo ⟨U+202E⟩olleh⟨U+202C⟩"));
+    let line = &t.view.interact.texts.iter().find(|h| matches!(h.leaf, Leaf::Operation { field: OperationField::Input, .. })).unwrap().laid.rich;
+    assert_eq!(line.text, "echo ⟨U+202E⟩olleh⟨U+202C⟩");
+    assert_eq!(line.source(line.text.len(), true), "echo \u{202e}olleh\u{202c}".len());
+    let copy = t.view.interact.hits.iter().find(|h| matches!(h.action, Action::Copy(..))).unwrap().id;
+    assert_eq!(t.event(Event::A11yInvoke(copy)).clipboard.as_deref(), Some("echo \u{202e}olleh\u{202c}"));
+}
+
+#[test]
+fn acp_approval_exposes_direction_controls_and_copies_original_command() {
+    let command = "echo \u{202e}olleh\u{202c} world \u{2066}a\u{2069}";
+    for (width, ru) in [(320, true), (620, false)] {
+        let mut req = pending();
+        req.subject = ApprovalSubject::Command { command: command.into(), cwd: Some("/srv/other".into()), kind: CommandRequest::Run, extra: vec!["is_background: true".into()] };
+        req.options[1] = ApprovalOption { id: "never".into(), kind: ApprovalChoice::DenyAlways, detail: Some("Block this".into()) };
+        let mut t = Test::new(vec![block(0, Body::Approval { request: req.clone(), answers: None, worker: None, resolution: None })]);
+        t.view.set_provider(ProviderKind::Acp(AcpAgent::Qwen));
+        t.area = Rect::new(0., 0., width as f32, 460.);
+        t.ru = ru;
+        t.status.connection = Some(req.id.connection);
+        t.status.approvals.push(syntra_core::session::PendingApproval { request: req.clone(), worker: None, failures: 0, block: BlockId(0), answered: false });
+        t.frame();
+        let shown = &t.view.interact.texts.iter().find(|t| t.laid.rich.text.starts_with("echo ")).unwrap().laid.rich;
+        assert_eq!(shown.text, "echo ⟨U+202E⟩olleh⟨U+202C⟩ world ⟨U+2066⟩a⟨U+2069⟩");
+        let after = shown.source(shown.text.len(), true);
+        assert_eq!(after, command.len());
+        assert_eq!(shown.source(shown.text.find("world").unwrap(), false), command.find("world").unwrap());
+        let mut copied = String::new();
+        copy::copy_text(std::slice::from_ref(t.doc.block(BlockId(0)).unwrap()), first(BlockId(0)), pos(BlockId(0), Leaf::Text, after as u64), &mut copied, ru, "", None);
+        assert_eq!(copied, command);
+        let label = if ru { "Всегда отклонять · Block this" } else { "Always deny · Block this" };
+        assert!(t.view.interact.nodes.iter().any(|n| n.name == label));
+        let id = t.action(|a| matches!(a, Action::Reply(_, _, 1)));
+        t.event(Event::A11yInvoke(id));
+        assert!(matches!(&t.out[0],Effect::Agent(cmd) if matches!(&cmd.command,syntra_core::command::AgentCommand::ResolveApproval {option,..} if option=="never")));
+    }
+}
+
+#[test]
 fn approval_once_and_stale() {
     let req = pending();
     let mut t = Test::new(vec![block(0, Body::Approval { answers: None, request: req.clone(), worker: None, resolution: None })]);
     t.status.connection = Some(req.id.connection);
-    t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false });
+    t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false, failures: 0 });
     t.frame();
     let id = t.action(|a| matches!(a, Action::Reply(..)));
     t.status.connection = Some(ConnectionId(12));
@@ -515,7 +647,7 @@ fn rendered() {
         t.area = Rect::new(0., 0., w as f32, 920.);
         t.ru = ru;
         t.status.connection = Some(req.id.connection);
-        t.status.approvals.push(syntra_core::session::PendingApproval { request: req.clone(), worker: None, block: BlockId(3), answered: false });
+        t.status.approvals.push(syntra_core::session::PendingApproval { request: req.clone(), worker: None, block: BlockId(3), answered: false, failures: 0 });
         t.view.state.expanded = vec![Expanded::new(BlockId(2), None), Expanded::new(BlockId(2), Some(1))];
         t.frame();
         let mut canvas = Canvas::new(w, 920);
@@ -617,14 +749,14 @@ fn keyboard_questions_require_explicit_submission_and_reject_stale_actions() {
     let press = |key| Event::Key { key, mods: Mods::NONE, pressed: true, repeat: false };
     let mut request = pending();
     let choices = ["Yes", "No"].map(|label| QuestionChoice { label: label.to_owned(), description: String::new() }).to_vec();
-    request.subject = ApprovalSubject::Questions(vec![Question { id: "pick".into(), header: String::new(), text: "Continue?".into(), choices, multiple: false, free_text: false, secret: false }]);
+    request.subject = ApprovalSubject::Questions(vec![Question { id: "pick".into(), header: String::new(), text: "Continue?".into(), choices, multiple: false, free_text: false, secret: false, optional: false }]);
     request.options = vec![ApprovalOption { id: "submit".into(), kind: ApprovalChoice::Answer, detail: None }];
     for reconnect in [false, true] {
         let mut t = Test::new(vec![block(0, Body::Approval { answers: None, request: request.clone(), worker: None, resolution: None })]);
         t.frame();
         assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Reply(..))));
         t.status.connection = Some(request.id.connection);
-        t.status.approvals.push(syntra_core::session::PendingApproval { request: request.clone(), worker: None, block: BlockId(0), answered: false });
+        t.status.approvals.push(syntra_core::session::PendingApproval { request: request.clone(), worker: None, block: BlockId(0), answered: false, failures: 0 });
         t.frame();
         for key in [Key::Tab, Key::Down, Key::Space] {
             t.event(press(key));
@@ -659,12 +791,12 @@ fn keyboard_questions_require_explicit_submission_and_reject_stale_actions() {
 #[test]
 fn questions_mask_secret_and_use_only_offered_option() {
     let mut req = pending();
-    let question = Question { id: "a".into(), header: "Pick".into(), text: "Select one".into(), choices: vec![QuestionChoice { label: "First".into(), description: String::new() }], multiple: true, free_text: true, secret: true };
+    let question = Question { id: "a".into(), header: "Pick".into(), text: "Select one".into(), choices: vec![QuestionChoice { label: "First".into(), description: String::new() }], multiple: true, free_text: true, secret: true, optional: false };
     req.subject = ApprovalSubject::Questions(vec![question]);
     req.options = vec![ApprovalOption { id: "submit-42".into(), kind: ApprovalChoice::Answer, detail: None }];
     let mut t = Test::new(vec![block(0, Body::Approval { answers: None, request: req.clone(), worker: None, resolution: None })]);
     t.status.connection = Some(req.id.connection);
-    t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false });
+    t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false, failures: 0 });
     t.frame();
     assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(..))));
     let pick = t.action(|a| matches!(a, Action::Choice(..)));
@@ -677,6 +809,9 @@ fn questions_mask_secret_and_use_only_offered_option() {
     t.view.accessibility(33, &mut nodes);
     assert!(!format!("{nodes:?}").contains("sample-answer"));
     let send = t.action(|a| matches!(a, Action::Reply(..)));
+    let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: &t.find, images: &[], leaves: &[] };
+    let refused = t.view.event_with_paste(&Event::A11yInvoke(send), t.area, &mut t.doc, &ctx, &mut t.out, &[BlockId(0)]);
+    assert!(refused.refused == Some(BlockId(0)) && t.out.is_empty());
     t.event(Event::A11yInvoke(send));
     let Effect::Agent(cmd) = &t.out[0] else { panic!() };
     let syntra_core::command::AgentCommand::ResolveApproval { answers, option, .. } = &cmd.command else { panic!() };
@@ -840,7 +975,7 @@ fn million_word_scroll_cost() {
 fn interactive(request: ApprovalRequest) -> Test {
     let mut t = Test::new(vec![block(0, Body::Approval { answers: None, request: request.clone(), worker: None, resolution: None })]);
     t.status.connection = Some(request.id.connection);
-    t.status.approvals.push(syntra_core::session::PendingApproval { request, block: BlockId(0), answered: false, worker: None });
+    t.status.approvals.push(syntra_core::session::PendingApproval { request, block: BlockId(0), answered: false, failures: 0, worker: None });
     t
 }
 
@@ -946,8 +1081,16 @@ fn codex_warning_details_are_copied_only_when_visible() {
 #[test]
 fn keyboard_focus_only_and_question_choice_includes_description() {
     let mut req = pending();
-    req.subject =
-        ApprovalSubject::Questions(vec![Question { id: "choice".into(), header: "Language".into(), text: "Choose".into(), multiple: false, free_text: true, secret: false, choices: vec![QuestionChoice { label: "English".into(), description: "Use English".into() }] }]);
+    req.subject = ApprovalSubject::Questions(vec![Question {
+        id: "choice".into(),
+        header: "Language".into(),
+        text: "Choose".into(),
+        multiple: false,
+        free_text: true,
+        secret: false,
+        optional: false,
+        choices: vec![QuestionChoice { label: "English".into(), description: "Use English".into() }],
+    }]);
     req.options[0].kind = ApprovalChoice::Answer;
     let mut t = interactive(req);
     t.frame();
@@ -1021,11 +1164,11 @@ fn progress_uses_turn_clock_reuses_layout_and_stops_when_hidden() {
     let turn = syntra_core::session::Turn { id: "t".into(), origin: TurnOrigin::Unknown, started_ms: 2000, interrupting: false };
     t.status.turn = Some(turn.clone());
     let (stats, next) = t.render_at(1., true, 14300, false, &[]);
-    assert!(stats.measured > 0 && t.contains("Working · 12s"));
+    assert!(stats.measured > 0 && t.contains("Working") && t.contains("12s"));
     assert_eq!(next, Some(Duration::from_millis(700)));
     let last_y = t.view.interact.texts.last().unwrap().rect.y;
     let (stats, _) = t.render_at(1., true, 15000, false, &[]);
-    assert!(t.contains("Working · 13s"));
+    assert!(t.contains("13s"));
     assert_eq!(stats.measured, 0);
     t.status.turn = None;
     assert_eq!(t.render_at(1., true, 15001, true, &[]).1, None);
@@ -1043,7 +1186,7 @@ fn progress_uses_turn_clock_reuses_layout_and_stops_when_hidden() {
     let mut t = Test::new(vec![stream]);
     t.status.turn = Some(turn);
     assert!(t.render_at(1., true, 16000, true, &[]).1.is_some());
-    assert!(t.contains("Working · 14s · Writing a reply"));
+    assert!(t.contains("Working · Writing a reply") && t.contains("14s"));
 }
 
 #[test]
@@ -1165,7 +1308,7 @@ fn approval_buttons_say_what_is_allowed_and_for_how_long() {
     assert_eq!(name(rule.clone(), "Bash(git status:*) (localSettings)", false), "Allow Bash(git status:*) always in this project");
     assert_eq!(name(rule, "", false), "Allow rule Bash(git status:*)");
     assert_eq!(name(ApprovalChoice::AllowSession, "Bash (session)", true), "Разрешить Bash в этом чате");
-    assert_eq!(name(ApprovalChoice::AllowOnce, "", true), "Разрешить");
+    assert_eq!(name(ApprovalChoice::AllowOnce, "", true), "Разрешить один раз");
 }
 
 #[test]
@@ -1548,6 +1691,18 @@ fn repeated_permission_labels_map_to_their_own_description() {
 }
 
 #[test]
+fn turn_duration_and_timestamps_localize_milliseconds() {
+    for (ru, duration, start) in [(true, "1,005 с", ":00,123"), (false, "1.005 s", ":00.123")] {
+        let summary = syntra_core::transcript::TurnSummary { started_ms: 123, ended_ms: 1128, ..Default::default() };
+        let mut t = Test::new(vec![block(0, Body::Assistant { key: "test".into(), text: "Result".into(), complete: true, duration_ms: Some(1005), summary: Some(Arc::new(summary)) })]);
+        t.ru = ru;
+        t.view.interact.turn_details = Some(BlockId(0));
+        t.frame();
+        assert!(t.contains(duration) && t.contains(start));
+    }
+}
+
+#[test]
 fn compact_approval_actions_and_environment() {
     let mut req = pending();
     req.options.insert(1, ApprovalOption { id: "session".into(), kind: ApprovalChoice::AllowSession, detail: None });
@@ -1559,6 +1714,8 @@ fn compact_approval_actions_and_environment() {
         t.frame();
         let actions = t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::Reply(..))).map(|h| h.rect).collect::<Vec<_>>();
         assert_eq!(actions.len(), 3);
+        assert!(t.contains(if ru { "Разрешить один раз" } else { "Allow once" }));
+        assert!(actions.iter().all(|r| r.x >= 0. && r.right() <= t.area.w));
         assert!(actions.windows(2).all(|w| w[0].x == w[1].x && w[0].w == w[1].w && w[0].bottom() < w[1].y));
         assert!(t.contains("WSL · demo@Ubuntu") && t.contains("/work/syntra"));
     }
@@ -2207,6 +2364,118 @@ fn nested_horizontal_wheel_reverses_and_precision_deltas_are_direct() {
     assert_eq!(t.view.scroll.motion, 0.);
 }
 
+fn form(questions: Vec<Question>) -> Test {
+    let mut request = pending();
+    request.subject = ApprovalSubject::Questions(questions);
+    let cancel = ApprovalOption { id: "cancel".into(), kind: ApprovalChoice::Deny, detail: Some(syntra_core::phrase!("cancel the request", "отменить запрос").into()) };
+    request.options = vec![ApprovalOption { id: "answer".into(), kind: ApprovalChoice::Answer, detail: None }, ApprovalOption { id: "decline".into(), kind: ApprovalChoice::Deny, detail: None }, cancel];
+    let mut reloaded = request.clone();
+    if let ApprovalSubject::Questions(questions) = &mut reloaded.subject {
+        questions.iter_mut().for_each(|question| question.optional = false);
+    }
+    let mut t = Test::new(vec![block(0, Body::Approval { request: reloaded, answers: None, worker: None, resolution: None })]);
+    t.status.connection = Some(request.id.connection);
+    t.status.approvals.push(syntra_core::session::PendingApproval { request, block: BlockId(0), answered: false, failures: 0, worker: None });
+    t.area.h = 900.;
+    t.frame();
+    t
+}
+
+fn field(id: &str, secret: bool, optional: bool) -> Question {
+    Question { id: id.into(), header: id.into(), text: format!("Value of {id}"), choices: Vec::new(), multiple: false, free_text: true, secret, optional }
+}
+
+fn type_into(t: &mut Test, index: usize, text: &str) {
+    let edit = t.action(|a| matches!(a, Action::Edit(_, i) if *i == index));
+    t.event(Event::A11yInvoke(edit));
+    t.event(Event::Text(text.into()));
+    t.frame();
+}
+
+fn submitted(t: &mut Test) -> syntra_core::command::Answers {
+    let reply = t.action(|a| matches!(a, Action::Reply(_, _, 0)));
+    t.event(Event::A11yInvoke(reply));
+    t.frame();
+    let Some(Effect::Agent(command)) = t.out.pop() else { panic!() };
+    let syntra_core::command::AgentCommand::ResolveApproval { answers, .. } = command.command else { panic!() };
+    answers
+}
+
+#[test]
+fn rejected_form_keeps_plain_answers_and_clears_secrets() {
+    let mut t = form(vec![field("copies", false, false), field("pin", true, false)]);
+    type_into(&mut t, 0, "three");
+    type_into(&mut t, 1, "2468");
+    assert_eq!(submitted(&mut t).0["copies"], ["three"]);
+    t.status.approvals[0].answered = true;
+    t.frame();
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(..))));
+    t.status.approvals[0].answered = false;
+    t.frame();
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(_, _, 0))));
+    type_into(&mut t, 1, "1357");
+    let answers = submitted(&mut t);
+    assert_eq!((&answers.0["copies"], &answers.0["pin"]), (&vec!["three".to_owned()], &vec!["1357".to_owned()]));
+    let request = t.status.approvals.pop().unwrap();
+    t.frame();
+    t.status.approvals.push(request);
+    t.frame();
+    type_into(&mut t, 1, "1357");
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(_, _, 0))));
+}
+
+#[test]
+fn optional_form_field_can_be_left_empty() {
+    let mut t = form(vec![field("title", false, false), field("note", false, true)]);
+    assert!(t.contains("note · optional"));
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(_, _, 0))));
+    type_into(&mut t, 0, "Report");
+    let answers = submitted(&mut t);
+    assert_eq!(answers.0.into_iter().collect::<Vec<_>>(), [("title".to_owned(), vec!["Report".to_owned()])]);
+}
+
+#[test]
+fn form_buttons_name_different_actions() {
+    let t = form(vec![field("title", false, false)]);
+    assert!(t.contains("Skip") && t.contains("Deny · cancel the request"));
+}
+
+#[test]
+fn a_reply_the_app_could_not_send_unlocks_the_form_before_the_next_frame() {
+    let mut t = form(vec![field("copies", false, false), field("pin", true, false)]);
+    type_into(&mut t, 0, "three");
+    type_into(&mut t, 1, "2468");
+    let reply = t.action(|a| matches!(a, Action::Reply(_, _, 0)));
+    t.event(Event::A11yInvoke(reply));
+    t.out.clear();
+    let id = t.status.approvals[0].request.id;
+    t.view.approval_not_sent(ApprovalId { serial: id.serial + 1, ..id });
+    t.frame();
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(..))));
+    t.view.approval_not_sent(id);
+    t.frame();
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(_, _, 0))));
+    type_into(&mut t, 1, "1357");
+    let answers = submitted(&mut t);
+    assert_eq!((&answers.0["copies"], &answers.0["pin"]), (&vec!["three".to_owned()], &vec!["1357".to_owned()]));
+}
+
+#[test]
+fn rejection_before_the_next_frame_unlocks_the_form() {
+    let mut t = form(vec![field("copies", false, false)]);
+    type_into(&mut t, 0, "three");
+    let reply = t.action(|a| matches!(a, Action::Reply(_, _, 0)));
+    t.event(Event::A11yInvoke(reply));
+    t.event(Event::A11yInvoke(reply));
+    assert_eq!(t.out.len(), 1);
+    t.frame();
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(..))));
+    t.status.approvals[0].failures += 1;
+    t.frame();
+    t.out.clear();
+    assert_eq!(submitted(&mut t).0["copies"], ["three"]);
+}
+
 #[test]
 fn answered_question_preserves_context_selection_and_unrelated_legacy_bubbles() {
     use syntra_core::records::{QuestionPair, QuestionReply};
@@ -2230,6 +2499,102 @@ fn answered_question_preserves_context_selection_and_unrelated_legacy_bubbles() 
     copy.clear();
     copy::copy_text(&[regular], copy::first(BlockId(2)), copy::last(BlockId(2)), &mut copy, true, "", None);
     assert_eq!(copy, text.as_ref());
+}
+
+#[test]
+fn messages_name_their_author_and_position() {
+    let user = Body::User { key: "u".into(), answers: None, text: "Question".into(), attachments: vec![], steering: false, delivery: syntra_core::transcript::Delivery::Accepted };
+    for (ru, provider, names) in [(true, ProviderKind::Claude, ["Вы", "Claude", "Действия агента"]), (false, ProviderKind::Codex, ["You", "Codex", "Agent actions"])] {
+        let mut t = Test::new(vec![block(0, user.clone()), prose(1, "Answer"), block(2, Body::Work(group(1)))]);
+        t.ru = ru;
+        t.view.set_provider(provider);
+        t.frame();
+        let items: Vec<_> = t.view.nodes().iter().filter(|n| n.role == Role::ListItem).map(|n| (n.name.as_str(), n.position.map(|p| (p.index, p.size)))).collect();
+        assert_eq!(items, [(names[0], Some((0, 3))), (names[1], Some((1, 3))), (names[2], Some((2, 3)))]);
+    }
+}
+
+#[test]
+fn accessibility_focus_scrolls_only_to_reach_hidden_nodes() {
+    let find = |t: &Test, block: u32| t.view.nodes().iter().find(|n| n.id == cache::hash((t.view.id, BlockId(block)))).unwrap().clone();
+    let mut t = Test::new((0..60).map(|i| prose(i, "One line of text")).collect());
+    t.frame();
+    let visible = t.view.nodes().iter().rev().find(|n| n.focusable && n.bounds.y > 40. && n.bounds.bottom() <= t.area.bottom()).unwrap().clone();
+    for event in [Event::A11yFocus(visible.id), Event::A11yReveal(visible.id)] {
+        t.event(event);
+        t.frame();
+        assert_eq!(t.view.state.scroll, Scroll::Follow);
+        assert_eq!(t.view.nodes().iter().find(|n| n.id == visible.id).unwrap().bounds, visible.bounds);
+    }
+    t.view.reveal(BlockId(20));
+    t.frame();
+    let top = t.view.scroll.top;
+    let inside = (20..30).map(|i| (i, find(&t, i))).take_while(|(_, n)| n.bounds.bottom() <= t.area.bottom()).last().unwrap();
+    t.event(Event::A11yFocus(inside.1.id));
+    t.frame();
+    assert_eq!((t.view.scroll.top, find(&t, inside.0).bounds), (top, inside.1.bounds));
+    let below = find(&t, inside.0 + 2);
+    assert!(below.bounds.bottom() > t.area.bottom());
+    t.event(Event::A11yFocus(below.id));
+    t.frame();
+    assert!((find(&t, inside.0 + 2).bounds.bottom() - t.area.bottom()).abs() < 1.);
+    let above = find(&t, 18);
+    assert!(above.bounds.y < 0.);
+    t.event(Event::A11yFocus(above.id));
+    t.frame();
+    assert!((find(&t, 18).bounds.y - t.area.y).abs() < 1.);
+}
+
+#[test]
+fn accessibility_focus_scrolls_a_partly_hidden_button_into_full_view() {
+    let mut t = Test::new((0..60).map(|i| prose(i, "One line of text")).collect());
+    t.view.reveal(BlockId(20));
+    t.frame();
+    let buttons = |t: &Test| t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::CopyMessage(_)) && h.rect.h > 0.).map(|h| (h.id, h.rect)).collect::<Vec<_>>();
+    for below in [true, false] {
+        t.view.reveal(BlockId(20));
+        t.frame();
+        let whole: Vec<_> = buttons(&t).into_iter().filter(|(_, r)| r.y > t.area.y && r.bottom() < t.area.bottom()).collect();
+        let (id, now) = if below { whole[whole.len() - 1] } else { whole[0] };
+        let half = now.h / 2.;
+        let shift = if below { now.bottom() - t.area.bottom() - half } else { now.y - t.area.y + half };
+        t.event(Event::Wheel { x: 300., y: 200., dx: 0., dy: -shift / 66., precise: true, mods: Mods::NONE });
+        t.frame();
+        let cut = t.view.nodes().iter().find(|n| n.id == id).unwrap().bounds;
+        assert!((cut.h - half).abs() < 1., "{cut:?} of {now:?}");
+        t.event(Event::A11yFocus(id));
+        t.frame();
+        let shown = t.view.nodes().iter().find(|n| n.id == id).unwrap().bounds;
+        assert!((shown.h - now.h).abs() < 0.1, "{shown:?} of {now:?}");
+        assert!((if below { shown.bottom() - t.area.bottom() } else { shown.y - t.area.y }).abs() < 1.);
+    }
+}
+
+#[test]
+fn a_reply_id_never_reaches_another_reply_that_took_its_place() {
+    let mut t = Test::new(vec![]);
+    let show = |t: &mut Test, serial: u32, kinds: [ApprovalChoice; 2]| {
+        let mut request = pending();
+        request.id.serial = serial;
+        request.options = kinds.into_iter().map(|kind| ApprovalOption { id: format!("{kind:?}"), kind, detail: None }).collect();
+        let shown = block(0, Body::Approval { request: request.clone(), answers: None, worker: None, resolution: None });
+        t.doc = Document::new(vec![BlockMeta::of(&shown)]);
+        t.doc.supply([shown]);
+        t.view.sync(Applied::Changed(BlockId(0)), &t.doc);
+        t.status.connection = Some(request.id.connection);
+        t.status.approvals = vec![syntra_core::session::PendingApproval { request, worker: None, block: BlockId(0), answered: false, failures: 0 }];
+        t.frame();
+        t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::Reply(..))).map(|h| h.id).collect::<Vec<_>>()
+    };
+    let old = show(&mut t, 1, [ApprovalChoice::Deny, ApprovalChoice::AllowOnce]);
+    let new = show(&mut t, 2, [ApprovalChoice::AllowOnce, ApprovalChoice::Deny]);
+    assert_eq!((old.len(), new.len()), (2, 2));
+    for id in old {
+        t.event(Event::A11yInvoke(id));
+        assert!(t.out.is_empty());
+    }
+    t.event(Event::A11yInvoke(new[0]));
+    assert_eq!(t.out.len(), 1);
 }
 
 #[test]

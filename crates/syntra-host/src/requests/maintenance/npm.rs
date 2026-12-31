@@ -131,7 +131,7 @@ fn tools(launch: &Launch, stop: &AtomicBool) -> Option<(String, PathBuf)> {
     Some((exe, cli))
 }
 
-pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch, stop: &AtomicBool) -> Option<(String, Launch)> {
+pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch, stop: &AtomicBool) -> Option<(String, Launch, Option<Launch>)> {
     if prefix.metadata().ok()?.permissions().readonly() {
         return None;
     }
@@ -143,7 +143,11 @@ pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch, stop: &At
             return None;
         }
     }
-    install_command(prefix, ticket.provider, &ticket.latest, launch, stop)
+    let (node, mut command) = base_command(prefix, launch, stop)?;
+    let cache = cache_command(&command, ticket)?;
+    command.args.extend(["install", "--prefer-offline"].map(str::to_owned));
+    command.args.extend(package_arguments(ticket.provider, &ticket.latest)?);
+    Some((node, command, Some(cache)))
 }
 
 pub(super) fn initial(provider: ProviderKind, launch: &Launch, stop: &AtomicBool) -> Option<(String, Launch)> {
@@ -154,12 +158,14 @@ pub(super) fn initial(provider: ProviderKind, launch: &Launch, stop: &AtomicBool
     if prefix.join(modules).join(package(provider)?.0).try_exists().ok()? {
         return None;
     }
-    install_command(&prefix, provider, "latest", launch, stop)
+    let (node, mut command) = base_command(&prefix, launch, stop)?;
+    command.args.insert(1, "install".into());
+    command.args.extend(package_arguments(provider, "latest")?);
+    Some((node, command))
 }
 
-fn install_command(prefix: &Path, provider: ProviderKind, release: &str, launch: &Launch, stop: &AtomicBool) -> Option<(String, Launch)> {
+fn base_command(prefix: &Path, launch: &Launch, stop: &AtomicBool) -> Option<(String, Launch)> {
     let (node, cli) = tools(launch, stop)?;
-    let (name, _, _) = package(provider)?;
     let home = Path::new(&launch.cwd);
     if !prefix.is_absolute() || prefix.parent().is_none() || home.join(".npmrc").try_exists().ok()? || std::env::var_os("NPM_CONFIG_REGISTRY").is_some() {
         return None;
@@ -171,7 +177,6 @@ fn install_command(prefix: &Path, provider: ProviderKind, release: &str, launch:
     command.env = vec![("PATH".into(), Some(path.into_string().ok()?))];
     command.args = vec![
         cli.to_str()?.into(),
-        "install".into(),
         "--global".into(),
         format!("--prefix={}", prefix.to_str()?),
         "--registry=https://registry.npmjs.org/".into(),
@@ -179,9 +184,9 @@ fn install_command(prefix: &Path, provider: ProviderKind, release: &str, launch:
         "--no-audit".into(),
         "--no-fund".into(),
         "--fetch-retries=0".into(),
+        "--fetch-timeout=600000".into(),
         "--logs-max=0".into(),
         "--no-update-notifier".into(),
-        "--include=optional".into(),
     ];
     for option in ["userconfig", "globalconfig"] {
         let disabled = bin.join(format!(".syntra-disabled-{option}"));
@@ -190,9 +195,29 @@ fn install_command(prefix: &Path, provider: ProviderKind, release: &str, launch:
         }
         command.args.push(format!("--{option}={}", disabled.to_str()?));
     }
-    if provider == ProviderKind::Codex {
-        command.args.push("--ignore-scripts".into());
-    }
-    command.args.push(format!("{name}@{release}"));
     Some((node, command))
+}
+
+fn package_arguments(provider: ProviderKind, release: &str) -> Option<Vec<String>> {
+    let (name, _, _) = package(provider)?;
+    let mut args = vec!["--include=optional".to_owned()];
+    if provider == ProviderKind::Codex {
+        args.push("--ignore-scripts".into());
+    }
+    args.push(format!("{name}@{release}"));
+    Some(args)
+}
+
+pub(super) fn cache_command(base: &Launch, ticket: &Ticket) -> Option<Launch> {
+    let (name, _, _) = package(ticket.provider)?;
+    let platform = platform(ticket.provider);
+    let version = &ticket.latest;
+    let native = match ticket.provider {
+        ProviderKind::Codex => format!("{name}@{version}-{platform}"),
+        ProviderKind::Claude => format!("{name}-{platform}@{version}"),
+        ProviderKind::Acp(_) => return None,
+    };
+    let mut cache = base.clone();
+    cache.args.extend(["cache".into(), "add".into(), format!("{name}@{version}"), native]);
+    Some(cache)
 }

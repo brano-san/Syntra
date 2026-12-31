@@ -4,8 +4,17 @@ use syntra_host::proto::{Cleanup, HostErrorKind, MAX_CHUNK};
 
 const PREPARE: Duration = Duration::from_secs(30);
 const PROBE: Duration = Duration::from_secs(20);
+const PROBE_LIMIT: Duration = Duration::from_secs(50);
 const CONNECT: Duration = Duration::from_secs(25);
 const IDLE: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    Normal,
+    Prepare,
+    Check,
+    Recheck,
+}
 
 pub(super) struct Host {
     pub generation: ConnectionId,
@@ -18,6 +27,7 @@ pub(super) struct Process {
     pub adapter: Box<dyn Adapter>,
     pub members: HashSet<SessionId>,
     pub launched: bool,
+    refresh_path: bool,
     pub executable: Option<String>,
     pub setup: ProviderSetup,
     pub signed_out: bool,
@@ -30,10 +40,18 @@ pub(super) struct Process {
     idle_since: Option<Instant>,
     account_until: Option<Instant>,
     prepared_until: Option<Instant>,
+    pub probe_since: Instant,
     pub probe_until: Option<Instant>,
     pub initialized: bool,
     pub catalog_owner: bool,
     pub probe_authenticated: bool,
+    retired: bool,
+}
+
+#[derive(Default)]
+struct PendingWrites {
+    queued: HashSet<(SessionId, NativeId)>,
+    in_flight: Option<SessionId>,
 }
 
 impl Process {
@@ -73,12 +91,23 @@ impl Process {
         !self.signed_out || self.scope.provider == ProviderKind::Codex
     }
 
+    pub(super) fn allow_probe(&mut self, until: Instant) {
+        if self.probe_until.is_some() {
+            self.probe_until = Some(until.clamp(self.probe_since + PROBE, self.probe_since + PROBE_LIMIT));
+        }
+    }
+
     pub(super) fn can_refresh(&self) -> bool {
         self.reusable() && self.executable.is_some() && (self.initialized || self.scope.provider == ProviderKind::Codex)
     }
 
-    fn unwritten(&self) -> HashSet<(SessionId, NativeId)> {
-        self.normal.iter().chain(&self.urgent).filter_map(|line| Some((line.session?, line.message.clone()?))).collect()
+    fn pending_writes(&self) -> PendingWrites {
+        let queued = self.normal.iter().chain(&self.urgent).filter_map(|line| Some((line.session?, line.message.clone()?))).collect();
+        let in_flight = match &self.writing {
+            Some((session, Some(_), None)) => *session,
+            _ => None,
+        };
+        PendingWrites { queued, in_flight }
     }
 
     pub(super) fn next_write(&mut self) -> Option<Line> {
@@ -94,18 +123,27 @@ impl Process {
     }
 }
 
+pub(super) fn reopen(meta: &SessionMeta, external: &NativeId) -> Open {
+    if meta.provider == ProviderKind::Claude && meta.history.claude_unwritten {
+        Open::New { wanted: external.clone() }
+    } else {
+        Open::Resume(external.clone())
+    }
+}
+
 impl Engine {
     pub(super) fn duplicate(&self, scope: &QuotaScope, session: SessionId, external: &NativeId) -> bool {
-        self.sessions.iter().any(|(id, s)| {
-            *id != session
-                && s.scope() == *scope
-                && (s.meta.external_id.as_ref() == Some(external) || s.binding.as_ref() == Some(external) || matches!(&s.open,Open::Resume(key) if key==external) || (scope.provider == ProviderKind::Claude && matches!(&s.open,Open::New{wanted} if wanted==external)))
-        })
+        self.parked.iter().any(|id| *id != session && self.saved.get(id).is_some_and(|(m, _)| m.quota_scope() == *scope && m.external_id.as_ref() == Some(external)))
+            || self.sessions.iter().any(|(id, s)| {
+                *id != session
+                    && s.scope() == *scope
+                    && (s.meta.external_id.as_ref() == Some(external) || s.binding.as_ref() == Some(external) || matches!(&s.open,Open::Resume(key) if key==external) || (scope.provider == ProviderKind::Claude && matches!(&s.open,Open::New{wanted} if wanted==external)))
+            })
     }
 
     pub(super) fn open(&mut self, mut meta: SessionMeta, mut open: Open) {
         let id = meta.id;
-        if self.sessions.contains_key(&id) {
+        if self.reload_failed(id, false) || self.sessions.contains_key(&id) {
             return;
         }
         let stored = self.saved.get(&id);
@@ -113,7 +151,7 @@ impl Engine {
             meta = saved.clone();
         }
         if let Some(external) = &meta.external_id {
-            open = Open::Resume(external.clone());
+            open = reopen(&meta, external);
         } else if let Some(source) = &meta.history.forked_from {
             open = super::fork::opening(&meta, source.clone());
         } else if stored.is_some() && matches!(open, Open::Resume(_) | Open::Fork { .. }) {
@@ -130,6 +168,7 @@ impl Engine {
             self.failure(Some(id), self.local(syntra_core::phrase!("Session is already open", "Сессия уже открыта")));
             return;
         }
+        self.parked.remove(&id);
         let create = stored.is_none();
         let resume = self.saved.remove(&id).map(|(_, r)| r).unwrap_or_default();
         let slot = Session::new(meta.clone(), open, resume, self.now);
@@ -143,13 +182,29 @@ impl Engine {
         self.disconnect(id, DisconnectReason::Requested, String::new());
         self.publish_one(id);
         self.commit();
+        self.parked.remove(&id);
+        self.save_resume(id);
+    }
+
+    pub(super) fn unpark(&mut self, id: SessionId) {
+        if self.parked.contains(&id) {
+            if let Some((meta, _)) = self.saved.get(&id) {
+                self.open(meta.clone(), Open::New { wanted: NativeId::unique() });
+            }
+        }
+    }
+
+    pub(super) fn save_resume(&mut self, id: SessionId) {
         if let Some(s) = self.sessions.remove(&id) {
-            let resume = Resume { failure: s.state.status().failure, through: s.published, next_block: s.state.transcript().len() as u32, workers: s.state.workers().clone(), streams: s.streams.into_iter().collect() };
+            let resume = Resume { failure: s.state.status().failure, last_outcome: s.state.status().last_outcome.clone(), through: s.published, next_block: s.state.transcript().len() as u32, workers: s.state.workers().clone(), streams: s.streams.into_iter().collect() };
             self.saved.insert(id, (s.meta, resume));
         }
     }
 
     pub(super) fn reconnect(&mut self, id: SessionId) {
+        if self.reload_failed(id, true) {
+            return;
+        }
         if self.sessions.get(&id).is_some_and(|s| s.meta.history.issue.is_some()) {
             return;
         }
@@ -159,7 +214,12 @@ impl Engine {
                 self.reject_with(id, None, RejectReason::Refused, detail);
                 return;
             }
-            if slot.connection().is_some() || slot.failed || slot.binding.is_some() {
+            if self.reply_missing(id) {
+                self.disconnect(id, DisconnectReason::Requested, String::new());
+                self.reconnect(id);
+                return;
+            }
+            if slot.connection().is_some() || slot.failed || slot.binding.is_some() || slot.restarting.is_some() {
                 let detail = if slot.failed {
                     routing::SAVE_FAILED
                 } else {
@@ -190,13 +250,32 @@ impl Engine {
             return;
         }
         if !scope.provider.is_acp() && self.processes.values().any(|p| p.scope == scope && p.can_refresh()) {
+            self.refresh_cli_path(&scope);
             self.read_usage(scope, true);
         } else if !self.processes.values().any(|p| p.scope == scope && (!p.initialized || p.probe_until.is_some())) {
-            self.start(scope, None);
+            self.start_process(scope, None, StartMode::Check);
+        } else {
+            self.refresh_cli_path(&scope);
+        }
+    }
+
+    fn refresh_cli_path(&mut self, scope: &QuotaScope) {
+        let Some(p) = self.processes.values_mut().find(|p| p.scope == *scope && p.catalog_owner) else { return };
+        if !p.launched {
+            p.refresh_path = true;
+            return;
+        }
+        let Some(host) = self.hosts.get(&scope.target).filter(|h| h.ready) else { return };
+        if let Err(e) = self.ports.host.send(HostCommand::RefreshPath { generation: host.generation, launch: p.adapter.launch() }) {
+            self.failure(None, e);
         }
     }
 
     pub(super) fn setup(&mut self, target: Target) {
+        self.setup_providers(target, true);
+    }
+
+    pub(super) fn setup_providers(&mut self, target: Target, refresh_path: bool) {
         syntra_gfx::diagnostics::event(if target.is_local() { "provider.check" } else { "wsl.provider_check" }, 0);
         for provider in ProviderKind::ALL {
             if !self.settings.enabled(provider) {
@@ -207,6 +286,9 @@ impl Engine {
             if let Some(p) = process {
                 let signed_out = p.signed_out;
                 let setup = p.setup_status();
+                if refresh_path {
+                    self.refresh_cli_path(&scope);
+                }
                 self.emit(Update::Setup { login: scope.login, provider, target: target.clone(), setup });
                 if provider == ProviderKind::Codex {
                     if let Some(conn) = self.processes.iter().find_map(|(id, p)| (p.scope == scope).then_some(*id)) {
@@ -215,17 +297,17 @@ impl Engine {
                 }
                 self.read_usage(scope, signed_out);
             } else {
-                self.start(scope, None);
+                self.start_process(scope, None, if refresh_path { StartMode::Check } else { StartMode::Normal });
             }
         }
     }
 
     pub(super) fn connect(&mut self, target: Target) {
-        syntra_gfx::diagnostics::event(if target.is_local() { "host.connect" } else { "wsl.connect" }, 0);
         if self.hosts.contains_key(&target) {
             return;
         }
         let generation = ConnectionId::fresh();
+        syntra_gfx::diagnostics::event(if target.is_local() { "host.connect" } else { "wsl.connect" }, generation.0);
         self.hosts.insert(target.clone(), Host { generation, ready: false, connecting_until: self.now + CONNECT });
         self.emit(Update::Host { target: target.clone(), status: HostStatus::Connecting });
         if let Err(e) = self.ports.host.send(HostCommand::Connect { target, generation }) {
@@ -244,13 +326,13 @@ impl Engine {
             }
             return;
         }
-        if let Some(p) = self.processes.values_mut().find(|p| p.scope == scope) {
+        if let Some(p) = self.processes.values_mut().find(|p| p.scope == scope && !p.retired) {
             if p.members.is_empty() && !p.signed_out && p.probe_until.is_some() {
                 p.prepared_until = Some(self.now + PREPARE);
             }
             return;
         }
-        self.start_process(scope, None, true, false);
+        self.start_process(scope, None, StartMode::Prepare);
     }
 
     pub(super) fn release_prepared_codex(&mut self, target: &Target) {
@@ -263,8 +345,8 @@ impl Engine {
 
     pub(super) fn finish_probe(&mut self, conn: ConnectionId) {
         if let Some(p) = self.processes.get_mut(&conn).filter(|p| !p.signed_out && p.prepared_until.is_some_and(|end| end > self.now)) {
-            if let Some(due) = p.probe_until {
-                syntra_gfx::diagnostics::slow("provider.probe", conn.0, self.now.saturating_duration_since(due - PROBE), 1000, 1);
+            if p.probe_until.is_some() {
+                syntra_gfx::diagnostics::slow("provider.probe", conn.0, self.now.saturating_duration_since(p.probe_since), 1000, 1);
             }
             p.probe_until = None;
         } else {
@@ -273,7 +355,7 @@ impl Engine {
     }
 
     pub(super) fn start(&mut self, scope: QuotaScope, session: Option<SessionId>) {
-        self.start_process(scope, session, false, false);
+        self.start_process(scope, session, StartMode::Normal);
     }
 
     pub(super) fn recheck_provider(&mut self, scope: QuotaScope) {
@@ -281,10 +363,12 @@ impl Engine {
             self.emit(Update::Setup { login: scope.login, provider: scope.provider, target: scope.target, setup: ProviderSetup::Failed { reason: maintenance_message().into() } });
             return;
         }
-        self.start_process(scope, None, false, true);
+        self.start_process(scope, None, StartMode::Recheck);
     }
 
-    fn start_process(&mut self, scope: QuotaScope, session: Option<SessionId>, prepare: bool, fresh: bool) {
+    fn start_process(&mut self, scope: QuotaScope, session: Option<SessionId>, mode: StartMode) {
+        let prepare = mode == StartMode::Prepare;
+        let fresh = mode == StartMode::Recheck;
         if self.closing.is_some() || !self.settings.enabled(scope.provider) {
             return;
         }
@@ -305,7 +389,7 @@ impl Engine {
             return;
         }
         let isolated = session.and_then(|id| self.sessions.get(&id)).is_some_and(|s| s.meta.history.issue == Some(DisconnectReason::StopUnconfirmed));
-        let shared = self.processes.iter().find(|(_, p)| !isolated && !fresh && scope.provider == ProviderKind::Codex && p.scope == scope && p.catalog_owner).map(|(c, _)| *c);
+        let shared = self.processes.iter().find(|(_, p)| !isolated && !fresh && scope.provider == ProviderKind::Codex && !p.retired && p.scope == scope && p.catalog_owner).map(|(c, _)| *c);
         let conn = shared.unwrap_or_else(ConnectionId::fresh);
         let spec = session.and_then(|id| {
             self.sessions.get_mut(&id).map(|slot| {
@@ -335,6 +419,7 @@ impl Engine {
                     adapter,
                     members: HashSet::new(),
                     launched: false,
+                    refresh_path: matches!(mode, StartMode::Check | StartMode::Recheck),
                     executable: None,
                     setup: ProviderSetup::Checking,
                     signed_out: false,
@@ -347,10 +432,12 @@ impl Engine {
                     idle_since: None,
                     account_until: None,
                     prepared_until: prepare.then_some(self.now + PREPARE),
+                    probe_since: self.now,
                     probe_until: session.is_none().then_some(self.now + PROBE),
                     initialized: false,
                     catalog_owner: true,
                     probe_authenticated: false,
+                    retired: false,
                 },
             );
             if !prepare {
@@ -359,8 +446,8 @@ impl Engine {
         }
         if let Some(id) = session {
             if let Some(p) = self.processes.get_mut(&conn) {
-                if let Some(due) = p.probe_until {
-                    syntra_gfx::diagnostics::slow("provider.probe", conn.0, self.now.saturating_duration_since(due - PROBE), 1000, 1);
+                if p.probe_until.is_some() {
+                    syntra_gfx::diagnostics::slow("provider.probe", conn.0, self.now.saturating_duration_since(p.probe_since), 1000, 1);
                 }
                 p.probe_until = None;
                 p.prepared_until = None;
@@ -461,7 +548,7 @@ impl Engine {
                 launch.args.push("--no-session-persistence".into());
             }
         }
-        if let Err(e) = self.ports.host.send(HostCommand::Spawn { generation, connection: conn, provider: p.scope.provider, launch }) {
+        if let Err(e) = self.ports.host.send(HostCommand::Spawn { generation, connection: conn, provider: p.scope.provider, launch, refresh_path: p.refresh_path }) {
             self.stop(conn, DisconnectReason::ProcessExited, e.context(phrase!("Could not start the provider CLI.", "Не удалось запустить CLI провайдера.")).to_string());
         }
     }
@@ -509,10 +596,17 @@ impl Engine {
         self.provider_disconnected(id, reason, detail, resumable);
     }
 
+    pub(super) fn leave_stale(&mut self, id: SessionId) {
+        if let Some(p) = self.sessions.get(&id).and_then(Session::connection).and_then(|conn| self.processes.get_mut(&conn)) {
+            p.retired = true;
+        }
+        self.disconnect(id, DisconnectReason::Requested, String::new());
+    }
+
     pub(super) fn provider_disconnected(&mut self, id: SessionId, reason: DisconnectReason, detail: String, resumable: bool) {
         let Some(conn) = self.sessions.get(&id).and_then(Session::connection) else { return };
-        let unwritten = self.processes.get(&conn).map(Process::unwritten).unwrap_or_default();
-        self.mark_lost(id, conn, reason, detail, resumable, &unwritten);
+        let writes = self.processes.get(&conn).map(Process::pending_writes).unwrap_or_default();
+        self.mark_lost(id, conn, reason, detail, resumable, &writes);
         self.detach_member(id, conn, reason);
     }
 
@@ -539,26 +633,37 @@ impl Engine {
         }
     }
 
-    fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool, unwritten: &HashSet<(SessionId, NativeId)>) {
+    fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool, writes: &PendingWrites) {
         self.continuation_lost(id, conn);
         self.abort_review(id);
         let reason = if self.closing.is_some() && reason == DisconnectReason::ProcessExited { DisconnectReason::Requested } else { self.history_lost(id, conn, reason) };
         let detail = self.local(&detail);
         let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
+        let uncertain_first_write = slot.meta.history.claude_unwritten && writes.in_flight == Some(id);
+        if uncertain_first_write {
+            Arc::make_mut(&mut slot.meta.history).claude_unwritten = false;
+        }
         slot.stop = None;
+        slot.stops.clear();
+        slot.stopped_turn = None;
         slot.refresh_context = false;
         slot.replacing = false;
+        slot.wakeup_due = None;
         let validating = self.queues.get(&id).is_some_and(queue::Queue::validating);
-        let unsent = slot.pending.take().map(|p| p.submission.message).or_else(|| slot.waiting.take().filter(|key| unwritten.contains(&(id, key.clone()))));
+        let unsent = slot.pending.take().map(|p| p.submission.message).or_else(|| slot.waiting.take().filter(|key| writes.queued.contains(&(id, key.clone()))));
         slot.waiting = None;
+        slot.unconfirmed = None;
         slot.permitted = None;
         if let Some(message) = unsent {
             slot.state.apply(SessionEvent { session: id, connection: conn, at_ms: self.ms, scope: Scope::Foreground, event: AgentEvent::CommandRejected { message: Some(message), reason: RejectReason::Refused, detail: None } });
         }
         if let Some(external) = &slot.meta.external_id {
-            slot.open = Open::Resume(external.clone());
+            slot.open = reopen(&slot.meta, external);
         }
         slot.state.apply(SessionEvent { session: id, connection: conn, at_ms: self.ms, scope: Scope::Foreground, event: AgentEvent::Disconnected { reason, detail, resumable } });
+        if uncertain_first_write {
+            self.save_history(id);
+        }
         self.pause_queue(id, QueuePause::Connection);
         if validating && reason != DisconnectReason::Requested {
             self.failure(Some(id), phrase!("Message not sent. Syntra could not verify the project environment. Reconnect to the original environment.", "Сообщение не отправлено. Syntra не смогла проверить среду проекта. Подключитесь к исходной среде."));
@@ -582,14 +687,20 @@ impl Engine {
 
     fn remove(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
         let Some(process) = self.processes.remove(&conn) else { return };
+        let unread = process.adapter.unread();
+        for (code, amount) in [("provider.unknown", unread.unknown), ("provider.malformed", unread.malformed)] {
+            if amount > 0 {
+                syntra_gfx::diagnostics::count(code, conn.0, amount as usize);
+            }
+        }
         if process.catalog_owner && process.scope.provider.is_acp() && !process.initialized && !process.signed_out && process.executable.is_some() && process.probe_until.is_none() && self.closing.is_none() && reason != DisconnectReason::SignedOut {
             let reason = if detail.is_empty() { self.local(phrase!("The agent did not open the session. Check the CLI and sign-in.", "Агент не открыл сессию. Проверьте CLI и авторизацию.")) } else { detail.clone() };
             self.emit(Update::Setup { login: process.scope.login, provider: process.scope.provider, target: process.scope.target.clone(), setup: ProviderSetup::Failed { reason } });
         }
-        let unwritten = process.unwritten();
+        let writes = process.pending_writes();
         for id in process.members {
             let resumable = self.sessions.get(&id).is_some_and(|s| s.meta.external_id.is_some());
-            self.mark_lost(id, conn, reason, detail.clone(), resumable, &unwritten);
+            self.mark_lost(id, conn, reason, detail.clone(), resumable, &writes);
         }
         self.forget_refresh(conn, &process.scope);
     }
@@ -597,6 +708,10 @@ impl Engine {
     pub(super) fn lost(&mut self, generation: ConnectionId, reason: DisconnectReason, detail: String) {
         let Some(target) = self.hosts.iter().find(|(_, h)| h.generation == generation).map(|(t, _)| t.clone()) else { return };
         self.hosts.remove(&target);
+        let restarting: Vec<_> = self.sessions.iter_mut().filter_map(|(&id, s)| (s.meta.root.target == target && s.restarting.take().is_some()).then_some(id)).collect();
+        for id in restarting {
+            self.abort_resume(id);
+        }
         self.resume_work(&target, false);
         self.git_connection(&target, false);
         let ids: Vec<_> = self.processes.iter().filter(|(_, p)| p.scope.target == target).map(|(id, _)| *id).collect();
@@ -610,7 +725,7 @@ impl Engine {
     }
 
     pub(super) fn lost_all(&mut self) {
-        if !self.hosts.is_empty() {
+        if self.closing.is_some() && !self.hosts.is_empty() {
             self.report.left_running = None;
         }
         let ids: Vec<_> = self.hosts.values().map(|h| h.generation).collect();
@@ -664,19 +779,22 @@ impl Engine {
             self.attach(conn, id);
         }
         if scope.provider == ProviderKind::Codex {
-            self.refresh_scope(scope);
+            self.refresh_process(conn, scope);
         }
     }
 
-    fn cleanup(&mut self, cleanup: Cleanup) {
+    fn cleanup(&mut self, cleanup: Cleanup, total: fn(u32, u32) -> u32) {
         match cleanup {
             Cleanup::Unknown => self.report.left_running = None,
-            Cleanup::Left(count) => self.report.left_running = self.report.left_running.map(|n| n.saturating_add(count)),
+            Cleanup::Left(count) => self.report.left_running = self.report.left_running.map(|n| total(n, count)),
             Cleanup::Complete => {}
         }
     }
 
     pub(super) fn host_event(&mut self, event: HostEvent) {
+        if let (Some(_), HostEvent::Exited { cleanup, .. }) = (self.closing, &event) {
+            self.cleanup(*cleanup, u32::saturating_add);
+        }
         if !self.auth.is_empty() && self.authentication_event(&event) {
             return;
         }
@@ -686,8 +804,8 @@ impl Engine {
         match event {
             HostEvent::Ready { generation, facts } => self.ready(generation, facts),
             HostEvent::Lost { generation, reason } => {
-                syntra_gfx::diagnostics::warn("host.lost");
-                if self.hosts.values().any(|h| h.generation == generation) {
+                syntra_gfx::diagnostics::warn_about("host.lost", generation.0);
+                if self.closing.is_some() && self.hosts.values().any(|h| h.generation == generation) {
                     self.report.left_running = None;
                 }
                 self.lost(generation, DisconnectReason::TargetLost, reason);
@@ -698,21 +816,26 @@ impl Engine {
             }
             HostEvent::Spawned { connection, executable } => self.spawned(connection, executable),
             HostEvent::SpawnFailed { connection, error } => {
-                syntra_gfx::diagnostics::warn(match error.kind {
-                    HostErrorKind::NotFound => "provider.spawn.missing",
-                    HostErrorKind::ForeignExecutable => "provider.spawn.foreign",
+                let code = match error.kind {
+                    HostErrorKind::NotFound | HostErrorKind::CliMissing(_) => "provider.spawn.missing",
+                    HostErrorKind::ForeignExecutable | HostErrorKind::CliForeign(_) => "provider.spawn.foreign",
                     HostErrorKind::TargetMismatch => "provider.spawn.target",
                     HostErrorKind::PermissionDenied => "provider.spawn.permission",
                     _ => "provider.spawn.failed",
-                });
+                };
+                syntra_gfx::diagnostics::warn_about(code, connection.0);
                 let Some(p) = self.processes.get(&connection) else { return };
+                let tools = match error.kind {
+                    HostErrorKind::CliMissing(tools) | HostErrorKind::CliForeign(tools) => Some(tools),
+                    _ => None,
+                };
                 let (reason, setup) = match error.kind {
                     HostErrorKind::NotFound if matches!(error.message.as_str(), "claude desktop only" | "codex desktop only") => (DisconnectReason::ExecutableMissing, ProviderSetup::Desktop { reason: error.to_string() }),
                     HostErrorKind::Unsupported if matches!(error.message.as_str(), "incompatible provider executable" | "invalid provider override" | "missing native program" | "expected ELF or interpreter directive") => {
                         (DisconnectReason::ExecutableMissing, ProviderSetup::Incompatible { reason: error.to_string() })
                     }
-                    HostErrorKind::NotFound => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.to_string() }),
-                    HostErrorKind::ForeignExecutable => (DisconnectReason::ExecutableMissing, ProviderSetup::Foreign { found: error.to_string() }),
+                    HostErrorKind::NotFound | HostErrorKind::CliMissing(_) => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.to_string(), tools }),
+                    HostErrorKind::ForeignExecutable | HostErrorKind::CliForeign(_) => (DisconnectReason::ExecutableMissing, ProviderSetup::Foreign { found: error.to_string(), tools }),
                     HostErrorKind::TargetMismatch => (DisconnectReason::TargetMismatch, ProviderSetup::Failed { reason: error.to_string() }),
                     _ => (DisconnectReason::ProcessExited, ProviderSetup::Failed { reason: error.to_string() }),
                 };
@@ -734,6 +857,7 @@ impl Engine {
                         }
                     }
                     self.route(connection, out);
+                    self.unanswered_ends(connection);
                 }
             }
             HostEvent::LineTooLong { connection, shared } => {
@@ -749,6 +873,19 @@ impl Engine {
             }
             HostEvent::Written { connection, tag } => self.written(connection, tag),
             HostEvent::Exited { connection, code, signal, stderr_tail, truncated, cleanup } => {
+                syntra_gfx::diagnostics::event("provider.exited", connection.0);
+                if let Some((&id, slot)) = self.sessions.iter_mut().find(|(_, s)| s.restarting.is_some_and(|(old, _)| old == connection)) {
+                    slot.restarting = None;
+                    if self.closing.is_none() && cleanup == Cleanup::Complete && !self.storage.deleting(id) {
+                        self.reconnect(id);
+                    } else if self.closing.is_none() {
+                        self.failure(Some(id), phrase!("Claude cleanup was not confirmed. Check the process before reconnecting.", "Завершение Claude не подтверждено. Проверьте процесс перед переподключением."));
+                    }
+                    if self.sessions.get(&id).is_some_and(|s| s.connection().is_none()) {
+                        self.abort_resume(id);
+                    }
+                    return;
+                }
                 let Some(p) = self.processes.get_mut(&connection) else { return };
                 let probing = p.catalog_owner && p.probe_until.is_some();
                 let scope = p.scope.clone();
@@ -756,9 +893,6 @@ impl Engine {
                 p.adapter.exited(code, &stderr_tail, &mut out);
                 p.launched = false;
                 self.report.truncated |= truncated;
-                if self.closing.is_none() {
-                    self.cleanup(cleanup);
-                }
                 out.lines.clear();
                 self.route(connection, out);
                 let detail = match (code, signal) {
@@ -775,7 +909,9 @@ impl Engine {
             }
             HostEvent::Drained { generation, cleanup } => {
                 if self.hosts.values().any(|h| h.generation == generation) {
-                    self.cleanup(cleanup);
+                    if self.closing.is_some() {
+                        self.cleanup(cleanup, u32::max);
+                    }
                     self.lost(generation, DisconnectReason::Requested, String::new());
                 }
             }
@@ -789,6 +925,8 @@ impl Engine {
                 let idle = p.probe_until.or(p.account_until).or(p.prepared_until).or_else(|| p.idle_since.map(|s| s + IDLE));
                 idle.into_iter().chain(p.adapter.response_deadline())
             })
+            .chain(self.sessions.values().filter_map(|s| s.wakeup_due))
+            .chain(self.sessions.values().filter_map(|s| s.restarting.map(|(_, end)| end)))
             .chain(self.hosts.values().filter(|h| !h.ready).map(|h| h.connecting_until))
             .min()
     }
@@ -809,6 +947,23 @@ impl Engine {
             );
         }
         let now = self.now;
+        let mut expired_restarts = Vec::new();
+        for (&id, slot) in &mut self.sessions {
+            if slot.wakeup_due.is_some_and(|end| end <= now) {
+                slot.wakeup_due = None;
+                slot.state.wakeup(None);
+            }
+            if slot.restarting.is_some_and(|(_, end)| end <= now) {
+                slot.restarting = None;
+                expired_restarts.push(id);
+            }
+        }
+        for id in expired_restarts {
+            self.abort_resume(id);
+            self.failure(Some(id), phrase!("Claude did not exit in time. Check the process before reconnecting.", "Claude не завершился вовремя. Проверьте процесс перед переподключением."));
+        }
+        let mut candidates = Vec::new();
+        let mut idle_count = 0usize;
         let mut timed_out = Vec::new();
         let mut stop = Vec::new();
         for (conn, p) in &mut self.processes {
@@ -822,7 +977,7 @@ impl Engine {
                 }
                 continue;
             }
-            if p.scope.provider != ProviderKind::Claude || p.executable.is_none() {
+            if p.scope.provider == ProviderKind::Codex || p.executable.is_none() {
                 continue;
             }
             let quiet = p.writing.is_none()
@@ -832,18 +987,32 @@ impl Engine {
                 && p.members.iter().all(|id| {
                     self.sessions.get(id).is_some_and(|s| {
                         let status = s.state.status();
-                        status.turn.is_none() && status.approvals.is_empty() && s.pending.is_none() && s.waiting.is_none() && s.state.workers().active().indicator().is_none()
+                        (p.scope.provider == ProviderKind::Claude || s.bound && status.ready.as_ref().is_some_and(|r| r.capabilities.resume))
+                            && s.wakeup_due.is_none()
+                            && !self.queues.contains_key(id)
+                            && super::fork::idle(s)
+                            && s.state.workers().active() == Default::default()
                     })
                 });
             if !quiet {
                 p.idle_since = None;
             } else if *p.idle_since.get_or_insert(self.now) + IDLE <= self.now
-                || p.initialized
+                || p.scope.provider == ProviderKind::Claude
+                    && p.initialized
                     && p.adapter.prompt_suggestions_enabled() != self.settings.prompt_suggestions
                     && p.members.iter().all(|id| !self.queues.contains_key(id) && self.sessions.get(id).is_some_and(|s| s.bound && s.resuming.is_none() && s.binding.is_none() && !s.replacing && s.state.status().finished_turns > 0))
             {
                 stop.push(*conn);
+            } else if self.claude_idle_limit.is_some() && p.scope.provider == ProviderKind::Claude {
+                idle_count += 1;
+                if p.members.iter().all(|id| !self.visible.contains(id) && !self.drafts.contains(id)) {
+                    candidates.push((p.idle_since, *conn));
+                }
             }
+        }
+        if let Some(limit) = self.claude_idle_limit.filter(|limit| idle_count > *limit) {
+            candidates.sort_unstable_by_key(|(since, conn)| (*since, conn.0));
+            stop.extend(candidates.into_iter().take(idle_count - limit).map(|(_, conn)| conn));
         }
         for conn in timed_out {
             self.call(conn, |adapter, out| adapter.expire_response(now, out));
@@ -855,8 +1024,13 @@ impl Engine {
                 continue;
             }
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && p.probe_until.is_some()) {
-                syntra_gfx::diagnostics::warn("provider.probe.timeout");
-                let reason = format!("{} {} {}", phrase!("The provider did not respond within", "Провайдер не ответил за"), PROBE.as_secs(), phrase!("s. Check network access and CLI sign-in, then retry.", "с. Проверьте сеть и вход в CLI, затем повторите попытку."));
+                syntra_gfx::diagnostics::warn_about("provider.probe.timeout", conn.0);
+                let reason = format!(
+                    "{} {} {}",
+                    phrase!("The provider did not respond within", "Провайдер не ответил за"),
+                    self.now.saturating_duration_since(p.probe_since).as_secs(),
+                    phrase!("s. Check network access and CLI sign-in, then retry.", "с. Проверьте сеть и вход в CLI, затем повторите попытку.")
+                );
                 self.emit(Update::Setup { login: p.scope.login, target: p.scope.target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason } });
             }
             self.stop(conn, DisconnectReason::Requested, String::new());

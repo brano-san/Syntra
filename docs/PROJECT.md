@@ -2,14 +2,14 @@
 
 [Русская версия](PROJECT.ru.md)
 
-Syntra lets developers keep several CLI agents open in one native window. A project can have multiple workspaces. Each session is bound to a specific local or WSL environment. Tabs are views into sessions. Closing a tab leaves the session and its history intact.
+Syntra lets developers keep several CLI agents open in one native window. A project can have multiple workspaces. Each session is bound to a specific local or WSL environment. Tabs are views into sessions. Closing a tab leaves the session and its history intact. By default, closing the window keeps active work running in the background.
 
 ## Main workflows
 
 - Arrange independent tab stacks in split panes. Keep the reading position in one chat while another streams.
 - Review agent activity in the transcript. Open individual child conversations read-only, answer pending questions and handle approval requests.
 - Check provider availability, choose per-project models and manage CLI profiles by environment. Experimental ACP providers require explicit setup.
-- Inspect quotas, background work and Git changes without leaving the workspace.
+- Inspect quotas, background work and Git changes without leaving the workspace. Choose whether an interrupted chat continues after a usage limit resets.
 - Search long conversations and import local history. The renderer loads transcript content on demand.
 
 ## Engineering references
@@ -18,6 +18,7 @@ Syntra lets developers keep several CLI agents open in one native window. A proj
 | --- | --- |
 | [Contributor guide](../AGENTS.md) | Build, test and coding conventions |
 | [Architecture](architecture/architecture.md) | Crate boundaries and runtime contracts |
+| [Background work](background-work.md) | Window lifecycle, activation and shutdown |
 | [UI](architecture/ui.md) | Layout, states and controls |
 | [Design reviews](architecture/reviews.md) | Prior feedback and decisions |
 | [Status](STATUS.md) | Live, simulated and pending verification |

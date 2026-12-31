@@ -1,5 +1,5 @@
 use crate::doc::{self, TranscriptView};
-use crate::editor::Editor;
+use crate::editor::{Editor, EditorId};
 use crate::effect::*;
 use crate::hit::HitMap;
 use crate::model::*;
@@ -17,7 +17,7 @@ use syntra_core::session::{Activity, Batch, Change, Link, SessionStatus};
 use syntra_core::target::{Target, TargetPath};
 use syntra_core::transcript::{BlockId, Body, Delivery, Patch};
 use syntra_core::workers::{Workers, Indicator};
-use syntra_gfx::a11y::{Node, Role, Tree};
+use syntra_gfx::a11y::{Mark, Node, Role, Tree};
 use syntra_gfx::input::*;
 use syntra_gfx::render::{Color, Rect};
 use syntra_gfx::shell::{WindowCx, FrameInfo, FrameOutcome};
@@ -70,6 +70,7 @@ mod preferences;
 use preferences::Setting;
 mod menus;
 mod viewer;
+mod edit_menu;
 mod confirmation;
 mod quota;
 mod continuation;
@@ -120,6 +121,17 @@ enum Region {
     Composer,
     Menu,
 }
+#[derive(Clone, PartialEq, Debug)]
+enum Holder {
+    Field(Field),
+    Feed(SessionId),
+    Control(Action),
+}
+#[derive(Clone, PartialEq, Debug)]
+enum Typing {
+    Field(Field),
+    Answer(SessionId),
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Field {
     Composer(SessionId),
@@ -128,6 +140,32 @@ enum Field {
     AutoCompact(SessionId, u64),
     Side(SessionId),
     Dialog(u64),
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PasteTarget {
+    Chat(SessionId),
+    Question(SessionId),
+    Dialog(u64),
+}
+#[derive(Clone, PartialEq, Debug)]
+enum Recipient {
+    Composer(SessionId),
+    Question(SessionId, BlockId, usize),
+    Queue(SessionId, u64),
+    AutoCompact(SessionId, u64),
+    Side(SessionId, EditorId),
+    Dialog(u64, EditorId),
+    Answer(SessionId, Scope, (BlockId, usize)),
+}
+impl Recipient {
+    fn paste_target(&self) -> Option<PasteTarget> {
+        match *self {
+            Self::Composer(id) | Self::Queue(id, _) | Self::Side(id, _) => Some(PasteTarget::Chat(id)),
+            Self::Question(id, ..) => Some(PasteTarget::Question(id)),
+            Self::Dialog(field, _) => Some(PasteTarget::Dialog(field)),
+            Self::Answer(..) | Self::AutoCompact(..) => None,
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Selector {
@@ -170,7 +208,7 @@ enum Panel {
     Setup(SessionId),
     Recover(SessionId),
     Context(SessionId),
-    Transfer(SessionId),
+    Transfer(SessionId, QuotaScope),
     Export(SessionId),
     Turn(Arc<fork::Review>),
     TurnUsage(SessionId, BlockId, turn_usage::Report),
@@ -228,9 +266,13 @@ enum Action {
     PickExport(SessionId),
     CancelExport(u64),
     ProjectModel(SessionId, Arc<ProjectModel>, bool),
+    CancelWakeupWait(SessionId, ConnectionId, i64),
     ApplySandbox(SessionId, ConnectionId, bool),
     CreateBranch(u64, u64),
     RunUtility(u64),
+    NewCopy(SessionId),
+    CancelCopy(u64),
+    OpenCopy(TargetPath),
     SelectPrompt(u64, String),
     RunSlash(u64),
     ClaudePanel(SessionId, u64, claude_panel::Op),
@@ -265,6 +307,7 @@ enum Action {
     InspectWorker(SessionId, WorkerRun),
     OpenBeside(SessionId, Side),
     InspectChange(TargetPath, String),
+    InspectUntracked(TargetPath, String),
     OpenChangedFile(TargetPath, String),
     Worktree(u64, worktrees::Step),
     Diff(u64, diff::Step),
@@ -275,6 +318,7 @@ enum Action {
     Filter(palette::Choice),
     WorkerControl(workers::Op),
     ProjectFolder(TargetPath),
+    PeerReview(SessionId),
     Add(Option<ProjectId>),
     Icon(ProjectId, bool),
     RefreshIcon(ProjectId),
@@ -293,6 +337,7 @@ enum Action {
     LiveMode(SessionId, ConnectionId, NativeId, PermissionMode),
     Provider(SessionId, ProviderKind),
     Setting(Setting),
+    OpenSettings(preferences::Page),
     ManageProviders,
     ConfirmDefaultAccess,
     Connect(Target),
@@ -313,10 +358,12 @@ enum Action {
     RefreshGroup(Option<ProviderKind>),
     QuotaReminder(Arc<quota::Reset>, bool),
     LimitChoice(SessionId, NativeId, LimitChoice),
+    LimitText(SessionId),
     CheckReset(Arc<quota::Reset>),
     UpdateNotice(String, update_notice::Op),
     Reconnect(SessionId),
     OpenImport(Option<ProjectId>),
+    OpenDiscovered,
     Import(import::Choice),
     Recover(SessionId, bool),
     Include(u64, BlockId, u32),
@@ -328,7 +375,7 @@ enum Action {
     QueueFold(SessionId),
     QueueUndo(SessionId, NativeId),
     Question(SessionId, BlockId, questions::Op),
-    QueueFinish(SessionId, bool),
+    QueueFinish(SessionId, u64, bool),
     ScrollQueue(SessionId, bool),
     Field(Field),
     Complete(u64, usize),
@@ -339,6 +386,7 @@ enum Action {
     Side(SessionId, side::Op),
     Submit(SessionId, Option<(ConnectionId, NativeId)>),
     Stop(SessionId, ConnectionId, NativeId),
+    StopDeliveryWait(SessionId, ConnectionId, NativeId),
     EndUnconfirmed(SessionId, ConnectionId, NativeId),
     RefreshContext(SessionId, Option<ConnectionId>),
     Stream(SessionId, Option<NativeId>),
@@ -433,6 +481,8 @@ struct Popup {
     link_text: Option<String>,
     viewer: Option<Box<viewer::Viewer>>,
     icon_choices: Option<Vec<(IconInfo, resources::ProjectIcon)>>,
+    readable: bool,
+    arrowed: Option<u64>,
     kind: Panel,
     anchor: Rect,
     field: u64,
@@ -443,31 +493,36 @@ struct Popup {
     selected: usize,
     scroll: f32,
     reveal: bool,
+    shown: Option<usize>,
+    drawn: Range<usize>,
+    fixed_rows: usize,
     follow_check: bool,
     workers_changed: bool,
     worker_list: workers::List,
     provider_scroll: HashMap<ProviderKind, f32>,
 }
 impl Popup {
+    fn note_drawn(drawn: &mut Range<usize>, row: usize) {
+        *drawn = if drawn.start == drawn.end { row } else { drawn.start }..row + 1;
+    }
+    fn row_to_show(&mut self) -> Option<usize> {
+        let selected = std::mem::take(&mut self.reveal).then_some(self.selected);
+        self.shown.take().or(selected)
+    }
     fn editable(&self) -> bool {
         self.worker_list.editing()
             || matches!(&self.kind, Panel::Stats(m) if m.editable())
             || self.viewer.as_ref().is_some_and(|v| v.find)
             || matches!(&self.kind,Panel::Turn(r) if r.editable())
             || matches!(&self.kind,Panel::Utility(d) if d.input)
-            || matches!(self.kind, Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
+            || matches!(self.kind, Panel::Context(_) | Panel::Transfer(..) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
     }
 }
-enum PrimaryTarget {
-    Editor(Field),
-    Question(SessionId, Scope, u64),
-}
-
 enum Request {
     Program(ProviderKind, Target),
     Stats(syntra_core::statistics::Dataset),
     Export(ExportChat),
-    Clipboard(Field),
+    Clipboard(Recipient),
     Files(SessionId),
     LocateImage(SessionId, NativeId),
     Folder(Option<ProjectId>, Option<SessionId>),
@@ -485,6 +540,13 @@ struct Drag {
     line: Option<Tween>,
     last_frame: Option<Instant>,
 }
+struct DividerDrag {
+    divider: Divider,
+    start: Point,
+    initial: Layout,
+    animation_frame: Option<Layout>,
+    last: Layout,
+}
 enum Capture {
     Confirm(u64, Box<Action>),
     WorkerStop(u64, Box<Action>),
@@ -494,11 +556,11 @@ enum Capture {
     Scroll { owner: Option<u64>, start: f32, offset: f32, ratio: f32 },
     SideResize(SessionId),
     SideDoc(SessionId),
-    Drag(Drag),
+    Drag(Box<Drag>),
     Slider(preferences::RangeKind, Rect),
     Effort(SessionId),
     Resize { width: f32, open: bool },
-    Divider(Divider),
+    Divider(Box<DividerDrag>),
     Text(Field),
     Doc(SessionId),
 }
@@ -523,16 +585,24 @@ struct Surface {
     tree: Tree,
     node_names: Vec<String>,
     composer_paints: Vec<(SessionId, u64, Range<usize>)>,
+    repeated_names: HashMap<u64, u32>,
     composer_layout: Option<syntra_gfx::paragraph::TextLayout>,
+    composer_metrics: Option<crate::editor::Metrics>,
     parent: u64,
     region: Option<Region>,
     pane_clip: Option<Rect>,
+    hit_clip: Option<Rect>,
     clip: Option<Rect>,
 }
 impl Surface {
     fn at(&self, x: f32, y: f32) -> Option<(Action, Rect, CursorIcon)> {
         let hit = self.hits.at(x, y)?;
         Some((self.actions.get(hit.action)?.1.clone(), hit.area, hit.cursor))
+    }
+    fn beneath_menu(&self, x: f32, y: f32) -> Option<(Action, Rect, CursorIcon)> {
+        let hits = self.hits.iter().filter(|hit| hit.area.contains(x, y));
+        let (hit, action) = hits.filter_map(|hit| self.actions.get(hit.action).filter(|(_, _, region)| *region != Region::Menu).map(|(_, action, _)| (hit, action))).max_by_key(|(hit, _)| hit.layer)?;
+        Some((action.clone(), hit.area, hit.cursor))
     }
 }
 struct Stream {
@@ -560,10 +630,12 @@ struct Chat {
     persisted: bool,
     inherited_access: bool,
     inherited_model: bool,
+    chosen_model: bool,
     saving_settings: usize,
     save_failed: bool,
     started: bool,
     opened: bool,
+    history_failed: bool,
     revision: u64,
     blocks: u32,
     status: SessionStatus,
@@ -574,6 +646,7 @@ struct Chat {
     last_duration: Option<u64>,
     limit_phase: Option<LimitPhase>,
     work_result: Option<syntra_core::records::WorkResult>,
+    interrupted: bool,
     completed_turn: Option<(NativeId, u32)>,
     close_through: Option<u64>,
     turn_git: Option<std::sync::Weak<syntra_core::git::GitStats>>,
@@ -582,6 +655,7 @@ struct Chat {
     command_result: Option<suggestions::CodexResult>,
     remote_command: Option<claude_extra::RemoteResult>,
     vim_normal: bool,
+    commands_closed: bool,
     effort_before_persistent: Option<(String, String)>,
     commands: Option<(ConnectionId, Vec<String>)>,
     command_revision: u64,
@@ -609,9 +683,11 @@ struct Chat {
     pending: Option<Submission>,
     pending_reply: Option<NativeId>,
     outbox: queue::PanelState,
+    limit_text: continuation::CardText,
     attaching: usize,
     strip: composer::Strip,
     queued: Option<(NativeId, u64)>,
+    sent_prompt: Option<NativeId>,
 }
 impl Chat {
     fn current(&self) -> Option<&Stream> {
@@ -629,6 +705,12 @@ impl Chat {
     }
     fn live(&self) -> Option<(ConnectionId, NativeId)> {
         Some((self.status.connection?, self.status.turn.as_ref()?.id.clone()))
+    }
+    fn delivery_wait(&self) -> Option<(ConnectionId, NativeId)> {
+        if self.meta.provider != ProviderKind::Claude || self.scope != Scope::Foreground || self.clearing.is_some() || self.status.link != Link::Ready || self.status.turn.is_some() {
+            return None;
+        }
+        Some((self.status.connection?, self.sent_prompt.clone()?))
     }
     fn grant_option(&self, id: ApprovalId, turn: &NativeId) -> Option<String> {
         if self.status.connection != Some(id.connection)
@@ -689,7 +771,9 @@ pub struct App {
     navigation: navigation::Navigation,
     diff_quotes: VecDeque<diff::Anchor>,
     importing: import::State,
+    discovered: import::Discovered,
     preferences: preferences::State,
+    history_backups: Vec<syntra_core::records::HistoryBackup>,
     attention: attention::Window,
     desktop: notifications::Inbox,
     hosts: HashMap<Target, HostStatus>,
@@ -707,11 +791,13 @@ pub struct App {
     resets: quota::Reminders,
     phone: PhoneStatus,
     exporting: Option<(SessionId, u64, u64)>,
-    utc_offset_ms: i64,
+    peer_review: Option<(SessionId, u64)>,
+    zone: crate::zone::Zone,
     icons: HashMap<ProjectId, resources::ProjectIcon>,
     icon_info: HashMap<ProjectId, IconInfo>,
     icon_drop: Option<ProjectId>,
     released_textures: Vec<u64>,
+    icon_requests: HashSet<ProjectId>,
     icon_previews: Vec<u64>,
     layout_budget: doc::LayoutBudget,
     refresh_docs: bool,
@@ -744,14 +830,19 @@ pub struct App {
     utilities: utility::State,
     sides: HashMap<SessionId, side::Thread>,
     suggestions: Option<suggestions::Suggestions>,
+    composing: Option<Option<Recipient>>,
+    composition_home: Option<Option<Recipient>>,
+    composition_left: bool,
+    edit_menu: Option<edit_menu::EditMenu>,
     prepare_composer: bool,
     prepared_codex: Option<(Target, Instant)>,
     pointer: Option<(f32, f32)>,
     capture: Option<Capture>,
     autoscroll: Option<autoscroll::AutoScroll>,
     reset_scroll_cursor: bool,
-    menu_space: bool,
-    primary_paste: Option<(u64, PrimaryTarget)>,
+    spent_key: Option<Key>,
+    held_after_failed_paste: bool,
+    failed_pastes: Vec<Recipient>,
     effort_motion: tuning::EffortMotion,
     hover: Option<Action>,
     hover_id: Option<u64>,
@@ -772,6 +863,9 @@ pub struct App {
     waiting_folders: Vec<(Option<ProjectId>, Option<SessionId>, String)>,
     folders: VecDeque<PendingFolder>,
     toast: Option<(String, Instant)>,
+    failures: VecDeque<(Option<SessionId>, String, Instant)>,
+    waiting_attachments: Vec<(SessionId, Option<Effect>)>,
+    choosing_files: Option<SessionId>,
     held: Option<String>,
     effects: Vec<Effect>,
     queue: VecDeque<Update>,
@@ -811,7 +905,9 @@ impl App {
             navigation: navigation::Navigation::default(),
             diff_quotes: VecDeque::new(),
             importing: import::State::default(),
+            discovered: import::Discovered::default(),
             preferences: preferences::State::default(),
+            history_backups: Vec::new(),
             stats: Default::default(),
             attention: attention::Window::default(),
             desktop: Default::default(),
@@ -830,11 +926,13 @@ impl App {
             resets: quota::Reminders::default(),
             phone: PhoneStatus::Off,
             exporting: None,
-            utc_offset_ms: 0,
+            peer_review: None,
+            zone: Default::default(),
             icons: HashMap::new(),
             icon_info: HashMap::new(),
             icon_drop: None,
             released_textures: Vec::new(),
+            icon_requests: HashSet::new(),
             icon_previews: Vec::new(),
             layout_budget: doc::LayoutBudget::default(),
             refresh_docs: true,
@@ -867,14 +965,19 @@ impl App {
             utilities: utility::State::default(),
             sides: HashMap::new(),
             suggestions: None,
+            composing: None,
+            composition_home: None,
+            composition_left: false,
+            edit_menu: None,
             prepare_composer: false,
             prepared_codex: None,
             pointer: None,
             capture: None,
             autoscroll: None,
             reset_scroll_cursor: false,
-            menu_space: false,
-            primary_paste: None,
+            spent_key: None,
+            held_after_failed_paste: false,
+            failed_pastes: Vec::new(),
             effort_motion: Default::default(),
             hover: None,
             hover_id: None,
@@ -895,6 +998,9 @@ impl App {
             waiting_folders: vec![],
             folders: VecDeque::new(),
             toast: None,
+            failures: VecDeque::new(),
+            waiting_attachments: Vec::new(),
+            choosing_files: None,
             held: None,
             effects: vec![],
             queue: VecDeque::new(),
@@ -927,6 +1033,26 @@ impl App {
         let seconds = if message.chars().nth(90).is_some() { 10 } else { 6 };
         self.toast = Some((message, Instant::now() + Duration::from_secs(seconds)))
     }
+    fn session_error(&mut self, session: Option<SessionId>, message: String) {
+        let l = self.lang();
+        let background = session.filter(|&id| self.current() != Some(id)).and_then(|id| self.chats.get(&id));
+        let message = match background {
+            Some(c) => {
+                let title = l.pick(&c.meta.title);
+                let title = if title.trim().is_empty() { l.t(L::New).to_owned() } else { title.chars().take(60).collect() };
+                format!("{title}: {}", l.pick(&message))
+            }
+            None => message,
+        };
+        self.error(message);
+        if let Some((message, until)) = self.toast.clone() {
+            self.failures.retain(|(id, text, _)| *id != session || *text != message);
+            if self.failures.len() >= 3 {
+                self.failures.pop_front();
+            }
+            self.failures.push_back((session, message, until));
+        }
+    }
     pub fn hold(&mut self, message: Option<String>) {
         self.held = message
     }
@@ -942,6 +1068,13 @@ impl App {
     pub fn accessibility_if_changed(&self, previous: &Tree) -> Option<Tree> {
         (&self.surface.tree != previous).then(|| self.surface.tree.clone())
     }
+    pub fn draft_session_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
+        self.chats.iter().filter_map(|(&id, chat)| {
+            let draft = &chat.editor.draft;
+            (!draft.text.is_empty() || !draft.attachments.is_empty() || chat.pending.is_some() || chat.attaching > 0).then_some(id)
+        })
+    }
+
     pub fn visible_session_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
         self.solved.panes.iter().filter_map(|&(pane, _)| self.session(self.layout.pane(pane).ok()?.active?))
     }
@@ -951,9 +1084,8 @@ impl App {
     pub fn has_history(&self, id: SessionId) -> bool {
         self.chats.get(&id).is_some_and(|chat| chat.blocks > 0)
     }
-    pub fn set_utc_offset(&mut self, offset: Duration, behind: bool) {
-        let ms = offset.as_millis() as i64;
-        self.utc_offset_ms = if behind { -ms } else { ms };
+    pub fn set_zone(&mut self, zone: crate::zone::Zone) {
+        self.zone = zone;
     }
     pub fn should_hide(&self) -> bool {
         self.closing
@@ -971,6 +1103,7 @@ impl App {
         if !self.closing {
             self.attention.flush(self.settings.window_attention, cx);
         }
+        self.settle_attachments(cx);
         if self.done && !self.quit {
             self.quit = true;
             cx.quit()

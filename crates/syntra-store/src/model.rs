@@ -12,6 +12,9 @@ use std::sync::Arc;
 
 #[derive(Debug, Default)]
 pub struct Snapshot {
+    pub unreadable_sessions: Vec<SessionId>,
+    pub unreadable_entries: usize,
+    pub recovered_settings: bool,
     pub projects: Vec<Project>,
     pub sessions: Vec<StoredSession>,
     pub targets: Vec<(Target, TargetFacts)>,
@@ -35,7 +38,7 @@ pub struct StoredSession {
 
 impl StoredSession {
     pub fn resume(&self) -> Resume {
-        Resume { failure: self.failure, through: self.revision, next_block: self.blocks, streams: self.streams.clone(), workers: self.workers.clone() }
+        Resume { failure: self.failure, last_outcome: None, through: self.revision, next_block: self.blocks, streams: self.streams.clone(), workers: self.workers.clone() }
     }
 }
 

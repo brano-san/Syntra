@@ -136,6 +136,43 @@ fn quota(arg: &str) -> [u32; 2] {
     std::array::from_fn(|_| parts.next().and_then(|v| v.trim_end_matches('%').parse::<u32>().ok()).unwrap_or_default().min(100))
 }
 
+fn shared_usage(change: Option<[u32; 2]>) -> io::Result<Option<[u32; 2]>> {
+    let path = std::env::current_exe()?.with_file_name(".syntra-lab-claude-usage");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    if let Some([session, week]) = change {
+        let next = path.with_file_name(format!(".syntra-lab-claude-usage-{}", std::process::id()));
+        std::fs::write(&next, format!("{session} {week}"))?;
+        std::fs::rename(next, path)?;
+        return Ok(change);
+    }
+    let known = std::fs::read_to_string(path)?;
+    Ok((!known.is_empty()).then(|| quota(&known)))
+}
+
+fn remember(relative: &str, row: Value) -> io::Result<()> {
+    let home = match std::fs::read_to_string(std::env::current_exe()?.with_file_name(".syntra-lab-history")) {
+        Ok(home) => home,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let file = std::path::Path::new(&home).join(relative);
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(file)?.write_all(format!("{row}\n").as_bytes())
+}
+
+fn remember_later(relative: String, row: Value) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Err(error) = remember(&relative, row) {
+            eprintln!("history: {error}");
+        }
+    });
+}
+
 fn resumed(provider: &str) -> io::Result<&'static str> {
     use std::io::Write;
     let path = std::env::current_exe()?.with_file_name(format!(".syntra-lab-{provider}-resumed"));

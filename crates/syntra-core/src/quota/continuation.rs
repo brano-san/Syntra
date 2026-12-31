@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub const MAX_INTERRUPTED: usize = 1024;
+pub const CONTINUE_INSTRUCTION: &str = "Continue the interrupted task from the last confirmed step in this conversation. Preserve completed work. Do not repeat actions. If the outcome of an operation is uncertain, stop and ask for review.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +52,13 @@ impl LimitPhase {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMark {
+    pub relative: String,
+    pub size: u64,
+    pub tail: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interruption {
     pub session: SessionId,
     pub generation: NativeId,
@@ -69,6 +77,10 @@ pub struct Interruption {
     pub executable: Option<String>,
     pub interrupted_ms: i64,
     pub blocks: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<SessionMark>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
 }
 
 impl Interruption {

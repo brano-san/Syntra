@@ -38,7 +38,7 @@ Syntra X.Y.Z adds … .
 
 ## Проверки
 
-Работайте из чистого дерева. Нужны Rust stable с rustfmt и Clippy, Git, GitHub CLI и системные зависимости из CI. Проверяйте версии в Cargo.lock через `cargo metadata --locked --no-deps --format-version 1`. На Windows (PowerShell) выполните
+Работайте из чистого дерева. Нужны rustup, Git, GitHub CLI и системные зависимости из CI. Версию Rust, rustfmt, Clippy и цель musl задаёт [rust-toolchain.toml](../rust-toolchain.toml), rustup устанавливает их при первом вызове cargo. Проверяйте версии в Cargo.lock через `cargo metadata --locked --no-deps --format-version 1`. На Windows (PowerShell) выполните
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '8'
@@ -47,7 +47,7 @@ rustup target add x86_64-unknown-linux-musl
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --locked -p syntra -p syntra-lab --bins
-cargo test --workspace --locked -- --test-threads=2
+cargo test --workspace --locked --no-fail-fast -- --test-threads=2
 ./scripts/package-windows.ps1
 ```
 
@@ -58,13 +58,17 @@ export CARGO_BUILD_JOBS=8
 rustup target add x86_64-unknown-linux-musl
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --locked -p syntra -p syntra-lab --bins
-xvfb-run -a cargo test --workspace --locked -- --test-threads=2
+xvfb-run -a cargo test --workspace --locked --no-fail-fast -- --test-threads=2
 cargo build --profile dist --locked -p syntra-host --bin syntra-hostd --target x86_64-unknown-linux-musl
 bash scripts/package-linux.sh
 bash scripts/package-deb.sh
 ```
 
-Архивы в `$CARGO_TARGET_DIR/packages` (обычно `target/packages`). Распакуйте каждый, проверьте на новом `SYNTRA_DATA` и на копии закрытого тестового профиля. Откройте настройки, смените модель, отправьте сообщение тестовому провайдеру, откройте агента, оставьте черновик, перезапустите и проверьте вкладки, историю и черновик. Отдельно проверьте WSL. Не упаковывайте профили и журналы.
+Архивы в `$CARGO_TARGET_DIR/packages` (обычно `target/packages`). Распакуйте каждый, проверьте на новом `SYNTRA_DATA` и на копии закрытого тестового профиля. Откройте настройки, смените модель, отправьте сообщение тестовому провайдеру, откройте агента, оставьте черновик, перезапустите и проверьте вкладки, историю и черновик. CI не запускает тесты с настоящим WSL, поэтому перед каждым выпуском выполните на Windows `wsl_mentions`, `wsl_matrix` и `wsl_lost` по [инструкции для WSL](wsl-tests.md). Ошибка в них останавливает выпуск. Не упаковывайте профили и журналы.
+
+### Обновление Rust
+
+Локальная сборка, master и тег используют одну версию. Чтобы её сменить, измените `channel` в rust-toolchain.toml, `toolchain` во всех установках Rust в [ci.yml](../.github/workflows/ci.yml), `rust-version` в Cargo.toml, `msrv` в clippy.toml и номер в обоих README. Закреплённая версия одновременно служит минимальной, поэтому отдельной проверки старого компилятора нет. Расхождение находит `cargo test -p syntra-lab --test repository`. Исправления новых предупреждений Clippy отправляйте вместе со сменой версии.
 
 ## Публикация
 
@@ -130,4 +134,4 @@ for archive in verified/syntra-* verified/syntra_*_amd64.deb verified/latest.jso
 done
 ```
 
-Оба запуска выполняют одинаковые проверки и собирают пакеты. Только `master` сохраняет кеши сборки. Только тег запускает `release` после успеха собственных заданий `windows`, `windows-package` и `linux`. Публикация не зависит от результата отдельного запуска `master`. Скрипт проверяет версию, репозиторий и прямую ссылку тега на коммит. Аннотированные и подписанные теги несовместимы с клиентами 0.1.1 и 0.1.2. Actions выпускает аттестацию происхождения для обоих архивов, пакета Debian и подписанного манифеста. Сертификат Authenticode не настроен. После побайтовой проверки загруженных из черновика файлов задание публикует его. Если черновик уже существует, остановитесь и проверьте его вручную. Не перезаписывайте файлы. Повторите запуск из скачанных архивов.
+Оба запуска выполняют одинаковые проверки и собирают пакеты. `windows` проверяет форматирование, Clippy и тесты. `windows-package` собирает ZIP для Windows и тесты не запускает. `linux` выполняет Clippy и тесты, затем собирает tar.gz и deb. `update-package` скачивает оба архива этого запуска и проводит их через распаковку и подготовку обновления на Windows и Linux. Только `master` сохраняет кеши сборки. Только тег запускает `release` после успеха всех четырёх собственных заданий. Публикация не зависит от результата отдельного запуска `master`. Скрипт проверяет версию, репозиторий и прямую ссылку тега на коммит. Аннотированные и подписанные теги несовместимы с клиентами 0.1.1 и 0.1.2. Actions выпускает аттестацию происхождения для обоих архивов, пакета Debian и подписанного манифеста. Сертификат Authenticode не настроен. После побайтовой проверки загруженных из черновика файлов задание публикует его. Если черновик уже существует, остановитесь и проверьте его вручную. Не перезаписывайте файлы. Повторите запуск из скачанных архивов.

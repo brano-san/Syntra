@@ -14,9 +14,13 @@ pub enum Utility {
     Logout(crate::event::ProviderKind),
     Daemon(String),
     Cloud { environment: String, prompt: String },
+    WorktreeBranch(String),
 }
 
 impl Utility {
+    pub fn creates_copy(&self) -> bool {
+        matches!(self, Self::Worktree(_) | Self::WorktreeBranch(_))
+    }
     pub fn account_bound(&self) -> bool {
         matches!(self, Self::Cloud { .. } | Self::Logout(_)) || matches!(self,Self::Daemon(name) if name!="version")
     }
@@ -65,6 +69,55 @@ pub enum CodexOperation {
     Remote,
     Sandbox,
     Review,
+}
+
+pub fn credential_marker(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let prefixed = ["bearer ", "bearer\t", "sk-", "ghp_", "github_pat_", "-----begin private key", "-----begin rsa private key", "-----begin openssh private key"];
+    let starts_word = |before: &str| !before.ends_with(|c: char| c.is_ascii_alphanumeric()) || ["\\n", "\\r", "\\t"].iter().any(|escape| before.ends_with(escape));
+    if prefixed.iter().any(|&prefix| text.match_indices(prefix).any(|(i, _)| starts_word(&text[..i]))) {
+        return true;
+    }
+    let fields = ["authorization", "cookie", "password", "access_token", "refresh_token", "client_secret", "api_key", "api-key", "apikey", "accesstoken", "refreshtoken", "clientsecret", "token"];
+    fields.iter().any(|&field| {
+        text.match_indices(field).any(|(at, name)| {
+            let rest = &text[at + name.len()..];
+            if field == "token" {
+                let before = &text[..at];
+                if let Some(prefix) = before.strip_suffix("--") {
+                    if !prefix.is_empty() && !prefix.ends_with([' ', '\t', '\n', '"', '\'']) && !prefix.ends_with("\\n") && !prefix.ends_with("\\t") {
+                        return false;
+                    }
+                    let argument = rest.strip_prefix("\",\"").filter(|_| prefix.ends_with("[\"") || prefix.ends_with(",\""));
+                    let value = rest.strip_prefix('=').or_else(|| rest.strip_prefix(char::is_whitespace)).or_else(|| rest.strip_prefix("\\t")).or(argument);
+                    let value = value.map(|v| v.trim_matches([' ', '\t', '\\', '"', '\'', '}', ']', ','])).unwrap_or_default();
+                    return !value.is_empty() && !value.starts_with(['$', '<', '-']);
+                }
+                if before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-')) && !before.ends_with("\\n") && !before.ends_with("\\t") {
+                    return false;
+                }
+                let Some(value) = rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']).strip_prefix([':', '=']) else { return false };
+                let literal = value.trim_start().trim_start_matches('\\');
+                let Some(quote @ ('"' | '\'')) = literal.chars().next() else { return false };
+                let Some((key, _)) = literal[1..].split_once(quote) else { return false };
+                let key = key.trim_end_matches('\\');
+                return key.len() >= 16 && !key.contains(char::is_whitespace) && key.bytes().any(|b| b.is_ascii_alphabetic()) && key.bytes().any(|b| b.is_ascii_digit());
+            }
+            let rest = rest.strip_prefix('s').unwrap_or(rest);
+            let tail = rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']);
+            tail.starts_with([':', '=', '>'])
+                || text[..at].ends_with('-') && (rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with(['"', '\'']) || tail.starts_with(','))
+                || text[..at].ends_with('"') && rest.starts_with('"')
+                || rest.starts_with(" is ")
+        })
+    })
+}
+
+pub fn review_target(args: &str) -> bool {
+    let args = args.trim();
+    args.is_empty()
+        || args.strip_prefix("--base ").is_some_and(|branch| !branch.trim().is_empty() && branch.len() <= 255 && !branch.trim().starts_with('-') && !branch.trim().contains(|c: char| c.is_whitespace() || c.is_control()) && !credential_marker(branch))
+        || args.strip_prefix("--commit ").is_some_and(|sha| (7..=64).contains(&sha.len()) && sha.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
 pub fn claude_slash_name(text: &str) -> Option<&str> {

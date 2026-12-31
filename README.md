@@ -9,7 +9,7 @@
 <p align="center">
   <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-workflow-555?style=flat-square&logo=github" alt="CI workflow"></a>
   <a href="https://github.com/brano-san/syntra/releases/latest"><img src="https://img.shields.io/github/v/release/brano-san/syntra?style=flat-square" alt="Latest release"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-stable-orange?style=flat-square&logo=rust" alt="Rust stable"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.98.1-orange?style=flat-square&logo=rust" alt="Rust 1.98.1"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-blue?style=flat-square" alt="Windows and Linux">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT license"></a>
 </p>
@@ -40,7 +40,7 @@ Open **Settings → Providers** to review availability and defaults. **Add provi
 * Click the project's added and deleted line counts to see Git changes across the working tree. These include edits made outside Syntra. Expand an activity summary to inspect individual commands, files and results.
 * Select a child agent to read its conversation. Return with **Main conversation**. Press `F8` to cycle through pending requests.
 * Enter `@` to find project files or `/` to search [chat commands](docs/providers/slash-commands.md). Use `/fork` to branch a chat, `/bg` for a Claude background branch or `/cloud` for a separate Codex task. Codex also supports `/prompts:` and `/worktree`.
-* Queue a message while the agent works. After a stop, failure or restart, queued work waits for your decision. In Codex, `Ctrl+Enter` sends a clarification during a turn.
+* Queue a message while the agent works. After a stop, failure or restart, queued work waits for your decision. In Claude Code and Codex, `Ctrl+Enter` sends a clarification during a turn.
 * Use `/btw` to ask a side question. Codex uses the current context. Claude receives an excerpt in a separate process. Side questions, prompt suggestions and Fast mode can consume additional quota. Disable suggestions under **Settings → Chat**. Press `Tab` to accept a suggestion or `Esc` to dismiss it.
 * Full access allows commands and file edits without further prompts. Enabling it requires confirmation. In an active Claude Code chat, **Grant full access** can also approve the displayed request once after Claude confirms the mode change. In Codex the change starts with the next turn. Decide the pending request separately.
 * By default, closing the window leaves active chats running on Windows and Linux. Open Syntra again to return to the same sessions. To stop everything, choose **Settings → General → Stop all and quit** and confirm. To stop on close, turn off **Continue running chats after closing Syntra**. [Background work](docs/background-work.md) ends at sign-out or shutdown.
@@ -66,7 +66,7 @@ Open **Settings → Providers** to review availability and defaults. **Add provi
 
 ## Build from source
 
-Install [Rust](https://rustup.rs/) 1.98 or later. Syntra uses the [Flit](https://github.com/brano-san/Flit) renderer with Direct3D 11 and DirectWrite on Windows, and OpenGL ES on Wayland or X11.
+Install [rustup](https://rustup.rs/). The first build downloads the Rust version pinned in [rust-toolchain.toml](rust-toolchain.toml), currently 1.98.1. Syntra uses the [Flit](https://github.com/brano-san/Flit) renderer with Direct3D 11 and DirectWrite on Windows, and OpenGL ES on Wayland or X11.
 
 On Windows 10 or 11 x64, install Visual Studio C++ Build Tools and the Windows SDK. The first command installs the build target for the embedded WSL helper.
 
@@ -87,7 +87,7 @@ The database lives at `%LOCALAPPDATA%\Syntra\syntra.db` on Windows or `~/.local/
 
 ## Contributing
 
-Report bugs in [GitHub Issues](https://github.com/brano-san/syntra/issues) with reproduction steps, OS and provider versions. Remove private data first. Read the [project guide](docs/PROJECT.md) and [contributor instructions](AGENTS.md). See the [status](docs/STATUS.md), [known issues](docs/KNOWN_ISSUES.md), [benchmarks](docs/PERFORMANCE.md), [release notes](docs/releases/0.5.0.md), [updates](docs/architecture/updates.md) and [installation guide](docs/architecture/installers.md).
+Report bugs in [GitHub Issues](https://github.com/brano-san/syntra/issues) with reproduction steps, OS and provider versions. Remove private data first. Read the [project guide](docs/PROJECT.md) and [contributor instructions](AGENTS.md). See the [status](docs/STATUS.md), [known issues](docs/KNOWN_ISSUES.md), [benchmarks](docs/PERFORMANCE.md), [release notes](docs/releases/0.6.0.md), [updates](docs/architecture/updates.md) and [installation guide](docs/architecture/installers.md).
 
 ## License
 

@@ -25,12 +25,12 @@ claude	2.1.347	cli	bug	bug	/bug [description]	Accounts and diagnostics / bug	syn
 claude	2.1.347	cli	cd	cd	/cd [path]	Switch to registered folder before first turn	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
 claude	2.1.347	cli	changelog	changelog	/changelog	Accounts and diagnostics / changelog	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	checkpoint	rewind	/checkpoint	Session control / checkpoint	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
-claude	2.1.347	cli	checkup	doctor	/checkup	Diagnostics settings	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
+claude	2.1.347	cli	checkup	doctor	/checkup	Execution environments	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	chrome	chrome	/chrome	Integrations / chrome	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	claude-api	claude-api	/claude-api	Development / claude-api	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	claude-approvals	claude-approvals	/claude-approvals	Access and extensions / claude-approvals	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	claude-in-chrome	claude-in-chrome	/claude-in-chrome	Integrations / claude-in-chrome	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
-claude	2.1.347	cli	clear	clear	/clear [name]	New tab retaining previous chat	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
+claude	2.1.347	cli	clear	clear	/clear [name]	Clear local history in this tab and start a fresh context	syntra-ui	saved chat with empty queue	interrupt active turn if allowed	modal	registry	not-run
 claude	2.1.347	cli	code-review	code-review	/code-review	Development / code-review	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	color	color	/color	Model and controls / color	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	compact	compact	/compact [instructions]	Compact context	AgentCommand::Compact	advertised / ready	deny	explicit command	compose_slash + adapter	not-run
@@ -50,7 +50,7 @@ claude	2.1.347	cli	design-login	design-login	/design-login	Optional catalog / de
 claude	2.1.347	cli	design-sync	design-sync	/design-sync	Optional catalog / design-sync	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	desktop	desktop	/desktop	Integrations / desktop	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	diff	diff	/diff	Workspace changes	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	doctor	doctor	/doctor	Diagnostics settings	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
+claude	2.1.347	cli	doctor	doctor	/doctor	Execution environments	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	effort	effort	/effort	Effort slider	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	eval-builder	eval-builder	/eval-builder	Development / eval-builder	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	exit	exit	/exit	Session control / exit	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
@@ -107,7 +107,7 @@ claude	2.1.347	cli	reload-skills	reload-skills	/reload-skills	Access and extensi
 claude	2.1.347	cli	remote-control	remote-control	/remote-control	Integrations / remote-control	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 claude	2.1.347	cli	remote-env	remote-env	/remote-env	Integrations / remote-env	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	rename	rename	/rename [name]	Rename dialog	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	reset	clear	/reset	New tab retaining previous chat	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
+claude	2.1.347	cli	reset	clear	/reset	Open a new tab and keep the previous chat (Claude alias handled separately)	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	restart	restart	/restart	Session control / restart	syntra-command	connected source	action dependent	confirm consequential actions	registry	not-run
 claude	2.1.347	cli	resume	resume	/resume [session]	History search	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	review	code-review	/review	Development / review	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
@@ -169,7 +169,7 @@ codex	0.177.4	tui	btw	btw	/btw [question]	Side question	thread/sample	ready root
 codex	0.177.4	tui	cd	cd	/cd [path]	Switch to registered folder before first turn	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
 codex	0.177.4	desktop	chat	chat	/chat [query]	Conversations / chat	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 codex	0.177.4	tui	clean	stop	/clean	Confirm stopping running terminals	terminals	ready / stoppable terminals	local	modal	native + registry	not-run
-codex	0.177.4	tui	clear	clear	/clear	New tab retaining previous chat	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
+codex	0.177.4	tui	clear	clear	/clear	Clear local history in this tab and start a fresh context	syntra-ui	saved chat with empty queue	interrupt active turn if allowed	modal	registry	not-run
 codex	0.177.4	desktop	cloud	cloud	/cloud [prompt]	Conversations / cloud	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 codex	0.177.4	desktop	cloud-environment	cloud-environment	/cloud-environment [ID|default]	Conversations / cloud-environment	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 codex	0.177.4	desktop+tui	compact	compact	/compact	Compact context	AgentCommand::Compact	ready thread	deny	explicit command	compose_slash + adapter	not-run
@@ -227,7 +227,7 @@ codex	0.177.4	tui	recap	recap	/recap	Last visible exchange	syntra-ui	applicable 
 codex	0.177.4	tui	remote	rc	/remote	Remote status	codex-rpc	remoteControl/status/read / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
 codex	0.177.4	desktop+tui	rename	rename	/rename [name]	Rename dialog	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	tui	resume	resume	/resume	History search	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	desktop+tui	review	review	/review [--base branch|--commit SHA|instructions]	Inline review or separate read-only thread for uncommitted changes	codex-rpc	review/start / ready, thread/start / 0.177.4+	review and changes deny	review and goal mutation modal	codex_commands + codex_review	not-run
+codex	0.177.4	desktop+tui	review	review	/review [--base branch|--commit SHA|instructions]	Inline review or separate read-only thread for uncommitted changes, a branch or a commit	codex-rpc	review/start / ready, thread/start / 0.177.4+	review and changes deny	review and goal mutation modal	codex_commands + codex_review	not-run
 codex	0.177.4	tui	rollout	rollout	/rollout	Runtime / rollout	private	no verified executor	deny	no external action	registry	not-run
 codex	0.177.4	tui	setup-default-sandbox	setup-default-sandbox	/setup-default-sandbox	Windows sandbox status only	codex-rpc	windowsSandbox/readiness / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
 codex	0.177.4	desktop+tui	side	side	/side [question]	Side question	thread/sample	ready root / latest completed or confirmed active turn	confirm snapshot	question / active turn opt-in	codex_side + runtime	not-run

@@ -174,6 +174,235 @@ fn login_completing_before_the_catalogue_keeps_the_probe_alive() {
     assert!(matches!(last_status(&log,ProviderKind::Codex,&Target::Local),ProviderSetup::Ready{models,..} if models.len()==1 && models[0].id=="late"));
 }
 
+#[test]
+fn a_replaced_probe_never_overwrites_the_result_for_the_new_executable() {
+    use syntra_host::proto::{HostError, HostErrorKind};
+    #[derive(Clone, Copy, Debug)]
+    enum Late {
+        Failed,
+        Exited,
+        Answered,
+        Expired,
+    }
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        for late in [Late::Failed, Late::Exited, Late::Answered, Late::Expired] {
+            let (mut e, log) = engine();
+            e.connect(Target::Local);
+            ready(&mut e);
+            let recheck = || Effect::RecheckProvider { target: Target::Local, provider };
+            let probe = |e: &Engine| *e.processes.iter().find(|(_, p)| p.scope.provider == provider && p.catalog_owner).unwrap().0;
+            let answer = |e: &mut Engine, connection, executable: &str| {
+                e.host_event(HostEvent::Spawned { connection, executable: executable.into() });
+                let mut out = Outbox::default();
+                out.account.push(AgentEvent::ModelsListed { models: Vec::new() });
+                out.account.push(AgentEvent::Quota(QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Reported, buckets: Vec::new(), coverage: QuotaCoverage::Full { asked_ms: 0 }, blocked: None }));
+                e.route(connection, out);
+            };
+            e.effect(recheck());
+            let old = probe(&e);
+            advance(&mut e, 1000);
+            e.effect(recheck());
+            let new = probe(&e);
+            assert_ne!(old, new);
+            answer(&mut e, new, "new");
+            let current = last_status(&log, provider, &Target::Local);
+            assert!(matches!(&current, ProviderSetup::Ready { executable, .. } if executable == "new"), "{provider:?} {current:?}");
+            let shown = log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::Setup { .. })).count();
+            match late {
+                Late::Failed => e.host_event(HostEvent::SpawnFailed { connection: old, error: HostError { kind: HostErrorKind::NotFound, message: "old".into() } }),
+                Late::Exited => {
+                    e.host_event(HostEvent::Spawned { connection: old, executable: "old".into() });
+                    exit(&mut e, old);
+                }
+                Late::Answered => answer(&mut e, old, "old"),
+                Late::Expired => advance(&mut e, 60_000),
+            }
+            assert!(!e.processes.contains_key(&old), "{provider:?} {late:?}");
+            assert_eq!(last_status(&log, provider, &Target::Local), current, "{provider:?} {late:?}");
+            assert_eq!(log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::Setup { .. })).count(), shown, "{provider:?} {late:?}");
+        }
+    }
+}
+
+#[test]
+fn a_recheck_reads_usage_from_the_new_process_even_when_another_read_is_running() {
+    #[derive(Clone, Copy, Debug)]
+    enum Release {
+        Free,
+        Answered,
+        TimedOut,
+        Exited,
+    }
+    let usage = |log: &Log, connection: ConnectionId| -> Vec<Value> { log.lines().iter().filter(|(id, _)| *id == connection).map(|(_, bytes)| serde_json::from_slice::<Value>(bytes).unwrap()).filter(|v| v["request"]["subtype"] == "get_usage").collect() };
+    let answer = |e: &mut Engine, connection, request: &Value| reply(e, connection, json!({"type":"control_response","response":{"request_id":request["request_id"],"subtype":"success","response":{"rate_limits_available":true}}}));
+    for release in [Release::Free, Release::Answered, Release::TimedOut, Release::Exited] {
+        let (mut e, log) = engine();
+        e.ports.adapters = Box::new(crate::boot::Adapters);
+        e.settings.codex = false;
+        let initialize = |e: &mut Engine, connection| {
+            e.written(connection, None);
+            let init = json!({"account":{"apiProvider":"firstParty","tokenSource":"oauth"},"capabilities":["get_usage_detached_v1"]});
+            reply(e, connection, json!({"type":"control_response","response":{"request_id":"init","subtype":"success","response":init}}));
+            e.written(connection, None);
+        };
+        let old = start(&mut e, &log, A, ProviderKind::Claude);
+        initialize(&mut e, old);
+        let running = usage(&log, old);
+        assert_eq!(running.len(), 1);
+        if matches!(release, Release::Free) {
+            answer(&mut e, old, &running[0]);
+        }
+        e.effect(Effect::RecheckProvider { target: Target::Local, provider: ProviderKind::Claude });
+        let new = *e.processes.iter().find(|(_, p)| p.catalog_owner && p.probe_until.is_some()).unwrap().0;
+        assert_ne!(old, new);
+        e.host_event(HostEvent::Spawned { connection: new, executable: "new".into() });
+        initialize(&mut e, new);
+        match release {
+            Release::Free => {}
+            Release::Answered => {
+                assert!(usage(&log, new).is_empty());
+                answer(&mut e, old, &running[0]);
+            }
+            Release::TimedOut => advance(&mut e, 15_000),
+            Release::Exited => exit(&mut e, old),
+        }
+        e.written(new, None);
+        let asked = usage(&log, new);
+        assert_eq!(asked.len(), 1, "{release:?}");
+        advance(&mut e, 10_000);
+        assert!(e.processes.contains_key(&new), "{release:?}");
+        answer(&mut e, new, &asked[0]);
+        let status = last_status(&log, ProviderKind::Claude, &Target::Local);
+        assert!(matches!(&status, ProviderSetup::Ready { executable, .. } if executable == "new"), "{release:?} {status:?}");
+        assert!(!e.processes.contains_key(&new), "{release:?}");
+        advance(&mut e, 60_000);
+        assert_eq!(usage(&log, new).len(), 1, "{release:?}");
+    }
+}
+
+#[test]
+fn a_probe_gets_the_full_time_for_its_own_usage_read_within_an_overall_bound() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Busy,
+        BusyUntilTimeout,
+        SlowStart,
+        Silent,
+    }
+    let usage = |log: &Log, connection: ConnectionId| -> Vec<Value> { log.lines().iter().filter(|(id, _)| *id == connection).map(|(_, bytes)| serde_json::from_slice::<Value>(bytes).unwrap()).filter(|v| v["request"]["subtype"] == "get_usage").collect() };
+    let answer = |e: &mut Engine, connection, request: &Value| {
+        reply(e, connection, json!({"type":"control_response","response":{"request_id":request["request_id"],"subtype":"success","response":{"rate_limits_available":true}}}));
+        e.written(connection, None);
+    };
+    for case in [Case::Busy, Case::BusyUntilTimeout, Case::SlowStart, Case::Silent] {
+        let (mut e, log) = engine();
+        e.ports.adapters = Box::new(crate::boot::Adapters);
+        e.settings.codex = false;
+        let initialize = |e: &mut Engine, connection| {
+            e.written(connection, None);
+            let init = json!({"account":{"apiProvider":"firstParty","tokenSource":"oauth"},"capabilities":["get_usage_detached_v1"]});
+            reply(e, connection, json!({"type":"control_response","response":{"request_id":"init","subtype":"success","response":init}}));
+            e.written(connection, None);
+        };
+        let old = start(&mut e, &log, A, ProviderKind::Claude);
+        initialize(&mut e, old);
+        answer(&mut e, old, &usage(&log, old)[0]);
+        e.effect(Effect::RecheckProvider { target: Target::Local, provider: ProviderKind::Claude });
+        let new = *e.processes.iter().find(|(_, p)| p.catalog_owner && p.probe_until.is_some()).unwrap().0;
+        e.host_event(HostEvent::Spawned { connection: new, executable: "new".into() });
+        let mut elapsed = 0;
+        let mut at = |e: &mut Engine, second: u64| {
+            while elapsed < second {
+                advance(e, 1000);
+                elapsed += 1;
+            }
+        };
+        let sent = match case {
+            Case::SlowStart => {
+                at(&mut e, 19);
+                initialize(&mut e, new);
+                19
+            }
+            _ => {
+                at(&mut e, 8);
+                e.read_usage(e.sessions[&A].scope(), true);
+                e.written(old, None);
+                assert_eq!(usage(&log, old).len(), 2);
+                at(&mut e, 10);
+                initialize(&mut e, new);
+                assert!(usage(&log, new).is_empty());
+                if case == Case::Busy {
+                    at(&mut e, 21);
+                    answer(&mut e, old, &usage(&log, old)[1]);
+                    21
+                } else {
+                    at(&mut e, 23);
+                    23
+                }
+            }
+        };
+        e.written(new, None);
+        assert_eq!(usage(&log, new).len(), 1, "{case:?}");
+        at(&mut e, sent + 14);
+        assert!(e.processes.contains_key(&new), "{case:?}");
+        if case == Case::Silent {
+            at(&mut e, sent + 15);
+            assert!(!e.processes.contains_key(&new));
+            let ProviderSetup::Failed { reason } = last_status(&log, ProviderKind::Claude, &Target::Local) else { panic!() };
+            assert!(reason.contains("38"), "{reason}");
+        } else {
+            answer(&mut e, new, &usage(&log, new)[0]);
+            let status = last_status(&log, ProviderKind::Claude, &Target::Local);
+            assert!(matches!(&status, ProviderSetup::Ready { executable, .. } if executable == "new"), "{case:?} {status:?}");
+        }
+        assert_eq!(usage(&log, new).len(), 1, "{case:?}");
+    }
+}
+
+#[test]
+fn a_manual_refresh_does_not_cancel_the_read_of_a_new_process() {
+    let usage = |log: &Log, connection: ConnectionId| -> Vec<Value> { log.lines().iter().filter(|(id, _)| *id == connection).map(|(_, bytes)| serde_json::from_slice::<Value>(bytes).unwrap()).filter(|v| v["request"]["subtype"] == "get_usage").collect() };
+    for answered in [true, false] {
+        let (mut e, log) = engine();
+        e.ports.adapters = Box::new(crate::boot::Adapters);
+        e.settings.codex = false;
+        e.connect(Target::Local);
+        ready(&mut e);
+        e.effect(Effect::RecheckProvider { target: Target::Local, provider: ProviderKind::Claude });
+        let new = *e.processes.iter().find(|(_, p)| p.catalog_owner && p.probe_until.is_some()).unwrap().0;
+        e.host_event(HostEvent::Spawned { connection: new, executable: "new".into() });
+        advance(&mut e, 1000);
+        let scope = QuotaScope { provider: ProviderKind::Claude, target: Target::Local, login: None };
+        e.check_usage(scope.clone(), e.quota.profile(&scope), 77);
+        let checked = |log: &Log| log.ui.lock().unwrap().iter().find_map(|u| if let Update::QuotaChecked { request: 77, success } = u { Some(*success) } else { None });
+        for _ in 1..10 {
+            advance(&mut e, 1000);
+        }
+        e.written(new, None);
+        let init = json!({"account":{"apiProvider":"firstParty","tokenSource":"oauth"},"capabilities":["get_usage_detached_v1"]});
+        reply(&mut e, new, json!({"type":"control_response","response":{"request_id":"init","subtype":"success","response":init}}));
+        e.written(new, None);
+        let asked = usage(&log, new);
+        assert_eq!(asked.len(), 1);
+        for _ in 10..20 {
+            advance(&mut e, 1000);
+        }
+        assert_eq!(checked(&log), None);
+        if answered {
+            reply(&mut e, new, json!({"type":"control_response","response":{"request_id":asked[0]["request_id"],"subtype":"success","response":{"rate_limits_available":true}}}));
+            let status = last_status(&log, ProviderKind::Claude, &Target::Local);
+            assert!(matches!(&status, ProviderSetup::Ready { executable, .. } if executable == "new"), "{status:?}");
+        } else {
+            for _ in 20..25 {
+                advance(&mut e, 1000);
+            }
+            assert!(matches!(last_status(&log, ProviderKind::Claude, &Target::Local), ProviderSetup::Failed { .. }));
+        }
+        assert_eq!(checked(&log), Some(answered));
+        assert!(!e.processes.contains_key(&new) && e.checks.is_empty());
+    }
+}
+
 use syntra_ui::effect::{AuthResult, AuthMethod};
 
 fn auth_engine(target: Target, provider: ProviderKind) -> (Engine, Arc<Log>, QuotaScope) {

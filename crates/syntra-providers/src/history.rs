@@ -10,7 +10,10 @@ use syntra_core::{
     target::TargetPath,
 };
 
+mod activity;
+pub use activity::{Activity, Entry, EntryKind, Turn};
 mod agents;
+mod chain;
 mod redaction;
 use redaction::visible;
 #[cfg(test)]
@@ -124,6 +127,9 @@ impl Format {
             warnings: 0,
             bytes: 0,
             mixed: false,
+            metadata_seen: false,
+            explicit_title: false,
+            chain: Default::default(),
             wire: Default::default(),
         }
     }
@@ -146,7 +152,7 @@ fn uuid(s: &str) -> bool {
     s.len() == 36 && s.bytes().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() })
 }
 
-fn timestamp(s: &str) -> Option<i64> {
+pub(crate) fn timestamp(s: &str) -> Option<i64> {
     let n = |start, end| s.get(start..end)?.parse::<i64>().ok();
     let (year, month, day, h, m, sec) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
@@ -192,9 +198,27 @@ fn short(s: &str, n: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(n).collect()
 }
 
-fn injected_context(text: &str) -> bool {
-    text.starts_with("# AGENTS.md instructions for ") && text.contains("<INSTRUCTIONS>") && text.ends_with("</INSTRUCTIONS>")
-        || ["environment_context", "permissions instructions", "skills_instructions", "turn_aborted", "collaboration_mode", "subagent_notification"].iter().any(|tag| text.starts_with(&format!("<{tag}>")) && text.ends_with(&format!("</{tag}>")))
+fn injected_context(mut text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    while !text.is_empty() {
+        let tag = if text.starts_with("# AGENTS.md instructions for ") {
+            let Some((_, rest)) = text.split_once("<INSTRUCTIONS>") else { return false };
+            text = rest;
+            "INSTRUCTIONS"
+        } else {
+            let Some((tag, rest)) = text.strip_prefix('<').and_then(|s| s.split_once('>')) else { return false };
+            if !matches!(tag, "environment_context" | "permissions instructions" | "skills_instructions" | "turn_aborted" | "collaboration_mode" | "subagent_notification") {
+                return false;
+            }
+            text = rest;
+            tag
+        };
+        let Some((_, rest)) = text.split_once(&format!("</{tag}>")) else { return false };
+        text = rest.trim_start();
+    }
+    true
 }
 
 fn exit_code(v: &Value) -> Option<i32> {
@@ -239,6 +263,9 @@ pub struct Parser {
     warnings: u32,
     bytes: usize,
     mixed: bool,
+    metadata_seen: bool,
+    explicit_title: bool,
+    chain: chain::Chain,
 }
 
 impl Parser {
@@ -279,16 +306,23 @@ impl Parser {
         }
         let codex = self.format == Format::Codex;
         let v = if codex { &raw["payload"] } else { &raw };
+        if !codex {
+            if v["isSidechain"] == true || field(v, "teamName").is_some() {
+                return Ok(());
+            }
+            self.chain.track(v, kind, self.records.len(), self.preview.count.unwrap_or_default(), &mut self.warnings)?;
+        }
         if !codex || kind == "session_meta" {
             let source = &mut self.preview.source;
             if codex {
+                if self.metadata_seen {
+                    return Ok(());
+                }
+                self.metadata_seen = true;
                 let spawn = &v["source"]["subagent"]["thread_spawn"];
                 let lineage = &mut self.preview.lineage;
                 let parent = field(spawn, "parent_thread_id").or_else(|| field(&v["source"]["subagent"], "parent_thread_id")).filter(|id| uuid(id));
                 if let Some(id) = parent {
-                    if lineage.parent.as_ref().is_some_and(|prev| prev.as_str() != id) {
-                        self.mixed = true;
-                    }
                     lineage.parent = Some(id.into());
                 }
                 if let Some(id) = field(v, "forked_from_id").or_else(|| field(v, "forked_from")).filter(|id| uuid(id)) {
@@ -296,7 +330,7 @@ impl Parser {
                 }
             }
             let id = field(v, if codex { "id" } else { "sessionId" });
-            if codex && id.is_some_and(|id| !uuid(id)) {
+            if codex && id.is_none_or(|id| !uuid(id)) {
                 self.mixed = true;
             }
             if let Some(id) = id.filter(|s| uuid(s)) {
@@ -307,21 +341,28 @@ impl Parser {
                 }
             }
             if source.directory.is_empty() {
-                if let Some(path) = field(v, "cwd").filter(|p| visible(p) == *p) {
+                if let Some(path) = field(v, "cwd").filter(|p| visible(p, &mut self.warnings) == *p) {
                     source.directory = short(path, 1024);
                 }
             }
             if source.agent.is_none() {
-                source.agent =
-                    field(v, "agent_name").or_else(|| field(v, "agentName")).or_else(|| field(&v["source"]["subagent"]["thread_spawn"], "agent_nickname")).or_else(|| field(v, "agent_role")).or_else(|| field(v, "agentId")).and_then(|s| redaction::title(&visible(s)));
+                source.agent = field(v, "agent_name")
+                    .or_else(|| field(v, "agentName"))
+                    .or_else(|| field(&v["source"]["subagent"]["thread_spawn"], "agent_nickname"))
+                    .or_else(|| field(v, "agent_role"))
+                    .or_else(|| field(v, "agentId"))
+                    .and_then(|s| redaction::title(&visible(s, &mut self.warnings)));
             }
         }
         if self.preview.at_ms == 0 && at != 0 {
             self.preview.at_ms = at;
             self.preview.date = field(&raw, "timestamp").or_else(|| field(v, "timestamp")).and_then(|date| date.get(..10)).map(str::to_owned);
         }
-        if let Some(title) = field(v, "customTitle").or_else(|| field(v, "thread_name")).or_else(|| (!codex).then(|| field(v, "summary")).flatten()).and_then(|s| redaction::title(&visible(s))) {
+        if let Some(title) =
+            field(v, "customTitle").or_else(|| field(v, "thread_name")).or_else(|| (!codex && v["isCompactSummary"] != true && v["subtype"] != "compact_boundary").then(|| field(v, "summary")).flatten()).and_then(|s| redaction::title(&visible(s, &mut self.warnings)))
+        {
             self.preview.title = title;
+            self.explicit_title = true;
         }
         let msg = if codex { v } else { &v["message"] };
         if let Some(model) = field(msg, "model").filter(|s| !s.starts_with('<') && s.len() < 128 && !crate::credential(s)) {
@@ -411,7 +452,13 @@ impl Parser {
         if codex && !event && role == "user" && injected_context(text.trim()) && !has_image && attachments.is_empty() {
             return Ok(());
         }
-        let mut text = visible(&text);
+        let mut text = visible(&text, &mut self.warnings);
+        if event && role == "user" && !self.explicit_title {
+            if let Some(title) = redaction::title(&text) {
+                self.preview.title = title;
+                self.explicit_title = true;
+            }
+        }
         if missing {
             text.push_str(syntra_core::phrase!("[Attachment unavailable]", "[Вложение недоступно]"));
         }
@@ -497,7 +544,7 @@ impl Parser {
             return Ok(());
         }
         let record = if result {
-            let output = field(v, "output").or_else(|| field(v, "content")).map(visible);
+            let output = field(v, "output").or_else(|| field(v, "content")).map(|s| visible(s, &mut self.warnings));
             self.bytes += output.as_ref().map_or(0, String::len);
             let exit_code = exit_code(v);
             let failed = exit_code.is_some_and(|code| code != 0) || v["is_error"] == true || v["success"] == false || !v["error"].is_null() || data["interrupted"] == true;
@@ -541,7 +588,7 @@ impl Parser {
                 "Agent" | "Task" | "spawn_agent" => OperationKind::SpawnAgent,
                 _ => OperationKind::Tool,
             };
-            let input = field(v, "arguments").map(visible).or_else(|| v.get("input").map(|obj| visible(&obj.to_string())));
+            let input = field(v, "arguments").map(|s| redaction::arguments(s, &mut self.warnings)).or_else(|| v.get("input").map(|obj| redaction::input(obj.clone(), &mut self.warnings)));
             self.bytes += input.as_ref().map_or(0, String::len);
             Record::Tool { key, operation: Operation { invocation: None, kind, title, input: input.map(Into::into), cwd: None, paths: vec![], background: false } }
         };
@@ -566,6 +613,11 @@ impl Parser {
         !self.preview.title.is_empty()
     }
 
+    pub fn preview_directory(&self) -> Option<&str> {
+        let directory = &self.preview.source.directory;
+        (!directory.is_empty() && (!self.preview.provider.is_acp() || self.preview.count != Some(0))).then_some(directory)
+    }
+
     pub fn content_bytes(&self) -> usize {
         self.bytes
     }
@@ -576,6 +628,10 @@ impl Parser {
     }
 
     pub fn finish_preview(mut self, complete: bool) -> Result<Preview, Issue> {
+        if !complete && self.format == Format::Claude && self.preview.source.session.as_str().is_empty() {
+            let file = self.preview.file.path.rsplit(['/', '\\']).next().and_then(|s| s.strip_suffix(".jsonl")).filter(|id| uuid(id)).ok_or(Issue::Invalid)?;
+            self.preview.source.session = file.into();
+        }
         self.validate()?;
         if !complete {
             self.preview.count = None;
@@ -594,6 +650,9 @@ impl Parser {
         }
         if self.preview.provider.is_acp() {
             self.finish_agent()?;
+        }
+        if self.format == Format::Claude {
+            self.select_chain();
         }
         self.preview.damaged = self.warnings > 0;
         self.preview.last_activity_ms = self.preview.last_activity_ms.max(self.preview.at_ms);

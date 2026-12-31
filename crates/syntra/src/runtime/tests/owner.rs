@@ -75,7 +75,7 @@ fn invalidated_account_stops_queue_and_ignores_late_completion() {
     let (mut e, log, conn) = connected(None, false);
     event(&mut e, A, AgentEvent::TurnStarted { turn: "old".into(), origin: TurnOrigin::Unknown });
     let item = Arc::new(QueueItem { answers: None, message: "next".into(), draft: Draft { text: "waiting".into(), revision: 1, ..Default::default() } });
-    e.enqueue(A, item.clone(), Some((conn, "old".into())));
+    e.enqueue(A, item.clone(), Some((conn, "old".into())), &Default::default());
     ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(_), .. }))));
     input(&mut e, conn, json!({"method":"account/updated","params":{"authMode":"chatgpt"}}));
     input(&mut e, conn, json!({"method":"turn/completed","params":{"threadId":"original","turn":{"id":"old","status":"completed"}}}));

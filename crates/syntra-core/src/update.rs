@@ -5,6 +5,7 @@ pub enum Request {
     Install,
     Cancel,
     Restart,
+    Settle,
     WhenSafe,
     CancelPlan,
     StopAndUpdate,
@@ -31,6 +32,8 @@ pub enum Failure {
     Busy,
     Restart,
     Save,
+    Processes,
+    Output,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,10 +63,25 @@ pub enum Phase {
     Failed(Failure),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Obstacle {
+    Permissions(String),
+    SpecialBits(String),
+    Owner(String),
+    Replaced(String),
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Status {
     pub checked: Option<u64>,
     pub phase: Phase,
     pub release: Option<Release>,
     pub managed: bool,
+    pub obstacle: Option<Obstacle>,
+}
+
+impl Status {
+    pub fn save_failed(&self) -> bool {
+        self.phase == Phase::Failed(Failure::Save) && self.release.is_some()
+    }
 }

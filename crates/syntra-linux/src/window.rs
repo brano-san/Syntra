@@ -1,12 +1,14 @@
 use crate::{
+    activation::Activation,
     atspi,
-    clipboard::Clipboard,
+    clipboard::{Clipboard, Handoff},
     gl::{Renderer, ATLAS},
     input, LinuxError, LinuxText,
 };
 use syntra_gfx::input::{CursorIcon, Event, MouseButton, Mods, DropPhase, HitArea, Preedit};
 use syntra_gfx::shell::{Application, FrameInfo, Placement, Waker, WindowCx, WindowOptions};
-use syntra_gfx::text::Gfx;
+use syntra_gfx::paragraph::TextLayout;
+use syntra_gfx::text::{FontStyle, Gfx};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle, HasDisplayHandle, RawDisplayHandle, DisplayHandle};
 use std::ffi::{c_void, c_ulong, c_uint, c_int, c_char, CString};
 use std::path::Path;
@@ -14,7 +16,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::data_transfer::TypeHint;
 use winit::dpi::{LogicalSize, PhysicalSize, PhysicalPosition};
@@ -22,10 +24,13 @@ use winit::event::{WindowEvent, ElementState, Ime, MouseScrollDelta};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::icon::RgbaIcon;
 use winit::platform::wayland::{ActiveEventLoopExtWayland, WindowAttributesWayland};
-use winit::platform::x11::WindowAttributesX11;
+use winit::platform::x11::{EventLoopBuilderExtX11, WindowAttributesX11};
 use winit::window::{Window, WindowAttributes, WindowId, ImeEnableRequest, ImeRequest, ImeCapabilities, ImeRequestData, Theme, ResizeDirection};
 
 const APP_ID: &str = "syntra";
+const PROBE_STEP: Duration = Duration::from_millis(150);
+const PROBE_STEPS: u8 = 6;
+const PROBE_MISSES: u8 = 3;
 const BLUR_REGION: &std::ffi::CStr = c"_KDE_NET_WM_BLUR_BEHIND_REGION";
 
 library_api!(X11, "libX11.so.6", {
@@ -37,6 +42,7 @@ library_api!(X11, "libX11.so.6", {
     change = c"XChangeProperty": fn(*mut c_void, c_ulong, c_ulong, c_ulong, c_int, c_int, *const u8, c_int) -> c_int;
     delete = c"XDeleteProperty": fn(*mut c_void, c_ulong, c_ulong) -> c_int;
     flush = c"XFlush": fn(*mut c_void) -> c_int;
+    sync = c"XSync": fn(*mut c_void, c_int) -> c_int;
     geometry = c"XGetGeometry": fn(*mut c_void, c_ulong, *mut c_ulong, *mut c_int, *mut c_int, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> c_int;
 });
 
@@ -114,6 +120,13 @@ fn set_x11_blur(display: DisplayHandle<'_>, window: c_ulong, enabled: bool) {
     }
 }
 
+fn settled_x11_window(window: &dyn Window) -> Option<c_ulong> {
+    let (RawDisplayHandle::Xlib(display), RawWindowHandle::Xlib(handle)) = (window.display_handle().ok()?.as_raw(), window.window_handle().ok()?.as_raw()) else { return None };
+    // SAFETY: The borrowed window keeps the display open during the call.
+    unsafe { (X11::load()?.sync)(display.display?.as_ptr(), 0) };
+    Some(handle.window)
+}
+
 fn alpha_visual(window: &dyn Window) -> bool {
     let (Ok(display), Ok(handle)) = (window.display_handle(), window.window_handle()) else { return false };
     match (display.as_raw(), handle.as_raw()) {
@@ -138,7 +151,7 @@ fn window_icon() -> Result<RgbaIcon, LinuxError> {
     RgbaIcon::new(rgba, frame.width, frame.height).map_err(window_error)
 }
 
-struct Proxy(EventLoopProxy, AtomicBool);
+struct Proxy(EventLoopProxy, AtomicBool, AtomicBool);
 impl Waker for Proxy {
     fn wake(&self) {
         if !self.1.swap(true, Ordering::AcqRel) {
@@ -147,7 +160,15 @@ impl Waker for Proxy {
     }
 }
 
+struct Probe {
+    due: Instant,
+    left: u8,
+    missed: u8,
+}
+
 struct State {
+    activation: Option<Activation>,
+    wayland: bool,
     renderer: Option<Renderer>,
     alpha: bool,
     transparent: bool,
@@ -162,6 +183,11 @@ struct State {
     visible: bool,
     occluded: bool,
     minimized: bool,
+    shown: bool,
+    withdrawn: bool,
+    probe: Option<Probe>,
+    awaiting_frame: bool,
+    leaving: Option<Handoff>,
     focused: bool,
     attention: bool,
     capture: bool,
@@ -177,6 +203,7 @@ struct State {
     placement: Placement,
     minimum: (f32, f32),
     ime: Option<syntra_gfx::render::Rect>,
+    composition: input::Composition,
     recovering: bool,
     appearance: [Option<bool>; 3],
     meta: bool,
@@ -225,6 +252,8 @@ impl State {
         let size = window.surface_size();
         let placement = opts.placement.unwrap_or(Placement { x: 0, y: 0, width: size.width, height: size.height, maximized: false, monitor: [0; 2], dpi: (window.scale_factor() * 96.).round() as u32 });
         Ok(Self {
+            activation: Activation::new(&*window),
+            wayland: el.is_wayland(),
             renderer: Some(renderer),
             transparent: alpha,
             effects,
@@ -239,6 +268,11 @@ impl State {
             visible: opts.visible,
             occluded: false,
             minimized: false,
+            shown: opts.visible,
+            withdrawn: false,
+            probe: None,
+            awaiting_frame: false,
+            leaving: None,
             focused,
             attention: false,
             capture: false,
@@ -254,6 +288,7 @@ impl State {
             placement,
             minimum: (opts.min_width, opts.min_height),
             ime: None,
+            composition: input::Composition::new(!el.is_wayland()),
             recovering: false,
             appearance: [None; 3],
             meta: false,
@@ -262,12 +297,45 @@ impl State {
 
     fn drawable(&self) -> bool {
         let size = self.window.surface_size();
-        !self.occluded && !self.minimized && size.width != 0 && size.height != 0
+        !self.withdrawn && !self.occluded && !self.minimized && size.width != 0 && size.height != 0
     }
 
-    fn redraw(&self) {
+    fn redraw(&mut self) {
         if self.drawable() {
             self.window.request_redraw();
+            if self.wayland && self.visible {
+                self.awaiting_frame = true;
+                self.probe.get_or_insert_with(|| Probe { due: Instant::now() + PROBE_STEP, left: 1, missed: 0 });
+            }
+        }
+    }
+    fn frame_arrived(&mut self) -> bool {
+        if let Some(probe) = &mut self.probe {
+            probe.missed = 0;
+        }
+        std::mem::take(&mut self.awaiting_frame) && self.wayland
+    }
+    fn watch_visibility(&mut self) {
+        if self.visible && !self.minimized {
+            self.probe = Some(Probe { due: Instant::now() + PROBE_STEP, left: PROBE_STEPS, missed: 0 });
+        }
+    }
+    fn check_visibility(&mut self) {
+        let Some(mut probe) = self.probe.take_if(|probe| probe.due <= Instant::now()) else { return };
+        let reported = self.window.is_minimized();
+        probe.missed = if reported.is_none() && self.awaiting_frame { probe.missed + 1 } else { 0 };
+        if reported == Some(true) || probe.missed >= PROBE_MISSES {
+            self.minimized = true;
+            return;
+        }
+        probe.left = probe.left.saturating_sub(1);
+        if self.minimized || probe.left == 0 && probe.missed == 0 {
+            return;
+        }
+        probe.due = Instant::now() + PROBE_STEP;
+        self.probe = Some(probe);
+        if self.wayland && !self.awaiting_frame {
+            self.redraw();
         }
     }
     fn frame_placement(&mut self) {
@@ -317,6 +385,9 @@ impl State {
         } else {
             ImeRequest::Disable
         };
+        if self.ime.is_none() || rect.is_none() {
+            self.composition.disabled();
+        }
         if self.window.request_ime_update(request).is_ok() {
             self.ime = rect;
         }
@@ -329,6 +400,14 @@ impl State {
         let size = self.window.surface_size();
         input::resize_edge(x, y, (size.width as f32, size.height as f32), 5. * self.window.scale_factor() as f32)
     }
+    fn reveal(&mut self) {
+        if !self.visible && !self.withdrawn {
+            self.visible = true;
+            self.minimized = false;
+            self.occluded = false;
+            self.window.set_visible(true);
+        }
+    }
     fn apply_cursor(&self) {
         let icon = self.edge.map_or_else(|| input::cursor(self.cursor), Into::into);
         self.window.set_cursor(icon.into());
@@ -340,17 +419,31 @@ struct Cx<'a> {
     el: &'a dyn ActiveEventLoop,
 }
 impl WindowCx for Cx<'_> {
+    fn text_layout(&mut self, text: &str, style: FontStyle, width: f32, line_height: f32, cut: Option<(f32, f32, f32)>) -> Option<TextLayout> {
+        Some(TextLayout::plain(&mut self.state.gfx, text, style, width, line_height, cut))
+    }
+
     fn double_click_time(&self) -> std::time::Duration {
         input::double_click_time()
     }
 
     fn activate(&mut self) {
-        self.state.visible = true;
+        self.state.reveal();
+        if self.el.is_wayland() {
+            self.attention();
+            return;
+        }
         self.state.minimized = false;
         self.state.occluded = false;
-        self.state.window.set_visible(true);
         self.state.window.set_minimized(false);
         self.state.window.focus_window();
+    }
+
+    fn activate_with(&mut self, token: &str) {
+        self.state.reveal();
+        if !self.state.activation.as_ref().is_some_and(|activation| activation.activate(token)) {
+            self.activate();
+        }
     }
 
     fn attention(&mut self) {
@@ -380,10 +473,16 @@ impl WindowCx for Cx<'_> {
     fn hide(&mut self) {
         self.state.window.set_visible(false);
         self.state.visible = false;
+        if self.state.wayland && !self.state.withdrawn {
+            self.state.withdrawn = crate::activation::withdraw(&*self.state.window);
+        }
+    }
+    fn can_reopen(&self) -> bool {
+        !self.state.wayland
     }
     fn minimize(&mut self) {
         self.state.window.set_minimized(true);
-        self.state.minimized = true;
+        self.state.watch_visibility();
     }
     fn toggle_maximize(&mut self) {
         let w = &self.state.window;
@@ -413,6 +512,10 @@ impl WindowCx for Cx<'_> {
     }
     fn request_clipboard(&mut self, token: u64) {
         self.state.requests.request(token, self.el, &self.state.clipboard);
+    }
+    fn cancel_composition(&mut self) {
+        self.state.composition.disabled();
+        self.state.update_ime(None);
     }
     fn paste_primary(&mut self, token: u64) -> bool {
         self.state.clipboard.primary(self.el, token)
@@ -444,19 +547,24 @@ impl WindowCx for Cx<'_> {
     }
 
     fn open_url(&mut self, url: &str) -> bool {
-        atspi::open_url(&self.state.parent, url)
+        atspi::open_url(&self.state.parent, url, Duration::ZERO, opener_failed)
     }
     fn open_path(&mut self, path: &Path) -> bool {
-        atspi::open_path(&self.state.parent, path)
+        atspi::open_path(&self.state.parent, path, Duration::ZERO, opener_failed)
     }
     fn reveal_path(&mut self, path: &Path) -> bool {
-        atspi::reveal(path)
+        atspi::reveal(path, Duration::ZERO, opener_failed)
     }
     fn announce(&mut self, text: &str, urgent: bool) {
         atspi::announce(text, urgent);
     }
     fn quit(&mut self) {
-        self.el.exit();
+        if self.state.leaving.is_none() {
+            self.state.leaving = settled_x11_window(&*self.state.window).and_then(|window| self.state.clipboard.hand_over(self.el, window));
+            if self.state.leaving.is_none() {
+                self.el.exit();
+            }
+        }
     }
 }
 
@@ -481,6 +589,12 @@ impl Cx<'_> {
             self.request_frame();
         }
     }
+    fn sync_visible(&mut self, app: &mut impl Application) {
+        let shown = self.state.visible && self.state.drawable();
+        if std::mem::replace(&mut self.state.shown, shown) != shown {
+            self.emit(app, Event::Visible(shown));
+        }
+    }
     fn lose_capture(&mut self, app: &mut impl Application) {
         self.state.button = None;
         self.state.pressed = 0;
@@ -495,6 +609,7 @@ impl Cx<'_> {
         }
         if state.visible && state.window.is_minimized() == Some(true) {
             state.minimized = true;
+            self.sync_visible(app);
             return Ok(());
         }
         let w = &*state.window;
@@ -620,11 +735,20 @@ impl Cx<'_> {
 
     fn event(&mut self, app: &mut impl Application, event: WindowEvent) -> Result<(), LinuxError> {
         let mods = self.state.mods;
+        let returned = match event {
+            WindowEvent::RedrawRequested => self.state.frame_arrived(),
+            WindowEvent::KeyboardInput { is_synthetic: false, .. } | WindowEvent::PointerMoved { .. } | WindowEvent::PointerButton { .. } => true,
+            _ => false,
+        };
+        if returned && std::mem::take(&mut self.state.minimized) {
+            self.sync_visible(app);
+        }
         match event {
             WindowEvent::RedrawRequested => self.frame(app)?,
             WindowEvent::SurfaceResized(size) => {
                 self.state.minimized = size.width == 0 || size.height == 0;
                 self.state.frame_placement();
+                self.sync_visible(app);
                 self.emit(app, Event::Resized { width: size.width, height: size.height });
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => self.emit(app, Event::ScaleChanged(scale_factor as f32)),
@@ -638,7 +762,8 @@ impl Cx<'_> {
                 } else {
                     self.state.minimized = false;
                 }
-                self.emit(app, Event::Visible(self.state.visible && self.state.drawable()));
+                self.sync_visible(app);
+                self.request_frame();
             }
             WindowEvent::Focused(focus) => {
                 if self.state.alpha {
@@ -650,12 +775,13 @@ impl Cx<'_> {
                 self.state.clicks.reset();
                 if focus {
                     self.state.minimized = false;
+                    self.sync_visible(app);
                     if std::mem::take(&mut self.state.attention) {
                         self.state.window.request_user_attention(None);
                     }
                 } else {
                     self.lose_capture(app);
-                    self.state.clipboard.cancel();
+                    self.state.watch_visibility();
                     self.emit(app, Event::Preedit(Preedit::default()));
                 }
                 self.emit(app, Event::Focus(focus));
@@ -679,12 +805,25 @@ impl Cx<'_> {
             }
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
                 let cursor = cursor.map(|(i, _)| i).filter(|&i| text.is_char_boundary(i));
+                if self.state.composition.preedit(text.is_empty(), Instant::now()) {
+                    self.emit(app, Event::CompositionStart);
+                }
                 self.emit(app, Event::Preedit(Preedit { text, cursor }));
             }
-            WindowEvent::Ime(Ime::Disabled) => self.emit(app, Event::Preedit(Preedit::default())),
-            WindowEvent::Ime(Ime::Commit(text)) => {
+            WindowEvent::Ime(Ime::Enabled) if self.state.ime.is_some() => self.state.composition.enabled(Instant::now()),
+            WindowEvent::Ime(Ime::Disabled) => {
+                self.state.composition.disabled();
                 self.emit(app, Event::Preedit(Preedit::default()));
-                self.emit(app, Event::Text(text));
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                let origin = self.state.composition.commit(Instant::now());
+                if origin == input::Origin::New {
+                    self.emit(app, Event::CompositionStart);
+                }
+                self.emit(app, Event::Preedit(Preedit::default()));
+                if origin != input::Origin::Unknown {
+                    self.emit(app, Event::Commit(text));
+                }
             }
             WindowEvent::PointerMoved { position, primary: true, .. } | WindowEvent::PointerEntered { position, .. } => {
                 let (x, y) = (position.x as f32, position.y as f32);
@@ -766,6 +905,9 @@ struct Runner<A> {
     sender: crossbeam_channel::Sender<Event>,
     waker: Arc<Proxy>,
 }
+fn opener_failed() {
+    syntra_gfx::diagnostics::warn("desktop.open_failed");
+}
 fn window_error(e: impl std::fmt::Display) -> LinuxError {
     LinuxError::Window(e.to_string())
 }
@@ -791,7 +933,7 @@ impl<A: Application> ApplicationHandler for Runner<A> {
                     }
                 }
                 self.state = Some(state);
-                if !self.events.is_empty() || self.waker.1.load(Ordering::Acquire) {
+                if !self.events.is_empty() || self.waker.1.load(Ordering::Acquire) || self.waker.2.load(Ordering::Acquire) {
                     self.proxy_wake_up(el);
                 }
             }
@@ -805,7 +947,13 @@ impl<A: Application> ApplicationHandler for Runner<A> {
         let Some(state) = &mut self.state else {
             return;
         };
+        if state.leaving.is_some() {
+            return;
+        }
         let mut cx = Cx { state, el };
+        for event in cx.state.requests.answers() {
+            cx.emit(&mut self.app, event);
+        }
         for event in self.events.try_iter().take(128) {
             if matches!(event, Event::Wake) {
                 cx.request_frame();
@@ -813,12 +961,15 @@ impl<A: Application> ApplicationHandler for Runner<A> {
                 cx.emit(&mut self.app, event);
             }
         }
+        if self.waker.2.swap(false, Ordering::AcqRel) {
+            cx.emit(&mut self.app, Event::SessionEnding);
+        }
         if self.waker.1.swap(false, Ordering::AcqRel) {
             cx.emit(&mut self.app, Event::Wake);
         }
     }
     fn window_event(&mut self, el: &dyn ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if let Some(state) = self.state.as_mut().filter(|s| s.window.id() == id) {
+        if let Some(state) = self.state.as_mut().filter(|s| s.window.id() == id && s.leaving.is_none()) {
             let mut cx = Cx { state, el };
             if let Err(e) = cx.event(&mut self.app, event) {
                 self.error = Some(e);
@@ -830,27 +981,64 @@ impl<A: Application> ApplicationHandler for Runner<A> {
         let Some(state) = &mut self.state else {
             return;
         };
+        if let Some(handoff) = &state.leaving {
+            match handoff.wait() {
+                Some(until) => el.set_control_flow(ControlFlow::WaitUntil(until)),
+                None => el.exit(),
+            }
+            return;
+        }
+        if let Some(activation) = &mut state.activation {
+            activation.dispatch();
+        }
+        state.check_visibility();
+        Cx { state: &mut *state, el }.sync_visible(&mut self.app);
         let now = Instant::now();
         if state.requests.deadline().is_some_and(|t| t <= now) {
             state.requests.finish();
+        }
+        for event in state.clipboard.expired(now) {
+            Cx { state, el }.emit(&mut self.app, event);
         }
         if state.drawable() && state.next.is_some_and(|t| t <= now) {
             state.next = None;
             Cx { state, el }.emit(&mut self.app, Event::Timer);
             state.redraw();
         }
-        let deadline = state.requests.deadline();
-        let next = state.next.filter(|_| state.drawable()).into_iter().chain(deadline).min();
+        let waits = [state.requests.deadline(), state.clipboard.deadline(), state.probe.as_ref().map(|probe| probe.due)];
+        let next = state.next.filter(|_| state.drawable()).into_iter().chain(waits.into_iter().flatten()).min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
+fn event_loop() -> Result<EventLoop, LinuxError> {
+    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    let replaceable = (set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET")) && set("DISPLAY");
+    let mut builder = EventLoop::builder();
+    builder.build().or_else(|error| {
+        if !replaceable {
+            return Err(window_error(error));
+        }
+        eprintln!("Syntra: Wayland is unavailable, using X11: {error}");
+        syntra_gfx::diagnostics::warn("window.wayland_unavailable");
+        builder.with_x11().build().map_err(window_error)
+    })
+}
+
 pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<(), LinuxError> {
-    let mut event_loop = EventLoop::new().map_err(window_error)?;
-    let waker = Arc::new(Proxy(event_loop.create_proxy(), AtomicBool::new(false)));
+    let mut event_loop = event_loop()?;
+    let waker = Arc::new(Proxy(event_loop.create_proxy(), AtomicBool::new(false), AtomicBool::new(false)));
     let (send, events) = crossbeam_channel::bounded(128);
     let sender = send.clone();
     let proxy = waker.clone();
+    let ending = waker.clone();
+    let watched = crate::signals::on_terminate(move || {
+        ending.2.store(true, Ordering::Release);
+        ending.0.wake_up();
+    });
+    if let Err(error) = watched {
+        eprintln!("Syntra: cannot watch for the end of the session: {error}");
+    }
     let _desktop = atspi::start(move |event| {
         if send.try_send(event).is_ok() {
             proxy.0.wake_up();

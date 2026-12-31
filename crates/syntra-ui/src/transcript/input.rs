@@ -10,6 +10,18 @@ pub(super) enum Drag {
 }
 
 impl Interactions {
+    pub(super) fn release(&mut self) {
+        self.keyboard = None;
+        self.assisted = None;
+        self.questions.blur();
+    }
+    fn answer_field(&self) -> Option<&Hit> {
+        let (block, q) = self.questions.editing()?;
+        self.hits.iter().find(|h| h.action == Action::Edit(block, q))
+    }
+    fn answer_hidden(&self) -> bool {
+        self.questions.editing().is_some() && !self.answer_field().is_some_and(|h| h.rect.w > 0. && h.rect.h > 0.)
+    }
     pub fn bytes(&self) -> usize {
         self.hits.capacity() * size_of::<Hit>()
             + self.texts.capacity() * size_of::<TextHit>()
@@ -19,6 +31,16 @@ impl Interactions {
             + self.nodes.iter().map(|n| n.name.capacity()).sum::<usize>()
             + self.arrows.capacity() * size_of::<(u64, Instant, crate::app::Tween)>()
             + self.pan.capacity() * size_of::<(Region, (f32, f32))>()
+            + self.outputs.capacity() * size_of::<((BlockId, Leaf), OutputPosition)>()
+            + self.pages.capacity() * size_of::<((BlockId, Leaf), OpenPage)>()
+            + self
+                .pages
+                .values()
+                .map(|page| match &page.source {
+                    PageSource::Error(error) => error.capacity(),
+                    _ => 0,
+                })
+                .sum::<usize>()
             + self.code_options.capacity() * size_of::<(Region, code::OptionKind)>()
             + self.folded_files.capacity() * size_of::<(BlockId, Leaf)>()
     }
@@ -112,7 +134,7 @@ impl Interactions {
             Body::Approval { request, .. } => word(&pick(&copy::approval_text(&request.subject), ru), 0),
             Body::Work(group) => {
                 let Leaf::Operation { index, field, part } = hit.leaf else { return None };
-                if let Some(page) = self.pages.get(&(hit.block, hit.leaf)).and_then(|&from| ctx.page(hit.block, hit.leaf, block.revision, from)) {
+                if let Some(page) = self.pages.get(&(hit.block, hit.leaf)).and_then(|page| page.resolve(ctx, block, hit.leaf)) {
                     return word(&page.text, page.from);
                 }
                 let record = group.operations.get(index as usize)?;
@@ -129,17 +151,115 @@ impl Interactions {
     }
 }
 
+fn answers(action: &Action, block: BlockId, doc: &Document) -> bool {
+    match *action {
+        Action::Reply(id, _, i) => id == block && doc.block(id).is_some_and(|b| matches!(&b.body, Body::Approval { request, .. } if request.options.get(i).is_some_and(|o| o.kind == ApprovalChoice::Answer))),
+        _ => false,
+    }
+}
+
 impl TranscriptView {
     pub(crate) fn question_editor(&self) -> Option<(u64, Option<Rect>)> {
         self.interact.hits.iter().find(|h| self.editing_node(h.id)).map(|h| (h.id, self.interact.questions.caret))
     }
 
-    pub(crate) fn editing_node(&self, id: u64) -> bool {
-        self.interact.hits.iter().any(|h| h.id == id && matches!(h.action, Action::Edit(block, q) if self.interact.questions.is_editing(block, q)))
+    pub(crate) fn accepts_answer(&self, answer: (BlockId, usize), status: &SessionStatus) -> bool {
+        self.state.stream.is_none() && self.interact.questions.pending(answer, status).is_some()
     }
 
-    pub(crate) fn edit_at(&self, x: f32, y: f32) -> Option<u64> {
-        self.interact.hit(x, y).filter(|h| matches!(h.action, Action::Edit(..))).map(|h| h.id)
+    pub(crate) fn answer_editor(&mut self, answer: (BlockId, usize)) -> Option<&mut crate::editor::Editor> {
+        self.interact.questions.editor(answer)
+    }
+
+    pub(crate) fn answer_secret(&self, answer: (BlockId, usize), status: &SessionStatus) -> bool {
+        self.interact.questions.hides(answer, status)
+    }
+
+    fn plain_answer(&self, id: u64, status: &SessionStatus) -> Option<(BlockId, usize)> {
+        let Action::Edit(block, q) = self.interact.hits.iter().find(|h| h.id == id)?.action else { return None };
+        Some((block, q)).filter(|answer| self.state.stream.is_none() && !self.interact.questions.hides(*answer, status))
+    }
+
+    pub(crate) fn selectable_answer(&self, id: u64, start: usize, end: usize, status: &SessionStatus) -> bool {
+        self.plain_answer(id, status).and_then(|answer| self.interact.questions.length(answer)).is_some_and(|length| start <= end && end <= length)
+    }
+
+    fn answer_id(&self, (block, q): (BlockId, usize)) -> u64 {
+        Action::Edit(block, q).key(cache::hash((self.id, block)), 0)
+    }
+
+    pub(crate) fn editing_node(&self, id: u64) -> bool {
+        self.edited_node() == Some(id)
+    }
+
+    pub(crate) fn answer_node(&self, id: u64) -> bool {
+        self.interact.questions.last_edited().is_some_and(|at| self.answer_id(at) == id) || self.interact.hits.iter().any(|h| h.id == id && matches!(h.action, Action::Edit(..)))
+    }
+
+    pub(crate) fn resume_answer(&mut self) {
+        if let Some((block, q)) = self.interact.questions.last_edited() {
+            self.focus_feed();
+            self.interact.questions.focus_edit(block, q);
+            self.interact.keyboard = Some(Action::Edit(block, q));
+        }
+    }
+
+    fn bring_into_view(&mut self, bounds: Rect, area: Rect) -> bool {
+        let (above, below) = (bounds.y - area.y, bounds.bottom() - area.bottom());
+        let shift = if above < 0. && below > 0. {
+            0.
+        } else if above < 0. {
+            above
+        } else {
+            below.clamp(0., above)
+        };
+        if shift != 0. {
+            let delta = shift as f64 / self.metrics[1] as f64;
+            self.seek(self.scroll.top + delta, false, Input::new("accessibility", "reveal", delta));
+        }
+        shift != 0.
+    }
+
+    fn return_to_answer(&mut self, area: Rect) {
+        if self.interact.answer_hidden() {
+            self.interact.returning = 4;
+            self.approach_answer(area);
+        }
+    }
+
+    pub(super) fn approach_answer(&mut self, area: Rect) -> bool {
+        let Some((block, _)) = self.interact.questions.editing().filter(|_| self.interact.returning > 0) else {
+            self.interact.returning = 0;
+            return false;
+        };
+        self.interact.returning -= 1;
+        let moved = if let Some(bounds) = self.interact.answer_field().map(|h| h.reach) {
+            self.bring_into_view(bounds, area)
+        } else {
+            self.reveal(block);
+            true
+        };
+        if !moved {
+            self.interact.returning = 0;
+        }
+        moved
+    }
+
+    pub(crate) fn edited_node(&self) -> Option<u64> {
+        self.interact.questions.editing().map(|at| self.answer_id(at))
+    }
+
+    pub(crate) fn show_answer(&mut self, area: Rect) {
+        self.idle = None;
+        self.return_to_answer(area);
+    }
+
+    pub(crate) fn answer(&mut self, answer: (BlockId, usize), text: &str, status: &SessionStatus) -> Option<bool> {
+        self.interact.questions.write(answer, text, status)
+    }
+
+    pub(crate) fn edit_at(&self, x: f32, y: f32) -> Option<(u64, (BlockId, usize))> {
+        self.interact.hit(x, y).and_then(|h| if let Action::Edit(block, q) = h.action { Some((h.id, (block, q))) } else { None })
     }
 
     pub(crate) fn begin_autoscroll(&mut self, x: f32, y: f32) -> bool {
@@ -184,6 +304,15 @@ impl TranscriptView {
 
     pub(crate) fn control_bounds(&self, key: u64) -> Option<Rect> {
         self.interact.hits.iter().find(|h| h.id == key).map(|h| h.rect)
+    }
+    pub(crate) fn focused_node(&self) -> Option<u64> {
+        if self.interact.questions.editing().is_some() {
+            return self.edited_node().filter(|_| !self.interact.answer_hidden());
+        }
+        let assisted = self.interact.assisted;
+        let Some(action) = &self.interact.keyboard else { return assisted.filter(|id| self.interact.nodes.iter().any(|n| n.id == *id)) };
+        let mut hits = self.interact.hits.iter().filter(|h| &h.action == action && h.rect.w > 0. && h.rect.h > 0.);
+        hits.clone().find(|h| Some(h.id) == assisted).or_else(|| hits.next()).map(|h| h.id)
     }
     pub(crate) fn scroll_thumbs(&self) -> impl Iterator<Item = Rect> + '_ {
         self.interact.bars.iter().map(|b| b.thumb)
@@ -294,7 +423,11 @@ impl TranscriptView {
         }
     }
 
-    fn activate(&mut self, a: Action, doc: &Document, ctx: &DocContext, out: &mut Vec<Effect>, r: &mut Response) {
+    fn activate(&mut self, a: Action, doc: &Document, ctx: &DocContext, out: &mut Vec<Effect>, r: &mut Response, unfinished: &[BlockId]) {
+        r.refused = unfinished.iter().copied().find(|&block| answers(&a, block, doc));
+        if r.refused.is_some() {
+            return;
+        }
         match a {
             Action::Navigate(command) => self.navigate(command, doc),
             Action::Expand(e) => {
@@ -324,8 +457,8 @@ impl TranscriptView {
                 self.pin_header(block);
             }
             Action::CopyTable(block, revision, range, tsv) => {
-                if let Some(content) = doc.block(block).filter(|b| b.revision == revision).and_then(|b| expanded::Source::Table(range).resolve(b, ctx, self)) {
-                    self.complete(CopyResult::Ready(if tsv { content.copy(true) } else { content.source.to_string() }), r, out);
+                if let Some(text) = doc.block(block).filter(|b| b.revision == revision).and_then(|b| self.table_text(b, range, tsv)).filter(|s| !s.is_empty()) {
+                    self.complete(CopyResult::Ready(text), r, out);
                 }
             }
             Action::Enlarge(block, revision, source) => {
@@ -350,15 +483,28 @@ impl TranscriptView {
             Action::More(block, index) => {
                 self.interact.more.insert((block, index));
             }
+            Action::RetryLoad(block) => {
+                let mut start = block.0;
+                let mut end = block.0;
+                while start > 0 && self.failed_blocks.contains(&(start - 1)) {
+                    start -= 1;
+                }
+                while end < u32::MAX && self.failed_blocks.contains(&(end + 1)) {
+                    end += 1;
+                }
+                self.failed_blocks.retain(|id| !(start..=end).contains(id));
+            }
             Action::Page(block, leaf, from) => {
                 cache::discard(self.id, block);
                 self.interact.pan.retain(|(b, l, _), _| (*b, *l) != (block, leaf));
+                self.interact.outputs.remove(&(block, leaf));
                 if from == u64::MAX {
                     self.interact.pages.remove(&(block, leaf));
                     return;
                 }
                 let Some(b) = doc.block(block) else { return };
-                self.interact.pages.insert((block, leaf), from);
+                let Some(page) = OpenPage::new(b, leaf, from) else { return };
+                self.interact.pages.insert((block, leaf), page);
                 if ctx.page(block, leaf, b.revision, from).is_none() && self.interact.loading.insert((block, leaf, from, b.revision)) {
                     out.push(Effect::LoadLeaf { session: self.session, stream: self.scope(), block, leaf, from, limit: 65536 })
                 }
@@ -379,7 +525,7 @@ impl TranscriptView {
             }
             Action::CopyMessage(id) => self.complete(messages::original(doc, id, self.interact.codex, self.russian), r, out),
             Action::Copy(from, to) => {
-                let copy = messages::source(doc, from, to).unwrap_or_else(|| self.copy_range(doc, from, to, None));
+                let copy = messages::source(self, doc, from, to).unwrap_or_else(|| self.copy_range(doc, from, to, None));
                 self.complete(copy, r, out)
             }
             Action::Link(link, cwd) => out.push(Effect::ResolveLink { request: next(), target: ctx.root.target.clone(), base: cwd.unwrap_or_else(|| ctx.root.path.to_string()), link }),
@@ -461,6 +607,10 @@ impl TranscriptView {
     }
 
     pub fn event(&mut self, event: &Event, area: Rect, doc: &mut Document, ctx: &DocContext, out: &mut Vec<Effect>) -> Response {
+        self.event_with_paste(event, area, doc, ctx, out, &[])
+    }
+
+    pub(crate) fn event_with_paste(&mut self, event: &Event, area: Rect, doc: &mut Document, ctx: &DocContext, out: &mut Vec<Effect>, unfinished: &[BlockId]) -> Response {
         self.idle = None;
         self.scroll.sequence = self.scroll.sequence.wrapping_add(1);
         let mut r = Response::default();
@@ -474,11 +624,15 @@ impl TranscriptView {
             return Response { handled: true, ..r };
         }
         if self.interact.questions.handle(event, doc, ctx.status) {
+            if self.interact.questions.editing().is_none() {
+                self.interact.release();
+            }
+            self.return_to_answer(area);
             return Response { handled: true, redraw: true, ..r };
         }
         if let Event::Key { key, mods, pressed: true, repeat } = *event {
             if !repeat && !mods.ctrl && !mods.shift {
-                let active = self.interact.questions.editing().or(match self.interact.keyboard {
+                let active = self.interact.questions.editing().map(|(block, _)| block).or(match self.interact.keyboard {
                     Some(Action::Choice(block, ..) | Action::Edit(block, ..) | Action::Reply(block, ..)) => Some(block),
                     _ => None,
                 });
@@ -495,8 +649,12 @@ impl TranscriptView {
                     }),
                     _ => None,
                 };
+                if key == Key::Char('a') && shortcut.is_some() && self.interact.answer_hidden() {
+                    self.return_to_answer(area);
+                    return Response { handled: true, redraw: true, ..r };
+                }
                 if let Some(action) = shortcut.filter(|a| self.interact.hits.iter().any(|h| &h.action == a && h.rect.h > 0.)) {
-                    self.activate(action, doc, ctx, out, &mut r);
+                    self.activate(action, doc, ctx, out, &mut r, unfinished);
                     return Response { handled: true, redraw: true, ..r };
                 }
             }
@@ -534,7 +692,19 @@ impl TranscriptView {
                         } else {
                             matches!(
                                 h.action,
-                                Action::Link(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::Agent(_) | Action::CopyMessage(_) | Action::Metrics(_) | Action::Copy(..) | Action::CopyPreview(..) | Action::Retry(_) | Action::EditPrompt(_) | Action::CopyPath(_)
+                                Action::Link(..)
+                                    | Action::CopyTable(..)
+                                    | Action::Enlarge(..)
+                                    | Action::Agent(_)
+                                    | Action::CopyMessage(_)
+                                    | Action::Metrics(_)
+                                    | Action::Copy(..)
+                                    | Action::CopyPreview(..)
+                                    | Action::Retry(_)
+                                    | Action::RetryLoad(_)
+                                    | Action::Page(..)
+                                    | Action::EditPrompt(_)
+                                    | Action::CopyPath(_)
                             ) || matches!(h.action, Action::Expand(e) if doc.block(e.block).is_some_and(|b| matches!(b.body, Body::User { .. })))
                         }
                 });
@@ -549,6 +719,7 @@ impl TranscriptView {
                         }
                         self.interact.keyboard = Some(hit.action.clone());
                     }
+                    self.interact.assisted = None;
                     self.interact.questions.blur();
                     if let Some(Action::Edit(id, q)) = self.interact.keyboard {
                         if let Some(block) = doc.block(id) {
@@ -559,21 +730,23 @@ impl TranscriptView {
                 }
             }
             if matches!(key, Key::Enter | Key::Space) && !repeat && !mods.ctrl {
-                let action = match self.interact.questions.editing() {
-                    Some(block) if key == Key::Enter => self.interact.hits.iter().find_map(|h| match h.action {
-                        Action::Reply(id, _, i) if id == block && doc.block(id).is_some_and(|b| matches!(&b.body,Body::Approval{request,..} if request.options.get(i).is_some_and(|o|o.kind==ApprovalChoice::Answer))) => Some(h.action.clone()),
-                        _ => None,
-                    }),
+                if key == Key::Enter && self.interact.answer_hidden() {
+                    self.return_to_answer(area);
+                    return Response { handled: true, redraw: true, ..r };
+                }
+                let action = match self.interact.questions.editing().map(|(block, _)| block) {
+                    Some(block) if key == Key::Enter => self.interact.hits.iter().find(|h| answers(&h.action, block, doc)).map(|h| h.action.clone()),
                     Some(_) => None,
                     None => self.interact.keyboard.clone().filter(|a| self.interact.hits.iter().any(|h| &h.action == a && h.rect.h > 0.)),
                 };
                 if let Some(action) = action {
-                    self.activate(action, doc, ctx, out, &mut r);
+                    self.activate(action, doc, ctx, out, &mut r, unfinished);
                     return Response { handled: true, redraw: true, ..r };
                 }
             }
             if key == Key::Escape {
-                self.interact.keyboard = None
+                self.interact.keyboard = None;
+                self.interact.assisted = None
             }
         }
         match *event {
@@ -595,21 +768,26 @@ impl TranscriptView {
                     },
                     _ => return r,
                 };
-                self.activate(action, doc, ctx, out, &mut r);
+                self.activate(action, doc, ctx, out, &mut r, unfinished);
             }
             Event::MouseDown { x, y, button: MouseButton::Left, clicks, mods } if area.contains(x, y) => {
+                r.refused = self.interact.hit(x, y).and_then(|h| unfinished.iter().copied().find(|&block| answers(&h.action, block, doc)));
+                if r.refused.is_some() {
+                    return r;
+                }
                 self.scroll.horizontal = None;
                 self.scroll.motion = 0.;
                 self.interact.hint = None;
                 self.interact.keyboard = None;
+                self.interact.assisted = None;
                 self.interact.questions.blur();
                 self.interact.drag = None;
                 self.interact.pressed = None;
                 let action = self.interact.hit(x, y).map(|h| h.action.clone());
                 if let Some(Action::Edit(id, q)) = action {
-                    self.activate(Action::Edit(id, q), doc, ctx, out, &mut r);
+                    self.activate(Action::Edit(id, q), doc, ctx, out, &mut r, unfinished);
                     self.interact.keyboard = Some(Action::Edit(id, q));
-                    self.interact.questions.pointer(x, y, mods.shift, clicks);
+                    self.interact.questions.pointer(x, y, mods.shift, clicks, ctx.status);
                     return Response { handled: true, capture: true, redraw: true, ..r };
                 }
                 if let Some(bar) = self.interact.bar(x, y).filter(|_| !matches!(action, Some(Action::Navigate(_)))) {
@@ -632,7 +810,7 @@ impl TranscriptView {
             }
             Event::MouseMove { x, y, .. } => {
                 if self.interact.questions.dragging {
-                    self.interact.questions.pointer(x, y, true, 1);
+                    self.interact.questions.pointer(x, y, true, 1, ctx.status);
                     return Response { handled: true, redraw: true, ..r };
                 }
                 r.cursor = self.interact.cursor(x, y);
@@ -663,7 +841,7 @@ impl TranscriptView {
                 }
                 if let Some((a, sx, sy)) = self.interact.pressed.take() {
                     if (x - sx).hypot(y - sy) <= 4. * self.metrics[1] && self.interact.hit(x, y).is_some_and(|hit| hit.action == a) {
-                        self.activate(a, doc, ctx, out, &mut r)
+                        self.activate(a, doc, ctx, out, &mut r, unfinished)
                     }
                 }
             }
@@ -677,8 +855,7 @@ impl TranscriptView {
             Event::Focus(false) | Event::CaptureLost | Event::Visible(false) => {
                 self.interact.drag = None;
                 self.interact.pressed = None;
-                self.interact.keyboard = None;
-                self.interact.questions.blur()
+                self.interact.release()
             }
             Event::MouseLeave => {
                 self.interact.hint = None;
@@ -709,21 +886,42 @@ impl TranscriptView {
             Event::A11ySetValue { id, ref value } => {
                 let Some(Action::Edit(block, q)) = self.interact.hits.iter().find(|h| h.id == id).map(|h| h.action.clone()) else { return r };
                 if let Some(b) = doc.block(block) {
+                    self.leave_prompts();
                     self.interact.questions.choose(b, q, None, ctx.status);
                     self.interact.questions.replace(block, q, value);
                 }
             }
+            Event::A11ySelect { id, start, end } => {
+                let Some((block, q)) = self.plain_answer(id, ctx.status) else { return r };
+                let Some(editor) = self.interact.questions.editor((block, q)).filter(|e| start <= end && end <= e.draft.text.len()) else { return r };
+                editor.select(start, false);
+                editor.select(end, true);
+                self.leave_prompts();
+                self.interact.questions.focus_edit(block, q);
+                self.interact.keyboard = Some(Action::Edit(block, q));
+            }
+            Event::A11yScrollText { id, at, top } => {
+                let Some(editor) = self.plain_answer(id, ctx.status).and_then(|answer| self.interact.questions.editor(answer)) else { return r };
+                editor.scroll_to(at, top);
+            }
             Event::A11yInvoke(id) => {
                 let Some(a) = self.interact.hits.iter().find(|h| h.id == id).map(|h| h.action.clone()) else { return r };
-                self.activate(a, doc, ctx, out, &mut r);
+                self.activate(a, doc, ctx, out, &mut r, unfinished);
             }
             Event::A11yReveal(id) | Event::A11yFocus(id) => {
                 let Some(node) = self.interact.nodes.iter().find(|n| n.id == id) else { return r };
+                let hit = self.interact.hits.iter().find(|h| h.id == id);
+                let bounds = hit.map_or(node.bounds, |h| h.reach);
                 if matches!(event, Event::A11yFocus(_)) {
-                    self.interact.keyboard = self.interact.hits.iter().find(|h| h.id == id).map(|h| h.action.clone());
+                    let action = hit.map(|h| h.action.clone());
+                    self.interact.release();
+                    if let Some(Action::Edit(block, q)) = action {
+                        self.interact.questions.focus_edit(block, q);
+                    }
+                    self.interact.keyboard = action;
+                    self.interact.assisted = Some(id);
                 }
-                let delta = (node.bounds.y - area.y) as f64 / self.metrics[1] as f64;
-                self.seek(self.scroll.top + delta, false, Input::new("accessibility", "reveal", delta));
+                self.bring_into_view(bounds, area);
             }
             _ => return r,
         }

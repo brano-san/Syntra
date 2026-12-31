@@ -11,6 +11,19 @@ fn settle(s: &mut Stage, ms: u64) {
     }
 }
 
+fn point_until(s: &mut Stage, button: &str, preview: &str) {
+    let end = Instant::now() + PATIENCE;
+    loop {
+        let target = s.in_pane(1, Role::Button, button);
+        s.move_to(center(target.bounds));
+        s.step(Duration::from_millis(15));
+        if has(&s.tree(), Role::Text, preview) {
+            return;
+        }
+        assert!(Instant::now() < end, "no preview {preview:?} over {button:?}\n{}", describe(&s.tree()));
+    }
+}
+
 #[test]
 fn active_steer_and_durable_queue_edit_are_independent() {
     let shop = Workshop::new();
@@ -52,13 +65,9 @@ fn active_steer_and_durable_queue_edit_are_independent() {
     }
     s.wait("Steer both Codex queued messages", |t| nodes(t, Role::Button).iter().filter(|n| n.name.starts_with("Send now")).count() == 2);
     settle(&mut s, 200);
-    let files = s.in_pane(1, Role::Button, "Attachments · 1");
-    s.move_to(center(files.bounds));
-    s.wait("attachment preview", |t| has(t, Role::Text, "main.rs"));
+    point_until(&mut s, "Attachments · 1", "main.rs");
     s.shot("queue-files");
-    let second = s.in_pane(1, Role::Button, "Edit queued message · 2");
-    s.move_to(center(second.bounds));
-    s.wait("preview", |t| has(t, Role::Text, "Second line"));
+    point_until(&mut s, "Edit queued message · 2", "Second line");
     s.shot("queue-preview");
     let send = nodes(&s.tree(), Role::Button).into_iter().filter(|n| n.name.starts_with("Send now")).max_by(|a, b| a.bounds.y.total_cmp(&b.bounds.y)).unwrap().bounds;
     s.hit(send);
@@ -68,7 +77,7 @@ fn active_steer_and_durable_queue_edit_are_independent() {
     settle(&mut s, 200);
     let remove = s.in_pane(1, Role::Button, "Remove from queue");
     s.hit(remove.bounds);
-    s.wait("undo available", |t| has(t, Role::Button, "Undo removal"));
+    s.wait("undo available", |t| nodes(t, Role::Button).iter().any(|n| n.name.contains("Undo removal") && n.enabled));
     s.click(Role::Button, "Undo removal");
     s.wait("restored", |t| has(t, Role::Button, "Edit queued message · 1 · text Save"));
     s.shot("queue-undo");

@@ -32,13 +32,26 @@ fn bytes(size: u64, ru: bool) -> String {
 }
 impl App {
     pub(in crate::app) fn import_focus(&self) -> Option<Action> {
-        self.importing.focus.clone()
+        let s = &self.importing;
+        let row = s.menu.filter(|_| s.field().is_none()).and_then(|menu| self.import_options(menu).into_iter().nth(s.cursor));
+        row.map_or_else(|| s.focus.clone(), |row| Some(A::Import(row.2)))
+    }
+    pub(in crate::app) fn focus_import(&mut self, action: Action) {
+        if let Some(menu) = self.importing.menu {
+            match self.import_options(menu).iter().position(|row| matches!(&action, A::Import(choice) if *choice == row.2)) {
+                Some(row) => self.importing.cursor = row,
+                None if action == A::Import(C::Close) => return,
+                None => self.importing.menu = None,
+            }
+        }
+        self.importing.focus_control(action);
     }
     fn destination_label(&self, d: D) -> String {
         let l = self.lang();
         match d {
             D::Automatic => if l.0 { "Автоматически по папке" } else { "Automatic by folder" }.into(),
             D::None => l.t(L::NoProject).to_owned(),
+            D::Ambiguous => if l.0 { "Выберите проект" } else { "Choose a project" }.into(),
             D::Folder(id, _) => self.projects.iter().find(|p| p.id == id && !p.archived).map_or_else(|| if l.0 { "Замените проект" } else { "Replace project" }.into(), |p| if p.name.is_empty() { self.project_label(p) } else { p.name.clone() }),
         }
     }
@@ -99,6 +112,13 @@ impl App {
                 }
                 out.sort_by(|a, b| a.0.cmp(&b.0));
             }
+            Menu::Discovered => {
+                for (i, group) in self.discovered.groups.iter().enumerate() {
+                    if self.discovery_project(group).is_some() {
+                        out.push(OptionRow(group.workspace.root.path.to_string(), format!("{} · {}", group.provider.label(), group.listing.rows.len()), C::Discovered(i)));
+                    }
+                }
+            }
             Menu::Results => {
                 for id in &s.added {
                     if let Some(c) = self.chats.get(id) {
@@ -151,12 +171,17 @@ impl App {
                 let n = s.order.len();
                 let at = s.order.iter().position(|a| Some(a) == s.focus.as_ref()).unwrap_or_default();
                 s.focus = Some(s.order[(at + if back { n - 1 } else { 1 }) % n].clone());
-                if let Some(A::Import(C::Expand(i) | C::Select(i) | C::Menu(Menu::Destination(Some(i))))) = s.focus {
+                if let Some(A::Import(C::Expand(i) | C::Select(_, i) | C::Menu(Menu::Destination(Some(i))))) = s.focus {
                     s.reveal = Some(i);
                 }
                 self.tabbed = true;
             }
             Key::Enter if field == Some(Field::Dialog(s.jump.id)) => {
+                let jump = s.jump.id;
+                if self.refuse_paste_commit(PasteTarget::Dialog(jump)) {
+                    return true;
+                }
+                let s = &mut self.importing;
                 if let Ok(n) = s.jump.text().parse::<usize>() {
                     s.position(n.saturating_sub(1));
                 }
@@ -296,7 +321,7 @@ impl App {
         let options = self.import_options(m);
         let search = matches!(m, Menu::Destination(_));
         let head = if search { 42. * k } else { 0. };
-        let step = if matches!(m, Menu::Destination(_) | Menu::Source) { 48. } else { 34. } * k * ui.text_scale.max(1.);
+        let step = if matches!(m, Menu::Destination(_) | Menu::Source | Menu::Discovered) { 48. } else { 34. } * k * ui.text_scale.max(1.);
         let above = a.y - view.y > view.bottom() - a.bottom();
         self.surface.disclosures.place(ui, above);
         let space = if above { a.y - view.y } else { view.bottom() - a.bottom() };
@@ -419,6 +444,11 @@ impl App {
         let mut y = panel.y + 4. * k;
         let head = say("Source", "Источник");
         ui.label(Rect::new(x + 12. * k, y, 82. * k, 28. * k), head, Style::Strong, p.text);
+        let found = self.discovery_label().filter(|_| self.other_discovered());
+        let found_width = found.as_ref().map_or(0., |label| (ui.measure(label, Style::Control) + 48. * k).min(w * 0.4));
+        if let Some(label) = &found {
+            self.import_dropdown(ui, Rect::new(panel.right() - found_width - 4. * k, y, found_width, 28. * k), Menu::Discovered, label, None);
+        }
         let info = if self.importing.provider.is_some_and(ProviderKind::is_acp) {
             say("Only local CLI messages are available, without tools or attachments.", "Только локальные реплики CLI, без инструментов и вложений.")
         } else {
@@ -432,7 +462,7 @@ impl App {
             n.show_help = true;
         }
         let start = icon.right() + 14. * k;
-        let summary_w = (ui.measure(&summary, Style::Caption) + 8. * k).min((r.right() - start - 8. * k).max(k));
+        let summary_w = (ui.measure(&summary, Style::Caption) + 8. * k).min((panel.right() - start - found_width - 12. * k).max(k));
         let bounds = Rect::new(start, y, summary_w, 28. * k);
         ui.label(bounds, &summary, Style::Caption, if offline { p.amber } else { p.secondary });
         let status = if warning { format!("{summary} · {unreadable}") } else { summary };
@@ -727,6 +757,7 @@ impl App {
         let px = r.right() - size - date - project;
         let tw = px - r.x - check - 8. * k;
         let bar = Rect { h: 30. * k, ..r };
+        let listed = self.importing.listed;
         let rows = self.importing.visible().to_vec();
         let all = rows.iter().all(|i| self.importing.selected.contains(i));
         self.import_check(ui, Rect { w: check, ..bar }, C::SelectPage, say("Select page", "Выбрать страницу"), all);
@@ -763,12 +794,12 @@ impl App {
             let expanded = s.expanded == Some(i);
             let d = s.destination(i);
             let issue = !s.valid(d, &self.projects);
-            let hint = if issue {
+            let hint = if d == D::Ambiguous {
+                Some(say("Several matches · choose project", "Несколько совпадений · выберите проект").to_string())
+            } else if issue {
                 Some(say("Choose another project", "Выберите другой проект").to_string())
             } else if let Some(msg) = s.errors.get(&i) {
                 Some(l.pick(msg).into_owned())
-            } else if s.ambiguous.contains(&i) && !s.manual.contains_key(&i) && s.batch == D::Automatic {
-                Some(say("Several matches · choose project", "Несколько совпадений · выберите проект").into())
             } else if s.existing.contains_key(&i) || s.results.contains_key(&i) {
                 Some(say("Already present", "Уже есть").into())
             } else if e.lineage.forked_from.is_some() {
@@ -790,7 +821,7 @@ impl App {
             if selected || ui.hovered(row) {
                 ui.gfx.dl.round_rect(row, if selected { p.accent.alpha(32) } else { p.hover }, 6. * k);
             }
-            self.import_check(ui, Rect { w: check, ..row }, C::Select(i), &e.title, selected);
+            self.import_check(ui, Rect { w: check, ..row }, C::Select(listed, i), &e.title, selected);
             let title = Rect::new(r.x + check, y, tw, height);
             let multi = narrow || hint.is_some();
             ui.label(Rect { h: if multi { height * 0.56 } else { height }, ..title }, &e.title, Style::Control, p.text);
@@ -821,7 +852,13 @@ impl App {
                 }
                 if details.recover {
                     let on = self.importing.recovery.contains(&i);
-                    self.import_button(ui, Rect::new(title.x, y, (282. * k).min(r.right() - title.x), 32. * k), C::Recover(i), if on { say("Cancel recovery", "Отменить восстановление") } else { say("Recover a separate copy", "Восстановить отдельную копию") }, true);
+                    self.import_button(
+                        ui,
+                        Rect::new(title.x, y, (282. * k).min(r.right() - title.x), 32. * k),
+                        C::Recover(listed, i),
+                        if on { say("Cancel recovery", "Отменить восстановление") } else { say("Recover a separate copy", "Восстановить отдельную копию") },
+                        true,
+                    );
                     y += 36. * k;
                 }
                 y += 6. * k;

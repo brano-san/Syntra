@@ -100,6 +100,10 @@ fn catalog(path: &Path, report: &mut Report) -> Vec<u32> {
     counts
 }
 
+fn place(node: &Node) -> String {
+    node.position.map_or_else(String::new, |p| format!("{} / {}", p.index + 1, p.size))
+}
+
 fn ready(tree: &Tree, title: &str, position: Option<&str>) -> bool {
     ready_with(tree, title, position, |t| !t.name.is_empty())
 }
@@ -109,7 +113,7 @@ fn ready_with(tree: &Tree, title: &str, position: Option<&str>, accepts: impl Fn
     tree.nodes.iter().any(|n| {
         n.parent == Some(list.id)
             && n.role == Role::ListItem
-            && position.is_none_or(|s| s == n.name)
+            && position.is_none_or(|s| s == place(n))
             && n.bounds.bottom() > list.bounds.y
             && n.bounds.y < list.bounds.bottom()
             && tree.nodes.iter().any(|t| t.parent == Some(n.id) && accepts(t) && t.bounds.bottom() > list.bounds.y && t.bounds.y < list.bounds.bottom())

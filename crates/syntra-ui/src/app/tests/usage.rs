@@ -123,7 +123,7 @@ fn usage_refresh_all_skips_disconnected_signed_out_missing_and_disabled() {
     a.settings.codex = false;
     a.usage_tick(Instant::now());
     assert!(a.checks.is_empty());
-    a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::Missing { searched: "cli".into() });
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::Missing { searched: "cli".into(), tools: None });
     a.refresh_group(None);
     assert!(calls(&mut a).is_empty());
     assert_eq!(a.usage_header().action, Action::Disabled);
@@ -140,7 +140,7 @@ fn usage_backs_off_only_the_failed_row_and_drops_indicators_on_account_change() 
     assert!(calls(&mut a).is_empty());
     a.update(Update::QuotaChecked { request: 91, success: false });
     a.update(Update::QuotaCooldown { scope: scope.clone(), until: end });
-    a.drain();
+    apply_all(&mut a);
     a.refresh_group(None);
     let requested = calls(&mut a);
     assert_eq!(requested.len(), 1);
@@ -153,7 +153,7 @@ fn usage_backs_off_only_the_failed_row_and_drops_indicators_on_account_change() 
     replacement.observe(scope.clone(), now_ms() + 1, QuotaObservation { account: Some("acct_private".into()), plan: None, availability: QuotaAvailability::Reported, buckets: vec![], coverage: QuotaCoverage::Patch, blocked: None });
     a.update(Update::Quota(replacement));
     a.update(Update::QuotaChecked { request: retried[0].2, success: true });
-    a.drain();
+    apply_all(&mut a);
     assert!(!a.checks.contains_key(&scope));
     assert!(!a.quotas().iter().any(|i| matches!(&i.decor, Decor::Usage(_, title) if title.contains("acct_private"))));
 }
@@ -183,6 +183,16 @@ fn usage_preferences_restore_interval_after_off_and_restart() {
 }
 
 #[test]
+fn memory_in_gigabytes_uses_the_selected_decimal_separator() {
+    let mut a = scene(1);
+    a.set_process_usage(Some(ProcessUsage { total: Resources { ram_mb: Some(10500), ..Default::default() }, ..Default::default() }));
+    for (language, expected) in [(Language::Russian, "10,5 ГБ"), (Language::English, "10.5 GB")] {
+        a.settings.language = language;
+        assert!(a.process_rows().last().unwrap().value.as_ref().unwrap().ends_with(expected));
+    }
+}
+
+#[test]
 fn process_usage_keeps_caption_hits_and_details_at_all_scales() {
     let mut a = scene(3);
     let mut g = Gfx::new(TestText, 1024);
@@ -194,7 +204,7 @@ fn process_usage_keeps_caption_hits_and_details_at_all_scales() {
             a.set_process_usage(None);
             a.frame(&mut g, frame);
             let initial = button(&a, &action);
-            a.set_process_usage(Some(ProcessUsage { total: row, syntra: row, agents: vec![(ProviderKind::Claude, row), (ProviderKind::Codex, row)], partial: false }));
+            a.set_process_usage(Some(ProcessUsage { total: row, syntra: row, agents: vec![(ProviderKind::Claude, row), (ProviderKind::Codex, row)], processes: vec![], partial: false }));
             a.frame(&mut g, frame);
             let usage = button(&a, &action);
             let close = button(&a, &Action::Window(HitArea::Close));
@@ -246,7 +256,7 @@ fn process_usage_info_handles_hover_focus_click_and_escape_without_moving_rows()
         let mut cx = Window::default();
         a.settings.language = language;
         let zero = Resources { cpu_percent: Some(0), ram_mb: Some(0) };
-        a.set_process_usage(Some(ProcessUsage { total: zero, syntra: Resources::default(), agents: Vec::new(), partial: false }));
+        a.set_process_usage(Some(ProcessUsage { total: zero, syntra: Resources::default(), agents: Vec::new(), processes: Vec::new(), partial: false }));
         a.show(Panel::ProcessUsage, Rect::default());
         frame(&mut a, 1280.);
         let info_button = button(&a, &Action::ProcessInfo);
@@ -285,6 +295,71 @@ fn process_usage_info_handles_hover_focus_click_and_escape_without_moving_rows()
         key(&mut a, &mut cx, Key::Escape, Mods::NONE);
         assert!(a.popup.is_none());
     }
+}
+
+#[test]
+fn keep_awake_is_opt_in_and_survives_reload() {
+    let mut a = scene(0);
+    a.settings = serde_json::from_str("{}").unwrap();
+    assert!(!a.settings.keep_awake);
+    a.show(Panel::Settings, Rect::default());
+    for enabled in [true, false] {
+        a.setting(Setting::KeepAwake);
+        let saved = a.take_effects().into_iter().find_map(|e| if let Effect::SaveSettings(s) = e { Some(s) } else { None }).unwrap();
+        a.settings = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(a.settings.keep_awake, enabled);
+    }
+}
+
+#[test]
+fn process_usage_names_claude_chats_and_counts_chats_of_shared_codex() {
+    let mut a = scene(4);
+    let ids: Vec<_> = a.chats.keys().copied().take(5).collect();
+    let wsl = Target::wsl("guid", "Ubuntu", "dev");
+    for (&id, (provider, title, connection)) in ids.iter().zip([(ProviderKind::Claude, "Build", 21), (ProviderKind::Claude, "Review", 22), (ProviderKind::Codex, "One", 23), (ProviderKind::Codex, "Two", 23)]) {
+        let c = a.chats.get_mut(&id).unwrap();
+        c.meta.provider = provider;
+        c.meta.title = title.into();
+        c.status.connection = Some(ConnectionId(connection));
+        c.meta.root.target = if title == "Review" { wsl.clone() } else { Target::Local };
+    }
+    let row = |ram| Resources { cpu_percent: Some(4), ram_mb: Some(ram) };
+    let claude = |connection, ram| (ProviderKind::Claude, ConnectionId(connection), row(ram));
+    a.set_process_usage(Some(ProcessUsage {
+        total: row(700),
+        syntra: row(100),
+        agents: vec![(ProviderKind::Claude, row(400)), (ProviderKind::Codex, row(200))],
+        processes: vec![claude(21, 150), claude(22, 200), claude(24, 50), (ProviderKind::Codex, ConnectionId(23), row(200))],
+        partial: false,
+    }));
+    for (russian, names) in [(false, ["Syntra", "Claude Code", "Build", "Review · WSL · dev@Ubuntu", "No chat", "Codex · 2 chats", "Total"]), (true, ["Syntra", "Claude Code", "Build", "Review · WSL · dev@Ubuntu", "Без чата", "Codex · 2 чата", "Всего"])]
+    {
+        a.settings.language = if russian { Language::Russian } else { Language::English };
+        let rows = a.process_rows();
+        assert_eq!(rows[1..8].iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), names);
+        assert!(rows[3].value.as_deref().unwrap().contains("150") && rows[4].value.as_deref().unwrap().contains("200"));
+        assert!(rows[3].detail.ends_with(a.lang().target(&Target::Local).as_str()));
+    }
+}
+
+#[test]
+fn process_usage_separates_independent_codex_processes() {
+    let mut a = scene(4);
+    a.settings.language = Language::English;
+    let ids: Vec<_> = a.chats.keys().copied().take(3).collect();
+    let wsl = Target::wsl("guid", "Ubuntu", "dev");
+    for (&id, (target, connection)) in ids.iter().zip([(Target::Local, 31), (Target::Local, 31), (wsl, 32)]) {
+        let c = a.chats.get_mut(&id).unwrap();
+        c.meta.provider = ProviderKind::Codex;
+        c.meta.root.target = target;
+        c.status.connection = Some(ConnectionId(connection));
+    }
+    let row = |ram| Resources { cpu_percent: Some(4), ram_mb: Some(ram) };
+    let codex = |connection, ram| (ProviderKind::Codex, ConnectionId(connection), row(ram));
+    a.set_process_usage(Some(ProcessUsage { total: row(800), syntra: row(50), agents: vec![(ProviderKind::Codex, row(750))], processes: vec![codex(31, 100), codex(32, 600), codex(33, 50)], partial: false }));
+    let rows = a.process_rows();
+    let shown: Vec<_> = rows[2..6].iter().map(|item| (item.name.as_str(), item.value.as_deref().unwrap().rsplit("RAM ").next().unwrap(), item.indent)).collect();
+    assert_eq!(shown, [("Codex", "750 MB", 0), ("Local · 2 chats", "100 MB", 1), ("WSL · dev@Ubuntu · 1 chat", "600 MB", 1), ("No chat", "50 MB", 1)]);
 }
 
 #[test]
@@ -329,4 +404,160 @@ fn unavailable_settings_cannot_mutate_saved_preferences() {
         assert_eq!(a.settings.notifications.questions, window || desktop);
         assert_eq!(a.settings.notifications.tasks, window || desktop);
     }
+}
+
+pub(super) fn interruption(meta: &SessionMeta, phase: LimitPhase, resets_at_ms: Option<i64>, resumable: bool) -> Interruption {
+    Interruption {
+        session: meta.id,
+        generation: "wait".into(),
+        limit: syntra_core::event::UsageLimit { turn: "one".into(), account: Some("fixture".into()), limit_id: "five_hour".into(), resets_at_ms, resumable, windows: vec![], blocking_ids: vec![] },
+        phase,
+        scope: meta.quota_scope(),
+        account: Some(1),
+        external: "thread".into(),
+        workspace: meta.workspace,
+        root: meta.root.clone(),
+        facts: meta.facts.clone(),
+        settings: meta.settings.clone(),
+        applied: meta.settings.clone(),
+        model: None,
+        version: None,
+        executable: None,
+        interrupted_ms: 1,
+        blocks: 0,
+        mark: None,
+        busy: false,
+    }
+}
+
+#[test]
+fn a_narrow_limit_card_shows_the_whole_message() {
+    use syntra_gfx::render::kind;
+    for language in [Language::English, Language::Russian] {
+        for (phase, reset) in [(LimitPhase::Question, 1000), (LimitPhase::Automatic, now_ms() + 3_600_000), (LimitPhase::Review, 1000)] {
+            let mut a = scene(0);
+            a.settings.language = language;
+            let id = a.current().unwrap();
+            let c = a.chats.get_mut(&id).unwrap();
+            c.started = true;
+            c.status = SessionStatus::default();
+            let wait = interruption(&c.meta.clone(), phase, Some(reset), true);
+            let mut next = a.quota.clone();
+            next.continuations = vec![wait];
+            a.replace_quota(next);
+            frame(&mut a, 420.);
+            let g = frame(&mut a, 420.);
+            let card = a.surface.tree.nodes.iter().find(|n| n.role == Role::Status && n.name.contains(CONTINUE_INSTRUCTION)).unwrap();
+            let ink = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+            let expected = card.name.split(" · ").map(ink).sum::<usize>();
+            let drawn = g.dl.instances.iter().filter(|i| matches!(i.kind, kind::GLYPH | kind::LCD_GLYPH) && card.bounds.contains(i.rect[0], i.rect[1])).count();
+            assert!(drawn >= expected, "{phase:?}: {drawn} of {expected}");
+        }
+    }
+}
+
+#[test]
+fn a_cramped_limit_card_keeps_its_buttons_and_scrolls_the_whole_text() {
+    use syntra_gfx::render::kind;
+    for language in [Language::English, Language::Russian] {
+        for (width, height, scale) in [(640., 480., 1.), (640., 480., 1.25), (640., 480., 1.5), (640., 480., 2.), (380., 300., 1.), (380., 250., 1.)] {
+            for (phase, reset, choices) in [(LimitPhase::Question, 1000, 2), (LimitPhase::Automatic, now_ms() + 3_600_000, 1), (LimitPhase::Review, 1000, 2)] {
+                let mut a = scene(0);
+                a.settings.language = language;
+                a.settings.text_scale = scale;
+                let id = a.current().unwrap();
+                let c = a.chats.get_mut(&id).unwrap();
+                c.started = true;
+                c.status = SessionStatus::default();
+                let wait = interruption(&c.meta.clone(), phase, Some(reset), true);
+                let mut next = a.quota.clone();
+                next.continuations = vec![wait];
+                a.replace_quota(next);
+                let draw = |a: &mut App| {
+                    let mut g = Gfx::new(TestText, 1024);
+                    a.frame(&mut g, info(width, height));
+                    g
+                };
+                draw(&mut a);
+                let name = format!("{language:?} {width}x{height} {scale} {phase:?}");
+                let mut seen = 0;
+                let mut expected = 0;
+                for step in 0.. {
+                    assert!(step < 60, "{name}");
+                    let g = draw(&mut a);
+                    let card = a.surface.tree.nodes.iter().find(|n| n.role == Role::Status && n.name.contains(CONTINUE_INSTRUCTION)).unwrap_or_else(|| panic!("{name}"));
+                    let ink = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+                    expected = card.name.split(" · ").map(ink).sum::<usize>();
+                    let buttons: Vec<_> = a.surface.hits.iter().filter(|h| matches!(a.surface.actions[h.action].1, Action::LimitChoice(..))).map(|h| h.area).collect();
+                    assert_eq!(buttons.len(), choices, "{name}");
+                    assert!(buttons.iter().all(|b| card.bounds.contains(b.x, b.y) && b.right() <= card.bounds.right() && b.bottom() <= card.bounds.bottom() && b.w >= 24. && b.h >= 18.), "{name}: {buttons:?} in {:?}", card.bounds);
+                    let text = &a.chats[&id].limit_text;
+                    let top = buttons.iter().map(|b| b.y).fold(f32::MAX, f32::min);
+                    let rows: std::collections::BTreeMap<i32, usize> = g.dl.instances.iter().filter(|i| matches!(i.kind, kind::GLYPH | kind::LCD_GLYPH) && card.bounds.contains(i.rect[0], i.rect[1]) && i.rect[1] < top).fold(Default::default(), |mut rows, i| {
+                        *rows.entry(i.rect[1] as i32).or_default() += 1;
+                        rows
+                    });
+                    assert!(!rows.is_empty(), "{name}");
+                    if text.first == text.last {
+                        seen += rows.values().sum::<usize>();
+                        break;
+                    }
+                    seen += rows.values().next().unwrap();
+                    let (x, y) = (text.area.x + 5., text.area.y + 5.);
+                    a.event(Event::Wheel { x, y, dx: 0., dy: -1., precise: false, mods: Mods::NONE }, &mut Window::default());
+                }
+                assert!(seen >= expected, "{name}: {seen} of {expected}");
+                if a.chats[&id].limit_text.last > 0 {
+                    a.run(Action::LimitText(id), Rect::default(), &mut Window::default());
+                    draw(&mut a);
+                    assert_eq!(a.chats[&id].limit_text.first, 0, "{name}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_limit_card_shows_the_message_and_asks_once_the_reset_has_passed() {
+    let mut a = scene(0);
+    a.settings.language = Language::English;
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.started = true;
+    c.status = SessionStatus::default();
+    let meta = c.meta.clone();
+    let wait = |phase, reset, resumable| interruption(&meta, phase, reset, resumable);
+    let mut show = |phase, reset, resumable| {
+        let mut next = a.quota.clone();
+        next.continuations = vec![wait(phase, reset, resumable)];
+        a.replace_quota(next);
+        frame(&mut a, 1280.);
+        frame(&mut a, 1280.);
+        let status = a.surface.tree.nodes.iter().find(|n| n.role == Role::Status && n.name.contains("5 hours")).map(|n| n.name.clone()).unwrap_or_default();
+        let choices: Vec<_> = a.surface.actions.iter().filter_map(|(_, action, _)| if let Action::LimitChoice(_, _, choice) = action { Some(*choice) } else { None }).collect();
+        (status, choices)
+    };
+    let sent = format!("Syntra will send: “{CONTINUE_INSTRUCTION}”");
+    let future = now_ms() + 3_600_000;
+    for (phase, reset) in [(LimitPhase::Question, future), (LimitPhase::Automatic, future), (LimitPhase::Automatic, 1000)] {
+        let (status, _) = show(phase, Some(reset), true);
+        assert!(status.contains(&sent), "{status}");
+    }
+    let (status, choices) = show(LimitPhase::Question, Some(1000), true);
+    assert!(!status.contains('?'), "{status}");
+    assert_eq!(choices, [LimitChoice::Refresh, LimitChoice::Resume]);
+    let (status, choices) = show(LimitPhase::Automatic, Some(1000), true);
+    assert!(!status.contains('?') && status.starts_with("Reset at"), "{status}");
+    assert_eq!(choices, [LimitChoice::Cancel]);
+    let (_, choices) = show(LimitPhase::Review, Some(1000), true);
+    assert_eq!(choices, [LimitChoice::Refresh, LimitChoice::Resume]);
+    let (status, choices) = show(LimitPhase::Paused, Some(1000), false);
+    assert!(!status.contains("Syntra will send"));
+    assert_eq!(choices, [LimitChoice::Refresh]);
+    let mut next = a.quota.clone();
+    next.continuations = vec![Interruption { busy: true, ..interruption(&meta, LimitPhase::Automatic, Some(1000), true) }];
+    a.replace_quota(next);
+    frame(&mut a, 1280.);
+    let card = a.surface.tree.nodes.iter().find(|n| n.role == Role::Status && n.name.starts_with("Waiting for another program")).map(|n| n.name.clone()).unwrap();
+    assert!(card.contains("Reset at") && card.contains("sends nothing until it is free"), "{card}");
 }

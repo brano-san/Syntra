@@ -58,7 +58,7 @@ fn separate(c: &Chat) -> bool {
         && !c.save_failed
         && c.saving_settings == 0
         && c.status.approvals.is_empty()
-        && slash::parse(&c.editor.draft.text).is_some_and(|(name, args)| name.eq_ignore_ascii_case("review") && args.trim().is_empty())
+        && slash::parse(&c.editor.draft.text).is_some_and(|(name, args)| name.eq_ignore_ascii_case("review") && syntra_core::command::review_target(args))
 }
 
 pub(super) fn entries(app: &App, c: &Chat, key: u64) -> Vec<Item> {
@@ -195,7 +195,7 @@ impl App {
                 self.error(self.lang().t(L::SlashExpired));
                 return;
             };
-            Effect::ReviewSession { parent: id, connection, request, source, profile: q.profile }
+            Effect::ReviewSession { parent: id, connection, request, source, profile: q.profile, args: args.trim().to_owned() }
         } else {
             let command = AgentCommand::Codex { request, op: q.op, args: args.trim().to_owned() };
             Effect::Agent(CommandEnvelope { session: id, connection, command })
@@ -251,7 +251,7 @@ impl App {
         let mut children: Vec<_> = self.chats.values().filter(|c| self.review_parent(c).is_some_and(|p| p.meta.id == chat.meta.id)).collect();
         children.sort_unstable_by_key(|c| std::cmp::Reverse((c.meta.created_ms, c.meta.id)));
         for child in children.into_iter().take(12) {
-            let when = l.clock(child.meta.created_ms.saturating_add(self.utc_offset_ms), now_ms().saturating_add(self.utc_offset_ms));
+            let when = l.clock(self.zone.local(child.meta.created_ms), self.zone.local(now_ms()));
             rows.push(Item::new(if l.0 { "Открыть проверку" } else { "Open code review" }, Action::Reveal(child.meta.id, None)).value(&when).tip(child.title(l)));
         }
         rows

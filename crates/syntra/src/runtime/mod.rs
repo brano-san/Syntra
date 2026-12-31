@@ -10,6 +10,7 @@ mod queue;
 mod side;
 mod authentication;
 mod phone;
+mod power;
 mod connections;
 mod files;
 mod routing;
@@ -22,6 +23,7 @@ mod icons;
 pub(crate) mod tests;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
+use syntra_gfx::shell::SHUTDOWN_GRACE as GRACE;
 use syntra_core::command::{AgentCommand, CommandEnvelope, Open, RejectReason, SessionSpec};
 use syntra_core::event::*;
 use syntra_core::ids::{self, ConnectionId, SessionId, ProjectId, NativeId};
@@ -89,7 +91,6 @@ fn create_chat_folder(base: &std::path::Path, workspace: ids::WorkspaceId) -> Op
 const FRAME: Duration = Duration::from_millis(8);
 const BACKGROUND_TEXT_FRAME: Duration = Duration::from_millis(64);
 const FLUSH: Duration = Duration::from_millis(250);
-const GRACE: Duration = Duration::from_secs(2);
 const FLUSH_RESERVE: Duration = Duration::from_millis(100);
 const DRAIN_RESERVE: Duration = Duration::from_millis(50);
 
@@ -101,12 +102,13 @@ pub struct Input {
 
 enum Action {
     Effect(Box<Effect>),
-    Visible(bool, HashSet<SessionId>),
+    Visible(bool, HashSet<SessionId>, HashSet<SessionId>),
     CancelImage(u64),
     Publish(Box<Update>),
 }
 
 pub struct Runtime {
+    track_drafts: bool,
     actions: Sender<Action>,
     finish: Sender<(Instant, VecDeque<Effect>)>,
     wake: Arc<AtomicBool>,
@@ -137,8 +139,15 @@ impl Runtime {
         let wake = Arc::new(AtomicBool::new(false));
         let pool = work::Pool::new(ports.work.clone())?;
         let pending = wake.clone();
-        let worker = thread::Builder::new().name("runtime".into()).spawn(move || Engine::new(startup, ports, pool, pending).run(ui, events, acks, closing))?;
-        Ok(Self { actions, finish, wake, worker, stopping: AtomicBool::new(false) })
+        let wakeups = std::env::var("SYNTRA_EXPERIMENTAL_CLAUDE_WAKEUPS").as_deref() == Ok("1");
+        let claude_idle_limit = std::env::var("SYNTRA_EXPERIMENTAL_CLAUDE_IDLE_LIMIT").ok().and_then(|n| n.parse().ok()).filter(|n| wakeups && (1..=64).contains(n));
+        let worker = thread::Builder::new().name("runtime".into()).spawn(move || {
+            let mut engine = Engine::new(startup, ports, pool, pending);
+            engine.wakeups = wakeups;
+            engine.claude_idle_limit = claude_idle_limit;
+            engine.run(ui, events, acks, closing)
+        })?;
+        Ok(Self { actions, finish, wake, worker, stopping: AtomicBool::new(false), track_drafts: claude_idle_limit.is_some() })
     }
 
     fn send(&self, action: Action) -> Result<()> {
@@ -184,7 +193,12 @@ impl Runtime {
     }
 
     pub fn visible(&self, window: bool, sessions: HashSet<SessionId>) -> Result<()> {
-        self.send(Action::Visible(window, sessions))
+        self.visible_with_drafts(window, sessions, std::iter::empty())
+    }
+
+    pub(crate) fn visible_with_drafts(&self, window: bool, sessions: HashSet<SessionId>, drafts: impl Iterator<Item = SessionId>) -> Result<()> {
+        let drafts = if self.track_drafts { drafts.collect() } else { HashSet::new() };
+        self.send(Action::Visible(window, sessions, drafts))
     }
 
     pub fn cancel_image(&self, key: u64) -> Result<()> {
@@ -210,7 +224,15 @@ impl Runtime {
     }
 }
 
+enum GitPreparation {
+    Initial,
+    Reading { job: u64, deadline: Instant },
+    WaitingForTurn,
+    Done(Option<Arc<syntra_core::git::GitStats>>),
+}
+
 struct Pending {
+    git: GitPreparation,
     submission: Submission,
     confirmed_slash: Option<(ConnectionId, u64)>,
     through: u64,
@@ -219,6 +241,9 @@ struct Pending {
 }
 
 struct Session {
+    turn_git: Option<(ConnectionId, NativeId, Arc<syntra_core::git::GitStats>)>,
+    wakeup_due: Option<Instant>,
+    restarting: Option<(ConnectionId, Instant)>,
     stop: Option<lifecycle::Stop>,
     refresh_context: bool,
     last_review: u64,
@@ -232,6 +257,9 @@ struct Session {
     resuming: Option<Submission>,
     replacing: bool,
     waiting: Option<NativeId>,
+    stops: VecDeque<(ConnectionId, NativeId)>,
+    stopped_turn: Option<(ConnectionId, NativeId)>,
+    unconfirmed: Option<queue::Unconfirmed>,
     permitted: Option<NativeId>,
     continuation_key: Option<NativeId>,
     next_frame: Instant,
@@ -249,6 +277,9 @@ impl Session {
         let through = resume.through;
         let bound = meta.external_id.is_some() && meta.facts.is_some();
         Self {
+            turn_git: None,
+            wakeup_due: None,
+            restarting: None,
             stop: None,
             refresh_context: false,
             last_review: 0,
@@ -264,6 +295,9 @@ impl Session {
             resuming: None,
             replacing: false,
             waiting: None,
+            stops: VecDeque::new(),
+            stopped_turn: None,
+            unconfirmed: None,
             permitted: None,
             continuation_key: None,
             next_frame: now,
@@ -283,9 +317,44 @@ impl Session {
     fn connection(&self) -> Option<ConnectionId> {
         self.state.status().connection
     }
+    fn answering(&self, message: &NativeId) -> bool {
+        self.state.status().turn.as_ref().is_some_and(|t| matches!(&t.origin, TurnOrigin::User { message: key } if key == message))
+    }
+
+    fn remember_stop(&mut self, connection: ConnectionId, message: NativeId) {
+        self.stops.retain(|(source, known)| *source == connection && *known != message);
+        if self.stops.len() == syntra_core::transcript::LATE_PROMPT_LIMIT {
+            self.stops.pop_front();
+        }
+        self.stops.push_back((connection, message));
+    }
+
+    fn stops_message(&self, connection: ConnectionId, message: &NativeId) -> bool {
+        self.stops.iter().any(|(source, known)| *source == connection && known == message)
+    }
+
+    fn stops_turn(&self, connection: ConnectionId, origin: &TurnOrigin) -> bool {
+        match (origin, &self.waiting) {
+            (TurnOrigin::User { message }, _) | (TurnOrigin::Unknown, Some(message)) => self.stops_message(connection, message),
+            (TurnOrigin::Unknown, None) => self.stops.iter().any(|(source, _)| *source == connection),
+            (TurnOrigin::Worker { .. }, _) => false,
+        }
+    }
+
+    fn was_stopped(&self, connection: ConnectionId, turn: &NativeId) -> bool {
+        self.stopped_turn.as_ref().is_some_and(|(source, stopped)| *source == connection && stopped == turn) || self.state.status().turn.as_ref().is_some_and(|t| t.id == *turn && (t.interrupting || self.stops_turn(connection, &t.origin)))
+    }
+
     fn during(&self, turn: &NativeId) -> bool {
         self.state.status().turn.as_ref().is_some_and(|t| t.id == *turn)
     }
+}
+
+struct SessionSummary<'a> {
+    meta: &'a SessionMeta,
+    activity: syntra_core::session::Activity,
+    failure: Option<syntra_core::failure::FailureKind>,
+    last_outcome: Option<&'a TurnOutcome>,
 }
 
 struct Engine {
@@ -294,6 +363,10 @@ struct Engine {
     now: Instant,
     ms: i64,
     visible: HashSet<SessionId>,
+    parked: HashSet<SessionId>,
+    wakeups: bool,
+    claude_idle_limit: Option<usize>,
+    drafts: HashSet<SessionId>,
     window: bool,
     queues: HashMap<SessionId, queue::Queue>,
     sessions: HashMap<SessionId, Session>,
@@ -326,8 +399,21 @@ fn unix_ms() -> i64 {
 }
 
 impl Engine {
+    fn session_summaries(&self) -> impl Iterator<Item = SessionSummary<'_>> {
+        let open = self.sessions.values().map(|session| {
+            let status = session.state.status();
+            SessionSummary { meta: &session.meta, activity: status.activity_with(session.state.workers()), failure: status.failure, last_outcome: status.last_outcome.as_ref() }
+        });
+        let parked = self.parked.iter().filter_map(|id| {
+            let (meta, resume) = self.saved.get(id)?;
+            Some(SessionSummary { meta, activity: syntra_core::session::Activity::Quiet, failure: resume.failure, last_outcome: resume.last_outcome.as_ref() })
+        });
+        open.chain(parked)
+    }
+
     fn new(mut startup: Startup, ports: Ports, pool: work::Pool, wake: Arc<AtomicBool>) -> Self {
         let mut snapshot = startup.snapshot;
+        snapshot.quota.settle(unix_ms(), 0);
         let mut queues = HashMap::new();
         for session in &mut snapshot.sessions {
             if !session.draft.queued.is_empty() {
@@ -341,7 +427,7 @@ impl Engine {
             .iter()
             .map(|s| {
                 let id = s.meta.id;
-                let resume = Resume { failure: snapshot.failures.get(&id).copied(), through: s.revision, next_block: s.blocks, workers: s.workers.clone(), streams: startup.streams.remove(&id).unwrap_or_default() };
+                let resume = Resume { failure: snapshot.failures.get(&id).copied(), last_outcome: None, through: s.revision, next_block: s.blocks, workers: s.workers.clone(), streams: startup.streams.remove(&id).unwrap_or_default() };
                 (id, (s.meta.clone(), resume))
             })
             .collect();
@@ -351,6 +437,10 @@ impl Engine {
             now: Instant::now(),
             ms: unix_ms(),
             visible: HashSet::new(),
+            parked: HashSet::new(),
+            wakeups: false,
+            claude_idle_limit: None,
+            drafts: HashSet::new(),
             window: false,
             queues,
             sessions: HashMap::new(),
@@ -405,10 +495,12 @@ impl Engine {
 
     fn run(mut self, mut ui: Receiver<Action>, mut host: Receiver<HostEvent>, mut store: Receiver<Ack>, mut closing: Receiver<(Instant, VecDeque<Effect>)>) -> ShutdownReport {
         let mut jobs = self.pool.results.clone();
+        let mut power = power::Inhibitor::default();
         let mut stopping = false;
         loop {
             self.clock();
             self.tick();
+            power.update(self.keep_awake(), self.settings.language.russian(self.russian_system));
             if metrics::enabled() {
                 metrics::observe([ui.len(), host.len(), store.len(), jobs.len()], &self.storage, &self.pool);
             }
@@ -448,7 +540,7 @@ impl Engine {
                 recv(ui)->msg=>{
                     self.clock();
                     match msg{
-                        Ok(Action::Visible(window,sessions))=>{self.window=window;self.visible=sessions;}
+                        Ok(Action::Visible(window,sessions,drafts))=>{self.window=window;self.visible=sessions;self.drafts=drafts;}
                         Ok(Action::CancelImage(key))=>self.pool.cancel_image(key),
                         Ok(Action::Effect(effect))=>self.effect(*effect),
                         Ok(Action::Publish(update))=>{
@@ -508,6 +600,7 @@ impl Engine {
             .chain(self.idle_deadline())
             .chain(self.quota_deadline())
             .chain(self.continuation_deadline())
+            .chain(self.reply_deadline())
             .chain(self.git_deadline())
             .chain(self.icon_deadline())
             .min()
@@ -533,6 +626,7 @@ impl Engine {
             }
             return;
         }
+        self.expire_replies();
         self.tick_lifecycle();
         self.publish(false);
         self.tick_phone();
@@ -540,8 +634,12 @@ impl Engine {
             self.commit();
         }
         self.idle();
+        self.park_hidden();
         self.quotas();
         self.resume_due();
+        if self.settings.git_turns {
+            self.expire_turn_git();
+        }
         self.poll_git();
         self.poll_icons();
     }
@@ -555,6 +653,7 @@ impl Engine {
             return;
         }
         self.closing = Some(deadline);
+        self.report.truncated = false;
         self.phone = None;
         self.pool.cancel_all();
         let _ = self.ports.host.send(HostCommand::StdoutCredit(true));
@@ -583,12 +682,17 @@ impl Engine {
         if self.closing.is_some() {
             return;
         }
+        match &effect {
+            Effect::Submit(Submission { session, .. }) | Effect::Reconnect { session } | Effect::Recover { session, .. } | Effect::Enqueue { session, .. } | Effect::Queue { session, .. } => self.unpark(*session),
+            _ => {}
+        }
         self.limit_effect(&effect);
         match effect {
             Effect::LimitChoice { session, generation, choice } => self.choose_limit(session, generation, choice),
             Effect::Phone(request) => self.phone(request),
             Effect::ExportChat { .. } => self.job(effect),
             Effect::CancelExport(request) => self.pool.cancel_export(request),
+            Effect::CancelUtility(request) => self.cancel_utility(request),
             Effect::SuggestPrompt { session, connection, turn } => self.suggest_prompt(session, connection, turn),
             Effect::SideAsk { session, parent, request, prompt, profile, codex } => self.ask_side(session, parent, request, &prompt, profile, codex),
             Effect::SideCancel { session, request } => self.cancel_side(session, request),
@@ -599,7 +703,7 @@ impl Engine {
             }
             Effect::Update(_) => self.failure(None, syntra_core::phrase!("The update service is unavailable. Restart Syntra to check for updates.", "Служба обновлений недоступна. Перезапустите Syntra для проверки обновлений.")),
             Effect::Shutdown => self.shutdown(),
-            Effect::BrowseImport { .. } | Effect::ImportOne { .. } | Effect::CompareHistory { .. } => self.job(effect),
+            Effect::BrowseImport { .. } | Effect::ImportOne { .. } | Effect::CompareHistory { .. } | Effect::DiscoverHistory { .. } => self.job(effect),
             Effect::CancelImport { request } => self.pool.cancel_import(Some(request)),
             Effect::WatchGit { roots, include_untracked } => self.watch_git(roots, include_untracked),
             Effect::ReadGit { .. } | Effect::ReviewEdit { .. } => self.job(effect),
@@ -610,8 +714,14 @@ impl Engine {
             Effect::DeleteSession { session } | Effect::Queue { session, .. } | Effect::EditSession { session, .. } | Effect::SaveDraft { session, .. } | Effect::SavePendingDraft { session, .. } if self.storage.deleting(session) => {}
             Effect::OpenSession { meta, open } => self.open(meta, open),
             Effect::ForkSession(request) => self.fork_session(*request),
-            Effect::ReviewSession { parent, connection, request, source, profile } => self.separate_review(parent, connection, request, source, profile),
+            Effect::ReviewSession { parent, connection, request, source, profile, args } => self.separate_review((parent, connection, request), source, profile, args),
             Effect::SandboxClaude { session, connection, enforce } => self.restart_claude(session, connection, Some(enforce)),
+            Effect::CancelWakeupWait { session, connection, at_ms } => {
+                if let Some(s) = self.sessions.get_mut(&session).filter(|s| s.connection() == Some(connection) && s.state.status().wakeup_ms == Some(at_ms)) {
+                    s.wakeup_due = None;
+                    s.state.wakeup(None);
+                }
+            }
             Effect::RestartClaude { session, connection } => self.restart_claude(session, connection, None),
             Effect::Reconnect { session } => self.reconnect(session),
             Effect::Recover { session, restart } => self.recover(session, restart),
@@ -634,15 +744,46 @@ impl Engine {
             Effect::RefreshQuota { login, target, provider, profile, request } => self.check_usage(QuotaScope { login, provider, target }, profile, request),
             Effect::Submit(sub) => self.direct_submit(sub, None),
             Effect::ConfirmedSlash { connection, revision, submission } => self.direct_submit(submission, Some((connection, revision))),
-            Effect::Enqueue { session, item, during } => self.enqueue(session, item, during),
-            Effect::Queue { session, message, action } => self.queue_action(session, message, action),
+            Effect::Enqueue { session, item, during, settings } => self.enqueue(session, item, during, &settings),
+            Effect::Queue { session, action: QueueAction::Continue | QueueAction::Steer(..), settings, .. } if self.sessions.get(&session).is_some_and(|s| routing::settings_changed(&s.meta.settings, &settings)) => {
+                self.failure(Some(session), routing::SETTINGS_CHANGED);
+            }
+            Effect::Queue { session, message, action, .. } => self.queue_action(session, message, action),
             Effect::EditSession { session, edit: SessionEdit::Queue(_) } => {
                 self.failure(Some(session), syntra_core::phrase!("The message queue cannot be changed here. Open the chat and use its queue controls.", "Очередь сообщений нельзя изменить здесь. Откройте очередь в самом чате."))
             }
             Effect::Agent(cmd) => self.command(cmd),
+            Effect::Maintain { .. } | Effect::DownloadNpm { .. } | Effect::Utility { .. } | Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } | Effect::ListFonts(_) => self.job(effect),
+            Effect::CancelNpmDownload(request) => self.pool.cancel_download(request),
+            Effect::StopDeliveryWait { session, connection, message } => {
+                let Some(s) = self.sessions.get_mut(&session) else { return };
+                if s.connection() != Some(connection) || s.meta.provider != ProviderKind::Claude {
+                    return;
+                }
+                if s.answering(&message) {
+                    let Some(turn) = s.state.status().turn.as_ref().filter(|t| !t.interrupting).map(|t| t.id.clone()) else { return };
+                    self.command(CommandEnvelope { session, connection, command: AgentCommand::Interrupt { turn } });
+                    return;
+                }
+                if s.waiting.as_ref() != Some(&message) || !s.state.transcript().is_sent_prompt(&message) {
+                    return;
+                }
+                s.remember_stop(connection, message.clone());
+                let running = s.state.status().turn.is_some();
+                self.pause_queue(session, QueuePause::Stop);
+                if running {
+                    return;
+                }
+                for _ in 0..5 {
+                    if self.sessions.get(&session).is_none_or(|s| s.connection() != Some(connection) || s.waiting.as_ref() != Some(&message)) {
+                        return;
+                    }
+                    let Some(deadline) = self.processes.get(&connection).and_then(|p| p.adapter.response_deadline()) else { return };
+                    self.call(connection, |a, out| a.expire_response(deadline, out));
+                }
+            }
             Effect::EndUnconfirmed { session, connection, turn } => self.end_unconfirmed(session, connection, turn),
             Effect::RefreshContext { session, connection } => self.refresh_context(session, connection, true),
-            Effect::Maintain { .. } | Effect::Utility { .. } | Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } | Effect::ListFonts(_) => self.job(effect),
             Effect::CancelGallery { key, close } => {
                 self.pool.cancel_gallery(key, close);
                 self.storage.cancel_gallery(close);
@@ -652,6 +793,7 @@ impl Engine {
             | Effect::LocateImage { session, .. }
             | Effect::GalleryPage { session, .. }
             | Effect::LoadTurnUsage { session, .. }
+            | Effect::LoadTurnGit { session, .. }
             | Effect::InspectTurn { session, .. }
             | Effect::LoadIndex { session, .. }
             | Effect::LoadBlocks { session, .. }
@@ -679,11 +821,17 @@ impl Engine {
             Effect::SaveSettings(ref settings) => {
                 let disabled = self.settings.enabled_providers().any(|p| !settings.enabled(p));
                 self.settings = settings.as_ref().clone();
+                if disabled || !settings.discover_cli_history {
+                    self.pool.forget_discovery();
+                }
                 self.reconcile_limits();
                 if disabled {
                     self.disable_usage();
                     self.pool.cancel_import(None);
                     self.stop_disabled();
+                }
+                if !self.settings.git_turns {
+                    self.expire_turn_git();
                 }
                 self.write(Write::Save(effect));
             }

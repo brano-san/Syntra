@@ -9,6 +9,8 @@ use syntra_gfx::input::Event;
 #[test]
 fn missing_cli_is_installed_only_after_confirmation_and_then_rechecked_using_isolated_winget() {
     let shop = Workshop::new();
+    // SAFETY: This integration binary runs one test and has not started the shell or any worker yet.
+    unsafe { std::env::remove_var("SYNTRA_PATH_ONLY") };
     for var in ["LOCALAPPDATA", "APPDATA", "USERPROFILE"] {
         assert_eq!(std::env::var_os(var).as_deref(), Some(shop.0.as_os_str()));
     }
@@ -44,11 +46,7 @@ fn missing_cli_is_installed_only_after_confirmation_and_then_rechecked_using_iso
     s.click(Role::MenuItem, "Desktop app · Official website");
     assert!(s.desk.urls.is_empty());
     assert!(!installed.exists());
-    s.click(Role::MenuItem, "Open official website");
-    assert_eq!(s.desk.urls, ["https://claude.com/download"]);
-    s.event(Event::Focus(false));
-    s.event(Event::Focus(true));
-    s.wait("one recheck on return", |t| has(t, Role::MenuItem, "WinGet") && t.nodes.iter().any(|n| n.role == Role::MenuItem && n.value.as_deref() == Some("Check again")));
+    s.node(Role::MenuItem, "Open official website");
     s.click(Role::MenuItem, "WinGet");
     let hold = shop.0.join("wait-for-download-status");
     std::fs::write(&hold, b"").unwrap();

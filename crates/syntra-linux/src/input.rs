@@ -183,6 +183,64 @@ pub(crate) fn resize_edge(x: f32, y: f32, (w, h): (f32, f32), border: f32) -> Op
     Some(direction)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    New,
+    Known,
+    Unknown,
+}
+
+const STRAY_PREEDIT: Duration = Duration::from_millis(150);
+const STRAY_COMMIT: Duration = Duration::from_secs(2);
+
+pub(crate) struct Composition {
+    ordered: bool,
+    enabled: Option<Instant>,
+    active: bool,
+    ended: bool,
+    cancelled: bool,
+}
+impl Composition {
+    pub(crate) fn new(ordered: bool) -> Self {
+        Self { ordered, enabled: None, active: false, ended: false, cancelled: false }
+    }
+    pub(crate) fn enabled(&mut self, now: Instant) {
+        self.enabled = Some(now);
+        self.cancelled &= !self.ordered;
+    }
+    pub(crate) fn disabled(&mut self) {
+        self.enabled = None;
+        self.cancelled |= std::mem::take(&mut self.active) | std::mem::take(&mut self.ended);
+    }
+    fn stray(&self, now: Instant, within: Duration) -> bool {
+        self.cancelled && self.enabled.is_some_and(|since| now.saturating_duration_since(since) < within)
+    }
+    pub(crate) fn preedit(&mut self, empty: bool, now: Instant) -> bool {
+        if empty {
+            self.ended |= std::mem::take(&mut self.active);
+            return false;
+        }
+        if self.enabled.is_none() || self.active || self.stray(now, STRAY_PREEDIT) {
+            return false;
+        }
+        self.active = true;
+        self.ended = false;
+        self.cancelled = false;
+        true
+    }
+    pub(crate) fn commit(&mut self, now: Instant) -> Origin {
+        let stray = self.stray(now, STRAY_COMMIT);
+        let cancelled = std::mem::take(&mut self.cancelled);
+        let known = std::mem::take(&mut self.active) | std::mem::take(&mut self.ended);
+        match self.enabled {
+            _ if known => Origin::Known,
+            None if cancelled => Origin::Known,
+            Some(_) if !stray => Origin::New,
+            _ => Origin::Unknown,
+        }
+    }
+}
+
 pub(crate) fn set_double_click_time(ms: i64) {
     if (100..=5000).contains(&ms) {
         DOUBLE_CLICK_MS.store(ms as u32, Ordering::Relaxed);

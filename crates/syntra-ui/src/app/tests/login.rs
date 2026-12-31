@@ -12,6 +12,29 @@ fn signed_out(app: &mut App, target: &Target, provider: ProviderKind, executable
 }
 
 #[test]
+fn local_sign_in_guidance_matches_the_action_in_each_surface() {
+    for (language, reconnect, check) in [(Language::Russian, "переподключитесь", "проверьте вход"), (Language::English, "reconnect", "check sign-in")] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        let id = a.current().unwrap();
+        let c = a.chats.get_mut(&id).unwrap();
+        c.status.turn = None;
+        c.status.connection = None;
+        c.status.link = Link::Lost { reason: DisconnectReason::SignedOut, detail: String::new(), resumable: true };
+        signed_out(&mut a, &Target::Local, ProviderKind::Claude, "cli");
+        frame(&mut a, 1280.);
+        let button = button(&a, &Action::Reconnect(id));
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Button && n.bounds == button && n.name == a.lang().t(L::Reconnect)));
+        let alert = a.surface.tree.nodes.iter().find(|n| n.role == Role::Alert && n.name.contains("claude auth login")).unwrap();
+        assert!(alert.name.contains(reconnect) && !alert.name.contains(check), "{}", alert.name);
+        a.show(Panel::Setup(id), Rect::default());
+        let rows = &a.popup.as_ref().unwrap().entries;
+        assert!(rows.iter().any(|i| i.name == a.lang().t(L::CheckLogin) && i.action != Action::Disabled));
+        assert!(rows.iter().any(|i| i.name.contains(check) && !i.name.contains(reconnect)));
+    }
+}
+
+#[test]
 fn wsl_sign_in_copies_only_the_selected_provider_command_and_keeps_the_draft() {
     let mut a = scene(2);
     let mut cx = Window::default();

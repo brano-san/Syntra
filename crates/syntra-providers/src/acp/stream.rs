@@ -133,7 +133,7 @@ impl AcpAdapter {
         Some(Scope::Worker(id))
     }
 
-    pub(super) fn update(&mut self, v: &Value, out: &mut Outbox) {
+    pub(super) fn update(&mut self, v: &Value, source: tools::Source, out: &mut Outbox) {
         let kind = field(v, "sessionUpdate");
         let meta = &v["_meta"];
         if kind == "notice" {
@@ -156,7 +156,7 @@ impl AcpAdapter {
         if parent_update(v) {
             match kind {
                 "session_info_update" => {
-                    if let Some(name) = v["title"].as_str().filter(|s| s.len() <= 1024 && !crate::credential(s)) {
+                    if let Some(name) = v["title"].as_str().filter(|s| s.len() <= 1024 && !s.contains(char::is_control) && !tools::credentials(s)) {
                         out.title = Some((self.session, name.to_owned()));
                     }
                     if self.agent != AcpAgent::OpenCode || !(meta["opencode/retry"].is_object() || meta["opencode/compaction"].is_object()) {
@@ -177,8 +177,13 @@ impl AcpAdapter {
                     self.config_update(v, out);
                     return;
                 }
-                "current_mode_update" if config::unsafe_mode(field(v, "currentModeId")) => {
-                    self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
+                "current_mode_update" => {
+                    let mode = field(v, "currentModeId");
+                    if config::unsafe_mode(mode) {
+                        self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
+                    } else {
+                        self.emit(out, AgentEvent::AcpMode(identifier(mode).map(str::to_owned)));
+                    }
                     return;
                 }
                 _ => {}
@@ -225,7 +230,7 @@ impl AcpAdapter {
             }
             "tool_call" | "tool_call_update" => {
                 stream.close(self.session, &scope, out);
-                self.tool(scope, v, false, out);
+                self.tool(scope, v, source, out);
             }
             "plan" if v["entries"].is_array() => {
                 stream.close(self.session, &scope, out);
@@ -294,7 +299,7 @@ impl AcpAdapter {
                     cached_input: usage["cachedReadTokens"].as_u64(),
                     cache_write: usage["cachedWriteTokens"].as_u64(),
                     reasoning: usage["thoughtTokens"].as_u64(),
-                    api_list_usd_micros: None,
+                    ..Default::default()
                 };
                 self.emit(out, AgentEvent::TurnUsage { turn: turn.id.clone(), usage });
             }

@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn followup_check_button_refreshes_path_for_new_and_live_providers_without_retargeting_chats() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    e.effect(Effect::RefreshSetup { target: Target::Local });
+    let commands = log.host.lock().unwrap();
+    assert!(commands.iter().any(|cmd| matches!(cmd, HostCommand::Spawn { provider: ProviderKind::Codex, refresh_path: false, .. })));
+    assert!(commands.iter().any(|cmd| matches!(cmd, HostCommand::Spawn { provider: ProviderKind::Claude, refresh_path: true, .. })));
+    assert!(commands.iter().any(|cmd| matches!(cmd, HostCommand::RefreshPath { generation, .. } if *generation == e.hosts[&Target::Local].generation)));
+    assert_eq!(commands.iter().filter(|cmd| matches!(cmd, HostCommand::Spawn { provider: ProviderKind::Codex, .. })).count(), 1);
+    assert_eq!(e.sessions[&A].connection(), Some(connection));
+}
+
+#[test]
 fn setup_and_link_errors_never_show_launch_paths() {
     use syntra_host::proto::{HostError, HostErrorKind};
     for kind in [HostErrorKind::ForeignExecutable, HostErrorKind::NotFound, HostErrorKind::PermissionDenied] {
@@ -18,8 +31,8 @@ fn setup_and_link_errors_never_show_launch_paths() {
         let reason = updates
             .iter()
             .find_map(|update| match update {
-                Update::Setup { login: None, setup: ProviderSetup::Foreign { found }, .. } if kind == HostErrorKind::ForeignExecutable => Some(found),
-                Update::Setup { login: None, setup: ProviderSetup::Missing { searched }, .. } if kind == HostErrorKind::NotFound => Some(searched),
+                Update::Setup { login: None, setup: ProviderSetup::Foreign { found, .. }, .. } if kind == HostErrorKind::ForeignExecutable => Some(found),
+                Update::Setup { login: None, setup: ProviderSetup::Missing { searched, .. }, .. } if kind == HostErrorKind::NotFound => Some(searched),
                 Update::Setup { login: None, setup: ProviderSetup::Failed { reason }, .. } if kind == HostErrorKind::PermissionDenied => Some(reason),
                 _ => None,
             })
@@ -140,6 +153,26 @@ fn install_provider(provider: ProviderKind, request: u64) -> Effect {
 }
 
 #[test]
+fn sleep_inhibition_tracks_all_active_turns_and_stops_on_error_or_shutdown() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "a".into(), origin: TurnOrigin::Unknown });
+    assert!(!e.keep_awake());
+    e.effect(Effect::SaveSettings(Box::new(Settings { keep_awake: true, ..e.settings.clone() })));
+    assert!(e.keep_awake());
+    event(&mut e, B, AgentEvent::TurnStarted { turn: "b".into(), origin: TurnOrigin::Unknown });
+    event(&mut e, A, AgentEvent::TurnEnded { turn: "a".into(), outcome: TurnOutcome::Completed });
+    assert!(e.keep_awake());
+    event(&mut e, B, AgentEvent::TurnEnded { turn: "b".into(), outcome: TurnOutcome::Failed { message: "failed".into() } });
+    assert!(!e.keep_awake());
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "c".into(), origin: TurnOrigin::Unknown });
+    assert!(e.keep_awake());
+    e.shutdown();
+    assert!(!e.keep_awake());
+}
+
+#[test]
 fn shared_installation_cannot_be_updated_while_in_use_and_does_not_interrupt_work() {
     use syntra_ui::effect::MaintenanceFailure;
     for provider in ProviderKind::ALL {
@@ -154,6 +187,27 @@ fn shared_installation_cannot_be_updated_while_in_use_and_does_not_interrupt_wor
         assert_eq!(log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::Maintenance { result: Err(MaintenanceFailure::InUse), .. })).count(), 2);
         assert!(log.host.lock().unwrap().iter().all(|cmd| !matches!(cmd, HostCommand::Kill { .. })));
     }
+}
+
+#[test]
+fn review_npm_download_allows_chats_and_cancel_while_deferred_or_running() {
+    let provider = ProviderKind::Codex;
+    let Effect::Maintain { install: Some(syntra_core::maintenance::Operation::Update(ticket)), .. } = install_provider(provider, 7) else { panic!() };
+    let download = Effect::DownloadNpm { request: 7, target: Target::Local, ticket };
+    let (mut e, log) = engine();
+    e.effect(download.clone());
+    e.effect(Effect::CancelNpmDownload(7));
+    ready(&mut e);
+    e.effect(download);
+    assert!(!e.updating(provider, &Target::Local));
+    assert!(!e.pool.blocks_restart());
+    open(&mut e, A, provider);
+    e.effect(Effect::Reconnect { session: A });
+    assert!(e.sessions[&A].connection().is_some());
+    e.effect(Effect::CancelNpmDownload(7));
+    let done = e.pool.results.recv_timeout(Duration::from_secs(2)).unwrap();
+    e.completed(done);
+    assert!(!log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Maintenance { request: 7, .. } | Update::NpmDownloaded { request: 7, .. })));
 }
 
 #[test]

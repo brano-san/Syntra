@@ -63,13 +63,74 @@ fn frame_limit_includes_the_request_envelope() {
 }
 
 #[test]
+fn git_protocol_eight_keeps_both_boolean_fields_and_rejects_notices() {
+    use syntra_core::git::{DiffNotice, GitCoverage, GitData, GitFile, GitFileKind, GitStats};
+    let files = [GitFileKind::Filtered, GitFileKind::Uncounted].map(|kind| GitFile { kind, ..Default::default() }).into();
+    let stats = GitStats { files, coverage: GitCoverage::IncompleteCounts, ..Default::default() };
+    let reply = |data| FromHost::Reply { id: RequestId(1), result: Ok(Reply::GitData(data)) };
+    let msg = reply(GitData::Files(Box::new(stats)));
+    assert_eq!(msg.clone().for_version(11), msg);
+    let old = msg.clone().for_version(8);
+    assert_eq!(msg.for_version(10), old);
+    let bytes = postcard::to_stdvec(&old).unwrap();
+    assert_eq!(&bytes[bytes.len() - 2..], &[1, 1]);
+    assert_eq!(postcard::from_bytes::<FromHost>(&bytes).unwrap(), old);
+    assert_eq!(postcard::from_bytes::<GitCoverage>(&[0]).unwrap(), GitCoverage::Complete);
+    assert_eq!(postcard::from_bytes::<GitFileKind>(&[0]).unwrap(), GitFileKind::Text);
+    for version in [8, 10] {
+        assert!(matches!(reply(GitData::Notice(DiffNotice::Empty)).for_version(version), FromHost::Reply { result: Err(_), .. }));
+    }
+}
+
+#[test]
+fn installation_keeps_its_released_wire_positions_and_versions() {
+    use syntra_core::event::ProviderKind::Codex;
+    use syntra_core::maintenance::{InstallError, InstallProgress, Installer, Inventory};
+    let install = Request::Install { provider: Codex, installer: Installer::Official };
+    let inspect = Request::InspectInstall(Codex);
+    let reviewed = Request::ReviewedInstall { provider: Codex, installer: Installer::Npm, preview: "a".into() };
+    let codex = postcard::to_stdvec(&Codex).unwrap();
+    assert_eq!(postcard::to_stdvec(&install).unwrap(), [&[16], codex.as_slice(), &[0]].concat());
+    assert_eq!(postcard::to_stdvec(&inspect).unwrap(), [&[17], codex.as_slice()].concat());
+    assert_eq!(postcard::to_stdvec(&reviewed).unwrap(), [&[18], codex.as_slice(), &[1, 1, b'a']].concat());
+    let replies = [Reply::Inventory(Inventory::default()), Reply::InstallFailed(InstallError::TimedOut), Reply::InstallProgress(InstallProgress::Started), Reply::NpmDownloaded { prefix: String::new() }];
+    assert_eq!(replies.map(|reply| postcard::to_stdvec(&reply).unwrap()[0]), [14, 15, 16, 17]);
+
+    let (tx, commands) = bounded(4);
+    let (responses, rx) = bounded(4);
+    let (events, seen) = bounded(4);
+    let transport = Transport::channels(tx, rx);
+    let negotiated = transport.version.clone();
+    let host = connect(
+        transport,
+        Box::new(move |e| {
+            let _ = events.send(e);
+        }),
+        |_| Ok(()),
+    )
+    .unwrap();
+    responses.send(FromHost::Welcome { facts: crate::server::facts() }).unwrap();
+    let wait = Duration::from_secs(2);
+    assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Ready(_))));
+    for (request, needed) in [(install, 9), (inspect, 10), (reviewed, 10)] {
+        negotiated.store(needed - 1, Ordering::Release);
+        let id = host.request(request.clone());
+        assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+        negotiated.store(needed, Ordering::Release);
+        let id = host.request(request.clone());
+        assert_eq!(commands.recv_timeout(wait).unwrap(), ToHost::Request { id, request });
+    }
+}
+
+#[test]
 fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspection() {
     use syntra_core::git::{AgentEdit, EditAction, GitQuery};
     let (tx, commands) = bounded(4);
     let (responses, rx) = bounded(4);
     let (events, seen) = bounded(8);
     let transport = Transport::channels(tx, rx);
-    transport.version.store(4, Ordering::Release);
+    let negotiated = transport.version.clone();
+    negotiated.store(4, Ordering::Release);
     let host = connect(
         transport,
         Box::new(move |e| {
@@ -91,8 +152,84 @@ fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspecti
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let id = host.request(Request::ProcessUsage);
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+    let profile = Request::ReadProfileImage { root: "/repo".into(), path: "a.png".into(), live: (syntra_core::event::ProviderKind::Codex, None), login: 1, at_ms: 1, offset: 0, expected: None };
+    let branch = Request::Utility { cwd: "/repo".into(), operation: syntra_core::command::Utility::WorktreeBranch("one".into()) };
+    let since = GitQuery::Since { worktree: "/repo".into(), head: "a".repeat(40), path: None };
+    let untracked = GitQuery::Untracked { worktree: "/repo".into(), path: "a".into() };
+    let queries = [GitQuery::ReviewTargets, GitQuery::ReviewBase, GitQuery::Copies, since, untracked, GitQuery::TurnStart].map(|query| Request::ReadGit { cwd: "/repo".into(), query });
+    for (version, request) in [4, 10].into_iter().flat_map(|version| queries.iter().chain([&profile, &branch]).map(move |request| (version, request.clone()))) {
+        negotiated.store(version, Ordering::Release);
+        let id = host.request(request);
+        assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+    }
+    negotiated.store(4, Ordering::Release);
     let id = host.request(Request::ReadGit { cwd: "/repo".into(), query: GitQuery::Worktrees });
     assert!(matches!(commands.recv_timeout(wait), Ok(ToHost::Request { id: got, request: Request::ReadGit { .. } }) if got == id));
+}
+
+#[test]
+fn followup_explicit_probe_is_downgraded_for_older_helpers() {
+    for version in [8, 10, 11] {
+        let (tx, commands) = bounded(4);
+        let (responses, rx) = bounded(4);
+        let (events, seen) = bounded(4);
+        let transport = Transport::channels(tx, rx);
+        transport.version.store(version, Ordering::Release);
+        let host = connect(
+            transport,
+            Box::new(move |e| {
+                let _ = events.send(e);
+            }),
+            |_| Ok(()),
+        )
+        .unwrap();
+        responses.send(FromHost::Welcome { facts: crate::server::facts() }).unwrap();
+        let wait = Duration::from_secs(2);
+        assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Ready(_))));
+        let launch = Launch { program: Program::Named("claude".into()), cwd: "/repo".into(), args: vec![], env: vec![] };
+        let process = ProcessId(12);
+        let probe = ToHost::Probe { process, launch: launch.clone() };
+        assert!(host.send(probe.clone()));
+        assert!(!host.send(probe.clone()));
+        assert_eq!(commands.recv_timeout(wait).unwrap(), if version < 11 { ToHost::Spawn { process, launch } } else { probe });
+    }
+}
+
+#[test]
+fn older_helpers_can_check_npm_but_never_offer_or_start_an_unprotected_install() {
+    use syntra_core::event::ProviderKind;
+    use syntra_core::maintenance::{Issue, Method, Report, Ticket};
+    let provider = ProviderKind::Codex;
+    let ticket = Ticket { executable: "cli".into(), provider, method: Method::Npm, installed: "1.0.0".into(), latest: "2.0.0".into(), channel: "latest".into() };
+    let launch = Launch { program: Program::Named("codex".into()), cwd: "/repo".into(), args: vec![], env: vec![] };
+    for version in [8, 10] {
+        let (tx, commands) = bounded(4);
+        let (responses, rx) = bounded(4);
+        let (events, seen) = bounded(4);
+        let transport = Transport::channels(tx, rx);
+        transport.version.store(version, Ordering::Release);
+        let host = connect(
+            transport,
+            Box::new(move |e| {
+                let _ = events.send(e);
+            }),
+            |_| Ok(()),
+        )
+        .unwrap();
+        responses.send(FromHost::Welcome { facts: crate::server::facts() }).unwrap();
+        let wait = Duration::from_secs(2);
+        assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Ready(_))));
+        let id = host.request(Request::Maintenance { launch: launch.clone(), provider, install: None });
+        assert!(matches!(commands.recv_timeout(wait), Ok(ToHost::Request { id: got, .. }) if got == id));
+        let report = Report { executable: "cli".into(), installed: Some("1.0.0".into()), latest: Some("2.0.0".into()), method: Method::Npm, channel: None, issue: None, ticket: Some(ticket.clone()) };
+        responses.send(FromHost::Reply { id, result: Ok(Reply::Maintenance(Box::new(report))) }).unwrap();
+        assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { result: Ok(Reply::Maintenance(r)), .. }) if r.issue == Some(Issue::Manual) && r.ticket.is_none()));
+        let id = host.request(Request::NpmDownload { launch: launch.clone(), ticket: Box::new(ticket.clone()) });
+        assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+        let id = host.request(Request::Maintenance { launch: launch.clone(), provider, install: Some(Box::new(ticket.clone())) });
+        assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+        assert!(commands.is_empty());
+    }
 }
 
 #[test]

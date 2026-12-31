@@ -66,7 +66,8 @@ impl Viewer {
         if self.more {
             let labels = [(Step::Copy, l.t(L::CopyPath)), (Step::Open, ui.say("Open externally", "Открыть в системе")), (Step::Reveal, l.t(L::Reveal))];
             let mut x = r.x + 8. * k;
-            for (step, name) in labels {
+            let direct = crate::effect::opens_directly(&self.page.source.path);
+            for (step, name) in labels.into_iter().filter(|(step, _)| direct || *step != Step::Open) {
                 let w = ui.measure(name, Style::Control).ceil() + 18. * k;
                 if x + w > r.right() - 8. * k {
                     bottom += size;
@@ -253,7 +254,7 @@ impl App {
                     let text_scale = ui.text_scale;
                     if let Some(expanded) = &v.content {
                         ui.text_scale *= expanded.zoom as f32 * 0.01;
-                        rich.view.expand_content(&expanded.block.kind, expanded.wrap);
+                        rich.view.expand_page(&expanded.block.kind, expanded.wrap, expanded.block.pages.as_ref().is_some_and(|p| p.from != 0));
                     }
                     rich.view.column_frame(ui, body, column, &mut rich.doc, &context, &mut effects);
                     ui.text_scale = text_scale;

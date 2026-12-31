@@ -126,8 +126,8 @@ impl App {
                 let anchor = Rect::new(d.area.x + 20., d.area.y + 44., 100., 1.);
                 match key {
                     Key::Escape => self.close_stats(),
-                    Key::Char('f' | 'F') if mods.ctrl => self.stats_action(Op::Menu(Menu::Search), anchor, cx),
-                    Key::Char('k' | 'K') if mods.ctrl => return false,
+                    Key::Char('f' | 'F') if mods.ctrl && !mods.alt => self.stats_action(Op::Menu(Menu::Search), anchor, cx),
+                    Key::Char('k' | 'K') if mods.ctrl && !mods.alt => return false,
                     Key::Home | Key::End | Key::PageDown | Key::PageUp => {
                         self.focused = None;
                         d.scroll = match key {
@@ -140,6 +140,8 @@ impl App {
                         if let Some((id, a, _)) = self.surface.actions.iter().find(|(_, a, r)| *r == Region::Document && self.focused.as_ref() == Some(a)) {
                             let bounds = self.surface.tree.nodes.iter().find(|n| n.id == *id).map_or(anchor, |n| n.bounds);
                             self.run(a.clone(), bounds, cx);
+                        } else if self.focused.as_ref().is_some_and(|a| !matches!(a, Action::Stats(_))) {
+                            return false;
                         }
                     }
                     Key::Tab | Key::Left | Key::Right | Key::Up | Key::Down => {

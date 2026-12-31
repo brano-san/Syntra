@@ -234,6 +234,8 @@ fn stop_is_busy_until_confirmation_and_cannot_be_submitted_twice() {
     let id = a.current().unwrap();
     let c = a.chats.get_mut(&id).unwrap();
     c.interrupt = c.live();
+    let update = Batch { session: id, from: c.revision, through: c.revision + 1, changes: Arc::new(vec![Change::Status(Box::new(c.status.clone()))]) };
+    a.update(Update::Session(update));
     frame(&mut a, 1100.);
     let stop = a.surface.tree.nodes.iter().find(|n| n.role == Role::Button && n.name == a.lang().t(L::Stop)).unwrap();
     assert!(!stop.enabled);
@@ -657,6 +659,86 @@ fn expansion_is_continuous_across_reversals_resize_and_split_with_no_footer() {
         assert_eq!(a.chats[&id].current().unwrap().view.following(), follow);
         assert_eq!(a.current(), Some(id));
         assert_eq!(a.focus, Region::Composer);
+    }
+}
+
+#[test]
+fn lifecycle_buttons_follow_connection_turn_and_billing_state() {
+    for width in [360., 1100.] {
+        let mut a = scene(1);
+        let id = a.current().unwrap();
+        let (conn, turn) = a.chats[&id].live().unwrap();
+        let chat = a.chats.get_mut(&id).unwrap();
+        chat.interrupt = chat.live();
+        chat.status.turn.as_mut().unwrap().interrupting = true;
+        frame(&mut a, width);
+        assert!(!a.surface.actions.iter().any(|(_, action, _)| matches!(action, Action::Stop(..))));
+        let chat = &a.chats[&id];
+        let mut status = chat.status.clone();
+        status.interrupt_rejections += 1;
+        status.turn.as_mut().unwrap().interrupting = false;
+        a.update(Update::Session(Batch { session: id, from: chat.revision, through: chat.revision + 1, changes: Arc::new(vec![Change::Status(Box::new(status))]) }));
+        frame(&mut a, width);
+        button(&a, &Action::Stop(id, conn, turn));
+        let chat = a.chats.get_mut(&id).unwrap();
+        chat.status.turn = None;
+        chat.meta.provider = ProviderKind::Claude;
+        chat.status.ready.as_mut().unwrap().capabilities.api_key_billing = true;
+        frame(&mut a, width);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Status && n.name.contains("API-ключ, оплата по расходу")));
+        let chat = a.chats.get_mut(&id).unwrap();
+        chat.status.wakeup_ms = Some(900000);
+        frame(&mut a, width);
+        button(&a, &Action::CancelWakeupWait(id, conn, 900000));
+    }
+}
+
+#[test]
+fn reopening_failed_chat_refreshes_history_and_preserves_draft() {
+    let mut a = scene(1);
+    frame(&mut a, 960.);
+    let id = a.current().unwrap();
+    a.update(Update::HistoryFailed(id));
+    a.drain();
+    let chat = a.chats.get_mut(&id).unwrap();
+    chat.editor.draft.text = "unsent draft".into();
+    chat.hide(&mut a.effects);
+    a.effects.clear();
+    chat.show(&mut a.effects);
+    assert!(matches!(a.effects.as_slice(), [Effect::OpenSession { meta, .. }] if meta.id == id));
+    let stored = StoredSession { meta: chat.meta.clone(), revision: 3, blocks: 1, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() };
+    a.effects.clear();
+    a.update(Update::HistoryReloaded { stored: Box::new(stored), streams: Vec::new(), failure: None });
+    a.drain();
+    let chat = &a.chats[&id];
+    assert!(chat.opened && !chat.history_failed);
+    assert_eq!(chat.revision, 3);
+    assert_eq!(chat.editor.draft.text.as_str(), "unsent draft");
+    assert!(a.effects.iter().any(|e| matches!(e, Effect::LoadIndex { session, stream: Scope::Foreground } if *session == id)));
+    assert!(!a.effects.iter().any(|e| matches!(e, Effect::Submit(_))));
+}
+
+#[test]
+fn review_api_key_is_visible_before_first_send_for_the_selected_profile() {
+    for width in [360., 1100.] {
+        let mut a = scene(0);
+        let id = a.current().unwrap();
+        let c = a.chats.get_mut(&id).unwrap();
+        c.meta.provider = ProviderKind::Claude;
+        c.meta.history = Default::default();
+        assert!(!c.started && c.status.ready.is_none());
+        let target = c.meta.root.target.clone();
+        let mut setup = model_setup("Sonnet");
+        let ProviderSetup::Ready { capabilities, .. } = &mut setup else { panic!() };
+        capabilities.api_key_billing = true;
+        a.setup.insert((ProviderKind::Claude, target.clone(), None), setup);
+        frame(&mut a, width);
+        let label = "API key, pay per use";
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Status && n.name.contains(label)));
+        assert!(a.account_rows(Some(id)).iter().any(|row| row.name.contains(label)));
+        a.setup.remove(&(ProviderKind::Claude, target, None));
+        frame(&mut a, width);
+        assert!(!a.surface.tree.nodes.iter().any(|n| n.name.contains(label)));
     }
 }
 

@@ -10,6 +10,10 @@ license.workspace = true
 name = "linux-playground"
 path = "examples/playground.rs"
 
+[[test]]
+name = "window"
+harness = false
+
 [target.'cfg(target_os = "linux")'.dependencies]
 crossbeam-channel.workspace = true
 glow = "0.18"
@@ -22,6 +26,8 @@ raw-window-handle = "0.6"
 skrifa = { version = "0.50", default-features = false, features = ["std"] }
 swash = { version = "0.2.11", default-features = false, features = ["std", "render"] }
 unicode-bidi.workspace = true
+wayland-client = { version = "0.31.14", features = ["system"] }
+wayland-protocols = { version = "0.32.12", features = ["client", "staging"] }
 winit = { version = "=0.31.0-beta.5", default-features = false, features = ["wayland", "wayland-dlopen", "x11"] }
 syntra-gfx.workspace = true
 bytemuck.workspace = true

@@ -10,13 +10,14 @@ pub(super) enum WorkGroup {
     Permission,
     Answer,
     Limit,
+    Interrupted,
     Failed,
     Running,
     Finished,
 }
 
 impl WorkGroup {
-    const ALL: [Self; 6] = [Self::Permission, Self::Answer, Self::Limit, Self::Failed, Self::Running, Self::Finished];
+    const ALL: [Self; 7] = [Self::Permission, Self::Answer, Self::Limit, Self::Interrupted, Self::Failed, Self::Running, Self::Finished];
 
     pub(super) fn label(self, lang: Lang, count: usize) -> String {
         let title = match (self, lang.0) {
@@ -24,6 +25,8 @@ impl WorkGroup {
             (Self::Answer, _) => lang.t(L::NeedsReply),
             (Self::Limit, true) => "Лимиты",
             (Self::Limit, false) => "Usage limits",
+            (Self::Interrupted, true) => "Прерваны",
+            (Self::Interrupted, false) => "Interrupted",
             (Self::Failed, true) => "Ошибки",
             (Self::Failed, false) => "Errors",
             (Self::Finished, true) => "Готово",
@@ -69,6 +72,7 @@ pub(super) struct Navigation {
     folded: [bool; WorkGroup::ALL.len()],
     pub stats: HashMap<TargetPath, Arc<GitStats>>,
     pub counts: HashMap<ProjectId, usize>,
+    pub title_numbers: HashMap<SessionId, usize>,
     pub waves: HashMap<SessionId, Instant>,
     pub clock: Option<Instant>,
     watched: Vec<TargetPath>,
@@ -89,6 +93,7 @@ impl Chat {
             Some(attention::Mark::Answer) if self.work_request().is_some_and(|(l, _)| l == L::NeedsPermission) => WorkGroup::Permission,
             Some(attention::Mark::Answer) => WorkGroup::Answer,
             _ if self.limit_phase.is_some() => WorkGroup::Limit,
+            _ if self.interrupted && self.status.failure.is_none() && self.work_activity() == Activity::Quiet => WorkGroup::Interrupted,
             Some(attention::Mark::Failed) => WorkGroup::Failed,
             _ if self.work_activity() == Activity::Running => WorkGroup::Running,
             _ if self.work_result == Some(syntra_core::records::WorkResult::Failed) => WorkGroup::Failed,
@@ -115,6 +120,7 @@ impl Chat {
             WorkGroup::Permission => L::NeedsPermission,
             WorkGroup::Answer => L::NeedsReply,
             WorkGroup::Limit => L::UsageStopped,
+            WorkGroup::Interrupted => L::ChatInterrupted,
             WorkGroup::Failed => L::ChatFailed,
             WorkGroup::Running => L::Running,
             WorkGroup::Finished => L::ChatFinished,
@@ -175,6 +181,8 @@ impl Navigation {
         for c in chats.values().filter(|c| c.persisted) {
             if c.work_activity() != Activity::Quiet || c.limit_phase.is_some() && !c.meta.archived {
                 *self.counts.entry(c.meta.project).or_default() += 1;
+            } else if c.interrupted && !c.meta.archived {
+                self.retained = true;
             } else if let Some(result) = c.work_result {
                 if result == syntra_core::records::WorkResult::Dismissed {
                     continue;
@@ -215,7 +223,8 @@ impl Navigation {
         let expanded = self.work_groups().filter(|(group, _)| !self.folded(*group)).count();
         let folded = groups - expanded;
         let limit = maximum.unwrap_or(total).min(total);
-        if self.retained && total > 1 && folded == 0 {
+        let interrupted = self.work_counts[WorkGroup::Interrupted as usize] > 0;
+        if self.retained && total > 1 && folded == 0 && !interrupted {
             let more = total > limit || total as f32 * card > height;
             let visible = limit.min(((height - if more { heading } else { 0. }) / card) as usize);
             rows.extend(self.order.iter().copied().take(visible).map(WorkRow::Chat));
@@ -224,7 +233,7 @@ impl Navigation {
             }
             return rows;
         }
-        let show_groups = folded > 0 || (total > 4 || total == 1) && self.work_counts[WorkGroup::Running as usize] != total;
+        let show_groups = folded > 0 || interrupted || (total > 4 || total == 1) && self.work_counts[WorkGroup::Running as usize] != total;
         let representatives = expanded.min(limit);
         let includes_finished = self.work_counts[WorkGroup::Finished as usize] > 0 && representatives == expanded;
         let headings = (folded + representatives - usize::from(includes_finished)) as f32 * heading;
@@ -372,8 +381,15 @@ impl App {
         for file in files {
             let path = std::path::Path::new(&file.path);
             let safe = path.components().all(|c| matches!(c, std::path::Component::Normal(_))) && !file.path.contains(['\n', '\r', '\0']) && !file.path.is_empty();
-            let patch = !file.binary && stats.baseline.is_some();
-            let action = if safe && (patch || !file.status.contains('D')) { Action::InspectChange(root.clone(), file.path.clone()) } else { Action::Disabled };
+            use syntra_core::git::GitFileKind;
+            let patch = file.kind.can_diff() && stats.baseline.is_some();
+            let action = if !safe || !file.kind.can_diff() && file.kind != GitFileKind::Binary || !patch && file.status.contains('D') {
+                Action::Disabled
+            } else if stats.untracked_copy(file) {
+                Action::InspectUntracked(root.clone(), file.path.clone())
+            } else {
+                Action::InspectChange(root.clone(), file.path.clone())
+            };
             let scope = match (file.status.as_bytes(), lang.0) {
                 (b"??", true) => "Новый файл",
                 (b"??", false) => "Untracked",
@@ -385,21 +401,17 @@ impl App {
                 ([_, _], false) => "Staged and unstaged",
                 _ => "",
             };
-            let count = if file.binary {
-                if lang.0 {
-                    "Двоичный".into()
-                } else {
-                    "Binary".into()
-                }
-            } else {
-                format!("+{}   −{}", file.additions, file.deletions)
-            };
+            let count = file_count(file, lang.0);
             let count = if scope.is_empty() { count } else { format!("{scope} · {count}") };
             if previous != Some(group(file)) {
                 previous = Some(group(file));
                 rows.push(Item::new(scope, Action::Disabled).decor(Decor::Heading));
             }
-            rows.push(Item::new(&file.path, action).help(format!("{}  {}\n{count}", file.status, file.path)).value(&count).decor(Decor::Change { additions: file.additions, deletions: file.deletions, binary: file.binary, status: file.status.clone() }));
+            let mut item = Item::new(&file.path, action).help(format!("{}  {}\n{count}", file.status, file.path)).value(&count);
+            if matches!(file.kind, GitFileKind::Text | GitFileKind::Binary) {
+                item = item.decor(Decor::Change { additions: file.additions, deletions: file.deletions, binary: file.kind == GitFileKind::Binary, status: file.status.clone() });
+            }
+            rows.push(item);
         }
         if stats.files.len() < stats.changed as usize {
             rows.push(Item::new(if lang.0 { "Показана часть файлов" } else { "File list truncated" }, Action::Disabled));
@@ -447,7 +459,7 @@ impl App {
             for id in ids[std::mem::take(&mut skip)..].iter().take(remaining) {
                 let Some(chat) = self.chats.get(id) else { continue };
                 let detail = self.working_detail(chat, &self.working_location(chat), now);
-                rows.push(Item::new(chat.title(self.lang()), Action::Working(*id)).help(detail));
+                rows.push(Item::new(self.navigation_title(chat), Action::Working(*id)).help(detail));
                 remaining -= 1;
             }
         }
@@ -464,11 +476,23 @@ impl App {
         project.unwrap_or(self.lang().t(L::NoProject))
     }
 
+    pub(super) fn navigation_title<'a>(&self, chat: &'a Chat) -> std::borrow::Cow<'a, str> {
+        let title = chat.title(self.lang());
+        if let Some(number) = self.navigation.title_numbers.get(&chat.meta.id) {
+            format!("#{number} · {title}").into()
+        } else {
+            title
+        }
+    }
+
     pub(super) fn working_location(&self, chat: &Chat) -> String {
-        let name = self.work_project(chat);
+        let project = self.projects.iter().find(|p| p.id == chat.meta.project && !chat.meta.projectless());
+        let name = project.map_or_else(|| self.lang().t(L::NoProject).to_owned(), |p| self.project_label(p));
         let target = self.lang().target(&chat.meta.root.target);
         if name.is_empty() {
             target
+        } else if project.is_some_and(|p| p.name != name && p.workspaces.first().is_some_and(|w| w.root.target == chat.meta.root.target)) {
+            name
         } else {
             format!("{name} · {target}")
         }
@@ -508,6 +532,21 @@ impl App {
     }
 }
 
+pub(super) fn file_count(file: &syntra_core::git::GitFile, ru: bool) -> String {
+    use syntra_core::git::GitFileKind::*;
+    match (file.kind, ru) {
+        (Text | Link, _) => format!("+{}   −{}", file.additions, file.deletions),
+        (Binary, true) => "Двоичный".into(),
+        (Binary, false) => "Binary".into(),
+        (Filtered, true) => "Фильтр Git не применён".into(),
+        (Filtered, false) => "Git filter not applied".into(),
+        (Unreadable, true) => "Файл недоступен".into(),
+        (Unreadable, false) => "File unavailable".into(),
+        (Uncounted, true) => "Строки не подсчитаны".into(),
+        (Uncounted, false) => "Lines not counted".into(),
+    }
+}
+
 pub(super) fn stats_detail(stats: &GitStats, ru: bool) -> String {
     let (counts, range, status) = git_summary(stats, ru);
     let label = if ru { "Папка" } else { "Folder" };
@@ -518,7 +557,7 @@ fn git_summary(stats: &GitStats, ru: bool) -> (String, String, String) {
     let base = stats.baseline.as_deref().map_or_else(|| if ru { "без коммитов".into() } else { "no commits".into() }, |base| format!("HEAD {}", base.get(..10).unwrap_or(base)));
     let branch = if stats.branch.is_empty() { "HEAD" } else { &stats.branch };
     let (a, d, f, s, u, n) = (stats.additions, stats.deletions, stats.changed, stats.staged, stats.unstaged, stats.untracked);
-    let partial = if !stats.partial {
+    let partial = if stats.coverage == syntra_core::git::GitCoverage::Complete {
         ""
     } else if ru {
         " · неполные данные"

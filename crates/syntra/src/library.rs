@@ -105,6 +105,10 @@ impl Writer {
     }
 
     fn add_workspace(&mut self, project: Option<ProjectId>, root: TargetPath) -> Result<(Option<Ticket<()>>, After)> {
+        if root.target.is_local() && syntra_host::unfinished_copy(&root.path) {
+            let reason = phrase!("Git has not finished this working copy, so files are missing.", "Git не закончил эту рабочую копию, часть файлов отсутствует.");
+            return Err(Error::Service(reason.into()));
+        }
         if let Some((project, workspace)) = self.known(project, &root) {
             let added = Update::WorkspaceAdded { project, workspace };
             if let Some(mut restored) = self.projects.get(&project).filter(|p| p.archived).cloned() {
@@ -182,22 +186,64 @@ impl Writer {
     }
 
     fn icon(&mut self, project: ProjectId, original: Option<Vec<u8>>, source: Option<Vec<u8>>, icon: IconState, info: Option<syntra_ui::effect::IconInfo>) -> Result<(Option<Ticket<()>>, After)> {
-        let mut known = self.projects.get(&project).cloned().ok_or_else(missing_project)?;
-        known.icon_revision = known.icon_revision.checked_add(1).ok_or_else(|| Error::Service(phrase!("This project has reached the icon revision limit.", "Достигнут предел числа версий значка этого проекта.").into()))?;
-        known.has_icon = original.is_some();
-        let ticket = self.store.set_icon_source(project, known.icon_revision, original, source)?;
-        Ok((Some(ticket), After::Updates(vec![Update::Project(known), Update::IconSource { project, info }, Update::ProjectIcon { project, icon }])))
+        let known = self.projects.get(&project).ok_or_else(missing_project)?;
+        let revision = known.icon_revision.checked_add(1).ok_or_else(|| Error::Service(phrase!("This project has reached the icon revision limit.", "Достигнут предел числа версий значка этого проекта.").into()))?;
+        let has_icon = original.is_some();
+        let ticket = self.store.set_icon_source(project, revision, original, source)?;
+        Ok((Some(ticket), After::Updates(vec![Update::IconSaved { project, revision, has_icon }, Update::IconSource { project, info }, Update::ProjectIcon { project, icon }])))
     }
 }
 
 impl Writer {
+    fn complete_history(&self, ticket: Ticket<()>) -> Result<()> {
+        if let Err(error) = ticket.wait() {
+            return Err(self.store.flush().err().unwrap_or(error).into());
+        }
+        Ok(())
+    }
+
+    fn commit(&self, batches: Vec<syntra_core::session::Batch>) -> Result<Vec<Update>> {
+        let shared = batches.first().is_some_and(|first| batches.iter().any(|b| b.session != first.session));
+        if !shared {
+            self.complete_history(self.store.commit_buffered(batches)?)?;
+            return Ok(Vec::new());
+        }
+        if self.store.commit_buffered(batches.clone()).map_err(Error::from).and_then(|ticket| self.complete_history(ticket)).is_ok() {
+            return Ok(Vec::new());
+        }
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for batch in batches {
+            groups.entry(batch.session).or_default().push(batch);
+        }
+        let mut failures = HashMap::new();
+        for (id, batches) in groups {
+            if let Err(error) = self.store.commit_buffered(batches).map_err(Error::from).and_then(|ticket| self.complete_history(ticket)) {
+                failures.insert(id, error.to_string());
+            }
+        }
+        if failures.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(Error::CommitFailures(failures))
+        }
+    }
+
     fn apply(&mut self, write: Write) -> Result<Vec<Update>> {
         let forgiving = matches!(&write, Write::Save(Effect::SaveDraft { .. } | Effect::SaveView { .. } | Effect::DeleteSession { .. } | Effect::ClearSession { .. }));
         let (written, after) = match write {
             Write::Import { session, batches, .. } => (Some(self.store.import_session(session.meta, batches)?), After::Nothing),
             Write::History { meta, expected, boundary } => (Some(self.store.set_history(*meta, expected, boundary)?), After::Nothing),
-            Write::Commit(batches) => (Some(self.store.commit_buffered(batches)?), After::Nothing),
-            Write::Submit { batch, draft_revision } => (Some(self.store.submit(batch, draft_revision)?), After::Nothing),
+            Write::Commit(batches) => return self.commit(batches),
+            Write::Submit { batch, draft_revision } => {
+                self.complete_history(self.store.submit(batch, draft_revision)?)?;
+                return Ok(Vec::new());
+            }
+            Write::Reload(id) => {
+                self.store.settle_disconnected(id, now_ms())?.wait()?;
+                let s = self.store.load(id)?.wait()?;
+                let stored = Box::new(syntra_ui::effect::StoredSession { meta: s.meta, revision: s.revision, blocks: s.blocks, workers: s.workers, draft: s.draft, view: s.view });
+                return Ok(vec![Update::HistoryReloaded { stored, streams: s.streams, failure: s.failure }]);
+            }
             Write::BindExternal { session, external, facts } => (Some(self.store.bind_external(session, external, facts)?), After::Nothing),
             Write::Facts { target, facts } => (Some(self.store.contact(target, facts)?), After::Nothing),
             Write::Fork { parent, session, .. } => (Some(self.store.fork_session(parent, session.meta, session.blocks, session.draft)?), After::Nothing),
@@ -205,7 +251,8 @@ impl Writer {
             Write::Save(effect) => self.save(effect)?,
             Write::Icon { project, original, source, icon, info } => self.icon(project, original, source, icon, info)?,
             Write::Decision(decision) => (Some(self.store.decision(decision)?), After::Nothing),
-            Write::Quota(quota) | Write::Reserve(_, _, quota) => (Some(self.store.save_quota(quota)?), After::Nothing),
+            Write::Quota(quota) => (Some(self.store.save_quota(quota)?), After::Nothing),
+            Write::Limits(quota) | Write::Reserve(_, _, quota) => (Some(self.store.save_limits(quota)?), After::Nothing),
             Write::Checkpoint | Write::Flush => (Some(self.store.request_flush()?), After::Nothing),
         };
         if let Some(ticket) = written {
@@ -219,8 +266,17 @@ impl Writer {
             After::Meta(session) => vec![Update::SessionMeta(self.store.load(session)?.wait()?.meta)],
             After::Updates(updates) => {
                 for update in &updates {
-                    if let Update::Project(project) = update {
-                        self.projects.insert(project.id, project.clone());
+                    match update {
+                        Update::Project(project) => {
+                            self.projects.insert(project.id, project.clone());
+                        }
+                        Update::IconSaved { project, revision, has_icon } => {
+                            if let Some(known) = self.projects.get_mut(project) {
+                                known.icon_revision = *revision;
+                                known.has_icon = *has_icon;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 updates
@@ -276,6 +332,7 @@ impl Shelf {
         let _read = syntra_gfx::diagnostics::span("storage");
         Ok(match effect {
             Effect::LoadTurnUsage { session, block, request } => Update::TurnUsage { request, usage: self.0.usage(session, block)?.wait()? },
+            Effect::LoadTurnGit { session, block, request } => Update::TurnGit { request, git: self.0.turn_git(session, block)?.wait()? },
             Effect::InspectTurn { session, block, request, native, russian } => {
                 let preview = self.0.turn(session, block, native, russian)?.wait()?;
                 Update::TurnDetails { request, preview: preview.map(Box::new) }

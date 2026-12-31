@@ -45,12 +45,29 @@ pub struct SessionMeta {
     pub active_ms: i64,
 }
 
+#[derive(Clone, Debug)]
+pub struct HistoryBackup {
+    pub path: String,
+    pub number: u16,
+    pub damaged: bool,
+    pub size: u64,
+    pub modified_ms: i64,
+}
+
 impl SessionMeta {
+    pub fn bind_external(&mut self, external: NativeId) {
+        if self.external_id.is_none() && self.provider == ProviderKind::Claude && self.history.source.is_none() && (self.history.forked_from.is_none() || self.history.branch.as_ref().is_some_and(|point| !point.native)) {
+            Arc::make_mut(&mut self.history).claude_unwritten = true;
+        }
+        self.external_id = Some(external);
+    }
+
     pub fn clear_context(&mut self) {
+        if !self.titled_by_user {
+            self.title.clear();
+        }
         self.settings.resume_window = None;
         self.external_id = None;
-        self.title.clear();
-        self.titled_by_user = false;
         self.history = Arc::new(SessionHistory { login: self.history.login, account: self.history.account, ..Default::default() });
     }
 
@@ -203,6 +220,8 @@ pub struct Draft {
     #[serde(skip)]
     pub requires_fresh_context: bool,
     #[serde(skip)]
+    pub automatic_model: Option<bool>,
+    #[serde(skip)]
     pub queued: Vec<Arc<QueueItem>>,
     #[serde(skip)]
     pub queued_edit: Option<QueueDraft>,
@@ -273,6 +292,8 @@ pub struct ViewState {
     pub work_duration: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread_result: Option<UnreadResult>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_turn: Option<(NativeId, u32)>,
     pub stream: Option<NativeId>,
@@ -446,6 +467,8 @@ pub struct Settings {
     pub logins: Vec<crate::quota::SavedLogin>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_logins: Vec<crate::quota::QuotaScope>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub npm_repairs: Vec<crate::maintenance::NpmRepair>,
     pub limit_policy: crate::quota::LimitPolicy,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub quota_pins: Vec<crate::quota::QuotaPin>,
@@ -466,6 +489,7 @@ pub struct Settings {
     pub enter_sends: bool,
     pub model_titles: bool,
     pub claude_model_titles: bool,
+    pub discover_cli_history: bool,
     pub prompt_suggestions: bool,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
@@ -489,12 +513,15 @@ pub struct Settings {
     pub appearance: Appearance,
     pub footer: ComposerFooter,
     pub git_stats: bool,
+    pub git_turns: bool,
     pub git_untracked: bool,
+    pub chat_copies: bool,
     pub working: bool,
     pub working_open: bool,
     pub working_limit: WorkingLimit,
     pub show_limits: bool,
     pub show_process_usage: bool,
+    pub keep_awake: bool,
     pub reset_times: bool,
     pub auto_refresh: bool,
     pub auto_updates: bool,
@@ -551,6 +578,7 @@ impl Default for Settings {
             window: None,
             logins: Vec::new(),
             hidden_logins: Vec::new(),
+            npm_repairs: Vec::new(),
             limit_policy: Default::default(),
             quota_pins: Vec::new(),
             table_zoom: 100,
@@ -568,6 +596,7 @@ impl Default for Settings {
             enter_sends: true,
             model_titles: true,
             claude_model_titles: true,
+            discover_cli_history: false,
             prompt_suggestions: true,
             sidebar_open: true,
             sidebar_width: 276.0,
@@ -590,12 +619,15 @@ impl Default for Settings {
             appearance: Appearance::default(),
             footer: ComposerFooter::default(),
             git_stats: true,
+            git_turns: false,
             git_untracked: true,
+            chat_copies: false,
             working: true,
             working_open: true,
             working_limit: WorkingLimit::default(),
             show_limits: true,
             show_process_usage: true,
+            keep_awake: false,
             reset_times: true,
             auto_refresh: true,
             auto_updates: true,
@@ -764,6 +796,8 @@ pub struct SavedContext {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionHistory {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub claude_unwritten: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<u64>,
     pub review: Option<ReviewOrigin>,
@@ -801,6 +835,8 @@ pub struct TurnPreview {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportStamp {
+    #[serde(default)]
+    pub record_digest: Option<[u8; 32]>,
     #[serde(default)]
     pub recovered: bool,
     #[serde(default)]

@@ -42,7 +42,7 @@ fn toolbar_tracks_source_locale_and_provider_changes() {
     app.settings.codex = false;
     assert!(!bar.current(&app, lang, 2000));
     app.settings.codex = true;
-    app.utc_offset_ms = 3600000;
+    app.zone = Zone::fixed(3600000);
     assert!(!bar.current(&app, lang, 2000));
     app.limits_bar = Some(bar);
     app.replace_quota(reading(80_000, 45.));
@@ -136,4 +136,55 @@ fn feedback31_ambiguous_names_do_not_bind_across_targets_or_reuse_pins() {
     let signed_out = Toolbar::new(&app, Lang(false), 100);
     assert!(signed_out.groups[0].gauges.is_empty());
     assert!(!signed_out.help.contains("example.test"));
+}
+
+#[test]
+fn a_blocked_account_shows_its_reset_and_waits_for_a_check_afterwards() {
+    let mut app = App::new(false);
+    let lang = Lang(false);
+    let mut cache = reading(3_600_000, 99.);
+    let scope = cache.entries()[0].scope.clone();
+    cache.observe(scope.clone(), 2000, QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Reported, buckets: vec![], coverage: QuotaCoverage::Patch, blocked: Some(true) });
+    app.replace_quota(cache);
+    let before = Toolbar::new(&app, lang, 3000);
+    let gauge = |bar: &Toolbar| bar.groups.iter().find(|g| g.provider == ProviderKind::Codex).unwrap().gauges[0].reading;
+    assert_eq!(gauge(&before), Reading::Threshold(BucketStatus::Exhausted));
+    assert!(before.help.contains(lang.t(L::Blocked)));
+    assert!(before.help.contains(lang.t(L::ResetsIn)), "{}", before.help);
+    assert!(before.ticking);
+    let after = Toolbar::new(&app, lang, 7_200_000);
+    assert_eq!(gauge(&after), Reading::AwaitingReset);
+    assert!(!after.help.contains(lang.t(L::Blocked)));
+    assert!(!app.quota_rows(Some(&scope)).iter().any(|row| row.name == lang.t(L::Blocked)));
+}
+
+#[test]
+fn an_exhausted_third_window_is_shown_before_the_usual_two() {
+    let mut app = App::new(false);
+    let lang = Lang(false);
+    let mut cache = reading(20_000_000, 40.);
+    let scope = cache.entries()[0].scope.clone();
+    let bucket = |id: &str, name: Option<&str>, minutes, percent, reset| QuotaBucket {
+        id: id.into(),
+        name: name.map(Into::into),
+        window_minutes: Some(minutes),
+        used_percent: Some(percent),
+        status: if percent >= 100. { BucketStatus::Exhausted } else { BucketStatus::Normal },
+        resets_at_ms: Some(reset),
+    };
+    let buckets = vec![bucket("five", None, 300, 40., 20_000_000), bucket("week", None, 10080, 30., 30_000_000), bucket("opus", Some("Opus"), 10080, 100., 3_600_000)];
+    cache.observe(scope, 2000, QuotaObservation { account: Some("other".into()), plan: None, availability: QuotaAvailability::Reported, buckets, coverage: QuotaCoverage::Full { asked_ms: 2000 }, blocked: Some(true) });
+    app.replace_quota(cache);
+    let bar = |now| {
+        let bar = Toolbar::new(&app, lang, now);
+        let group = bar.groups.into_iter().find(|g| g.provider == ProviderKind::Codex).unwrap();
+        (group.gauges.iter().map(|g| (g.window.clone(), g.reading)).collect::<Vec<_>>(), bar.help)
+    };
+    let (gauges, help) = bar(3000);
+    assert_eq!(gauges[0].1, Reading::Threshold(BucketStatus::Exhausted));
+    assert!(help.contains("Opus"), "{help}");
+    let (gauges, help) = bar(3_700_000);
+    assert_eq!(gauges.len(), 2);
+    assert!(gauges.iter().any(|(window, reading)| window.contains("Opus") && *reading == Reading::AwaitingReset), "{gauges:?}");
+    assert!(help.contains("Opus"), "{help}");
 }

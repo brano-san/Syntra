@@ -33,3 +33,78 @@ fn double_click_is_time_distance_and_button_sensitive() {
     assert_eq!(clicks.press(MouseButton::Right, later, 18., 5., 1.), 1);
     assert_eq!(clicks.press(MouseButton::Right, later + Duration::from_secs(2), 18., 5., 1.), 1);
 }
+
+fn focused(ordered: bool, now: Instant) -> Composition {
+    let mut composition = Composition::new(ordered);
+    composition.disabled();
+    composition.enabled(now);
+    composition
+}
+fn moved(ordered: bool, start: Instant) -> Composition {
+    let mut composition = focused(ordered, start);
+    assert!(composition.preedit(false, start));
+    assert!(!composition.preedit(false, start));
+    composition.disabled();
+    composition
+}
+
+#[test]
+fn a_commit_before_the_new_field_is_enabled_belongs_to_the_old_one() {
+    let start = Instant::now();
+    for ordered in [false, true] {
+        let mut composition = moved(ordered, start);
+        assert!(!composition.preedit(true, start));
+        assert!(!composition.preedit(false, start));
+        assert_eq!(composition.commit(start + Duration::from_secs(9)), Origin::Known);
+        assert_eq!(composition.commit(start), Origin::Unknown);
+        composition.enabled(start);
+        assert_eq!(composition.commit(start), Origin::New);
+    }
+}
+
+#[test]
+fn a_commit_that_fits_both_fields_is_dropped_only_where_events_can_be_late() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let mut x11 = moved(true, start);
+    x11.enabled(start);
+    assert_eq!(x11.commit(after(20)), Origin::New);
+    let mut wayland = moved(false, start);
+    wayland.enabled(start);
+    assert!(!wayland.preedit(false, after(10)));
+    assert_eq!(wayland.commit(after(20)), Origin::Unknown);
+    assert_eq!(wayland.commit(after(30)), Origin::New);
+    let mut wayland = moved(false, start);
+    wayland.enabled(start);
+    assert_eq!(wayland.commit(after(2500)), Origin::New);
+}
+
+#[test]
+fn a_new_composition_after_the_field_changed_owns_its_commit() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    for ordered in [false, true] {
+        let mut composition = moved(ordered, start);
+        composition.enabled(start);
+        assert!(composition.preedit(false, after(200)));
+        assert_eq!(composition.commit(after(300)), Origin::Known);
+        assert_eq!(composition.commit(after(310)), Origin::New);
+    }
+}
+
+#[test]
+fn an_empty_preedit_ends_the_composition_and_the_next_one_starts_anew() {
+    let start = Instant::now();
+    let mut composition = focused(false, start);
+    composition.preedit(false, start);
+    assert!(!composition.preedit(true, start));
+    assert!(composition.preedit(false, start));
+    assert!(!composition.preedit(true, start));
+    assert_eq!(composition.commit(start), Origin::Known);
+    assert_eq!(composition.commit(start), Origin::New);
+    composition.preedit(false, start);
+    composition.preedit(true, start);
+    composition.disabled();
+    composition.enabled(start);
+    assert_eq!(composition.commit(start), Origin::Unknown);
+}

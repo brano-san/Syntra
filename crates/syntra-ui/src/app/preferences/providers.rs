@@ -59,7 +59,7 @@ impl App {
                     };
                     choices.push((title, Value::Install(target, Box::new(ticket.clone()))));
                 }
-                choices.push((if l.0 { "Проверить ещё раз" } else { "Check again" }.into(), Value::Check));
+                choices.push((if l.0 { "Проверить снова" } else { "Check again" }.into(), Value::Check));
                 Value::NoAction
             }
             FieldKind::Preferred => {
@@ -78,16 +78,17 @@ impl App {
                 let catalogue = self.settings_models(p);
                 let profile = self.settings.defaults(p);
                 let current = self.settings.for_new_chat(p, catalogue);
-                let selected = if current.awaiting_catalog {
-                    let name = current.model.as_deref().map_or_else(|| p.suggested_model().into(), |id| models::names(l, catalogue, &ProviderSettings { model: Some(id.to_owned()), ..Default::default() }).0);
-                    let status = models::catalogue_status(l, catalogue, current.model.as_deref());
+                let missing = self.settings.suggestion_missing(p, catalogue);
+                let selected = if current.awaiting_catalog || missing {
+                    let name = current.model.as_deref().filter(|_| !missing).map_or_else(|| p.suggested_model().into(), |id| models::names(l, catalogue, &ProviderSettings { model: Some(id.to_owned()), ..Default::default() }).0);
+                    let status = models::catalogue_status(l, catalogue, current.model.as_deref().filter(|_| !missing));
                     choices.push((format!("{name} · {status}"), Value::Retry(p)));
                     Value::Retry(p)
                 } else {
                     Value::Model(current.model.map(DefaultModel::Id).unwrap_or(profile.model))
                 };
                 if !p.requires_model() {
-                    choices.push((if l.0 { "Автоматически" } else { "Provider default" }.into(), Value::Model(DefaultModel::Provider)));
+                    choices.push((l.t(L::DefaultModelValue).into(), Value::Model(DefaultModel::Provider)));
                 }
                 choices.extend(catalogue.iter().filter(|model| !model.unavailable && !model.id.is_empty() && model.id != "default").map(|model| (models::label(l, model), Value::Model(DefaultModel::Id(model.id.clone())))));
                 selected
@@ -170,6 +171,7 @@ impl App {
             return;
         }
         self.settings.toggle_provider(provider);
+        self.discovered = Default::default();
         self.prune_reminders();
         self.save_settings();
         self.suggestions = None;
@@ -193,6 +195,7 @@ impl App {
                 c.meta.settings = self.settings.for_project(&c.meta, models::catalogue(&self.setup, &c.meta));
                 c.meta.settings.permissions = access;
                 c.inherited_model = true;
+                c.chosen_model = false;
             }
         }
     }
@@ -246,7 +249,10 @@ impl App {
             }
         }
         if !catalog && selected.is_none() && self.settings.acp.len() < AcpAgent::ALL.len() {
-            rows.push(Item::new(say("Add provider…", "Добавить провайдера…"), A::Setting(Setting::Catalog)).help(say("Experimental ACP · CLI settings apply, including API charges", "Экспериментальный ACP · действуют настройки и тарифы CLI")));
+            rows.push(
+                Item::new(say("Add provider…", "Добавить провайдера…"), A::Setting(Setting::Catalog))
+                    .help(say("Experimental ACP · CLI settings and charges apply. The CLI may act without asking.", "Экспериментальный ACP · действуют настройки и тарифы CLI. CLI может действовать без запроса.")),
+            );
         }
         for p in ProviderKind::ALL.into_iter().chain(AcpAgent::ALL.iter().copied().map(ProviderKind::Acp)) {
             if selected.is_some_and(|provider| p != provider) || catalog && self.settings.enabled(p) {
@@ -304,10 +310,16 @@ impl App {
                 } else if current.awaiting_catalog {
                     p.suggested_model().into()
                 } else {
-                    l.t(L::ProviderDefault).into()
+                    l.t(L::DefaultModelValue).into()
                 };
             }
-            let hint = if current.awaiting_catalog { models::catalogue_status(l, catalogue, current.model.as_deref()) } else { "" };
+            let hint = if current.awaiting_catalog {
+                models::catalogue_status(l, catalogue, current.model.as_deref())
+            } else if self.settings.suggestion_missing(p, catalogue) {
+                l.t(L::ModelSubstituted)
+            } else {
+                ""
+            };
             rows.push(picker(FieldKind::Model(p), format!("{} · {}", p.label(), l.t(L::DefaultModel)), &model, hint));
             if p.is_acp() && !models::selection(catalogue, current.model.as_deref()).is_some_and(|m| !m.efforts.is_empty()) {
                 continue;
@@ -317,6 +329,14 @@ impl App {
         }
         if catalog || selected.is_some() {
             return rows;
+        }
+        if self.settings.enabled_providers().any(ProviderKind::has_local_history) {
+            let on = self.settings.discover_cli_history;
+            let mut item = Item::new(say("Check for new CLI chats", "Искать новые чаты CLI"), A::Setting(Setting::DiscoverHistory))
+                .help(say("On focus, read CLI history previews to count chats for open projects. No automatic import.", "При возврате в окно читать начало файлов истории CLI и считать чаты открытых проектов. Без автоматического импорта."))
+                .value(l.t(if on { L::On } else { L::Off }));
+            item.checked = Some(on);
+            rows.push(item);
         }
         rows.push(Item::new(Page::Hosts.label(l), A::Setting(Setting::Page(Page::Hosts))).help(say("Check installations and manage sign-in for each environment", "Проверить установку и вход отдельно для каждой среды")).value(say("Manage", "Управление")));
         rows

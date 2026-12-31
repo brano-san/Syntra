@@ -186,6 +186,10 @@ impl Layout {
         layout
     }
 
+    pub fn drafts(&self) -> &[TabDraft] {
+        &self.drafts
+    }
+
     pub fn take_drafts(&mut self) -> Vec<TabDraft> {
         std::mem::take(&mut self.drafts)
     }

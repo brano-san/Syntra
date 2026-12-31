@@ -73,7 +73,7 @@ impl App {
             },
         ];
         if let Some(link) = self.preferences.about_failure {
-            rows.push(Item::new(say("Could not open the browser", "Не удалось открыть браузер"), A::About(link, true)).value(say("Copy link", "Скопировать ссылку")));
+            rows.push(Item::new(say("Could not open the browser", "Не удалось открыть браузер"), A::About(link, true)).value(say("Copy link", "Копировать ссылку")));
         }
         rows.extend(self.update_rows());
         rows

@@ -6,6 +6,7 @@ pub mod ui;
 pub mod markdown;
 pub mod transcript;
 pub mod app;
+pub mod zone;
 mod strings;
 mod duration;
 mod icon;

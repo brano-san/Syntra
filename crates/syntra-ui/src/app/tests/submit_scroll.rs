@@ -6,10 +6,23 @@ use syntra_core::transcript::Block;
 fn append(a: &mut App, id: SessionId, body: Body) -> Arc<Block> {
     let c = &a.chats[&id];
     let block = Arc::new(Block { id: BlockId(c.blocks), revision: 1, at_ms: now_ms(), body });
-    let patch = Patch::Put { meta: BlockMeta::of(&block), block: block.clone() };
+    publish(a, id, block.clone());
+    block
+}
+
+fn delivery(a: &mut App, id: SessionId, mut block: Arc<Block>, next: Delivery) {
+    let prompt = Arc::make_mut(&mut block);
+    let Body::User { delivery, .. } = &mut prompt.body else { panic!() };
+    *delivery = next;
+    prompt.revision += 1;
+    publish(a, id, block);
+}
+
+fn publish(a: &mut App, id: SessionId, block: Arc<Block>) {
+    let c = &a.chats[&id];
+    let patch = Patch::Put { meta: BlockMeta::of(&block), block };
     a.update(Update::Session(Batch { session: id, from: c.revision, through: c.revision + 1, changes: Arc::new(vec![Change::Block { stream: Scope::Foreground, patch }]) }));
     a.drain();
-    block
 }
 
 fn reply(text: String) -> Body {
@@ -49,7 +62,7 @@ fn accepted(a: &mut App, p: Submission) -> Arc<Block> {
     let id = p.session;
     a.update(Update::SubmissionResult { session: id, message: p.message.clone(), stored: true });
     a.drain();
-    append(a, id, Body::User { answers: None, key: p.message, text: p.text, attachments: p.attachments, delivery: Delivery::Sent, steering: false })
+    append(a, id, Body::User { answers: None, key: p.message, text: p.text, attachments: p.attachments, delivery: Delivery::Accepted, steering: false })
 }
 
 fn assert_bottom(a: &App, id: SessionId) {
@@ -58,6 +71,35 @@ fn assert_bottom(a: &App, id: SessionId) {
     assert!(s.view.remaining().abs() <= 0.5);
     assert!(!a.surface.actions.iter().any(|(_, action, _)| *action == Action::Latest(id)));
     assert!(s.visible.contains(&(s.document.len() as u32 - 1)));
+}
+
+#[test]
+fn third_review_stop_is_available_while_claude_waits_for_a_turn() {
+    let (mut a, mut cx, id) = setup(1);
+    a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
+    let connection = a.chats[&id].status.connection.unwrap();
+    let expected = Effect::StopDeliveryWait { session: id, connection, message: "question".into() };
+    let prompt = append(&mut a, id, Body::User { answers: None, key: "question".into(), text: "Question".into(), attachments: vec![], delivery: Delivery::Sent, steering: false });
+    for (width, language) in [(500., Language::Russian), (1280., Language::English)] {
+        a.settings.language = language;
+        frame(&mut a, width);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Button && n.name == a.lang().t(L::Stop)));
+        let node = a.surface.actions.iter().find(|(_, act, _)| matches!(act, Action::StopDeliveryWait(..))).unwrap().0;
+        a.take_effects();
+        a.event(Event::A11yInvoke(node), &mut cx);
+        assert!(a.take_effects().contains(&expected));
+    }
+    a.focus_field(Field::Composer(id));
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    assert!(!a.take_effects().contains(&expected));
+    a.run_fork_command(id, "stop", "");
+    assert!(a.take_effects().contains(&expected));
+    delivery(&mut a, id, prompt, Delivery::Unconfirmed);
+    frame(&mut a, 1280.);
+    assert!(!a.surface.actions.iter().any(|(_, act, _)| matches!(act, Action::StopDeliveryWait(..))));
+    a.run(Action::StopDeliveryWait(id, connection, "question".into()), Rect::default(), &mut cx);
+    assert!(!a.take_effects().contains(&expected));
 }
 
 #[test]
@@ -73,7 +115,7 @@ fn visible_end_is_captured_before_draft_clear_and_not_recomputed_from_the_new_pr
             assert!(s.view.following());
             assert!(matches!(s.view.state().scroll, Scroll::Reading { .. }));
             let p = submit(&mut a, &mut cx, id, by_key);
-            accepted(&mut a, p);
+            let prompt = accepted(&mut a, p);
             for width in [1400., 820., 1160.] {
                 frame(&mut a, width);
                 assert_bottom(&a, id);
@@ -81,6 +123,7 @@ fn visible_end_is_captured_before_draft_clear_and_not_recomputed_from_the_new_pr
             append(&mut a, id, reply("new streamed lines\n".repeat(36)));
             frame(&mut a, 1400.);
             assert_bottom(&a, id);
+            delivery(&mut a, id, prompt, Delivery::Accepted);
         }
     }
 }

@@ -12,6 +12,14 @@ fn reply(rpc: &Value, result: Value) -> io::Result<()> {
 fn error(rpc: &Value, message: &str) -> io::Result<()> {
     send(json!({"id":rpc,"error":{"code":if message=="unknown method"{-32601}else{-32602},"message":message}}))
 }
+fn history(thread: &str) -> String {
+    format!(".codex/sessions/2026/01/01/rollout-2026-01-01T10-00-00-{thread}.jsonl")
+}
+
+fn record(payload: Value) -> Value {
+    json!({"type":"event_msg","timestamp":super::claude::iso(millis()),"payload":payload})
+}
+
 fn limits(pct: [u32; 2]) -> Value {
     let window = |i: usize, mins: u64| json!({"usedPercent":pct[i],"windowDurationMins":mins,"resetsAt":millis()/1000+mins*60});
     json!({"limitId":"codex","limitName":null,"normalModelSlug":null,"primary":window(0,300),"secondary":window(1,10080),"credits":{"hasCredits":false,"unlimited":false,"balance":"0"},"individualLimit":null,"spendControlReached":null,"planType":"prolite","rateLimitReachedType":null})
@@ -237,6 +245,9 @@ impl Driver for Codex {
                 chat.settings_updated()
             }
             "turn/start" if !chat.active => {
+                for payload in [json!({"type":"task_started"}), json!({"type":"user_message","message":content(&p["input"])})] {
+                    remember(&history(&chat.key), record(payload))?;
+                }
                 let arrived = super::receipt(&p["input"]);
                 let changed = ["model", "approvalPolicy", "sandboxPolicy", "effort", "serviceTier"].iter().any(|&field| !p[field].is_null() && p[field] != chat.settings[field]);
                 chat.configure(p);
@@ -281,6 +292,7 @@ impl Driver for Codex {
                     chat.text("partial before limit", "commentary")?;
                     chat.usage(&self.quota)?;
                     chat.active = false;
+                    chat.ended();
                     let mut turn = chat.turn_info("failed");
                     turn["error"] = json!({"message":"Usage limit reached","codexErrorInfo":"usageLimitExceeded","additionalDetails":null});
                     notify("turn/completed", json!({"threadId":chat.key,"turn":turn}))?;
@@ -519,8 +531,12 @@ impl Chat {
         self.status_changed(&[])?;
         notify("turn/started", json!({"threadId":self.key,"turn":turn}))
     }
+    fn ended(&self) {
+        remember_later(history(&self.key), record(json!({"type":"task_complete"})));
+    }
     fn end(&mut self, status: &str) -> io::Result<()> {
         self.active = false;
+        self.ended();
         if status == "completed" {
             if self.completed.len() >= 128 {
                 self.completed.pop_front();
@@ -571,6 +587,7 @@ impl Chat {
             self.piece(&item, chunk)?;
         }
         item["text"] = json!(text);
+        remember(&history(&self.key), record(json!({"type":"agent_message","message":text})))?;
         send(self.completed(&self.turn, item))
     }
     fn answer(&mut self, text: &str) -> io::Result<()> {

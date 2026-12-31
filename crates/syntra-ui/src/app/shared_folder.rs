@@ -9,6 +9,7 @@ pub(super) struct Review {
     filled: bool,
     owners: Vec<SessionId>,
     includes_background: bool,
+    copy: bool,
 }
 
 impl Review {
@@ -54,7 +55,7 @@ impl App {
         owners.sort_unstable();
         let draft = &c.editor.draft;
         let filled = c.attaching == 0 && (!draft.text.trim().is_empty() || !draft.attachments.is_empty());
-        Some(Review { session: c.meta.id, root: c.meta.root.clone(), provider: c.meta.provider, revision: draft.revision, filled, owners, includes_background })
+        Some(Review { session: c.meta.id, root: c.meta.root.clone(), provider: c.meta.provider, revision: draft.revision, filled, owners, includes_background, copy: self.can_copy(c) })
     }
 
     pub(super) fn shared_folder_items(&self, review: Arc<Review>) -> Vec<Item> {
@@ -72,6 +73,9 @@ impl App {
             if let Some(other) = self.chats.get(owner) {
                 items.push(Item::new(show, Action::Reveal(*owner, None)).value(&other.title(l)).help(self.working_detail(other, &location, now_ms())));
             }
+        }
+        if self.chats.get(&id).is_some_and(|c| self.can_copy(c)) {
+            items.push(Item::new(l.t(L::NewCopy), Action::NewCopy(id)));
         }
         items.push(Item::new(choose, Action::Open(Panel::Select(id, Selector::Project))));
         items.push(cancel);
@@ -96,11 +100,22 @@ pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, po
         [owner] => (show, Action::Reveal(*owner, None)),
         _ => (ui.say("Show chats", "Показать чаты"), list.clone()),
     };
+    let copy = review.copy.then(|| (l.t(L::NewCopy), Action::NewCopy(review.session)));
     let send = if review.filled { Action::SendShared(review) } else { Action::Disabled };
-    let controls = [owners, (l.t(L::QueueContinue), send)];
-    let widths = controls.each_ref().map(|(name, _)| ui.measure(name, Style::Control).ceil() + 16. * k);
+    let mut controls = vec![owners, (l.t(L::QueueContinue), send)];
+    let mut widths = controls.iter().map(|(name, _)| ui.measure(name, Style::Control).ceil() + 16. * k).collect::<Vec<_>>();
+    let mut fits = true;
+    if let Some(copy) = copy {
+        let width = ui.measure(copy.0, Style::Control).ceil() + 16. * k;
+        if widths.iter().sum::<f32>() + width <= area.w {
+            controls.insert(1, copy);
+            widths.insert(1, width);
+        } else {
+            fits = false;
+        }
+    }
     let row = ui.line_height(Style::Control).max(22. * k) + 6. * k;
-    let full = widths.iter().sum::<f32>().max(320. * k) <= area.w && area.h >= row + 24. * k;
+    let full = fits && widths.iter().sum::<f32>().max(320. * k) <= area.w && area.h >= row + 24. * k;
     let head = Rect::new(area.x, area.y, area.w, if full { area.h - row - 6. * k } else { area.h.min(34. * k) });
     let text = if !full || ui.measure(&warning, Style::Caption) + 150. * k > head.w { ui.say("Shared folder", "Общая папка") } else { &warning };
     let width = ui.label(head, text, Style::Caption, p.amber) + 10. * k;

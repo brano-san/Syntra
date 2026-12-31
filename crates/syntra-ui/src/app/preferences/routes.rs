@@ -18,6 +18,12 @@ pub(super) struct History {
     pub(super) forward: Vec<Visit>,
 }
 
+impl History {
+    fn visits(&mut self) -> impl Iterator<Item = &mut Visit> {
+        self.back.iter_mut().chain(&mut self.forward)
+    }
+}
+
 pub(super) struct Visit {
     page: Page,
     route: Route,
@@ -53,6 +59,22 @@ impl Visit {
         p.reveal = false;
         p.follow_check = false;
         self
+    }
+}
+
+impl State {
+    pub(in crate::app) fn covered_editor(&mut self, editor: EditorId) -> Option<&mut Editor> {
+        self.font_search.iter_mut().map(|s| &mut s.editor).chain(self.history.visits().map(|p| &mut p.editor)).find(|e| e.id == editor)
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn covered(&self) -> impl Iterator<Item = &Editor> {
+        self.history.back.iter().chain(&self.history.forward).map(|p| &p.editor)
+    }
+
+    pub(in crate::app) fn search_covered(&mut self, editor: EditorId) -> bool {
+        let parent = self.history.visits().find(|p| p.editor.id == editor);
+        parent.map(|p| p.query = true).is_some()
     }
 }
 

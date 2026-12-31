@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use syntra_core::update::Failure;
+use syntra_core::update::{Failure, Obstacle};
 
 #[cfg(test)]
 mod tests;
@@ -17,10 +17,13 @@ const USERS: &str = ".syntra-running.lock";
 const PENDING: &str = ".syntra-update.pending";
 const CONFIRMED: &str = ".syntra-update.confirmed";
 const TOKEN: &str = "SYNTRA_UPDATE_TOKEN";
+const FAILED: &str = "SYNTRA_UPDATE_FAILED";
+const CANDIDATE: &str = if cfg!(windows) { ".exe" } else { ".new" };
+const REASONS: [(&str, Failure); 7] = [("restart", Failure::Restart), ("save", Failure::Save), ("processes", Failure::Processes), ("output", Failure::Output), ("invalid", Failure::Invalid), ("io", Failure::Io), ("busy", Failure::Busy)];
 const ACK_LIMIT: Duration = Duration::from_secs(60);
 
 type Hash = [u8; 32];
-type Start = fn(&Path, Option<u128>) -> Result<Child, Failure>;
+type Start = fn(&Path, Result<u128, Failure>) -> Result<Child, Failure>;
 
 pub(super) fn io(error: std::io::Error) -> Failure {
     match error.kind() {
@@ -64,33 +67,33 @@ struct Local {
     original: Identity,
     users: File,
     handover: Option<Record>,
+    replaced: bool,
+    start: Start,
     stage: Mutex<Option<Pending>>,
 }
 
-pub(crate) struct Installation(Option<Local>);
+pub(crate) struct Installation(Result<Local, Option<Obstacle>>);
 
 impl Installation {
     pub(crate) fn open(before_relaunch: impl FnOnce()) -> Result<Self, Failure> {
         let exe = std::env::current_exe().and_then(fs::canonicalize).map_err(io)?;
         let token = std::env::var(TOKEN).ok().and_then(|t| u128::from_str_radix(&t, 16).ok());
-        Self::at(exe, token, |path, id| {
-            before_relaunch();
-            launch(path, id)
-        })
+        Self::at(exe, token, launch, before_relaunch)
     }
 
-    fn at(exe: PathBuf, token: Option<u128>, start: impl FnOnce(&Path, Option<u128>) -> Result<Child, Failure>) -> Result<Self, Failure> {
-        if !files::unmanaged(&exe) {
-            return Ok(Self(None));
-        }
+    fn at(exe: PathBuf, token: Option<u128>, start: Start, before_relaunch: impl FnOnce()) -> Result<Self, Failure> {
         let root = exe.parent().ok_or(Failure::Invalid)?.to_owned();
-        if exists(&root.join(".syntra-managed"))? {
-            return Ok(Self(None));
+        let packaged = exists(&root.join(".syntra-managed"));
+        if let Err(obstacle) = files::updatable(&exe, std::env::var_os("HOME").map(PathBuf::from)) {
+            return Ok(Self(Err(obstacle.filter(|_| packaged == Ok(false)))));
+        }
+        if packaged? {
+            return Ok(Self(Err(None)));
         }
         let locks = lock_file(&root.join(GATE)).and_then(|gate| lock_file(&root.join(USERS)).map(|users| (gate, users)));
         let (gate, users) = match locks {
             Ok(files) => files,
-            Err(Failure::Io) if !exists(&root.join(PENDING))? => return Ok(Self(None)),
+            Err(Failure::Io) if !exists(&root.join(PENDING))? => return Ok(Self(Err(None))),
             Err(error) => return Err(error),
         };
         let acquired = gate.try_lock().map_err(lock_error);
@@ -104,34 +107,65 @@ impl Installation {
         }
         let current = regular(&exe)?;
         let original = identity(&current)?;
-        let local = Local { exe, root, original, users, handover, stage: Mutex::new(None) };
+        let mut local = Local { exe, root, original, users, handover, replaced: false, start, stage: Mutex::new(None) };
         if let Some(ticket) = handover {
             if digest(&current)? != ticket.to {
                 return Err(Failure::Invalid);
             }
+        } else if local.foreign(&current)?.is_some() {
+            local.replaced = true;
         } else if let Some(ticket) = pending {
             local.users.try_lock().map_err(lock_error)?;
             let changed = local.restore(ticket)?;
             local.users.unlock().map_err(io)?;
             if changed {
                 drop(gate);
-                start(&local.exe, None)?;
+                before_relaunch();
+                start(&local.exe, Err(Failure::Restart))?;
                 return Err(Failure::Restart);
             }
         } else {
             local.clean_confirmed()?;
         }
         local.users.try_lock_shared().map_err(lock_error)?;
-        Ok(Self(Some(local)))
+        Ok(Self(Ok(local)))
     }
 
     pub(crate) fn managed(&self) -> bool {
-        self.0.is_none()
+        self.0.is_err()
+    }
+
+    pub(crate) fn obstacle(&self) -> Option<Obstacle> {
+        match &self.0 {
+            Ok(local) => local.replaced.then(|| Obstacle::Replaced(local.exe.to_string_lossy().into_owned())),
+            Err(obstacle) => obstacle.clone(),
+        }
+    }
+
+    pub(crate) fn settle(&mut self) -> Result<(), Failure> {
+        let local = self.0.as_mut().map_err(|_| Failure::Unsupported)?;
+        local.settle()?;
+        local.replaced = false;
+        Ok(())
+    }
+
+    pub(crate) fn sweep(&self) {
+        let Ok(local) = &self.0 else { return };
+        let abandoned = files::candidates(&local.root);
+        if abandoned.is_empty() {
+            return;
+        }
+        let Ok(_gate) = local.exclusive() else { return };
+        for path in abandoned {
+            let _ = fs::remove_file(path);
+        }
+        let _ = local.users.unlock();
+        let _ = local.users.try_lock_shared();
     }
 
     pub(crate) fn candidate(&self) -> Result<PathBuf, Failure> {
-        let local = self.0.as_ref().ok_or(Failure::Unsupported)?;
-        if identity(&regular(&local.exe)?)? != local.original {
+        let local = self.0.as_ref().map_err(|_| Failure::Unsupported)?;
+        if local.replaced || identity(&regular(&local.exe)?)? != local.original {
             return Err(Failure::Invalid);
         }
         let id = files::nonce()?;
@@ -144,7 +178,7 @@ impl Installation {
     }
 
     pub(crate) fn seal(&self, path: &Path, expected: Hash) -> Result<(), Failure> {
-        let local = self.0.as_ref().ok_or(Failure::Unsupported)?;
+        let local = self.0.as_ref().map_err(|_| Failure::Unsupported)?;
         let mut stage = local.stage.lock().map_err(|_| Failure::Busy)?;
         let pending = stage.as_mut().filter(|s| local.staged(s.id) == path && s.file.is_none()).ok_or(Failure::Invalid)?;
         pending.file = Some((files::stage(path, expected)?, expected));
@@ -152,7 +186,7 @@ impl Installation {
     }
 
     pub(crate) fn confirm(&self) {
-        let Some(local) = &self.0 else { return };
+        let Ok(local) = &self.0 else { return };
         let Some(ticket) = local.handover else { return };
         let pending = local.root.join(PENDING);
         let done = local.root.join(CONFIRMED);
@@ -164,15 +198,57 @@ impl Installation {
     }
 
     pub(crate) fn restart(&self, candidate: &Path) -> Result<(), Failure> {
-        let local = self.0.as_ref().ok_or(Failure::Unsupported)?;
-        local.restart(candidate, launch)
+        let local = self.0.as_ref().map_err(|_| Failure::Unsupported)?;
+        local.restart(candidate, local.start)
+    }
+
+    pub(crate) fn reopen(&self, reason: Failure) -> Result<(), Failure> {
+        let local = self.0.as_ref().map_err(|_| Failure::Unsupported)?;
+        local.relaunch(reason, local.start)
     }
 }
 
 impl Local {
     fn staged(&self, id: u128) -> PathBuf {
-        let suffix = if cfg!(windows) { "exe" } else { "new" };
-        self.root.join(format!(".syntra-{id:032x}.{suffix}"))
+        self.root.join(format!(".syntra-{id:032x}{CANDIDATE}"))
+    }
+
+    fn foreign(&self, current: &File) -> Result<Option<(Record, PathBuf)>, Failure> {
+        for (name, unconfirmed) in [(PENDING, true), (CONFIRMED, false)] {
+            let marker = self.root.join(name);
+            if let Some(ticket) = record(&marker)? {
+                let live = digest(current)?;
+                if live != ticket.to && !(unconfirmed && live == ticket.from) {
+                    return Ok(Some((ticket, marker)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn settle(&self) -> Result<(), Failure> {
+        let gate = lock_file(&self.root.join(GATE))?;
+        gate.try_lock().map_err(lock_error)?;
+        let current = regular(&self.exe)?;
+        if identity(&current)? != self.original {
+            return Err(Failure::Restart);
+        }
+        let Some((ticket, marker)) = self.foreign(&current)? else { return Ok(()) };
+        self.discard(ticket);
+        match matches_file(&ticket.backup(&self.root), ticket.from) {
+            Err(Failure::Invalid) => {
+                fs::remove_file(marker).map_err(io)?;
+                sync_dir(&self.root)
+            }
+            _ => self.cleanup(ticket, &marker),
+        }
+    }
+
+    fn discard(&self, ticket: Record) {
+        let path = self.staged(ticket.id);
+        if matches_file(&path, ticket.to).is_ok() {
+            let _ = fs::remove_file(path);
+        }
     }
 
     fn exclusive(&self) -> Result<File, Failure> {
@@ -251,10 +327,7 @@ impl Local {
         } else if live != ticket.from {
             return Err(Failure::Invalid);
         }
-        let path = self.staged(ticket.id);
-        if exists(&path)? && matches_file(&path, ticket.to).is_ok() {
-            let _ = fs::remove_file(path);
-        }
+        self.discard(ticket);
         self.cleanup(ticket, &marker)?;
         Ok(live == ticket.to)
     }
@@ -271,11 +344,18 @@ impl Local {
 
     fn restart(&self, candidate: &Path, start: Start) -> Result<(), Failure> {
         let result = self.install(candidate, start);
-        if result.is_err() && regular(&self.exe).and_then(|f| identity(&f)) == Ok(self.original) {
-            let _ = self.users.unlock();
-            start(&self.exe, None)?;
+        if let Err(reason) = result {
+            self.relaunch(reason, start)?;
         }
         result
+    }
+
+    fn relaunch(&self, reason: Failure, start: Start) -> Result<(), Failure> {
+        if regular(&self.exe).and_then(|file| identity(&file)) == Ok(self.original) {
+            let _ = self.users.unlock();
+            start(&self.exe, Err(reason))?;
+        }
+        Ok(())
     }
 
     fn install(&self, candidate: &Path, start: Start) -> Result<(), Failure> {
@@ -291,7 +371,7 @@ impl Local {
         files::publish(&self.root, &ticket)?;
         let switched = self.replace(candidate, id, ticket);
         let released = self.users.unlock().map_err(io);
-        let mut child = match switched.and(released).and_then(|()| start(&self.exe, Some(ticket.id))) {
+        let mut child = match switched.and(released).and_then(|()| start(&self.exe, Ok(ticket.id))) {
             Ok(child) => child,
             Err(e) => {
                 self.restore(ticket)?;
@@ -333,13 +413,17 @@ impl Local {
     }
 }
 
-fn launch(path: &Path, id: Option<u128>) -> Result<Child, Failure> {
+pub(super) fn failed() -> Option<Failure> {
+    let value = std::env::var_os(FAILED)?;
+    Some(REASONS.iter().find(|(name, _)| value == *name).map_or(Failure::Restart, |(_, reason)| *reason))
+}
+
+fn launch(path: &Path, id: Result<u128, Failure>) -> Result<Child, Failure> {
     let mut command = Command::new(path);
     command.env("SYNTRA_RESTARTED_FROM", env!("CARGO_PKG_VERSION"));
-    if let Some(id) = id {
-        command.env(TOKEN, format!("{id:032x}")).env_remove("SYNTRA_UPDATE_FAILED");
-    } else {
-        command.env_remove(TOKEN).env("SYNTRA_UPDATE_FAILED", "1");
-    }
+    match id {
+        Ok(id) => command.env(TOKEN, format!("{id:032x}")).env_remove(FAILED),
+        Err(reason) => command.env_remove(TOKEN).env(FAILED, REASONS.iter().find(|(_, failure)| *failure == reason).map_or("restart", |(name, _)| name)),
+    };
     command.spawn().map_err(|_| Failure::Restart)
 }

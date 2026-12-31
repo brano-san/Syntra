@@ -15,6 +15,7 @@ mod input;
 #[cfg(test)]
 mod tests;
 use labels::*;
+pub(super) use labels::menu_title;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Menu {

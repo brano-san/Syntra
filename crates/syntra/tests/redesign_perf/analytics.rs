@@ -133,7 +133,7 @@ fn seed(store: &Store) {
                         tool_ms: Some(weight * 450),
                         ..Default::default()
                     };
-                    Change::Turn(TurnRecord { turn: format!("t{n}").into(), source: None, first: n * 2, end: n * 2 + 2, completed: true, failed: false, interrupted: false, user_prompt: Some(true), usage: Some(usage), summary: Some(Arc::new(summary)) })
+                    Change::Turn(TurnRecord { git: None, turn: format!("t{n}").into(), source: None, first: n * 2, end: n * 2 + 2, completed: true, failed: false, interrupted: false, user_prompt: Some(true), usage: Some(usage), summary: Some(Arc::new(summary)) })
                 })
                 .collect();
             store.commit_buffered(vec![Batch { session: id, from: 0, through: 1, changes: Arc::new(changes) }]).unwrap().wait().unwrap();
@@ -273,7 +273,7 @@ fn interactive_dashboard() {
                 scene.1 = Some(time + Duration::from_millis(i * 33));
                 if matches!(i, 4 | 25) {
                     let label = if i == 4 { "Объём" } else { "Сетка" };
-                    let id = scene.accessibility().unwrap().nodes.iter().find(|n| n.role == Role::Button && n.name.contains(label)).unwrap().id;
+                    let id = scene.accessibility().unwrap().nodes.iter().find(|n| n.role == Role::ToggleButton && n.name.contains(label)).unwrap().id;
                     scene.event(Event::A11yInvoke(id), &mut desk);
                 }
                 frame(&mut scene, &mut screen);
@@ -305,7 +305,7 @@ fn interactive_dashboard() {
             }
             let mut action = |label: &str| {
                 let tree = scene.accessibility().unwrap();
-                let rect = tree.nodes.iter().rev().find(|n| matches!(n.role, Role::Button | Role::MenuItem) && n.bounds.x > 300. && n.name.contains(label)).unwrap_or_else(|| panic!("missing {label}")).bounds;
+                let rect = tree.nodes.iter().rev().find(|n| matches!(n.role, Role::Button | Role::ToggleButton | Role::MenuItem) && n.bounds.x > 300. && n.name.contains(label)).unwrap_or_else(|| panic!("missing {label}")).bounds;
                 let x = rect.x + rect.w * 0.5;
                 let y = rect.y + rect.h * 0.5;
                 scene.event(Event::MouseMove { x, y, mods: Mods::NONE }, &mut desk);
@@ -439,12 +439,12 @@ fn december_trends_and_cache_views() {
         };
         let mut zoom = None;
         for _ in 0..15 {
-            zoom = action(&mut scene, Role::Button, "Tracked dates", "Дни наблюдения");
+            zoom = action(&mut scene, Role::ToggleButton, "Tracked dates", "Дни наблюдения");
             if let Some(key) = zoom {
                 let top = scene.accessibility().unwrap().nodes.iter().find(|n| n.id == key).unwrap().bounds.y;
                 scroll(&mut scene, top.min(245. * dpi) - top, &mut desk);
                 render(&mut scene, &mut screen);
-                zoom = action(&mut scene, Role::Button, "Tracked dates", "Дни наблюдения");
+                zoom = action(&mut scene, Role::ToggleButton, "Tracked dates", "Дни наблюдения");
                 break;
             }
             scroll(&mut scene, -140., &mut desk);
@@ -461,7 +461,7 @@ fn december_trends_and_cache_views() {
         r.chart.splice(0..0, (2..27).map(|i| Bucket { label: format!("2026-12-{i:02}"), ..Default::default() }));
         scene.0.update(Update::Statistics { request, report: Some(Arc::new(r)) });
         render(&mut scene, &mut screen);
-        let zoom = action(&mut scene, Role::Button, "Tracked dates", "Дни наблюдения").unwrap();
+        let zoom = action(&mut scene, Role::ToggleButton, "Tracked dates", "Дни наблюдения").unwrap();
         assert!(scene.accessibility().unwrap().nodes.iter().any(|n| n.id == zoom && n.enabled));
         scene.event(Event::A11yInvoke(zoom), &mut desk);
         render(&mut scene, &mut screen);

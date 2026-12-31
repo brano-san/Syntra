@@ -114,7 +114,7 @@ impl Stream {
         if delta.is_empty() || id.is_empty() || turn.is_empty() {
             return;
         }
-        if self.active.as_ref().is_none_or(|t| t.as_str() != turn) && self.closed.iter().any(|old| old.as_str() == turn) {
+        if self.active.as_ref().is_none_or(|t| t.as_str() != turn) && self.over(turn) {
             let background = self.items.lookup(turn, id).and_then(|item| item.command.as_ref()).is_some_and(|op| op.background);
             if method != "item/commandExecution/outputDelta" || !background {
                 return;
@@ -182,7 +182,7 @@ fn conversational_choices(text: &str) -> Option<Arc<[Question]>> {
             choices.push(QuestionChoice { label: label.trim().to_owned(), description: String::new() });
         } else {
             choices.reverse();
-            return Some(Arc::from([Question { id: "0".into(), header: String::new(), text: line.to_owned(), choices, multiple: false, free_text: true, secret: false }]));
+            return Some(Arc::from([Question { id: "0".into(), header: String::new(), text: line.to_owned(), choices, multiple: false, optional: false, free_text: true, secret: false }]));
         }
     }
     None
@@ -211,7 +211,7 @@ fn async_questions(v: &Value) -> Option<Arc<[Question]>> {
                 choices.push(QuestionChoice { label: field(option)?, description: String::new() });
             }
         }
-        questions.push(Question { id: i.to_string(), header: String::new(), text, choices, multiple: false, free_text: true, secret: false });
+        questions.push(Question { id: i.to_string(), header: String::new(), text, choices, multiple: false, free_text: true, secret: false, optional: false });
     }
     Some(questions.into())
 }

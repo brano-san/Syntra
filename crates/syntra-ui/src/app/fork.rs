@@ -141,9 +141,9 @@ impl App {
         let say = |en, ru| if l.0 { ru } else { en };
         let reason = if self.closing || self.current() != Some(session) || c.scope != Scope::Foreground || !self.settings.enabled(c.meta.provider) || !claude && name != "fork" {
             Some(l.t(L::SlashDenied))
-        } else if let Some(reason) = utility::input_error(c, args) {
+        } else if let Some(reason) = utility::input_error(c, args).filter(|_| name != "stop") {
             Some(l.t(reason))
-        } else if self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == session)) {
+        } else if name != "stop" && self.requests.values().any(|r| matches!(r, Request::Clipboard(Recipient::Composer(s)) | Request::Files(s) if *s == session)) {
             Some(say("Finish selecting files or pasting before running this command.", "Перед запуском команды завершите выбор файлов или вставку текста."))
         } else if c.fork_revision.is_some() {
             Some(say("Wait for the current fork to finish.", "Дождитесь создания предыдущей ветки чата."))
@@ -163,6 +163,11 @@ impl App {
             return;
         }
         if name == "stop" {
+            if let Some((connection, message)) = c.delivery_wait() {
+                self.effects.push(Effect::StopDeliveryWait { session, connection, message });
+                self.clear_fork_command(session);
+                return;
+            }
             let Some((connection, turn)) = c.live().filter(|_| c.status.link == Link::Ready && c.interrupt.is_none() && c.status.ready.as_ref().is_some_and(|r| r.capabilities.interrupt) && c.status.turn.as_ref().is_some_and(|t| !t.interrupting)) else {
                 let reason = if c.status.turn.is_none() {
                     say("No active response to stop in this chat.", "В этом чате нет активного ответа для остановки.")
@@ -198,7 +203,7 @@ impl App {
         } else if connection.is_some() && name != "restart" && !c.status.ready.as_ref().is_some_and(|r| r.capabilities.fork) {
             Some(say("This connection does not support forking. Open a new chat instead.", "Текущее подключение не поддерживает ветки. Откройте новый чат."))
         } else if name == "restart" && c.workers.active() != Default::default() {
-            Some(say("Finish active tasks and subagents before restarting Claude.", "Перед перезапуском Claude завершите активные задачи и работу субагентов."))
+            Some(say("Finish active tasks and subagents before restarting Claude.", "Перед перезапуском Claude завершите активные задачи и работу подагентов."))
         } else {
             None
         };

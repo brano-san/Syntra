@@ -65,7 +65,7 @@ fn dismissal_does_not_answer_a_blocking_request() {
     let mut s = shop.start(false, 1120, 900, 1.25);
     s.select(0, "Codex");
     s.say(0, "question");
-    s.wait("live question", |t| has(t, Role::Edit, "Your answer"));
+    s.wait("live question", |t| has(t, Role::Edit, "Your answer") && has(t, Role::Button, "Send"));
     s.click(Role::Button, "Dismiss question");
     let t = s.tree();
     assert!(!has(&t, Role::Edit, "Your answer"));

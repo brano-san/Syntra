@@ -14,7 +14,7 @@ fn fifty_agents_do_not_steal_the_other_panes_focus_or_move_its_reading_position(
     s.pair();
     s.say(1, "text Anchor");
     s.answer("Anchor");
-    s.say(0, "agents 50");
+    s.say(0, "agents 50 quick");
     s.wait("all workers are active", |t| has(t, Role::Button, "50 agents · 0 tasks"));
     let input = s.in_pane(1, Role::Edit, "");
     s.hit(input.bounds);

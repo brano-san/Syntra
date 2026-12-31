@@ -44,11 +44,29 @@ impl App {
         }
     }
 
+    pub(super) fn account_line(&self, c: &Chat) -> Option<String> {
+        let meta = &c.meta;
+        if c.started || c.scope != Scope::Foreground || !self.settings.enabled(meta.provider) || meta.history.login.is_none() && self.login_scopes(meta.provider, &meta.root.target).len() < 2 {
+            return None;
+        }
+        Some(format!("{} · {}", if self.lang().0 { "Аккаунт" } else { "Account" }, self.login_name(&meta.quota_scope())))
+    }
+
     pub(super) fn login_scopes(&self, provider: ProviderKind, target: &Target) -> Vec<QuotaScope> {
         let mut scopes = vec![QuotaScope { login: None, provider, target: target.clone() }];
         scopes.extend(self.settings.logins.iter().filter(|p| p.scope.provider == provider && p.scope.target == *target && p.scope.login.is_some()).map(|p| p.scope.clone()));
         scopes.retain(|scope| !self.settings.hidden_logins.contains(scope));
         scopes
+    }
+
+    pub(super) fn api_key_billing(&self, scope: &QuotaScope, chat: Option<&Chat>) -> bool {
+        if scope.provider != ProviderKind::Claude {
+            return false;
+        }
+        if let Some(ready) = chat.filter(|c| c.meta.quota_scope() == *scope && c.status.link == Link::Ready).and_then(|c| c.status.ready.as_ref()) {
+            return ready.capabilities.api_key_billing;
+        }
+        matches!(self.setup.get(&(scope.provider, scope.target.clone(), scope.login)), Some(ProviderSetup::Ready { capabilities, .. }) if capabilities.api_key_billing)
     }
 
     pub(super) fn account_rows(&self, id: Option<SessionId>) -> Vec<Item> {
@@ -67,6 +85,9 @@ impl App {
                 rows.push(Item::new(format!("{} · {}", provider.label(), l.target(target)), Action::Disabled).decor(Decor::Heading));
                 for scope in scopes {
                     let mut name = self.login_name(&scope);
+                    if self.api_key_billing(&scope, chat) {
+                        name.push_str(say(" · API key, pay per use", " · API-ключ, оплата по расходу"));
+                    }
                     if preferred == scope.login {
                         name.push_str(say(" · Default", " · По умолчанию"))
                     }
@@ -84,7 +105,7 @@ impl App {
                         if let Some(plan) = q.plan.as_deref().filter(|s| quota::public_label(s)) {
                             detail.push(plan.to_string());
                         }
-                        if q.blocked == Some(true) {
+                        if quota::still_blocked(q, now_ms()) {
                             detail.push(l.t(L::Blocked).into())
                         } else {
                             for m in q.ordered().into_iter().take(2) {
@@ -226,6 +247,7 @@ impl App {
                     login.preferred = false;
                 }
                 self.settings.hidden_logins.push(scope);
+                self.prune_reminders();
                 self.limits_bar = None;
                 self.save_settings();
                 self.return_to_accounts();

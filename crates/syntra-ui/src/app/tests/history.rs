@@ -6,6 +6,134 @@ use syntra_core::document::BlockMeta;
 use syntra_core::transcript::Block;
 
 #[test]
+fn focus_discovery_is_opt_in_and_discards_late_results_after_opt_out() {
+    let mut app = scene(1);
+    let mut window = Window::default();
+    let focus = |app: &mut App, window: &mut Window| {
+        app.event(Event::Focus(false), window);
+        app.event(Event::Focus(true), window);
+        app.take_effects().into_iter().find_map(|effect| match effect {
+            Effect::DiscoverHistory { request, workspaces } => Some((request, workspaces)),
+            _ => None,
+        })
+    };
+    assert!(focus(&mut app, &mut window).is_none());
+    app.setting(preferences::Setting::DiscoverHistory);
+    app.projects[1].archived = true;
+    app.hosts.clear();
+    let (request, workspaces) = focus(&mut app, &mut window).unwrap();
+    assert_eq!(focus(&mut app, &mut window).unwrap().0, request);
+    assert_eq!(workspaces.len(), 2);
+    assert!(workspaces.iter().all(|w| w.root.target.is_local()));
+    app.setting(preferences::Setting::DiscoverHistory);
+    let workspace = workspaces[0].clone();
+    let mut listing = Listing::default();
+    listing.rows.push(Arc::new(Preview {
+        lineage: Default::default(),
+        provider: ProviderKind::Claude,
+        file: TargetPath { target: Target::Local, path: "history.jsonl".into() },
+        source: HistorySource { session: "test".into(), profile: 1, directory: workspace.root.path.to_string(), agent: None },
+        size: 1,
+        title: "Test conversation".into(),
+        model: None,
+        date: None,
+        at_ms: 0,
+        last_activity_ms: 0,
+        count: Some(1),
+        damaged: false,
+    }));
+    let groups = vec![crate::effect::CliHistory { provider: ProviderKind::Claude, workspace, listing }];
+    app.update(Update::DiscoveredHistory { request, groups });
+    app.drain();
+    assert!(app.discovery_label().is_none());
+    assert!(focus(&mut app, &mut window).is_none());
+    app.setting(preferences::Setting::DiscoverHistory);
+    assert!(app.discovery_label().is_none());
+}
+
+#[test]
+fn found_chats_open_on_the_import_page_and_go_to_the_folder_they_were_found_in() {
+    let mut app = scene(1);
+    let mut cx = Window::default();
+    app.setting(preferences::Setting::DiscoverHistory);
+    app.projects[1].archived = true;
+    app.hosts.clear();
+    app.event(Event::Focus(false), &mut cx);
+    app.event(Event::Focus(true), &mut cx);
+    let (request, workspaces) = app.take_effects().into_iter().find_map(|e| if let Effect::DiscoverHistory { request, workspaces } = e { Some((request, workspaces)) } else { None }).unwrap();
+    let groups = workspaces
+        .iter()
+        .map(|workspace| {
+            let nested = format!("{}/nested", workspace.root.path);
+            crate::effect::CliHistory { provider: ProviderKind::Codex, workspace: workspace.clone(), listing: import_listing_rows(&["", &nested]) }
+        })
+        .collect();
+    app.update(Update::DiscoveredHistory { request, groups });
+    app.drain();
+    app.run(Action::OpenDiscovered, Rect::default(), &mut cx);
+    assert!(app.import_active());
+    assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::BrowseImport { .. })));
+    for width in [1200., 520.] {
+        frame(&mut app, width);
+        assert!(app.surface.actions.iter().any(|(_, action, _)| *action == Action::Import(Pick::Menu(import::Menu::Discovered))), "{width}");
+    }
+    app.choose_import(Pick::Menu(import::Menu::Discovered));
+    frame(&mut app, 1200.);
+    assert!(app.surface.actions.iter().any(|(_, action, _)| *action == Action::Import(Pick::Discovered(1))));
+    app.choose_import(Pick::Discovered(1));
+    app.choose_import(Pick::SelectAll);
+    app.choose_import(Pick::Import);
+    let owner = app.projects.iter().find(|p| p.workspaces.contains(&workspaces[1])).unwrap().id;
+    assert_ne!(owner, app.projects.iter().find(|p| p.workspaces.contains(&workspaces[0])).unwrap().id);
+    for source in ["key-0", "key-1"] {
+        let request = next_archive(&mut app, source, owner.0);
+        app.imported(request, None, 0);
+    }
+    app.choose_import(Pick::Refresh);
+    assert!(app.take_effects().iter().any(|e| matches!(e, Effect::BrowseImport { provider: ProviderKind::Codex, .. })));
+    frame(&mut app, 1200.);
+    assert!(!app.surface.actions.iter().any(|(_, action, _)| *action == Action::Import(Pick::Menu(import::Menu::Discovered))));
+}
+
+#[test]
+fn found_chats_of_a_folder_in_two_projects_wait_for_a_choice_and_the_last_group_stays_reachable() {
+    let mut app = scene(1);
+    let mut cx = Window::default();
+    app.setting(preferences::Setting::DiscoverHistory);
+    app.hosts.clear();
+    let mut twin = app.projects.iter().find(|p| !p.archived && p.workspaces.iter().any(|w| w.root.target.is_local())).unwrap().clone();
+    let shared = twin.workspaces.iter().find(|w| w.root.target.is_local()).unwrap().clone();
+    twin.id = ProjectId(9_001);
+    twin.workspaces = vec![Workspace { id: WorkspaceId(9_001), ..shared.clone() }];
+    app.projects.push(twin);
+    app.event(Event::Focus(false), &mut cx);
+    app.event(Event::Focus(true), &mut cx);
+    let request = app.take_effects().into_iter().find_map(|e| if let Effect::DiscoverHistory { request, .. } = e { Some(request) } else { None }).unwrap();
+    let other = app.projects.iter().filter(|p| !p.archived).flat_map(|p| &p.workspaces).find(|w| w.root.target.is_local() && w.root.path != shared.root.path).unwrap().clone();
+    let groups = [&shared, &other].map(|workspace| crate::effect::CliHistory { provider: ProviderKind::Codex, workspace: workspace.clone(), listing: import_listing_rows(&[&workspace.root.path]) });
+    let mut groups = groups;
+    Arc::make_mut(&mut groups[1].listing.rows[0]).source.session = "other".into();
+    app.update(Update::DiscoveredHistory { request, groups: groups.into() });
+    app.drain();
+    app.run(Action::OpenDiscovered, Rect::default(), &mut cx);
+    frame(&mut app, 1200.);
+    assert!(app.surface.tree.nodes.iter().any(|n| n.name.contains("Несколько совпадений")));
+    let switcher = |app: &App| app.surface.actions.iter().any(|(_, action, _)| *action == Action::Import(Pick::Menu(import::Menu::Discovered)));
+    assert!(switcher(&app));
+    let mut imported = app.chats.values().next().unwrap().meta.clone();
+    imported.provider = ProviderKind::Codex;
+    imported.root = shared.root.clone();
+    Arc::make_mut(&mut imported.history).source = Some(HistorySource { session: "key-0".into(), profile: 8, directory: shared.root.path.to_string(), agent: None });
+    app.discovered.remove(&imported);
+    frame(&mut app, 1200.);
+    assert!(switcher(&app));
+    app.choose_import(Pick::Discovered(0));
+    frame(&mut app, 1200.);
+    assert!(!switcher(&app));
+    assert!(!app.surface.tree.nodes.iter().any(|n| n.name.contains("Несколько совпадений")));
+}
+
+#[test]
 fn import_paging_selected_filter_cancel_and_late_results() {
     let mut a = scene(1);
     a.settings.claude = false;
@@ -201,7 +329,15 @@ fn import_context_invalidates_review_on_recipient_profile_or_draft_changes() {
 
 fn reviewed_transfer(a: &mut App, id: SessionId, cx: &mut Window) -> Action {
     a.show(Panel::Chat(id), Rect::default());
-    let open = Action::Open(Panel::Transfer(id));
+    let provider = if a.chats[&id].meta.provider == ProviderKind::Claude { ProviderKind::Codex } else { ProviderKind::Claude };
+    reviewed_transfer_to(a, id, QuotaScope { login: None, provider, target: a.chats[&id].meta.root.target.clone() }, cx)
+}
+
+fn reviewed_transfer_to(a: &mut App, id: SessionId, scope: QuotaScope, cx: &mut Window) -> Action {
+    if a.popup.is_none() {
+        a.show(Panel::Chat(id), Rect::default());
+    }
+    let open = Action::Open(Panel::Transfer(id, scope));
     assert!(a.popup.as_ref().unwrap().entries.iter().any(|entry| entry.action == open));
     a.run(open, Rect::default(), cx);
     let list = a.popup.as_ref().unwrap();
@@ -280,7 +416,7 @@ fn transfer_never_opens_on_cancel_changed_account_or_unavailable_destination() {
         assert!(a.take_effects().is_empty());
         assert_eq!(a.current(), Some(id));
         if case == 1 {
-            assert_eq!(a.transfer_item(id).unwrap().action, Action::Disabled);
+            assert_eq!(a.transfer_items(id)[0].action, Action::Disabled);
         }
     }
 }
@@ -292,7 +428,8 @@ fn transfer_prefills_only_the_selected_range_of_a_completed_message() {
         let at = |byte| TextPosition { block: BlockId(i), leaf: Leaf::Text, byte, after: false };
         let selection = Some((at(6), at(0)));
         a.chats.get_mut(&id).unwrap().current_mut().unwrap().view = TranscriptView::new(id, ViewState { selection, ..Default::default() });
-        assert_eq!(a.selected_transfer(id).as_deref(), expected);
+        let scope = QuotaScope { login: None, provider: ProviderKind::Codex, target: a.chats[&id].meta.root.target.clone() };
+        assert_eq!(a.selected_transfer(id, &scope).as_deref(), expected);
     }
 }
 
@@ -420,13 +557,14 @@ fn feedback35_source_scoped_listing_mapping_and_projectless_retry() {
         }
         app.update(Update::ImportListing { request, listing });
         frame(app, 1100.);
-        assert!(has(app, Pick::Select(0)));
-        assert!(!has(app, Pick::Select(1)));
-        choose(app, Pick::Select(0));
+        assert!(has(app, Pick::Select(request, 0)));
+        assert!(!has(app, Pick::Select(request, 1)));
+        choose(app, Pick::Select(request, 0));
+        request
     };
     choose(&mut a, Pick::Source(linux.clone()));
     assert!(a.take_effects().iter().any(|e| matches!(e,Effect::BrowseImport{target,..} if target==&linux)));
-    browse(&mut a, &linux);
+    let earlier = browse(&mut a, &linux);
     assert!(!has(&a, Pick::Import));
     let p = project(7, "Пример");
     let w = p.workspaces[1].clone();
@@ -441,9 +579,12 @@ fn feedback35_source_scoped_listing_mapping_and_projectless_retry() {
     assert!(a.take_effects().into_iter().any(|e| matches!(e,Effect::ImportOne { workspace,entry,.. } if entry.file.target==linux && workspace.id==w.id)));
     choose(&mut a, Pick::Cancel);
     choose(&mut a, Pick::Source(Target::Local));
-    assert!(!has(&a, Pick::Select(0)));
+    assert!(!a.popup.as_ref().unwrap().entries.iter().any(|item| matches!(item.action, Action::Import(Pick::Select(..)))));
     a.projects.clear();
-    browse(&mut a, &Target::Local);
+    let current = browse(&mut a, &Target::Local);
+    assert_ne!(earlier, current);
+    a.choose_import(Pick::Select(earlier, 0));
+    frame(&mut a, 1100.);
     assert!(has(&a, Pick::Import));
     let import = |app: &mut App| {
         choose(app, Pick::Import);
@@ -473,7 +614,65 @@ fn feedback35_source_scoped_listing_mapping_and_projectless_retry() {
     assert!(!has(&a, Pick::Import));
 }
 
-fn import_listing_rows(dirs: &[&str]) -> Listing {
+#[test]
+fn peer_review_opens_an_editable_request_and_never_sends_it() {
+    use syntra_core::git::{GitData, GitQuery, ReviewBase};
+    let commit = "c".repeat(40);
+    for case in 0..4 {
+        let (mut a, id) = imported();
+        a.settings.language = Language::English;
+        let mut cx = Window::default();
+        let c = a.chats.get_mut(&id).unwrap();
+        c.meta.provider = ProviderKind::Codex;
+        c.meta.settings.permissions = PermissionMode::Full;
+        let root = c.meta.root.clone();
+        let panel = Panel::Transfer(id, QuotaScope { login: None, provider: ProviderKind::Claude, target: root.target.clone() });
+        a.setup.insert((ProviderKind::Claude, root.target.clone(), None), model_setup("Recipient"));
+        a.show(Panel::Chat(id), Rect::default());
+        let item = a.popup.as_ref().unwrap().entries.iter().find(|entry| entry.action == Action::PeerReview(id)).unwrap();
+        assert!(item.name.contains("Check with another agent: Claude"));
+        a.take_effects();
+        a.run(Action::PeerReview(id), Rect::default(), &mut cx);
+        let effects = a.take_effects();
+        let [Effect::ReadGit { request, root: asked, query: GitQuery::ReviewBase }] = effects.as_slice() else { panic!("{effects:?}") };
+        assert_eq!(asked, &root);
+        let base = || Ok(GitData::ReviewBase(ReviewBase { commit: commit.clone(), against: "origin/main".into() }));
+        match case {
+            0 => a.update(Update::GitData { request: *request, data: base() }),
+            1 => a.update(Update::GitData { request: *request, data: Err("No base".into()) }),
+            2 => {
+                a.settings.claude = false;
+                a.update(Update::GitData { request: *request, data: base() });
+            }
+            _ => {
+                a.show(Panel::Settings, Rect::default());
+                a.update(Update::GitData { request: *request, data: base() });
+            }
+        }
+        a.drain();
+        if case != 0 {
+            assert!(!a.popup.as_ref().is_some_and(|p| p.kind == panel));
+            assert_eq!(a.toast.is_some(), case != 3);
+            continue;
+        }
+        let popup = a.popup.as_ref().unwrap();
+        assert_eq!(popup.kind, panel);
+        let text = popup.editor.draft.text.clone();
+        assert!(text.contains(&format!("Base commit: {commit} (shared with origin/main)")) && text.contains(&format!("git diff {commit}")) && text.contains("do not edit"));
+        assert!(popup.entries.iter().any(|entry| entry.name.contains("no read-only guarantee")));
+        let confirm = popup.entries.iter().find(|entry| matches!(entry.action, Action::AddContext(..))).unwrap();
+        assert!(confirm.name.contains("Ask for approval"));
+        let confirm = confirm.action.clone();
+        a.run(confirm, Rect::default(), &mut cx);
+        let new = a.current().unwrap();
+        assert_ne!(new, id);
+        assert_eq!((a.chats[&new].meta.provider, a.chats[&new].meta.settings.permissions), (ProviderKind::Claude, PermissionMode::Ask));
+        assert_eq!(a.chats[&new].editor.draft.text, text);
+        assert!(a.take_effects().iter().all(|effect| !matches!(effect, Effect::Agent(_) | Effect::Submit(_) | Effect::Enqueue { .. } | Effect::OpenSession { .. })));
+    }
+}
+
+pub(super) fn import_listing_rows(dirs: &[&str]) -> Listing {
     let mut listing = Listing::default();
     for (i, &directory) in dirs.iter().enumerate() {
         listing.rows.push(Arc::new(Preview {
@@ -493,10 +692,11 @@ fn import_listing_rows(dirs: &[&str]) -> Listing {
     }
     listing
 }
-fn browse_import(app: &mut App, listing: Listing) {
+pub(super) fn browse_import(app: &mut App, listing: Listing) -> u64 {
     app.choose_import(Pick::Provider(ProviderKind::Codex));
     let request = app.take_effects().into_iter().rev().find_map(|e| if let Effect::BrowseImport { request, .. } = e { Some(request) } else { None }).unwrap();
     app.import_listing(request, listing);
+    request
 }
 fn next_archive(app: &mut App, source: &str, project: u64) -> u64 {
     let (request, id, entry) = app
@@ -531,8 +731,11 @@ fn import_exact_paths_manual_reset_refresh_and_removed_destination_retry() {
     app.projects.retain(|p| p.id != ProjectId(1));
     let mut changed = listing;
     changed.rows.reverse();
-    browse_import(&mut app, changed);
+    let listed = browse_import(&mut app, changed);
     app.choose_import(Pick::Sort(true));
+    app.choose_import(Pick::Import);
+    assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::ImportOne { .. })));
+    app.choose_import(Pick::Set(Some(0), D::None));
     app.choose_import(Pick::Import);
     app.choose_import(Pick::Import);
     for (i, p) in [(7, 0), (6, 0), (5, 7), (4, 0), (3, 0), (2, 7), (1, 0)] {
@@ -550,7 +753,7 @@ fn import_exact_paths_manual_reset_refresh_and_removed_destination_retry() {
     app.imported(request, None, 0);
     let request = next_archive(&mut app, "key-0", 2);
     app.imported(request, Some(SessionId(201)), 0);
-    app.choose_import(Pick::Select(2));
+    app.choose_import(Pick::Select(listed, 2));
     app.choose_import(Pick::Import);
     next_archive(&mut app, "key-5", 0);
 }
@@ -562,11 +765,11 @@ fn import_large_source_selection_survives_back_forward_and_late_results() {
     let stale = app.take_effects().into_iter().find_map(|e| if let Effect::BrowseImport { request, .. } = e { Some(request) } else { None }).unwrap();
     let mut listing = import_listing_rows(&vec!["D:/Projects/Atlas"; 8192]);
     listing.unreadable = 2;
-    browse_import(&mut app, listing);
+    let listed = browse_import(&mut app, listing);
     app.import_listing(stale, Listing::default());
     app.choose_import(Pick::Page(407));
     app.choose_import(Pick::SelectPage);
-    app.choose_import(Pick::Select(0));
+    app.choose_import(Pick::Select(listed, 0));
     app.category(preferences::Page::General);
     assert!(app.settings_history(true));
     assert!(app.import_active());
@@ -618,6 +821,51 @@ fn import_settings_search_slash_and_category_preserve_the_active_chat() {
 }
 
 #[test]
+fn a_draft_for_another_account_names_it_before_sending_and_leaves_the_source_alone() {
+    let (mut a, id) = imported();
+    let mut cx = Window::default();
+    a.settings.language = Language::English;
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.provider = ProviderKind::Claude;
+    c.meta.external_id = Some("original".into());
+    let target = c.meta.root.target.clone();
+    let source = c.meta.clone();
+    let draft = c.editor.draft.clone();
+    let scope = |login| QuotaScope { login: Some(login), provider: ProviderKind::Claude, target: target.clone() };
+    for (login, name) in [(71, "Work"), (72, "Signed out"), (73, "Unchecked")] {
+        a.settings.logins.push(SavedLogin { scope: scope(login), name: name.into(), preferred: false });
+    }
+    a.setup.insert((ProviderKind::Claude, target.clone(), Some(71)), model_setup("Recipient"));
+    a.setup.insert((ProviderKind::Claude, target.clone(), Some(72)), ProviderSetup::SignedOut { executable: "claude".into(), command: "claude".into(), version: None });
+    let names: Vec<_> = a.transfer_items(id).into_iter().filter(|item| item.action != Action::Disabled).map(|item| item.name).collect();
+    assert!(names.iter().any(|name| name == "Draft for Claude · Work…"), "{names:?}");
+    assert!(!names.iter().any(|name| name.contains("Signed out") || name.contains("Unchecked") || name.contains("CLI profile")), "{names:?}");
+    frame(&mut a, 1280.);
+    let confirm = reviewed_transfer_to(&mut a, id, scope(71), &mut cx);
+    let popup = a.popup.as_ref().unwrap();
+    assert!(popup.entries[0].name.starts_with("Claude · Work · "), "{}", popup.entries[0].name);
+    assert!(popup.entries.iter().any(|item| item.name.contains("full context stays with the original account")));
+    let expected = popup.editor.draft.text.clone();
+    a.take_effects();
+    a.run(confirm, Rect::default(), &mut cx);
+    let new = a.current().unwrap();
+    assert_ne!(new, id);
+    let c = &a.chats[&new];
+    assert_eq!(c.meta.quota_scope(), scope(71));
+    assert_eq!(c.editor.draft.text, expected);
+    assert_eq!(c.meta.settings.permissions, PermissionMode::Ask);
+    assert!(!c.started && c.meta.external_id.is_none());
+    assert_eq!(a.chats[&id].meta, source);
+    assert_eq!(a.chats[&id].editor.draft, draft);
+    assert!(a.take_effects().iter().all(|effect| !matches!(effect, Effect::Agent(_) | Effect::Submit(_) | Effect::Enqueue { .. } | Effect::Recover { .. } | Effect::OpenSession { .. })));
+    a.settings.reduce_motion = true;
+    for width in [1280., 420.] {
+        frame(&mut a, width);
+        assert!(a.surface.tree.nodes.iter().any(|node| node.role == Role::Button && node.name == "Account · Work"), "{width}");
+    }
+}
+
+#[test]
 fn import_path_rules_keep_case_sensitive_and_windows_roots_distinct() {
     let mut a = scene(1);
     a.open_import(None);
@@ -629,6 +877,36 @@ fn import_path_rules_keep_case_sensitive_and_windows_roots_distinct() {
         let req = next_archive(&mut a, &format!("key-{n}"), p);
         a.imported(req, None, 0);
     }
+}
+
+#[test]
+fn a_chat_without_a_project_offers_a_draft_for_another_account() {
+    let (mut a, id) = imported();
+    let mut cx = Window::default();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.provider = ProviderKind::Claude;
+    c.meta.external_id = Some("original".into());
+    c.meta.project = ProjectId(0);
+    c.meta.workspace = WorkspaceId(77);
+    c.meta.root = TargetPath { target: Target::Local, path: std::path::Path::new("base").join("chats").join("77").to_string_lossy().into_owned().into() };
+    let source = c.meta.clone();
+    let scope = QuotaScope { login: Some(71), provider: ProviderKind::Claude, target: Target::Local };
+    a.settings.logins.push(SavedLogin { scope: scope.clone(), name: "Work".into(), preferred: false });
+    a.setup.insert((ProviderKind::Claude, Target::Local, Some(71)), model_setup("Recipient"));
+    frame(&mut a, 1280.);
+    let confirm = reviewed_transfer_to(&mut a, id, scope.clone(), &mut cx);
+    a.run(confirm, Rect::default(), &mut cx);
+    let new = a.current().unwrap();
+    assert_ne!(new, id);
+    let meta = &a.chats[&new].meta;
+    assert_eq!(meta.quota_scope(), scope);
+    assert!(meta.projectless() && meta.isolated_root());
+    assert_eq!((&meta.root, meta.workspace), (&source.root, source.workspace));
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Submit(s) if s.session == new)));
+    a.chats.get_mut(&id).unwrap().meta.project = ProjectId(500);
+    assert!(a.transfer_recipient(id, &scope).is_none());
 }
 
 #[test]
@@ -687,7 +965,7 @@ fn import_disambiguates_identical_titles_and_tracks_wsl_and_local_sources() {
             }
         }
         a.choose_import(Pick::Page(0));
-        a.choose_import(Pick::Select(1));
+        a.choose_import(Pick::Select(request, 1));
         frame(&mut a, 1280.);
         assert!(has(&a, "Clear selection"));
     }

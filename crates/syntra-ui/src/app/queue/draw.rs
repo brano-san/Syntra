@@ -101,7 +101,7 @@ fn editor<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Cha
         let w = (ui.measure(l.t(label), Style::Control) + 16. * k).min(r.w * 0.36);
         end -= w;
         let b = Rect::new(end, bounds.y + 2. * k, w, 27. * k);
-        let action = if q.state.busy || edit.saving { Action::Disabled } else { Action::QueueFinish(id, save) };
+        let action = if q.state.busy || edit.saving { Action::Disabled } else { Action::QueueFinish(id, edit.generation, save) };
         if save {
             ui.gfx.dl.round_rect(b, p.pressed, 6. * k)
         }
@@ -115,13 +115,13 @@ fn editor<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Cha
     let title = Rect::new(bounds.x + 9. * k, bounds.y, (end - bounds.x - 12. * k).max(0.), 30. * k);
     ui.label(title, label, Style::Caption, p.secondary);
     let field_rect = Rect::new(r.x + 9. * k, bounds.y + 31. * k, r.w - 18. * k, (bounds.h - 35. * k).max(1.));
-    if let Some(node) = surface.put(field_rect, Action::Field(field), Role::Edit, l.t(L::QueueEdit)) {
-        edit.editor.describe(node, 4096);
-        node.show_help = true;
-        node.help = Some(ui.say("Enter to save · Esc to cancel · Shift+Enter for a new line", "Enter — сохранить · Esc — отменить · Shift+Enter — новая строка").into());
-    }
     if let Some(caret) = edit.editor.draw(ui, field_rect, focus, l.t(L::QueueEdit)) {
         *ctx.ime = Some(caret);
+    }
+    if let Some(node) = surface.put(field_rect, if edit.saving { Action::Disabled } else { Action::Field(field) }, Role::Edit, l.t(L::QueueEdit)) {
+        edit.editor.describe(node, usize::MAX);
+        node.show_help = true;
+        node.help = Some(ui.say("Enter to save · Esc to cancel · Shift+Enter for a new line", "Enter — сохранить · Esc — отменить · Shift+Enter — новая строка").into());
     }
     q.area = Rect::default();
     bounds.y
@@ -149,6 +149,15 @@ fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Ch
         ui.label(Rect::new(r.x + 4. * k, r.y, (end - r.x - 4. * k).max(0.), r.h), ui.say("Removed", "Удалено"), Style::Caption, p.secondary);
         return;
     }
+    if q.state.waiting {
+        let name = ui.say("Stop queue", "Остановить очередь");
+        let short = if r.w < 290. * k { "■" } else { l.t(L::Stop) };
+        let width = ui.measure(short, Style::Control) + 14. * k;
+        end -= width;
+        let b = Rect::new(end, r.y, width, r.h);
+        ui.gfx.dl.round_rect(b.inset(0., 2. * k), p.input, 6. * k);
+        surface.button(ui, b, Action::Queue(id, q.state.items[0].message.clone(), QueueAction::Stop), name, short);
+    }
     if enabled && q.state.pause.is_some() && !c.meta.archived && c.status.turn.is_none() && c.status.approvals.is_empty() && !q.state.busy {
         let name = l.t(L::QueueContinue);
         let compact = r.w < 290. * k;
@@ -166,24 +175,24 @@ fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Ch
             }
         }
     }
-    let label = format!("{} · {count}", l.t(heading(q.state.pause)));
+    let label = format!("{} · {count}", l.t(heading(&q.state)));
     let title = Rect::new(r.x, r.y, (end - r.x - 2. * k).max(0.), r.h);
     let detail = if q.collapsed { ui.say("Expand queue", "Развернуть очередь") } else { ui.say("Collapse queue", "Свернуть очередь") };
-    let help = if q.state.pause.is_some() { label.clone() } else { ui.say("Sent in order on subsequent turns", "Сообщения уйдут по порядку в следующих ходах").to_owned() };
+    let help = if q.state.pause.is_some() || q.state.waiting { label.clone() } else { ui.say("Sent in order on subsequent turns", "Сообщения уйдут по порядку в следующих ходах").to_owned() };
     if let Some(node) = surface.put(title, Action::QueueFold(id), Role::Button, detail) {
         node.show_help = true;
         node.help = Some(help);
         node.expanded = Some(!q.collapsed);
     }
     surface.node(id.0 ^ 0x3200000000000000, Some(surface.parent), Role::Text, &label, title);
-    let ink = if q.state.pause.is_some() { p.amber } else { p.secondary };
+    let ink = if q.state.pause.is_some() || q.state.waiting { p.amber } else { p.secondary };
     let x = title.x + 6. * k;
     let y = title.y + title.h / 2.;
     for i in [-1., 0., 1.] {
         ui.gfx.dl.circle(Rect::new(x, y + (i * 4.5 - 1.) * k, 2. * k, 2. * k), ink);
         ui.gfx.dl.round_rect(Rect::new(x + 4. * k, y + (i * 4.5 - 0.7) * k, 10. * k, 1.4 * k), ink, k);
     }
-    let long = l.t(heading(q.state.pause));
+    let long = l.t(heading(&q.state));
     let name = if ui.measure(long, Style::Caption) + 80. * k > title.w { l.t(L::QueueTitle) } else { long };
     let length = ui.measure(name, Style::Caption);
     let w = if title.w < length + 73. * k { 0. } else { length + 7. * k };

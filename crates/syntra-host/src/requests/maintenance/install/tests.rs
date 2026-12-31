@@ -14,7 +14,7 @@ fn installer_commands_stay_in_the_selected_environment() {
         let package = if provider == Codex { "OpenAI.Codex" } else { "Anthropic.ClaudeCode" };
         assert!(Installer::WinGet.command(provider, true).unwrap().contains(package));
         for windows in [false, true] {
-            assert_eq!(Installer::Npm.command(provider, windows), Some(provider.install_command()));
+            assert_eq!(Installer::Npm.command(provider, windows), provider.install_command());
             for method in Installer::ALL {
                 assert!(method.command(ProviderKind::Acp(AcpAgent::OpenCode), windows).is_none());
             }

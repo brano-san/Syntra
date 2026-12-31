@@ -6,6 +6,7 @@ use syntra_core::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 mod wire;
 mod control;
@@ -17,6 +18,8 @@ mod quota;
 mod tests;
 
 const LIMIT: usize = 4096;
+const DELIVERY_WAIT: Duration = Duration::from_secs(120);
+const AGENT_WAIT: Duration = Duration::from_secs(3);
 const SLASH_EXPIRED: &str = phrase!("Command unavailable in this Claude session", "Команда недоступна в этой сессии Claude");
 const UNEXPECTED_FULL: &str = phrase!("Claude Code enabled full access without approval", "Claude Code включил полный доступ без подтверждения");
 const FIELD_BYTES: usize = 256 << 10;
@@ -82,6 +85,23 @@ struct Pending {
     slash: bool,
 }
 
+struct Sent {
+    key: NativeId,
+    uuid: NativeId,
+    written: bool,
+}
+
+struct LatePrompt {
+    key: NativeId,
+    uuid: NativeId,
+    replayed: bool,
+}
+
+enum DeliveryWait {
+    FirstResponse(Instant),
+    NextTurn(Instant),
+}
+
 enum Control {
     Init,
     Model(Option<String>),
@@ -89,7 +109,7 @@ enum Control {
     Mode(PermissionMode),
     LiveMode(PermissionMode, u64),
     Usage(i64),
-    Remote(u64),
+    Remote(u64, bool),
     Interrupt(NativeId),
     Probe,
     Context,
@@ -109,6 +129,8 @@ struct Stream {
     compacted: bool,
     messages: HashMap<NativeId, wire::Message>,
     snapshots: VecDeque<NativeId>,
+    assistant_blocks: HashMap<NativeId, Vec<NativeId>>,
+    tracked_blocks: usize,
     current: Option<NativeId>,
     tasks: Vec<(String, PlanStep)>,
 }
@@ -122,7 +144,7 @@ pub struct ClaudeAdapter {
     applied: ProviderSettings,
     default_efforts: HashMap<String, String>,
     mode_unconfirmed: bool,
-    mode_deadline: Option<(std::time::Instant, String)>,
+    mode_deadline: Option<(Instant, String)>,
     initialized: bool,
     started: bool,
     prompt_suggestions: bool,
@@ -134,24 +156,27 @@ pub struct ClaudeAdapter {
     renewable: bool,
     secret_sent: bool,
     result_index: Option<u64>,
+    echoes_prompt_ids: bool,
     user_turn_ended: bool,
     account: Option<String>,
     account_tag: Option<u64>,
     plan: Option<String>,
     quota_read: bool,
     remote_available: bool,
+    remote_enabled: bool,
     requests: HashMap<String, Control>,
     serial: u64,
     pending: Option<Pending>,
-    sent: Option<NativeId>,
+    sent: Option<Sent>,
+    late_prompts: VecDeque<LatePrompt>,
+    delivery_wait: Option<DeliveryWait>,
     live_input: Option<(NativeId, NativeId)>,
-    input_deadline: Option<std::time::Instant>,
-    context_deadline: Option<(std::time::Instant, bool)>,
-    result_deadline: Option<std::time::Instant>,
+    input_deadline: Option<Instant>,
+    context_deadline: Option<(Instant, bool)>,
+    result_deadline: Option<Instant>,
     commands: Vec<String>,
     catalogue_revision: Option<u64>,
     check_window: bool,
-    slash_result: bool,
     slash_messages: VecDeque<NativeId>,
     compacting: bool,
     interrupt: Option<NativeId>,
@@ -165,7 +190,7 @@ pub struct ClaudeAdapter {
     late: VecDeque<NativeId>,
     recent: VecDeque<NativeId>,
     uuids: HashSet<NativeId>,
-    malformed: bool,
+    malformed: u64,
     unknown: u64,
 }
 
@@ -210,16 +235,20 @@ impl ClaudeAdapter {
             renewable: false,
             secret_sent: false,
             result_index: None,
+            echoes_prompt_ids: false,
             user_turn_ended: false,
             account: None,
             account_tag: None,
             plan: None,
             quota_read: false,
             remote_available: false,
+            remote_enabled: false,
             requests: HashMap::new(),
             serial: 0,
             pending: None,
             sent: None,
+            late_prompts: VecDeque::new(),
+            delivery_wait: None,
             live_input: None,
             input_deadline: None,
             context_deadline: None,
@@ -227,7 +256,6 @@ impl ClaudeAdapter {
             commands: Vec::new(),
             catalogue_revision: None,
             check_window: true,
-            slash_result: false,
             slash_messages: VecDeque::new(),
             compacting: false,
             interrupt: None,
@@ -241,13 +269,9 @@ impl ClaudeAdapter {
             late: VecDeque::new(),
             recent: VecDeque::new(),
             uuids: HashSet::new(),
-            malformed: false,
+            malformed: 0,
             unknown: 0,
         }
-    }
-
-    pub fn unknown_count(&self) -> u64 {
-        self.unknown
     }
 
     fn emit(&self, out: &mut Outbox, event: AgentEvent) {
@@ -274,6 +298,21 @@ impl ClaudeAdapter {
             || self.live_input.is_some()
             || self.compacting
             || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_) | Control::LiveMode(..)))
+    }
+
+    fn remember_prompt(&mut self, sent: Sent, replayed: bool) {
+        if self.late_prompts.len() == syntra_core::transcript::LATE_PROMPT_LIMIT {
+            self.late_prompts.pop_front();
+        }
+        self.late_prompts.push_back(LatePrompt { key: sent.key, uuid: sent.uuid, replayed });
+    }
+
+    fn unconfirmed(&mut self, out: &mut Outbox) {
+        self.delivery_wait = None;
+        if let Some(sent) = self.sent.take() {
+            self.emit(out, AgentEvent::MessageUnconfirmed { key: sent.key.clone() });
+            self.remember_prompt(sent, false);
+        }
     }
 
     fn with_attachments(&self, message: &NativeId, text: Arc<str>, attachments: Vec<Attachment>, out: &mut Outbox) -> Option<Arc<str>> {
@@ -335,8 +374,8 @@ impl ClaudeAdapter {
     }
 
     fn invalid_response(&mut self, out: &mut Outbox) {
-        if !self.malformed {
-            self.malformed = true;
+        self.malformed += 1;
+        if self.malformed == 1 {
             self.emit(
                 out,
                 AgentEvent::Notice {
@@ -362,6 +401,12 @@ impl ClaudeAdapter {
             return;
         }
         self.closed = true;
+        self.delivery_wait = None;
+        self.live_input = None;
+        self.input_deadline = None;
+        self.mode_deadline = None;
+        self.context_deadline = None;
+        self.result_deadline = None;
         if signed_out(error) || self.signed_out {
             reason = DisconnectReason::SignedOut;
             self.sign_out(out)
@@ -391,8 +436,8 @@ fn operation_key(connection: ConnectionId, id: &str) -> NativeId {
     format!("c{}/op/{id}", connection.0).into()
 }
 
-fn user_line(text: &str) -> Vec<u8> {
-    encode(json!({"type":"user","message":{"role":"user","content":text},"session_id":"","parent_tool_use_id":null}))
+fn user_line(text: &str, uuid: &NativeId) -> Vec<u8> {
+    encode(json!({"type":"user","uuid":uuid,"message":{"role":"user","content":text},"session_id":"","parent_tool_use_id":null}))
 }
 
 fn signed_out(error: &str) -> bool {
@@ -424,6 +469,10 @@ fn failure(error: &str, redacted: bool) -> Option<&'static str> {
 const ACCOUNT_ONLY: [&str; 4] = ["--no-session-persistence", "--strict-mcp-config", "--settings", r#"{"disableAllHooks":true}"#];
 
 impl Adapter for ClaudeAdapter {
+    fn unread(&self) -> crate::Unread {
+        crate::Unread { unknown: self.unknown, malformed: self.malformed }
+    }
+
     fn continuation_account(&self) -> Option<u64> {
         self.account_tag().filter(|_| self.renewable)
     }
@@ -545,14 +594,23 @@ impl Adapter for ClaudeAdapter {
         }
     }
 
+    fn written(&mut self, message: &NativeId, _: &mut Outbox) {
+        if let Some(sent) = self.sent.as_mut().filter(|s| s.key == *message) {
+            sent.written = true;
+            if self.turn(&Scope::Foreground).is_none() && self.delivery_wait.is_none() {
+                self.delivery_wait = Some(DeliveryWait::FirstResponse(Instant::now() + DELIVERY_WAIT));
+            }
+        }
+    }
+
     fn discard(&mut self, line: &crate::Line) {
         if self.live_input.as_ref().is_some_and(|(key, _)| Some(key) == line.message.as_ref()) {
             self.live_input = None;
             self.input_deadline = None;
         }
-        if line.message.is_some() && self.sent == line.message {
+        if line.message.is_some() && self.sent.as_ref().map(|sent| &sent.key) == line.message.as_ref() {
             self.sent = None;
-            self.slash_result = false;
+            self.delivery_wait = None;
         } else if line.slash.is_some() {
             self.compacting = false;
         }
@@ -599,7 +657,7 @@ impl Adapter for ClaudeAdapter {
                     self.reject(out, Some(message), RejectReason::StaleTurn, None);
                     return;
                 }
-                if !self.initialized || self.signed_out || self.asks_only || self.mode_unconfirmed || self.live_input.is_some() || self.slash_result || !self.approvals.is_empty() {
+                if !self.initialized || self.signed_out || self.asks_only || self.mode_unconfirmed || self.live_input.is_some() || self.sent.is_some() || self.parent.slash || !self.approvals.is_empty() {
                     self.reject(out, Some(message), RejectReason::Busy, None);
                     return;
                 }
@@ -627,10 +685,10 @@ impl Adapter for ClaudeAdapter {
                 }
             }
             AgentCommand::ClaudeRemote { request, enabled, .. } => {
-                if !self.initialized || self.asks_only || self.signed_out || !self.remote_available || self.requests.values().any(|r| matches!(r, Control::Remote(_))) || enabled && (self.busy() || !self.approvals.is_empty()) {
+                if !self.initialized || self.asks_only || self.signed_out || !self.remote_available || self.requests.values().any(|r| matches!(r, Control::Remote(..))) || enabled && (self.busy() || !self.approvals.is_empty()) {
                     self.emit(out, AgentEvent::CommandResult { request, rows: None });
                 } else {
-                    self.control(out, Control::Remote(request), json!({"subtype":"remote_control","enabled":enabled}));
+                    self.control(out, Control::Remote(request, enabled), json!({"subtype":"remote_control","enabled":enabled}));
                 }
             }
             AgentCommand::Codex { .. } => self.reject(out, None, RejectReason::Unsupported, None),
@@ -644,7 +702,7 @@ impl Adapter for ClaudeAdapter {
                     self.discard_context();
                     self.compacting = true;
                     self.emit(out, AgentEvent::Compacting(true));
-                    out.write_slash(session, None, "compact", user_line("/compact"))
+                    out.write_slash(session, None, "compact", user_line("/compact", &NativeId::unique()))
                 }
             }
             AgentCommand::ReadWorker { .. } | AgentCommand::MessageWorker { .. } => self.reject(out, None, RejectReason::Unsupported, None),
@@ -658,6 +716,10 @@ impl Adapter for ClaudeAdapter {
             return;
         }
         self.control(out, Control::Usage(now), json!({"subtype":"get_usage","skip_behaviors":true}))
+    }
+
+    fn abandon_refresh(&mut self) {
+        self.requests.retain(|_, r| !matches!(r, Control::Usage(_)));
     }
 
     fn line(&mut self, now: i64, line: &[u8], out: &mut Outbox) {
@@ -684,7 +746,19 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {
-        let detail = crate::diagnostic::exit("Claude Code", code, failure(stderr_tail, self.secret_sent));
+        let cause = if self.secret_sent {
+            None
+        } else if signed_out(stderr_tail) {
+            failure(stderr_tail, false)
+        } else if stderr_tail.lines().any(|line| {
+            let lower = line.trim().to_ascii_lowercase();
+            lower.strip_prefix("error:").unwrap_or(&lower).trim_start().starts_with("unknown option ")
+        }) {
+            Some(phrase!("Update Claude Code to version 2.1.211 or later and reconnect.", "Обновите Claude Code до версии 2.1.211 или новее и подключитесь заново."))
+        } else {
+            crate::diagnostic::stderr_cause(stderr_tail)
+        };
+        let detail = crate::diagnostic::exit("Claude Code", code, cause);
         self.disconnect(out, stderr_tail, DisconnectReason::ProcessExited, detail)
     }
 
@@ -715,11 +789,15 @@ impl Adapter for ClaudeAdapter {
         }
     }
 
-    fn response_deadline(&self) -> Option<std::time::Instant> {
-        self.input_deadline.into_iter().chain(self.mode_deadline.as_ref().map(|(at, _)| *at)).chain(self.result_deadline).chain(self.context_deadline.map(|(at, _)| at)).min()
+    fn response_deadline(&self) -> Option<Instant> {
+        let delivery = self.delivery_wait.as_ref().map(|(DeliveryWait::FirstResponse(at) | DeliveryWait::NextTurn(at))| *at);
+        delivery.into_iter().chain(self.input_deadline).chain(self.mode_deadline.as_ref().map(|(at, _)| *at)).chain(self.result_deadline).chain(self.context_deadline.map(|(at, _)| at)).min()
     }
 
-    fn expire_response(&mut self, now: std::time::Instant, out: &mut Outbox) {
+    fn expire_response(&mut self, now: Instant, out: &mut Outbox) {
+        if matches!(self.delivery_wait, Some(DeliveryWait::FirstResponse(at) | DeliveryWait::NextTurn(at)) if now >= at) {
+            self.unconfirmed(out);
+        }
         if self.mode_deadline.as_ref().is_some_and(|(at, _)| now >= *at) {
             let control = self.mode_deadline.take().and_then(|(_, id)| self.requests.remove(&id));
             match control {
@@ -730,7 +808,7 @@ impl Adapter for ClaudeAdapter {
                 Some(Control::Mode(_)) => {
                     self.mode_unconfirmed = true;
                     if let Some(p) = self.pending.take() {
-                        self.reject(out, Some(p.key), RejectReason::Unconfirmed, Some(phrase!("Claude Code did not confirm the permission mode. The message was not sent.", "Claude Code не подтвердил режим разрешений. Сообщение не отправлено.")));
+                        self.reject(out, Some(p.key), RejectReason::Refused, Some(phrase!("Claude Code did not confirm the permission mode. The message was not sent.", "Claude Code не подтвердил режим разрешений. Сообщение не отправлено.")));
                     }
                 }
                 _ => {}
@@ -751,12 +829,13 @@ impl Adapter for ClaudeAdapter {
         if self.input_deadline.is_some_and(|end| now >= end) {
             self.input_deadline = None;
             if let Some((message, _)) = self.live_input.take() {
+                self.remember_prompt(Sent { key: message.clone(), uuid: message.clone(), written: true }, false);
                 self.reject(out, Some(message), RejectReason::Unconfirmed, Some(phrase!("Claude Code did not confirm delivery. Check the conversation before resending.", "Claude Code не подтвердил доставку. Перед повторной отправкой проверьте переписку.")));
             }
         }
     }
 
     fn is_idle(&self) -> bool {
-        self.closed || (self.initialized && !self.busy() && self.approvals.is_empty() && !self.workers.active() && self.requests.is_empty() && !self.streams.values().any(|s| s.turn.is_some()))
+        self.closed || (self.initialized && !self.remote_enabled && !self.busy() && self.approvals.is_empty() && !self.workers.active() && self.requests.is_empty() && !self.streams.values().any(|s| s.turn.is_some()))
     }
 }

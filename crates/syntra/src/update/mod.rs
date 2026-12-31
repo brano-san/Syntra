@@ -1,7 +1,7 @@
 mod install;
 mod source;
 
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, ShutdownReport};
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use install::Installation;
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use syntra_core::update::{Failure, Phase, Request, Status, Step};
+use syntra_core::update::{Failure, Obstacle, Phase, Request, Status, Step};
 use syntra_gfx::diagnostics::event;
 use syntra_gfx::shell::Waker;
 
@@ -273,14 +273,30 @@ impl Updater {
         self.control.cancel(false);
         let staged = self.worker.join().map_err(|_| Failure::Io)?;
         let Ok(runtime) = self.exit.try_recv() else { return Ok(()) };
-        let report = runtime.join().map_err(|_| Failure::Save)?;
-        if !window_ok || !report.workspace_saved || !report.store_flushed || report.truncated || report.left_running != Some(0) {
-            return Err(Failure::Save);
-        }
+        let closed = runtime.join().map_err(|_| Failure::Save).and_then(|report| closed_cleanly(window_ok, &report));
         let (installation, file) = staged.ok_or(Failure::Invalid)?;
         event("update.handoff", 0);
-        installation.restart(&file.0)
+        hand_over(&installation, file, closed)
     }
+}
+
+fn closed_cleanly(window_ok: bool, report: &ShutdownReport) -> Result<(), Failure> {
+    if !window_ok || !report.workspace_saved || !report.store_flushed {
+        Err(Failure::Save)
+    } else if report.truncated {
+        Err(Failure::Output)
+    } else if report.left_running != Some(0) {
+        Err(Failure::Processes)
+    } else {
+        Ok(())
+    }
+}
+
+fn hand_over(installation: &Installation, file: Candidate, closed: Result<(), Failure>) -> Result<(), Failure> {
+    let Err(reason) = closed else { return installation.restart(&file.0) };
+    drop(file);
+    installation.reopen(reason)?;
+    Err(reason)
 }
 
 struct Worker {
@@ -298,23 +314,26 @@ impl Worker {
         }
     }
 
-    fn run(self, install: Installation) -> Option<(Installation, Candidate)> {
+    fn run(self, mut install: Installation) -> Option<(Installation, Candidate)> {
         let Ok(Task::Connect(waker)) = self.rx.recv() else { return None };
         let mut status = Status::default();
         install.confirm();
         status.managed = install.managed();
+        status.obstacle = install.obstacle();
+        install.sweep();
         let path = crate::data_folder().map(|dir| dir.join("update-check.json"));
         let mut schedule = path.as_deref().map(Schedule::read).unwrap_or_default();
         status.checked = schedule.checked;
-        if std::env::var_os("SYNTRA_UPDATE_FAILED").is_some() {
-            status.phase = Phase::Failed(Failure::Restart);
+        let failed = install::failed();
+        if let Some(reason) = failed {
+            status.phase = Phase::Failed(reason);
         }
         let mut next = Instant::now() + schedule.startup_delay(now());
         let mut offer = None;
         let mut staged = None;
         let open_cache = || crate::data_folder().ok_or(Failure::Io).and_then(|folder| source::Cache::open(&folder));
         let mut cache = open_cache();
-        if !status.managed {
+        if !status.managed && status.obstacle.is_none() {
             if let Ok(cache) = &cache {
                 match cache.recover() {
                     Ok(Some((found, scheduled))) => {
@@ -324,15 +343,14 @@ impl Worker {
                         status.phase = match cache.stage(&install, &found, true, &cancel, &mut |_| {}) {
                             Ok(file) => {
                                 staged = Some(file);
-                                if std::env::var_os("SYNTRA_UPDATE_FAILED").is_some() {
-                                    if cache.schedule(false).is_err() {
-                                        syntra_gfx::diagnostics::warn("update_plan_reset");
-                                    }
-                                    Phase::RolledBack
-                                } else if scheduled {
-                                    Phase::Scheduled
-                                } else {
-                                    Phase::Ready
+                                if failed.is_some() && cache.schedule(false).is_err() {
+                                    syntra_gfx::diagnostics::warn("update_plan_reset");
+                                }
+                                match failed {
+                                    Some(reason @ (Failure::Save | Failure::Processes | Failure::Output)) => Phase::Failed(reason),
+                                    Some(_) => Phase::RolledBack,
+                                    None if scheduled => Phase::Scheduled,
+                                    None => Phase::Ready,
                                 }
                             }
                             Err((Step::Download, Failure::Network)) => Phase::Available,
@@ -347,7 +365,7 @@ impl Worker {
         }
         self.notify(&status, waker.as_ref());
         while !self.control.stopped.load(SeqCst) {
-            let auto = self.control.automatic.load(SeqCst) && !status.managed && staged.is_none() && !matches!(status.phase, Phase::Retry(..));
+            let auto = self.control.automatic.load(SeqCst) && !status.managed && status.obstacle.is_none() && staged.is_none() && !matches!(status.phase, Phase::Retry(..));
             let task = if auto { self.rx.recv_timeout(next.saturating_duration_since(Instant::now())) } else { self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected) };
             let (request, cancel) = match task {
                 Ok(Task::Run(request, cancel, version)) => {
@@ -365,7 +383,17 @@ impl Worker {
                     (Request::Check, cancel)
                 }
             };
-            if request == Request::Check && staged.is_none() {
+            if matches!(status.obstacle, Some(Obstacle::Replaced(_))) {
+                if request == Request::Settle {
+                    status.phase = match install.settle() {
+                        Ok(()) => {
+                            status.obstacle = None;
+                            Phase::Idle
+                        }
+                        Err(error) => Phase::Failed(error),
+                    };
+                }
+            } else if request == Request::Check && staged.is_none() {
                 let previous = status.phase;
                 status.phase = Phase::Checking;
                 self.notify(&status, waker.as_ref());
@@ -401,6 +429,8 @@ impl Worker {
                         }
                     };
                 }
+            } else if request == Request::Check {
+                status.phase = Phase::Ready;
             } else if matches!(request, Request::Download | Request::Install) && !status.managed && staged.is_none() {
                 if let Some(found) = &offer {
                     if cache.is_err() {

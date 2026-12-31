@@ -38,7 +38,7 @@ pub(super) enum Page {
 }
 impl Page {
     const ALL: &'static [Self] = &[Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Import, Self::Accounts, Self::Permissions, Self::Hosts, Self::Usage, Self::Git, Self::Alerts, Self::Shortcuts, Self::Diagnostics, Self::About];
-    fn label(self, l: Lang) -> &'static str {
+    pub(super) fn label(self, l: Lang) -> &'static str {
         let (en, ru) = match self {
             Self::General => ("General", "Общие"),
             Self::Appearance => ("Appearance", "Внешний вид"),
@@ -51,8 +51,8 @@ impl Page {
             Self::Hosts => ("Execution environments", "Среды выполнения"),
             Self::Usage => ("Usage and limits", "Лимиты"),
             Self::Git => ("Git", "Git"),
-            Self::Alerts => ("Notifications", "Уведомления"),
-            Self::Shortcuts => ("Keyboard shortcuts", "Горячие клавиши"),
+            Self::Alerts => return l.t(L::Notifications),
+            Self::Shortcuts => return l.t(L::Shortcuts),
             Self::Diagnostics => ("Diagnostics", "Диагностика"),
             Self::About => ("About Syntra", "О Syntra"),
         };
@@ -207,6 +207,7 @@ pub(super) enum Setting {
     Close,
     Slider(RangeKind),
     Diagnostics(syntra_gfx::diagnostics::Command),
+    RevealBackup(usize),
     Step(RangeKind, i8),
     NotifyReplies,
     NotifyErrors,
@@ -224,6 +225,7 @@ pub(super) enum Setting {
     NotifyWorker(WorkerKind),
     ModelTitles,
     ClaudeModelTitles,
+    DiscoverHistory,
     PromptSuggestions,
     Restore,
     ContinueInBackground,
@@ -236,6 +238,7 @@ pub(super) enum Setting {
     Return,
     History(bool),
     CheckVersion(ProviderKind),
+    CancelDownload(u64),
     ExpandInstall,
     DismissInstall,
     SelectInstaller(Option<syntra_core::maintenance::Installer>),
@@ -260,6 +263,7 @@ pub(super) enum Setting {
     FooterStatus,
     FooterPet,
     ProcessUsage,
+    KeepAwake,
     Shimmer,
     CollapsePrompts,
     Recent,
@@ -268,6 +272,8 @@ pub(super) enum Setting {
     Working,
     Stats,
     Untracked,
+    ChatCopies,
+    GitTurns,
     Limits,
     AutoRefresh,
     AutoUpdates,
@@ -336,7 +342,7 @@ impl App {
         let (en, ru) = match s {
             Countdown if !v.show_limits => ("Available when Usage limits is on", "Доступно, когда включены «Лимиты провайдеров»"),
             Menu(Select::RefreshInterval) | Pick(Select::RefreshInterval, _) if !v.auto_refresh => ("Turn on automatic refresh to change the interval", "Доступно, когда включено автообновление лимитов"),
-            Menu(Select::WorkLimit) | Pick(Select::WorkLimit, _) if !v.working => ("Turn on Working chats in the sidebar", "Включите раздел «В работе» в боковой панели"),
+            Menu(Select::WorkLimit) | Pick(Select::WorkLimit, _) if !v.working => ("Turn on the Working section in the sidebar", "Включите раздел «В работе» в боковой панели"),
             Shimmer if v.reduce_motion || !self.motion => ("Unavailable while motion is reduced in the app or system", "Недоступно при уменьшении движения в приложении или системе"),
             Blur if !self.preferences.blur => ("Requires a compatible compositor with system transparency enabled", "Нужна поддержка размытия в системе и включённая прозрачность"),
             Blur if !v.appearance.transparent => ("Turn on transparent backgrounds", "Включите прозрачный фон"),
@@ -394,6 +400,12 @@ impl App {
         }
         match s {
             Close | History(_) => return,
+            RevealBackup(index) => {
+                if let Some(copy) = self.history_backups.get(index) {
+                    self.effects.push(Effect::OpenResource { target: Target::Local, path: copy.path.clone(), line: None, action: OpenAction::Reveal });
+                }
+                return;
+            }
             Diagnostics(command) => {
                 if !syntra_gfx::diagnostics::command(command) {
                     if command == syntra_gfx::diagnostics::Command::Incident && !syntra_gfx::diagnostics::active() {
@@ -454,6 +466,11 @@ impl App {
             Pick(Select::Send, i) => v.enter_sends = i == 0,
             ModelTitles => v.model_titles = !v.model_titles,
             ClaudeModelTitles => v.claude_model_titles = !v.claude_model_titles,
+            DiscoverHistory => {
+                v.discover_cli_history = !v.discover_cli_history;
+                self.discovered = Default::default();
+                self.effects.retain(|e| !matches!(e, Effect::DiscoverHistory { .. }));
+            }
             PromptSuggestions => {
                 v.prompt_suggestions = !v.prompt_suggestions;
                 if !v.prompt_suggestions {
@@ -488,6 +505,7 @@ impl App {
             Motion => v.reduce_motion = !v.reduce_motion,
             WindowAttention => v.window_attention = !v.window_attention,
             CheckVersion(provider) => return self.maintain_provider(provider, None),
+            CancelDownload(request) => return self.cancel_npm_download(request),
             ConfirmInstall | ExpandInstall | DismissInstall | SelectInstaller(_) | CheckProvider | ProviderDiagnostics | InstallLog | ClearProgram => return self.installer_setting(s),
             CancelInstall(provider, request) => return self.cancel_install(provider, request),
             InspectHost(provider, index) => {
@@ -548,8 +566,11 @@ impl App {
             Working => v.working = !v.working,
             Stats => v.git_stats = !v.git_stats,
             Untracked => v.git_untracked = !v.git_untracked,
+            ChatCopies => v.chat_copies = !v.chat_copies,
+            GitTurns => v.git_turns = !v.git_turns,
             Limits => v.show_limits = !v.show_limits,
             ProcessUsage => v.show_process_usage = !v.show_process_usage,
+            KeepAwake => v.keep_awake = !v.keep_awake,
             AutoRefresh => v.auto_refresh = !v.auto_refresh,
             Notes(offset) => {
                 state.notes = offset;

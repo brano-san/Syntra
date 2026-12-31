@@ -165,5 +165,13 @@ fn remote_control_is_confirmed_once_and_bound_to_the_current_profile() {
         a.update(Update::CommandResult { session: id, connection: *connection, request: *request, rows: Some(vec![]) });
         a.drain();
         assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.name.starts_with("Claude подтвердил")));
+        a.chats.values_mut().for_each(|c| {
+            c.status.turn = None;
+            c.status.approvals.clear();
+            c.workers = Default::default();
+        });
+        assert_eq!(a.has_managed_work(), enabled);
+        a.chats.get_mut(&id).unwrap().status.connection = Some(ConnectionId::fresh());
+        assert!(!a.has_managed_work());
     }
 }

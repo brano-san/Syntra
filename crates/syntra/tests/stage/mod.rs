@@ -32,6 +32,8 @@ pub struct Desk {
     pub urls: Vec<String>,
     pub spoken: Vec<String>,
     pub hidden: bool,
+    pub cannot_reopen: bool,
+    pub minimized: usize,
     pub tray_failure: bool,
     pub tray: bool,
     pub captured: bool,
@@ -55,7 +57,12 @@ impl WindowCx for Desk {
     fn hide(&mut self) {
         self.hidden = true;
     }
-    fn minimize(&mut self) {}
+    fn can_reopen(&self) -> bool {
+        !self.cannot_reopen
+    }
+    fn minimize(&mut self) {
+        self.minimized += 1;
+    }
     fn toggle_maximize(&mut self) {}
     fn placement(&self) -> Option<Placement> {
         None
@@ -320,9 +327,11 @@ impl Workshop {
         let shop = Self(folder);
         let bin = shop.0.join(".local/bin");
         fake_providers(&bin);
+        std::fs::write(bin.join(".syntra-lab-claude-usage"), []).unwrap();
         // SAFETY: Each integration binary runs one test and configures its environment before starting the shell.
         unsafe {
             std::env::set_var("PATH", &bin);
+            std::env::set_var("SYNTRA_PATH_ONLY", "1");
             std::env::set_var("SYNTRA_ISOLATED_DISCOVERY", "1");
             std::env::set_var("HOME", &shop.0);
             #[cfg(windows)]

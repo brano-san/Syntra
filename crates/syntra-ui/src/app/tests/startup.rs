@@ -62,7 +62,7 @@ fn invoking_diagnostics_in_another_visible_pane_focuses_that_chat_only() {
     a.run(Action::Split(Side::Right), Rect::default(), &mut cx);
     let other = a.current().unwrap();
     assert_ne!(other, id);
-    a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into() } });
+    a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into(), tools: None } });
     frame(&mut a, 1800.);
     let node = a.surface.actions.iter().find(|(_, act, _)| matches!(act, Action::Diagnose(review, Step::Inspect) if review.id == id)).unwrap().0;
     a.take_effects();
@@ -149,11 +149,11 @@ fn host_loss_takes_priority_over_stale_models_and_old_actions_cannot_reconnect()
 fn cli_diagnosis_is_scoped_to_the_active_new_chat_and_enabled_provider() {
     let provider = ProviderKind::Codex;
     let target = Target::wsl("guid", "Ubuntu", "dev");
-    for (setup, reason, _detail) in [
-        (ProviderSetup::Desktop { reason: "Desktop".into() }, L::DesktopDetected, L::Install),
-        (ProviderSetup::Incompatible { reason: "invalid".into() }, L::IncompatibleCli, L::IncompatibleCli),
-        (ProviderSetup::Missing { searched: "/bin".into() }, L::CliMissing, L::Install),
-        (ProviderSetup::Foreign { found: "codex.exe".into() }, L::CliForeign, L::Foreign),
+    for (setup, reason) in [
+        (ProviderSetup::Desktop { reason: "Desktop".into() }, L::DesktopDetected),
+        (ProviderSetup::Incompatible { reason: "invalid".into() }, L::IncompatibleCli),
+        (ProviderSetup::Missing { searched: "/bin".into(), tools: None }, L::CliMissing),
+        (ProviderSetup::Foreign { found: "codex.exe".into(), tools: None }, L::CliForeign),
     ] {
         let (mut a, id) = fresh(provider, &target);
         a.update(Update::Host { target: target.clone(), status: ready("guid") });
@@ -188,6 +188,124 @@ fn cli_diagnosis_is_scoped_to_the_active_new_chat_and_enabled_provider() {
 }
 
 #[test]
+fn missing_cli_offers_installation_environments_and_a_deliberate_switch() {
+    use syntra_core::maintenance::InstallTools;
+    for language in [Language::Russian, Language::English] {
+        let provider = ProviderKind::Claude;
+        let (mut a, id) = fresh(provider, &Target::Local);
+        a.settings.language = language;
+        let mut cx = Window::default();
+        a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into(), tools: Some(InstallTools { npm: true, winget: false }) } });
+        a.update(Update::Setup { login: None, provider: ProviderKind::Codex, target: Target::Local, setup: model_setup("Codex") });
+        inspect(&mut a, id, L::CliMissing);
+        let switch = action(&a, Step::Switch(ProviderKind::Codex));
+        let command = provider.install_command().unwrap();
+        for w in [400., 1280.] {
+            frame(&mut a, w);
+            let copy = a.surface.tree.nodes.iter().find(|n| n.name == command).unwrap();
+            assert!(copy.bounds.x >= 0. && copy.bounds.right() <= w);
+            a.event(Event::A11yInvoke(copy.id), &mut cx);
+            assert_eq!(cx.copied, command);
+        }
+        assert_eq!(a.chats[&id].meta.provider, provider);
+        a.run(action(&a, Step::Environments), Rect::default(), &mut cx);
+        frame(&mut a, 1280.);
+        assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Settings);
+        assert!(a.popup.as_ref().unwrap().entries.iter().any(|r| r.action == Action::CopyCommand(command.into())));
+        a.popup = None;
+        a.show(Panel::Setup(id), Rect::default());
+        a.run(switch, Rect::default(), &mut cx);
+        let c = &a.chats[&a.current().unwrap()];
+        assert_eq!(c.meta.provider, ProviderKind::Codex);
+        assert_eq!(c.meta.root.target, Target::Local);
+        assert_eq!(c.editor.draft.text, "keep this draft");
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_) | Effect::Maintain { .. } | Effect::Utility { .. })));
+    }
+}
+
+#[test]
+fn followup_missing_cli_and_environment_offer_the_saved_repair_only_for_its_target() {
+    use syntra_core::maintenance::{InstallTools, NpmRepair};
+    let provider = ProviderKind::Claude;
+    let (mut a, id) = fresh(provider, &Target::Local);
+    let tools = Some(InstallTools { npm: true, winget: true });
+    a.settings.npm_repairs.push(NpmRepair { provider, target: Target::Local, version: "2.1.0".into(), prefix: "CLI Tools".into() });
+    a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into(), tools } });
+    inspect(&mut a, id, L::CliMissing);
+    let repair = "npm install -g @anthropic-ai/claude-code@2.1.0 --prefix 'CLI Tools'";
+    let has_repair = |rows: &[Item]| rows.iter().any(|r| r.action == Action::CopyCommand(repair.into()));
+    let dialog = has_repair(&a.popup.as_ref().unwrap().entries);
+    a.run(action(&a, Step::Environments), Rect::default(), &mut Window::default());
+    frame(&mut a, 1280.);
+    let environments = has_repair(&a.popup.as_ref().unwrap().entries);
+    assert_eq!((dialog, environments), (true, true));
+    for detected in [tools, None, Some(InstallTools::default())] {
+        let mut rows = vec![];
+        a.install_rows(&mut rows, provider, &Target::Local, detected);
+        assert!(has_repair(&rows));
+        assert!(!rows.iter().any(|r| r.action == Action::CopyCommand(provider.install_command().unwrap().into())));
+    }
+    let mut rows = vec![];
+    a.install_rows(&mut rows, provider, &Target::wsl("guid", "Ubuntu", "dev"), tools);
+    assert!(!has_repair(&rows));
+    assert!(rows.iter().any(|r| r.action == Action::CopyCommand(provider.install_command().unwrap().into())));
+}
+
+#[test]
+fn setup_does_not_offer_a_stale_or_other_environment_provider() {
+    let (mut a, id) = fresh(ProviderKind::Claude, &Target::Local);
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::Missing { searched: "PATH".into(), tools: None });
+    a.setup.insert((ProviderKind::Codex, Target::wsl("guid", "Ubuntu", "dev"), None), model_setup("Codex"));
+    let has_switch = |a: &App| a.setup_items(&a.chats[&id]).iter().any(|r| matches!(r.action, Action::Diagnose(_, Step::Switch(_))));
+    assert!(!has_switch(&a));
+    a.setup.insert((ProviderKind::Codex, Target::Local, None), model_setup("Codex"));
+    assert!(has_switch(&a));
+    a.show(Panel::Setup(id), Rect::default());
+    let switch = action(&a, Step::Switch(ProviderKind::Codex));
+    a.update(Update::Setup { login: None, provider: ProviderKind::Codex, target: Target::Local, setup: ProviderSetup::Checking });
+    frame(&mut a, 1280.);
+    assert!(!has_switch(&a));
+    a.run(switch, Rect::default(), &mut Window::default());
+    assert_eq!(a.chats[&id].meta.provider, ProviderKind::Claude);
+}
+
+#[test]
+fn installation_commands_follow_target_tools_and_never_clear_the_clipboard_for_acp() {
+    use syntra_core::maintenance::InstallTools;
+    let (mut a, _) = fresh(ProviderKind::Claude, &Target::Local);
+    for &agent in syntra_core::event::AcpAgent::ALL {
+        a.settings.acp.insert(agent);
+        let provider = ProviderKind::Acp(agent);
+        assert!(provider.install_command().is_none());
+        let tools = Some(InstallTools { npm: true, winget: true });
+        for setup in [ProviderSetup::Missing { searched: "PATH".into(), tools }, ProviderSetup::Foreign { found: "Windows".into(), tools }] {
+            a.setup.insert((provider, Target::Local, None), setup);
+            a.show(Panel::Settings, Rect::default());
+            a.category(preferences::Page::Hosts);
+            a.setting(Setting::Details(0));
+            frame(&mut a, 1280.);
+            assert!(a.popup.as_ref().unwrap().entries.iter().all(|row| !matches!(&row.action, Action::CopyCommand(s) if s.is_empty() || s.starts_with("npm ") || s.starts_with("winget "))));
+        }
+    }
+    for provider in ProviderKind::ALL {
+        for (npm, winget) in [(false, false), (true, false), (false, true), (true, true)] {
+            for target in [Target::Local, Target::wsl("guid", "Ubuntu", "dev")] {
+                let mut rows = Vec::new();
+                a.install_rows(&mut rows, provider, &target, Some(InstallTools { npm, winget }));
+                let has = |prefix| rows.iter().any(|r| matches!(&r.action, Action::CopyCommand(s) if s.starts_with(prefix)));
+                assert_eq!(has("npm "), npm);
+                assert_eq!(has("winget "), winget && target.is_local() && cfg!(windows));
+                assert_eq!(rows.iter().any(|r| r.action == Action::Disabled && r.name.contains("npm")), !npm);
+                assert!(npm || has("winget ") || has("https://"));
+                if !target.is_local() {
+                    assert!(rows.iter().any(|r| r.name.contains("~/.local/bin")));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn narrow_new_chat_shows_both_folder_and_setup_actions_without_overlap() {
     let mut a = scene(1);
     let mut cx = Window::default();
@@ -195,7 +313,7 @@ fn narrow_new_chat_shows_both_folder_and_setup_actions_without_overlap() {
     key(&mut a, &mut cx, Key::Char('t'), Mods::CTRL);
     let id = a.current().unwrap();
     let provider = a.chats[&id].meta.provider;
-    a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into() } });
+    a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into(), tools: None } });
     let mut gfx = Gfx::new(TestText, 1024);
     for (w, h) in [(280., 260.), (300., 320.), (720., 480.)] {
         a.frame(&mut gfx, info(w, h));
@@ -237,6 +355,8 @@ fn account_change_invalidates_model_actions_until_target_check() {
     a.update(setup(unknown));
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     inspect(&mut a, id, L::UnverifiedModel);
+    frame(&mut a, 1280.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Dialog && n.name == a.lang().t(L::Model)));
     a.run(action(&a, Step::Model), Rect::default(), &mut cx);
     assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Select(id, Selector::Model));
     assert!(a.take_effects().is_empty());
@@ -251,7 +371,7 @@ fn provider_and_host_details_follow_the_ui_language_in_setup_and_settings() {
         let (mut a, id) = fresh(provider, &Target::Local);
         a.settings.language = language;
         let expected = if a.lang().0 { "Тестовая причина" } else { "Fixture detail" };
-        for setup in [ProviderSetup::Missing { searched: message.into() }, ProviderSetup::Foreign { found: message.into() }, ProviderSetup::Failed { reason: message.into() }] {
+        for setup in [ProviderSetup::Missing { searched: message.into(), tools: None }, ProviderSetup::Foreign { found: message.into(), tools: None }, ProviderSetup::Failed { reason: message.into() }] {
             a.setup.insert((provider, Target::Local, None), setup);
             let rows = a.setup_items(&a.chats[&id]);
             assert!(rows.iter().any(|row| row.name == expected || row.detail == expected));
@@ -267,6 +387,20 @@ fn provider_and_host_details_follow_the_ui_language_in_setup_and_settings() {
         let rows = a.setup_items(&a.chats[&id]);
         assert!(rows.iter().any(|row| row.name == expected));
         draft(&a, id);
+    }
+}
+
+#[test]
+fn local_titles_keep_ordinary_words_and_omit_private_locations() {
+    for prompt in ["Rename the task-list widget", "Check disk-usage of the build folder", "Add a password field", "Explain how a cookie banner works"] {
+        assert_eq!(titles::local(prompt).as_deref(), Some(prompt));
+    }
+    for path in ["/home/mock/file", "/Users/mock/file", "/mnt/file", r"C:\Mock\file", "http://example.test/"] {
+        assert_eq!(titles::local(&format!("Check the file {path}")).as_deref(), Some("Check the file"));
+        assert!(titles::claude_excerpt(&format!("Check the file {path}")).is_none());
+    }
+    for value in ["password=synthetic", "Cookie: synthetic", "sk-synthetic", "Authorization: Bearer synthetic", "password = 'synthetic'", "tool -password synthetic", r#"{"name":"password","value":"synthetic"}"#, "cookies: synthetic"] {
+        assert!(titles::local(value).is_none());
     }
 }
 
@@ -297,7 +431,7 @@ fn feedback_06_09_18_32_title_races_delete_target_and_installation_checks() {
     assert!(a.checking_install(&Target::Local));
     assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::RefreshSetup { .. })).count(), 1);
     for provider in ProviderKind::ALL {
-        a.update(Update::Setup { provider, target: Target::Local, login: None, setup: ProviderSetup::Missing { searched: "PATH".into() } });
+        a.update(Update::Setup { provider, target: Target::Local, login: None, setup: ProviderSetup::Missing { searched: "PATH".into(), tools: None } });
     }
     frame(&mut a, 1280.);
     assert!(!a.checking_install(&Target::Local));

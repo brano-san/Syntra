@@ -1,8 +1,27 @@
 use super::*;
 use preferences::Page;
 use syntra_core::history::{Listing, PAGE};
+use crate::effect::CliHistory;
 use Action as A;
 mod draw;
+
+#[derive(Default)]
+pub(super) struct Discovered {
+    request: Option<u64>,
+    groups: Vec<CliHistory>,
+}
+
+impl Discovered {
+    pub(super) fn remove(&mut self, meta: &SessionMeta) {
+        let Some(source) = &meta.history.source else { return };
+        for group in &mut self.groups {
+            if group.provider == meta.provider && group.workspace.root.target == meta.root.target {
+                group.listing.rows.retain(|row| row.source.session != source.session || !row.profiles().any(|id| id == source.profile));
+            }
+        }
+        self.groups.retain(|group| !group.listing.rows.is_empty());
+    }
+}
 
 struct Input {
     id: u64,
@@ -25,6 +44,7 @@ pub(super) enum Destination {
     Automatic,
     None,
     Folder(ProjectId, WorkspaceId),
+    Ambiguous,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Menu {
@@ -34,11 +54,13 @@ pub(super) enum Menu {
     Destination(Option<usize>),
     Breakdown,
     Results,
+    Discovered,
 }
 
 #[derive(Clone, Debug, PartialEq, Hash)]
 pub(super) enum Choice {
     Menu(Menu),
+    Discovered(usize),
     Close,
     Source(Target),
     Provider(ProviderKind),
@@ -47,9 +69,9 @@ pub(super) enum Choice {
     AdjacentPage(usize),
     Details,
     Sort(bool),
-    Select(usize),
+    Select(u64, usize),
     Expand(usize),
-    Recover(usize),
+    Recover(u64, usize),
     SelectPage,
     SelectAll,
     Clear,
@@ -63,12 +85,14 @@ pub(super) enum Choice {
 }
 #[derive(Default)]
 pub(super) struct State {
+    discovered: Option<(ProviderKind, WorkspaceId)>,
     source: Option<Target>,
     provider: Option<ProviderKind>,
     request: Option<u64>,
     since: Option<Instant>,
     anchor: Option<Rect>,
     listing: Listing,
+    listed: u64,
     selected: HashSet<usize>,
     recovery: HashSet<usize>,
     existing: HashMap<usize, bool>,
@@ -102,7 +126,6 @@ pub(super) struct State {
     manual: HashMap<usize, Destination>,
     frozen: HashMap<usize, Destination>,
     resolved: Vec<Destination>,
-    ambiguous: HashSet<usize>,
     duplicates: HashSet<usize>,
     hidden: usize,
 }
@@ -146,6 +169,18 @@ impl State {
             &mut self.search.editor
         }
     }
+    pub(super) fn input(&self, id: u64) -> &Editor {
+        if self.jump.id == id {
+            &self.jump.editor
+        } else if self.filter.id == id {
+            &self.filter.editor
+        } else {
+            &self.search.editor
+        }
+    }
+    pub(super) fn focus_control(&mut self, action: Action) {
+        self.focus = Some(action);
+    }
     pub(super) fn focus_field(&mut self, id: u64) {
         if self.filter.id != id {
             self.menu = None;
@@ -168,7 +203,7 @@ impl State {
     fn hidden(&mut self) {
         self.frozen.retain(|i, _| self.selected.contains(i));
         for &i in &self.selected {
-            if let Some(&d) = self.resolved.get(i) {
+            if let Some(&d) = self.resolved.get(i).filter(|d| **d != Destination::Ambiguous) {
                 self.frozen.entry(i).or_insert(d);
             }
         }
@@ -192,15 +227,11 @@ impl State {
         let query = self.search.text().to_lowercase();
         let names = projects.iter().filter(|p| !p.archived && !query.is_empty() && p.name.to_lowercase().contains(&query)).map(|p| p.id).collect::<HashSet<_>>();
         self.matches.clear();
-        self.ambiguous.clear();
         self.resolved.clear();
         for (i, e) in self.listing.rows.iter().enumerate() {
             let dest = match by_path.get(&normalized(&target, &e.source.directory)) {
                 Some(Some((p, w))) => Destination::Folder(*p, *w),
-                Some(None) => {
-                    self.ambiguous.insert(i);
-                    Destination::None
-                }
+                Some(None) => Destination::Ambiguous,
                 None => Destination::None,
             };
             self.resolved.push(dest);
@@ -231,7 +262,8 @@ impl State {
     fn valid(&self, d: Destination, projects: &[Project]) -> bool {
         match d {
             Destination::Folder(id, w) => projects.iter().any(|p| p.id == id && !p.archived && p.workspaces.iter().any(|ws| ws.id == w && &ws.root.target == self.target() && !ws.root.path.is_empty())),
-            _ => true,
+            Destination::Ambiguous => false,
+            Destination::Automatic | Destination::None => true,
         }
     }
     fn reset_batch(&mut self) {
@@ -250,6 +282,75 @@ impl State {
 }
 
 impl App {
+    pub(super) fn discover_history(&mut self) {
+        if self.closing || !self.settings.discover_cli_history || self.import_active() || self.importing.blocks_restart() {
+            return;
+        }
+        let workspaces: Vec<_> = self.projects.iter().filter(|p| !p.archived).flat_map(|p| &p.workspaces).filter(|w| w.root.target.is_local() || matches!(self.hosts.get(&w.root.target), Some(HostStatus::Ready(_)))).cloned().collect();
+        if workspaces.is_empty() {
+            self.discovered = Default::default();
+            return;
+        }
+        let request = self.discovered.request.unwrap_or_else(token);
+        self.discovered.request = Some(request);
+        self.effects.retain(|e| !matches!(e, Effect::DiscoverHistory { .. }));
+        self.effects.push(Effect::DiscoverHistory { request, workspaces });
+    }
+
+    fn discovery_project(&self, group: &CliHistory) -> Option<ProjectId> {
+        let target = &group.workspace.root.target;
+        if !self.settings.discover_cli_history || !self.settings.enabled(group.provider) || !self.targets.contains(target) || !target.is_local() && !matches!(self.hosts.get(target), Some(HostStatus::Ready(_))) {
+            return None;
+        }
+        self.projects.iter().find(|p| !p.archived && p.workspaces.contains(&group.workspace)).map(|p| p.id)
+    }
+
+    pub(super) fn discovered_history(&mut self, request: u64, mut groups: Vec<CliHistory>) {
+        if self.discovered.request != Some(request) {
+            return;
+        }
+        groups.retain(|g| !g.listing.rows.is_empty() && self.discovery_project(g).is_some());
+        self.discovered = Discovered { request: None, groups };
+    }
+
+    pub(super) fn prune_discovered(&mut self) {
+        let mut groups = std::mem::take(&mut self.discovered.groups);
+        groups.retain(|group| self.discovery_project(group).is_some());
+        self.discovered.groups = groups;
+    }
+
+    pub(super) fn discovery_label(&self) -> Option<String> {
+        let n: usize = self.discovered.groups.iter().map(|g| g.listing.rows.len()).sum();
+        if n == 0 || !self.settings.discover_cli_history {
+            return None;
+        }
+        let l = self.lang();
+        let forms: &[&str] = if l.0 { &["новый чат в CLI", "новых чата в CLI", "новых чатов в CLI"] } else { &["new CLI chat", "new CLI chats"] };
+        Some(format!("{n} {}", forms[l.plural(n)]))
+    }
+
+    fn other_discovered(&self) -> bool {
+        self.importing.discovered.is_some_and(|opened| self.discovered.groups.iter().any(|g| (g.provider, g.workspace.id) != opened))
+    }
+
+    pub(super) fn open_discovered(&mut self, index: usize) {
+        if self.importing.blocks_restart() {
+            return;
+        }
+        let Some(group) = self.discovered.groups.get(index) else { return };
+        let Some(project) = self.discovery_project(group) else { return };
+        self.discovered.request = None;
+        let request = token();
+        let root = &group.workspace.root;
+        let path = normalized(&root.target, &root.path);
+        let owners = self.projects.iter().filter(|p| !p.archived && p.workspaces.iter().any(|w| w.root.target == root.target && normalized(&root.target, &w.root.path) == path)).count();
+        let batch = if owners == 1 { Destination::Folder(project, group.workspace.id) } else { Destination::Ambiguous };
+        self.importing = State { source: Some(root.target.clone()), batch, provider: Some(group.provider), request: Some(request), discovered: Some((group.provider, group.workspace.id)), ..Default::default() };
+        let listing = group.listing.clone();
+        self.import_listing(request, listing);
+        self.open_import(None);
+    }
+
     pub(super) fn import_active(&self) -> bool {
         self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings && p.editor.draft.text.trim().is_empty()) && self.preferences.page == Page::Import && self.preferences.menu.is_none()
     }
@@ -274,7 +375,7 @@ impl App {
         if let Some(request) = self.importing.request.take() {
             self.effects.push(Effect::CancelImport { request });
         }
-        if !refresh {
+        if !refresh || self.importing.discovered.is_some() {
             self.importing = State { source: Some(target.clone()), provider, ..Default::default() };
         }
         let s = &mut self.importing;
@@ -328,12 +429,22 @@ impl App {
         if running && !matches!(choice, Choice::Cancel | Choice::Expand(_) | Choice::Page(_) | Choice::AdjacentPage(_) | Choice::Close) {
             return;
         }
+        let field = match choice {
+            Choice::SelectAll | Choice::SelectPage => Some(s.search.id),
+            Choice::Set(..) if s.menu.is_some() => Some(s.filter.id),
+            _ => None,
+        };
+        if field.is_some_and(|id| self.refuse_paste_commit(PasteTarget::Dialog(id))) {
+            return;
+        }
+        let s = &mut self.importing;
         self.preferences.query = false;
         let previous = s.menu.take();
         if !matches!(choice, Choice::Close) {
             s.focus = Some(A::Import(previous.map_or_else(|| choice.clone(), Choice::Menu)));
         }
         match choice {
+            Choice::Discovered(i) => return self.open_discovered(i),
             Choice::Menu(menu) => {
                 if previous != Some(menu) {
                     s.menu = Some(menu);
@@ -416,8 +527,8 @@ impl App {
                     }
                 }
             }
-            Choice::Select(i) => {
-                if i >= s.listing.rows.len() {
+            Choice::Select(listed, i) => {
+                if listed != s.listed || i >= s.listing.rows.len() {
                     return;
                 }
                 if !s.selected.remove(&i) {
@@ -426,8 +537,8 @@ impl App {
                     s.recovery.remove(&i);
                 }
             }
-            Choice::Recover(i) => {
-                if s.existing.get(&i) != Some(&false) {
+            Choice::Recover(listed, i) => {
+                if listed != s.listed || s.existing.get(&i) != Some(&false) {
                     return;
                 }
                 if !s.recovery.remove(&i) {
@@ -461,6 +572,21 @@ impl App {
                     return;
                 }
                 ids.sort_unstable();
+                let unclear = ids.iter().filter(|&&i| s.destination(i) == Destination::Ambiguous).count();
+                if unclear > 0 {
+                    if let Some(at) = s.matches.iter().position(|&i| ids.contains(&i) && s.destination(i) == Destination::Ambiguous) {
+                        s.position(at / PAGE);
+                        s.reveal = s.matches.get(at).copied();
+                        s.focus = s.reveal.map(|i| A::Import(Choice::Menu(Menu::Destination(Some(i)))));
+                    }
+                    let ru = self.lang().0;
+                    self.error(if ru {
+                        format!("Папка чата есть в нескольких проектах. Выберите проект или «Без проекта». Чатов без выбора: {unclear}.")
+                    } else {
+                        format!("The folder of a chat belongs to several projects. Choose a project or “No project”. Chats without a choice: {unclear}.")
+                    });
+                    return;
+                }
                 s.selected.extend(&ids);
                 s.remaining = ids.into();
                 s.clear_report();
@@ -480,6 +606,7 @@ impl App {
             let d = s.destination(i);
             let pair = match d {
                 Destination::Folder(p, w) => self.projects.iter().find(|it| it.id == p && !it.archived).and_then(|it| it.workspaces.iter().find(|ws| ws.id == w && &ws.root.target == s.target() && !ws.root.path.is_empty())).map(|ws| (p, ws.clone())),
+                Destination::Ambiguous => None,
                 _ => Some((ProjectId(0), Workspace { id: WorkspaceId::fresh(), root: TargetPath { target: s.target().clone(), path: "".into() } })),
             };
             let Some((project, workspace)) = pair else {
@@ -521,6 +648,18 @@ impl App {
         s.selected = s.selected.drain().filter_map(remap).collect();
         s.recovery = s.recovery.drain().filter_map(remap).collect();
         s.expanded = s.expanded.and_then(remap);
+        let choice = |choice: Choice| {
+            Some(match choice {
+                Choice::Select(_, i) => Choice::Select(request, remap(i)?),
+                Choice::Recover(_, i) => Choice::Recover(request, remap(i)?),
+                Choice::Expand(i) => Choice::Expand(remap(i)?),
+                Choice::Menu(Menu::Destination(Some(i))) => Choice::Menu(Menu::Destination(Some(remap(i)?))),
+                Choice::Set(Some(i), to) => Choice::Set(Some(remap(i)?), to),
+                other => other,
+            })
+        };
+        s.menu = s.menu.and_then(|menu| if let Choice::Menu(menu) = choice(Choice::Menu(menu))? { Some(menu) } else { None });
+        s.focus = s.focus.take().and_then(|focus| if let A::Import(held) = focus { choice(held).map(A::Import) } else { Some(focus) });
         s.results = s.results.drain().filter_map(|(i, value)| Some((remap(i)?, value))).collect();
         s.errors = s.errors.drain().filter_map(|(i, value)| Some((remap(i)?, value))).collect();
         s.frozen = s.frozen.drain().filter_map(|(i, value)| Some((remap(i)?, value))).collect();
@@ -534,12 +673,12 @@ impl App {
         }
         s.existing.clear();
         for (i, row) in listing.rows.iter_mut().enumerate() {
-            if let Some(&recovered) = known.get(&(row.source.profile, &row.source.session)) {
+            if let Some(recovered) = row.profiles().filter_map(|id| known.get(&(id, &row.source.session))).copied().max() {
                 s.existing.insert(i, recovered);
             }
             let item = Arc::make_mut(row);
             if item.last_activity_ms != 0 {
-                let local = item.last_activity_ms.saturating_add(self.utc_offset_ms);
+                let local = self.zone.local(item.last_activity_ms);
                 let mut date = String::new();
                 l.date(local, true, &mut date);
                 date.push(' ');
@@ -558,6 +697,7 @@ impl App {
             }
         }
         s.listing = listing;
+        s.listed = request;
         s.resolve(&self.projects);
     }
     pub(super) fn imported(&mut self, request: u64, id: Option<SessionId>, warnings: u32) {

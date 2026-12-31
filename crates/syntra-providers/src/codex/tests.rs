@@ -5,6 +5,8 @@ use syntra_core::transcript::Body;
 use syntra_core::target::TargetPath;
 
 mod questions;
+mod calls;
+mod retired;
 mod warnings;
 mod limits;
 
@@ -697,6 +699,7 @@ fn unknown_request_malformed_lines_and_exit_mid_turn() {
     a.line(0, b"{", &mut o);
     a.line(0, b"{", &mut o);
     assert_eq!(a.diagnostics().malformed, 2);
+    assert_eq!(a.unread().malformed, 2);
     assert_eq!(o.events.iter().filter(|r| matches!(r.event, AgentEvent::Notice { .. })).count(), 1);
     a.exited(Some(2), "sensitive stderr", &mut o);
     assert!(!format!("{o:?}").contains("sensitive stderr"));
@@ -2165,6 +2168,86 @@ fn feedback02_only_matching_structured_automation_results_expose_safe_fields() {
 }
 
 #[test]
+fn repeated_counters_in_a_new_turn_are_not_charged_again() {
+    let usage = |id: &str, input: u64, output: u64, last: (u64, u64)| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":input,"outputTokens":output},"last":{"inputTokens":last.0,"outputTokens":last.1,"totalTokens":last.0+last.1}}}});
+    let spent = |o: &Outbox| o.events.iter().filter_map(|e| if let AgentEvent::TurnUsage { turn, usage } = &e.event { Some((turn.as_str().to_owned(), usage.input, usage.output)) } else { None }).collect::<Vec<_>>();
+    for resumed in [false, true] {
+        for grows in [false, true] {
+            let (mut a, mut o) = ready();
+            if resumed {
+                feed(&mut a, &mut o, usage("t1", 201_000, 900, (101_000, 400)));
+            } else {
+                feed(&mut a, &mut o, turn("main", "t1", "inProgress"));
+                feed(&mut a, &mut o, usage("t1", 100_000, 500, (100_000, 500)));
+                feed(&mut a, &mut o, usage("t1", 201_000, 900, (101_000, 400)));
+                feed(&mut a, &mut o, turn("main", "t1", "completed"));
+                assert_eq!(spent(&o), [("t1".into(), Some(201_000), Some(900))]);
+            }
+            o.events.clear();
+            feed(&mut a, &mut o, turn("main", "t2", "inProgress"));
+            feed(&mut a, &mut o, usage("t2", 201_000, 900, (101_000, 400)));
+            assert!(o.events.iter().any(|e| matches!(&e.event, AgentEvent::Context(c) if c.used_tokens == 101_400)));
+            if grows {
+                feed(&mut a, &mut o, usage("t2", 303_000, 1_300, (102_000, 400)));
+            }
+            feed(&mut a, &mut o, turn("main", "t2", if grows { "completed" } else { "interrupted" }));
+            let expected = if grows { vec![("t2".into(), Some(102_000), Some(400))] } else { vec![] };
+            assert_eq!(spent(&o), expected, "resumed {resumed}");
+        }
+    }
+}
+
+#[test]
+fn requested_compaction_is_manual_even_inside_its_own_turn() {
+    let boundary = |o: &Outbox| o.events.iter().filter_map(|e| if let AgentEvent::HistoryBoundary { automatic, .. } = e.event { Some(automatic) } else { None }).collect::<Vec<_>>();
+    let compacted = |id: &str| item("main", id, true, json!({"type":"contextCompaction","id":"c"}));
+    let (mut a, mut o) = ready();
+    a.command(1, SID, AgentCommand::Compact, &mut o);
+    let id = parse(o.lines.last().unwrap())["id"].clone();
+    feed(&mut a, &mut o, json!({"id":id,"result":{}}));
+    feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+    feed(&mut a, &mut o, compacted("t"));
+    feed(&mut a, &mut o, turn("main", "t", "completed"));
+    assert_eq!(boundary(&o), [false]);
+    feed(&mut a, &mut o, turn("main", "u", "inProgress"));
+    feed(&mut a, &mut o, compacted("u"));
+    feed(&mut a, &mut o, turn("main", "u", "completed"));
+    assert_eq!(boundary(&o), [false, true]);
+    a.command(1, SID, AgentCommand::Compact, &mut o);
+    let id = parse(o.lines.last().unwrap())["id"].clone();
+    feed(&mut a, &mut o, json!({"id":id,"error":{"code":-32000,"message":"no"}}));
+    feed(&mut a, &mut o, turn("main", "v", "inProgress"));
+    feed(&mut a, &mut o, compacted("v"));
+    assert_eq!(boundary(&o), [false, true, true]);
+}
+
+#[test]
+fn counters_reset_by_compaction_are_charged_even_when_they_repeat_old_values() {
+    let usage = |id: &str, input: u64, last: u64| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":input,"outputTokens":input / 100},"last":{"inputTokens":last,"outputTokens":last / 100,"totalTokens":last + last / 100}}}});
+    let spent = |o: &Outbox| o.events.iter().filter_map(|e| if let AgentEvent::TurnUsage { usage, .. } = &e.event { Some((usage.input, usage.output, usage.partial)) } else { None }).collect::<Vec<_>>();
+    let compacted = |id: &str| item("main", id, true, json!({"type":"contextCompaction","id":"c"}));
+    for inside in [false, true] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, turn("main", "t1", "inProgress"));
+        feed(&mut a, &mut o, usage("t1", 10_000, 10_000));
+        feed(&mut a, &mut o, usage("t1", 30_000, 20_000));
+        feed(&mut a, &mut o, compacted("t1"));
+        feed(&mut a, &mut o, usage("t1", 30_000, 20_000));
+        if !inside {
+            feed(&mut a, &mut o, turn("main", "t1", "completed"));
+            assert_eq!(spent(&o), [(Some(30_000), Some(300), false)]);
+            o.events.clear();
+            feed(&mut a, &mut o, turn("main", "t2", "inProgress"));
+        }
+        let id = if inside { "t1" } else { "t2" };
+        feed(&mut a, &mut o, usage(id, 10_000, 10_000));
+        feed(&mut a, &mut o, usage(id, 15_000, 5_000));
+        feed(&mut a, &mut o, turn("main", id, "completed"));
+        assert_eq!(spent(&o), [if inside { (Some(45_000), Some(450), false) } else { (Some(15_000), Some(150), false) }]);
+    }
+}
+
+#[test]
 fn active_model_reroute_keeps_the_matching_context_measurement() {
     let (mut a, mut o) = ready();
     feed(&mut a, &mut o, turn("main", "t", "inProgress"));
@@ -2249,6 +2332,178 @@ fn specific_codex_diagnostics_keep_guidance_and_deduplicate_repeated_notificatio
     ] {
         assert!(rpc::safe_message(raw).is_none());
     }
+}
+
+#[test]
+fn counters_returning_to_the_last_total_after_a_reset_are_charged() {
+    let usage = |id: &str, input: u64, last: u64| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":input,"outputTokens":input / 100},"last":{"inputTokens":last,"outputTokens":last / 100}}}});
+    let spent = |o: &Outbox| o.events.iter().filter_map(|e| if let AgentEvent::TurnUsage { usage, .. } = &e.event { Some((usage.input, usage.output, usage.partial)) } else { None }).collect::<Vec<_>>();
+    for (split_before_reset, split_after_reset) in [(false, false), (true, false), (false, true)] {
+        let (mut a, mut o) = ready();
+        let mut current = "t1";
+        feed(&mut a, &mut o, turn("main", current, "inProgress"));
+        feed(&mut a, &mut o, usage(current, 10_000, 10_000));
+        feed(&mut a, &mut o, item("main", current, true, json!({"type":"contextCompaction","id":"c"})));
+        feed(&mut a, &mut o, usage(current, 10_000, 10_000));
+        let next = |a: &mut CodexAdapter, o: &mut Outbox| {
+            feed(a, o, turn("main", "t1", "completed"));
+            feed(a, o, turn("main", "t2", "inProgress"));
+            "t2"
+        };
+        if split_before_reset {
+            current = next(&mut a, &mut o);
+        }
+        feed(&mut a, &mut o, usage(current, 0, 0));
+        if split_after_reset {
+            current = next(&mut a, &mut o);
+        }
+        feed(&mut a, &mut o, usage(current, 10_000, 10_000));
+        feed(&mut a, &mut o, usage(current, 10_000, 10_000));
+        feed(&mut a, &mut o, turn("main", current, "completed"));
+        let whole = (Some(20_000), Some(200), false);
+        let half = (Some(10_000), Some(100), false);
+        assert_eq!(spent(&o), if split_before_reset || split_after_reset { vec![half, half] } else { vec![whole] });
+    }
+}
+
+#[test]
+fn late_counters_of_an_old_turn_are_not_a_reset() {
+    let usage = |id: &str, input: u64, last: u64| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":input,"outputTokens":input / 100},"last":{"inputTokens":last,"outputTokens":last / 100}}}});
+    for (after, last, spent) in [(35_000, 5_000, 5_000), (5_000, 5_000, 5_000)] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, turn("main", "t1", "inProgress"));
+        feed(&mut a, &mut o, usage("t1", 10_000, 10_000));
+        feed(&mut a, &mut o, usage("t1", 30_000, 20_000));
+        feed(&mut a, &mut o, item("main", "t1", true, json!({"type":"contextCompaction","id":"c"})));
+        feed(&mut a, &mut o, turn("main", "t1", "completed"));
+        feed(&mut a, &mut o, turn("main", "t2", "inProgress"));
+        o.events.clear();
+        for (id, input, last) in [("t1", 10_000, 10_000), ("t2", 30_000, 20_000), ("t2", after, last), ("t1", 10_000, 10_000), ("t2", after, last)] {
+            feed(&mut a, &mut o, usage(id, input, last));
+        }
+        feed(&mut a, &mut o, turn("main", "t2", "completed"));
+        let charged: Vec<_> = o.events.iter().filter_map(|e| if let AgentEvent::TurnUsage { usage, .. } = &e.event { Some((usage.input, usage.output, usage.partial)) } else { None }).collect();
+        assert_eq!(charged, [(Some(spent), Some(spent / 100), false)], "{after}");
+    }
+}
+
+fn start_message(a: &mut CodexAdapter, o: &mut Outbox, message: &str) -> Value {
+    let AgentCommand::Send { text, attachments, settings, .. } = send() else { panic!() };
+    a.command(1, SID, AgentCommand::Send { message: message.into(), text, attachments, settings }, o);
+    loop {
+        let line = o.lines.iter().map(parse).rfind(|v| v["method"] == "turn/start" || v["method"] == "thread/settings/update").unwrap();
+        if line["method"] == "turn/start" {
+            assert_eq!(line["params"]["clientUserMessageId"], message);
+            return line["id"].clone();
+        }
+        feed(a, o, json!({"id":line["id"],"result":{}}));
+    }
+}
+
+#[test]
+fn turns_from_before_a_reconnect_never_end_a_later_start() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Known {
+        Ended,
+        Active,
+        WhileDetached,
+        ReplyWhileDetached,
+        ReplyAfter,
+        Unknown,
+    }
+    for known in [Known::Ended, Known::Active, Known::WhileDetached, Known::ReplyWhileDetached, Known::ReplyAfter, Known::Unknown] {
+        let (mut a, mut o) = ready();
+        a.attach(SessionId(2), new_chat(), &mut o);
+        let first = start_message(&mut a, &mut o, "first");
+        let reply = json!({"id":first,"result":{"turn":{"id":"one","status":"inProgress"}}});
+        if matches!(known, Known::Ended | Known::Active) {
+            feed(&mut a, &mut o, turn("main", "one", "inProgress"));
+        }
+        if known == Known::Ended {
+            feed(&mut a, &mut o, turn("main", "one", "completed"));
+        }
+        a.detach(SID, &mut o);
+        if known == Known::WhileDetached {
+            feed(&mut a, &mut o, turn("main", "one", "inProgress"));
+        }
+        if known == Known::ReplyWhileDetached {
+            feed(&mut a, &mut o, reply.clone());
+        }
+        a.attach(SID, spec(Open::Resume("main".into())), &mut o);
+        let resume = parse(o.lines.last().unwrap());
+        feed(&mut a, &mut o, json!({"id":resume["id"],"result":{"thread":{"id":"main"}}}));
+        let second = start_message(&mut a, &mut o, "second");
+        o.events.clear();
+        if known != Known::Unknown {
+            feed(&mut a, &mut o, json!({"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"active"}}}));
+        }
+        if known == Known::ReplyAfter {
+            feed(&mut a, &mut o, reply);
+        }
+        feed(&mut a, &mut o, turn("main", "one", "completed"));
+        let end = a.unanswered_end(SID, &"second".into()).map(|(turn, _)| turn);
+        assert_eq!(end, (known == Known::Unknown).then(|| "one".into()), "{known:?}");
+        assert!(o.events.is_empty(), "{known:?}");
+        if known == Known::Unknown {
+            a.forget_reply(SID, &"second".into());
+        }
+        feed(&mut a, &mut o, json!({"id":second,"result":{"turn":{"id":"two","status":"inProgress"}}}));
+        feed(&mut a, &mut o, turn("main", "one", "completed"));
+        assert!(matches!(&o.events.last().unwrap().event, AgentEvent::TurnStarted { turn, origin: TurnOrigin::User { message } } if turn.as_str() == "two" && message.as_str() == "second"), "{known:?}");
+    }
+}
+
+#[test]
+fn a_turn_still_running_after_a_reconnect_is_followed_to_its_end() {
+    for named in [false, true] {
+        let (mut a, mut o) = ready();
+        a.attach(SessionId(2), new_chat(), &mut o);
+        feed(&mut a, &mut o, turn("main", "one", "inProgress"));
+        a.detach(SID, &mut o);
+        a.attach(SID, spec(Open::Resume("main".into())), &mut o);
+        let resume = parse(o.lines.last().unwrap());
+        o.events.clear();
+        let turns = if named { json!([{"id":"one","status":"inProgress"}]) } else { json!([]) };
+        feed(&mut a, &mut o, json!({"id":resume["id"],"result":{"thread":{"id":"main","status":{"type":"active"},"turns":turns}}}));
+        feed(&mut a, &mut o, item("main", "one", false, json!({"type":"commandExecution","id":"c","command":"date"})));
+        feed(&mut a, &mut o, turn("main", "one", "completed"));
+        assert_eq!(o.events.iter().filter(|r| matches!(&r.event, AgentEvent::TurnStarted { turn, .. } | AgentEvent::TurnEnded { turn, .. } if turn.as_str() == "one")).count(), 2);
+    }
+}
+
+#[test]
+fn a_late_reply_is_matched_to_its_own_turn_after_a_following_start() {
+    for ended in [false, true] {
+        let (mut a, mut o) = ready();
+        let first = start_message(&mut a, &mut o, "first");
+        feed(&mut a, &mut o, turn("main", "stray", "completed"));
+        a.forget_reply(SID, &"first".into());
+        let second = start_message(&mut a, &mut o, "second");
+        feed(&mut a, &mut o, turn("main", "stray", "completed"));
+        assert!(a.unanswered_end(SID, &"second".into()).is_none());
+        if ended {
+            feed(&mut a, &mut o, turn("main", "one", "completed"));
+            assert!(a.unanswered_end(SID, &"second".into()).is_some());
+        }
+        o.events.clear();
+        feed(&mut a, &mut o, json!({"id":first,"result":{"turn":{"id":"one","status":"inProgress"}}}));
+        assert!(a.unanswered_end(SID, &"second".into()).is_none());
+        let started = |o: &Outbox, id: &str, key: &str| o.events.iter().any(|r| matches!(&r.event, AgentEvent::TurnStarted { turn, origin: TurnOrigin::User { message } } if turn.as_str() == id && message.as_str() == key));
+        assert_eq!(started(&o, "one", "first"), !ended);
+        feed(&mut a, &mut o, turn("main", "one", "completed"));
+        feed(&mut a, &mut o, json!({"id":second,"result":{"turn":{"id":"two","status":"inProgress"}}}));
+        assert!(started(&o, "two", "second"));
+    }
+}
+
+#[test]
+fn interrupt_error_identifies_the_turn() {
+    let (mut a, mut out) = ready();
+    feed(&mut a, &mut out, turn("main", "active", "inProgress"));
+    a.command(90, SID, AgentCommand::Interrupt { turn: "active".into() }, &mut out);
+    let id = parse(out.lines.last().unwrap())["id"].clone();
+    feed(&mut a, &mut out, json!({"id":id,"error":{"code":-32000,"message":"failed"}}));
+    assert!(out.events.iter().any(|r| matches!(&r.event,AgentEvent::InterruptRejected {turn,..} if turn.as_str()=="active")));
 }
 
 #[test]

@@ -187,6 +187,8 @@ impl Cache {
                 Failure::Busy => "update.busy",
                 Failure::Restart => "update.restart_failed",
                 Failure::Save => "update.save_failed",
+                Failure::Processes => "update.processes_left",
+                Failure::Output => "update.output_lost",
             };
             event(code, 0);
             if self.save(&job).is_err() {

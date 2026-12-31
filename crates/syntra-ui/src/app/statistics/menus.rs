@@ -35,6 +35,14 @@ impl App {
             _ => None,
         }
     }
+    pub(in crate::app) fn typed_statistics(&self, action: &Action) -> Option<Action> {
+        let popup = self.popup.as_ref()?;
+        let menu = match (&popup.kind, action) {
+            (Panel::Stats(menu @ Menu::Search), Action::Stats(Op::Search(_))) | (Panel::Stats(menu @ Menu::Custom), Action::Stats(Op::Date(_))) | (Panel::Stats(menu @ Menu::Page), Action::Stats(Op::Page(_))) => menu,
+            _ => return None,
+        };
+        self.stats_entries(menu.clone(), &popup.editor.draft.text).into_iter().next().map(|item| item.action)
+    }
     pub(in crate::app) fn stats_entries(&self, m: Menu, input: &str) -> Vec<Item> {
         let ru = self.lang().0;
         let say = |en, ru_text| if ru { ru_text } else { en };

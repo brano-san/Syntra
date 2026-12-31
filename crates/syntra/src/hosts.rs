@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(50);
+const COPY_WAIT: Duration = Duration::from_secs(2160);
+const STOP_WAIT: Duration = Duration::from_secs(120);
 fn wire_tag(tag: Option<NativeId>) -> NativeId {
     tag.map_or_else(|| NativeId::from(""), |tag| format!("+{}", tag.as_str()).into())
 }
@@ -246,14 +248,16 @@ impl Hosts {
         Ok(())
     }
 
-    fn launch(&self, generation: ConnectionId, connection: ConnectionId, provider: ProviderKind, plan: LaunchPlan) -> Result<()> {
+    fn launch(&self, generation: ConnectionId, connection: ConnectionId, provider: ProviderKind, plan: LaunchPlan, refresh_path: bool) -> Result<()> {
+        syntra_gfx::diagnostics::event_on_host("provider.launch", connection.0, generation.0);
         let mut links = held(&self.0.links);
         let link = links.get_mut(&generation).ok_or(Error::Closed)?;
         let handle = link.handle.as_ref().ok_or(Error::Closed)?;
         let process = ProcessId(self.0.next.fetch_add(1, Ordering::Relaxed));
         let cwd = if plan.cwd.is_empty() { link.home.clone() } else { plan.cwd };
         let launch = Launch { program: Program::Named(plan.program), args: plan.args, cwd, env: plan.env };
-        if !handle.send(ToHost::Spawn { process, launch }) {
+        let frame = if refresh_path { ToHost::Probe { process, launch } } else { ToHost::Spawn { process, launch } };
+        if !handle.send(frame) {
             return Err(Error::Busy);
         }
         link.processes.insert(connection, (process, provider));
@@ -288,6 +292,34 @@ impl Hosts {
             Some(found) => Ok(found),
             None if target.is_local() => self.files(),
             None => Err(Error::Service(syntra_core::phrase!("This WSL target is not connected", "Эта цель WSL не подключена").into())),
+        }
+    }
+
+    fn settle(handle: &HostHandle, id: RequestId, reply: &Receiver<Outcome>, cancel: &Cancellation, timeout: Duration) -> Result<Reply> {
+        let mut deadline = Instant::now() + timeout;
+        let mut cancelled = false;
+        loop {
+            match reply.recv_timeout(POLL) {
+                Ok(Err(error)) if cancelled && error == HostError::cancelled() => return Err(Error::Cancelled),
+                Ok(outcome) => return outcome.map_err(Error::Host),
+                Err(RecvTimeoutError::Disconnected) => return Err(Error::Closed),
+                Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                    if !cancelled {
+                        handle.send(ToHost::Cancel { id });
+                    }
+                    return Err(Error::Host(unknown()));
+                }
+                Err(RecvTimeoutError::Timeout) if handle.generation() == 0 => return Err(Error::Closed),
+                Err(RecvTimeoutError::Timeout) => {
+                    if !cancelled && cancel.check().is_err() {
+                        cancelled = true;
+                        deadline = Instant::now() + STOP_WAIT;
+                        if !handle.send(ToHost::Cancel { id }) {
+                            return Err(Error::Host(unknown()));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -326,10 +358,15 @@ impl Hosts {
         let (handle, requests) = self.reach(target)?;
         let timeout = match &request {
             Request::Utility { operation: syntra_core::command::Utility::Cloud { .. }, .. } => Duration::from_secs(610),
+            request if request.requires_npm_protection() || matches!(request, Request::ReviewedInstall { installer: syntra_core::maintenance::Installer::Npm, .. }) => syntra_core::maintenance::NPM_STAGE_TIMEOUT + Duration::from_secs(120),
             Request::Maintenance { .. } | Request::ReviewedInstall { .. } | Request::Install { .. } => Duration::from_secs(240),
             _ => REPLY_WAIT,
         };
+        let copies = matches!(&request, Request::Utility { operation, .. } if operation.creates_copy());
         let id = handle.request(request);
+        if copies {
+            return Self::settle(&handle, id, &requests.expect(id), cancel, COPY_WAIT);
+        }
         Self::wait(&handle, id, &requests.register(id, installer), cancel, timeout, progress)
     }
 
@@ -355,7 +392,16 @@ impl HostPort for Hosts {
     fn send(&mut self, command: HostCommand) -> Result<()> {
         match command {
             HostCommand::Connect { target, generation } => self.connect(target, generation),
-            HostCommand::Spawn { generation, connection, provider, launch } => self.launch(generation, connection, provider, launch),
+            HostCommand::Spawn { generation, connection, provider, launch, refresh_path } => self.launch(generation, connection, provider, launch, refresh_path),
+            HostCommand::RefreshPath { generation, launch } => {
+                let links = held(&self.0.links);
+                let link = links.get(&generation).filter(|link| link.active).ok_or(Error::Closed)?;
+                let handle = link.handle.as_ref().ok_or(Error::Closed)?;
+                let launch = Launch { program: Program::Named(launch.program), args: Vec::new(), cwd: link.home.clone(), env: launch.env };
+                let id = handle.request(Request::Resolve { launch });
+                drop(link.requests.expect(id));
+                Ok(())
+            }
             HostCommand::Write { connection, bytes, urgent, tag } => {
                 let tag = Some(wire_tag(tag));
                 self.with_process(connection, |handle, process| handle.write_line(process, bytes, urgent, tag)).filter(|sent| *sent).map(|_| ()).ok_or(Error::Busy)

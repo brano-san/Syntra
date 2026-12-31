@@ -10,6 +10,7 @@ const LIMIT: usize = 24576;
 const WINDOW: u64 = 15_000_000;
 const AFTER: Duration = Duration::from_secs(3);
 const MAX_FILES: usize = 5;
+const RETIRED: [&str; 2] = ["warnings.jsonl", "warnings.old.jsonl"];
 
 #[derive(Default)]
 struct Ring {
@@ -98,18 +99,32 @@ impl Ring {
         Ok(())
     }
 }
-fn journal_event(log: &mut Option<journal::Journal>, code: &'static str, warning: bool, id: u64, elapsed: u64, threshold: u64, size: usize) {
-    if log.as_mut().is_some_and(|j| j.event(code, warning, id, elapsed, threshold, size).is_err()) {
-        *log = None;
-        FAILED.store(true, Ordering::Release);
+fn journal_event(log: &mut journal::Recovering, line: journal::Line) {
+    if !log.record(line, Instant::now()) {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+    if FAILED.swap(log.failed(), Ordering::AcqRel) != log.failed() {
+        if let Some(w) = WAKER.get() {
+            w.wake()
+        }
     }
 }
 fn result(out: io::Result<()>) {
     STATE.store(if out.is_ok() { 2 } else { 3 }, Ordering::Release)
 }
 pub(super) fn run(folder: PathBuf, rx: Receiver<Work>) {
-    let mut log = journal::Journal::open(&folder).ok();
-    FAILED.store(log.is_none(), Ordering::Release);
+    for name in RETIRED {
+        let _ = fs::remove_file(folder.join(name));
+    }
+    #[cfg(windows)]
+    if journal::Journal::interrupted(&folder) {
+        INTERRUPTED.store(true, Ordering::Release);
+        if let Some(waker) = WAKER.get() {
+            waker.wake();
+        }
+    }
+    let mut log = journal::Recovering::open(folder.clone());
+    FAILED.store(log.failed(), Ordering::Release);
     let mut ring = Ring::default();
     let mut incident: Option<(Instant, Ring)> = None;
     loop {
@@ -132,20 +147,32 @@ pub(super) fn run(folder: PathBuf, rx: Receiver<Work>) {
             rx.recv().unwrap_or(Work::Quit)
         };
         match next {
-            Work::Log(code, id, elapsed, threshold, size) => {
-                journal_event(&mut log, code, threshold > 0, id, elapsed, threshold, size);
+            #[cfg(windows)]
+            Work::WindowFailed(hresult) => {
+                log.window_failed(hresult, Instant::now());
+                FAILED.store(log.failed(), Ordering::Release);
+            }
+            Work::Log(line) => {
+                journal_event(&mut log, line);
+                continue;
+            }
+            #[cfg(windows)]
+            Work::SessionEnding(done) => {
+                journal_event(&mut log, journal::Line { code: "app.shutdown", ..Default::default() });
+                log.close();
+                let _ = done.try_send(());
                 continue;
             }
             Work::Quit => {
-                journal_event(&mut log, "app.shutdown", false, 0, 0, 0, 0);
+                journal_event(&mut log, journal::Line { code: "app.shutdown", ..Default::default() });
                 if let Some((_, snapshot)) = incident {
                     result(snapshot.save(&folder))
                 }
                 break;
             }
             Work::Entry(entry) => {
-                if let Kind::Warning { code } = entry.event {
-                    journal_event(&mut log, code, true, entry.frame, 0, 0, 0);
+                if let Kind::Warning { code, id } = entry.event {
+                    journal_event(&mut log, journal::Line { code, warning: true, id, ..Default::default() });
                 }
                 if let Some((_, snapshot)) = &mut incident {
                     snapshot.append_after(entry)
@@ -174,11 +201,8 @@ pub(super) fn run(folder: PathBuf, rx: Receiver<Work>) {
                     }
                 }
                 Command::Folder => match fs::create_dir_all(&folder) {
-                    Ok(()) => {
-                        OPEN.store(true, Ordering::Release);
-                        STATE.store(0, Ordering::Release)
-                    }
-                    Err(_) => STATE.store(3, Ordering::Release),
+                    Ok(()) => OPEN.store(true, Ordering::Release),
+                    Err(_) => folder_opened(false),
                 },
             },
         }

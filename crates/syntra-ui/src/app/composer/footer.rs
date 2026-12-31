@@ -331,11 +331,11 @@ impl<'a> Footer<'a> {
             t => Cow::Owned(l.target(t)),
         };
         let current_mode = if c.status.turn.is_some() || !c.status.approvals.is_empty() { applied.permissions } else { next.permissions };
-        let permission = l.permission(current_mode);
+        let permission = l.provider_permission(c.meta.provider.is_acp(), current_mode);
         let mode_name = if let Some((_, _, mode)) = c.changing_mode {
-            Some(format!("{permission} · {} {}", if l.0 { "ожидается" } else { "pending" }, l.permission(mode)))
+            Some(format!("{permission} · {} {}", if l.0 { "ожидается" } else { "pending" }, l.provider_permission(c.meta.provider.is_acp(), mode)))
         } else if current_mode != next.permissions {
-            Some(format!("{permission} · {} {}", if l.0 { "далее" } else { "next" }, l.permission(next.permissions)))
+            Some(format!("{permission} · {} {}", if l.0 { "далее" } else { "next" }, l.provider_permission(c.meta.provider.is_acp(), next.permissions)))
         } else {
             None
         };

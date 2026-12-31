@@ -59,20 +59,16 @@ impl App {
         if self.closing {
             c.pending = None;
         }
-        let mut title = None;
-        if let Some(p) = &c.pending {
+        if let Some(p) = c.pending.clone() {
             if self.settings.enabled(c.meta.provider) && !c.meta.archived {
-                c.provisional = !c.meta.titled_by_user;
-                if c.provisional {
-                    title = titles::local(&p.text);
-                    if c.meta.provider == ProviderKind::Claude && self.settings.claude_model_titles {
-                        c.title_excerpt = titles::claude_excerpt(&p.text);
-                    }
-                }
+                let title = titles::initial(c, &p.text, self.settings.claude_model_titles);
                 c.started = true;
                 c.opened = true;
                 self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open: Open::New { wanted: native() } });
-                self.effects.push(Effect::Submit(p.clone()));
+                self.effects.push(Effect::Submit(p));
+                if let Some(title) = title {
+                    self.edit_meta(session, SessionEdit::SuggestedTitle(title));
+                }
             } else {
                 c.pending = None;
                 self.error(self.lang().t(L::EnableProvider));
@@ -82,9 +78,6 @@ impl App {
             if !stream.document.is_empty() {
                 self.effects.push(Effect::ReleaseHistory(DetachedHistory(Arc::new(stream.document))));
             }
-        }
-        if let Some(title) = title {
-            self.edit_meta(session, SessionEdit::SuggestedTitle(title));
         }
         if self.stats.open {
             self.stats_request(syntra_core::statistics::Task::Load);

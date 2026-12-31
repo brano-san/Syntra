@@ -1,4 +1,5 @@
 use syntra_core::event::{Capabilities, ModelInfo, ProviderKind};
+use syntra_core::ids::ConnectionId;
 pub use syntra_core::records::*;
 use syntra_core::target::{Target, TargetFacts};
 
@@ -13,6 +14,7 @@ pub struct ProcessUsage {
     pub total: Resources,
     pub syntra: Resources,
     pub agents: Vec<(ProviderKind, Resources)>,
+    pub processes: Vec<(ProviderKind, ConnectionId, Resources)>,
     pub partial: bool,
 }
 
@@ -30,10 +32,10 @@ pub enum ProviderSetup {
     Checking,
     Ready { executable: String, version: Option<String>, models: Vec<ModelInfo>, capabilities: Capabilities },
     SignedOut { executable: String, command: String, version: Option<String> },
-    Missing { searched: String },
+    Missing { searched: String, tools: Option<syntra_core::maintenance::InstallTools> },
     Desktop { reason: String },
     Incompatible { reason: String },
-    Foreign { found: String },
+    Foreign { found: String, tools: Option<syntra_core::maintenance::InstallTools> },
     Failed { reason: String },
 }
 

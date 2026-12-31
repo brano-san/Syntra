@@ -1,7 +1,7 @@
 use std::ops::Range;
 use unicode_linebreak::linebreaks;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_bidi::{BidiInfo, Level};
+use unicode_bidi::{BidiInfo, Direction, Level, get_base_direction};
 use crate::{
     render::{Color, Rect},
     text::{self, FontFamily, FontStyle, Gfx, TextBackend},
@@ -72,8 +72,17 @@ pub struct TextLayout {
     start: usize,
     fragment: usize,
     first_run: usize,
+    paragraph_level: Option<Level>,
     x: f32,
     complete: bool,
+}
+
+fn base_level(text: &str) -> Level {
+    if get_base_direction(text) == Direction::Rtl {
+        Level::rtl()
+    } else {
+        Level::ltr()
+    }
 }
 
 fn hard(g: &str) -> bool {
@@ -108,6 +117,7 @@ impl TextLayout {
             start: 0,
             fragment: 0,
             first_run: 0,
+            paragraph_level: None,
             x: 0.,
             complete: false,
         }
@@ -117,6 +127,14 @@ impl TextLayout {
         self.exclusion = (y, y + height, width);
     }
 
+    pub fn plain<B: TextBackend>(gfx: &mut Gfx<B>, text: &str, style: FontStyle, width: f32, line_height: f32, cut: Option<(f32, f32, f32)>) -> Self {
+        let mut layout = Self::new(width.max(1.), line_height, line_height * 2., true);
+        if let Some((top, height, width)) = cut {
+            layout.exclude_right(top, height, width);
+        }
+        layout.step(gfx, text, &[Span::new(0..text.len(), style, Color::default())], usize::MAX);
+        layout
+    }
     pub fn restart(mut self, width: f32, line_height: f32, tab_width: f32, wrap: bool) -> Self {
         self.lines.clear();
         self.runs.clear();
@@ -151,6 +169,8 @@ impl TextLayout {
             return false;
         }
         self.cursor = line.range.start;
+        let paragraph = text[..self.cursor].rfind(['\n', '\r', '\u{85}', '\u{2029}']).map_or(0, |i| text.ceil_char_boundary(i + 1));
+        self.paragraph_level = Some(base_level(&text[paragraph..]));
         self.start = self.cursor;
         self.fragment = self.cursor;
         self.first_run = line.runs.start;
@@ -325,6 +345,9 @@ impl TextLayout {
     fn finish<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, text: &str, spans: &[Span], end: usize, next: usize) {
         self.emit(gfx, text, spans, end);
         self.end_line(end, next);
+        if text[end..next].contains(['\n', '\r', '\u{85}', '\u{2029}']) {
+            self.paragraph_level = None;
+        }
         self.pending.clear();
         self.pending_width = 0.;
         self.last_break = 0;
@@ -377,12 +400,13 @@ impl TextLayout {
         }
         self.fragment = end;
         let s = &text[start..end];
+        let level = *self.paragraph_level.get_or_insert_with(|| base_level(&text[start..]));
         let span = Self::style_at(spans, start);
-        if spans.get(span).is_some_and(|s| s.range.end >= end) && s.chars().all(text::simple_character) {
+        if level.is_ltr() && spans.get(span).is_some_and(|s| s.range.end >= end) && s.chars().all(text::simple_character) {
             self.emit_run(gfx, text, spans, start..end, span, false);
             return;
         }
-        let info = BidiInfo::new(s, None);
+        let info = BidiInfo::new(s, Some(level));
         for p in &info.paragraphs {
             let (levels, visual) = info.visual_runs(p, p.range.clone());
             for v in visual {
@@ -425,6 +449,18 @@ impl TextLayout {
                 }
                 byte = end;
                 x += step.dx;
+            }
+        }
+    }
+
+    pub fn align_wrapped_lines(&mut self, text: &str, factor: f32) {
+        for line in &self.lines {
+            let Some(first) = self.runs[line.runs.clone()].first() else { continue };
+            let trimmed = line.range.start + text[line.range.clone()].trim_end().len();
+            let width = if trimmed < line.range.end && trimmed > line.range.start && self.runs[line.runs.end - 1].range.end == line.range.end { self.caret(trimmed, true).x - first.x } else { line.width };
+            let shift = ((self.width - width).max(0.) * factor).floor() - first.x;
+            for run in &mut self.runs[line.runs.clone()] {
+                run.x += shift;
             }
         }
     }

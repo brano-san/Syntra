@@ -4,7 +4,8 @@ use syntra_gfx::input::{Key, Mods, Preedit};
 use smallvec::SmallVec;
 use syntra_gfx::paragraph::{Span, TextLayout};
 use syntra_gfx::render::Rect;
-use syntra_gfx::text::TextBackend;
+use syntra_gfx::shell::WindowCx;
+use syntra_gfx::text::{FontStyle, TextBackend};
 use std::borrow::Cow;
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -24,8 +25,22 @@ struct Edit {
     before: (usize, usize),
     after: usize,
 }
+#[derive(Clone, Copy)]
+pub(crate) struct Metrics {
+    area: Rect,
+    style: FontStyle,
+    line: f32,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct EditorId(u64);
+impl Default for EditorId {
+    fn default() -> Self {
+        Self(syntra_core::ids::WindowId::fresh().0)
+    }
+}
 #[derive(Default)]
 pub(crate) struct Editor {
+    pub id: EditorId,
     pub draft: Draft,
     pub expanded: bool,
     pub corner: Option<Rect>,
@@ -39,10 +54,15 @@ pub(crate) struct Editor {
     stops: Vec<(usize, Rect)>,
     pub(crate) viewport: Rect,
     pub(crate) glyphs: Range<usize>,
+    font: Option<(FontStyle, f32)>,
     scroll: f32,
     maximum: f32,
     reveal: bool,
     page: Option<usize>,
+    far: Vec<(usize, Rect)>,
+    page_height: f32,
+    page_rows: usize,
+    scroll_target: Option<(usize, bool)>,
 }
 fn floor(s: &str, at: usize) -> usize {
     if at >= s.len() {
@@ -56,12 +76,22 @@ fn floor(s: &str, at: usize) -> usize {
         cursor.prev_boundary(s, 0).ok().flatten().unwrap_or(0)
     }
 }
+fn nearest<'a>(stops: impl IntoIterator<Item = &'a (usize, Rect)>, x: f32, y: f32) -> Option<&'a (usize, Rect)> {
+    stops.into_iter().min_by(|(_, a), (_, b)| {
+        let dist = |r: &Rect| ((y - r.y - r.h * 0.5).abs(), (x - r.x).abs());
+        dist(a).partial_cmp(&dist(b)).unwrap_or(std::cmp::Ordering::Equal)
+    })
+}
 impl Editor {
     pub fn describe(&self, node: &mut syntra_gfx::a11y::Node, limit: usize) {
         let text = &self.draft.text;
         let end = text.floor_char_boundary(limit.min(text.len()));
         node.value = Some(text[..end].into());
+        node.read_only = end < text.len();
         node.text_selection = Some(syntra_gfx::a11y::TextSelection { anchor_byte: self.anchor.min(end), caret_byte: self.draft.cursor.min(end) });
+        if cfg!(windows) && self.preedit.text.is_empty() {
+            node.text_carets.extend(self.stops.iter().copied().filter(|(at, r)| *at <= end && r.y < self.viewport.bottom() && r.bottom() > self.viewport.y).take(4097));
+        }
     }
 
     pub fn from_draft(mut draft: Draft) -> Self {
@@ -100,6 +130,7 @@ impl Editor {
         self.due.get_or_insert_with(|| Instant::now() + Duration::from_millis(350));
         self.reveal = true;
         self.stops.clear();
+        self.far.clear();
     }
     pub fn can_edit(&self, key: char) -> bool {
         match key {
@@ -129,7 +160,7 @@ impl Editor {
         self.select(self.draft.text.len(), true)
     }
     pub fn pointer(&mut self, x: f32, y: f32, extend: bool, clicks: u8) {
-        let at = self.nearest(x, y);
+        let at = nearest(&self.stops, x, y).map_or(0, |p| p.0);
         if clicks >= 3 {
             self.select_all()
         } else if clicks == 2 {
@@ -142,14 +173,139 @@ impl Editor {
             self.select(at, extend)
         }
     }
-    fn nearest(&self, x: f32, y: f32) -> usize {
-        self.stops
-            .iter()
-            .min_by(|(_, a), (_, b)| {
-                let dist = |r: &Rect| ((y - r.y - r.h * 0.5).abs(), (x - r.x).abs());
-                dist(a).partial_cmp(&dist(b)).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map_or(0, |p| p.0)
+    fn caret_row(&self) -> Option<Rect> {
+        self.stops.iter().find(|p| p.0 == self.draft.cursor).map(|p| p.1)
+    }
+    fn needs_layout(&self, k: Key, m: Mods) -> bool {
+        match k {
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown => self.vertical(k).is_none(),
+            Key::Home | Key::End => !m.ctrl && self.caret_row().is_none(),
+            _ => false,
+        }
+    }
+    pub fn metrics(&self) -> Option<Metrics> {
+        self.font.map(|(style, line)| Metrics { area: self.viewport, style, line })
+    }
+    pub fn arrange(&mut self, k: Key, m: Mods, nearby: Option<Metrics>, cx: &mut dyn WindowCx) {
+        if self.draft.text.is_empty() || !self.preedit.text.is_empty() || !self.needs_layout(k, m) {
+            return;
+        }
+        let Some(Metrics { area, style, line }) = self.metrics().or(nearby) else { return };
+        let window = self.window(self.draft.cursor);
+        (self.reveal, self.page) = (true, None);
+        let cursor = self.draft.cursor - window.start;
+        let built = self.settle(area, line, window.clone(), cursor, false, |cut| cx.text_layout(&self.draft.text[window.clone()], style, area.w, line, cut));
+        let Some((layout, scroll)) = built else { return };
+        self.scroll = scroll;
+        self.place(&layout, area, line, window, cursor, false);
+    }
+    fn window(&self, origin: usize) -> Range<usize> {
+        let full = &self.draft.text;
+        if full.len() <= 32768 {
+            0..full.len()
+        } else {
+            floor(full, origin.saturating_sub(8192))..floor(full, origin.saturating_add(8192))
+        }
+    }
+    fn settle(&self, area: Rect, h: f32, window: Range<usize>, cursor: usize, composing: bool, mut build: impl FnMut(Option<(f32, f32, f32)>) -> Option<TextLayout>) -> Option<(TextLayout, f32)> {
+        let mut scroll = self.scroll;
+        let Some(corner) = self.corner else { return Some((build(None)?, scroll)) };
+        let cut = |scroll: f32| Some((corner.y - area.y + scroll, corner.h, (area.right() - corner.x).max(0.)));
+        let mut layout = build(cut(scroll))?;
+        for _ in 0..3 {
+            let next = self.target_scroll(&layout, area, &window, cursor, composing, scroll);
+            if (next - scroll).abs() < h * 0.01 {
+                break;
+            }
+            scroll = next;
+            layout = build(cut(scroll))?;
+        }
+        Some((layout, scroll))
+    }
+    fn target_scroll(&self, p: &TextLayout, area: Rect, window: &Range<usize>, cursor: usize, composing: bool, scroll: f32) -> f32 {
+        let maximum = (p.height() - area.h).max(0.);
+        let point = |at: usize| p.caret(at.clamp(window.start, window.end) - window.start, false);
+        let target = if let Some((at, top)) = self.scroll_target {
+            let point = point(at);
+            if top {
+                point.y
+            } else {
+                point.bottom() - area.h
+            }
+        } else if let Some(at) = self.page {
+            if (scroll == 0. && window.start != 0) || (scroll >= maximum && window.end < self.draft.text.len()) {
+                point(at).y - area.h * 0.5
+            } else {
+                scroll
+            }
+        } else if self.viewport != area || self.reveal || composing {
+            let caret = p.caret(cursor, false);
+            scroll.min(caret.y).max(caret.bottom() - area.h)
+        } else {
+            scroll
+        };
+        target.clamp(0., maximum)
+    }
+    fn place(&mut self, p: &TextLayout, area: Rect, h: f32, window: Range<usize>, cursor: usize, composing: bool) -> Rect {
+        let base = window.start;
+        let caret = p.caret(cursor, false);
+        self.maximum = (p.height() - area.h).max(0.);
+        self.scroll = self.target_scroll(p, area, &window, cursor, composing, self.scroll);
+        if self.scroll_target.take().is_none() && self.page.is_none() {
+            self.reveal = false;
+        }
+        self.viewport = area;
+        let absolute = |r: Rect| Rect::new(area.x + r.x, area.y - self.scroll + r.y, r.w, r.h);
+        let top = (self.scroll / h) as usize;
+        self.stops.clear();
+        self.far.clear();
+        let cached = top.saturating_sub(1)..(top + (area.h / h).ceil() as usize + 2).min(p.lines().len());
+        for row in cached.clone() {
+            let start = self.stops.len();
+            p.line_carets(row, |byte, caret| self.stops.push((base + byte, absolute(caret))));
+            if p.lines()[row].runs.len() > 1 {
+                self.stops[start..].sort_unstable_by_key(|&(byte, _)| byte);
+            }
+        }
+        self.page_rows = ((area.h / h) as usize).max(1);
+        self.page_height = self.page_rows as f32 * h;
+        let row = (caret.y / h).round() as usize;
+        for row in [row.saturating_sub(self.page_rows), (row + self.page_rows).min(p.lines().len().saturating_sub(1))] {
+            if !cached.contains(&row) {
+                p.line_carets(row, |byte, caret| self.far.push((base + byte, absolute(caret))));
+            }
+        }
+        absolute(caret)
+    }
+    fn vertical(&self, k: Key) -> Option<usize> {
+        let caret = self.caret_row()?;
+        let up = matches!(k, Key::Up | Key::PageUp);
+        let step = if matches!(k, Key::Up | Key::Down) { caret.h } else { self.page_height };
+        let y = caret.y + 0.5 * caret.h + if up { -step } else { step };
+        let known = || self.stops.iter().chain(&self.far);
+        let &(at, row) = nearest(known(), caret.x, y)?;
+        let edge = if up { 0 } else { self.draft.text.len() };
+        let reached = (row.y + 0.5 * row.h - y).abs() < 0.5 * caret.h || known().any(|(byte, r)| *byte == edge && r.y == row.y);
+        reached.then_some(at)
+    }
+    fn logical_vertical(&self, k: Key) -> usize {
+        let (s, c) = (&self.draft.text, self.draft.cursor);
+        let start = s[..c].rfind('\n').map_or(0, |i| i + 1);
+        let column = s[start..c].graphemes(true).count();
+        let rows = if matches!(k, Key::Up | Key::Down) { 1 } else { self.page_rows.max(1) };
+        let mut line = start;
+        for _ in 0..rows {
+            if matches!(k, Key::Up | Key::PageUp) {
+                line = s[..line.saturating_sub(1)].rfind('\n').map_or(0, |i| i + 1);
+            } else if let Some(i) = s[line..].find('\n') {
+                line += i + 1;
+            }
+        }
+        if line == start {
+            return c;
+        }
+        let end = s[line..].find('\n').map_or(s.len(), |i| line + i);
+        s[line..end].grapheme_indices(true).nth(column).map_or(end, |(i, _)| line + i)
     }
     pub fn insert(&mut self, text: &str, typing: bool) {
         let run = if typing && self.selection().is_empty() && !text.contains('\n') { Run::Typing } else { Run::Break };
@@ -247,7 +403,7 @@ impl Editor {
         let sel = self.selection();
         let prev = || if m.ctrl { s[..c].unicode_word_indices().next_back().map_or(0, |p| p.0) } else { s[..c].grapheme_indices(true).next_back().map_or(0, |p| p.0) };
         let next = || if m.ctrl { s[c..].unicode_word_indices().next().map_or(s.len(), |(i, w)| c + i + w.len()) } else { c + s[c..].graphemes(true).next().map_or(0, str::len) };
-        let row = self.stops.iter().find(|p| p.0 == c).map(|p| p.1);
+        let row = self.caret_row();
         match k {
             Key::Char('z') if m.ctrl => self.travel(m.shift),
             Key::Char('y') if m.ctrl => self.travel(true),
@@ -281,13 +437,23 @@ impl Editor {
                 let home = k == Key::Home;
                 let mut line = self.stops.iter().filter(|(_, r)| row.is_some_and(|u| u.y == r.y));
                 let pos = if home { line.next() } else { line.next_back() };
-                self.select(pos.filter(|_| !m.ctrl).map_or(if home { 0 } else { s.len() }, |p| p.0), m.shift)
+                let at = match pos {
+                    _ if m.ctrl => {
+                        if home {
+                            0
+                        } else {
+                            s.len()
+                        }
+                    }
+                    Some((at, _)) => *at,
+                    None if home => s[..c].rfind('\n').map_or(0, |i| i + 1),
+                    None => s[c..].find('\n').map_or(s.len(), |i| c + i),
+                };
+                self.select(at, m.shift)
             }
             Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
-                if let Some(r) = row {
-                    let dy = if matches!(k, Key::Up | Key::Down) { r.h } else { self.viewport.h };
-                    self.select(self.nearest(r.x, r.y + 0.5 * r.h + if matches!(k, Key::Up | Key::PageUp) { -dy } else { dy }), m.shift)
-                }
+                let at = self.vertical(k).unwrap_or_else(|| self.logical_vertical(k));
+                self.select(at, m.shift)
             }
             _ => return false,
         }
@@ -297,6 +463,7 @@ impl Editor {
         (self.scroll + by).clamp(0., self.maximum) != self.scroll
     }
     pub fn scroll(&mut self, by: f32) {
+        self.scroll_target = None;
         if self.draft.text.len() > 32768 && (self.scroll + by < 0. || self.scroll + by > self.maximum) {
             let edge = if by < 0. { self.stops.first() } else { self.stops.last() };
             if let Some((at, _)) = edge {
@@ -305,6 +472,12 @@ impl Editor {
         }
         self.scroll = (self.scroll + by).clamp(0., self.maximum);
         self.reveal = false
+    }
+    pub fn scroll_to(&mut self, at: usize, top: bool) {
+        let at = floor(&self.draft.text, at);
+        self.page = Some(at);
+        self.reveal = false;
+        self.scroll_target = Some((at, top));
     }
     fn layout<B: TextBackend>(ui: &mut Ui<'_, B>, text: &str, spans: &[Span], width: f32, line: f32, spare: Option<TextLayout>) -> TextLayout {
         let mut layout = match spare {
@@ -341,12 +514,13 @@ impl Editor {
         let role = TextRole::Prose;
         let composing = focus && !self.preedit.text.is_empty();
         if self.reveal || composing {
+            self.scroll_target = None;
             self.page = None
         }
         let origin = self.page.unwrap_or(self.draft.cursor);
-        let full = &self.draft.text;
-        let (base, end) = if full.len() <= 32768 { (0, full.len()) } else { (floor(full, origin.saturating_sub(8192)), floor(full, origin.saturating_add(8192))) };
-        let mut text = Cow::Borrowed(&full[base..end]);
+        let window = self.window(origin);
+        let Range { start: base, end } = window;
+        let mut composed = None;
         let visible = |at: usize| at.clamp(base, end) - base;
         let mut cursor = visible(self.draft.cursor);
         let selected = self.selection();
@@ -354,7 +528,8 @@ impl Editor {
         let mut spans = SmallVec::<[Span; 3]>::new();
         let style = ui.style(role);
         if composing {
-            text.to_mut().replace_range(sel.clone(), &self.preedit.text);
+            let mut text = self.draft.text[window.clone()].to_owned();
+            text.replace_range(sel.clone(), &self.preedit.text);
             let end = sel.start + self.preedit.text.len();
             cursor = sel.start + self.preedit.cursor.unwrap_or(self.preedit.text.len()).min(self.preedit.text.len());
             if sel.start > 0 {
@@ -366,11 +541,13 @@ impl Editor {
             if end < text.len() {
                 spans.push(Span::new(end..text.len(), style, ui.palette.text))
             }
+            composed = Some(text);
         } else {
-            spans.push(Span::new(0..text.len(), style, ui.palette.text))
+            spans.push(Span::new(0..window.len(), style, ui.palette.text))
         }
         let h = ui.line_height(role);
-        if full.is_empty() && !composing {
+        self.font = Some((style, h));
+        if self.draft.text.is_empty() && !composing {
             self.viewport = area;
             self.maximum = 0.;
             self.scroll = 0.;
@@ -378,6 +555,7 @@ impl Editor {
             self.page = None;
             let caret = Rect::new(area.x, area.y, 1., h);
             self.stops.clear();
+            self.far.clear();
             self.stops.push((0, caret));
             let first = ui.gfx.dl.instances.len();
             ui.label(Rect::new(area.x, area.y, area.w, h), hint, role, ui.palette.secondary);
@@ -391,44 +569,21 @@ impl Editor {
         let p = if let Some(measured) = measured.filter(|_| self.preedit.text.is_empty()) {
             measured
         } else {
-            layout = if let Some(corner) = self.corner {
-                let build = |ui: &mut Ui<'_, B>, scroll: f32| {
-                    let mut layout = TextLayout::new(area.w.max(1.), h, h * 2., true);
-                    layout.exclude_right(corner.y - area.y + scroll, corner.h, (area.right() - corner.x).max(0.));
-                    layout.step(ui.gfx, &text, &spans, usize::MAX);
-                    layout
-                };
-                let mut layout = build(ui, self.scroll);
-                let mut scroll = self.scroll;
-                for _ in 0..3 {
-                    let caret = layout.caret(cursor, false);
-                    let next = if self.viewport != area || self.reveal || composing { scroll.min(caret.y).max(caret.bottom() - area.h) } else { scroll };
-                    let next = next.clamp(0., (layout.height() - area.h).max(0.));
-                    if next == scroll {
-                        break;
-                    }
-                    scroll = next;
-                    layout = build(ui, scroll);
+            let text = composed.as_deref().unwrap_or(&self.draft.text[window.clone()]);
+            let built = self.settle(area, h, window.clone(), cursor, composing, |cut| {
+                let mut layout = TextLayout::new(area.w.max(1.), h, h * 2., true);
+                if let Some((top, height, width)) = cut {
+                    layout.exclude_right(top, height, width);
                 }
-                self.scroll = scroll;
-                layout
-            } else {
-                Self::layout(ui, &text, &spans, area.w, h, None)
-            };
+                layout.step(ui.gfx, text, &spans, usize::MAX);
+                Some(layout)
+            });
+            let (built, scroll) = built?;
+            self.scroll = scroll;
+            layout = built;
             &layout
         };
-        let caret = p.caret(cursor, false);
-        self.maximum = (p.height() - area.h).max(0.);
-        if let Some(at) = self.page {
-            if (self.scroll == 0. && base != 0) || (self.scroll >= self.maximum && end < full.len()) {
-                self.scroll = p.caret(visible(at), false).y - area.h * 0.5
-            }
-        } else if self.viewport != area || self.reveal || composing {
-            self.scroll = self.scroll.min(caret.y).max(caret.bottom() - area.h);
-            self.reveal = false
-        }
-        self.viewport = area;
-        self.scroll = self.scroll.clamp(0., self.maximum);
+        let caret = self.place(p, area, h, window.clone(), cursor, composing);
         let y = area.y - self.scroll;
         let absolute = |r: Rect| Rect::new(area.x + r.x, y + r.y, r.w, r.h);
         let first = ui.gfx.dl.instances.len();
@@ -439,19 +594,11 @@ impl Editor {
         }
         let top = (self.scroll / h) as usize;
         let bottom = ((area.bottom() - y) / h).ceil() as usize;
+        let text = composed.as_deref().unwrap_or(&self.draft.text[window.clone()]);
         let start = ui.gfx.dl.instances.len();
         let rows = top..bottom.min(p.lines().len());
-        p.draw(ui.gfx, &text, &spans, area.x, y, rows);
+        p.draw(ui.gfx, text, &spans, area.x, y, rows);
         self.glyphs = start..ui.gfx.dl.instances.len();
-        self.stops.clear();
-        for row in top..(top + (area.h / h).ceil() as usize + 2).min(p.lines().len()) {
-            let start = self.stops.len();
-            p.line_carets(row, |byte, caret| self.stops.push((base + byte, absolute(caret))));
-            if p.lines()[row].runs.len() > 1 {
-                self.stops[start..].sort_unstable_by_key(|&(byte, _)| byte);
-            }
-        }
-        let caret = absolute(caret);
         let focus = focus && (base..=end).contains(&self.draft.cursor);
         if focus {
             ui.gfx.dl.rect(caret, ui.palette.text)

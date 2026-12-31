@@ -1,10 +1,13 @@
 use crate::a11y::Tree;
 use crate::input::{CursorIcon, Event, HitArea};
+use crate::paragraph::TextLayout;
 use crate::render::Rect;
-use crate::text::{Gfx, TextBackend};
+use crate::text::{FontStyle, Gfx, TextBackend};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
@@ -85,11 +88,17 @@ pub trait WindowCx {
     fn request_close(&mut self) -> bool {
         false
     }
+    fn activate_with(&mut self, _token: &str) {
+        self.activate();
+    }
     fn request_frame(&mut self);
     fn set_cursor(&mut self, cursor: CursorIcon);
     fn capture_pointer(&mut self, on: bool);
     fn set_title(&mut self, title: &str);
     fn hide(&mut self);
+    fn can_reopen(&self) -> bool {
+        true
+    }
     fn minimize(&mut self);
     fn toggle_maximize(&mut self);
     fn placement(&self) -> Option<Placement>;
@@ -102,7 +111,17 @@ pub trait WindowCx {
         false
     }
     fn stop_dictation(&mut self) {}
+    fn cancel_composition(&mut self) {}
+    fn text_layout(&mut self, _text: &str, _style: FontStyle, _width: f32, _line_height: f32, _cut: Option<(f32, f32, f32)>) -> Option<TextLayout> {
+        None
+    }
     fn request_clipboard(&mut self, token: u64);
+    fn held_after_failed_paste(&self) -> bool {
+        false
+    }
+    fn mark_held_input(&mut self) -> bool {
+        false
+    }
     fn paste_primary(&mut self, _token: u64) -> bool {
         false
     }

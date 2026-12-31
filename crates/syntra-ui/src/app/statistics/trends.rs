@@ -10,7 +10,7 @@ impl App {
             (Menu::Metric, say("Metric", "Показатель"), metric(d.metric, ru)),
             (Menu::Group, say("Group by", "Группировка"), dimension(d.query.group, ru)),
             (Menu::Interval, say("Interval", "Интервал"), interval(d.query.interval, ru)),
-            (Menu::Chart, say("Chart type", "Тип графика"), chart_name(d.chart_type, ru)),
+            (Menu::Chart, say("Chart type", "Вид графика"), chart_name(d.chart_type, ru)),
         ] {
             rows.push(Item::new(label, Action::Stats(Op::TrendList(m.clone()))).value(value));
             if d.trend_list.as_ref() == Some(&m) {

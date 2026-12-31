@@ -2,6 +2,9 @@ use super::*;
 impl App {
     pub(super) fn changed_layout(&mut self, old: Option<TabId>) {
         self.suggestions = None;
+        if let Some(stream) = old.and_then(|tab| self.session(tab)).and_then(|id| self.chats.get_mut(&id)).and_then(Chat::current_mut) {
+            stream.view.leave_prompts();
+        }
         if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Link(..))) {
             self.popup = None;
         }
@@ -9,7 +12,8 @@ impl App {
         self.prepare_composer |= self.active() != old;
         self.past.retain(|t| self.layout.tab(*t).is_ok());
         self.future.retain(|t| self.layout.tab(*t).is_ok());
-        if let Some(t) = old.filter(|t| Some(*t) != self.active() && self.layout.tab(*t).is_ok()) {
+        let active = self.active();
+        if let Some(t) = old.filter(|t| Some(*t) != active && self.layout.tab(*t).is_ok()) {
             if let Some(chat) = self.session(t).and_then(|id| self.chats.get_mut(&id)) {
                 chat.next_child = None;
             }
@@ -18,6 +22,14 @@ impl App {
                 self.past.pop_front();
             }
             self.future.clear()
+        }
+        if let Some(active) = active {
+            while self.past.back() == Some(&active) {
+                self.past.pop_back();
+            }
+            while self.future.last() == Some(&active) {
+                self.future.pop();
+            }
         }
         self.focus = Region::Composer;
         self.focused = None;
@@ -58,7 +70,7 @@ impl App {
         }
         let old = self.active();
         while let Some(t) = if back { self.past.pop_back() } else { self.future.pop() } {
-            if self.layout.activate(t).is_ok() {
+            if Some(t) != old && self.layout.activate(t).is_ok() {
                 if let Some(active) = old {
                     if back {
                         self.future.push(active)
@@ -124,6 +136,7 @@ impl App {
         let mut binding = c.meta.clone();
         let models = models::catalogue(&self.setup, &binding);
         let mut inherited_model = c.inherited_model;
+        let model_choice = matches!(choice, Choice::Model(..) | Choice::Effort(_));
         let mut inherited_access = c.inherited_access;
         match choice {
             Choice::Projectless => {
@@ -245,6 +258,7 @@ impl App {
                 inherited_access = false;
             }
         }
+        let chosen_model = !inherited_model && (c.chosen_model || model_choice);
         if binding != c.meta {
             if c.attaching > 0 {
                 self.error(self.lang().t(L::WaitAttachments));
@@ -283,14 +297,16 @@ impl App {
                 let mut editor = std::mem::take(&mut c.editor);
                 editor.changed();
                 c.editor = Editor::from_draft(Draft { revision: editor.draft.revision, ..Draft::default() });
-                self.effects.push(Effect::SaveDraft { session: id, draft: c.editor.draft.clone() });
+                self.effects.push(Effect::SaveDraft { session: id, draft: c.stored_draft() });
                 let mut next = Chat::stored(StoredSession { meta: binding, revision: 0, blocks: 0, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() });
                 next.persisted = false;
                 next.inherited_access = inherited_access;
                 next.inherited_model = inherited_model;
+                next.chosen_model = chosen_model;
                 next.editor = editor;
                 next.editor.due = Some(Instant::now());
                 self.chats.insert(new, next);
+                self.follow_composer(id, new);
                 let _ = self.layout.set_session(tab, None);
                 self.fresh.insert(tab, new);
                 self.ensure_tabs();
@@ -298,19 +314,36 @@ impl App {
                 c.meta = binding;
                 c.inherited_access = inherited_access;
                 c.inherited_model = inherited_model;
+                c.chosen_model = chosen_model;
                 if !c.editor.draft.text.is_empty() || !c.editor.draft.attachments.is_empty() {
                     c.editor.due = Some(Instant::now())
                 }
             }
         } else {
             c.inherited_access = inherited_access;
+            let origin = c.model_origin();
             c.inherited_model = inherited_model;
+            c.chosen_model = chosen_model;
+            if c.persisted && !c.started && c.model_origin() != origin {
+                c.editor.changed();
+            }
             if c.meta.settings != settings {
                 self.edit_meta(id, SessionEdit::Settings(settings))
             }
         }
+        self.attach_waiting(id);
     }
-    fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>) {
+    fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>, cx: &mut dyn WindowCx) {
+        if !self.typed_stop(id) && self.refuse_paste_commit(PasteTarget::Chat(id)) {
+            return;
+        }
+        if self.chats.get(&id).is_some_and(|c| c.clear_failed) {
+            self.show(Panel::Clear(id), Rect::default());
+            return;
+        }
+        if self.dispatch_slash(id, cx) || self.refuse_paste_commit(PasteTarget::Chat(id)) {
+            return;
+        }
         let Some(c) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return };
         if !self.settings.enabled(c.meta.provider) {
             self.manage_providers();
@@ -324,8 +357,8 @@ impl App {
             self.error(self.lang().t(L::WaitAttachments));
             return;
         }
-        if self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id)) {
-            self.error(if self.lang().0 { "Перед отправкой завершите выбор файлов или вставку из буфера обмена." } else { "Finish selecting files or pasting from the clipboard before sending." });
+        if self.requests.values().any(|r| matches!(r, Request::Files(s) if *s == id)) {
+            self.error(self.lang().t(L::PastePending));
             return;
         }
         if let Some(status) = self.folder_status(id) {
@@ -364,14 +397,14 @@ impl App {
             c.opened = true;
         }
         c.follow_on_submit();
-        if steer.is_none() && (c.status.turn.is_some() || !c.outbox.state.items.is_empty()) {
+        if steer.is_none() && c.must_queue() {
             let item = Arc::new(QueueItem { answers: None, message: NativeId::unique(), draft: c.editor.draft.clone() });
             c.outbox.adding = Some(item.clone());
-            self.effects.push(Effect::Enqueue { session: id, item, during: c.live() });
+            self.effects.push(Effect::Enqueue { session: id, item, during: c.live(), settings: c.meta.settings.clone() });
             return;
         }
-        if !matches!(c.status.link, Link::Ready) && c.editor.due.is_some() {
-            self.effects.push(Effect::SaveDraft { session: id, draft: c.editor.draft.clone() });
+        if (!c.started || !matches!(c.status.link, Link::Ready)) && c.editor.due.is_some() {
+            self.effects.push(Effect::SaveDraft { session: id, draft: c.stored_draft() });
         }
         let d = &c.editor.draft;
         let p = Submission { answers: None, session: id, message: NativeId::unique(), draft_revision: d.revision, text: d.text.as_str().into(), attachments: d.attachments.clone(), settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer };
@@ -379,15 +412,7 @@ impl App {
             c.pending = Some(p);
             return;
         }
-        let title = if !c.started && !c.meta.titled_by_user && c.meta.title.trim().is_empty() {
-            c.provisional = true;
-            if c.meta.provider == ProviderKind::Claude && self.settings.claude_model_titles {
-                c.title_excerpt = titles::claude_excerpt(&p.text);
-            }
-            titles::local(&p.text)
-        } else {
-            None
-        };
+        let title = titles::initial(c, &p.text, self.settings.claude_model_titles);
         c.started = true;
         c.clear_failed = false;
         c.pending = Some(p.clone());
@@ -465,7 +490,9 @@ impl App {
                         self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open });
                         c.opened = true;
                     }
-                    p.draft_revision = 0;
+                    if p.draft_revision != c.editor.draft.revision {
+                        p.draft_revision = 0;
+                    }
                     p.message = native();
                     p.settings = c.next_settings(models::catalogue(&self.setup, &c.meta));
                     p.steer = None;
@@ -608,27 +635,42 @@ impl App {
         self.settings.continue_in_background && !self.closing && !self.maintenance.installing()
     }
 
+    pub fn confirm_close(&mut self) {
+        self.confirm_quit_all();
+    }
+
+    pub fn keep_window(&mut self) {
+        let (title, body) = if self.lang().0 {
+            ("Syntra продолжает работать", "Чаты ещё работают, поэтому окно не закрыто. Завершить все сеансы можно в Настройки → Общие.")
+        } else {
+            ("Syntra is still running", "Chats are still running, so the window stays open. To stop all sessions, go to Settings → General.")
+        };
+        self.error(body);
+        let notify = self.settings.notifications.desktop;
+        self.leave_window(title, body, notify);
+    }
+
     pub fn detach_window(&mut self, cx: &dyn WindowCx) {
         self.pause_update_timer();
         self.remember_window(cx);
-        self.save_due(Instant::now(), true);
-        self.save_layout();
-        if self.settings.notifications.desktop && !self.settings.background_notice_shown {
+        let (title, body) = if self.lang().0 {
+            ("Syntra работает в фоне", "Откройте Syntra, чтобы вернуться к чатам. Завершить все сеансы можно в Настройки → Общие.")
+        } else {
+            ("Syntra is running in the background", "Open Syntra to return to your chats. To stop all sessions, go to Settings → General.")
+        };
+        let notify = self.settings.notifications.desktop && !self.settings.background_notice_shown;
+        if notify {
             self.settings.background_notice_shown = true;
             self.save_settings();
-            let ru = self.lang().0;
-            self.desktop.push(notifications::Request::Show(notifications::Alert {
-                destination: None,
-                title: if ru { "Syntra работает в фоне" } else { "Syntra is running in the background" }.into(),
-                body: if ru {
-                    "Откройте Syntra, чтобы вернуться к чатам. Завершить все сеансы можно в Настройки → Общие."
-                } else {
-                    "Open Syntra to return to your chats. To stop all sessions, go to Settings → General."
-                }
-                .into(),
-                sound: false,
-                quiet: self.settings.notifications.quiet,
-            }));
+        }
+        self.leave_window(title, body, notify);
+    }
+
+    fn leave_window(&mut self, title: &str, body: &str, notify: bool) {
+        self.save_due(Instant::now(), true);
+        self.save_layout();
+        if notify {
+            self.desktop.push(notifications::Request::Show(notifications::Alert { destination: None, title: title.into(), body: body.into(), sound: false, quiet: self.settings.notifications.quiet }));
         }
     }
 
@@ -649,6 +691,24 @@ impl App {
     }
     pub(super) fn run(&mut self, a: Action, r: Rect, cx: &mut dyn WindowCx) {
         use Action as A;
+        let commit = match &a {
+            A::RunCodex(id, _) | A::RunSeparateReview(id, _) | A::CodexExtra(id, ..) | A::Resend(id, ..) => Some(PasteTarget::Chat(*id)),
+            A::SendShared(review) => Some(PasteTarget::Chat(review.session)),
+            A::Save | A::AddContext(..) | A::CreateBranch(..) | A::Recover(_, true) | A::RunUtility(_) | A::RunRemote(_) | A::RunSlash(_) => self.popup.as_ref().map(|p| PasteTarget::Dialog(p.field)),
+            A::Stats(op) if !matches!(op, statistics::Op::Menu(_)) => self.popup.as_ref().filter(|p| matches!(&p.kind, Panel::Stats(menu) if menu.editable())).map(|p| PasteTarget::Dialog(p.field)),
+            _ => None,
+        };
+        if commit.is_some_and(|target| self.refuse_paste_commit(target)) {
+            return;
+        }
+        let a = match self.typed_statistics(&a) {
+            Some(A::Disabled) => {
+                self.refresh_choices();
+                return;
+            }
+            Some(current) => current,
+            None => a,
+        };
         if self.stats.open && matches!(a, A::New(_) | A::NewIn(..) | A::Reveal(..) | A::Shortcut(..) | A::Archive | A::NextAttention | A::Back(_) | A::Reopen | A::Split(_) | A::Tab(_) | A::Working(_) | A::InspectWorker(..) | A::OpenBeside(..) | A::Close(_)) {
             self.close_stats();
         }
@@ -712,7 +772,7 @@ impl App {
             if !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
                 return;
             }
-        } else if matches!(a, A::ApplySandbox(..) | A::CopyCommand(_) | A::Transcript(..) | A::Resend(..) | A::CodexExtra(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
+        } else if matches!(a, A::ApplySandbox(..) | A::CopyCommand(_) | A::OpenCopy(_) | A::Transcript(..) | A::Resend(..) | A::CodexExtra(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
             return;
         }
         if matches!(a, A::New(_) | A::NewIn(..) | A::Split(_)) && self.settings.preferred_provider().is_none() {
@@ -788,6 +848,7 @@ impl App {
                 | A::OpenImport(_)
                 | A::Import(_)
                 | A::CopyCommand(_)
+                | A::OpenCopy(_)
                 | A::Provider(..)
                 | A::About(..)
                 | A::ConfigureProvider(..)
@@ -806,6 +867,7 @@ impl App {
                 | A::RefreshGroup(_)
                 | A::QuotaReminder(..)
                 | A::Field(_)
+                | A::Edit(Field::Dialog(_), _)
                 | A::Save
                 | A::Disabled
         ) {
@@ -970,8 +1032,9 @@ impl App {
             A::Pin(id, v) => self.edit_meta(id, SessionEdit::Pinned(v)),
             A::ArchiveChat(id, v) => self.edit_meta(id, SessionEdit::Archived(v)),
             A::ClearFinished => {
-                for chat in self.chats.values_mut().filter(|c| c.persisted && c.work_activity() == Activity::Quiet && (c.work_result.is_some() || c.notice.mark().is_some() || c.status.failure.is_some())) {
+                for chat in self.chats.values_mut().filter(|c| c.persisted && c.work_activity() == Activity::Quiet && (c.interrupted || c.work_result.is_some() || c.notice.mark().is_some() || c.status.failure.is_some())) {
                     chat.work_result = Some(syntra_core::records::WorkResult::Dismissed);
+                    chat.interrupted = false;
                     chat.save_view(&mut self.effects);
                 }
                 self.sidebar_dirty = true;
@@ -993,7 +1056,8 @@ impl App {
                     self.changed_layout(old)
                 }
             }
-            A::InspectChange(root, file) => self.inspect_change(root, file),
+            A::InspectChange(root, file) => self.inspect_change(root, file, false),
+            A::InspectUntracked(root, file) => self.inspect_change(root, file, true),
             A::OpenChangedFile(root, file) => self.open_changed_file(root, file),
             A::Filter(choice) => self.palette_filter(choice),
             A::WorkerControl(_) => {}
@@ -1018,11 +1082,13 @@ impl App {
                 }
                 self.changed_layout(old)
             }
+            A::PeerReview(id) => self.start_peer_review(id),
             A::ProjectFolder(root) => {
                 if self.projects.iter().any(|p| p.workspaces.iter().any(|w| w.root == root)) {
                     self.effects.push(Effect::OpenResource { target: root.target, path: root.path.to_string(), line: None, action: OpenAction::Open })
                 }
             }
+            A::OpenCopy(folder) => self.effects.push(Effect::OpenResource { target: folder.target, path: folder.path.to_string(), line: None, action: OpenAction::Open }),
             A::Reveal(id, b) => {
                 self.reveal(id, b);
                 if let (Some(b), Some(query), Some(s)) = (b, query, self.chats.get_mut(&id).and_then(Chat::current_mut)) {
@@ -1122,6 +1188,8 @@ impl App {
             A::Provider(id, provider) => self.switch_provider(id, provider),
             A::Phone(request) => self.phone_request(request),
             A::PickExport(id) => self.pick_export(id, cx),
+            A::NewCopy(id) => self.new_copy(id),
+            A::CancelCopy(request) => self.cancel_copy(request),
             A::CancelExport(key) => {
                 if self.exporting.is_some_and(|(_, active, _)| active == key) {
                     self.effects.push(Effect::CancelExport(key));
@@ -1130,6 +1198,9 @@ impl App {
             A::About(link, copy) => self.about_action(link, copy, cx),
             A::ConfigureProvider(provider, website) => self.provider_action(provider, website, cx),
             A::Setting(s) => self.setting(s),
+            A::OpenSettings(page) => {
+                self.category(page);
+            }
             A::ManageProviders => self.manage_providers(),
             A::ConfirmDefaultAccess => {
                 self.settings.default_access = DefaultAccess::Full;
@@ -1158,6 +1229,11 @@ impl App {
             A::Refresh(provider, target) => self.request_usage(provider, target),
             A::RefreshGroup(provider) => self.refresh_group(provider),
             A::QuotaReminder(reset, enable) => self.set_reminder(reset, enable, now_ms()),
+            A::LimitText(session) => {
+                if let Some(c) = self.chats.get_mut(&session) {
+                    c.limit_text.turn();
+                }
+            }
             A::LimitChoice(session, generation, choice) => self.effects.push(Effect::LimitChoice { session, generation, choice }),
             A::CheckReset(reset) => self.check_reset(reset),
             A::UpdateNotice(version, op) => self.notice_action(&version, op),
@@ -1178,12 +1254,16 @@ impl App {
                 }
             }
             A::QueueUndo(id, message) => {
-                if let Some(action) = self.chats.get(&id).and_then(|c| c.outbox.undo(&message)) {
-                    self.effects.push(Effect::Queue { session: id, message, action });
+                if let Some((action, c)) = self.chats.get(&id).and_then(|c| Some((c.outbox.undo(&message)?, c))) {
+                    self.effects.push(Effect::Queue { session: id, message, action, settings: c.meta.settings.clone() });
                 }
             }
             A::Question(id, block, op) => self.question_action(id, block, op),
-            A::QueueFinish(id, save) => self.finish_queue_edit(id, save),
+            A::QueueFinish(id, generation, save) => {
+                if self.chats.get(&id).is_some_and(|c| c.outbox.active(generation)) {
+                    self.finish_queue_edit(id, save)
+                }
+            }
             A::ScrollQueue(id, down) => {
                 if let Some(c) = self.chats.get_mut(&id) {
                     c.outbox.scroll(down);
@@ -1191,6 +1271,7 @@ impl App {
             }
             A::CreateBranch(..) | A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunSlash(_) | A::RunRemote(_) | A::Worktree(..) | A::Diff(..) => {}
             A::OpenImport(project) => self.open_import(project),
+            A::OpenDiscovered => self.open_discovered(0),
             A::Import(choice) => self.choose_import(choice),
             A::Reconnect(session) => {
                 if self.model_available(session) {
@@ -1201,9 +1282,11 @@ impl App {
             A::ClaudePanel(id, generation, op) => self.claude_action(id, generation, op, cx),
             A::Edit(f, k) => self.edit_key(f, k, Mods::CTRL, cx),
             A::Attach(id) => {
-                if self.can_attach(id, false) && self.persist(id) {
-                    if let Some(t) = self.request(Request::Files(id)) {
-                        cx.pick_files(t, l.t(L::Attach), false)
+                if self.can_attach(id, false) {
+                    if self.attachment_root(id) {
+                        self.choosing_files = Some(id);
+                    } else {
+                        self.hold_attachment(id, None);
                     }
                 }
             }
@@ -1215,14 +1298,9 @@ impl App {
                 }
             }
             A::Side(id, op) => self.side_action(id, op),
-            A::Submit(id, steer) => {
-                if self.chats.get(&id).is_some_and(|c| c.clear_failed) {
-                    self.show(Panel::Clear(id), Rect::default());
-                } else if !self.dispatch_slash(id, cx) {
-                    self.submit(id, steer)
-                }
-            }
+            A::Submit(id, steer) => self.submit(id, steer, cx),
             A::SendShared(review) => self.run(A::Submit(review.session, None), r, cx),
+            A::CancelWakeupWait(session, connection, at_ms) => self.effects.push(Effect::CancelWakeupWait { session, connection, at_ms }),
             A::EndUnconfirmed(session, connection, turn) => self.effects.push(Effect::EndUnconfirmed { session, connection, turn }),
             A::RefreshContext(session, Some(connection)) => self.effects.push(Effect::RefreshContext { session, connection }),
             A::RefreshContext(session, None) => {
@@ -1238,6 +1316,11 @@ impl App {
                 }
             }
             A::Stop(session, connection, turn) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::Interrupt { turn } })),
+            A::StopDeliveryWait(session, connection, message) => {
+                if self.chats.get(&session).and_then(Chat::delivery_wait).is_some_and(|(conn, key)| conn == connection && key == message) {
+                    self.effects.push(Effect::StopDeliveryWait { session, connection, message });
+                }
+            }
             A::StopGroup(session, connection, kind, confirmed) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::StopWorkers { kind, confirmed } })),
             A::Answer(session, id, option) => self.route(Effect::Agent(CommandEnvelope { session, connection: id.connection, command: AgentCommand::ResolveApproval { id, option, answers: Answers::default(), note: None } })),
             A::Stream(id, w) => self.stream(id, w),
@@ -1271,7 +1354,7 @@ impl App {
                 self.focused = Some(A::Doc(id));
                 self.doc_event(id, &Event::A11yInvoke(node), cx);
             }
-            A::Doc(_) => self.focus = Region::Document,
+            A::Doc(id) => self.focus_feed(id),
             A::ProcessInfo => self.toggle_process_tip(),
             A::Dismiss | A::Disabled | A::Window(_) | A::Divider(..) | A::Resize => {}
         }

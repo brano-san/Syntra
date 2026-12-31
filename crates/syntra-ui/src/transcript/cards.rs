@@ -7,32 +7,68 @@ use unicode_segmentation::UnicodeSegmentation;
 
 const MEASURED_MESSAGE: usize = 1024;
 
+pub(super) fn direction_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+pub(super) fn review_text(text: &str, base: usize) -> Rich {
+    let mut rich = Rich::default();
+    let mut start = 0;
+    for (at, control) in text.match_indices(direction_control) {
+        rich.push(&text[start..at], base + start..base + at, &Default::default());
+        start = at + control.len();
+        if let Some(c) = control.chars().next() {
+            rich.push(&format!("⟨U+{:04X}⟩", c as u32), base + at..base + start, &Default::default());
+        }
+    }
+    rich.push(&text[start..], base + start..base + text.len(), &Default::default());
+    rich
+}
+
+pub(crate) fn visible_controls(text: String) -> String {
+    if text.contains(direction_control) {
+        review_text(&text, 0).text
+    } else {
+        text
+    }
+}
+
+struct Sent {
+    id: ApprovalId,
+    failures: u32,
+    seen: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Questions {
     other: HashSet<(BlockId, usize)>,
     chosen: HashMap<(BlockId, usize), Vec<usize>>,
     input: HashMap<(BlockId, usize), crate::editor::Editor>,
-    secret: HashSet<(BlockId, usize)>,
     pub(super) dragging: bool,
     pub(super) caret: Option<Rect>,
-    sent: HashMap<BlockId, (ApprovalId, bool)>,
+    sent: HashMap<BlockId, Sent>,
     focus: Option<(BlockId, usize)>,
     review: Option<(BlockId, ApprovalId, usize, ApprovalOption)>,
+    last: Option<(BlockId, usize)>,
 }
 
 impl Questions {
     pub fn clear(&mut self, block: BlockId) {
         self.other.retain(|(b, _)| *b != block);
         self.chosen.retain(|(b, _), _| *b != block);
-        self.secret.retain(|(b, _)| *b != block);
         self.input.retain(|(b, _), _| *b != block);
         self.sent.remove(&block);
         if self.review.as_ref().is_some_and(|(b, ..)| *b == block) {
             self.review = None;
         }
-        if self.focus.is_some_and(|(b, _)| b == block) {
-            self.focus = None
-        }
+        self.focus = self.focus.filter(|(b, _)| *b != block);
+        self.last = self.last.filter(|(b, _)| *b != block);
+    }
+
+    pub(super) fn not_sent(&mut self, id: ApprovalId) -> Option<BlockId> {
+        let block = self.sent.iter().find(|(_, sent)| sent.id == id).map(|(block, _)| *block)?;
+        self.sent.remove(&block);
+        Some(block)
     }
 
     pub fn update(&mut self, status: &SessionStatus) {
@@ -46,14 +82,14 @@ impl Questions {
                 self.review = None;
             }
         }
-        self.sent.retain(|_, (id, seen)| {
-            let Some(p) = status.approvals.iter().find(|p| p.request.id == *id) else { return false };
-            if p.answered {
-                *seen = true;
-                true
-            } else {
-                !*seen
-            }
+        let gone: Vec<_> = self.sent.iter().filter(|(_, sent)| !status.approvals.iter().any(|p| p.request.id == sent.id)).map(|(block, _)| *block).collect();
+        for block in gone {
+            self.clear(block);
+        }
+        self.sent.retain(|_, sent| {
+            let Some(p) = status.approvals.iter().find(|p| p.request.id == sent.id) else { return false };
+            sent.seen |= p.answered;
+            p.failures == sent.failures && (p.answered || !sent.seen)
         });
     }
 
@@ -64,11 +100,53 @@ impl Questions {
             e.insert(value, false);
         }
     }
-    pub fn is_editing(&self, block: BlockId, index: usize) -> bool {
-        self.focus == Some((block, index))
+    pub fn pending<'a>(&self, (block, q): (BlockId, usize), status: &'a SessionStatus) -> Option<&'a Question> {
+        let waits = |a: &&syntra_core::session::PendingApproval| a.block == block && !a.answered && status.connection == Some(a.request.id.connection) && (a.worker.is_some() || !a.request.pinned_question());
+        let approval = status.approvals.iter().find(waits).filter(|_| !self.sent.contains_key(&block))?;
+        let ApprovalSubject::Questions(items) = &approval.request.subject else { return None };
+        items.get(q).filter(|q| q.free_text)
     }
-    pub fn editing(&self) -> Option<BlockId> {
-        self.focus.map(|(b, _)| b)
+    pub fn write(&mut self, answer: (BlockId, usize), text: &str, status: &SessionStatus) -> Option<bool> {
+        let multiple = self.pending(answer, status)?.multiple;
+        Some(self.append(answer, multiple, text, false))
+    }
+    fn append(&mut self, answer: (BlockId, usize), multiple: bool, text: &str, typing: bool) -> bool {
+        let editor = self.input.entry(answer).or_default();
+        editor.preedit = Default::default();
+        if editor.draft.text.len() - editor.selection().len() + text.len() > 16384 {
+            return false;
+        }
+        if !text.chars().all(char::is_control) {
+            editor.insert(text, typing);
+            self.other.insert(answer);
+            if !multiple {
+                self.chosen.remove(&answer);
+            }
+        }
+        true
+    }
+    #[cfg(test)]
+    pub fn typed(&self) -> impl Iterator<Item = ((BlockId, usize), &str)> {
+        self.input.iter().map(|(key, editor)| (*key, editor.draft.text.as_str())).filter(|(_, text)| !text.is_empty())
+    }
+    pub(super) fn hides(&self, answer: (BlockId, usize), status: &SessionStatus) -> bool {
+        self.pending(answer, status).is_none_or(|question| question.secret)
+    }
+    pub(super) fn editor(&mut self, answer: (BlockId, usize)) -> Option<&mut crate::editor::Editor> {
+        self.input.get_mut(&answer)
+    }
+    pub(super) fn length(&self, answer: (BlockId, usize)) -> Option<usize> {
+        self.input.get(&answer).map(|editor| editor.draft.text.len())
+    }
+    pub fn editing(&self) -> Option<(BlockId, usize)> {
+        self.focus
+    }
+    pub fn last_edited(&self) -> Option<(BlockId, usize)> {
+        self.last
+    }
+    pub fn focus_edit(&mut self, block: BlockId, q: usize) {
+        self.focus = Some((block, q));
+        self.last = self.focus;
     }
     pub fn blur(&mut self) {
         if let Some(editor) = self.focus.and_then(|key| self.input.get_mut(&key)) {
@@ -80,9 +158,6 @@ impl Questions {
     }
     pub(super) fn draw<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, block: BlockId, q: usize, rect: Rect, hint: &str) {
         let key = (block, q);
-        if self.secret.contains(&key) {
-            return;
-        }
         let focused = self.focus == Some(key);
         let editor = self.input.entry(key).or_default();
         let k = ui.scale;
@@ -92,8 +167,8 @@ impl Questions {
         }
     }
 
-    pub(super) fn pointer(&mut self, x: f32, y: f32, extend: bool, clicks: u8) {
-        if let Some(key) = self.focus.filter(|key| !self.secret.contains(key)) {
+    pub(super) fn pointer(&mut self, x: f32, y: f32, extend: bool, clicks: u8, status: &SessionStatus) {
+        if let Some(key) = self.focus.filter(|key| !self.hides(*key, status)) {
             self.input.entry(key).or_default().pointer(x, y, extend, clicks);
             self.dragging = true;
         }
@@ -104,7 +179,7 @@ impl Questions {
     }
     fn items<'a>(&self, block: &'a Block, status: &'a SessionStatus) -> Option<&'a [Question]> {
         match &block.body {
-            Body::Approval { request, resolution: None, .. } if !self.sent.contains_key(&block.id) && ready(status, request, block.id) => match &request.subject {
+            Body::Approval { request, resolution: None, .. } if !self.sent.contains_key(&block.id) => match &waiting(status, request, block.id)?.subject {
                 ApprovalSubject::Questions(items) => Some(items),
                 _ => None,
             },
@@ -121,13 +196,8 @@ impl Questions {
         let editor = self.input.entry(key).or_default();
         match e {
             Event::Text(s) => {
-                editor.preedit = Default::default();
-                if editor.draft.text.len() - editor.selection().len() + s.len() <= 16384 && !s.chars().all(char::is_control) {
-                    if !item.multiple {
-                        self.chosen.remove(&key);
-                    }
-                    editor.insert(s, true);
-                }
+                let multiple = item.multiple;
+                self.append(key, multiple, s, true);
             }
             Event::Preedit(preedit) if !item.secret => editor.preedit = preedit.clone(),
             Event::Key { key: Key::Escape, pressed: true, .. } if !editor.preedit.text.is_empty() => editor.preedit = Default::default(),
@@ -157,6 +227,7 @@ impl Questions {
             if index >= item.choices.len() {
                 return;
             }
+            let selected = chosen.contains(&index);
             self.focus = None;
             if !item.multiple {
                 chosen.clear();
@@ -167,20 +238,17 @@ impl Questions {
                     editor.preedit = Default::default();
                 }
             }
-            if chosen.contains(&index) {
+            if selected && (item.multiple || item.optional) {
                 chosen.retain(|i| *i != index)
             } else {
                 chosen.push(index)
             }
         } else if item.free_text {
             self.other.insert(key);
-            if item.secret {
-                self.secret.insert(key);
-            }
             if !item.multiple {
                 chosen.clear()
             }
-            self.focus = Some(key);
+            self.focus_edit(key.0, key.1);
         }
     }
 
@@ -196,6 +264,9 @@ impl Questions {
                 let s = self.input.get(&key).map(|e| &e.draft.text).filter(|s| !s.trim().is_empty())?;
                 selected.push(s.clone())
             }
+            if selected.is_empty() && q.optional {
+                continue;
+            }
             if selected.is_empty() {
                 return None;
             }
@@ -210,9 +281,11 @@ impl Questions {
 
     pub fn reply(&mut self, block: &Block, id: ApprovalId, i: usize, status: &SessionStatus, session: SessionId, confirm: bool) -> Option<Effect> {
         let Body::Approval { request, resolution: None, .. } = &block.body else { return None };
-        if self.sent.contains_key(&block.id) || id != request.id || !ready(status, request, block.id) {
+        if self.sent.contains_key(&block.id) || id != request.id {
             return None;
         }
+        let failures = status.approvals.iter().find(|p| p.request.id == id)?.failures;
+        let request = waiting(status, request, block.id)?;
         let option = request.options.get(i)?;
         let review = matches!(option.kind, ApprovalChoice::AllowRule { .. } | ApprovalChoice::AllowMode { .. } | ApprovalChoice::AllowSession | ApprovalChoice::Grant { whole_session: true, .. });
         if review && !confirm {
@@ -226,14 +299,34 @@ impl Questions {
             (ApprovalSubject::Questions(questions), ApprovalChoice::Answer) => self.answers(block.id, questions)?,
             _ => Answers::default(),
         };
-        self.clear(block.id);
-        self.sent.insert(block.id, (id, false));
+        self.focus = self.focus.filter(|(focused, _)| *focused != block.id);
+        self.last = self.last.filter(|(edited, _)| *edited != block.id);
+        if let ApprovalSubject::Questions(questions) = &request.subject {
+            let secret = |(asked, index): &(BlockId, usize)| *asked == block.id && questions.get(*index).is_none_or(|question| question.secret);
+            self.chosen.retain(|key, _| !secret(key));
+            self.input.retain(|key, _| !secret(key));
+        }
+        self.sent.insert(block.id, Sent { id, failures, seen: false });
         Some(Effect::Agent(CommandEnvelope { session, connection: id.connection, command: AgentCommand::ResolveApproval { id, option: option.id.clone(), answers, note: None } }))
     }
 }
 
-fn ready(status: &SessionStatus, request: &ApprovalRequest, block: BlockId) -> bool {
-    status.connection == Some(request.id.connection) && status.approvals.iter().any(|p| p.block == block && !p.answered && (p.worker.is_some() || !request.pinned_question()) && p.request == *request)
+fn waiting<'a>(status: &'a SessionStatus, request: &ApprovalRequest, block: BlockId) -> Option<&'a ApprovalRequest> {
+    let pending = status.approvals.iter().find(|p| p.block == block && !p.answered && p.request.id == request.id).filter(|_| status.connection == Some(request.id.connection))?;
+    if pending.worker.is_none() && request.pinned_question() {
+        return None;
+    }
+    if pending.request == *request {
+        return Some(&pending.request);
+    }
+    let ApprovalSubject::Questions(asked) = &pending.request.subject else { return None };
+    let mut shown = request.clone();
+    if let ApprovalSubject::Questions(shown) = &mut shown.subject {
+        for (shown, asked) in shown.iter_mut().zip(asked) {
+            shown.optional = asked.optional;
+        }
+    }
+    (shown == pending.request).then_some(&pending.request)
 }
 
 pub(super) fn restates(proposal: &str, steps: &[PlanStep]) -> bool {
@@ -423,7 +516,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let gap = self.px(10.);
         match body {
             Body::User { answers: Some(reply), .. } | Body::Approval { answers: Some(reply), .. } => self.answer_cards(reply),
-            Body::User { text, attachments, delivery, .. } => {
+            Body::User { text, attachments, delivery, steering, .. } => {
                 let max = self.w * if self.w < self.px(340.) { 0.94 } else { 0.85 };
                 let pad = self.px(12.).min(max * 0.18);
                 let width = if text.len() <= MEASURED_MESSAGE {
@@ -484,6 +577,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 self.scene.items[0].rect.h = self.y;
                 let state = match delivery {
                     Delivery::Queued => Some((self.say("Waiting to send", "Ожидает отправки"), p.secondary)),
+                    Delivery::Sent if *steering && !self.interact.codex => Some((self.say("Waiting to be read", "Ждёт прочтения"), p.secondary)),
                     Delivery::Sent => Some((self.say("Sent", "Отправлено"), p.secondary)),
                     Delivery::Accepted => None,
                     Delivery::Rejected => Some((self.say("Not sent", "Не отправлено"), p.red)),
@@ -582,7 +676,9 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             }
             Body::Approval { request, worker, resolution, .. } => {
                 let gap = self.px(12.);
-                let enabled = resolution.is_none() && ready(self.context.status, request, block) && !self.interact.questions.sent.contains_key(&block);
+                let live = waiting(self.context.status, request, block).filter(|_| resolution.is_none() && !self.interact.questions.sent.contains_key(&block));
+                let enabled = live.is_some();
+                let request = live.unwrap_or(request);
                 let dismissed = worker.is_none() && self.interact.dismissed_questions.contains(&block);
                 let title = match resolution {
                     Some(ApprovalResolution::Withdrawn) | None if dismissed => self.say("Question dismissed", "Вопрос скрыт"),
@@ -614,7 +710,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                         ApprovalSubject::Edit { changes } => changes.first().map(|c| work::relative(&c.path, &self.context.root.path)),
                         ApprovalSubject::Tool { name, .. } => Some(name.as_str()),
                     };
-                    let label = subject.map_or_else(|| title.to_owned(), |s| format!("{title} · {}", pick(s.lines().next().unwrap_or_default(), self.ui.russian)));
+                    let label = subject.map_or_else(|| title.to_owned(), |s| visible_controls(format!("{title} · {}", pick(s.lines().next().unwrap_or_default(), self.ui.russian))));
                     let row = self.rect(26.);
                     let w = (self.ui.measure(&label, role) + self.px(6.)).min(self.w - self.px(14.));
                     self.label(Rect::new(0., row.y, w, row.h), &label, role, p.secondary);
@@ -646,7 +742,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                         let l = Lang(self.ui.russian);
                         let status = self.context.status;
                         let mode = status.applied.as_ref().or_else(|| status.ready.as_ref().map(|ready| &ready.settings)).map(|settings| settings.permissions).unwrap_or_default();
-                        let label = format!("{} · {}", l.t(Label::Permissions), l.permission(mode));
+                        let label = format!("{} · {}", l.t(Label::Permissions), l.provider_permission(self.interact.acp, mode));
                         let button = (self.ui.measure(&label, TextRole::Caption) + self.px(32.)).min(width);
                         let stacked = self.ui.measure(&title, TextRole::Strong) + inset + button + gap > width;
                         let top = self.y;
@@ -672,8 +768,15 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     }
                     let mut offset = 0;
                     for (q, item) in items.iter().enumerate() {
-                        if !item.header.is_empty() {
-                            self.label(self.rect(22.).inset(gap, 0.), pick(&item.header, self.ui.russian), role, p.secondary);
+                        if !item.header.is_empty() || item.optional {
+                            let header = pick(&item.header, self.ui.russian);
+                            let optional = self.say("optional", "необязательно");
+                            let header = match (item.optional, header.is_empty()) {
+                                (false, _) => header,
+                                (true, true) => optional.into(),
+                                (true, false) => format!("{header} · {optional}").into(),
+                            };
+                            self.label(self.rect(22.).inset(gap, 0.), header, role, p.secondary);
                             self.y += self.px(22.)
                         }
                         let question = pick(&item.text, self.ui.russian);
@@ -824,7 +927,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 pick(&copy::changed_file(&FileChange { path: work::relative(&change.path, &self.context.root.path).into(), moved_to: change.moved_to.as_ref().map(|to| work::relative(to, &self.context.root.path).into()), diff: None, ..change.clone() }), self.ui.russian)
                     .into_owned();
             let row = self.rect(24.);
-            self.item(Rect::new(left, row.y, full - 2. * left, row.h), Draw::Label(shown, TextRole::Control, p.text), Some(Action::Link(change.path.clone(), None)));
+            self.item(Rect::new(left, row.y, full - 2. * left, row.h), Draw::Label(visible_controls(shown), TextRole::Control, p.text), Some(Action::Link(change.path.clone(), None)));
             self.y += row.h;
             offset += named.len() + 1;
             let Some(diff) = &change.diff else { continue };
@@ -862,7 +965,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let bars = self.scene.bars.len();
         if text.len() <= 16384 {
             let room = (width - 2. * pad - self.px(4.)).max(1.);
-            let layout = self.cache.layout(self.ui, LayoutText::Plain(text, base), cache::Format { role: TextRole::Code, width: room, color: p.text, wrap: true }, None, self.stats);
+            let layout = self.cache.layout(self.ui, LayoutText::Approval(text, base), cache::Format { role: TextRole::Code, width: room, color: p.text, wrap: true }, None, self.stats);
             let full = layout.layout.height();
             let line = self.ui.line_height(TextRole::Code).max(1.);
             let height = full.min((max_height / line).floor().max(1.) * line);
@@ -954,10 +1057,10 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     let ordinal = request.options[..i].iter().filter(|other| l.approval_button(other) == name).count() + 1;
                     name = format!("{name} {ordinal}");
                 }
-                if matches!(opt.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAndStop) {
+                if matches!(opt.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAlways | ApprovalChoice::DenyAndStop) {
                     if let Some(detail) = &opt.detail {
                         self.y += self.px(3.);
-                        let text = format!("{name} · {}", l.pick(detail));
+                        let text = visible_controls(format!("{name} · {}", l.pick(detail)));
                         self.descriptive_text(&text, TextRole::Caption, p.secondary, pad, available);
                     }
                 }

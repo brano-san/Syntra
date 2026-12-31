@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 pub const MAGIC: [u8; 4] = *b"SYNT";
 pub const OLDEST_VERSION: u16 = 1;
-pub const NEWEST_VERSION: u16 = 10;
+pub const COPIES_VERSION: u16 = 11;
+pub const NEWEST_VERSION: u16 = COPIES_VERSION;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const STDOUT_WINDOW: u32 = 960 << 10;
@@ -53,6 +54,16 @@ pub enum ToHost {
     Cancel { id: RequestId },
     Ping { nonce: u64 },
     Goodbye { grace_ms: u32 },
+    Probe { process: ProcessId, launch: Launch },
+}
+
+impl ToHost {
+    pub(crate) fn spawning(&self) -> Option<ProcessId> {
+        match self {
+            Self::Spawn { process, .. } | Self::Probe { process, .. } => Some(*process),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,6 +115,19 @@ pub enum Request {
     Install { provider: syntra_core::event::ProviderKind, installer: syntra_core::maintenance::Installer },
     InspectInstall(syntra_core::event::ProviderKind),
     ReviewedInstall { provider: syntra_core::event::ProviderKind, installer: syntra_core::maintenance::Installer, preview: String },
+    ReadProfileImage { root: String, path: String, live: (syntra_core::event::ProviderKind, Option<String>), login: u64, at_ms: i64, offset: u64, expected: Option<ImageStamp> },
+    NpmDownload { launch: Launch, ticket: Box<syntra_core::maintenance::Ticket> },
+}
+
+impl Request {
+    pub(crate) fn needs_copies(&self) -> bool {
+        use syntra_core::{command::Utility, git::GitQuery};
+        matches!(self, Self::ReadGit { query: GitQuery::Copies, .. } | Self::Utility { operation: Utility::WorktreeBranch(_), .. })
+    }
+
+    pub fn requires_npm_protection(&self) -> bool {
+        matches!(self, Self::NpmDownload { .. }) || matches!(self, Self::Maintenance { install: Some(ticket), .. } if ticket.method == syntra_core::maintenance::Method::Npm)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -125,6 +149,42 @@ pub enum Reply {
     Inventory(syntra_core::maintenance::Inventory),
     InstallFailed(syntra_core::maintenance::InstallError),
     InstallProgress(syntra_core::maintenance::InstallProgress),
+    NpmDownloaded { prefix: String },
+}
+
+impl FromHost {
+    pub(crate) fn for_version(mut self, version: u16) -> Self {
+        use syntra_core::git::{GitCoverage, GitData, GitFileKind};
+        use syntra_core::maintenance::{Issue, Method};
+        if version < 11 {
+            if let Self::Reply { result, .. } = &mut self {
+                let stats = match result {
+                    Ok(Reply::GitChanges { stats: Some(stats), .. }) => stats,
+                    Ok(Reply::GitData(GitData::Files(stats))) => stats.as_mut(),
+                    Ok(Reply::Maintenance(report)) => {
+                        if report.method == Method::Npm && report.ticket.take().is_some() {
+                            report.issue = Some(Issue::Manual);
+                        }
+                        return self;
+                    }
+                    Ok(Reply::GitData(GitData::Notice(_))) => {
+                        *result = Err(HostError::new(HostErrorKind::Unsupported, "invalid or changed Git selection"));
+                        return self;
+                    }
+                    _ => return self,
+                };
+                if stats.coverage == GitCoverage::IncompleteCounts {
+                    stats.coverage = GitCoverage::IncompleteList;
+                }
+                for file in &mut stats.files {
+                    if file.kind != GitFileKind::Text {
+                        file.kind = GitFileKind::Binary;
+                    }
+                }
+            }
+        }
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,4 +245,6 @@ pub enum HostErrorKind {
     OutcomeUnknown,
     Unsupported,
     Io,
+    CliMissing(syntra_core::maintenance::InstallTools),
+    CliForeign(syntra_core::maintenance::InstallTools),
 }

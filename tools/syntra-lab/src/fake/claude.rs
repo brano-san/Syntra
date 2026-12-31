@@ -33,6 +33,7 @@ pub struct Claude {
     workers: Vec<Worker>,
     wake: Vec<Value>,
     origin: Option<Value>,
+    prompt_uuid: Option<String>,
     slow: Option<Slow>,
     ask: Option<Ask>,
     check_next_tool: bool,
@@ -42,7 +43,7 @@ pub struct Claude {
     child: Option<Sleeper>,
 }
 
-fn iso(ms: u64) -> String {
+pub(super) fn iso(ms: u64) -> String {
     let seconds = ms / 1000;
     let days = seconds / 86400 + 719468;
     let era = days / 146097;
@@ -85,6 +86,7 @@ impl Claude {
             workers: vec![],
             wake: vec![],
             origin: None,
+            prompt_uuid: None,
             slow: None,
             ask: None,
             check_next_tool: false,
@@ -97,6 +99,9 @@ impl Claude {
 
     fn initialize(&self, request: &Value) -> io::Result<()> {
         let mut init = self.templates["init"].clone();
+        if std::env::current_exe()?.with_file_name(".syntra-lab-claude-api-billing").try_exists()? {
+            init["account"]["apiKeySource"] = json!("ANTHROPIC_API_KEY");
+        }
         init["current_permission_mode"] = json!(self.mode);
         init["remote_control_available"] = json!(true);
         init["remote_control_auto_enable"] = json!(false);
@@ -191,7 +196,14 @@ impl Claude {
         self.block_stop(key)?;
         self.stop(key, (!aborted).then_some("end_turn"))
     }
+    fn history(&self) -> String {
+        format!(".claude/projects/-lab/{}.jsonl", self.session)
+    }
+    fn record(&self, role: &str, content: Value) -> Value {
+        json!({"type":role,"uuid":id(),"timestamp":now(),"sessionId":self.session,"cwd":self.cwd,"message":{"role":role,"content":content}})
+    }
     fn text(&mut self, text: &str) -> io::Result<()> {
+        remember(&self.history(), self.record("assistant", json!([{"type":"text","text":text}])))?;
         let key = self.start(json!({"type":"text","text":""}))?;
         for piece in chunks(text) {
             self.delta(&key, json!({"type":"text_delta","text":piece}))?;
@@ -199,6 +211,7 @@ impl Claude {
         self.end_text(&key, text, false)
     }
     fn finish(&mut self, text: &str, error: Option<&str>) -> io::Result<()> {
+        remember_later(self.history(), self.record("assistant", json!([{"type":"text","text":text}])));
         let mut result = self.templates[if error.is_some() { "error" } else { "result" }].clone();
         if let Some(reason) = error {
             if text == "Usage limit reached" {
@@ -212,6 +225,8 @@ impl Claude {
         result["session_id"] = json!(self.session);
         if let Some(run) = self.origin.take() {
             result["origin"] = json!({"kind":"task-notification","producer":"session-task","runId":run});
+        } else if let Some(uuid) = self.prompt_uuid.take() {
+            result["user_message_uuid"] = json!(uuid);
         }
         result["uuid"] = json!(id());
         result["written_at"] = json!(now());
@@ -221,6 +236,7 @@ impl Claude {
         result["permission_denials"] = std::mem::take(&mut self.denials).into();
         let mut stats = self.templates["stats"].clone();
         stats["canonicalModel"] = json!(self.model);
+        stats["inputTokens"] = json!(2);
         stats["outputTokens"] = json!(1);
         result["model_usage_since_last_result"] = json!({(&self.model):stats});
         self.index += 1;
@@ -526,6 +542,9 @@ impl Claude {
                 return self.initialize(request);
             }
             "get_usage" => {
+                if let Some(usage) = shared_usage(None)? {
+                    self.limits = usage;
+                }
                 if let Some((usage, resets)) = test_limit("claude", None)? {
                     self.limits = usage;
                     self.resets = resets;
@@ -559,6 +578,12 @@ impl Claude {
     }
     fn prompt(&mut self, v: &Value) -> io::Result<()> {
         let input = &v["message"]["content"];
+        if input == "hold before turn" {
+            return Ok(());
+        }
+        if self.replay && self.slow.is_some() && input == "hold until stop" {
+            return Ok(());
+        }
         if self.replay || self.slow.is_some() || self.ask.is_some() || self.burst.len() != 0 {
             let mut echo = self.user(input.clone());
             echo["isReplay"] = json!(true);
@@ -578,7 +603,9 @@ impl Claude {
         if self.ask.is_some() || self.burst.len() != 0 {
             return Ok(());
         }
+        remember(&self.history(), self.record("user", input.clone()))?;
         let arrived = super::receipt(input);
+        self.prompt_uuid = v["uuid"].as_str().map(str::to_owned);
         self.begin()?;
         if let Some(reply) = arrived {
             return self.answer(&reply);
@@ -689,8 +716,15 @@ impl Claude {
             }
             "quota" => {
                 self.limits = quota(arg);
+                shared_usage(Some(self.limits))?;
                 self.limits()?;
                 self.answer("quota updated")
+            }
+            "unknown" => {
+                for _ in 0..count(arg) {
+                    send(json!({"type":"lab_unknown"}))?;
+                }
+                self.answer("done")
             }
             "fail" => self.finish("Simulated failure", Some("error")),
             "crash" => std::process::exit(42),

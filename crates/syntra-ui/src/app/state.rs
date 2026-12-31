@@ -3,10 +3,8 @@ impl App {
     fn apply_image(&mut self, key: u64, image: Result<DecodedImage, String>) {
         self.image_files.forget(key);
         self.images.retain(|(pending, _)| *pending != key);
-        for id in self.visible_session_ids().collect::<Vec<_>>() {
-            if let Some(stream) = self.chats.get_mut(&id).and_then(Chat::current_mut) {
-                stream.view.image_changed(key);
-            }
+        for stream in self.chats.values_mut().flat_map(|chat| chat.streams.values_mut()) {
+            stream.view.image_changed(key);
         }
         self.image_info.retain(|i| i.key != key);
         if self.image_info.len() >= 1024 {
@@ -44,14 +42,17 @@ impl Chat {
         }
         Self {
             clearing: None,
+            commands_closed: false,
             clear_failed,
             persisted: true,
             inherited_access: false,
-            inherited_model: false,
+            inherited_model: s.draft.automatic_model == Some(true),
+            chosen_model: s.draft.automatic_model == Some(false),
             saving_settings: 0,
             save_failed: false,
             started: s.blocks > 0 || s.meta.external_id.is_some(),
             opened: false,
+            history_failed: false,
             meta: s.meta,
             revision: s.revision,
             blocks: s.blocks,
@@ -64,6 +65,7 @@ impl Chat {
             last_duration: s.view.work_duration,
             limit_phase: None,
             work_result: s.view.work_result,
+            interrupted: s.view.interrupted,
             completed_turn: s.view.completed_turn.clone(),
             close_through: None,
             turn_git: None,
@@ -98,14 +100,20 @@ impl Chat {
             pending: None,
             pending_reply: None,
             outbox,
+            limit_text: Default::default(),
             attaching: 0,
             strip: Default::default(),
             queued: None,
+            sent_prompt: None,
         }
     }
     pub(super) fn show(&mut self, out: &mut Vec<Effect>) {
         let id = self.meta.id;
         if self.streams.contains_key(&self.scope) {
+            return;
+        }
+        if self.history_failed {
+            out.push(Effect::OpenSession { meta: self.meta.clone(), open: Open::New { wanted: native() } });
             return;
         }
         let load = self.scope != Scope::Foreground || self.blocks != 0;
@@ -143,7 +151,12 @@ impl Chat {
         self.weight = 0;
     }
     fn view_metadata_changed(&self) -> bool {
-        self.questions.dirty || self.saved.completed_turn != self.completed_turn || self.saved.work_result != self.work_result || self.saved.work_duration != self.last_duration || self.saved.unread_result != self.notice.unread()
+        self.questions.dirty
+            || self.saved.completed_turn != self.completed_turn
+            || self.saved.work_result != self.work_result
+            || self.saved.work_duration != self.last_duration
+            || self.saved.unread_result != self.notice.unread()
+            || self.saved.interrupted != self.interrupted
     }
     pub(super) fn save_view(&mut self, out: &mut Vec<Effect>) {
         if self.clearing.is_some() {
@@ -158,6 +171,7 @@ impl Chat {
                 self.saved.work_result = self.work_result;
                 self.saved.work_duration = self.last_duration;
                 self.saved.unread_result = unread;
+                self.saved.interrupted = self.interrupted;
                 self.saved.completed_turn.clone_from(&self.completed_turn);
                 if self.persisted {
                     out.push(Effect::SaveView { session: self.meta.id, at_revision: self.revision, view: self.saved.clone() });
@@ -170,6 +184,7 @@ impl Chat {
         state.work_result = self.work_result;
         state.work_duration = self.last_duration;
         state.unread_result = unread;
+        state.interrupted = self.interrupted;
         state.completed_turn.clone_from(&self.completed_turn);
         if self.scope == Scope::Foreground && s.view.following() {
             state.read_until = self.blocks.checked_sub(1).map(BlockId)
@@ -190,6 +205,8 @@ impl Chat {
             return false;
         }
         let mut notify = false;
+        let mut timed = None;
+        let mut ended = None;
         for change in b.changes.iter() {
             match change {
                 Change::Block { stream, patch } => {
@@ -198,15 +215,22 @@ impl Chat {
                         self.started = true;
                         if let Patch::FinishReply { duration, .. } = patch {
                             self.last_duration = Some(*duration);
+                            timed = Some(patch.block().0);
                         }
                         if let Patch::Put { block, .. } = patch {
                             self.operation = crate::transcript::SidebarOperation::updated(self.operation.take(), block, &self.meta.root.path);
                             if let Body::Assistant { duration_ms: Some(ms), .. } = block.body {
                                 self.last_duration = Some(ms);
+                                timed = Some(block.id.0);
                             }
                             self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
-                            if let Body::User { key, delivery, text, attachments, .. } = &block.body {
+                            if let Body::User { key, delivery, text, attachments, steering, .. } = &block.body {
                                 self.questions.delivery(key, *delivery);
+                                if self.meta.provider == ProviderKind::Claude && !steering && *delivery == Delivery::Sent {
+                                    self.sent_prompt = Some(key.clone());
+                                } else if self.sent_prompt.as_ref() == Some(key) {
+                                    self.sent_prompt = None;
+                                }
                                 if self.outbox.awaiting_slash && *delivery != Delivery::Queued && self.pending.as_ref().is_some_and(|p| p.message == *key) {
                                     self.outbox.awaiting_slash = false;
                                     let sent = matches!(delivery, Delivery::Sent | Delivery::Accepted);
@@ -224,7 +248,8 @@ impl Chat {
                                     let d = &mut self.editor.draft;
                                     let setup_failed =
                                         *delivery == Delivery::Unconfirmed && b.changes.iter().any(|change| matches!(change,Change::Status(status) if matches!(status.link,Link::Lost{reason:DisconnectReason::SignedOut | DisconnectReason::ExecutableMissing,..})));
-                                    if (*delivery == Delivery::Rejected || setup_failed) && self.queued.as_ref().is_some_and(|(_, r)| *r == d.revision) && d.text.is_empty() && d.attachments.is_empty() {
+                                    let unread = *steering && self.meta.provider == ProviderKind::Claude && *delivery == Delivery::Unconfirmed;
+                                    if (*delivery == Delivery::Rejected || setup_failed || unread) && self.queued.as_ref().is_some_and(|(_, r)| *r != 0 && *r == d.revision) && d.text.is_empty() && d.attachments.is_empty() {
                                         d.text.push_str(text);
                                         d.cursor = d.text.len();
                                         d.attachments.clone_from(attachments);
@@ -246,7 +271,7 @@ impl Chat {
                     }
                 }
                 Change::Question(event) => self.questions.receive(event),
-                Change::Turn(_) => {}
+                Change::Turn(turn) => ended = Some(turn.first..turn.end),
                 Change::Workers(w) => {
                     notify |= self.status.failure.is_none() && attention::worker_completed(&self.workers, w, prefs);
                     self.workers.clone_from(w);
@@ -262,6 +287,7 @@ impl Chat {
                     if st.turn.is_some() {
                         self.completed_turn = None;
                         self.work_result = None;
+                        self.interrupted = false;
                     } else if st.failure.is_some() && self.status.failure != st.failure {
                         self.work_result = Some(WorkResult::Failed);
                     } else if finished || self.status.turn.is_some() {
@@ -277,6 +303,14 @@ impl Chat {
                     } else if self.status.turn.as_ref().map(|t| &t.id) != st.turn.as_ref().map(|t| &t.id) {
                         self.last_duration = None;
                     }
+                    let turns = st.finished_turns.saturating_sub(self.status.finished_turns);
+                    let untimed = match timed {
+                        Some(block) => turns > 0 && (st.last_outcome != Some(TurnOutcome::Completed) || ended.as_ref().is_some_and(|turn| !turn.contains(&block))),
+                        None => turns > u32::from(self.status.turn.is_some()),
+                    };
+                    if untimed {
+                        self.last_duration = None;
+                    }
                     notify |= self.notice.session(&self.status, st, &self.workers, prefs, finished);
                     if self.status.connection != st.connection || self.status.last_finished_turn != st.last_finished_turn || st.activity() != Activity::Quiet || st.failure.is_some() || st.link != Link::Ready {
                         self.prompt_suggestion = None;
@@ -287,14 +321,18 @@ impl Chat {
                         self.turn_git = git.map(Arc::downgrade);
                     }
                     self.questions.connection(st);
+                    let interrupt_rejected = self.status.interrupt_rejections != st.interrupt_rejections;
                     self.status.clone_from(st);
+                    if st.connection.is_none() {
+                        self.sent_prompt = None;
+                    }
                     if self.changing_mode.is_some_and(|(connection, _, _)| Some(connection) != st.connection || st.link != Link::Ready) {
                         self.changing_mode = None;
                         self.grant_after_ack = None;
                     }
                     self.opened |= self.status.connection.is_some();
                     self.answered.clear();
-                    if st.stop_unconfirmed || self.interrupt != self.live() {
+                    if st.stop_unconfirmed || self.interrupt != self.live() || interrupt_rejected {
                         self.interrupt = None
                     }
                     if self.status.turn.is_some() {
@@ -380,7 +418,8 @@ impl App {
         match u {
             Update::Inventory { request, inventory } => self.maintenance.inventory(request, inventory),
             Update::Installing { request, event } => self.maintenance.progress(request, event),
-            Update::Maintenance { request, result } => self.maintenance.finished(request, result),
+            Update::Maintenance { request, result } => self.finish_maintenance(request, result),
+            Update::NpmDownloaded { request, prefix } => self.npm_downloaded(request, prefix),
             Update::Phone(state) => self.phone = state,
             Update::Exported { request, result } => self.finish_export(request, result),
             Update::Git { root, stats } => {
@@ -390,6 +429,7 @@ impl App {
                 self.navigation.update(root, stats);
             }
             Update::GitData { request, data } => {
+                let Some(data) = self.review_targets(request, data).and_then(|data| self.peer_review_base(request, data)) else { return };
                 let (data, reason) = match data {
                     Ok(data) => (Some(data), None),
                     Err(message) => (None, Some(message)),
@@ -399,7 +439,7 @@ impl App {
                 }
                 if matches!(self.popup.as_ref().map(|p| &p.kind), Some(Panel::Diff(_))) {
                     self.diff_result(request, data, reason);
-                } else {
+                } else if !self.copy_source(request, data.as_ref(), reason.as_deref()) {
                     self.worktree_result(request, data, reason);
                 }
             }
@@ -460,6 +500,7 @@ impl App {
                         c.meta.settings = saved.settings;
                         c.inherited_access = saved.inherited_access;
                         c.inherited_model = saved.inherited_model;
+                        c.chosen_model = !saved.inherited_model;
                         c.editor = Editor::from_draft(saved.draft);
                     }
                 }
@@ -479,14 +520,21 @@ impl App {
                 }
             }
             Update::QueueEditFinished { session, message, success } => {
+                let idle = self.focus == Region::Composer && self.focused.is_none() && self.current() == Some(session);
+                let mut resumed = None;
                 if let Some(c) = self.chat_for_update(session) {
-                    if c.outbox.finish(&message, success) && matches!(self.focused, Some(Action::Field(Field::Queue(id,_)) | Action::QueueFinish(id,_)) if id == session) {
+                    resumed = c.edit_to_resume(&message).filter(|_| !success && idle);
+                    if c.outbox.finish(&message, success) && matches!(self.focused, Some(Action::Field(Field::Queue(id,_)) | Action::QueueFinish(id,..)) if id == session) {
                         self.focused = None;
                     }
+                }
+                if let Some(generation) = resumed {
+                    self.focused = Some(Action::Field(Field::Queue(session, generation)));
                 }
             }
             Update::QueueRemoved { session, item, index, origin } => {
                 if let Some(c) = self.chat_for_update(session) {
+                    c.left_queue(&item.message);
                     c.outbox.removed(item, index, origin);
                 }
             }
@@ -503,14 +551,17 @@ impl App {
                 }
             }
             Update::ImportListing { request, listing } => self.import_listing(request, listing),
+            Update::DiscoveredHistory { request, groups } => self.discovered_history(request, groups),
             Update::Compared { request, result } => self.compared(request, result),
             Update::TurnDetails { request, preview } => self.turn_details(request, preview),
             Update::Statistics { request, report } => self.receive_stats(request, report),
             Update::TurnUsage { request, usage } => self.turn_usage(request, usage),
+            Update::TurnGit { request, git } => self.turn_git_result(request, git),
             Update::ImportFailed { request, message } => self.import_failed(request, message),
             Update::Imported { request, session, warnings } => {
                 let added = session.as_ref().map(|s| s.meta.id);
                 if let Some(session) = session {
+                    self.discovered.remove(&session.meta);
                     self.chats.insert(session.meta.id, Chat::stored(*session));
                     self.sidebar_dirty = true;
                 }
@@ -519,6 +570,7 @@ impl App {
             Update::ApprovalNotSent { session, id } => {
                 if let Some(c) = self.chat_for_update(session) {
                     c.questions.not_sent(id);
+                    c.streams.values_mut().for_each(|s| s.view.approval_not_sent(id));
                     if c.status.connection == Some(id.connection) {
                         c.answered.remove(&id);
                         if let Some(p) = c.status.approvals.iter_mut().find(|p| p.request.id == id) {
@@ -685,6 +737,35 @@ impl App {
                     }
                 }
             }
+            Update::HistoryFailed(id) => {
+                if let Some(c) = self.chat_for_update(id) {
+                    c.opened = false;
+                    c.history_failed = true;
+                }
+                self.previous = None;
+            }
+            Update::HistoryReloaded { stored, failure, .. } => {
+                let id = stored.meta.id;
+                let visible = self.visible_session_ids().any(|s| s == id);
+                if let Some(c) = self.chats.get_mut(&id) {
+                    let mut reset = Chat::stored(*stored);
+                    reset.status.failure = failure;
+                    reset.opened = true;
+                    std::mem::swap(&mut reset.editor, &mut c.editor);
+                    reset.attaching = c.attaching;
+                    if reset.meta.settings == c.meta.settings {
+                        reset.inherited_model = c.inherited_model;
+                        reset.chosen_model = c.chosen_model;
+                    }
+                    *c = reset;
+                    if visible {
+                        c.show(&mut self.effects);
+                    }
+                    self.sidebar_dirty = true;
+                    self.refresh_docs = true;
+                    self.previous = None;
+                }
+            }
             Update::SessionMeta(meta) => {
                 if let Some(c) = self.chat_for_update(meta.id) {
                     let c = match c.clearing {
@@ -728,10 +809,24 @@ impl App {
                         let held = std::mem::take(&mut c.waiting);
                         c.weight = 0;
                         for b in held.into_iter().rev() {
-                            self.queued_bytes += b.weight();
-                            self.queue.push_front(Update::Session(b))
+                            let update = Update::Session(b);
+                            self.queued_bytes += weight(&update);
+                            self.queue.push_front(update)
                         }
                     }
+                }
+            }
+            Update::BlocksFailed { session, stream, requested } => {
+                if let Some(s) = self.chats.get_mut(&session).and_then(|c| c.streams.get_mut(&stream)) {
+                    s.view.blocks_failed(requested);
+                }
+            }
+            Update::LeafFailed { session, stream, block, leaf, from } => {
+                if let Some(s) = self.chats.get_mut(&session).and_then(|c| c.streams.get_mut(&stream)) {
+                    s.view.leaf_failed(block, leaf, from);
+                }
+                if let Some(viewer) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()) {
+                    viewer.range_failed(session, &stream, block, leaf, from);
                 }
             }
             Update::Blocks { session, stream, requested, blocks } => {
@@ -747,18 +842,21 @@ impl App {
                     for id in ids {
                         s.view.sync(Applied::Changed(id), &s.document)
                     }
-                    if current && stream == Scope::Foreground {
-                        self.loaded_prompt(session, &requested);
-                    } else if !current {
-                        if let Some(blocks) = s.document.missing(requested) {
-                            self.effects.push(Effect::LoadBlocks { session, stream, blocks })
+                    if stream == Scope::Foreground {
+                        if current {
+                            self.loaded_prompt(session, &requested);
+                        } else if self.resend.awaits(session, &requested) {
+                            if let Some(blocks) = s.document.missing(requested) {
+                                self.effects.push(Effect::LoadBlocks { session, stream, blocks });
+                            }
                         }
                     }
                 }
             }
             Update::SessionHits { session, query, blocks, .. } => {
                 if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Find(session) && p.editor.draft.text == query) {
-                    self.found.extend(blocks.into_iter().take(500usize.saturating_sub(self.found.len())))
+                    self.found.clear();
+                    self.found.extend(blocks.into_iter().take(500))
                 }
             }
             Update::HistoryHits { query, hits, .. } => {
@@ -771,6 +869,7 @@ impl App {
             Update::ProjectOrderSaved { order, success } => self.projects_saved(order, success),
             Update::ProjectDeleted(project) => {
                 self.projects.retain(|p| p.id != project);
+                self.prune_discovered();
                 let before = self.settings.project_models.len();
                 self.settings.project_models.retain(|rule| rule.project != project);
                 if self.settings.project_models.len() != before {
@@ -783,9 +882,18 @@ impl App {
                 }
                 self.sidebar_dirty = true;
             }
+            Update::HistoryBackups(copies) => self.history_backups = copies,
+            Update::IconSaved { project, revision, has_icon } => {
+                if let Some(known) = self.projects.iter_mut().find(|p| p.id == project && p.icon_revision <= revision) {
+                    known.icon_revision = revision;
+                    known.has_icon = has_icon;
+                    self.sidebar_dirty = true;
+                }
+            }
             Update::Project(project) => {
                 self.projects.retain(|p| p.id != project.id);
                 self.projects.push(project);
+                self.prune_discovered();
                 self.sidebar_dirty = true;
             }
             Update::WorkspaceAdded { project, workspace } => {
@@ -793,7 +901,11 @@ impl App {
                 let pending = self.folders.iter().position(|f| f.project.is_none_or(|p| p == project) && root == Some(&f.root));
                 if let Some(PendingFolder { project: parent, session, .. }) = pending.and_then(|i| self.folders.remove(i)) {
                     if let Some(id) = session.filter(|id| self.chats.get(id).is_some_and(|c| !c.started || c.detached_copy())) {
+                        let tab = self.layout.session_tab(id);
                         self.choose(id, Choice::Workspace(project, workspace));
+                        if let Some(moved) = tab.and_then(|tab| self.session(tab)).filter(|moved| *moved != id) {
+                            self.copy_moved(id, moved);
+                        }
                     } else if parent.is_none() && session.is_none() {
                         self.new_in(project, workspace);
                     }
@@ -825,9 +937,11 @@ impl App {
                 }
                 self.availability.host_changed(&target, &status, &self.settings.logins);
                 self.hosts.insert(target, status);
+                self.prune_discovered();
             }
             Update::Targets(t) => {
                 self.set_targets(t);
+                self.prune_discovered();
                 self.finish_discovery();
             }
             Update::Authentication { request, result } => self.sign_in.finish(request, result),
@@ -842,6 +956,9 @@ impl App {
                     self.installation.remove(&(provider, target.clone()));
                 }
                 let online = !matches!(self.hosts.get(&target), Some(HostStatus::Lost { .. } | HostStatus::Idle));
+                if online && matches!(setup, ProviderSetup::Ready { .. } | ProviderSetup::SignedOut { .. }) {
+                    self.clear_repair(provider, &target);
+                }
                 if online {
                     self.availability.setup_changed(&target, provider, login);
                 }
@@ -958,8 +1075,10 @@ impl App {
                     if c.streams.values().any(|s| s.loading) {
                         c.hide(&mut self.effects)
                     }
+                } else if session.is_none() {
+                    self.installer_site_failed();
                 }
-                self.error(message)
+                self.session_error(session, message)
             }
             Update::Leaf { session, stream, block, leaf, revision, from, text, total } => {
                 let page = doc::LeafPage { block, leaf, revision, from, text, total };
@@ -1016,7 +1135,7 @@ impl App {
             if visible.contains(id) {
                 c.show(&mut self.effects)
             } else if !c.streams.is_empty() {
-                if previous == Some(*id) && c.clearing.is_none() && c.scope == Scope::Foreground && c.waiting.is_empty() && c.persisted {
+                if previous == Some(*id) && !c.history_failed && c.clearing.is_none() && c.scope == Scope::Foreground && c.waiting.is_empty() && c.persisted {
                     if let Some(s) = c.streams.get_mut(&Scope::Foreground).filter(|s| !s.loading && s.document.len() <= 32768 && s.document.loaded_bytes() <= 2 << 20) {
                         self.previous = Some((*id, c.revision, std::mem::take(&mut s.document)));
                     }
@@ -1033,6 +1152,7 @@ impl App {
         for id in completed {
             self.request_title(id);
         }
+        self.waiting_attachments.retain(|(id, _)| self.chats.contains_key(id));
         self.rails.retain(|p, _| self.layout.pane(*p).is_ok())
     }
     pub(super) fn blank(&mut self, tab: TabId, previous: Option<SessionId>) -> SessionId {
@@ -1136,9 +1256,19 @@ impl App {
     }
     pub(super) fn save_due(&mut self, now: Instant, force: bool) -> Option<Duration> {
         let mut next = None;
+        if let Some(Popup { kind: Panel::Find(session), editor, .. }) = &mut self.popup {
+            if let Some(at) = editor.due {
+                if now >= at {
+                    editor.due = None;
+                    self.effects.push(Effect::FindInSession { session: *session, query: editor.draft.text.clone() });
+                } else {
+                    next = Some(at - now);
+                }
+            }
+        }
         let mut due = vec![];
         for (&id, c) in &mut self.chats {
-            if let Some(delay) = c.outbox.save_due(id, now, force, &mut self.effects) {
+            if let Some(delay) = c.outbox.save_due(id, &c.meta.settings, now, force, &mut self.effects) {
                 next = Some(next.map_or(delay, |n: Duration| n.min(delay)));
             }
             if let Some(t) = c.editor.due {
@@ -1184,19 +1314,129 @@ impl App {
         }
     }
 }
+
+fn attachments_weight(files: &[Attachment]) -> usize {
+    files.iter().map(|f| size_of::<Attachment>() + f.source.path.len() + f.media_type.capacity()).sum()
+}
+
+fn draft_weight(draft: &Draft) -> usize {
+    draft.text.capacity() + attachments_weight(&draft.attachments) + draft.queued_edit.as_ref().map_or(0, |e| e.text.len()) + draft.queued.iter().map(|item| draft_weight(&item.draft)).sum::<usize>()
+}
+
+fn settings_weight(settings: &ProviderSettings) -> usize {
+    settings.model.as_ref().map_or(0, String::capacity) + settings.effort.as_ref().map_or(0, String::capacity)
+}
+
+fn source_weight(source: &HistorySource) -> usize {
+    source.session.as_str().len() + source.directory.capacity() + source.agent.as_ref().map_or(0, String::capacity)
+}
+
+fn meta_weight(meta: &SessionMeta) -> usize {
+    meta.title.capacity() + meta.root.path.len() + settings_weight(&meta.settings) + meta.external_id.as_ref().map_or(0, |id| id.as_str().len()) + meta.history.source.as_ref().map_or(0, source_weight)
+}
+
+fn questions_weight(stack: &QuestionStack) -> usize {
+    let texts = |q: &Question| q.id.capacity() + q.header.capacity() + q.text.capacity() + q.choices.iter().map(|c| c.label.capacity() + c.description.capacity() + 48).sum::<usize>();
+    let groups = stack.groups.iter().map(|g| size_of::<QuestionGroup>() + g.items.iter().map(|q| size_of::<Question>() + texts(q)).sum::<usize>() + g.replies.iter().map(|r| size_of::<QuestionInput>() + r.text.capacity()).sum::<usize>());
+    size_of::<QuestionStack>() + groups.sum::<usize>() + (stack.dismissed.len() + stack.closed.len()) * 32
+}
+
+fn stored_weight(session: &StoredSession) -> usize {
+    let workers = session.workers.all().iter().map(|w| size_of::<Worker>() + w.title.capacity() + [&w.role, &w.summary, &w.output_path].into_iter().flatten().map(String::capacity).sum::<usize>());
+    size_of::<StoredSession>()
+        + meta_weight(&session.meta)
+        + draft_weight(&session.draft)
+        + workers.sum::<usize>()
+        + session.view.expanded.capacity() * size_of::<Expanded>()
+        + session.view.bookmarks.len() * size_of::<(Option<NativeId>, BlockId)>()
+        + session.view.questions.as_deref().map_or(0, questions_weight)
+}
+
+fn project_weight(project: &Project) -> usize {
+    size_of::<Project>() + project.name.capacity() + project.workspaces.iter().map(|w| size_of::<Workspace>() + w.root.path.len()).sum::<usize>()
+}
+
+fn preview_weight(row: &syntra_core::history::Preview) -> usize {
+    size_of_val(row)
+        + row.file.path.len()
+        + row.title.capacity()
+        + source_weight(&row.source)
+        + row.model.as_ref().map_or(0, String::capacity)
+        + row.date.as_ref().map_or(0, String::capacity)
+        + row.lineage.segments.iter().map(|(path, _)| path.path.len() + size_of::<(TargetPath, u64)>()).sum::<usize>()
+        + row.lineage.agents.iter().map(preview_weight).sum::<usize>()
+}
+
+fn statistics_weight(report: &syntra_core::statistics::Report) -> usize {
+    use syntra_core::statistics::{Bucket, Entry, Group, Totals};
+    let groups = [&report.distribution, &report.providers, &report.models, &report.projects].into_iter().flatten().map(|(k, g)| size_of::<(String, Group)>() + k.capacity() + g.label.capacity() + g.provider.capacity() + g.dominant.capacity());
+    let series = |k: &String| size_of::<(String, Totals)>() + k.capacity();
+    let chart = report.chart.iter().map(|b| size_of::<Bucket>() + b.label.capacity() + b.series.keys().map(series).sum::<usize>());
+    let choices = report.choices.values().flatten().map(|key| size_of::<String>() + key.capacity());
+    let history = report.history.iter().map(|e| size_of::<Entry>() + e.environment.capacity() + e.status.capacity() + e.date.capacity() + e.summary.weight() - size_of_val(&e.summary));
+    size_of_val(report) + report.zone.capacity() + report.first.capacity() + report.from.capacity() + report.to.capacity() + groups.chain(chart).chain(choices).chain(history).chain(report.days.keys().map(series)).sum::<usize>()
+}
+
+fn target_weight(target: &Target) -> usize {
+    match target {
+        Target::Local => 0,
+        Target::Wsl(wsl) => wsl.registration.len() + wsl.user.len() + wsl.distro.len(),
+    }
+}
+
+fn interruption_weight(wait: &Interruption) -> usize {
+    let limit = &wait.limit;
+    let strings = [&limit.account, &wait.model, &wait.version, &wait.executable].into_iter().flatten().chain([&limit.limit_id]).chain(&limit.blocking_ids).chain(wait.mark.as_ref().map(|mark| &mark.relative));
+    let facts =
+        wait.facts.as_deref().map_or(0, |facts| size_of_val(facts) + facts.os.capacity() + facts.user.capacity() + facts.home.capacity() + facts.helper_version.capacity() + [&facts.registration, &facts.distro].into_iter().flatten().map(String::capacity).sum::<usize>());
+    size_of::<Interruption>()
+        + strings.map(String::capacity).sum::<usize>()
+        + limit.windows.capacity() * size_of::<u32>()
+        + limit.blocking_ids.capacity() * size_of::<String>()
+        + [&limit.turn, &wait.generation, &wait.external].into_iter().map(|id| id.as_str().len()).sum::<usize>()
+        + target_weight(&wait.scope.target)
+        + target_weight(&wait.root.target)
+        + wait.root.path.len()
+        + settings_weight(&wait.settings)
+        + settings_weight(&wait.applied)
+        + facts
+}
+
+fn quota_weight(quota: &QuotaCache) -> usize {
+    quota.continuations.iter().map(interruption_weight).sum::<usize>()
+        + quota.entries().iter().map(|e| size_of::<QuotaEntry>() + e.buckets.capacity() * size_of::<Measured>() + e.account.as_ref().map_or(0, String::capacity) + e.plan.as_ref().map_or(0, String::capacity)).sum::<usize>()
+}
+
 fn weight(u: &Update) -> usize {
-    match u {
+    let payload = match u {
+        Update::HistoryBackups(copies) => copies.iter().map(|copy| size_of_val(copy) + copy.path.capacity()).sum(),
+        Update::Inventory { inventory, .. } => inventory.locations.iter().map(|(path, _)| path.capacity() + 32).chain(inventory.commands.iter().map(|(_, line)| line.capacity() + 32)).sum(),
+        Update::NpmDownloaded { prefix, .. } => prefix.capacity(),
         Update::CodexDeprecation { summary, detail, .. } => summary.capacity() + detail.as_ref().map_or(0, String::capacity),
-        Update::Forked { created, prompt, .. } => created.as_ref().map_or(0, |s| s.draft.text.capacity()) + prompt.as_ref().map_or(0, |s| s.text.len()),
+        Update::AuthMethods { executable, methods, .. } => executable.capacity() + methods.iter().map(|(id, name)| size_of::<(String, String)>() + id.capacity() + name.capacity()).sum::<usize>(),
+        Update::HistoryReloaded { stored, streams, .. } => stored_weight(stored) + streams.iter().map(|(id, _)| id.as_str().len() + 32).sum::<usize>(),
+        Update::Leaf { text, .. } | Update::Copied { text, .. } | Update::Utility { result: Ok(text), .. } => text.len(),
+        Update::HistoryHits { query, hits, .. } => query.capacity() + hits.capacity() * size_of::<HistoryHit>() + hits.iter().map(|h| h.excerpt.capacity()).sum::<usize>(),
+        Update::SessionHits { query, blocks, .. } => query.capacity() + blocks.capacity() * size_of::<BlockId>(),
+        Update::Statistics { report, .. } => report.as_deref().map_or(0, statistics_weight),
+        Update::ImportListing { listing, .. } => listing.rows.iter().map(|row| preview_weight(row)).sum(),
+        Update::Imported { session, .. } => session.as_deref().map_or(0, stored_weight),
+        Update::Loaded(snapshot) => {
+            let drafts = snapshot.layout.iter().flat_map(Layout::drafts).map(|d| size_of_val(d) + draft_weight(&d.draft) + settings_weight(&d.settings));
+            size_of::<Snapshot>() + snapshot.sessions.iter().map(stored_weight).sum::<usize>() + snapshot.projects.iter().map(project_weight).sum::<usize>() + drafts.sum::<usize>() + quota_weight(&snapshot.quota)
+        }
+        Update::Forked { created, prompt, .. } => created.as_deref().map_or(0, stored_weight) + prompt.as_ref().map_or(0, |s| s.text.len() + attachments_weight(&s.attachments)),
         Update::TurnDetails { preview: Some(p), .. } => p.context.capacity() + p.label.capacity(),
+        Update::TurnGit { git: Some(git), .. } => git.worktree.capacity() + git.head.capacity(),
         Update::SideReply { text, .. } | Update::PromptSuggestion { text, .. } => text.capacity(),
         Update::Compared { result: Ok(report), .. } => report.messages.iter().map(|message| message.text.capacity() + 32).sum(),
+        Update::DiscoveredHistory { groups, .. } => groups.iter().flat_map(|group| &group.listing.rows).map(|row| preview_weight(row)).sum(),
         Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
         Update::GitData { data: Ok(data), .. } => data.weight(),
         Update::Fonts { families: paths, .. } | Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),
-        Update::Queue { state, .. } => state.items.iter().map(|i| i.draft.text.len()).sum(),
-        Update::QueueRemoved { item, .. } | Update::QueueEditStarted { item, .. } => item.draft.text.len(),
-        Update::Taken { draft, .. } => draft.text.len(),
+        Update::Queue { state, .. } => state.items.iter().map(|i| draft_weight(&i.draft)).sum(),
+        Update::QueueRemoved { item, .. } | Update::QueueEditStarted { item, .. } => draft_weight(&item.draft),
+        Update::Taken { draft, .. } => draft_weight(draft),
         Update::Session(b) => b.weight(),
         Update::CommandResult { rows, .. } => rows.iter().flatten().map(|s| s.capacity() + 24).sum(),
         Update::ProviderCommands { names, .. } => names.iter().map(|name| name.capacity() + 24).sum(),
@@ -1208,11 +1448,72 @@ fn weight(u: &Update) -> usize {
         Update::ProjectIcon { icon, .. } => icon_weight(icon),
         Update::IconChoices { choices, .. } => choices.iter().map(|choice| choice.preview.rgba.len() + choice.info.path.len() + choice.info.format.len()).sum(),
         Update::IconSource { info: Some(info), .. } => info.path.len() + info.format.len() + size_of::<IconInfo>(),
+        Update::ExternalImage { file, .. } => file.path.len(),
         Update::FileImage { image, file, .. } => image.rgba.len() + file.path.len() + file.base.len(),
         Update::AttachmentPreview { image: Ok(i), .. } | Update::Image { image: Ok(i), .. } => i.rgba.len(),
-        Update::Index { metas, .. } => metas.len() * 12,
-        _ => size_of::<Update>(),
-    }
+        Update::Index { metas, .. } => metas.capacity() * size_of::<syntra_core::document::BlockMeta>(),
+        Update::Project(project) => project_weight(project),
+        Update::ProjectOrderSaved { order, .. } => order.capacity() * size_of::<ProjectId>(),
+        Update::SessionMeta(meta) => meta_weight(meta),
+        Update::ReviewCreated { meta, .. } => size_of::<SessionMeta>() + meta_weight(meta),
+        Update::Attached { attachments, .. } => attachments_weight(attachments),
+        Update::TuningRejected { requested, accepted, .. } => settings_weight(requested) + settings_weight(accepted),
+        Update::SettingsSaved { settled, .. } => settled.as_ref().map_or(0, settings_weight),
+        Update::Quota(cache) => quota_weight(cache),
+        Update::ChatRoot { root, .. } => root.as_ref().map_or(0, |root| root.path.len()),
+        Update::Targets(targets) => targets.capacity() * size_of::<Target>(),
+        Update::Phone(PhoneStatus::Pairing { modules, .. }) => modules.len(),
+        Update::Setup { setup: ProviderSetup::Ready { models, .. }, .. } => models.iter().map(|m| size_of::<ModelInfo>() + m.id.capacity() + m.label.capacity() + m.description.capacity() + m.aliases.iter().chain(&m.efforts).map(String::capacity).sum::<usize>()).sum(),
+        Update::Utility { result: Err(message), .. }
+        | Update::ImportFailed { message, .. }
+        | Update::Failure { message, .. }
+        | Update::SuggestedTitle { title: message, .. }
+        | Update::GitData { data: Err(message), .. }
+        | Update::ImageStored { error: Some(message), .. }
+        | Update::Image { image: Err(message), .. }
+        | Update::AttachmentPreview { image: Err(message), .. }
+        | Update::Preview { preview: FilePreview::Failed(message), .. }
+        | Update::Host { status: HostStatus::Lost { reason: message }, .. } => message.capacity(),
+        Update::Authentication { .. }
+        | Update::AccountRequired { .. }
+        | Update::Maintenance { .. }
+        | Update::IconSaved { .. }
+        | Update::Installing { .. }
+        | Update::ApprovalNotSent { .. }
+        | Update::HistoryFailed(_)
+        | Update::BlocksFailed { .. }
+        | Update::LeafFailed { .. }
+        | Update::Exported { .. }
+        | Update::Phone(_)
+        | Update::RestartChecked(_)
+        | Update::TurnUsage { .. }
+        | Update::TurnDetails { preview: None, .. }
+        | Update::TurnGit { git: None, .. }
+        | Update::Compared { result: Err(_), .. }
+        | Update::Git { stats: None, .. }
+        | Update::QueueEditFinished { .. }
+        | Update::SubmissionResult { .. }
+        | Update::AttachmentsChecked { .. }
+        | Update::ClearResult { .. }
+        | Update::DeleteResult { .. }
+        | Update::FileSuggestions { paths: None, .. }
+        | Update::ProjectDeleted(_)
+        | Update::PlacementFailed(_)
+        | Update::ChatPlaced(_)
+        | Update::WorkspaceAdded { .. }
+        | Update::IconSource { info: None, .. }
+        | Update::Host { .. }
+        | Update::Setup { .. }
+        | Update::QuotaPolling { .. }
+        | Update::QuotaCooldown { .. }
+        | Update::QuotaChecked { .. }
+        | Update::GalleryIndex { entries: None, .. }
+        | Update::ImageStored { error: None, .. }
+        | Update::Link { .. }
+        | Update::Preview { preview: FilePreview::Empty | FilePreview::Binary, .. }
+        | Update::ShutdownComplete { .. } => 0,
+    };
+    size_of_val(u) + payload
 }
 
 fn icon_weight(icon: &IconState) -> usize {

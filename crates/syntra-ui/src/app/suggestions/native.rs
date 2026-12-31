@@ -228,9 +228,7 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
             let usage = c.context_usage(models::catalogue(&app.setup, &c.meta));
             rows.push(context_row(usage, l));
             if let Some((left, percent)) = usage.and_then(ContextUsage::remaining) {
-                let percent = format!("{percent:.1}%");
-                let percent = if l.0 { percent.replace('.', ",") } else { percent };
-                rows.push(Item::new(t(L::Left), Action::Disabled).value(&format!("{} · {percent}", l.token_count(left))));
+                rows.push(Item::new(t(L::Left), Action::Disabled).value(&format!("{} · {}%", l.token_count(left), l.fixed_decimal(percent))));
             } else {
                 rows.push(Item::new(t(L::Refresh), Action::RefreshContext(id, c.status.connection)));
             }
@@ -269,7 +267,7 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
                 rows.push(Item::new(t(L::Model), Action::Disabled).value(s.model.as_deref().unwrap_or(t(L::ProviderDefault))));
                 rows.push(Item::new(t(L::Effort), Action::Disabled).value(s.effort.as_deref().unwrap_or(t(L::ProviderDefault))));
                 rows.push(Item::new("Fast", Action::Disabled).value(t(if s.fast { L::On } else { L::Off })));
-                rows.push(Item::new(t(L::Permissions), Action::Disabled).value(l.permission(s.permissions)));
+                rows.push(Item::new(t(L::Permissions), Action::Disabled).value(l.provider_permission(c.meta.provider.is_acp(), s.permissions)));
             };
             if c.status.applied.is_some() || c.status.ready.is_some() {
                 settings(t(L::Applied), c.applied());

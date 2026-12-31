@@ -10,6 +10,9 @@ struct Counter {
 }
 
 impl WindowCx for Counter {
+    fn activate(&mut self) {
+        self.activations += 1;
+    }
     fn attention(&mut self) {
         self.requests += 1;
     }
@@ -19,9 +22,6 @@ impl WindowCx for Counter {
     fn set_cursor(&mut self, _: CursorIcon) {}
     fn capture_pointer(&mut self, _: bool) {}
     fn set_title(&mut self, _: &str) {}
-    fn activate(&mut self) {
-        self.activations += 1;
-    }
     fn hide(&mut self) {}
     fn minimize(&mut self) {}
     fn toggle_maximize(&mut self) {}
@@ -78,6 +78,109 @@ fn review_minimized_no_self_wake_before_runtime_arrives() {
     }
     shell.event(Event::Wake, &mut cx);
     assert_eq!(waker.0.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_minimized_window_is_woken_at_the_reset_deadline() {
+    let waker = Arc::new(WakeCount::default());
+    let alarm = Alarm::set(wall_clock() + 150, waker.clone()).unwrap();
+    assert_eq!(waker.0.load(Ordering::Relaxed), 0);
+    let until = Instant::now() + Duration::from_secs(10);
+    while waker.0.load(Ordering::Relaxed) == 0 && Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(waker.0.load(Ordering::Relaxed), 1);
+    assert!(wall_clock() >= alarm.deadline);
+    let cancelled = Alarm::set(wall_clock() + 150, waker.clone()).unwrap();
+    drop(cancelled);
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(waker.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn startup_failures_use_the_system_language_until_the_profile_loads() {
+    for (russian_system, expected) in [(true, "Не открыто"), (false, "Not opened")] {
+        let mut shell = Shell::new(russian_system);
+        let (tx, rx) = bounded(1);
+        shell.boot = Some(rx);
+        assert!(tx.send(Boot::Failed(phrase!("Not opened", "Не открыто").into())).is_ok());
+        shell.event(Event::Wake, &mut Counter::default());
+        let mut gfx = Gfx::new(syntra_gfx::testing::TestText, 512);
+        shell.app.frame(&mut gfx, FrameInfo { width: 900., height: 700., scale: 1., now: Instant::now(), maximized: false, focused: true });
+        assert!(shell.app.accessibility().unwrap().nodes.iter().any(|node| node.name == expected));
+    }
+}
+
+#[test]
+fn shutdown_releases_the_single_instance_claim_and_never_detaches_again() -> std::io::Result<()> {
+    use crate::owner::Owner;
+    let key = std::env::temp_dir().join(format!("shell-owner-{}", syntra_core::ids::NativeId::unique().as_str()));
+    let mut shell = Shell::new(false).with_owner(Owner::open(&key)?);
+    let mut cx = Counter::default();
+    assert!(Owner::open(&key)?.is_none());
+    shell.event(Event::SessionEnding, &mut cx);
+    assert!(shell.hidden && !shell.detached);
+    assert!(Owner::open(&key)?.is_some());
+    shell.event(Event::CloseRequested, &mut cx);
+    shell.event(Event::Wake, &mut cx);
+    assert!(shell.hidden && !shell.detached);
+    Ok(())
+}
+
+#[test]
+fn a_late_opener_failure_reaches_the_window() {
+    let mut shell = Shell::new(false);
+    let mut cx = Counter::default();
+    let (asks, received) = bounded(1);
+    shell.asks = Some(received);
+    shell.event(Event::Wake, &mut cx);
+    assert_eq!(cx.redraws, 0);
+    asks.send(Ask::Failed("The browser did not open")).unwrap();
+    shell.event(Event::Wake, &mut cx);
+    assert!(cx.redraws > 0 && asks.is_empty());
+}
+
+#[test]
+fn a_notification_click_does_not_restore_the_window_during_shutdown() {
+    use crate::notifications::Response;
+    let mut shell = Shell::new(false);
+    let mut cx = Counter::default();
+    let (requests, _pending) = bounded(4);
+    let (clicks, responses) = bounded(4);
+    shell.desktop = Some(Desktop::connected(requests, responses));
+    assert!(clicks.try_send(Response::Activate(None)).is_ok());
+    shell.settle(&mut cx);
+    assert_eq!(cx.activations, 1);
+    shell.app.event(Event::CloseRequested, &mut cx);
+    assert!(shell.app.should_hide());
+    assert!(clicks.try_send(Response::Activate(None)).is_ok());
+    assert!(clicks.try_send(Response::ActivateWith(None, "token".into())).is_ok());
+    shell.settle(&mut cx);
+    assert!(clicks.is_empty());
+    assert_eq!(cx.activations, 1);
+}
+
+#[test]
+fn a_window_that_cannot_be_reopened_is_never_detached() {
+    for reachable in [true, false] {
+        for kept in [true, false] {
+            assert_eq!(closing(true, false, reachable, kept), if kept { Closing::Confirm } else { Closing::Keep });
+            assert_eq!(closing(true, true, reachable, kept), if reachable { Closing::Detach } else { Closing::Unreachable });
+            assert_eq!([closing(false, true, reachable, kept), closing(false, false, reachable, kept)], [Closing::Quit, Closing::Quit]);
+        }
+    }
+}
+
+#[test]
+fn returning_to_a_kept_window_lets_it_be_minimized_again() {
+    let mut shell = Shell::new(false);
+    let mut cx = Counter::default();
+    shell.initialized = true;
+    shell.kept = true;
+    shell.event(Event::Visible(false), &mut cx);
+    assert!(shell.kept);
+    shell.event(Event::Visible(true), &mut cx);
+    assert!(!shell.kept);
 }
 
 #[cfg(windows)]

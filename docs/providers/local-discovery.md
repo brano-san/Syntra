@@ -10,7 +10,11 @@ Automatic search checks the process or login PATH, installed package locations a
 
 Linux and each WSL host use their own home, refreshed login-shell PATH, local package-manager bins and system directories, including Linuxbrew. Linux checks executable permissions, binary format and interpreter chains. Windows binaries are not fallback candidates. Syntra has no macOS window implementation. macOS packages, Homebrew paths and app bundles on macOS were not tested.
 
-Search is limited to 384 directories, at most 512 entries in the WinGet package directory, and up to five native CLI version checks with a three-second timeout each within a seven-second candidate budget. Relative paths, project-local candidates and project npm bins are excluded. There is no recursive filesystem index. A successful version check alone does not establish a working session or authentication. Claude and Codex still use the adapter handshake and account checks. A failed manual check does not send a prompt.
+Search is limited to 384 directories, at most 512 entries in the WinGet package directory, and up to five native CLI version checks with a three-second timeout each within a seven-second candidate budget. Relative paths, project-local candidates and project npm bins are excluded. Inside a Git repository this includes `node_modules/.bin` in every parent folder up to the repository root. `~/node_modules/.bin` stays available when the home folder is not inside a repository. There is no recursive filesystem index. A successful version check alone does not establish a working session or authentication. Claude and Codex still use the adapter handshake and account checks. A failed manual check does not send a prompt.
+
+On Linux and WSL, reading the login-shell PATH is limited to two seconds. After an error the last successful value remains in use. A single Node version under `~/.nvm/versions/node` contributes its bin directory. With several versions, Syntra uses the only one that contains the program. If more than one does, add the intended directory to the login PATH.
+
+The host remembers the PATH and the launcher selected for each provider. An ordinary start reuses that launcher without another version probe. **Check installation** refreshes the PATH, verifies the launcher and selects again if the file disappeared, stopped responding or came from the fallback PATH.
 
 ## Verification matrix
 

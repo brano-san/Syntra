@@ -780,6 +780,34 @@ fn file_review_is_bounded_to_the_original_turn_and_a_complete_chain_of_changes()
 }
 
 #[test]
+fn file_review_requires_completed_local_modifications_but_not_line_counts() {
+    use crate::git::{GitFile, GitFileKind};
+    use ChangeKind::{Add, Delete, Modify};
+    use TurnOutcome::{Completed, Failed, Interrupted};
+    for (outcome, kind, moved, dir, allowed) in [
+        (Interrupted, Modify, false, "/root", false),
+        (Failed { message: "failed".into() }, Modify, false, "/root", false),
+        (Completed, Add, false, "/root", false),
+        (Completed, Delete, false, "/root", false),
+        (Completed, Modify, true, "/root", false),
+        (Completed, Modify, false, "/other", false),
+        (Completed, Modify, false, "/root", true),
+    ] {
+        let mut s = state();
+        turn(&mut s, "test");
+        let files = vec![GitFile { path: "other".into(), status: "??".into(), kind: GitFileKind::Unreadable, ..Default::default() }];
+        s.capture_git(Arc::new(GitStats { baseline: Some("a".repeat(40)), worktree: "/root".into(), files, changed: 1, untracked: 1, coverage: GitCoverage::IncompleteCounts, ..Default::default() }));
+        let operation = Operation { kind: OperationKind::Edit, cwd: Some(dir.into()), ..command(false) };
+        feed(&mut s, AgentEvent::OperationStarted { key: "edit".into(), operation });
+        let changes = vec![FileChange { path: "f".into(), moved_to: moved.then(|| "moved".to_owned()), kind, added: 1, removed: 1, diff: Some("patch".into()) }];
+        feed(&mut s, AgentEvent::OperationFinished { key: "edit".into(), result: OperationResult { status: OperationStatus::Succeeded, changes, ..OperationResult::running() } });
+        feed(&mut s, AgentEvent::TurnEnded { turn: "test".into(), outcome });
+        assert_eq!(s.agent_edit(LINK, &"test".into(), "f").is_some(), allowed);
+        assert!(s.agent_edit(LINK, &"test".into(), "moved").is_none());
+    }
+}
+
+#[test]
 fn file_review_requires_a_full_prior_snapshot_and_a_small_patch() {
     for scenario in 0..5 {
         let mut s = state();
@@ -787,7 +815,7 @@ fn file_review_requires_a_full_prior_snapshot_and_a_small_patch() {
         let mut base = GitStats { baseline: Some("a".repeat(40)), worktree: "/root".into(), ..GitStats::default() };
         match scenario {
             0 => base.baseline = Some("a".repeat(10)),
-            1 => base.partial = true,
+            1 => base.coverage = GitCoverage::IncompleteList,
             2 => base.changed = 1,
             _ => {}
         }
@@ -801,6 +829,148 @@ fn file_review_requires_a_full_prior_snapshot_and_a_small_patch() {
         feed(&mut s, AgentEvent::TurnEnded { turn: "test".into(), outcome: TurnOutcome::Completed });
         assert!(s.status().turn_files.as_ref().unwrap().review.is_empty());
         assert!(s.agent_edit(LINK, &"test".into(), "f").is_none());
+    }
+}
+
+#[test]
+fn finished_worker_history_leaves_memory_only_after_it_is_saved() {
+    let mut s = state();
+    let agent = |id: &str, run, status| AgentEvent::WorkerUpserted(Worker { kind: WorkerKind::Agent, run, ..worker(id, status) });
+    let scoped = |s: &mut SessionState, id: &str, event| assert!(s.apply(event_on(LINK, Scope::Worker(id.into()), event)));
+    let names: Vec<String> = (0..1100).map(|index| format!("agent-{index}")).collect();
+    for id in &names {
+        feed(&mut s, agent(id, 1, WorkerStatus::Running));
+        scoped(&mut s, id, AgentEvent::TurnStarted { turn: "t".into(), origin: TurnOrigin::Unknown });
+        scoped(&mut s, id, AgentEvent::TextFinished { key: "text".into(), text: "result".repeat(100).into() });
+        scoped(&mut s, id, AgentEvent::Plan { key: "plan".into(), steps: vec![] });
+        if id != "agent-7" {
+            scoped(&mut s, id, AgentEvent::TurnEnded { turn: "t".into(), outcome: TurnOutcome::Completed });
+            feed(&mut s, agent(id, 1, WorkerStatus::Completed));
+        }
+    }
+    let held = |s: &SessionState| names.iter().filter(|id| s.stream(&id.as_str().into()).unwrap().live().next().is_some()).count();
+    s.release_saved(u64::MAX);
+    assert_eq!(held(&s), 1100);
+    let saved = s.take_batch().unwrap().through;
+    s.release_saved(saved - 1);
+    assert_eq!(held(&s), 1100);
+    let next = s.stream(&"agent-3".into()).unwrap().len();
+    scoped(&mut s, "agent-3", AgentEvent::Notice { severity: Severity::Info, text: "later".into(), detail: None });
+    s.release_saved(saved);
+    assert_eq!(held(&s), 2);
+    assert_eq!(s.stream(&"agent-3".into()).unwrap().len(), next + 1);
+    scoped(&mut s, "agent-5", AgentEvent::TextFinished { key: "text".into(), text: "result".into() });
+    assert!(!s.stream(&"agent-5".into()).unwrap().is_dirty());
+    feed(&mut s, agent("agent-5", 2, WorkerStatus::Running));
+    scoped(&mut s, "agent-5", AgentEvent::TurnStarted { turn: "u".into(), origin: TurnOrigin::Unknown });
+    scoped(&mut s, "agent-5", AgentEvent::TextFinished { key: "again".into(), text: "second".into() });
+    let ids: Vec<_> = s.stream(&"agent-5".into()).unwrap().live().map(|block| block.id).collect();
+    assert_eq!(ids, [BlockId(next as u32)]);
+}
+
+#[test]
+fn every_failed_reply_is_visible_in_the_status() {
+    let mut s = state();
+    feed(&mut s, AgentEvent::ApprovalRequested(request(1)));
+    let id = request(1).id;
+    for attempt in 1..=2 {
+        s.take_batch();
+        feed(&mut s, AgentEvent::ApprovalReplyFailed { id, retryable: true });
+        assert_eq!((s.status().approvals[0].answered, s.status().approvals[0].failures), (false, attempt));
+        assert!(s.has_changes() && s.answered(id));
+    }
+}
+
+fn unfinished_agent(s: &mut SessionState, id: &str, input: usize) {
+    let scope = || Scope::Worker(id.into());
+    let operation = Operation { kind: OperationKind::Command, invocation: None, title: "run".into(), input: Some("i".repeat(input).into()), cwd: None, paths: vec![], background: false };
+    feed(s, AgentEvent::WorkerUpserted(Worker { kind: WorkerKind::Agent, ..worker(id, WorkerStatus::Running) }));
+    for event in [
+        AgentEvent::TurnStarted { turn: "t".into(), origin: TurnOrigin::Unknown },
+        AgentEvent::TextFinished { key: "first".into(), text: "done".into() },
+        AgentEvent::OperationStarted { key: "op".into(), operation },
+        AgentEvent::TextDelta { key: "answer".into(), text: "par".into() },
+        AgentEvent::TurnEnded { turn: "t".into(), outcome: TurnOutcome::Completed },
+    ] {
+        assert!(s.apply(event_on(LINK, scope(), event)));
+    }
+}
+
+fn save(s: &mut SessionState) -> Vec<Arc<Block>> {
+    let batch = s.take_batch().unwrap();
+    s.release_saved(batch.through);
+    batch.changes.iter().filter_map(|change| if let Change::Block { patch: Patch::Put { block, .. }, .. } = change { Some(block.clone()) } else { None }).collect()
+}
+
+fn held(s: &SessionState, id: &str) -> Vec<u32> {
+    s.stream(&id.into()).unwrap().live().map(|block| block.id.0).collect()
+}
+
+fn finish_late(s: &mut SessionState, id: &str) {
+    let result = OperationResult { status: OperationStatus::Succeeded, ..OperationResult::running() };
+    for event in [AgentEvent::OperationFinished { key: "op".into(), result }, AgentEvent::TextFinished { key: "answer".into(), text: "partial and the rest".into() }] {
+        assert!(s.apply(event_on(LINK, Scope::Worker(id.into()), event)));
+    }
+}
+
+#[test]
+fn late_results_update_saved_worker_blocks_within_one_byte_budget() {
+    let mut s = state();
+    let names: Vec<String> = (0..24).map(|index| format!("agent-{index}")).collect();
+    let mut texts = Vec::new();
+    for id in &names {
+        unfinished_agent(&mut s, id, 600 << 10);
+        texts.push(save(&mut s).into_iter().find(|block| block.id.0 == 2).unwrap());
+    }
+    let bytes: usize = names.iter().flat_map(|id| s.stream(&id.as_str().into()).unwrap().live()).map(Block::weight).sum();
+    assert!(bytes <= UNFINISHED_BYTES && bytes > UNFINISHED_BYTES / 2, "{bytes}");
+    assert_eq!((held(&s, "agent-0"), held(&s, "agent-23")), (vec![], vec![1]));
+    feed(&mut s, AgentEvent::Notice { severity: Severity::Info, text: "next".into(), detail: None });
+    save(&mut s);
+    assert_eq!(held(&s, "agent-23"), [1]);
+    for (id, before, blocks) in [("agent-23", &texts[23], vec![1, 2]), ("agent-0", &texts[0], vec![2])] {
+        finish_late(&mut s, id);
+        let saved = save(&mut s);
+        assert_eq!(saved.iter().map(|block| block.id.0).collect::<Vec<_>>(), blocks);
+        assert!(saved.iter().all(|block| !matches!(&block.body, Body::Work(group) if group.operations.iter().any(|record| record.result.status != OperationStatus::Succeeded))));
+        let answer = saved.last().unwrap();
+        assert!(matches!(&answer.body, Body::Assistant { key, text, complete: true, .. } if key.as_str() == "answer" && text == "partial and the rest"));
+        assert!(answer.revision > before.revision && answer.at_ms == before.at_ms);
+        assert!(held(&s, id).is_empty());
+        finish_late(&mut s, id);
+        assert!(!s.has_changes());
+    }
+}
+
+#[test]
+fn unfinished_worker_blocks_are_released_once_saved_without_a_connection() {
+    for saved_before in [true, false] {
+        let mut s = state();
+        unfinished_agent(&mut s, "agent", 10);
+        if saved_before {
+            save(&mut s);
+            assert!(held(&s, "agent").contains(&1));
+        }
+        feed(&mut s, AgentEvent::Disconnected { reason: DisconnectReason::ProcessExited, detail: "gone".into(), resumable: true });
+        let through = s.take_batch().unwrap().through;
+        s.release_saved(through - 1);
+        assert_eq!(held(&s, "agent").is_empty(), saved_before);
+        s.release_saved(through);
+        assert!(held(&s, "agent").is_empty());
+    }
+}
+
+#[test]
+fn a_requested_disconnect_is_not_reported_as_a_lost_connection() {
+    for (reason, expected) in [
+        (DisconnectReason::Requested, ("Interrupted: Syntra closed the connection. Nothing was sent again.", "Прервано: Syntra закрыла подключение. Повторной отправки не было.")),
+        (DisconnectReason::ProcessExited, ("Interrupted: the connection was lost", "Прервано: связь потеряна")),
+    ] {
+        let mut state = state();
+        turn(&mut state, "t1");
+        feed(&mut state, AgentEvent::Disconnected { reason, detail: String::new(), resumable: true });
+        let notes: Vec<_> = state.transcript().live().filter_map(|b| if let Body::Notice { text, .. } = &b.body { Some(text.to_string()) } else { None }).collect();
+        assert_eq!(notes, [format!("\u{1e}{}\u{1f}{}\u{1e}", expected.0, expected.1)]);
     }
 }
 

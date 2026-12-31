@@ -163,7 +163,7 @@ impl App {
                 },
             );
             let wrapper = if enabled { bounds } else { bounds.inset(-2. * k, -2. * k) };
-            if let Some(node) = self.surface.put(wrapper, action, Role::Button, label) {
+            if let Some(node) = self.surface.put(wrapper, action, Role::ToggleButton, label) {
                 node.selected = Some(active);
                 if let Some(hint) = hint.filter(|_| !enabled) {
                     node.enabled = false;
@@ -275,7 +275,9 @@ impl App {
             let c = if hidden { p.decoration } else { tint(r, dim, key, p) };
             ui.gfx.dl.circle(Rect::new(pos + 2. * k, y + 4. * k, 7. * k, 7. * k), c);
             ui.label(Rect::new(pos + 16. * k, y - 5. * k, width - 38. * k, 24. * k), &name, Style::Caption, if hidden { p.decoration } else { p.text });
-            self.surface.put(area, Action::Stats(Op::Legend((*key).clone())), Role::Button, &name);
+            if let Some(node) = self.surface.put(area, Action::Stats(Op::Legend((*key).clone())), Role::ToggleButton, &name) {
+                node.selected = Some(!hidden);
+            }
             if names.len() > 1 {
                 let dot = Rect::new(area.right() - 24. * k, y - 5. * k, 20. * k, 24. * k);
                 if ui.hovered(area) {

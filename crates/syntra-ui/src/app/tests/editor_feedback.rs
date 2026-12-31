@@ -1,5 +1,24 @@
 use super::*;
 
+#[cfg(windows)]
+#[test]
+fn text_pattern_scrolls_without_changing_the_selection() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let chat = a.current().unwrap();
+    a.event(Event::Text("Я🙂Z\n".repeat(80)), &mut cx);
+    frame(&mut a, 1280.);
+    let id = a.surface.actions.iter().find(|(_, action, _)| *action == Action::Field(Field::Composer(chat))).unwrap().0;
+    a.event(Event::A11ySelect { id, start: 2, end: 6 }, &mut cx);
+    frame(&mut a, 1280.);
+    let visible = |a: &App| a.surface.tree.nodes.iter().find(|node| node.id == id).unwrap().text_carets[0].0;
+    assert_eq!(visible(&a), 0);
+    a.event(Event::A11yScrollText { id, at: 400, top: true }, &mut cx);
+    frame(&mut a, 1280.);
+    assert!(visible(&a) > 0);
+    assert_eq!(a.chats[&chat].editor.selection(), 2..6);
+}
+
 #[test]
 fn expand_escape_and_editor_shortcuts_do_not_touch_another_pane_or_transcript() {
     let mut a = scene(2);

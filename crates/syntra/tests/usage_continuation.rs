@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod stage;
 use stage::*;
+use serde_json::{json, Value};
 use syntra_core::quota::{LimitPolicy, LimitPhase};
 use syntra_gfx::a11y::Role;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,6 +17,15 @@ fn resumed(shop: &Workshop, provider: &str) -> Vec<u64> {
     std::fs::read_to_string(file).unwrap().lines().map(|s| s.parse().unwrap()).collect()
 }
 
+fn histories(shop: &Workshop) {
+    std::fs::write(shop.0.join(".local/bin/.syntra-lab-history"), shop.0.to_str().unwrap()).unwrap();
+    // SAFETY: Each integration binary runs one test and configures its environment before starting the shell.
+    unsafe {
+        std::env::set_var("CLAUDE_CONFIG_DIR", shop.0.join(".claude"));
+        std::env::set_var("CODEX_HOME", shop.0.join(".codex"));
+    }
+}
+
 fn policy(shop: &Workshop, policy: LimitPolicy) {
     let store = syntra_store::Store::open(shop.0.join("data/syntra.db")).unwrap();
     let mut settings = store.snapshot().unwrap().wait().unwrap().settings;
@@ -24,8 +34,9 @@ fn policy(shop: &Workshop, policy: LimitPolicy) {
 }
 
 #[test]
-fn same_conversation_is_continued_once_only_after_consent_and_real_refresh() {
+fn same_conversation_is_continued_once_after_a_real_refresh_and_never_over_the_terminal() {
     let shop = Workshop::new();
+    histories(&shop);
     let mut s = shop.start(false, 1600, 900, 1.);
     s.pair();
     s.say(0, "text first");
@@ -81,12 +92,18 @@ fn same_conversation_is_continued_once_only_after_consent_and_real_refresh() {
     policy(&shop, LimitPolicy::Automatic);
     let mut s = Stage::open(false, 1600, 900, 1.);
     s.wait_text("Continue now");
-    s.say(0, &format!("limit {}", now() + 4));
-    s.wait_text("Scheduled for");
+    let reset = now() + 12;
+    s.say(0, &format!("limit {reset}"));
+    s.wait_text("Syntra will send");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    s.settle();
     s.close();
     let before = snapshot();
     assert_eq!(before.quota.continuations[0].phase, LimitPhase::Automatic);
+    assert!(before.quota.continuations[0].mark.is_some());
     let mut s = Stage::open(false, 1600, 900, 1.);
+    s.wait_text("Scheduled for");
+    std::thread::sleep(std::time::Duration::from_secs(reset.saturating_sub(now())));
     s.wait("restart and revalidate", |t| count(t, Role::Text, "task resumed") == 3);
     s.close();
     assert_eq!(resumed(&shop, "claude").len(), 2);
@@ -94,6 +111,46 @@ fn same_conversation_is_continued_once_only_after_consent_and_real_refresh() {
     for old in before.sessions {
         assert_eq!(after.sessions.iter().find(|s| s.meta.id == old.meta.id).unwrap().meta.external_id, old.meta.external_id);
     }
+    let mut s = Stage::open(false, 1600, 900, 1.);
+    s.wait_text("task resumed");
+    let reset = now() + 5;
+    s.say(0, &format!("limit {reset}"));
+    s.wait_text("Scheduled for");
+    s.close();
+    std::thread::sleep(std::time::Duration::from_secs(reset.saturating_sub(now()) + 1));
+    let mut s = Stage::open(false, 1600, 900, 1.);
+    s.wait("continued without a question", |_| resumed(&shop, "claude").len() == 3);
+    s.wait("continuation finished", |t| !has(t, Role::Button, "Stop") && !has(t, Role::Button, "Cancel"));
+    s.settle();
+    s.shot("quota-passed-while-closed");
+    let reset = now() + 5;
+    s.say(0, &format!("limit {reset}"));
+    s.wait_text("Scheduled for");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    s.settle();
+    let folder = shop.0.join(".claude/projects/-lab");
+    let file = std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()).max_by_key(|f| f.metadata().unwrap().modified().unwrap()).unwrap();
+    let mut history = std::fs::read_to_string(&file).unwrap();
+    let last: Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    for (role, text) in [("user", "Go on in the terminal"), ("assistant", "Done in the terminal")] {
+        let mut row = last.clone();
+        row["type"] = json!(role);
+        row["uuid"] = json!(text);
+        row["message"] = json!({"role":role,"stop_reason":"end_turn","content":[{"type":"text","text":text}]});
+        history.push_str(&format!("{row}\n"));
+    }
+    std::fs::write(&file, history).unwrap();
+    s.wait_text("Done in the terminal");
+    s.wait_text("continued outside Syntra");
+    s.settle();
+    s.shot("quota-continued-elsewhere");
+    assert!(!has(&s.tree(), Role::Button, "Cancel"));
+    assert_eq!(resumed(&shop, "claude").len(), 3);
+    s.say(0, "text after the terminal");
+    s.answer("after the terminal");
+    s.close();
+    assert_eq!(resumed(&shop, "claude").len(), 3);
+    assert!(snapshot().quota.continuations.is_empty());
     policy(&shop, LimitPolicy::Nothing);
     let mut s = Stage::open(false, 1600, 900, 1.);
     s.wait_text("task resumed");
