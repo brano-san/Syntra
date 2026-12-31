@@ -13,11 +13,12 @@ pub(super) struct Refresh {
     flight: Option<(ConnectionId, i64, Instant)>,
     shared_with: Option<QuotaScope>,
     obsolete: Option<(ConnectionId, i64)>,
+    probe: Option<ConnectionId>,
 }
 
 impl Refresh {
     fn new(now: Instant) -> Self {
-        Self { last: now, last_read_ms: None, failures: 0, automatic: None, flight: None, shared_with: None, obsolete: None }
+        Self { last: now, last_read_ms: None, failures: 0, automatic: None, flight: None, shared_with: None, obsolete: None, probe: None }
     }
 
     fn cancel(&mut self, now: Instant) {
@@ -97,6 +98,7 @@ impl Engine {
                 let equivalent = self.quota.entry(scope).zip(self.quota.entry(&key)).is_some_and(|(a, b)| a.equivalent(b));
                 self.emit(Update::QuotaChecked { request, success: success && equivalent });
             }
+            self.read_waiting_probe(&key);
         }
         if let Some(request) = self.refresh.get_mut(scope).and_then(|state| state.automatic.take()) {
             self.emit(Update::QuotaChecked { request, success });
@@ -107,6 +109,28 @@ impl Engine {
         if !success {
             if let Some(state) = self.refresh.get(scope).filter(|r| r.failures > 0) {
                 self.emit(Update::QuotaCooldown { scope: scope.clone(), until: state.last + state.retry_after() });
+            }
+        }
+        self.read_waiting_probe(scope);
+    }
+
+    fn read_waiting_probe(&mut self, scope: &QuotaScope) {
+        let Some(conn) = self.refresh.get_mut(scope).filter(|r| r.flight.is_none() && r.shared_with.is_none()).and_then(|r| r.probe.take()) else { return };
+        let Some(p) = self.processes.get_mut(&conn).filter(|p| p.catalog_owner && p.probe_until.is_some()) else { return };
+        p.probe_until = p.probe_until.max(Some(self.now + TIMEOUT));
+        self.read_on(scope.clone(), true, Some(conn));
+    }
+
+    pub(super) fn refresh_process(&mut self, conn: ConnectionId, scope: QuotaScope) {
+        let Some(p) = self.processes.get(&conn).filter(|p| p.probe_until.is_some()) else {
+            self.refresh_scope(scope);
+            return;
+        };
+        if self.refresh_free(&scope) {
+            self.read_on(scope, true, Some(conn));
+        } else if p.catalog_owner {
+            if let Some(state) = self.refresh.get_mut(&scope) {
+                state.probe = Some(conn);
             }
         }
     }

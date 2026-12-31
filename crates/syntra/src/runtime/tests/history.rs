@@ -279,6 +279,39 @@ fn discovery_recovers_the_title_when_a_project_is_added() {
 }
 
 #[test]
+fn discovery_reads_the_last_activity_again_when_the_project_of_a_titled_chat_is_added() {
+    use syntra_core::records::Workspace;
+    let (mut e, log) = engine();
+    let target = home().target;
+    e.settings.discover_cli_history = true;
+    e.settings.codex = false;
+    e.targets.push(target.clone());
+    e.connect(target.clone());
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Ready { generation, facts: TargetFacts { os: "linux".into(), registration: Some("fixture-history".into()), user: "mock".into(), home: "/home/mock".into(), distro: Some("Test".into()), ..facts() } });
+    let mut workspaces = vec![Workspace { id: WorkspaceId(1), root: TargetPath { target: target.clone(), path: "/sandbox/project".into() } }];
+    let cancel = Cancellation::default();
+    let mut cache = import::PreviewCache::default();
+    let first = serde_json::json!({"type":"user","uuid":"first","sessionId":FILE.trim_end_matches(".jsonl"),"cwd":"/foreign","timestamp":"2026-01-01T00:00:00Z","message":{"content":"Known title"}});
+    let last = serde_json::json!({"type":"assistant","uuid":"last","parentUuid":"first","timestamp":"2026-03-01T00:00:00Z","message":{"content":"done"}});
+    *log.history_file.lock().unwrap() = Some(Ok(format!("{first}\n{last}\n").into_bytes()));
+    let scan = |workspaces: &[Workspace], cache: &mut import::PreviewCache| e.discovery(workspaces).scan(log.as_ref(), &cancel, workspaces, cache).unwrap();
+    assert!(scan(&workspaces, &mut cache).is_empty());
+    let skipped = log.history_reads.load(Ordering::Relaxed);
+    assert!(scan(&workspaces, &mut cache).is_empty());
+    assert_eq!(log.history_reads.load(Ordering::Relaxed), skipped);
+    workspaces.push(Workspace { id: WorkspaceId(2), root: TargetPath { target, path: "/foreign".into() } });
+    let expected = import::Roots::new(home(), ProviderKind::Claude, log.as_ref(), &cancel).unwrap().scan(log.as_ref(), &cancel).unwrap().rows[0].last_activity_ms;
+    let row = scan(&workspaces, &mut cache)[0].listing.rows[0].clone();
+    assert_eq!(row.title, "Known title");
+    assert_eq!(row.last_activity_ms, expected);
+    assert!(row.last_activity_ms > row.at_ms);
+    let refreshed = log.history_reads.load(Ordering::Relaxed);
+    scan(&workspaces, &mut cache);
+    assert_eq!(log.history_reads.load(Ordering::Relaxed), refreshed);
+}
+
+#[test]
 fn history_discovery_requires_consent_and_an_online_project_and_skips_known_sessions() {
     use syntra_core::records::{SessionHistory, Workspace};
     let (mut e, log) = engine();
@@ -304,11 +337,14 @@ fn history_discovery_requires_consent_and_an_online_project_and_skips_known_sess
     let first = log.history_reads.load(Ordering::Relaxed);
     assert!(first > 0);
     let found = groups.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap();
-    assert_eq!(first, log.history_reads.load(Ordering::Relaxed));
+    let complete = log.history_reads.load(Ordering::Relaxed);
+    assert!(complete > first);
+    groups.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap();
+    assert_eq!(complete, log.history_reads.load(Ordering::Relaxed));
     log.history_modified.store(1, Ordering::Relaxed);
     groups.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap();
     let changed = log.history_reads.load(Ordering::Relaxed);
-    assert!(changed > first);
+    assert!(changed > complete);
     *log.history_file.lock().unwrap() = Some(Ok([CLAUDE, b"\n"].concat()));
     groups.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap();
     let resized = log.history_reads.load(Ordering::Relaxed);

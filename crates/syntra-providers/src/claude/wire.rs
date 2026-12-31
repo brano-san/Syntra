@@ -96,6 +96,8 @@ pub(super) struct Parent {
     pub slash: bool,
     saw_text: bool,
     identified: bool,
+    followed: bool,
+    prompt: Option<NativeId>,
     after_write: bool,
     notification: Option<NativeId>,
     pub(super) paused: bool,
@@ -551,6 +553,10 @@ impl ClaudeAdapter {
         self.late_prompts.iter().any(|sent| f.prompt_ids().any(|id| id == sent.uuid.as_str()))
     }
 
+    fn names_prompt(&self, f: &Frame<'_>) -> bool {
+        self.has_late_prompt(f) || self.sent.iter().map(|sent| &sent.uuid).chain(&self.parent.prompt).any(|uuid| f.prompt_ids().any(|id| id == uuid.as_str()))
+    }
+
     fn answers_known_prompt(&self, f: &Frame<'_>) -> bool {
         self.has_late_prompt(f) || self.live_input.as_ref().is_some_and(|(key, _)| f.prompt_ids().any(|id| id == key.as_str())) || !self.echoes_prompt_ids && self.late_prompts.iter().any(|sent| !sent.replayed)
     }
@@ -567,27 +573,32 @@ impl ClaudeAdapter {
                 out.emit(self.session, Scope::Foreground, AgentEvent::MessageAccepted { key: sent.key.clone() });
                 sent.replayed = true;
             }
-            late = Some(sent.key.clone());
+            late = Some((sent.key.clone(), sent.uuid.clone()));
             replay_only
         });
         if replay_only && late.is_some() {
             return;
         }
-        let Some(sent) = &self.sent else {
-            if let Some(key) = late.filter(|_| !self.parent.user && self.live_input.is_none()) {
-                self.begin(&Scope::Foreground, out);
-                self.confirm_turn(key, out);
-            }
+        let matched = self.sent.as_ref().is_some_and(|sent| f.prompt_ids().any(|id| id == sent.uuid.as_str()));
+        if let Some((key, uuid)) = late.filter(|_| !matched && !self.parent.user && self.live_input.is_none()) {
+            self.begin(&Scope::Foreground, out);
+            self.confirm_turn(key, uuid, out);
             return;
-        };
-        let matched = f.prompt_ids().any(|id| id == sent.uuid.as_str());
+        }
+        if self.sent.is_none() || self.parent.user && !matched {
+            return;
+        }
         self.parent.identified |= f.kind != "user" && f.prompt_ids().next().is_some();
         if !matched && f.kind != "result" {
             return;
         }
-        if matched && f.kind == "user" && matches!(self.delivery_wait, Some(DeliveryWait::NextTurn(_))) {
+        if matched && (self.parent.user || f.kind == "user" && matches!(self.delivery_wait, Some(DeliveryWait::NextTurn(_)))) {
             self.delivery_wait = None;
-            self.user_turn_ended = false;
+            if self.parent.user {
+                self.parent.followed |= f.kind == "user";
+            } else {
+                self.user_turn_ended = false;
+            }
             if let Some(sent) = self.sent.take() {
                 self.emit(out, AgentEvent::MessageAccepted { key: sent.key.clone() });
                 self.remember_prompt(sent, true);
@@ -607,7 +618,7 @@ impl ClaudeAdapter {
         if matched || legacy {
             if let Some(sent) = self.sent.take() {
                 self.emit(out, AgentEvent::MessageAccepted { key: sent.key.clone() });
-                self.confirm_turn(sent.key, out);
+                self.confirm_turn(sent.key, sent.uuid, out);
             }
         } else {
             self.parent.user = true;
@@ -616,9 +627,10 @@ impl ClaudeAdapter {
         }
     }
 
-    fn confirm_turn(&mut self, key: NativeId, out: &mut Outbox) {
+    fn confirm_turn(&mut self, key: NativeId, uuid: NativeId, out: &mut Outbox) {
         let Some(turn) = self.turn(&Scope::Foreground).cloned() else { return };
         self.parent.user = true;
+        self.parent.prompt = Some(uuid);
         self.parent.slash = self.slash_messages.contains(&key);
         self.suggestion_turn = (self.prompt_suggestions && !self.parent.slash).then(|| turn.clone());
         self.emit(out, AgentEvent::UserTurnConfirmed { turn, message: key });
@@ -648,6 +660,7 @@ impl ClaudeAdapter {
                 }
                 if let Some(message) = message {
                     self.parent.user = true;
+                    self.parent.prompt = Some(message.clone());
                     TurnOrigin::User { message }
                 } else if let Some(sent) = &self.sent {
                     self.parent.after_write = sent.written;
@@ -680,7 +693,7 @@ impl ClaudeAdapter {
             if self.live_input.as_ref().is_some_and(|(_, target)| *target == turn) {
                 self.input_deadline = Some(Instant::now() + Duration::from_secs(if outcome == TurnOutcome::Interrupted || self.interrupt.is_some() { 3 } else { 30 }));
             }
-            self.user_turn_ended |= self.parent.user;
+            self.user_turn_ended = (self.user_turn_ended || self.parent.user) && !self.parent.followed;
             self.parent = Parent::default();
             self.workers.end_parent();
         }
@@ -879,8 +892,11 @@ impl ClaudeAdapter {
             if self.awaiting_input() && !self.has_late_prompt(f) {
                 return;
             }
-            if self.parent.user && origin["kind"] == "task-notification" && origin["runId"].as_str().is_some_and(|run| self.workers.prior_run(run)) {
-                return;
+            if let Some(run) = origin["runId"].as_str().filter(|_| origin["kind"] == "task-notification") {
+                let announced = self.workers.take_announced(run);
+                if !self.names_prompt(f) && self.workers.prior_run(run) && (self.parent.user || self.sent.is_some() && !announced) {
+                    return;
+                }
             }
             if let Some(index) = f.result_index {
                 if self.result_index.is_some_and(|last| last >= index) {

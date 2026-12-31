@@ -356,7 +356,7 @@ fn completed_followup_without_started_confirms_once_after_result() {
 
 #[test]
 fn delayed_worker_result_cannot_complete_a_subsequent_user_turn() {
-    for snapshot in [false, true] {
+    for (snapshot, identified) in [(false, false), (false, true), (true, false), (true, true)] {
         let (mut a, mut s) = live();
         feed(&mut a, &mut s, 12, agent(1));
         feed(&mut a, &mut s, 15, completed(0));
@@ -374,7 +374,12 @@ fn delayed_worker_result_cannot_complete_a_subsequent_user_turn() {
         s.queue_message(4500, "next".into(), "second".into(), vec![], false);
         let sent = cmd(&mut a, send("next", Default::default()));
         assert_eq!(sent.lines.len(), 1);
-        feed(&mut a, &mut s, 5000, json!({"type":"system","subtype":"init","user_message_uuid":parsed(&sent.lines[0])["uuid"]}));
+        let prompt = parsed(&sent.lines[0])["uuid"].clone();
+        let mut init = json!({"type":"system","subtype":"init"});
+        if identified {
+            init["user_message_uuid"] = prompt.clone();
+        }
+        feed(&mut a, &mut s, 5000, init);
         feed(&mut a, &mut s, 5001, assistant("next-answer", json!([{"type":"text","text":"Second started"}])));
         let active = s.status().turn.clone();
         assert!(active.is_some());
@@ -385,7 +390,13 @@ fn delayed_worker_result_cannot_complete_a_subsequent_user_turn() {
         feed(&mut a, &mut s, 9003, result);
         assert_eq!(s.status().turn, active);
         assert_eq!(s.status().finished_turns, 1);
-        feed(&mut a, &mut s, 9004, completed(2));
+        let mut end = completed(2);
+        if !identified {
+            end["user_message_uuid"] = prompt;
+            end["origin"] = json!({"kind":"task-notification","runId":"r1"});
+        }
+        feed(&mut a, &mut s, 9004, end);
+        assert!(matches!(s.transcript().live().filter(|b| matches!(b.body, Body::User { .. })).last().unwrap().body, Body::User { delivery: Delivery::Accepted, .. }));
         assert_eq!(s.status().finished_turns, 2);
         assert_eq!(s.workers().active().agents, 0);
     }

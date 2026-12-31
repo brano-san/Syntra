@@ -220,3 +220,59 @@ fn a_replaced_probe_never_overwrites_the_result_for_the_new_executable() {
         }
     }
 }
+
+#[test]
+fn a_recheck_reads_usage_from_the_new_process_even_when_another_read_is_running() {
+    #[derive(Clone, Copy, Debug)]
+    enum Release {
+        Free,
+        Answered,
+        TimedOut,
+        Exited,
+    }
+    let usage = |log: &Log, connection: ConnectionId| -> Vec<Value> { log.lines().iter().filter(|(id, _)| *id == connection).map(|(_, bytes)| serde_json::from_slice::<Value>(bytes).unwrap()).filter(|v| v["request"]["subtype"] == "get_usage").collect() };
+    let answer = |e: &mut Engine, connection, request: &Value| reply(e, connection, json!({"type":"control_response","response":{"request_id":request["request_id"],"subtype":"success","response":{"rate_limits_available":true}}}));
+    for release in [Release::Free, Release::Answered, Release::TimedOut, Release::Exited] {
+        let (mut e, log) = engine();
+        e.ports.adapters = Box::new(crate::boot::Adapters);
+        e.settings.codex = false;
+        let initialize = |e: &mut Engine, connection| {
+            e.written(connection, None);
+            let init = json!({"account":{"apiProvider":"firstParty","tokenSource":"oauth"},"capabilities":["get_usage_detached_v1"]});
+            reply(e, connection, json!({"type":"control_response","response":{"request_id":"init","subtype":"success","response":init}}));
+            e.written(connection, None);
+        };
+        let old = start(&mut e, &log, A, ProviderKind::Claude);
+        initialize(&mut e, old);
+        let running = usage(&log, old);
+        assert_eq!(running.len(), 1);
+        if matches!(release, Release::Free) {
+            answer(&mut e, old, &running[0]);
+        }
+        e.effect(Effect::RecheckProvider { target: Target::Local, provider: ProviderKind::Claude });
+        let new = *e.processes.iter().find(|(_, p)| p.catalog_owner && p.probe_until.is_some()).unwrap().0;
+        assert_ne!(old, new);
+        e.host_event(HostEvent::Spawned { connection: new, executable: "new".into() });
+        initialize(&mut e, new);
+        match release {
+            Release::Free => {}
+            Release::Answered => {
+                assert!(usage(&log, new).is_empty());
+                answer(&mut e, old, &running[0]);
+            }
+            Release::TimedOut => advance(&mut e, 15_000),
+            Release::Exited => exit(&mut e, old),
+        }
+        e.written(new, None);
+        let asked = usage(&log, new);
+        assert_eq!(asked.len(), 1, "{release:?}");
+        advance(&mut e, 10_000);
+        assert!(e.processes.contains_key(&new), "{release:?}");
+        answer(&mut e, new, &asked[0]);
+        let status = last_status(&log, ProviderKind::Claude, &Target::Local);
+        assert!(matches!(&status, ProviderSetup::Ready { executable, .. } if executable == "new"), "{release:?} {status:?}");
+        assert!(!e.processes.contains_key(&new), "{release:?}");
+        advance(&mut e, 60_000);
+        assert_eq!(usage(&log, new).len(), 1, "{release:?}");
+    }
+}

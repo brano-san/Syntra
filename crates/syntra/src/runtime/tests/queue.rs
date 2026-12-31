@@ -77,7 +77,7 @@ fn third_review_stop_ends_only_the_targeted_wait_and_prevents_automatic_continua
         e.effect(stop(ConnectionId::fresh(), "question"));
         e.effect(stop(connection, "other"));
         assert_eq!(sent(&e, A), Delivery::Sent);
-        assert!(view(&log, A).pause.is_none());
+        assert_eq!(view(&log, A).pause, after_background.then_some(QueuePause::Stop));
         e.effect(stop(connection, "question"));
         e.effect(stop(connection, "question"));
         assert_eq!(sent(&e, A), Delivery::Unconfirmed);
@@ -132,6 +132,204 @@ fn stop_pressed_before_the_turn_is_confirmed_stops_exactly_that_turn() {
         assert!(e.sessions[&A].state.status().turn.is_none());
         assert_eq!(view(&log, A).pause, Some(QueuePause::Stop));
         assert_eq!(log.requests().iter().filter(|v| v["type"] == "user").count(), 1);
+    }
+}
+
+struct LiveClaude {
+    engine: Engine,
+    log: Arc<Log>,
+    connection: ConnectionId,
+}
+
+impl LiveClaude {
+    fn new() -> Self {
+        let (engine, log, connection) = claude_slash::start_claude();
+        Self { engine, log, connection }
+    }
+
+    fn frame(&mut self, value: serde_json::Value) {
+        self.engine.host_event(HostEvent::Line { connection: self.connection, bytes: serde_json::to_vec(&value).unwrap() });
+    }
+
+    fn write(&mut self, message: &str) -> serde_json::Value {
+        self.engine.effect(Effect::Submit(Submission { message: message.into(), text: message.into(), ..submit(A) }));
+        ack(&mut self.engine, self.log.ticket(|w| matches!(w, Write::Submit { .. })));
+        self.engine.written(self.connection, Some(message.into()));
+        finish_other_writes(&mut self.engine, self.connection);
+        self.log.requests().iter().rfind(|v| v["type"] == "user" && v["message"]["content"] == message).unwrap()["uuid"].clone()
+    }
+
+    fn stop(&mut self, message: &str) {
+        self.engine.effect(Effect::StopDeliveryWait { session: A, connection: self.connection, message: message.into() });
+    }
+
+    fn replay(&mut self, uuid: &serde_json::Value) {
+        let session = self.engine.sessions[&A].meta.external_id.clone().unwrap();
+        self.frame(serde_json::json!({"type":"user","isReplay":true,"uuid":uuid,"session_id":session.as_str(),"message":{"role":"user"}}));
+    }
+
+    fn answer(&mut self, id: &str, uuid: &serde_json::Value) {
+        self.frame(serde_json::json!({"type":"assistant","message":{"id":id,"content":[{"type":"text","text":id}]},"user_message_uuid":uuid}));
+    }
+
+    fn result(&mut self, uuid: &serde_json::Value, index: usize, stopped: bool) {
+        let mut result = serde_json::json!({"type":"result","subtype":"success","result_index":index,"user_message_uuid":uuid});
+        if stopped {
+            result["terminal_reason"] = "aborted_streaming".into();
+        }
+        self.frame(result);
+        finish_other_writes(&mut self.engine, self.connection);
+    }
+
+    fn interrupts(&self) -> usize {
+        self.log.requests().iter().filter(|v| v["request"]["subtype"] == "interrupt").count()
+    }
+
+    fn interrupting(&self) -> Option<bool> {
+        self.engine.sessions[&A].state.status().turn.as_ref().map(|t| t.interrupting)
+    }
+}
+
+#[test]
+fn stop_never_reaches_a_turn_that_answers_another_message() {
+    let mut d = LiveClaude::new();
+    let first = d.write("first");
+    advance(&mut d.engine, 31_000);
+    let deadline = d.engine.processes[&d.connection].adapter.response_deadline().unwrap();
+    d.engine.call(d.connection, |a, out| a.expire_response(deadline, out));
+    assert_eq!(sent(&d.engine, A), Delivery::Unconfirmed);
+    let second = d.write("second");
+    d.answer("one", &first);
+    d.stop("second");
+    d.replay(&second);
+    assert_eq!(d.interrupting(), Some(false));
+    assert_eq!(d.interrupts(), 0);
+    d.result(&first, 0, false);
+    assert_eq!(d.interrupts(), 0);
+    d.answer("two", &second);
+    assert_eq!(d.interrupting(), Some(true));
+    finish_other_writes(&mut d.engine, d.connection);
+    assert_eq!(d.interrupts(), 1);
+    d.result(&second, 1, true);
+    assert_eq!(d.interrupting(), None);
+    assert_eq!(prompts(&d.log), ["first", "second"]);
+}
+
+#[test]
+fn every_stopped_message_stops_its_own_late_turn() {
+    for reverse in [false, true] {
+        let mut d = LiveClaude::new();
+        let first = d.write("first");
+        d.stop("first");
+        assert_eq!(sent(&d.engine, A), Delivery::Unconfirmed);
+        let second = d.write("second");
+        d.stop("second");
+        d.stop("second");
+        let third = d.write("third");
+        let mut late = [("one", first), ("two", second)];
+        if reverse {
+            late.reverse();
+        }
+        for (index, (id, uuid)) in late.iter().enumerate() {
+            d.answer(id, uuid);
+            assert_eq!(d.interrupting(), Some(true), "reverse={reverse} {id}");
+            finish_other_writes(&mut d.engine, d.connection);
+            assert_eq!(d.interrupts(), index + 1);
+            d.result(uuid, index, true);
+        }
+        d.answer("three", &third);
+        assert_eq!(d.interrupting(), Some(false));
+        d.result(&third, 2, false);
+        assert_eq!(d.interrupts(), 2);
+        assert!(d.engine.sessions[&A].stops.is_empty());
+    }
+}
+
+#[test]
+fn remembered_stops_are_bounded_and_belong_to_one_connection() {
+    let mut d = LiveClaude::new();
+    for i in 0..syntra_core::transcript::LATE_PROMPT_LIMIT + 3 {
+        d.write(&format!("message-{i}"));
+        d.stop(&format!("message-{i}"));
+    }
+    assert_eq!(d.engine.sessions[&A].stops.len(), syntra_core::transcript::LATE_PROMPT_LIMIT);
+    exit(&mut d.engine, d.connection);
+    assert!(d.engine.sessions[&A].stops.is_empty());
+}
+
+#[test]
+fn stop_pauses_the_queue_even_when_confirmation_and_end_arrive_in_one_result() {
+    use serde_json::json;
+    for opened in [false, true] {
+        let mut d = LiveClaude::new();
+        begin(&mut d.engine, A, "first", "initial");
+        committed(&mut d.engine, &d.log, A, "question");
+        committed(&mut d.engine, &d.log, A, "next");
+        finish(&mut d.engine, A, "first", TurnOutcome::Completed);
+        ack(&mut d.engine, d.log.ticket(|w| matches!(w, Write::Submit { .. })));
+        d.engine.written(d.connection, Some("question".into()));
+        let uuid = d.log.requests()[0]["uuid"].clone();
+        if opened {
+            d.frame(json!({"type":"system","subtype":"init"}));
+        }
+        d.stop("question");
+        assert_eq!(view(&d.log, A).pause, Some(QueuePause::Stop), "opened={opened}");
+        d.result(&uuid, 0, false);
+        assert_eq!(d.interrupting(), None);
+        assert_eq!(view(&d.log, A).pause, Some(QueuePause::Stop), "opened={opened}");
+        assert_eq!(view(&d.log, A).items.len(), 1);
+        assert!(d.engine.sessions[&A].pending.is_none());
+        assert_eq!(d.interrupts(), 0);
+        assert_eq!(prompts(&d.log), ["question"]);
+    }
+}
+
+#[test]
+fn a_stop_pressed_before_the_queue_exists_still_pauses_it_when_one_result_confirms_and_ends_the_turn() {
+    use serde_json::json;
+    let mut d = LiveClaude::new();
+    let uuid = d.write("question");
+    d.frame(json!({"type":"system","subtype":"init"}));
+    d.stop("question");
+    follow_up(&mut d.engine, &d.log);
+    d.result(&uuid, 0, false);
+    assert_eq!(view(&d.log, A).pause, Some(QueuePause::Stop));
+    assert_eq!(prompts(&d.log), ["question"]);
+}
+
+#[test]
+fn undo_after_a_rejected_stop_stays_paused() {
+    for stopped in [false, true] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, ProviderKind::Claude);
+        begin(&mut e, A, "turn", "initial");
+        committed(&mut e, &log, A, "beta");
+        e.queue_action(A, "beta".into(), QueueAction::Remove);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Remove(_)), .. }))));
+        assert!(!e.queues.contains_key(&A));
+        let restore = log
+            .ui
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|u| match u {
+                Update::QueueRemoved { item, index, origin, .. } => Some(QueueAction::Restore(item.clone(), *index, origin.clone())),
+                _ => None,
+            })
+            .unwrap();
+        if stopped {
+            e.effect(Effect::Agent(CommandEnvelope { session: A, connection, command: AgentCommand::Interrupt { turn: "turn".into() } }));
+            event(&mut e, A, AgentEvent::InterruptRejected { turn: "turn".into(), detail: "rejected".into() });
+            assert!(!e.sessions[&A].state.status().turn.as_ref().unwrap().interrupting);
+        }
+        e.queue_action(A, "beta".into(), restore);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Restore { .. }), .. }))));
+        assert_eq!(view(&log, A).pause, stopped.then_some(QueuePause::Stop));
+        finish(&mut e, A, "turn", TurnOutcome::Completed);
+        advance(&mut e, 60_000);
+        assert_eq!(view(&log, A).items.len(), 1);
+        assert_eq!(e.sessions[&A].pending.is_some(), !stopped);
+        assert!(sends(&log).is_empty());
     }
 }
 
