@@ -183,31 +183,51 @@ pub(crate) fn resize_edge(x: f32, y: f32, (w, h): (f32, f32), border: f32) -> Op
     Some(direction)
 }
 
-const LATE_COMMIT: Duration = Duration::from_millis(500);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    New,
+    Known,
+    Unknown,
+}
 
 #[derive(Default)]
 pub(crate) struct Composition {
+    enabled: bool,
     active: bool,
-    finished: Option<Instant>,
+    unsettled: bool,
 }
 impl Composition {
-    pub(crate) fn cancel(&mut self, now: Instant) {
-        self.active = false;
-        self.finished = Some(now);
+    pub(crate) fn enabled(&mut self) {
+        self.enabled = true;
     }
-    pub(crate) fn preedit(&mut self, empty: bool, now: Instant) -> bool {
+    pub(crate) fn disabled(&mut self) {
+        self.enabled = false;
+        self.unsettled |= std::mem::take(&mut self.active);
+    }
+    pub(crate) fn key(&mut self) {
+        if self.enabled {
+            self.unsettled = false;
+        }
+    }
+    pub(crate) fn preedit(&mut self, empty: bool) -> bool {
         if empty {
-            if std::mem::take(&mut self.active) {
-                self.finished = Some(now);
-            }
+            self.unsettled |= std::mem::take(&mut self.active);
             return false;
         }
-        self.finished = None;
-        !std::mem::replace(&mut self.active, true)
+        if !self.enabled || self.active {
+            return false;
+        }
+        self.active = true;
+        self.unsettled = false;
+        true
     }
-    pub(crate) fn commit(&mut self, now: Instant) -> bool {
-        let late = self.finished.take().is_some_and(|at| now.duration_since(at) < LATE_COMMIT);
-        !std::mem::take(&mut self.active) && !late
+    pub(crate) fn commit(&mut self) -> Origin {
+        let known = std::mem::take(&mut self.active) | std::mem::take(&mut self.unsettled);
+        match (known, self.enabled) {
+            (true, _) => Origin::Known,
+            (false, true) => Origin::New,
+            (false, false) => Origin::Unknown,
+        }
     }
 }
 

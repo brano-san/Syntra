@@ -383,6 +383,9 @@ impl State {
         } else {
             ImeRequest::Disable
         };
+        if self.ime.is_none() || rect.is_none() {
+            self.composition.disabled();
+        }
         if self.window.request_ime_update(request).is_ok() {
             self.ime = rect;
         }
@@ -503,7 +506,7 @@ impl WindowCx for Cx<'_> {
         self.state.requests.request(token, self.el, &self.state.clipboard);
     }
     fn cancel_composition(&mut self) {
-        self.state.composition.cancel(Instant::now());
+        self.state.composition.disabled();
         self.state.update_ime(None);
     }
     fn paste_primary(&mut self, token: u64) -> bool {
@@ -771,6 +774,9 @@ impl Cx<'_> {
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 let pressed = event.state == ElementState::Pressed;
+                if pressed {
+                    self.state.composition.key();
+                }
                 let key = input::key(event.physical_key, input::layout_key(event.location, &event.logical_key, &event.key_without_modifiers));
                 {
                     self.emit(app, Event::Key { key, mods, pressed, repeat: event.repeat });
@@ -783,21 +789,25 @@ impl Cx<'_> {
             }
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
                 let cursor = cursor.map(|(i, _)| i).filter(|&i| text.is_char_boundary(i));
-                if (text.is_empty() || self.state.ime.is_some()) && self.state.composition.preedit(text.is_empty(), Instant::now()) {
+                if self.state.composition.preedit(text.is_empty()) {
                     self.emit(app, Event::CompositionStart);
                 }
                 self.emit(app, Event::Preedit(Preedit { text, cursor }));
             }
+            WindowEvent::Ime(Ime::Enabled) if self.state.ime.is_some() => self.state.composition.enabled(),
             WindowEvent::Ime(Ime::Disabled) => {
-                self.state.composition.preedit(true, Instant::now());
+                self.state.composition.disabled();
                 self.emit(app, Event::Preedit(Preedit::default()));
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                if self.state.composition.commit(Instant::now()) {
+                let origin = self.state.composition.commit();
+                if origin == input::Origin::New {
                     self.emit(app, Event::CompositionStart);
                 }
                 self.emit(app, Event::Preedit(Preedit::default()));
-                self.emit(app, Event::Commit(text));
+                if origin != input::Origin::Unknown {
+                    self.emit(app, Event::Commit(text));
+                }
             }
             WindowEvent::PointerMoved { position, primary: true, .. } | WindowEvent::PointerEntered { position, .. } => {
                 let (x, y) = (position.x as f32, position.y as f32);

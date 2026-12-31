@@ -34,41 +34,73 @@ fn double_click_is_time_distance_and_button_sensitive() {
     assert_eq!(clicks.press(MouseButton::Right, later + Duration::from_secs(2), 18., 5., 1.), 1);
 }
 
-#[test]
-fn late_commits_stay_with_the_cancelled_composition() {
-    let start = Instant::now();
-    let after = |ms| start + Duration::from_millis(ms);
+fn focused() -> Composition {
     let mut composition = Composition::default();
-    assert!(composition.preedit(false, start));
-    assert!(!composition.preedit(false, start));
-    assert!(!composition.commit(start));
-    assert!(composition.commit(start));
-    assert!(composition.preedit(false, start));
-    composition.cancel(start);
-    assert!(!composition.preedit(true, after(10)));
-    assert!(!composition.commit(after(30)));
-    assert!(composition.preedit(false, after(40)));
-    assert!(!composition.commit(after(60)));
-    assert!(composition.preedit(false, after(80)));
-    composition.cancel(after(100));
-    assert!(composition.commit(after(700)));
+    composition.disabled();
+    composition.enabled();
+    composition
+}
+
+#[test]
+fn a_late_commit_stays_with_the_cancelled_composition_however_late_it_is() {
+    let mut composition = focused();
+    assert!(composition.preedit(false));
+    assert!(!composition.preedit(false));
+    composition.disabled();
+    assert!(!composition.preedit(true));
+    assert!(!composition.preedit(false));
+    composition.enabled();
+    assert_eq!(composition.commit(), Origin::Known);
+    assert_eq!(composition.commit(), Origin::New);
+}
+
+#[test]
+fn a_new_composition_after_the_field_changed_owns_its_commit() {
+    let mut composition = focused();
+    composition.preedit(false);
+    composition.disabled();
+    composition.enabled();
+    assert!(composition.preedit(false));
+    assert_eq!(composition.commit(), Origin::Known);
+    assert_eq!(composition.commit(), Origin::New);
+}
+
+#[test]
+fn a_key_typed_in_the_new_field_ends_the_wait_for_a_late_commit() {
+    let mut composition = focused();
+    composition.preedit(false);
+    composition.disabled();
+    composition.key();
+    composition.enabled();
+    assert_eq!(composition.commit(), Origin::Known);
+    composition.preedit(false);
+    composition.disabled();
+    composition.enabled();
+    composition.key();
+    assert_eq!(composition.commit(), Origin::New);
+}
+
+#[test]
+fn a_commit_without_an_enabled_field_has_no_origin() {
+    let mut composition = Composition::default();
+    assert_eq!(composition.commit(), Origin::Unknown);
+    composition.enabled();
+    assert_eq!(composition.commit(), Origin::New);
+    composition.disabled();
+    assert_eq!(composition.commit(), Origin::Unknown);
 }
 
 #[test]
 fn an_empty_preedit_ends_the_composition_and_the_next_one_starts_anew() {
-    let start = Instant::now();
-    let after = |ms| start + Duration::from_millis(ms);
-    let mut composition = Composition::default();
-    composition.preedit(false, start);
-    assert!(!composition.preedit(true, after(10)));
-    assert!(composition.preedit(false, after(20)));
-    assert!(!composition.preedit(true, after(30)));
-    assert!(!composition.commit(after(30)));
-    composition.preedit(false, after(40));
-    composition.preedit(true, after(50));
-    assert!(!composition.commit(after(60)));
-    assert!(composition.commit(after(65)));
-    composition.preedit(false, after(70));
-    composition.preedit(true, after(80));
-    assert!(composition.commit(after(700)));
+    let mut composition = focused();
+    composition.preedit(false);
+    assert!(!composition.preedit(true));
+    assert!(composition.preedit(false));
+    assert!(!composition.preedit(true));
+    assert_eq!(composition.commit(), Origin::Known);
+    assert_eq!(composition.commit(), Origin::New);
+    composition.preedit(false);
+    composition.preedit(true);
+    composition.key();
+    assert_eq!(composition.commit(), Origin::New);
 }
