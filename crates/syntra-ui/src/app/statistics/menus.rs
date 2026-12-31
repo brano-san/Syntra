@@ -56,6 +56,7 @@ impl App {
             rows.push(item);
         };
         match m {
+            Menu::Trends => return self.trend_entries(),
             Menu::Dates => {
                 for range in [Period::Today, Period::Yesterday, Period::Hours, Period::Week, Period::Month, Period::Seven, Period::Thirty, Period::Ninety, Period::Year, Period::All] {
                     let checked = range == q.range;

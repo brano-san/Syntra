@@ -150,8 +150,10 @@ impl Filters {
                 ui.gfx.dl.round_rect(r, if selected || ui.hovered(r) { p.hover } else { p.selected }, 6. * k);
             }
             ui.label(Rect::new(r.x + 7. * k, r.y, (r.w - 24. * k).max(0.), r.h), name, Style::Control, if value.is_some() { p.text } else { p.secondary });
-            ui.gfx.dl.chevron((r.right() - 10. * k, r.y + r.h * 0.5), 7. * k, if selected { -90. } else { 90. }, 1.3 * k, p.secondary);
-            if let Some(node) = sf.put(r, Action::Filter(Choice::Open(Some(filter))), Role::Button, title) {
+            let action = Action::Filter(Choice::Open(Some(filter)));
+            let angle = sf.disclosures.angle(ui, &action, if selected { 90. } else { 0. });
+            ui.gfx.dl.chevron((r.right() - 10. * k, r.y + r.h * 0.5), 7. * k, angle, 1.3 * k, p.secondary);
+            if let Some(node) = sf.put(r, action, Role::Button, title) {
                 node.expanded = Some(selected);
                 node.value = value.map(str::to_owned);
                 node.show_help = true;

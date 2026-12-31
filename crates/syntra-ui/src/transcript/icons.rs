@@ -35,6 +35,7 @@ pub(crate) enum Glyph {
     Wrap,
     Choice { multiple: bool, selected: bool },
     Confirmed,
+    Reject,
 }
 
 impl Glyph {
@@ -86,6 +87,10 @@ impl Glyph {
             c
         };
         match self {
+            Self::Reject => {
+                dl.polyline(&[(3., 3.), (13., 13.)].map(point), stroke, color);
+                dl.polyline(&[(3., 13.), (13., 3.)].map(point), stroke, color);
+            }
             Self::Confirmed => dl.check(rect(1., 1., 14., 14.), color),
             Self::Choice { multiple, selected } => {
                 let mark = rect(2., 2., 12., 12.);

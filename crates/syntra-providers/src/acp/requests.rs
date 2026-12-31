@@ -353,7 +353,25 @@ impl AcpAdapter {
             return;
         };
         let Some((subject, options, operation)) = self.request_fields(params, &scope, is_form, out) else {
-            self.decline_request(rpc, params, is_form, out);
+            out.write_urgent(self.session, None, declined(rpc, params, is_form));
+            let reason = if is_form {
+                phrase!(
+                    "Syntra declined the form because it contains unsupported or sensitive fields. Ask the agent to use a simple form without secrets.",
+                    "Syntra отклонила форму с неподдерживаемыми или конфиденциальными полями. Попросите агента задать простой вопрос без секретных данных."
+                )
+            } else if options(params).is_none() {
+                phrase!(
+                    "Syntra denied permission because the agent did not offer valid choices with a one-time refusal. Ask for a new permission request.",
+                    "Syntra не выдала разрешение. Агент не предложил корректные варианты с разовым отказом. Попросите его запросить разрешение заново."
+                )
+            } else {
+                phrase!(
+                    "Syntra denied permission because it could not verify the tool inputs or changes. Ask the agent to show the full command or patch.",
+                    "Syntra не выдала разрешение. Не удалось проверить параметры инструмента или изменения. Попросите агента показать полную команду или патч."
+                )
+            };
+            let text = format!("{} · {reason}", self.agent.label());
+            out.emit(self.session, scope, AgentEvent::Notice { severity: Severity::Warning, text, detail: None });
             return;
         };
         let Some(serial) = self.approvals.serial.checked_add(1) else {

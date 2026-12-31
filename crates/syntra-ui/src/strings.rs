@@ -109,7 +109,9 @@ SideConnect:"Connect the source chat first.","Сначала подключит�
 SideNoReply:"No complete reply. Check the source chat and try again.","Нет полного ответа. Проверьте исходный чат и повторите вопрос.";
 SideCodexReply:"No complete text reply. Ask Codex a question that needs no tools.","Нет полного текста ответа. Задайте Codex вопрос без вызова инструментов.";
 SlashPath:"Working directory","Рабочая папка";
-ExternalCommand:"Requires an active Claude SDK command","Требуется доступная команда Claude SDK";
+ExternalCommand:"Check Claude session support","Проверить поддержку в сессии Claude";
+AutoCompact:"Auto-compact window","Окно автосжатия";
+ClaudeTerminal:"Claude terminal only","Только в терминале Claude";
 CodexFeedback:"Feedback · save locally or --send text","Отзыв · сохранить или --send текст";
 UtilityReport:"Save feedback locally [description]","Сохранить отзыв локально [описание]";
 UtilityCloud:"Run a separate cloud task [prompt]","Запустить отдельную облачную задачу [запрос]";

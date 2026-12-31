@@ -86,7 +86,7 @@ impl App {
     }
 }
 
-pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, review: Review, area: Rect) {
+pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, popup: Option<&Popup>, review: Review, area: Rect) {
     let k = ui.scale;
     let l = Lang(ui.russian);
     let p = ui.palette;
@@ -138,8 +138,11 @@ pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, re
             x += width;
         }
     } else {
-        ui.gfx.dl.chevron((head.right() - 8. * k, head.y + head.h * 0.5), 7. * k, 90., 1.3 * k, p.secondary);
+        let open = popup.is_some_and(|pop| matches!(&list, Action::Open(panel) if panel == &pop.kind));
+        let arrow = disclosure::Arrow { center: (head.right() - 8. * k, head.y + head.h * 0.5), size: 7., stroke: 1.3, color: p.secondary };
+        surface.disclosures.menu(ui, &list, open, arrow);
         if let Some(node) = surface.put(head, list, Role::Button, &label) {
+            node.expanded = Some(open);
             node.show_help = true;
             node.help = Some(label);
         }

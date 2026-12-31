@@ -1,0 +1,171 @@
+use super::*;
+
+type AgentMethods = (String, Vec<(String, String)>);
+
+#[derive(Default)]
+pub(super) struct State {
+    pending: HashMap<QuotaScope, u64>,
+    no_login: HashSet<QuotaScope>,
+    failures: HashMap<QuotaScope, AuthResult>,
+    methods: HashMap<QuotaScope, AgentMethods>,
+}
+
+impl State {
+    pub(super) fn busy(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(super) fn running(&self, scope: &QuotaScope) -> bool {
+        self.pending.contains_key(scope)
+    }
+
+    pub(super) fn provider_busy(&self, provider: ProviderKind) -> bool {
+        self.pending.keys().any(|scope| scope.provider == provider)
+    }
+
+    pub(super) fn methods(&mut self, scope: QuotaScope, executable: String, methods: Vec<(String, String)>) {
+        if self.methods.len() >= 128 {
+            self.methods.clear();
+        }
+        self.methods.insert(scope, (executable, methods));
+    }
+
+    pub(super) fn requirement(&mut self, scope: QuotaScope, required: bool) {
+        if required {
+            self.no_login.remove(&scope);
+        } else if self.no_login.len() < 128 {
+            self.no_login.insert(scope);
+        }
+    }
+
+    pub(super) fn not_required(&self, scope: &QuotaScope) -> bool {
+        self.no_login.contains(scope)
+    }
+
+    pub(super) fn observe(&mut self, scope: &QuotaScope, setup: &ProviderSetup) {
+        if !matches!(setup, ProviderSetup::Ready { .. }) {
+            self.no_login.remove(scope);
+        }
+        if matches!(setup, ProviderSetup::Ready { .. }) {
+            self.failures.remove(scope);
+        }
+        if !matches!(setup, ProviderSetup::SignedOut { .. } | ProviderSetup::Ready { .. }) {
+            self.methods.remove(scope);
+        }
+    }
+
+    pub(super) fn finish(&mut self, request: u64, result: AuthResult) {
+        let Some(scope) = self.pending.iter().find_map(|(scope, id)| (*id == request).then(|| scope.clone())) else { return };
+        self.pending.remove(&scope);
+        if result != AuthResult::Recheck {
+            if self.failures.len() >= 128 {
+                self.failures.clear();
+            }
+            self.failures.insert(scope, result);
+        }
+    }
+
+    pub(super) fn status(&self, scope: &QuotaScope, l: Lang) -> Option<&'static str> {
+        let say = |en, ru| if l.0 { ru } else { en };
+        if self.running(scope) {
+            return Some(say("Waiting for sign-in", "Ожидание входа"));
+        }
+        if self.not_required(scope) {
+            return Some(say("No sign-in required", "Вход не требуется"));
+        }
+        use AuthResult::*;
+        Some(match self.failures.get(scope)? {
+            Recheck => l.t(L::Checking),
+            Busy => say("Finish active work before signing in.", "Дождитесь завершения активных задач."),
+            Cancelled => say("Sign-in cancelled", "Вход отменён"),
+            Denied => say("Access denied. Check account permissions.", "Доступ запрещён. Проверьте права аккаунта."),
+            Offline => say("Offline. Reconnect and check again.", "Нет сети. Подключитесь и повторите проверку."),
+            Changed => say("CLI or profile changed. Check again.", "CLI или профиль изменился. Проверьте снова."),
+            TimedOut => say("Sign-in timed out. Check again.", "Время входа истекло. Проверьте снова."),
+            Unsupported => say("Login method unavailable. Check for CLI updates.", "Способ входа недоступен. Проверьте обновления CLI."),
+            BrowserFailed => say("Browser unavailable. Try device sign-in.", "Браузер недоступен. Войдите по коду устройства."),
+            Expired => say("Authorization expired.", "Срок авторизации истёк."),
+            Failed => say("Sign-in unconfirmed. Check the terminal or retry.", "Вход не подтверждён. Проверьте терминал или повторите попытку."),
+        })
+    }
+}
+
+impl App {
+    pub(super) fn authenticate(&mut self, scope: QuotaScope, method: AuthMethod) {
+        if !self.sign_in_rows(&scope).iter().any(|i| i.action == Action::Authenticate(Box::new(scope.clone()), method.clone()))
+            || !self.settings.enabled(scope.provider)
+            || !self.settings.accepts_login(&scope)
+            || self.settings.hidden_logins.contains(&scope)
+            || !self.targets.contains(&scope.target)
+        {
+            return;
+        }
+        let Some(ProviderSetup::SignedOut { executable, .. } | ProviderSetup::Ready { executable, .. }) = self.setup.get(&(scope.provider, scope.target.clone(), scope.login)) else { return };
+        let request = token();
+        self.sign_in.pending.insert(scope.clone(), request);
+        self.sign_in.failures.remove(&scope);
+        self.effects.push(Effect::Authenticate { request, scope, method, executable: executable.clone() });
+    }
+
+    pub(super) fn cancel_authentication(&mut self, request: u64) {
+        if self.sign_in.pending.values().any(|r| *r == request) {
+            self.effects.push(Effect::CancelAuthentication { request });
+            self.sign_in.finish(request, AuthResult::Cancelled);
+        }
+    }
+
+    pub(super) fn sign_in_rows(&self, scope: &QuotaScope) -> Vec<Item> {
+        let l = self.lang();
+        let say = |en, ru| if l.0 { ru } else { en };
+        let mut rows = Vec::new();
+        if self.sign_in.not_required(scope) {
+            return rows;
+        }
+        if let Some(status) = self.sign_in.status(scope, l) {
+            if let Some(request) = self.sign_in.pending.get(scope) {
+                rows.push(Item::new(status, Action::CancelAuthentication(*request)).help(say("Finish in the provider’s browser or terminal.", "Завершите вход в браузере или терминале провайдера.")).value(l.t(L::Cancel)));
+                return rows;
+            }
+            rows.push(Item::new(status, Action::Disabled).decor(Decor::Footnote));
+        }
+        let setup = self.setup.get(&(scope.provider, scope.target.clone(), scope.login));
+        let executable = match setup {
+            Some(ProviderSetup::SignedOut { executable, .. }) => executable,
+            Some(ProviderSetup::Ready { executable, .. }) if scope.provider.is_acp() => executable,
+            _ => return rows,
+        };
+        let busy = self.chats.values().any(|c| c.meta.quota_scope() == *scope && c.using_resources());
+        let action = |m| if busy { Action::Disabled } else { Action::Authenticate(Box::new(scope.clone()), m) };
+        let title = |name: &str| if self.sign_in.failures.get(scope) == Some(&AuthResult::Expired) { say("Reauthenticate", "Войти повторно").to_owned() } else { name.to_owned() };
+        let terminal = say("Continue in the official CLI. Close it to verify.", "Продолжите в официальном CLI. Закройте его для проверки.");
+        match scope.provider {
+            ProviderKind::Claude => rows.push(Item::new(title(say("Sign in to Claude", "Войти в Claude")), action(AuthMethod::Terminal)).help(terminal)),
+            ProviderKind::Codex => {
+                rows.push(Item::new(title(say("Sign in with ChatGPT", "Войти через ChatGPT")), action(AuthMethod::Browser)));
+                rows.push(Item::new(say("Sign in with device code", "Войти по коду устройства"), action(AuthMethod::Device)).help(say("Requires device login enabled in the CLI and workspace.", "Вход по коду должен быть разрешён в CLI и рабочей области.")));
+            }
+            ProviderKind::Acp(agent) => {
+                if let Some((_, methods)) = self.sign_in.methods.get(scope).filter(|(path, _)| path == executable) {
+                    for (id, name) in methods {
+                        rows.push(Item::new(name, action(AuthMethod::Agent(id.clone()))).help("ACP"));
+                    }
+                }
+                let fallback = match agent {
+                    AcpAgent::DeepSeek => Item::new(say("Configure a model provider", "Настроить поставщика модели"), Action::AuthGuide("https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md"))
+                        .help(say("Configure credentials in DSH for the acp profile, then check again.", "Укажите данные в DSH для профиля acp и повторите проверку.")),
+                    AcpAgent::Vibe => Item::new(say("Vibe authentication guide", "Инструкция по входу в Vibe"), Action::AuthGuide("https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides")),
+                    _ => {
+                        let hint = match agent {
+                            AcpAgent::Qwen => "/auth",
+                            AcpAgent::Kimi | AcpAgent::Muse => "/login",
+                            _ => terminal,
+                        };
+                        Item::new(say("Sign in via CLI", "Войти через CLI"), action(AuthMethod::Terminal)).help(hint)
+                    }
+                };
+                rows.push(fallback);
+            }
+        }
+        rows
+    }
+}

@@ -129,10 +129,15 @@ pub fn valid_claude_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 96 && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '-' | '.'))
 }
 
+pub fn claude_terminal_only(name: &str) -> bool {
+    matches!(name, "terminal-setup" | "focus" | "color" | "reload-plugins")
+}
+
 pub fn claude_slash_allowed(name: &str) -> bool {
     valid_claude_name(name)
         && match name.to_ascii_lowercase().as_str() {
-            canonical @ ("ship" | "schedule" | "routines" | "auto-mode-setup") => name == canonical,
+            name if claude_terminal_only(name) || name.starts_with("__") || name == "workflow-launch-exec" => false,
+            canonical @ ("ship" | "schedule" | "routines" | "auto-mode-setup" | "autocompact" | "compact") => name == canonical,
             "cd" | "project" | "export" | "advisor" | "design-login" | "heapdump" | "pr-comments" | "ultraplan" | "vim" | "stop" | "clean" | "btw" | "side" | "exit" | "quit" | "login" | "logout" | "share" | "feedback" | "bug" | "restart" | "update" | "upgrade"
             | "remote-control" | "rc" | "permissions" | "allowed-tools" | "sandbox" | "background" | "bg" | "fork" | "branch" | "access" | "passes" | "rate-limit-options" | "usage-credits" => false,
             _ => true,
@@ -154,6 +159,9 @@ pub fn confirmed_slash_invocation(provider: crate::event::ProviderKind, text: &s
 
 pub fn claude_slash_invocation(text: &str) -> Option<&str> {
     let name = claude_slash_name(text)?;
+    if name == "autocompact" {
+        AutoCompact::parse(text.strip_prefix("/autocompact")?)?;
+    }
     if name == "auto-mode-setup" {
         let mut words = text.split_whitespace().skip(1);
         if words.next() != Some("--wizard")
@@ -176,8 +184,61 @@ pub struct WorkerRun {
     pub run: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoCompact {
+    Auto,
+    Tokens(u32),
+}
+
+impl AutoCompact {
+    pub fn parse(arg: &str) -> Option<Self> {
+        let arg = arg.trim();
+        if arg == "auto" {
+            return Some(Self::Auto);
+        }
+        let (digits, zeros) = if let Some(value) = arg.strip_suffix(['k', 'K']) {
+            (value, 3)
+        } else if let Some(value) = arg.strip_suffix(['m', 'M']) {
+            (value, 6)
+        } else {
+            (arg, 0)
+        };
+        let (whole, fraction) = match digits.split_once('.') {
+            Some((whole, fraction)) if !fraction.is_empty() && fraction.len() <= zeros => (whole, fraction),
+            Some(_) => return None,
+            None => (digits, ""),
+        };
+        if whole.is_empty() || !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut tokens = whole.parse::<u32>().ok()?.checked_mul(10_u32.pow(zeros as u32))?;
+        if !fraction.is_empty() {
+            tokens = tokens.checked_add(fraction.parse::<u32>().ok()? * 10_u32.pow((zeros - fraction.len()) as u32))?;
+        }
+        if zeros == 0 && (100..=1000).contains(&tokens) {
+            tokens *= 1000;
+        }
+        (tokens >= 100_000).then_some(Self::Tokens(tokens))
+    }
+
+    pub fn argument(self) -> String {
+        match self {
+            Self::Auto => "auto".into(),
+            Self::Tokens(count) => count.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeWindow {
+    pub external: NativeId,
+    pub tokens: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_window: Option<Arc<ResumeWindow>>,
     #[serde(default)]
     pub awaiting_catalog: bool,
     pub model: Option<String>,

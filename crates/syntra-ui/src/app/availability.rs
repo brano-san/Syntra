@@ -327,7 +327,8 @@ impl App {
             return rows;
         }
         match setup {
-            Some(ProviderSetup::SignedOut { executable, command }) => {
+            Some(ProviderSetup::SignedOut { executable, command, .. }) => {
+                rows.extend(self.sign_in_rows(&chat.meta.quota_scope()));
                 let login = self.login_item(target, provider, executable, command);
                 if target.is_local() {
                     rows.push(row(L::LoginThenCheck, Action::Disabled));

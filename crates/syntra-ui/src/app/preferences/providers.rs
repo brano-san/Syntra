@@ -126,6 +126,9 @@ impl App {
             (FieldKind::Application(p), Value::Check) => return self.maintain_provider(p, None),
             (FieldKind::Application(p), Value::Install(_, ticket)) => return self.maintain_provider(p, Some(Operation::Update(ticket))),
             (FieldKind::Environment, Value::Environment(target)) => {
+                if self.maintenance.installing() || self.sign_in.busy() {
+                    return;
+                }
                 self.preferences.environment = Some(target);
                 self.inspect_installers();
                 return;
@@ -164,7 +167,7 @@ impl App {
     }
 
     pub(super) fn toggle_provider(&mut self, provider: ProviderKind) {
-        if self.maintenance.provider_busy(provider) {
+        if self.maintenance.provider_busy(provider) || self.sign_in.provider_busy(provider) {
             return;
         }
         self.settings.toggle_provider(provider);
@@ -240,6 +243,11 @@ impl App {
                 say("Project defaults in the chat model menu override these settings", "В меню модели чата можно задать отдельные настройки проекта"),
             ));
         }
+        if (self.maintenance.installing() || self.sign_in.busy()) && selected.is_some() {
+            if let Some(environment) = rows.last_mut() {
+                environment.action = A::Disabled;
+            }
+        }
         if !catalog && selected.is_none() && self.settings.acp.len() < AcpAgent::ALL.len() {
             rows.push(
                 Item::new(say("Add provider…", "Добавить провайдера…"), A::Setting(Setting::Catalog))
@@ -251,8 +259,11 @@ impl App {
                 continue;
             }
             let on = self.settings.enabled(p);
+            let scope = QuotaScope { provider: p, target: target.clone(), login: None };
             let status = if !on {
                 l.t(L::Off).into()
+            } else if let Some(progress) = self.sign_in.status(&scope, l) {
+                progress.into()
             } else if !matches!(self.hosts.get(&target), Some(HostStatus::Lost { .. } | HostStatus::Idle | HostStatus::Connecting)) && matches!(self.setup.get(&(p, target.clone(), None)), Some(ProviderSetup::Ready { .. })) {
                 l.t(L::Ready).into()
             } else {
@@ -269,37 +280,27 @@ impl App {
                 rows.push(Item::new(name, A::Setting(Setting::Inspect(p))).help(detail).value(if on { &status } else { say("Set up", "Настроить") }));
                 continue;
             }
-            rows.extend(self.provider_status(p, &target));
-            if let ProviderKind::Acp(a) = p {
-                let text = say("Install and sign in to this CLI in the selected environment. CLI charges may apply.", "Установите CLI и войдите в выбранной среде. Возможны расходы по тарифу CLI.");
-                rows.push(Item::new(integration, A::Disabled).help(format!("{text} {} {}", a.program(), a.args().join(" "))));
-            }
-            let mut item = Item::new(name, A::Setting(Setting::Provider(p))).help(format!("{} · {status}", l.target(&target))).value(l.t(if on { L::On } else { L::Off }));
+            let mut item = Item::new(name, A::Setting(Setting::Provider(p))).tip(format!("{} · {status}", l.target(&target))).value(l.t(if on { L::On } else { L::Off }));
             item.checked = Some(on);
-            if self.maintenance.provider_busy(p) {
+            if self.maintenance.provider_busy(p) || self.sign_in.provider_busy(p) {
                 item.action = A::Disabled;
-                item.detail = say("Wait for CLI installation to finish before disabling this provider.", "Перед отключением провайдера дождитесь завершения установки CLI.").into();
             }
             rows.push(item);
             if !on {
+                if p.is_acp() {
+                    rows.push(Item::new(integration, A::Disabled).help(say("Enable to check this CLI. Its provider settings and billing apply.", "Включите для проверки CLI. Действуют настройки и тарифы поставщика.")));
+                }
                 continue;
             }
-            if p.is_acp() {
-                if target.is_local() {
-                    rows.push(Item::new(say("Choose executable…", "Выбрать исполняемый файл…"), A::ConfigureProvider(p, false)).value(say("Browse…", "Обзор…")));
-                }
-                if let Some(ProviderSetup::SignedOut { executable, command }) = self.setup.get(&(p, target.clone(), None)) {
-                    rows.push(self.login_item(&target, p, executable, command));
-                }
-                if self.settings_models(p).is_empty() {
-                    continue;
-                }
-            } else {
+            rows.extend(self.provider_status(p, &target));
+            if !p.is_acp() {
                 rows.extend(self.installation_rows(p, &target));
-                if let Some(ProviderSetup::SignedOut { executable, command }) = self.setup.get(&(p, target.clone(), None)) {
-                    rows.push(self.login_item(&target, p, executable, command));
-                }
             }
+            rows.extend(self.sign_in_rows(&scope));
+            if p.is_acp() && self.settings_models(p).is_empty() {
+                continue;
+            }
+            rows.push(Item::new(say("Model and effort", "Модель и усилие"), A::Disabled).decor(Decor::Heading));
             let catalogue = self.settings_models(p);
             let current = self.settings.for_new_chat(p, catalogue);
             let (mut model, level) = models::names(l, catalogue, &current);

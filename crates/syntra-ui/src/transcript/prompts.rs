@@ -178,7 +178,7 @@ pub(super) fn draw_control<B: TextBackend>(ui: &mut Ui<'_, B>, rect: Rect, name:
     let c = if ui.hovered(rect) { ui.palette.text } else { ui.palette.secondary };
     let arrow = ui.px(18.).min(rect.w);
     ui.label(Rect { w: rect.w - arrow, ..rect }, name, TextRole::Caption, c);
-    ui.gfx.dl.chevron((rect.right() - arrow / 2., rect.y + rect.h / 2.), ui.px(8.), 90. + 180. * fraction, ui.px(1.), c);
+    ui.gfx.dl.chevron((rect.right() - arrow / 2., rect.y + rect.h / 2.), ui.px(8.), 90. * fraction, ui.px(1.), c);
 }
 
 pub(super) fn fade<B: TextBackend>(ui: &mut Ui<'_, B>, rect: Rect, amount: f32) {

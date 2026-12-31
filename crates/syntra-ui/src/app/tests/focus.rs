@@ -627,6 +627,7 @@ impl Desk {
             Field::Queue(..) => 3,
             Field::Question(..) => ANSWER,
             Field::Dialog(_) => 4,
+            Field::AutoCompact(..) => unreachable!(),
         }
     }
 }

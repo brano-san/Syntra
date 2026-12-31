@@ -115,6 +115,7 @@ pub struct Shell {
     hidden: bool,
     detached: bool,
     kept: bool,
+    close_pending: bool,
     owner: Option<crate::owner::Owner>,
     standalone: bool,
     waker: Option<Arc<dyn Waker>>,
@@ -157,6 +158,7 @@ impl Shell {
             hidden: false,
             detached: false,
             kept: false,
+            close_pending: false,
             owner: None,
             standalone: false,
             waker: None,
@@ -191,20 +193,32 @@ impl Shell {
         if self.detached {
             return;
         }
-        let working = self.standalone && !self.hidden && self.initialized && self.app.background_enabled() && self.app.has_managed_work();
+        if cfg!(windows) && self.standalone && !self.initialized && (self.boot.is_some() || self.runtime.is_some()) {
+            self.close_pending = true;
+            cx.request_frame();
+            return;
+        }
+        let keeps_running = self.standalone && !self.hidden && self.initialized && self.app.background_enabled() && (cfg!(windows) || self.app.has_managed_work());
         let reachable = self.runtime.is_some() && self.owner.as_ref().is_some_and(crate::owner::Owner::ready);
-        match closing(working, cx.can_reopen(), reachable, self.kept) {
+        match closing(keeps_running, cx.can_reopen(), reachable, self.kept) {
             Closing::Quit => self.app.event(Event::CloseRequested, cx),
             Closing::Unreachable => {
                 self.app.background_unavailable();
                 cx.request_frame();
             }
             Closing::Detach => {
+                if !cx.background_indicator(Some(if self.russian { "Syntra · Открыть Syntra" } else { "Syntra · Open Syntra" })) {
+                    self.app.tray_unavailable();
+                    cx.request_frame();
+                    return;
+                }
+                if self.owner.as_ref().and_then(crate::owner::Owner::activated).is_some() {
+                    syntra_gfx::diagnostics::event("window.stale_ipc", 0);
+                }
                 self.detached = true;
                 self.shown = false;
                 self.app.event(Event::Visible(false), cx);
-                self.app.detach_window();
-                cx.background_indicator(Some(if self.russian { "Syntra · Чаты работают в фоне. Открыть Syntra" } else { "Syntra · Chats running in background. Open Syntra" }));
+                self.app.detach_window(cx);
                 cx.hide();
             }
             Closing::Keep => {
@@ -250,7 +264,7 @@ impl Shell {
     }
 
     pub fn ready_to_show(&self) -> bool {
-        self.ready_to_show && self.pending_window.is_none()
+        self.ready_to_show && self.pending_window.is_none() && !self.close_pending
     }
 
     fn drain_updates(&mut self) -> bool {
@@ -331,7 +345,8 @@ impl Shell {
     }
 
     fn receive(&mut self, cx: &mut dyn WindowCx) {
-        if let Some(token) = self.owner.as_ref().and_then(crate::owner::Owner::activated) {
+        if let Some(token) = self.owner.as_ref().and_then(crate::owner::Owner::activated).filter(|_| !self.close_pending) {
+            syntra_gfx::diagnostics::event("window.activate_ipc", 0);
             self.reattach(&token, cx);
         }
         if let Some(reading) = self.monitor.as_ref().and_then(Monitor::receive) {
@@ -370,7 +385,7 @@ impl Shell {
                 self.app.update_status(port.status.clone());
                 cx.request_frame();
             }
-            if port.restarting && !self.hidden {
+            if port.restarting && !self.hidden && !self.detached {
                 if self.app.update_busy() || self.asks.as_ref().is_some_and(|rx| !rx.is_empty()) || self.updates.as_ref().is_some_and(|rx| !rx.is_empty()) {
                     port.restarting = false;
                     port.status.phase = Phase::Deferred;
@@ -464,6 +479,10 @@ impl Shell {
                 let session = match &effect {
                     Effect::Maintain { request, .. } | Effect::DownloadNpm { request, .. } => {
                         self.app.update(Update::Maintenance { request: *request, result: Err(syntra_ui::effect::MaintenanceFailure::Busy) });
+                        None
+                    }
+                    Effect::Authenticate { request, .. } => {
+                        self.app.update(Update::Authentication { request: *request, result: syntra_ui::effect::AuthResult::Busy });
                         None
                     }
                     Effect::CheckAttachments { request, .. } => {
@@ -631,7 +650,12 @@ impl Shell {
             self.app.update(Update::Failure { session: None, message: message.into() });
             cx.request_frame();
         }
-        if let Some(window) = self.pending_window.take() {
+        if self.close_pending && (self.initialized || self.boot.is_none() && self.runtime.is_none()) {
+            self.close_pending = false;
+            self.close_window(cx);
+        }
+        if let Some(window) = self.pending_window.take().filter(|_| !self.detached && !self.close_pending) {
+            syntra_gfx::diagnostics::event("window.startup_restore", 0);
             cx.restore_placement(window);
             cx.request_frame();
         }
@@ -643,7 +667,7 @@ impl Shell {
                 waker.wake();
             }
         }
-        if self.detached && !self.app.should_hide() {
+        if !cfg!(windows) && self.detached && !self.app.should_hide() {
             if self.runtime.is_none() || !self.owner.as_ref().is_some_and(crate::owner::Owner::ready) {
                 self.reattach("", cx);
             } else if !self.app.has_managed_work() && self.updates.as_ref().is_none_or(Receiver::is_empty) && self.waiting.is_empty() {
@@ -665,6 +689,7 @@ impl Shell {
         if let Some(desktop) = &mut self.desktop {
             desktop.post(&mut self.app, self.waker.as_ref());
             if let Some(token) = desktop.receive(&mut self.app, cx) {
+                syntra_gfx::diagnostics::event("window.activate_toast", 0);
                 self.reattach(&token, cx);
             }
         }
@@ -709,7 +734,9 @@ impl Application for Shell {
         if !self.hidden
             && matches!(
                 event,
-                Event::MouseDown { .. }
+                Event::CloseRequested
+                    | Event::SessionEnding
+                    | Event::MouseDown { .. }
                     | Event::Key { pressed: true, .. }
                     | Event::Text(_)
                     | Event::Preedit(_)
@@ -738,7 +765,9 @@ impl Application for Shell {
             }
             Event::Wake => self.receive(cx),
             Event::CloseRequested => self.close_window(cx),
-            Event::Visible(true) if self.detached => self.reattach("", cx),
+            Event::TrayOpen if self.detached => self.reattach("", cx),
+            Event::Visible(true) if !cfg!(windows) && self.detached => self.reattach("", cx),
+            Event::Visible(true) if self.detached => syntra_gfx::diagnostics::event("window.ignored_resize", 0),
             _ if !self.initialized && !self.startup_event(&event) => {}
             other => {
                 if matches!(other, Event::Focus(true) | Event::Visible(true)) {
@@ -769,7 +798,11 @@ impl Application for Shell {
                 self.app.hold(Some(syntra_core::phrase::pick(syntra_core::phrase!("Opening your chats…", "Открываю ваши чаты…"), self.russian).into_owned()));
             }
         }
+        let countdown = self.app.update_countdown(info.now, self.initialized && info.focused && self.shown && !self.hidden && !self.detached);
         let mut outcome = self.app.frame(gfx, info);
+        if let Some(left) = countdown {
+            outcome.next = Some(outcome.next.map_or(left, |next| next.min(left)));
+        }
         if let Some(left) = waiting.filter(|_| !self.loaded || !self.ready_to_show) {
             outcome.next = Some(outcome.next.map_or(left, |next| next.min(left)));
         }
@@ -783,6 +816,11 @@ impl Application for Shell {
             }
         }
         self.initialized |= self.loaded;
+        if self.close_pending && self.initialized {
+            if let Some(waker) = &self.waker {
+                waker.wake();
+            }
+        }
         self.sync_monitor();
         if self.drain_updates() {
             outcome.next = Some(Duration::ZERO);

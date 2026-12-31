@@ -933,7 +933,7 @@ fn localized_display_search_approval_diagnostics_and_copy() {
     request.reason = Some(text.into());
     request.options[0].detail = Some(text.into());
     a.hosts.insert(Target::Local, HostStatus::Lost { reason: text.into() });
-    a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::SignedOut { executable: text.into(), command: "claude auth login".into() });
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::SignedOut { version: None, executable: text.into(), command: "claude auth login".into() });
     a.error(text);
     a.show(Panel::Settings, Rect::default());
     a.setting(Setting::Page(preferences::Page::Hosts));
@@ -1224,7 +1224,7 @@ fn signed_out_explains_login_and_keeps_the_unconfirmed_message() {
     state.connecting(connection);
     state.queue_message(0, sub.message, sub.text, vec![], false);
     state.apply(SessionEvent { session: id, connection, at_ms: 1, scope: Scope::Foreground, event: AgentEvent::Disconnected { reason: DisconnectReason::SignedOut, detail: "auth".into(), resumable: true } });
-    a.update(Update::Setup { login: None, provider: ProviderKind::Claude, target: Target::Local, setup: ProviderSetup::SignedOut { executable: "claude".into(), command: "claude auth login".into() } });
+    a.update(Update::Setup { login: None, provider: ProviderKind::Claude, target: Target::Local, setup: ProviderSetup::SignedOut { version: None, executable: "claude".into(), command: "claude auth login".into() } });
     a.update(Update::Session(state.take_batch().unwrap()));
     frame(&mut a, 1280.);
     assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Alert && n.name.contains("claude auth login")));

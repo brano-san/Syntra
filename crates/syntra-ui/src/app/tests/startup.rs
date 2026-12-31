@@ -80,7 +80,7 @@ fn login_is_provider_specific_and_check_is_explicit() {
         let target = Target::Local;
         let (mut a, id) = fresh(provider, &target);
         let command = if provider == ProviderKind::Claude { "claude auth login" } else { "codex login" };
-        let setup = ProviderSetup::SignedOut { executable: "cli".into(), command: command.into() };
+        let setup = ProviderSetup::SignedOut { version: None, executable: "cli".into(), command: command.into() };
         a.update(Update::Setup { login: None, provider, target: target.clone(), setup: setup.clone() });
         inspect(&mut a, id, L::LoginRequired);
         let login = a.popup.as_ref().unwrap().entries.iter().find(|i| matches!(i.action, Action::CopyCommand(_))).unwrap();

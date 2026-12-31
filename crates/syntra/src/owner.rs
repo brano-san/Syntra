@@ -45,17 +45,19 @@ impl Owner {
             match received {
                 Ok(None) => continue,
                 Ok(Some(token)) => {
+                    syntra_gfx::diagnostics::event("window.ipc_received", 0);
                     let _ = requests.try_send(token);
                     waker.wake();
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
-                    let _ = requests.try_send(String::new());
+                    syntra_gfx::diagnostics::warn("owner_listener_failed");
                     waker.wake();
                     break;
                 }
             }
         })?);
+        syntra_gfx::diagnostics::event("window.owner_ready", std::process::id().into());
         Ok(())
     }
 

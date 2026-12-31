@@ -30,6 +30,15 @@ fn main() -> io::Result<()> {
                     "{}",
                     json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"Review a change"},{"name":"login","description":"Log in"}]}}})
                 )?;
+                if params["prompt"][0]["text"] == "agent-warning" {
+                    for _ in 0..2 {
+                        writeln!(
+                            output,
+                            "{}",
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"notice","severity":"warning","title":"Project rules were skipped.","description":"The instructions exceed the size limit. File: /example/AGENTS.md"}}})
+                        )?;
+                    }
+                }
                 for data in ["Verified ".into(), format!("turn {turns}")] {
                     writeln!(output, "{}", json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":data}}}}))?;
                 }

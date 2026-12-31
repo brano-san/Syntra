@@ -39,6 +39,25 @@ fn identifier(s: &str) -> Option<&str> {
     (!s.trim().is_empty() && s.len() <= 512 && !s.contains(char::is_control) && !tools::credentials(s)).then_some(s)
 }
 
+pub fn auth_methods(result: &Value, agent: AcpAgent) -> Option<Vec<(String, String)>> {
+    if result["protocolVersion"] != 1 || AcpAgent::ALL.iter().any(|a| *a != agent && [a.label(), a.program()].iter().any(|n| n.eq_ignore_ascii_case(field(&result["agentInfo"], "name")))) {
+        return None;
+    }
+    let mut methods = Vec::new();
+    for method in items(&result["authMethods"]).iter().take(16) {
+        if method.get("type").is_some_and(|t| t != "agent") {
+            continue;
+        }
+        let public = |s: &str| s.len() <= 96 && identifier(s).is_some() && !s.contains("://") && !s.contains(['?', '=', '&']);
+        let id = field(method, "id");
+        let name = field(method, "name");
+        if public(id) && public(name) && !methods.iter().any(|(i, _)| i == id) {
+            methods.push((id.to_owned(), name.to_owned()));
+        }
+    }
+    Some(methods)
+}
+
 fn tool_id(s: &str) -> Option<&str> {
     identifier(s.strip_prefix("task-").unwrap_or(s)).filter(|_| s.len() <= 512).map(|_| s)
 }
@@ -96,6 +115,7 @@ impl<T: Eq + std::hash::Hash + Clone> Recent<T> {
 
 enum Request {
     Initialize,
+    AuthStatus(bool),
     Open,
     Options,
     Configure(config::Step, config::Prompt),
@@ -119,6 +139,8 @@ pub struct AcpAdapter {
     commands: Vec<String>,
     command_revision: u64,
     opening_commands: Option<(NativeId, Vec<String>)>,
+    opening_notices: Vec<(NativeId, AgentEvent)>,
+    notices: crate::diagnostic::warnings::Recent,
     opening_context: Option<(NativeId, ContextUsage)>,
     turn: Option<stream::Turn>,
     approvals: requests::Approvals,
@@ -145,6 +167,8 @@ impl AcpAdapter {
             command_revision: 0,
             opening_commands: None,
             opening_context: None,
+            opening_notices: Vec::new(),
+            notices: Default::default(),
             turn: None,
             approvals: requests::Approvals::default(),
             completed_tools: Recent::default(),
@@ -186,7 +210,7 @@ impl AcpAdapter {
         self.deadline = match request {
             Request::Prompt => None,
             Request::Open => Some(Instant::now() + Duration::from_secs(60)),
-            Request::Initialize | Request::Options | Request::Configure(..) => Some(Instant::now() + Duration::from_secs(30)),
+            Request::Initialize | Request::AuthStatus(_) | Request::Options | Request::Configure(..) => Some(Instant::now() + Duration::from_secs(30)),
         };
         self.serial += 1;
         let bytes = encode(json!({"jsonrpc":"2.0","id":self.serial,"method":method,"params":params}));
@@ -213,18 +237,28 @@ impl AcpAdapter {
                 return;
             }
         }
+        out.auth_methods = auth_methods(result, self.agent);
         let caps = &result["agentCapabilities"];
         let session = &caps["sessionCapabilities"];
         let resume = session["resume"].is_object();
         self.version = identifier(field(&result["agentInfo"], "version")).map(str::to_owned);
         self.capabilities =
             Capabilities { interrupt: true, approvals: true, resume: resume || caps["loadSession"] == true, fork: session["fork"].is_object(), images: self.agent == AcpAgent::OpenCode && caps["promptCapabilities"]["image"] == true, ..Capabilities::default() };
+        let options = session["options"].is_object();
+        if self.probe && caps["auth"]["status"].is_object() {
+            self.call(Request::AuthStatus(options), "auth/status", json!({}), out);
+        } else {
+            self.begin_session(resume, options, out);
+        }
+    }
+
+    fn begin_session(&mut self, resume: bool, options: bool, out: &mut Outbox) {
         let cwd = self.spec.cwd.path.as_ref();
         if !config::absolute(cwd) {
             self.disconnect(DisconnectReason::TargetMismatch, phrase!("ACP requires an absolute working directory.", "ACP требует абсолютный путь к рабочей папке."), out);
             return;
         }
-        if self.probe && session["options"].is_object() {
+        if self.probe && options {
             self.call(Request::Options, "session/options", json!({"cwd":cwd}), out);
             return;
         }
@@ -278,6 +312,11 @@ impl AcpAdapter {
         let early = self.opening_commands.take().filter(|(id, _)| id == &external_id);
         let context = self.opening_context.take().filter(|(id, _)| id == &external_id);
         self.emit(out, AgentEvent::Ready(SessionReady { external_id, settings: self.config.settings.clone(), cwd: self.spec.cwd.path.to_string(), executable: None, provider_version: self.version.clone(), capabilities: self.capabilities }));
+        for (id, notice) in std::mem::take(&mut self.opening_notices) {
+            if self.external.as_ref() == Some(&id) && !self.notices.repeated(&notice) {
+                self.emit(out, notice);
+            }
+        }
         if let Some((_, commands)) = early {
             self.set_commands(commands, out);
         }
@@ -360,6 +399,15 @@ impl AcpAdapter {
         } else {
             match request {
                 Request::Initialize => self.initialized(result, out),
+                Request::AuthStatus(options) => {
+                    let state = field(result, "state");
+                    if state == "unauthenticated" {
+                        self.disconnect(DisconnectReason::SignedOut, AUTH, out);
+                    } else {
+                        out.account_required = Some(state != "not_required");
+                        self.begin_session(false, options, out);
+                    }
+                }
                 Request::Open => self.opened(result, false, out),
                 Request::Options => self.opened(result, true, out),
                 Request::Configure(step, prompt) => self.configured(step, prompt, result, out),
@@ -396,7 +444,11 @@ impl Adapter for AcpAdapter {
     }
     fn started(&mut self, _: i64, out: &mut Outbox) {
         if !self.closed && self.serial == 0 {
-            self.call(Request::Initialize, "initialize", json!({"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}},"session":{"configOptions":{"boolean":{}}}},"clientInfo":{"name":"syntra","version":env!("CARGO_PKG_VERSION")}}), out);
+            let mut session = json!({"configOptions":{"boolean":{}}});
+            if !self.probe {
+                session["notices"] = json!({});
+            }
+            self.call(Request::Initialize, "initialize", json!({"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}},"session":session},"clientInfo":{"name":"syntra","version":env!("CARGO_PKG_VERSION")}}), out);
         }
     }
     fn written(&mut self, message: &NativeId, out: &mut Outbox) {

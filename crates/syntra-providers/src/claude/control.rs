@@ -179,7 +179,7 @@ impl ClaudeAdapter {
             .filter(|command| command["userInvocable"] != false && command["user_invocable"] != false && command["enabled"] != false && command["hidden"] != true)
             .filter_map(|command| {
                 let name = command.as_str().or_else(|| command["name"].as_str())?;
-                if matches!(name, "ship" | "schedule" | "routines" | "auto-mode-setup") && command["builtin"] == false {
+                if matches!(name, "ship" | "schedule" | "routines" | "auto-mode-setup" | "autocompact" | "compact") && command["builtin"] == false {
                     return None;
                 }
                 Some(name)
@@ -190,6 +190,7 @@ impl ClaudeAdapter {
             .collect();
         names.sort_unstable();
         names.dedup();
+        self.catalogue_revision = Some(self.catalogue_revision.map_or(0, |prior| prior.wrapping_add(u64::from(self.commands != names))));
         self.commands.clone_from(&names);
         self.emit(out, AgentEvent::CommandsListed { names });
     }
@@ -231,6 +232,24 @@ impl ClaudeAdapter {
                             self.emit(out, AgentEvent::EffectiveModel(model.to_owned()));
                         }
                         self.emit(out, AgentEvent::Context(ContextUsage { used_tokens, window_tokens: Some(window) }));
+                        if std::mem::take(&mut self.check_window) && matches!(&self.spec.open, Open::Resume(id) if self.spec.settings.resume_window.as_ref().is_some_and(|w| &w.external == id && u64::from(w.tokens) != window)) {
+                            self.emit(
+                                out,
+                                AgentEvent::Notice {
+                                    severity: Severity::Warning,
+                                    text: phrase!(
+                                        "Claude reported a different window. Check model limits, inherited settings and policies with /autocompact.",
+                                        "Claude сообщил другое окно. Проверьте лимиты модели, унаследованные настройки и политики через /autocompact."
+                                    )
+                                    .into(),
+                                    detail: None,
+                                },
+                            );
+                        }
+                        if data.get("autoCompactThreshold").is_some() || data.get("autocompactSource").is_some() {
+                            let threshold = data["autoCompactThreshold"].as_u64().filter(|n| *n <= window && data["isAutoCompactEnabled"] != false);
+                            self.emit(out, AgentEvent::AutoCompactWindow { window, threshold });
+                        }
                     }
                 }
             }

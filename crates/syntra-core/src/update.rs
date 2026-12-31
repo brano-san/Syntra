@@ -5,9 +5,22 @@ pub enum Request {
     Cancel,
     Restart,
     Settle,
+    WhenSafe,
+    CancelPlan,
+    StopAndUpdate,
+    ConfirmStop,
+    KeepRunning,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Step {
+    Download,
+    Verify,
+    Prepare,
+    Ready,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Failure {
     Network,
     Invalid,
@@ -40,6 +53,10 @@ pub enum Phase {
         total: u64,
     },
     Verifying,
+    Preparing,
+    Retry(Step, Failure),
+    RolledBack,
+    Scheduled,
     Ready,
     Deferred,
     Failed(Failure),

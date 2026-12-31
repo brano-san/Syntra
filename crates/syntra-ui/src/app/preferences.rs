@@ -2,6 +2,8 @@ use super::*;
 use super::paint::center;
 use Action as A;
 mod catalog;
+mod about;
+pub(super) use about::Destination;
 mod fonts;
 mod routes;
 use routes::Route;
@@ -291,6 +293,8 @@ pub(super) struct State {
     pub(super) menu: Option<(Select, usize)>,
     detail: Option<usize>,
     notes: usize,
+    restart_deadline: Option<Instant>,
+    restart_stops: Option<Vec<CommandEnvelope>>,
     environment: Option<Target>,
     choices: Vec<(String, Value)>,
     selected: Option<usize>,
@@ -298,12 +302,14 @@ pub(super) struct State {
     font_names: Vec<String>,
     font_index: Vec<String>,
     choice_scroll: Option<controls::ChoiceScroll>,
+    log_scroll: controls::LogScroll,
     font_search: Option<fonts::Search>,
     font_request: Option<u64>,
     pub(super) missing_fonts: [bool; 3],
     pub(super) transparent: bool,
     pub(super) contrast_mode: bool,
     pub(super) system_effects_disabled: bool,
+    about_failure: Option<Destination>,
     pub(super) renderer: &'static str,
     pub(super) blur: bool,
     pub(super) regional_blur: bool,

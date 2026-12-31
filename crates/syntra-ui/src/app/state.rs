@@ -408,6 +408,7 @@ impl App {
                 | Update::QuotaCooldown { .. }
                 | Update::QuotaChecked { .. }
                 | Update::Maintenance { .. }
+                | Update::CodexDeprecation { .. }
                 | Update::Setup { .. }
                 | Update::Host { .. }
                 | Update::SessionHits { .. }
@@ -661,6 +662,7 @@ impl App {
                         self.attention.notify();
                     }
                 }
+                self.advance_claude_queue(id);
             }
             Update::ReviewCreated { parent, connection, request, meta } => self.review_created(parent, connection, request, *meta),
             Update::CommandResult { session, connection, request, rows } => {
@@ -693,7 +695,7 @@ impl App {
                 }
             }
             Update::ProviderCommands { session, connection, revision, names } => {
-                if let Some(chat) = self.chats.get_mut(&session) {
+                if let Some(chat) = self.chats.get_mut(&session).filter(|chat| chat.commands.as_ref().is_none_or(|(active, _)| (connection, revision) >= (*active, chat.command_revision))) {
                     chat.command_revision = revision;
                     chat.commands = Some((connection, names));
                 }
@@ -723,6 +725,12 @@ impl App {
                     chat.saving_settings = chat.saving_settings.saturating_sub(1);
                     if let Some(settings) = settled.filter(|_| chat.saving_settings == 0) {
                         chat.save_failed = !success;
+                        if let Some((revision, window)) = chat.outbox.saving_window.take() {
+                            if success && window == settings.resume_window && revision == chat.editor.draft.revision {
+                                chat.editor.select_all();
+                                chat.editor.insert("", false);
+                            }
+                        }
                         if !success {
                             chat.meta.settings = settings;
                         }
@@ -936,8 +944,13 @@ impl App {
                 self.prune_discovered();
                 self.finish_discovery();
             }
+            Update::Authentication { request, result } => self.sign_in.finish(request, result),
+            Update::AccountRequired { scope, required } => self.sign_in.requirement(scope, required),
+            Update::CodexDeprecation { scope, summary, detail } => self.maintenance.deprecation(scope, summary, detail),
+            Update::AuthMethods { scope, executable, methods } => self.sign_in.methods(scope, executable, methods),
             Update::Setup { provider, .. } if !self.settings.enabled(provider) => {}
             Update::Setup { login, provider, target, setup } => {
+                self.sign_in.observe(&QuotaScope { provider, target: target.clone(), login }, &setup);
                 if login.is_none() && !matches!(setup, ProviderSetup::Checking) {
                     self.maintenance.observed(provider, &target, &setup);
                     self.installation.remove(&(provider, target.clone()));
@@ -1397,6 +1410,8 @@ fn weight(u: &Update) -> usize {
         Update::HistoryBackups(copies) => copies.iter().map(|copy| size_of_val(copy) + copy.path.capacity()).sum(),
         Update::Inventory { inventory, .. } => inventory.locations.iter().map(|(path, _)| path.capacity() + 32).chain(inventory.commands.iter().map(|(_, line)| line.capacity() + 32)).sum(),
         Update::NpmDownloaded { prefix, .. } => prefix.capacity(),
+        Update::CodexDeprecation { summary, detail, .. } => summary.capacity() + detail.as_ref().map_or(0, String::capacity),
+        Update::AuthMethods { executable, methods, .. } => executable.capacity() + methods.iter().map(|(id, name)| size_of::<(String, String)>() + id.capacity() + name.capacity()).sum::<usize>(),
         Update::HistoryReloaded { stored, streams, .. } => stored_weight(stored) + streams.iter().map(|(id, _)| id.as_str().len() + 32).sum::<usize>(),
         Update::Leaf { text, .. } | Update::Copied { text, .. } | Update::Utility { result: Ok(text), .. } => text.len(),
         Update::HistoryHits { query, hits, .. } => query.capacity() + hits.capacity() * size_of::<HistoryHit>() + hits.iter().map(|h| h.excerpt.capacity()).sum::<usize>(),
@@ -1456,7 +1471,9 @@ fn weight(u: &Update) -> usize {
         | Update::AttachmentPreview { image: Err(message), .. }
         | Update::Preview { preview: FilePreview::Failed(message), .. }
         | Update::Host { status: HostStatus::Lost { reason: message }, .. } => message.capacity(),
-        Update::Maintenance { .. }
+        Update::Authentication { .. }
+        | Update::AccountRequired { .. }
+        | Update::Maintenance { .. }
         | Update::IconSaved { .. }
         | Update::Installing { .. }
         | Update::ApprovalNotSent { .. }

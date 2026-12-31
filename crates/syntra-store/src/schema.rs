@@ -292,6 +292,7 @@ pub fn writer(path: &Path) -> Result<(Connection, u64)> {
     tx.execute("UPDATE blocks SET pending=2 WHERE pending=1", [])?;
     tx.execute("DELETE FROM session_images WHERE owner IS NULL", [])?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_millis() as i64);
+    statistics::begin_coverage(&tx, now)?;
     {
         let mut stmt = tx.prepare("SELECT session,data FROM workers WHERE running=1")?;
         let mut rows = stmt.query([])?;

@@ -16,70 +16,7 @@ pub(super) fn cyber_warning(text: &str) -> Option<&'static str> {
     Some(syntra_core::failure::CYBER_WARNING)
 }
 
-fn safe_word(word: &str) -> bool {
-    if matches!(word.trim_end_matches(['.', ',', ')']), "https://chatgpt.com/cyber" | "https://help.openai.com" | "https://help.openai.com/") {
-        return true;
-    }
-    let digits = word.bytes().filter(u8::is_ascii_digit).count();
-    word.len() <= 72 && (!word.is_ascii() || word.len() <= 32) && digits <= 6 && (digits == 0 || word.len() <= 12 || !word.bytes().any(|c| c.is_ascii_alphabetic())) && word.chars().all(|ch| ch.is_alphanumeric() || ".,?!()'’-:;".contains(ch))
-}
-
-pub(super) fn safe_message(text: &str) -> Option<String> {
-    let text = text.trim();
-    if !(6..=1024).contains(&text.len()) || crate::credential(text) || !text.contains(' ') || text.contains(|ch: char| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) {
-        return None;
-    }
-    let lower = text.to_lowercase();
-    let sensitive = [
-        "otp",
-        "passcode",
-        "verification code",
-        "security code",
-        "single use",
-        "one time",
-        "one-time",
-        "2fa",
-        "mfa",
-        "pin:",
-        "cookie",
-        "код подтвержден",
-        "код безопасност",
-        "код входа",
-        "одноразов",
-        "пароль",
-        "секрет",
-        "токен",
-        "ключ доступа",
-        "private",
-        "secret",
-        "token",
-        "bearer",
-        "key:",
-        "key ",
-        "password",
-        "basic ",
-        "eyj",
-        "sk-",
-        "ghp-",
-        "gho-",
-        "auth",
-        "api key",
-        "apikey",
-        "credential",
-        "passwd",
-        "passphrase",
-        "session id",
-        "signed",
-        "header",
-        "signature",
-        "pin code",
-        "access key",
-    ];
-    if sensitive.iter().any(|s| lower.contains(s)) || !text.split_whitespace().all(safe_word) {
-        return None;
-    }
-    Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
-}
+pub(super) use crate::diagnostic::warnings::safe_message;
 
 pub(super) fn cyber_details<'a>(messages: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
     let mut details = Vec::new();
@@ -435,7 +372,7 @@ impl CodexAdapter {
                 self.phase = Phase::Ready;
                 let version = string(&result, "userAgent").and_then(|s| s.split_ascii_whitespace().next()).and_then(|s| s.split_once('/')).map(|(_, version)| version);
                 out.version = version.filter(|s| syntra_core::maintenance::version(s).is_some()).map(str::to_owned);
-                self.supports_177 = version.and_then(|v| v.strip_prefix("0.177.")).and_then(|patch| patch.parse::<u32>().ok()).is_some_and(|patch| patch >= 4);
+                self.supports_177 = version.is_some_and(syntra_core::maintenance::codex_supports_177);
                 self.supports_steer = version.is_some_and(|v| {
                     let mut parts = v.split('.');
                     let mut number = || parts.next()?.parse::<u32>().ok();

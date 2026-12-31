@@ -370,7 +370,7 @@ fn codex_effort_menu_tracks_reported_model_and_persists_explicit_choices() {
             a.choose(id, permission);
         }
         let mut meta = a.chats[&id].meta.clone();
-        let desired = ProviderSettings { awaiting_catalog: false, model: Some("id0".into()), effort: Some("xhigh".into()), permissions: PermissionMode::ReadOnly, fast: false };
+        let desired = ProviderSettings { resume_window: None, awaiting_catalog: false, model: Some("id0".into()), effort: Some("xhigh".into()), permissions: PermissionMode::ReadOnly, fast: false };
         assert_eq!(a.chats[&id].next_settings(&[]), desired);
         meta.settings = a.take_effects().into_iter().rev().find_map(|e| if let Effect::EditSession { edit: SessionEdit::Settings(s), .. } = e { Some(s) } else { None }).unwrap();
         let restored = Chat::stored(StoredSession { meta, revision: 1, blocks: 1, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() });

@@ -94,9 +94,6 @@ fn main() -> ExitCode {
     if trace {
         diagnostics::command(diagnostics::Command::Export);
     }
-    if let Some(recorder) = recorder {
-        recorder.finish()
-    }
     if let Err(error) = update {
         eprintln!("Syntra: update failed ({error:?})");
         #[cfg(windows)]
@@ -104,6 +101,9 @@ fn main() -> ExitCode {
         if outcome.is_ok() {
             return ExitCode::FAILURE;
         }
+    }
+    if let Some(recorder) = recorder {
+        recorder.finish()
     }
     match outcome {
         Ok(()) => ExitCode::SUCCESS,

@@ -10,7 +10,11 @@ pub(super) use overlay::Motion;
 mod projects;
 
 const KINDS: [WorkerKind; 2] = [WorkerKind::Agent, WorkerKind::Task];
-type ByKind<T> = [T; KINDS.len()];
+type BySection<T> = [T; KINDS.len() * 2];
+
+fn section_index(kind: WorkerKind, active: bool) -> usize {
+    kind as usize + usize::from(active) * KINDS.len()
+}
 
 pub(super) fn trace(c: &Chat, stage: &'static str, scope: &Scope, revision: u64) {
     if let Scope::Worker(child) = scope {

@@ -3,6 +3,7 @@ use syntra_gfx::render::Instance;
 use syntra_gfx::texture::TextureId;
 
 const OPEN: f32 = 0.225;
+const EQUALIZE: f32 = 0.250;
 const CLOSE: f32 = 0.185;
 const FADE: f32 = 0.135;
 const MAX_CAPTURE: usize = 32768;
@@ -47,7 +48,8 @@ pub(super) struct SplitMotion {
     clock: Option<(Instant, bool)>,
     pub(super) manual: bool,
     pub(super) moved: bool,
-    pub(super) column: Option<f32>,
+    pub(super) resizing_column: bool,
+    equalizing: bool,
 }
 
 fn mix(a: f32, b: f32, t: f32) -> f32 {
@@ -160,6 +162,7 @@ impl SplitMotion {
     }
 
     fn redirect(&mut self, solved: &Solved, now: Instant) {
+        self.equalizing = self.panes.len() == solved.panes.len() && self.panes.iter().zip(&solved.panes).all(|(p, s)| p.id == s.0);
         let previous: Vec<_> = self.panes.iter().map(|p| (p.id, p.shown.area)).collect();
         let edges: Vec<_> = solved.dividers.iter().map(|d| Edge { axis: d.axis, depth: d.path.len() }).collect();
         let closing = solved.panes.len() < self.panes.len();
@@ -216,7 +219,14 @@ impl SplitMotion {
         let Some((since, closing)) = self.clock else { return false };
         self.moved = true;
         let elapsed = now.saturating_duration_since(since).as_secs_f32();
-        let x = elapsed / if closing { CLOSE } else { OPEN };
+        let x = elapsed
+            / if closing {
+                CLOSE
+            } else if self.equalizing {
+                EQUALIZE
+            } else {
+                OPEN
+            };
         if x >= 1. {
             self.reset(solved);
             return false;
@@ -259,13 +269,13 @@ impl SplitMotion {
 
     pub(super) fn pane(&mut self, index: usize) -> (Area, f32) {
         let p = &self.panes[index];
-        self.column = self.clock.filter(|_| p.start.area.w != p.end.w).map(|_| p.end.w);
+        self.resizing_column = self.clock.is_some() && p.start.area.w != p.end.w;
         (p.end, p.shown.alpha)
     }
 
     pub(super) fn record(&mut self, index: usize, draw: Range<usize>) {
         self.panes[index].draw = draw;
-        self.column = None;
+        self.resizing_column = false;
     }
 
     pub(super) fn exits<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, chat: Color) {

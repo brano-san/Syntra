@@ -87,7 +87,7 @@ fn subpixel_motion_is_independent_of_refresh_rate() {
         for i in 0..=hz {
             assert_eq!(t.frame(f64::from(i) / f64::from(hz)), Some(Duration::ZERO));
         }
-        assert!((t.remaining() - 4.18).abs() < 0.01, "{hz} Hz: {}", t.remaining());
+        assert!((t.remaining() - crate::app::autoscroll::speed(10., f64::from(button(&t.app, &Action::Doc(t.id)).h))).abs() < 0.01, "{hz} Hz: {}", t.remaining());
     }
 }
 
@@ -101,14 +101,14 @@ fn feedback27_cursor_only_latched_scroll_sleeps_in_dead_zone_and_at_end_and_stay
         t.up();
         assert_eq!(t.frame(0.), None);
         assert_eq!(t.cx.cursor, CursorIcon::ResizeVertical);
-        assert!(!t.gfx.dl.instances.iter().any(|i| i.rect == [t.x - 13., t.y - 13., 26., 26.] && i.color == DARK.raised.0));
+        assert!(t.gfx.dl.instances.iter().any(|i| i.rect == [t.x - 13., t.y - 13., 26., 26.] && i.color == DARK.raised.0));
         let frames = t.cx.frames;
         t.moved(350., -8.);
         assert_eq!(t.cx.frames, frames);
         t.moved(600., -500.);
         assert_eq!(t.frame(0.1), Some(Duration::ZERO));
         t.frame(0.12);
-        assert!((t.remaining() - 90.).abs() < 0.01);
+        assert!((t.remaining() - crate::app::autoscroll::speed(500., f64::from(button(&t.app, &Action::Doc(t.id)).h)) * 0.02).abs() < 0.01);
         t.moved(0., 0.);
         assert_eq!(t.frame(0.13), None);
         let distance = t.remaining();
@@ -251,4 +251,38 @@ fn escape_auto_repeat_does_not_close_the_next_popup() {
     assert!(t.app.popup.is_some());
     key(&mut t.app, &mut t.cx, Key::Escape, Mods::NONE);
     assert!(t.app.popup.is_none());
+}
+
+#[test]
+fn one_second_at_both_refresh_rates_and_delayed_frames() {
+    for hz in [60, 120] {
+        for fraction in [0.1, 0.5, 0.75, 1.] {
+            let mut t = Test::new(None);
+            append(&mut t.app, t.id, 1800);
+            t.frame(0.);
+            let height = button(&t.app, &Action::Doc(t.id)).h;
+            t.y += height * 0.47;
+            t.down();
+            t.up();
+            let x = ((fraction * height - 8.) / (0.75 * height - 8.)).clamp(0., 1.);
+            let expected = f64::from(height * (0.25 * x + 11.75 * x * x));
+            t.moved(0., -fraction * height);
+            for tick in 0..=hz {
+                t.frame(1. + f64::from(tick) / f64::from(hz));
+            }
+            let up = t.remaining();
+            t.moved(0., fraction * height);
+            for tick in 0..=hz {
+                t.frame(3. + f64::from(tick) / f64::from(hz));
+            }
+            let down = up - t.remaining();
+            eprintln!("{hz} Hz, H={height}, fraction={fraction}, up={up}, down={down}, target={expected}");
+            assert!((up - expected).abs() < 0.1);
+            assert!((down - expected).abs() < 0.1);
+            t.moved(0., -height);
+            t.frame(5.);
+            t.frame(6.);
+            assert!((t.remaining() - f64::from(height) * 0.6).abs() < 0.1);
+        }
+    }
 }

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 mod draw;
 mod chart;
+mod trends;
 mod labels;
 mod tables;
 mod menus;
@@ -22,6 +23,7 @@ pub(super) enum Menu {
     Custom,
     Filters,
     Values(Dim),
+    Trends,
     Metric,
     Group,
     Interval,
@@ -45,6 +47,12 @@ pub(super) enum Op {
     Shift(i32),
     Filter(Dim, String),
     Reset,
+    TrendList(Menu),
+    ResetTrends,
+    Coverage,
+    TokenInfo(usize),
+    CacheRate(bool),
+    CacheSeries(usize),
     Group(Dim),
     Metric(Metric),
     Interval(Interval),
@@ -104,6 +112,9 @@ pub(super) struct Dashboard {
     level: Option<usize>,
     cursor: [usize; 2],
     key_tip: Option<(f32, f32)>,
+    trend_list: Option<Menu>,
+    cache_rate: bool,
+    muted: [bool; 3],
     metric: Metric,
     chart_type: usize,
     hidden: BTreeSet<String>,
@@ -139,7 +150,7 @@ impl Dashboard {
         self.export = false;
         if let Some(r) = report {
             self.refresh = Some(Instant::now() + if r.indexing { Duration::from_secs(1) } else { Duration::from_millis(r.midnight_ms.max(1000)) });
-            self.tracked &= chart::viewport(&r, true).len() < r.chart.len();
+            self.tracked &= chart::narrower(&r);
             self.calendar = calendar::Cache::default();
             self.report = Some(r);
             self.fade = Some(Instant::now());
@@ -199,14 +210,20 @@ impl App {
         if d.busy && matches!(op, Op::Clear | Op::Save(..)) {
             return;
         }
-        if !matches!(op, Op::Filter(..) | Op::Column(..) | Op::Toggle | Op::Skyline(_)) {
+        let setting = matches!(op, Op::TrendList(_) | Op::ResetTrends | Op::Straight(_) | Op::Group(_) | Op::Metric(_) | Op::Interval(_) | Op::Chart(_));
+        if setting {
+            if !matches!(op, Op::TrendList(_)) {
+                d.trend_list = None;
+            }
+            self.focused = Some(Action::Stats(Op::Menu(Menu::Trends)));
+        } else if !matches!(op, Op::Filter(..) | Op::Column(..) | Op::Toggle | Op::Skyline(_)) {
             self.focused = None;
         }
         if matches!(op, Op::Date(_) | Op::Shift(_) | Op::Day(_) | Op::Reset | Op::Clear) {
             d.tracked = false;
             d.cursor = [0; 2];
         }
-        let preserve = matches!(op, Op::Reload | Op::Variants | Op::Toggle | Op::Year(..) | Op::Interval(..) | Op::Group(..));
+        let preserve = setting || matches!(op, Op::Reload | Op::Variants | Op::Toggle | Op::Year(..));
         d.tooltip = None;
         match op {
             Op::Close => {
@@ -220,6 +237,9 @@ impl App {
             Op::Toggle => {
                 d.open = true;
                 d.tracked = false;
+                d.metric = self.settings.statistics_metric;
+                d.query.group = self.settings.statistics_group;
+                d.query.interval = self.settings.statistics_interval;
                 d.chart_type = chart::preference(self.settings.statistics_chart, d.metric);
                 d.saved = Some((self.focus, self.focused.take()));
                 self.focus = Region::Document;
@@ -227,18 +247,60 @@ impl App {
                 self.drawer = false;
             }
             Op::Menu(m) => {
+                if m == Menu::Trends {
+                    d.trend_list = None;
+                    self.focused = Some(Action::Stats(Op::Menu(Menu::Trends)));
+                }
                 self.show(Panel::Stats(m), anchor);
+                return;
+            }
+            Op::TrendList(m) => {
+                d.trend_list = (d.trend_list.as_ref() != Some(&m)).then_some(m);
+                return;
+            }
+            Op::ResetTrends => {
+                d.metric = Metric::Tokens;
+                d.chart_type = 1;
+                d.query.group = Dim::Provider;
+                d.query.interval = Interval::Auto;
+                d.hidden.clear();
+                self.settings.statistics_metric = d.metric;
+                self.settings.statistics_chart = None;
+                self.settings.statistics_straight = false;
+                self.settings.statistics_group = d.query.group;
+                self.settings.statistics_interval = d.query.interval;
+            }
+            Op::TokenInfo(_) | Op::Coverage => {
+                self.focused = Some(Action::Stats(op));
+                return;
+            }
+            Op::CacheRate(rate) => {
+                d.cache_rate = rate;
+                self.focused = Some(Action::Stats(op));
+                return;
+            }
+            Op::CacheSeries(i) => {
+                if let Some(hidden) = d.muted.get_mut(i) {
+                    *hidden ^= true;
+                }
+                if d.muted.iter().all(|v| *v) {
+                    d.muted = [false; 3];
+                }
+                self.focused = Some(Action::Stats(op));
                 return;
             }
             Op::Search(s) => d.query.search = s,
             Op::Straight(v) => {
+                if d.chart_type >= 3 {
+                    return;
+                }
                 self.settings.statistics_straight = v;
                 self.save_settings();
                 return;
             }
             Op::Year(n) => d.query.calendar_shift = (d.query.calendar_shift + n).clamp(-999, 0),
             Op::Tracked(tracked) => {
-                d.tracked = tracked;
+                d.tracked = tracked && !d.loading && d.report.as_ref().is_some_and(|r| chart::narrower(r));
                 d.cursor[0] = 0;
                 return;
             }
@@ -302,14 +364,20 @@ impl App {
             }
             Op::Group(dim) => {
                 d.query.group = dim;
+                self.settings.statistics_group = dim;
                 d.hidden.clear();
             }
             Op::Metric(metric) => {
                 d.metric = metric;
+                self.settings.statistics_metric = metric;
                 d.chart_type = chart::preference(self.settings.statistics_chart, d.metric);
+                self.save_settings();
                 return;
             }
-            Op::Interval(i) => d.query.interval = i,
+            Op::Interval(i) => {
+                d.query.interval = i;
+                self.settings.statistics_interval = i;
+            }
             Op::Chart(i) => {
                 if i >= 5 || !d.metric.additive() && matches!(i, 2 | 4) {
                     return;
@@ -395,6 +463,9 @@ impl App {
             d.query.history_chat = None;
             d.reveal_page = false;
             d.scroll = 0.;
+        }
+        if setting {
+            self.save_settings();
         }
         self.stats_request(Task::Load);
     }

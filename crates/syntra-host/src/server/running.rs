@@ -2,6 +2,8 @@ use super::*;
 use crate::process::{Exit, Tree};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(test)]
+mod tests;
 
 struct Window {
     remaining: AtomicU32,
@@ -162,6 +164,25 @@ fn read_pipe(mut stream: impl Read, process: ProcessId, pipe: Pipe, window: &Win
     }
 }
 
+fn provider_default(bytes: &[u8]) -> bool {
+    bytes.split(|byte| *byte == b'\n').any(|line| {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else { return false };
+        let response = &value["response"];
+        value["type"] == "control_response" && response["request_id"] == "window" && response["subtype"] == "success" && response["response"]["autocompactSource"] == "model-default"
+    })
+}
+
+fn guard_claude_window(executable: &str, launch: &mut Launch) {
+    let Some(i) = launch.args.windows(4).position(|args| args[0] == "--autocompact" && args[2] == "--resume") else { return };
+    let mut probe = launch.clone();
+    probe.args.splice(i..i + 4, ["--no-session-persistence".into()]);
+    let input = b"{\"type\":\"control_request\",\"request_id\":\"window\",\"request\":{\"subtype\":\"get_context_usage\"}}\n".to_vec();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    if !matches!(crate::process::capture_with_input(executable, &probe, 1 << 20, Duration::from_secs(5), &cancel, Some(input)), Ok((bytes, false)) if provider_default(&bytes)) {
+        launch.args.drain(i..i + 2);
+    }
+}
+
 fn supervise(process: ProcessId, (mut launch, refresh_path): (Launch, bool), out: &Outbox, shared: Arc<Shared>, wake: Receiver<()>, kill: Receiver<()>, settled: &mut bool) -> Result<(), HostError> {
     let own_path = resolve::own_path(&launch.env);
     let executable = resolve::prepare_default(&mut launch, refresh_path).map_err(|mut error| {
@@ -178,11 +199,15 @@ fn supervise(process: ProcessId, (mut launch, refresh_path): (Launch, bool), out
         }
         error
     })?;
+    resolve::prepare_profile(&launch)?;
     if matches!(&launch.program, Program::Named(name) if name == "claude") && launch.args.iter().any(|arg| arg == "--allow-dangerously-skip-permissions") {
         let restricted = std::env::var_os("CLAUDE_CODE_RESTRICTED").is_some();
         if restricted || cfg!(unix) && (std::env::var_os("SUDO_UID").is_some() || resolve::facts().uid == Some(0)) {
             launch.args.retain(|arg| arg != "--allow-dangerously-skip-permissions");
         }
+    }
+    if matches!(&launch.program, Program::Named(name) if name == "claude") {
+        guard_claude_window(&executable, &mut launch);
     }
     if shared.state().stop.is_some() {
         return Err(HostError::cancelled());
@@ -263,6 +288,3 @@ fn supervise(process: ProcessId, (mut launch, refresh_path): (Launch, bool), out
     *settled = out.notify(FromHost::Exited { process, code: exit.code, signal: exit.signal, truncated, cleanup: exit.cleanup }).is_ok();
     Ok(())
 }
-
-#[cfg(all(test, windows))]
-mod tests;

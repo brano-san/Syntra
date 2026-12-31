@@ -63,6 +63,9 @@ pub enum AccountCheck {
 
 #[derive(Default)]
 pub struct Outbox {
+    pub codex_deprecations: Vec<(String, Option<String>)>,
+    pub account_required: Option<bool>,
+    pub auth_methods: Option<Vec<(String, String)>>,
     pub retrying: bool,
     pub version: Option<String>,
     pub title: Option<(SessionId, String)>,

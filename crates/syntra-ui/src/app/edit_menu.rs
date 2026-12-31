@@ -17,6 +17,7 @@ impl App {
                     Field::Composer(id) => self.chats.get(&id).is_some_and(|c| c.editor.can_edit(key)),
                     Field::Question(id, block, i) => self.chats.get(&id).and_then(|c| c.questions.input(block, i)).is_some_and(|e| e.can_edit(key)),
                     Field::Queue(id, generation) => self.chats.get(&id).is_some_and(|c| c.outbox.can_edit(generation, key)),
+                    Field::AutoCompact(id, generation) => self.chats.get(&id).and_then(|c| c.claude_field(generation)).is_some_and(|e| e.can_edit(key)),
                     Field::Side(id) => self.sides.get(&id).is_some_and(|s| s.visible && s.editor.can_edit(key)),
                     Field::Dialog(id) if self.importing.owns(id) => self.importing.input(id).can_edit(key),
                     Field::Dialog(id) => self.popup.as_ref().is_some_and(|p| p.field == id && p.editor.can_edit(key)),

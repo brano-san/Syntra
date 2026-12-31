@@ -265,7 +265,7 @@ impl App {
         let fields = [
             (metric(Metric::Cached, ru), Metric::Cached, r.total.value(Metric::Cached)),
             (metric(Metric::Written, ru), Metric::Written, r.total.value(Metric::Written)),
-            (ui.say("Cache misses", "Мимо кеша"), Metric::Input, r.total.cache_base.zip(r.total.cached).map(|(a, b)| a.saturating_sub(b) as f64)),
+            (ui.say("Cache misses", "Мимо кеша"), Metric::Input, chart::volumes(&r.total)[1].map(|n| n as f64)),
             (metric(Metric::Output, ru), Metric::Output, r.total.value(Metric::Output)),
             (metric(Metric::Reasoning, ru), Metric::Reasoning, r.total.value(Metric::Reasoning)),
         ];
@@ -276,12 +276,24 @@ impl App {
             let top = y + (i / cols) as f32 * 53. * k;
             ui.label(Rect::new(left, top, slot, 20. * k), label, Style::Control, p.secondary);
             Self::stats_type(ui, Rect::new(left, top + 20. * k, slot, 26. * k), &display(m, v, ru, false), true);
+            let definition = [
+                ui.say("Input tokens read from cache.", "Входные токены, прочитанные из кеша."),
+                ui.say("Tokens written to cache. May overlap input.", "Записанные в кеш токены. Могут входить во входные."),
+                ui.say("Known cache inputs minus cached reads.", "Вход с данными о кеше за вычетом чтений."),
+                ui.say("Generated tokens. May include reasoning.", "Созданные токены. Могут включать рассуждения."),
+                ui.say("Reasoning tokens reported by the provider.", "Токены рассуждений по данным провайдера."),
+            ][i];
+            self.token_info(ui, Rect::new(left, top, slot, 46. * k), i, label, format!("{label}   {}\n{definition}", display(m, v, ru, true)));
         }
         y += 53. * k * fields.len().div_ceil(cols) as f32;
-        let hint = ui.say("Hit rate uses only inputs with known cache reads.", "Доля попаданий учитывает только вход с известным кешем.");
-        ui.label(Rect::new(x, y, w, 22. * k), hint, Style::Control, p.secondary);
-        y = self.stats_cache(ui, r, area, y + 28. * k);
-        self.stats_heading(ui, Rect::new(x, y, w, 28. * k), ui.say("Activity and time per turn", "Активность и время ходов"));
+        self.stats_cache(ui, r, area, y + 8. * k)
+    }
+
+    pub(super) fn stats_activity<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: &Report, area: Rect, mut y: f32) -> f32 {
+        let (k, p, ru) = (ui.scale, ui.palette, ui.russian);
+        let (x, w) = (area.x, area.w);
+        let two = self.stats.area.w >= 800. * k;
+        self.stats_heading(ui, Rect::new(x, y, w, 28. * k), ui.say("Activity per turn", "Активность за ход"));
         y += 30. * k;
         let cols = if two { 4 } else { 2 };
         let slot = w / cols as f32;

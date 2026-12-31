@@ -107,42 +107,32 @@ impl App {
         let sending = c.pending.is_some() || c.outbox.adding.is_some() || c.outbox.taking.is_some();
         let filled = !sending && c.attaching == 0 && (!c.editor.draft.text.trim().is_empty() || !c.editor.draft.attachments.is_empty());
         let steer = live.is_some() && c.can_steer() && filled;
-        let padding = if spacious { 60. } else { 22. } * k;
+        let padding = 22. * k;
         let attachments = c.meta.provider.supports_file_references();
         let show_queue = live.is_some() && filled && w >= if steer { 212. } else { 162. } * k;
-        let side = 14. * k;
+        let side = 12. * k;
         let edit_width = (w - side * 2.).max(1.);
-        let first = if attachments { 28. * k } else { 0. };
-        let last = (30. + if steer { 36. } else { 0. } + if show_queue { 36. } else { 0. }) * k;
+        let first = if attachments { 30. * k } else { 0. };
+        let last = (32. + if steer { 36. } else { 0. } + if show_queue { 36. } else { 0. }) * k;
         let inline = (edit_width - first - last).max(1.);
         let minimum = if spacious { 80. * k } else { (line + padding).max(46. * k) };
         let max_height = (r.h * 0.40).min(248. * k).min(r.h - footer - chip - 68. * k).max(minimum);
-        let limit = max_height - padding;
+        let toolbar_padding = 58. * k;
+        let limit = (max_height - toolbar_padding).max(line);
         let (content, mut measured) = if expansion >= 1. { (line, None) } else { c.editor.measure(ui, edit_width, limit, &mut self.surface.composer_layout) };
         let composing = !c.editor.preedit.text.is_empty();
-        let occupied = measured.as_ref().and_then(|layout| layout.lines().last()).map_or(composing, |last| last.width > inline);
-        let multiline = content > line;
-        let extra = if spacious {
-            0.
-        } else if occupied {
-            32. * k
-        } else if multiline {
-            (28. * k - line).max(0.)
-        } else {
-            0.
-        };
-        let toggle = expanded || expansion > 0. || measured.is_none() && content >= limit && (!c.editor.draft.text.is_empty() || composing) || content + extra > limit || measured.as_ref().is_some_and(|layout| layout.height() > limit);
-        let minimum = if toggle { minimum.max(76. * k).max(54. * k + line) } else { minimum };
-        let separate = toggle || spacious || occupied;
-        let padding = if toggle { 54. * k } else { padding + extra };
+        let occupied = measured.as_ref().is_some_and(|layout| layout.lines().len() > 1 || layout.lines().first().is_some_and(|row| row.width > inline));
+        let toggle = expanded || expansion > 0. || measured.is_none() && content >= limit && (!c.editor.draft.text.is_empty() || composing) || measured.as_ref().is_some_and(|layout| layout.height() > limit);
+        let separate = toggle || spacious || occupied || c.editor.draft.text.contains('\n');
+        let minimum = if separate { minimum.max(toolbar_padding + line) } else { minimum };
+        let padding = if separate { toolbar_padding } else { padding };
         let collapsed = (content + padding).min(max_height).max(minimum) + chip;
         let full = (r.h - footer - 14. * k - c.outbox.composer_clearance(k) - c.questions.clearance(k)).max((80. * k).max(minimum) + chip);
         let height = blend(collapsed, full);
         if toggle {
             measured = None;
         }
-        let single = !separate && !multiline;
-        let tail = if !separate && multiline { first } else { 0. };
+        let single = !separate;
         let greeting = if shared.is_some() && !suggesting {
             (r.h - collapsed - footer).clamp(0., 66. * k)
         } else if spacious && r.h - collapsed - footer > 68. * k {
@@ -156,7 +146,7 @@ impl App {
         let input = Rect::new(x, top, w, height);
         self.surface.worker_space.insert(id, Rect::new(r.x, r.y, r.w, (top - r.y).max(0.)));
         if let Some(review) = shared.filter(|_| !suggesting && greeting >= 22. * k) {
-            shared_folder::draw(ui, &mut self.surface, review, Rect::new(x, top - greeting, w, greeting));
+            shared_folder::draw(ui, &mut self.surface, self.popup.as_ref(), review, Rect::new(x, top - greeting, w, greeting));
         } else if greeting >= 44. * k && !suggesting {
             let rect = Rect::new(x, (top - greeting).max(r.y), w, 44. * k);
             let scale = ui.text_scale;
@@ -202,7 +192,7 @@ impl App {
             let mut strip = attachments::Renderer { surface: &mut self.surface, thumbnails: &mut self.thumbnails, info: &self.image_info, effects: &mut self.effects };
             strip.draw(ui, &mut c.strip, &c.editor.draft, id, input, chip);
         }
-        let bottom = input.bottom() - 38. * k;
+        let bottom = input.bottom() - if separate { 39. } else { 38. } * k;
         if attachments {
             let attach = Rect::new(x + 7. * k, bottom, 30. * k, 30. * k);
             if ui.hovered(attach) && folder.is_none() {
@@ -214,13 +204,7 @@ impl App {
         }
         let corner = Rect::new(input.right() - 34. * k, top + chip + 7. * k, 27. * k, 27. * k);
         c.editor.corner = toggle.then_some(corner.inset(-5. * k, -2. * k));
-        let inset = if separate {
-            12. * k
-        } else if multiline {
-            11. * k
-        } else {
-            (collapsed - chip - content) * 0.5
-        };
+        let inset = if separate { 10. * k } else { (collapsed - chip - content) * 0.5 };
         let edit = Rect::new(x + side + if single { first } else { 0. }, top + inset + chip, if single { inline } else { edit_width }, height - padding - chip);
         let lifting = ui.animate && c.streams.get(&Scope::Foreground).is_some_and(|s| s.view.flights.iter().any(|f| f.progress(ui.now, true) < 0.6));
         let hint = if lifting {
@@ -237,7 +221,7 @@ impl App {
         } else {
             l.t(L::Prompt)
         };
-        if let Some(caret) = c.editor.draw_measured(ui, edit, focus, hint, measured.as_ref(), tail) {
+        if let Some(caret) = c.editor.draw_measured(ui, edit, focus, hint, measured.as_ref()) {
             *ime = Some(caret)
         }
         self.surface.composer_paints.push((id, c.editor.draft.revision, c.editor.glyphs.clone()));
@@ -595,22 +579,14 @@ impl App {
         let can_jump = y - r.y >= if approval { 118. } else { 88. } * k;
         let approval_space = if approval && (c.scope != Scope::Foreground || !s.view.following()) { 30. * k } else { 0. };
         let viewport = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 18. * k - approval_space).max(0.));
-        let (doc, shift) = if let Some(width) = self.splits.column {
-            let current = ui.reading_column(viewport);
-            let target = ui.reading_column(Rect { w: width, ..viewport });
-            let reflow = s.bounds.w <= 0. || (current.w - target.w).abs() <= 24. * k;
-            let doc = Rect { x: if s.bounds.w > 0. { s.bounds.x } else { viewport.x }, w: if reflow { width } else { s.bounds.w }, ..viewport };
-            (doc, current.x - ui.reading_column(doc).x)
-        } else {
-            self.transitions.document(s.bounds, viewport)
-        };
-        let moving = self.autoscroll.as_mut().is_some_and(|scroll| scroll.advance(ui.now, id, viewport, s));
+        let (doc, shift) = if self.splits.resizing_column { (viewport, 0.) } else { self.transitions.document(s.bounds, viewport) };
+        let moving = self.autoscroll.as_mut().is_some_and(|scroll| scroll.advance(ui.now, id, viewport, k, s));
         s.shift = shift;
         let tab_focus = match self.focused {
             Some(Action::DocumentItem(owner, key)) if owner == id && self.popup.is_none() => Some(key),
             _ => None,
         };
-        let changed = s.view.set_provider(c.meta.provider) | s.view.set_tab_focus(tab_focus);
+        let changed = s.view.set_pane_height(r.h + 34. * k) | s.view.set_provider(c.meta.provider) | s.view.set_tab_focus(tab_focus);
         let reuse = !changed && !self.refresh_docs && s.bounds == doc && !s.draw.is_empty() && s.view.hidden == self.navigation.hidden;
         s.view.hidden = self.navigation.hidden;
         s.bounds = doc;
@@ -699,6 +675,15 @@ impl App {
                 if let Some(pane) = self.surface.pane_clip {
                     node.bounds = overlap(node.bounds, pane);
                 }
+                if node.role == Role::Button && node.focusable && !c.status.approvals.is_empty() && s.view.approval_mode_button(node.id) {
+                    let open = self.popup.as_ref().is_some_and(|p| p.kind == Panel::Select(id, Selector::Permission) && p.anchor == node.bounds);
+                    node.expanded = Some(open);
+                    let bounds = node.bounds;
+                    if bounds.w >= 18. * k && bounds.h >= 10. * k {
+                        let arrow = disclosure::Arrow { center: (bounds.right() - 12. * k, bounds.y + bounds.h * 0.5), size: 7., stroke: 1.25, color: p.secondary };
+                        self.surface.disclosures.menu(ui, &Action::DocumentItem(id, node.id), open, arrow);
+                    }
+                }
                 for text in std::iter::once(&mut node.name).chain(node.value.iter_mut()).chain(node.help.iter_mut()) {
                     if let std::borrow::Cow::Owned(chosen) = l.pick(text) {
                         *text = chosen
@@ -724,30 +709,7 @@ impl App {
             let button = Rect::new(x, row.y, if short { w * 0.56 } else { 150. * k }, row.h);
             self.surface.button(ui, button, Action::Reveal(id, Some(a.block)), l.t(L::Attention), l.t(L::Attention));
             let rest = Rect::new(button.right(), row.y, w - button.w, row.h);
-            let choices = &a.request.options;
-            let summary = match &a.request.subject {
-                ApprovalSubject::Command { command, kind: CommandRequest::Run, extra, cwd: None } if extra.is_empty() && !command.contains(['\n', '\r']) => Some(crate::transcript::visible_controls(l.pick(command).into_owned())),
-                _ => None,
-            };
-            let option_width = choices.iter().map(|o| ui.measure(&l.approval_button(o), Style::Control) + 24. * k).sum::<f32>();
-            if let Some(command) = summary.filter(|command| {
-                a.worker.is_none()
-                    && a.request.reason.is_none()
-                    && !choices.is_empty()
-                    && choices.iter().all(|o| o.detail.is_none() && matches!(o.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAndStop))
-                    && ui.measure(command, Style::Code) + option_width + 16. * k < rest.w
-            }) {
-                ui.label(Rect::new(rest.x, rest.y, rest.w - option_width, rest.h), &command, Style::Code, p.text);
-                let mut left = rest.right() - option_width;
-                for o in choices {
-                    let label = l.approval_button(o);
-                    let width = ui.measure(&label, Style::Control) + 24. * k;
-                    self.surface.button(ui, Rect::new(left, row.y, width, row.h), Action::Answer(id, a.request.id, o.id.clone()), &format!("{label} · {command}"), &label);
-                    left += width
-                }
-            } else {
-                self.surface.button(ui, rest, Action::Open(Panel::Approval(id, a.request.id)), l.t(L::Review), l.t(L::Review));
-            }
+            self.surface.button(ui, rest, Action::Open(Panel::Approval(id, a.request.id)), l.t(L::Review), l.t(L::Review));
             y -= 30. * k;
         }
         s.latest.shown = can_jump && !s.view.following() && s.view.remaining() > threshold;

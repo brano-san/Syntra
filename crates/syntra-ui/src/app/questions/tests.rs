@@ -155,3 +155,24 @@ fn simultaneous_forms_with_one_tool_call_keep_their_own_answers() {
     panel.receive(&asked(1));
     assert_eq!(panel.cards.iter().map(|c| c.request).collect::<Vec<_>>(), [Some(ids[1])]);
 }
+
+#[test]
+fn deliberate_other_focus_deselects_preset_and_retains_the_draft() {
+    let mut panel = Panel::default();
+    panel.receive(&ask(1, None, "channel"));
+    let block = BlockId(1);
+    let field = &mut panel.cards[0].fields[0];
+    assert!(!field.other);
+    field.choice = Some(0);
+    panel.focus_editor(block, 0);
+    assert!(panel.cards[0].answers(true).is_none());
+    panel.editor(block, 0).unwrap().insert("   ", false);
+    assert!(panel.cards[0].answers(true).is_none());
+    panel.editor(block, 0).unwrap().insert("Preview", false);
+    let field = &mut panel.cards[0].fields[0];
+    field.choice = Some(0);
+    field.other = false;
+    assert_eq!(panel.cards[0].answers(true).unwrap().0["a"], ["Stable"]);
+    panel.focus_editor(block, 0);
+    assert_eq!(panel.cards[0].answers(true).unwrap().0["a"], ["   Preview"]);
+}

@@ -73,7 +73,15 @@ impl Tree {
         let job = job()?;
         let mut cmd = command(exe, launch, isolated);
         piped(&mut cmd, quiet);
-        let mut child = cmd.creation_flags((CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP).0).spawn()?;
+        Self::spawn(cmd, job, (CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP).0)
+    }
+
+    pub(crate) fn interactive(cmd: Command) -> io::Result<Self> {
+        Self::spawn(cmd, job()?, (CREATE_SUSPENDED | CREATE_NEW_CONSOLE).0)
+    }
+
+    fn spawn(mut cmd: Command, job: OwnedHandle, flags: u32) -> io::Result<Self> {
+        let mut child = cmd.creation_flags(flags).spawn()?;
         if let Err(e) = resume(&child, &job) {
             let _ = child.kill();
             let _ = child.wait();

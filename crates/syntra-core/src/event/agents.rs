@@ -90,7 +90,8 @@ impl AcpAgent {
             Self::OpenCode | Self::Devin | Self::Mimo => format!("{} auth login", self.program()),
             Self::MiniMax => "mcode login".into(),
             Self::Vibe => "vibe".into(),
-            Self::Grok | Self::DeepSeek => format!("{} --help", self.program()),
+            Self::Grok | Self::Antigravity => format!("{} login", self.program()),
+            Self::DeepSeek => format!("{} --help", self.program()),
             _ => self.program().into(),
         }
     }

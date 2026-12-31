@@ -256,7 +256,8 @@ pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, ou
             Body::Notice { text, detail, .. } | Body::Cybersecurity { text, detail, .. } => {
                 let text = pick(text, ru);
                 plain(out, &text);
-                if let Some(detail) = detail {
+                let collapsed = matches!(block.body, Body::Notice { severity: syntra_core::event::Severity::Warning, .. }) && activity.is_some_and(|view| !view.expanded.contains(&Expanded::new(block.id, None)));
+                if let Some(detail) = detail.as_ref().filter(|_| !collapsed) {
                     write(out, cut(&pick(detail, ru), text.len() as u64 + 1, &text_range), "\n")
                 }
             }

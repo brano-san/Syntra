@@ -55,6 +55,10 @@ fn progress_and_dates_render_in_both_languages_and_at_multiple_scales() {
         a.set_zone(crate::zone::Zone::fixed(3 * 60 * 60 * 1000));
         let mut gfx = Gfx::new(TestText, 1024);
         a.frame(&mut gfx, FrameInfo { scale: k, ..info(w * k, 850. * k) });
+        let popup = a.popup.as_mut().unwrap();
+        popup.selected = popup.entries.iter().position(|row| row.action == Action::Setting(Setting::Update(UpdateRequest::Cancel))).unwrap();
+        popup.reveal = true;
+        a.frame(&mut gfx, FrameInfo { scale: k, ..info(w * k, 850. * k) });
         let progress = a.surface.tree.nodes.iter().find(|n| n.role == Role::ProgressBar).unwrap();
         assert_eq!(progress.value.as_deref(), Some(if ru { "37% · 3,0 / 8,0 МБ" } else { "37% · 3.0 / 8.0 MB" }));
         assert!(progress.bounds.right() <= w * k);
@@ -314,5 +318,119 @@ fn obstacle_paths_are_drawn_completely_in_a_narrow_window() {
             };
             assert_eq!(glyphs("abc"), glyphs("") + 3);
         }
+    }
+}
+
+#[test]
+fn pipeline_watcher_defers_until_finished_and_countdown_can_be_cancelled() {
+    let mut a = scene(0);
+    let id = a.current().unwrap();
+    let mut watcher = worker("run-123", "Pipeline #123", WorkerKind::Task, None);
+    watcher.can_stop = false;
+    a.chats.get_mut(&id).unwrap().workers = Workers::restore(vec![watcher.clone()]);
+    about(&mut a, Phase::Ready);
+    frame(&mut a, 1280.);
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.name.contains("Pipeline #123") && i.name.contains("run-123")));
+    a.take_effects();
+    assert!(request(&mut a, UpdateRequest::StopAndUpdate).is_empty());
+    assert!(matches!(request(&mut a, UpdateRequest::WhenSafe).as_slice(), [Effect::Update(UpdateRequest::WhenSafe)]));
+    a.updates.phase = Phase::Scheduled;
+    let now = Instant::now();
+    assert!(a.update_countdown(now, true).is_none());
+    watcher.status = WorkerStatus::Completed;
+    a.chats.get_mut(&id).unwrap().workers = Workers::restore(vec![watcher]);
+    assert!(a.update_countdown(now, false).is_none());
+    assert!(a.update_countdown(now, true).is_some());
+    assert!(a.cancel_update_timer());
+    assert!(matches!(a.take_effects().as_slice(), [Effect::Update(UpdateRequest::CancelPlan)]));
+    assert!(a.update_countdown(now + Duration::from_secs(10), true).is_none());
+    assert!(a.take_effects().is_empty());
+    a.updates.phase = Phase::Scheduled;
+    assert!(a.update_countdown(now, true).is_some());
+    assert!(a.update_countdown(now + Duration::from_secs(10), true).is_none());
+    assert!(matches!(a.take_effects().as_slice(), [.., Effect::SaveLayout(_), Effect::SaveSettings(_), Effect::Update(UpdateRequest::Restart)]));
+}
+
+#[test]
+fn update_stop_confirmation_is_bound_to_the_exact_worker_run_and_connection() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let chat = a.chats.get_mut(&id).unwrap();
+    let connection = chat.status.connection.unwrap();
+    let mut watcher = worker("pipeline", "Pipeline", WorkerKind::Task, None);
+    chat.workers = Workers::restore(vec![watcher.clone()]);
+    chat.status.turn = None;
+    about(&mut a, Phase::Ready);
+    a.take_effects();
+    assert!(request(&mut a, UpdateRequest::StopAndUpdate).is_empty());
+    watcher.run += 1;
+    a.chats.get_mut(&id).unwrap().workers = Workers::restore(vec![watcher.clone()]);
+    assert!(request(&mut a, UpdateRequest::ConfirmStop).is_empty());
+    assert!(request(&mut a, UpdateRequest::KeepRunning).is_empty());
+    assert!(request(&mut a, UpdateRequest::StopAndUpdate).is_empty());
+    let effects = request(&mut a, UpdateRequest::ConfirmStop);
+    assert!(
+        matches!(effects.as_slice(), [Effect::Agent(CommandEnvelope { session, connection: c, command: AgentCommand::StopWorkers { confirmed, .. } }), Effect::Update(UpdateRequest::WhenSafe)] if *session == id && *c == connection && confirmed[0].run == watcher.run)
+    );
+}
+
+#[test]
+fn retry_preserves_verified_offer_and_skips_another_check() {
+    for step in [syntra_core::update::Step::Verify, syntra_core::update::Step::Prepare] {
+        let mut a = scene(0);
+        about(&mut a, Phase::Retry(step, Failure::Io));
+        a.take_effects();
+        assert!(request(&mut a, UpdateRequest::Check).is_empty());
+        assert!(matches!(request(&mut a, UpdateRequest::Download).as_slice(), [Effect::Update(UpdateRequest::Download)]));
+    }
+}
+
+#[test]
+fn about_links_stay_in_settings_and_failed_launch_offers_exact_copy() {
+    use preferences::Destination;
+    for width in [820., 1440.] {
+        let mut a = scene(0);
+        about(&mut a, Phase::Idle);
+        let mut cx = Window::default();
+        frame(&mut a, width);
+        let rows = &a.popup.as_ref().unwrap().entries;
+        assert_eq!(rows.iter().filter(|r| matches!(r.action, Action::Setting(Setting::Update(UpdateRequest::Check)))).count(), 1);
+        assert!(rows.iter().all(|r| !matches!(r.name.as_str(), "Application details" | "Session privacy" | "Graphics")));
+        let issue = Action::About(Destination::Issue, false);
+        a.run(issue.clone(), button(&a, &issue), &mut cx);
+        frame(&mut a, width);
+        let copy = Action::About(Destination::Issue, true);
+        a.run(copy.clone(), button(&a, &copy), &mut cx);
+        assert!(cx.copied.starts_with("https://github.com/brano-san/syntra/issues/new?body=Syntra"));
+        assert!(!cx.copied.contains("Orchard"));
+        assert!(a.popup.is_some());
+    }
+}
+
+#[test]
+fn hiding_without_paint_restarts_the_full_countdown_on_explicit_return() {
+    for visibility in [Some(Event::Focus(false)), Some(Event::Visible(false)), None] {
+        let mut a = scene(0);
+        about(&mut a, Phase::Scheduled);
+        let mut cx = Window::default();
+        let now = Instant::now();
+        a.take_effects();
+        assert!(a.update_countdown(now, true).is_some());
+        assert!(a.toast.is_some());
+        if let Some(event) = visibility {
+            a.event(event, &mut cx);
+        } else {
+            a.detach_window(&cx);
+        }
+        assert!(a.toast.is_none());
+        assert_eq!(a.updates.phase, Phase::Scheduled);
+        let returned = now + Duration::from_secs(60);
+        a.event(Event::Visible(true), &mut cx);
+        a.event(Event::Focus(true), &mut cx);
+        assert!(a.update_countdown(returned, true).is_some());
+        assert!(a.update_countdown(returned + Duration::from_secs(9), true).is_some());
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Update(_))));
+        assert!(a.update_countdown(returned + Duration::from_secs(10), true).is_none());
+        assert!(matches!(a.take_effects().last(), Some(Effect::Update(UpdateRequest::Restart))));
     }
 }

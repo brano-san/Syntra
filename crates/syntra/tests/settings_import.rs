@@ -35,7 +35,7 @@ fn id(i: usize) -> String {
 fn fill(shop: &Workshop) {
     let path = shop.0.join("profile/sessions/2026/01/01");
     fs::create_dir_all(&path).unwrap();
-    for i in 0..96 {
+    for i in 0..101 {
         let id = id(i);
         let at = format!("2026-01-01T10:{:02}:{:02}.000Z", i / 60, i % 60);
         let folder = match i % 3 {
@@ -44,12 +44,14 @@ fn fill(shop: &Workshop) {
             _ => "Orchard/child",
         };
         let cwd = format!("{}/", shop.0.join(folder).display());
-        let title = if i == 93 {
+        let title = if i == 97 || i == 98 {
+            "Repeated session".to_owned()
+        } else if i == 93 {
             format!("Чат {i} · Проверить обработку локальной истории и очень длинные русские заголовки при переходе между проектами и рабочими папками")
         } else {
             format!("Чат {i} · {folder}")
         };
-        let row = if i >= 94 {
+        let row = if i >= 99 {
             json!({"type":"session_meta","payload":{"id":"invalid"}}).to_string()
         } else {
             [
@@ -87,7 +89,7 @@ fn import_settings_assignments_survive_filtered_selection_duplicates_and_restart
         s.wait_text(say("No local conversations found", "Локальные чаты не найдены"));
         shots(&mut s, lang, "empty");
         s.import_provider("Codex");
-        s.wait_text(say("94 available · 2 unreadable", "94 доступно · 2 не прочитано"));
+        s.wait_text(say("99 available · 2 unreadable", "99 доступно · 2 не прочитано"));
         assert!(!has(&s.tree(), Role::ListItem, "<system-reminder>"));
         shots(&mut s, lang, "populated");
         s.click(Role::ToggleButton, "Чат 93 ·");

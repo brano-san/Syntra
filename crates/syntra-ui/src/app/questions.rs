@@ -10,6 +10,7 @@ pub(super) use draw::draw;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Op {
     Choose(usize, usize),
+    ToggleOther(usize),
     Navigate(bool),
     Next(usize),
     Dismiss,
@@ -28,6 +29,7 @@ enum Sending {
 }
 
 struct Input {
+    other: bool,
     editor: Editor,
     choice: Option<usize>,
     choices: Vec<usize>,
@@ -59,7 +61,7 @@ impl Card {
                 let mut choices: Vec<_> = value.choices.into_iter().filter(|i| q.multiple && *i < q.choices.len()).collect();
                 choices.sort_unstable();
                 choices.dedup();
-                Input { editor: Editor::from_draft(Draft { text, cursor: value.cursor, ..Default::default() }), choice, choices }
+                Input { other: choice.is_none() && value.other.unwrap_or(!text.is_empty()), editor: Editor::from_draft(Draft { text, cursor: value.cursor, ..Default::default() }), choice, choices }
             })
             .collect();
         Self { data, request, fields, sending: None, uncertain_message: None, scroll: 0., focus: None, failed: false, closure_shown: false }
@@ -73,7 +75,7 @@ impl Card {
             .iter()
             .map(|field| {
                 let d = &field.editor.draft;
-                QuestionInput { choice: field.choice, choices: field.choices.clone(), text: if side::sensitive(&d.text) { String::new() } else { d.text.clone() }, cursor: d.cursor }
+                QuestionInput { other: Some(field.other), choice: field.choice, choices: field.choices.clone(), text: if side::sensitive(&d.text) { String::new() } else { d.text.clone() }, cursor: d.cursor }
             })
             .collect();
         data
@@ -98,7 +100,10 @@ impl Card {
             values.push(q.choices.get(*j)?.label.clone());
         }
         let text = &field.editor.draft.text;
-        if field.choice.is_none() && !text.trim().is_empty() && (!live || q.free_text) {
+        if field.other && field.choice.is_none() && (!live || q.free_text) {
+            if text.trim().is_empty() {
+                return None;
+            }
             values.push(text.clone());
         }
         (!values.is_empty()).then_some(values)
@@ -383,10 +388,10 @@ impl Panel {
         if let Some(card) = self.cards.get_mut(self.current).filter(|c| c.data.block == block && c.sending.is_none()) {
             if let Some(field) = card.fields.get_mut(i) {
                 card.focus = Some(i);
-                if !field.editor.draft.text.trim().is_empty() {
-                    field.choice = None;
-                    self.dirty = true;
-                }
+                field.choice = None;
+                field.other = true;
+                self.incomplete = None;
+                self.dirty = true;
             }
         }
     }
@@ -394,6 +399,7 @@ impl Panel {
     pub(super) fn edited(&mut self, block: BlockId, i: usize) {
         if let Some(field) = self.owner(block, i).and_then(|c| c.fields.get_mut(i)) {
             field.choice = None;
+            field.other = true;
             self.incomplete = None;
             self.dirty = true;
         }
@@ -538,6 +544,9 @@ impl App {
         let Some(card) = panel.cards.get_mut(index).filter(|c| c.data.block == block) else { return };
         panel.dirty = true;
         let live = card.live(&chat.status);
+        if matches!(op, Op::Next(_)) && card.fields.get(card.data.page).is_some_and(|f| f.other && f.editor.draft.text.trim().is_empty()) {
+            return;
+        }
         match op {
             Op::Navigate(_) | Op::Next(_) => {
                 let page = panel.page();
@@ -569,6 +578,18 @@ impl App {
                 panel.remove(index);
                 self.focus_field(Field::Composer(id));
             }
+            Op::ToggleOther(i) => {
+                if card.data.page != i || !card.data.items.get(i).is_some_and(|q| q.multiple && (live.is_none() || q.free_text)) {
+                    return;
+                }
+                let field = &mut card.fields[i];
+                field.other = !field.other;
+                field.editor.preedit = Default::default();
+                panel.incomplete = None;
+                card.focus = None;
+                self.focus = Region::Composer;
+                self.focused = Some(Action::Question(id, block, op));
+            }
             Op::Choose(i, j) => {
                 if card.data.page != i || !card.data.items.get(i).is_some_and(|q| j < q.choices.len()) {
                     return;
@@ -576,6 +597,9 @@ impl App {
                 let field = &mut card.fields[i];
                 panel.incomplete = None;
                 if card.data.items[i].multiple {
+                    if field.editor.draft.text.trim().is_empty() {
+                        field.other = false;
+                    }
                     if let Ok(index) = field.choices.binary_search(&j) {
                         field.choices.remove(index);
                     } else {
@@ -584,6 +608,7 @@ impl App {
                     }
                 } else {
                     field.choice = if card.data.items[i].optional && field.choice == Some(j) { None } else { Some(j) };
+                    field.other = false;
                 }
                 field.editor.preedit = Default::default();
                 card.focus = None;

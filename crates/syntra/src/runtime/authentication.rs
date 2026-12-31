@@ -1,0 +1,331 @@
+use super::*;
+use serde_json::{Value, json};
+use syntra_host::proto::{Launch, Program, Request, Reply};
+use syntra_ui::effect::{AuthMethod, AuthResult as Status};
+
+#[derive(PartialEq, Eq)]
+enum Phase {
+    Initialize,
+    Account,
+    Start,
+    Waiting(String),
+    Verify,
+    Terminal,
+    Status(bool),
+}
+
+pub(super) struct Login {
+    request: u64,
+    pub scope: QuotaScope,
+    method: AuthMethod,
+    executable: String,
+    override_path: Option<String>,
+    generation: ConnectionId,
+    pub deadline: Instant,
+    phase: Phase,
+}
+
+fn login_failure(value: &Value) -> Status {
+    let code = value["data"]["status"].as_i64().or_else(|| value["code"].as_i64());
+    let message = value["message"].as_str().or_else(|| value.as_str()).unwrap_or_default().to_ascii_lowercase();
+    match code {
+        Some(401) => Status::Expired,
+        Some(403) => Status::Denied,
+        Some(-32601) => Status::Unsupported,
+        _ if message.contains("expired") => Status::Expired,
+        _ if message.contains("denied") || message.contains("forbidden") => Status::Denied,
+        _ if message.contains("network") || message.contains("offline") || message.contains("connection") => Status::Offline,
+        _ => Status::Failed,
+    }
+}
+
+fn login_url(s: &str) -> bool {
+    s.len() <= 8192 && syntra_ui::effect::web_link(s) && ["https://auth.openai.com/", "https://chatgpt.com/"].iter().any(|prefix| s.starts_with(prefix))
+}
+
+pub(super) const LOGIN_PENDING: &str = syntra_core::phrase!("Sign-in is in progress for this profile. Wait for it to finish or cancel it before sending.", "Для этого профиля выполняется вход. Дождитесь завершения или отмените вход перед отправкой.");
+
+impl Engine {
+    pub(super) fn signing_in(&self, scope: &QuotaScope) -> bool {
+        self.auth.values().any(|a| &a.scope == scope)
+    }
+
+    fn auth_valid(&self, a: &Login) -> bool {
+        self.closing.is_none()
+            && self.settings.enabled(a.scope.provider)
+            && self.settings.accepts_login(&a.scope)
+            && !self.settings.hidden_logins.contains(&a.scope)
+            && self.settings.provider_path(a.scope.provider, &a.scope.target) == a.override_path.as_deref()
+            && self.hosts.get(&a.scope.target).is_some_and(|h| h.ready && h.generation == a.generation)
+    }
+
+    pub(super) fn expire_authentication(&mut self) {
+        let abort: Vec<_> = self
+            .auth
+            .iter()
+            .filter_map(|(&id, a)| {
+                if a.deadline <= self.now {
+                    Some((id, Status::TimedOut))
+                } else if !self.auth_valid(a) {
+                    Some((id, Status::Changed))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (id, status) in abort {
+            self.finish_auth(id, status);
+        }
+    }
+
+    pub(super) fn cancel_authentication(&mut self, request: u64) {
+        if let Some(id) = self.auth.iter().find_map(|(&id, a)| (a.request == request).then_some(id)) {
+            self.finish_auth(id, Status::Cancelled);
+        }
+    }
+
+    fn finish_auth(&mut self, connection: ConnectionId, result: Status) {
+        let Some(login) = self.auth.remove(&connection) else { return };
+        self.pool.cancel_login(connection);
+        if let Phase::Waiting(id) = &login.phase {
+            let frame = json!({"method":"account/login/cancel","id":5,"params":{"loginId":id}});
+            let _ = self.send_login_frame(connection, frame);
+        }
+        if login.phase != Phase::Terminal {
+            let _ = self.ports.host.send(HostCommand::Kill { connection, grace: Duration::from_millis(100) });
+        }
+        let result = if result == Status::Recheck && !self.auth_valid(&login) { Status::Changed } else { result };
+        self.emit(Update::Authentication { request: login.request, result });
+        if result == Status::Recheck {
+            self.recheck_provider(login.scope);
+        }
+    }
+
+    pub(super) fn authenticate(&mut self, request: u64, scope: QuotaScope, method: AuthMethod, executable: String) {
+        let Some(generation) = self.hosts.get(&scope.target).filter(|h| h.ready).map(|h| h.generation) else {
+            self.emit(Update::Authentication { request, result: Status::Offline });
+            return;
+        };
+        if self.auth.len() >= 4
+            || self.auth.values().any(|a| a.scope == scope || a.request == request)
+            || self.updating(scope.provider, &scope.target)
+            || self.sides.values().any(|side| self.sessions.get(&side.session).is_some_and(|s| s.scope() == scope))
+            || self.reviews.values().any(|review| review.uses_profile(&scope))
+            || self.sessions.values().any(|s| s.scope() == scope && (s.state.status().turn.is_some() || s.pending.is_some() || s.waiting.is_some() || s.state.workers().active() != Default::default() || !s.state.status().approvals.is_empty()))
+        {
+            self.emit(Update::Authentication { request, result: Status::Busy });
+            return;
+        }
+        let phase = match (&method, scope.provider) {
+            (AuthMethod::Browser, ProviderKind::Codex) | (AuthMethod::Agent(_), ProviderKind::Acp(_)) => Phase::Initialize,
+            (AuthMethod::Terminal, ProviderKind::Claude) | (AuthMethod::Device, ProviderKind::Codex) => Phase::Status(false),
+            (AuthMethod::Terminal, ProviderKind::Acp(agent)) if !matches!(agent, AcpAgent::DeepSeek | AcpAgent::Vibe) => Phase::Terminal,
+            _ => {
+                self.emit(Update::Authentication { request, result: Status::Unsupported });
+                return;
+            }
+        };
+        let login = Login { request, override_path: self.settings.provider_path(scope.provider, &scope.target).map(str::to_owned), scope, method, executable, generation, deadline: self.now + Duration::from_secs(300), phase };
+        if !self.auth_valid(&login) || login.executable.is_empty() {
+            self.emit(Update::Authentication { request, result: Status::Changed });
+            return;
+        }
+        self.launch_auth(login);
+    }
+
+    fn launch_auth(&mut self, mut login: Login) {
+        let connection = ConnectionId::fresh();
+        let scope = &login.scope;
+        let provider = scope.provider;
+        let Some((adapter, home)) = self.ports.adapters.create(connection, scope, None).ok().zip(self.facts.get(&scope.target).map(|f| f.home.clone())) else {
+            self.emit(Update::Authentication { request: login.request, result: Status::Unsupported });
+            return;
+        };
+        let mut plan = adapter.launch();
+        self.apply_provider_override(scope, &mut plan);
+        plan.cwd.clone_from(&home);
+        if scope.login.is_some() {
+            let Some(env) = scope.isolated_env(&home) else {
+                self.emit(Update::Authentication { request: login.request, result: Status::Changed });
+                return;
+            };
+            plan.env.extend(env);
+        }
+        if let Phase::Status(_) = login.phase {
+            login.deadline = self.now + Duration::from_secs(30);
+            plan.args = if provider == ProviderKind::Codex { vec!["login".into(), "status".into()] } else { vec!["auth".into(), "status".into()] };
+        }
+        let result = if login.phase == Phase::Terminal {
+            login.deadline = self.now + Duration::from_secs(300);
+            let args = match provider {
+                ProviderKind::Claude => vec!["auth", "login"],
+                ProviderKind::Codex => vec!["login", "--device-auth"],
+                ProviderKind::Acp(AcpAgent::OpenCode | AcpAgent::Devin | AcpAgent::Mimo) => vec!["auth", "login"],
+                ProviderKind::Acp(AcpAgent::MiniMax | AcpAgent::Grok | AcpAgent::Antigravity) => vec!["login"],
+                ProviderKind::Acp(_) => vec![],
+            };
+            let launch = Launch { program: Program::Named(plan.program), cwd: plan.cwd, env: plan.env, args: args.into_iter().map(str::to_owned).collect() };
+            let expected = login.executable.clone();
+            let target = scope.target.clone();
+            let port = self.ports.work.clone();
+            self.pool.login_worker(connection, move |cancel| {
+                cancel.check()?;
+                if !target.is_local() && !matches!(port.request(&target,Request::Resolve{launch:launch.clone()},cancel)?,Reply::Resolved{executable,..} if executable==expected) {
+                    return Err(Error::TargetMismatch);
+                }
+                if !syntra_host::program::interactive_login(&target, &expected, launch, || cancel.check().is_err())? {
+                    return Err(Error::Cancelled);
+                }
+                Ok(())
+            })
+        } else {
+            self.ports.host.send(HostCommand::Spawn { generation: login.generation, connection, provider, launch: plan, refresh_path: true })
+        };
+        if result.is_err() {
+            self.emit(Update::Authentication { request: login.request, result: Status::Failed });
+        } else {
+            self.auth.insert(connection, login);
+        }
+    }
+
+    pub(super) fn auth_worker_finished(&mut self, connection: ConnectionId, success: bool) {
+        let Some(a) = self.auth.get(&connection) else { return };
+        if !self.auth_valid(a) {
+            self.finish_auth(connection, Status::Changed);
+        } else if a.phase == Phase::Terminal {
+            if !success {
+                self.finish_auth(connection, Status::Failed);
+            } else if a.scope.provider.is_acp() {
+                self.finish_auth(connection, Status::Recheck);
+            } else if let Some(mut login) = self.auth.remove(&connection) {
+                login.phase = Phase::Status(true);
+                self.launch_auth(login);
+            }
+        } else if !success {
+            self.finish_auth(connection, Status::BrowserFailed);
+        }
+    }
+
+    fn send_login_frame(&mut self, connection: ConnectionId, value: Value) -> Result<()> {
+        let mut bytes = value.to_string().into_bytes();
+        bytes.push(b'\n');
+        self.ports.host.send(HostCommand::Write { connection, bytes, urgent: false, tag: None })
+    }
+
+    pub(super) fn authentication_event(&mut self, event: &HostEvent) -> bool {
+        use HostEvent::*;
+        let id = match *event {
+            Spawned { connection, .. } | SpawnFailed { connection, .. } | Written { connection, .. } | Line { connection, .. } | LineTooLong { connection, .. } | Exited { connection, .. } => connection,
+            _ => return false,
+        };
+        let Some(a) = self.auth.get(&id) else {
+            return false;
+        };
+        let result = if !self.auth_valid(a) {
+            Some(Status::Changed)
+        } else {
+            match event {
+                Spawned { executable, .. } if executable != &a.executable => Some(Status::Changed),
+                Spawned { .. } if a.phase == Phase::Initialize => {
+                    let client = json!({"name":"syntra","version":env!("CARGO_PKG_VERSION")});
+                    let frame = if a.scope.provider.is_acp() {
+                        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":client}})
+                    } else {
+                        json!({"id":1,"method":"initialize","params":{"clientInfo":client,"capabilities":{}}})
+                    };
+                    self.send_login_frame(id, frame).err().map(|_| Status::Failed)
+                }
+                Spawned { .. } | Written { .. } => None,
+                Line { .. } if matches!(a.phase, Phase::Status(_)) => None,
+                Line { bytes, .. } if bytes.len() <= 256 * 1024 => match serde_json::from_slice(bytes) {
+                    Ok(v) => self.login_frame(id, v),
+                    Err(_) => Some(Status::Failed),
+                },
+                Exited { code: Some(0), .. } if matches!(a.phase, Phase::Status(_)) => Some(Status::Recheck),
+                Exited { code: Some(1), .. } if a.phase == Phase::Status(false) => {
+                    if let Some(mut login) = self.auth.remove(&id) {
+                        login.phase = Phase::Terminal;
+                        self.launch_auth(login);
+                    }
+                    None
+                }
+                _ => Some(Status::Failed),
+            }
+        };
+        if let Some(status) = result {
+            self.finish_auth(id, status);
+        }
+        true
+    }
+
+    fn login_frame(&mut self, id: ConnectionId, v: Value) -> Option<Status> {
+        let login = self.auth.get_mut(&id)?;
+        let result = &v["result"];
+        let rpc = v["id"].as_u64();
+        if let Some(error) = v.get("error") {
+            return Some(login_failure(error));
+        }
+        if let ProviderKind::Acp(agent) = login.scope.provider {
+            if v["jsonrpc"] != "2.0" {
+                return Some(Status::Unsupported);
+            }
+            match (&login.phase, rpc) {
+                (Phase::Initialize, Some(1)) => {
+                    let AuthMethod::Agent(method) = &login.method else { return Some(Status::Unsupported) };
+                    if !syntra_providers::acp::auth_methods(result, agent).is_some_and(|m| m.iter().any(|(i, _)| i == method)) {
+                        return Some(Status::Changed);
+                    }
+                    login.phase = Phase::Start;
+                    let frame = json!({"jsonrpc":"2.0","method":"authenticate","id":2,"params":{"methodId":method}});
+                    return self.send_login_frame(id, frame).err().map(|_| Status::Failed);
+                }
+                (Phase::Start, Some(2)) if result.is_object() => return Some(Status::Recheck),
+                _ if rpc.is_none() => return None,
+                _ => return Some(Status::Unsupported),
+            }
+        }
+        let frame = match (&login.phase, rpc) {
+            (Phase::Initialize, Some(1)) if result.is_object() => {
+                login.phase = Phase::Account;
+                if self.send_login_frame(id, json!({"method":"initialized"})).is_err() {
+                    return Some(Status::Failed);
+                }
+                json!({"id":2,"method":"account/read","params":{"refreshToken":false}})
+            }
+            (Phase::Account, Some(2)) if result.get("account") == Some(&Value::Null) && result["requiresOpenaiAuth"] == true => {
+                login.phase = Phase::Start;
+                json!({"id":3,"method":"account/login/start","params":{"type":"chatgpt"}})
+            }
+            (Phase::Account, Some(2)) if result["account"].is_object() || result["requiresOpenaiAuth"] == false => return Some(Status::Recheck),
+            (Phase::Start, Some(3)) => {
+                let Some(token) = result["loginId"].as_str().filter(|s| !s.is_empty() && s.len() <= 128) else {
+                    return Some(Status::Unsupported);
+                };
+                login.phase = Phase::Waiting(token.into());
+                let Some(url) = result["authUrl"].as_str().filter(|s| login_url(s)).map(str::to_owned) else {
+                    return Some(Status::BrowserFailed);
+                };
+                let port = self.ports.work.clone();
+                return self
+                    .pool
+                    .login_worker(id, move |cancel| {
+                        cancel.check()?;
+                        port.open_url(&url, cancel)
+                    })
+                    .err()
+                    .map(|_| Status::BrowserFailed);
+            }
+            (Phase::Waiting(token), None) if v["method"] == "account/login/completed" && v["params"]["loginId"].as_str() == Some(token) => {
+                login.phase = Phase::Verify;
+                if v["params"]["success"] != true {
+                    return Some(login_failure(&v["params"]["error"]));
+                }
+                json!({"id":4,"method":"account/read","params":{"refreshToken":false}})
+            }
+            (Phase::Verify, Some(4)) if result["account"]["type"] == "chatgpt" => return Some(Status::Recheck),
+            (_, None) => return None,
+            _ => return Some(Status::Unsupported),
+        };
+        self.send_login_frame(id, frame).err().map(|_| Status::Failed)
+    }
+}

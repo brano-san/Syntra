@@ -331,21 +331,7 @@ impl App {
                 }
                 rows
             }
-            Page::About => {
-                let mut rows = vec![Item::new("Syntra", A::Disabled).value(env!("CARGO_PKG_VERSION")).help(say("A native workspace for coding agents", "Нативное рабочее пространство для ИИ-агентов"))];
-                rows.extend(self.update_rows());
-                rows.extend([
-                    Item::new(say("Application details", "Сведения о приложении"), A::Disabled).decor(Decor::Heading),
-                    Item::new(say("Graphics", "Графика"), A::Disabled).value(self.preferences.renderer).help(if self.preferences.transparent {
-                        say("Native background composition available", "Доступен прозрачный фон")
-                    } else {
-                        say("Opaque window", "Непрозрачное окно")
-                    }),
-                    Item::new(say("Session privacy", "Конфиденциальность сессий"), A::Disabled)
-                        .help(say("Each environment uses its own CLI sign-in. Syntra never transfers credentials.", "Каждая среда использует вход через свой CLI. Syntra не переносит учётные данные.")),
-                ]);
-                rows
-            }
+            Page::About => self.about_rows(),
         }
     }
 
@@ -408,7 +394,7 @@ impl App {
                     more.push(Item::new(provider.label(), A::Setting(Setting::InspectHost(provider, i))).help(diag).value(&summary));
                 }
                 match self.setup.get(&(provider, target.clone(), None)) {
-                    Some(ProviderSetup::SignedOut { executable, command }) => {
+                    Some(ProviderSetup::SignedOut { executable, command, .. }) => {
                         if open {
                             more.push(self.login_item(target, provider, executable, command));
                         }

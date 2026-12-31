@@ -55,7 +55,6 @@ pub(crate) struct Editor {
     pub(crate) viewport: Rect,
     pub(crate) glyphs: Range<usize>,
     font: Option<(FontStyle, f32)>,
-    tail: f32,
     scroll: f32,
     maximum: f32,
     reveal: bool,
@@ -256,8 +255,7 @@ impl Editor {
             self.reveal = false;
         }
         self.viewport = area;
-        let last = p.lines().len().saturating_sub(1) as f32 * h;
-        let absolute = |r: Rect| Rect::new(area.x + r.x + if r.y >= last { self.tail } else { 0. }, area.y - self.scroll + r.y, r.w, r.h);
+        let absolute = |r: Rect| Rect::new(area.x + r.x, area.y - self.scroll + r.y, r.w, r.h);
         let top = (self.scroll / h) as usize;
         self.stops.clear();
         self.far.clear();
@@ -495,7 +493,7 @@ impl Editor {
         if self.draft.text.is_empty() && self.preedit.text.is_empty() {
             return (line, None);
         }
-        if self.draft.text.len() > 8192 || self.draft.text.lines().take(32).count() as f32 * line >= limit {
+        if self.draft.text.len() > 8192 || self.draft.text.lines().take(32).count() as f32 * line > limit {
             return (limit, None);
         }
         let mut text = Cow::Borrowed(self.draft.text.as_str());
@@ -504,16 +502,15 @@ impl Editor {
         }
         let spans = [Span::new(0..text.len(), ui.style(TextRole::Prose), ui.palette.text)];
         let layout = Self::layout(ui, &text, &spans, width, line, spare.take());
-        (layout.height().min(limit), self.preedit.text.is_empty().then_some(layout))
+        (layout.height().min(limit), Some(layout))
     }
 
     pub fn draw<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str) -> Option<Rect> {
-        self.draw_measured(ui, area, focus, hint, None, 0.)
+        self.draw_measured(ui, area, focus, hint, None)
     }
 
-    pub fn draw_measured<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str, measured: Option<&TextLayout>, tail: f32) -> Option<Rect> {
+    pub fn draw_measured<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str, measured: Option<&TextLayout>) -> Option<Rect> {
         self.glyphs = 0..0;
-        self.tail = tail;
         let role = TextRole::Prose;
         let composing = focus && !self.preedit.text.is_empty();
         if self.reveal || composing {
@@ -569,7 +566,7 @@ impl Editor {
             return focus.then_some(caret);
         }
         let layout;
-        let p = if let Some(measured) = measured {
+        let p = if let Some(measured) = measured.filter(|_| self.preedit.text.is_empty()) {
             measured
         } else {
             let text = composed.as_deref().unwrap_or(&self.draft.text[window.clone()]);
@@ -588,8 +585,7 @@ impl Editor {
         };
         let caret = self.place(p, area, h, window.clone(), cursor, composing);
         let y = area.y - self.scroll;
-        let last = p.lines().len().saturating_sub(1);
-        let absolute = |r: Rect| Rect::new(area.x + r.x + if r.y >= last as f32 * h { tail } else { 0. }, y + r.y, r.w, r.h);
+        let absolute = |r: Rect| Rect::new(area.x + r.x, y + r.y, r.w, r.h);
         let first = ui.gfx.dl.instances.len();
         if focus && !composing {
             for r in p.selection(sel) {
@@ -601,12 +597,7 @@ impl Editor {
         let text = composed.as_deref().unwrap_or(&self.draft.text[window.clone()]);
         let start = ui.gfx.dl.instances.len();
         let rows = top..bottom.min(p.lines().len());
-        if tail > 0. && rows.contains(&last) {
-            p.draw(ui.gfx, text, &spans, area.x, y, top..last);
-            p.draw(ui.gfx, text, &spans, area.x + tail, y, last..last + 1);
-        } else {
-            p.draw(ui.gfx, text, &spans, area.x, y, rows);
-        }
+        p.draw(ui.gfx, text, &spans, area.x, y, rows);
         self.glyphs = start..ui.gfx.dl.instances.len();
         let focus = focus && (base..=end).contains(&self.draft.cursor);
         if focus {

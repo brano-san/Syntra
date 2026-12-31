@@ -31,7 +31,7 @@ pub enum ProviderSetup {
     Unknown,
     Checking,
     Ready { executable: String, version: Option<String>, models: Vec<ModelInfo>, capabilities: Capabilities },
-    SignedOut { executable: String, command: String },
+    SignedOut { executable: String, command: String, version: Option<String> },
     Missing { searched: String, tools: Option<syntra_core::maintenance::InstallTools> },
     Desktop { reason: String },
     Incompatible { reason: String },

@@ -33,7 +33,14 @@ fn clean(file: &Path) -> Result<Command, Failure> {
 }
 
 pub(super) fn version(path: &Path, cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
-    let mut child = clean(path)?.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|_| Failure::Invalid)?;
+    let mut child = clean(path)?.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|error| {
+        let cause = crate::update::install::io(error);
+        if cause == Failure::Busy {
+            Failure::Busy
+        } else {
+            Failure::Invalid
+        }
+    })?;
     let start = Instant::now();
     loop {
         if cancel.load(Ordering::Acquire) || start.elapsed() >= Duration::from_secs(10) {

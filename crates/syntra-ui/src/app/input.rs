@@ -294,6 +294,9 @@ impl App {
             if let Some(Action::Field(f @ Field::Question(id, block, i))) = self.focused {
                 return (self.current() == Some(id) && self.chats[&id].scope == Scope::Foreground && self.chats[&id].questions.input(block, i).is_some()).then_some(f);
             }
+            if let Some(Action::Field(f @ Field::AutoCompact(id, generation))) = self.focused {
+                return (self.current() == Some(id) && self.chats[&id].claude_field(generation).is_some()).then_some(f);
+            }
             if let Some(Action::Field(f @ Field::Queue(id, generation))) = self.focused {
                 return (self.current() == Some(id) && self.chats.get(&id).is_some_and(|c| c.outbox.active(generation))).then_some(f);
             }
@@ -419,6 +422,7 @@ impl App {
     fn editor(&mut self, f: Field) -> Option<&mut Editor> {
         match f {
             Field::Question(id, block, i) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).and_then(|c| c.questions.editor(block, i)),
+            Field::AutoCompact(id, generation) => self.chats.get_mut(&id)?.claude_field_mut(generation),
             Field::Queue(id, generation) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).and_then(|c| c.outbox.editor(generation)),
             Field::Side(id) => self.sides.get_mut(&id).filter(|s| s.visible).map(|s| &mut s.editor),
             Field::Composer(id) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).map(|c| &mut c.editor),
@@ -431,6 +435,7 @@ impl App {
             Field::Composer(id) => Some(Recipient::Composer(id)),
             Field::Question(id, block, i) => Some(Recipient::Question(id, block, i)),
             Field::Queue(id, generation) => Some(Recipient::Queue(id, generation)),
+            Field::AutoCompact(id, generation) => Some(Recipient::AutoCompact(id, generation)),
             Field::Side(id) => self.sides.get(&id).map(|t| Recipient::Side(id, t.editor.id)),
             Field::Dialog(field) if self.importing.owns(field) => Some(Recipient::Dialog(field, self.importing.input(field).id)),
             Field::Dialog(field) => self.popup.as_ref().filter(|p| p.field == field).map(|p| Recipient::Dialog(field, p.editor.id)),
@@ -460,6 +465,7 @@ impl App {
             Recipient::Composer(id) => self.chats.get_mut(&id).map(|c| &mut c.editor),
             Recipient::Question(id, block, i) => self.chats.get_mut(&id).and_then(|c| c.questions.recipient(block, i)),
             Recipient::Queue(id, generation) => self.chats.get_mut(&id).and_then(|c| c.outbox.editor(generation)),
+            Recipient::AutoCompact(id, generation) => self.chats.get_mut(&id).and_then(|c| c.claude_field_mut(generation)),
             Recipient::Side(id, editor) => {
                 let parked = self.parked.iter_mut().filter(|((session, _), _)| *session == id).map(|(_, t)| t);
                 self.sides.get_mut(&id).into_iter().chain(parked).map(|t| &mut t.editor).find(|e| e.id == editor)
@@ -555,7 +561,7 @@ impl App {
                 chat.questions.focus_editor(block, i);
             }
         }
-        if let Field::Side(id) | Field::Queue(id, _) | Field::Question(id, ..) = f {
+        if let Field::Side(id) | Field::Queue(id, _) | Field::AutoCompact(id, _) | Field::Question(id, ..) = f {
             self.focus_session(id);
             self.focus = Region::Composer;
             self.focused = Some(Action::Field(f));
@@ -631,6 +637,11 @@ impl App {
                     return;
                 }
                 e.insert(text, typing);
+            }
+            Recipient::AutoCompact(..) => {
+                if kept + text.len() <= 32 && !text.contains(['\n', '\r']) {
+                    e.insert(text, typing);
+                }
             }
             Recipient::Dialog(..) => {
                 let limit = 4096usize.saturating_sub(kept);
@@ -2115,7 +2126,12 @@ impl App {
         }
     }
     fn dispatch(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        if matches!(e, Event::Key { key: Key::Escape, pressed: true, .. }) && self.cancel_update_timer() {
+            cx.request_frame();
+            return;
+        }
         if matches!(e, Event::Focus(false) | Event::Visible(false) | Event::CloseRequested | Event::SessionEnding) {
+            self.pause_update_timer();
             self.remember_window(cx);
         }
         if matches!(e, Event::Focus(true)) {
@@ -2261,7 +2277,7 @@ impl App {
                 let by = -(if dy != 0. { dy } else { dx }) * if precise { 1. } else { 34. * self.scale };
                 if let Some((Action::Side(id, side::Op::Body), ..)) = self.surface.at(x, y) {
                     self.side_event(id, &e, cx);
-                } else if self.import_wheel(by) || self.settings_wheel(by) || self.suggestion_wheel(x, y, by) {
+                } else if self.import_wheel(by) || self.settings_wheel(x, y, by) || self.suggestion_wheel(x, y, by) {
                     cx.request_frame();
                 } else if let Some(p) = &mut self.popup {
                     if p.worker_list.menu.is_some() {
@@ -2302,7 +2318,7 @@ impl App {
                     } else if let Some(id) = self.layout.pane(p).ok().and_then(|p| p.active).and_then(|t| self.session(t)) {
                         if self.chats.get_mut(&id).is_some_and(|c| c.scope == Scope::Foreground && c.questions.wheel(x, y, by)) {
                             cx.request_frame();
-                        } else if let Some((Action::Field(f @ Field::Queue(..)), ..)) = self.surface.at(x, y) {
+                        } else if let Some((Action::Field(f @ (Field::Queue(..) | Field::AutoCompact(..))), ..)) = self.surface.at(x, y) {
                             if let Some(editor) = self.editor(f) {
                                 editor.scroll(by);
                             }

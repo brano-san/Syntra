@@ -1,4 +1,6 @@
 mod manifest;
+mod cache;
+pub(super) use cache::Cache;
 mod network;
 mod process;
 
@@ -25,6 +27,7 @@ pub(super) struct Offer {
     size: u64,
     digest: String,
     commit: String,
+    envelope: String,
 }
 
 #[derive(Deserialize)]
@@ -107,7 +110,7 @@ fn select(current: &str, data: &[u8]) -> Result<Option<Offer>, Failure> {
         return Err(Failure::Invalid);
     }
     let digest = asset.digest.as_deref().and_then(|v| v.strip_prefix("sha256:")).filter(|v| valid_digest(v)).ok_or(Failure::Invalid)?;
-    Ok(Some(Offer { release: Release { version: next.into(), notes: String::new() }, archive, size: asset.size, digest: digest.into(), commit: String::new() }))
+    Ok(Some(Offer { release: Release { version: next.into(), notes: String::new() }, archive, size: asset.size, digest: digest.into(), commit: String::new(), envelope: String::new() }))
 }
 
 fn source_commit(tag: &str, data: &[u8]) -> Result<String, Failure> {
@@ -156,15 +159,15 @@ fn bounded(mut reader: impl Read, limit: u64, cancel: &AtomicBool, error: Failur
     }
 }
 
-fn write_new(path: &Path, bytes: &[u8], executable: bool) -> Result<(), Failure> {
+fn write_new(path: &Path, bytes: &[u8], _executable: bool) -> Result<(), Failure> {
     let mut options = fs::OpenOptions::new();
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(if executable { 0o700 } else { 0o600 });
+        options.mode(if _executable { 0o700 } else { 0o600 });
     }
     let mut file = options.write(true).create_new(true).open(path).map_err(|_| Failure::Io)?;
-    let result = file.write_all(bytes).and_then(|_| if executable { file.sync_all() } else { Ok(()) });
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
     if result.is_err() {
         drop(file);
         let _ = fs::remove_file(path);
@@ -249,25 +252,6 @@ fn stage_binary(bytes: &[u8], destination: &Path, expected: &str, cancel: &Atomi
         let _ = fs::remove_file(destination);
     }
     result
-}
-
-pub(super) fn download(offer: &Offer, destination: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(Phase)) -> Result<[u8; 32], Failure> {
-    cancelled(cancel)?;
-    version(&offer.release.version)?;
-    if offer.archive != format!("syntra-{}-x86_64-{PLATFORM}", offer.release.version) || !valid_digest(&offer.commit) || !valid_digest(&offer.digest) || !(1..=MAX_ARCHIVE).contains(&offer.size) {
-        return Err(Failure::Invalid);
-    }
-    if !destination.is_absolute() {
-        return Err(Failure::Io);
-    }
-    progress(Phase::Downloading { received: 0, total: offer.size });
-    let bytes = network::asset(&offer.release.version, &offer.archive, offer.size, cancel, &mut |received| progress(Phase::Downloading { received, total: offer.size }))?;
-    cancelled(cancel)?;
-    progress(Phase::Verifying);
-    check_archive(offer, &bytes)?;
-    let binary = extract(offer, &bytes, cancel)?;
-    drop(bytes);
-    stage_binary(&binary, destination, &offer.release.version, cancel)
 }
 
 #[cfg(test)]

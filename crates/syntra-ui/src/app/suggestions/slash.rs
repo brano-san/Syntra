@@ -3,13 +3,14 @@ use super::*;
 #[derive(PartialEq)]
 pub(super) enum Command {
     Local(&'static str, L, Action),
+    Claude(&'static str, L),
     Provider(ConnectionId, String),
 }
 
 impl Command {
     pub fn name(&self) -> &str {
         match self {
-            Self::Local(name, ..) => name,
+            Self::Local(name, ..) | Self::Claude(name, _) => name,
             Self::Provider(_, name) => name,
         }
     }
@@ -24,7 +25,7 @@ impl Command {
     }
     pub fn detail(&self, l: Lang, provider: ProviderKind) -> &'static str {
         match self {
-            Self::Local(_, label, _) => l.t(*label),
+            Self::Local(_, label, _) | Self::Claude(_, label) => l.t(*label),
             Self::Provider(..) => provider.label(),
         }
     }

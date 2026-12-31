@@ -115,7 +115,7 @@ fn usage_clicks_join_only_requested_rows_and_keep_partial_results() {
 #[test]
 fn usage_refresh_all_skips_disconnected_signed_out_missing_and_disabled() {
     let mut a = scene(0);
-    a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::SignedOut { executable: "cli".into(), command: "login".into() });
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::SignedOut { version: None, executable: "cli".into(), command: "login".into() });
     a.refresh_group(None);
     let calls_local = calls(&mut a);
     assert_eq!(calls_local.len(), 1);

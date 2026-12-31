@@ -46,6 +46,7 @@ pub(in crate::app) fn menu_title(menu: &Menu, ru: bool) -> &'static str {
         Menu::Lines => ("Line style", "Вид линий"),
         Menu::Page => ("Page", "Страница"),
         Menu::Size => ("Rows per page", "Строк на странице"),
+        Menu::Trends => ("Trend settings", "Настройки динамики"),
     };
     if ru {
         b

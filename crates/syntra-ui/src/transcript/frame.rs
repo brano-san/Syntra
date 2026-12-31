@@ -4,7 +4,7 @@ use scene::Bar;
 fn shift(r: Rect, x: f32, y: f32) -> Rect {
     Rect::new(x + r.x, y + r.y, r.w, r.h)
 }
-fn intersect(a: Rect, b: Rect) -> Rect {
+pub(super) fn intersect(a: Rect, b: Rect) -> Rect {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
     Rect::new(x, y, (a.right().min(b.right()) - x).max(0.), (a.bottom().min(b.bottom()) - y).max(0.))
@@ -74,6 +74,15 @@ impl Scene {
     }
 }
 
+impl Interactions {
+    fn arrow<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, key: u64, open: bool) -> f32 {
+        let target = if open { 90. } else { 0. };
+        let (seen, motion) = self.arrows.entry(key).or_insert_with(|| (ui.now, crate::app::Tween::at(target)));
+        *seen = ui.now;
+        motion.follow(ui, target, 150)
+    }
+}
+
 struct Frame<'a, 'b, 'c, B: TextBackend> {
     ui: &'a mut Ui<'b, B>,
     ctx: &'a DocContext<'c>,
@@ -113,6 +122,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             y: 0.,
             before_work: self.doc.metas().get(i + 1).is_some_and(|m| m.kind == syntra_core::transcript::BlockKind::Work),
             window: y - h..y + 2. * h,
+            viewport_height: h,
             distance_to_end: from_end.map(|v| v as f32 * scale),
             movement: view.scroll.direction as f32 * scale,
             follow_end: matches!(view.state.scroll, Scroll::Follow) && i + 1 == self.doc.len(),
@@ -333,9 +343,10 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         } else {
             None
         };
+        let body = b.scene.bars.iter().find(|b| b.region.is_some_and(|r| r.2 == usize::MAX)).copied();
         let activity_selection = b.scene.work_selection;
         for (i, item) in b.scene.items.into_iter().enumerate() {
-            if item.clip.is_some_and(|clip| clip.h <= 0. || item.rect.y >= clip.bottom() || item.rect.bottom() <= clip.y) {
+            if (body.is_none() || item.action.is_none()) && item.clip.is_some_and(|clip| clip.h <= 0. || item.rect.y >= clip.bottom() || item.rect.bottom() <= clip.y) {
                 continue;
             }
             let rect = shift(item.rect, x, y);
@@ -343,6 +354,13 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             let visible = intersect(rect, clip);
             let reach = |r: Rect| item.clip.map_or(r, |c| intersect(r, shift(c, x, y)));
             let key = item.action.as_ref().map_or_else(|| cache::hash((parent, i)), |action| action.key(parent, i));
+            if let Some(bar) = body.filter(|_| item.clip.is_some() && item.action.is_some()) {
+                if let Some(region) = bar.region {
+                    let delta = (item.rect.bottom() - bar.area.bottom()).max(0.) + (item.rect.y - bar.area.y).min(0.);
+                    let position = (bar.position as f32 + delta).clamp(0., bar.max as f32);
+                    view.interact.approval_reveal.push((key, region, position));
+                }
+            }
             let first = self.ui.gfx.dl.instances.len();
             let ui = &mut self.ui;
             let mut action = item.action;
@@ -409,11 +427,11 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     expanded = Some(open);
                     role = Role::ToggleButton;
                     if on {
-                        let fraction = match item.draw {
-                            Draw::Disclosure(_, t, _) => t,
-                            _ => f32::from(open),
+                        let angle = match item.draw {
+                            Draw::Disclosure(_, t, _) => 90. * t,
+                            _ => view.interact.arrow(ui, key, open),
                         };
-                        ui.gfx.dl.chevron((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5), ui.px(8.), 90. * fraction, ui.px(1.), c)
+                        ui.gfx.dl.chevron((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5), ui.px(8.), angle, ui.px(1.), c)
                     }
                 }
                 Draw::TurnSummary(text, open) => {
@@ -423,7 +441,8 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                         let arrow = ui.px(18.);
                         let label = Rect::new(rect.x, rect.y, (rect.w - arrow).max(0.), rect.h);
                         ui.change_label(label, &name, TextRole::Caption, c);
-                        ui.gfx.dl.chevron((rect.right() - arrow / 2., rect.y + rect.h / 2.), ui.px(8.), if open { 90. } else { 0. }, ui.px(1.), c);
+                        let angle = view.interact.arrow(ui, key, open);
+                        ui.gfx.dl.chevron((rect.right() - arrow / 2., rect.y + rect.h / 2.), ui.px(8.), angle, ui.px(1.), c);
                     }
                 }
                 Draw::ChangeSummary(text) => {
@@ -470,12 +489,17 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     }
                 }
                 Draw::Button(s, c) => {
+                    let permissions = matches!(action, Some(Action::ApprovalMode(_)));
                     if on {
                         ui.gfx.dl.round_rect(rect, if ui.hovered(visible) { p.pressed } else { p.hover }, ui.px(5.));
-                        ui.label(rect.inset(ui.px(7.), 0.), &s, TextRole::Caption, c);
+                        let mut label = rect.inset(ui.px(7.), 0.);
+                        if permissions {
+                            label.w = (label.w - ui.px(16.)).max(0.);
+                        }
+                        ui.label(label, &s, TextRole::Caption, c);
                     }
                     role = Role::Button;
-                    name = s;
+                    name = if permissions { format!("{} · {s}", ui.say("Request", "Запрос")) } else { s };
                 }
                 Draw::Diagram(graph) => {
                     role = Role::Image;
@@ -849,6 +873,7 @@ impl TranscriptView {
         self.interact.questions.update(context.status);
         let it = &mut self.interact;
         it.hits.clear();
+        it.approval_reveal.clear();
         it.missing.clear();
         it.texts.clear();
         it.written_nodes = 0;
@@ -899,6 +924,7 @@ impl TranscriptView {
             )
         }
 
+        self.interact.arrows.retain(|_, (seen, _)| *seen == ui.now);
         self.interact.pan.retain(|(b, ..), _| stats.keep.contains(&b.0));
         self.interact.outputs.retain(|(b, _), _| stats.keep.contains(&b.0));
         self.interact.images.retain(|key| self.interact.hits.iter().any(|h| matches!(&h.action,Action::Picture(pic) if pic.key==*key)));

@@ -40,6 +40,7 @@ impl TextRole {
     pub fn size(self) -> f32 {
         match self {
             Self::Prose | Self::Strong => 15.0,
+            Self::Heading(0) => 20.,
             Self::Heading(1) => 19.0,
             Self::Heading(2) => 17.0,
             Self::Heading(_) => 15.5,
@@ -53,6 +54,7 @@ impl TextRole {
     pub fn line(self) -> f32 {
         match self {
             Self::Prose | Self::Strong => 23.0,
+            Self::Heading(0) => 28.,
             Self::Heading(1) => 27.0,
             Self::Heading(2) => 25.0,
             Self::Heading(_) => 23.0,

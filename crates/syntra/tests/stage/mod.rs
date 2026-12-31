@@ -34,6 +34,8 @@ pub struct Desk {
     pub hidden: bool,
     pub cannot_reopen: bool,
     pub minimized: usize,
+    pub tray_failure: bool,
+    pub tray: bool,
     pub captured: bool,
     pub quit: bool,
 }
@@ -47,6 +49,10 @@ impl WindowCx for Desk {
     fn set_title(&mut self, _: &str) {}
     fn activate(&mut self) {
         self.hidden = false;
+    }
+    fn background_indicator(&mut self, tooltip: Option<&str>) -> bool {
+        self.tray = tooltip.is_some() && !self.tray_failure;
+        !self.tray_failure
     }
     fn hide(&mut self) {
         self.hidden = true;
@@ -555,8 +561,8 @@ impl Stage {
         self.wait("agents and tasks", |t| count(t, Role::Button, "2 agents · 3 tasks") == 1 && count(t, Role::Text, "started") == 1 && count(t, Role::Button, "Stop") == 2);
         let both = self.node(Role::Button, "2 agents · 3 tasks");
         self.hit(both.bounds);
-        assert_eq!(count(&self.tree(), Role::Heading, "Running agents · 2"), 1);
-        assert_eq!(count(&self.tree(), Role::Heading, "Background tasks · 3"), 1);
+        assert_eq!(count(&self.tree(), Role::MenuItem, "Running agents · 2"), 1);
+        assert_eq!(count(&self.tree(), Role::MenuItem, "Background tasks · 3"), 1);
         assert_eq!(count(&self.tree(), Role::MenuItem, "Review changes"), 2);
         assert_eq!(count(&self.tree(), Role::MenuItem, "Run background tests"), 3);
     }

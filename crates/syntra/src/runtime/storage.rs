@@ -729,6 +729,7 @@ impl Engine {
             Receipt::Checkpoint => {
                 use syntra_core::update::Failure;
                 let busy = !self.storage.awaiting_decisions.is_empty()
+                    || !self.auth.is_empty()
                     || !self.sides.is_empty()
                     || !self.reviews.is_empty()
                     || self.pool.blocks_restart()

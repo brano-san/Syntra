@@ -26,6 +26,10 @@ pub(super) struct Review {
 }
 
 impl Review {
+    pub(super) fn uses_profile(&self, scope: &QuotaScope) -> bool {
+        self.meta.quota_scope() == *scope
+    }
+
     fn expired(&self, engine: &Engine) -> bool {
         self.deadline.is_some_and(|d| d <= engine.now || !self.valid(engine))
     }
@@ -34,6 +38,7 @@ impl Review {
         let Some(p) = engine.processes.get(&self.connection) else { return false };
         engine.closing.is_none()
             && engine.settings.enabled(ProviderKind::Codex)
+            && !engine.signing_in(&p.scope)
             && p.scope.provider == ProviderKind::Codex
             && p.scope.target == self.meta.root.target
             && !p.signed_out
@@ -51,6 +56,7 @@ impl Engine {
         let Some(s) = self.sessions.get(&parent).filter(|s| {
             let status = s.state.status();
             s.connection() == Some(connection)
+                && !self.signing_in(&s.scope())
                 && s.meta.provider == ProviderKind::Codex
                 && args.len() <= 4096
                 && syntra_core::command::review_target(&args)

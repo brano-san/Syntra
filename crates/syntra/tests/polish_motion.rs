@@ -182,3 +182,66 @@ fn streaming_image_motion() {
     s.wait("images after restore", |t| has(t, Role::Image, "First") && has(t, Role::Image, "Repeated"));
     s.close();
 }
+
+#[test]
+#[ignore = "native renderer reflow recording with SYNTRA_SHOTS"]
+fn equalize_reflow() {
+    use syntra_gfx::input::MouseButton;
+    let _guard = WORKSHOP.lock().unwrap();
+    let shop = Workshop::new();
+    let mut s = shop.start(false, 1650, 960, 1.);
+    s.event(Event::ReducedMotion(true));
+    s.ctrl('b');
+    s.ctrl('d');
+    s.ctrl('d');
+    s.click(Role::Button, "Equalize panes");
+    for i in 0..3 {
+        let marker = format!("Pane number {}", i + 1);
+        let body = format!("## Review\n\n- wrap the list\n- test the table\n\n| Module | Value |\n|---|---|\n| Panel | 134 |\n\n~~~rust\nlet count = 42;\n~~~\n\n{marker} {}", "The visible paragraph follows the divider across frames. ".repeat(7));
+        s.say(i, &format!("text {body}"));
+        s.wait("rendered markdown", |tree| nodes(tree, Role::Text).iter().any(|n| n.name.starts_with(&marker)) && !has(tree, Role::Button, "Stop"));
+    }
+    let origin = s.pane(0).right() + 1.;
+    let widths = |s: &mut Stage, name: &str, i: usize| {
+        let tree = s.tree();
+        let mut result = Vec::new();
+        for (pane, tab) in nodes(&tree, Role::TabList).iter().enumerate() {
+            let marker = format!("Pane number {}", pane + 1);
+            let paragraph = nodes(&tree, Role::Text).into_iter().find(|n| n.name.starts_with(&marker)).unwrap();
+            let rect = paragraph.bounds;
+            eprintln!("reflow,{name},{i},{pane},{},{},{}", tab.bounds.w, rect.w, rect.h);
+            assert!(rect.w <= tab.bounds.w && rect.x >= tab.bounds.x - 1. && rect.right() <= tab.bounds.right() + 1.);
+            result.push((tab.bounds.w, rect.w, rect.h));
+        }
+        result
+    };
+    let initial = widths(&mut s, "initial", 0);
+    s.press((origin, 240.), MouseButton::Left);
+    for i in 0..=15 {
+        s.move_to((origin - 12. * i as f32, 240.));
+        widths(&mut s, "drag", i);
+        s.shot(&format!("drag-{i:03}"));
+    }
+    s.release((origin - 180., 240.), MouseButton::Left);
+    let narrow = widths(&mut s, "narrow", 0);
+    assert!(narrow[0].0 < initial[0].0 - 100.);
+    s.event(Event::ReducedMotion(false));
+    s.click(Role::Button, "Equalize panes");
+    let start = Instant::now();
+    for i in 0..=17 {
+        let at = start + Duration::from_millis(i as u64 * 16);
+        let frame = s.screen.shot(&mut At(&mut s.shell, at)).unwrap();
+        let current = widths(&mut s, "equalize", i);
+        if i >= 16 {
+            assert_eq!(current, initial);
+        }
+        if let Some(dir) = std::env::var_os("SYNTRA_SHOTS") {
+            #[cfg(windows)]
+            let pixels = frame.rgba;
+            #[cfg(target_os = "linux")]
+            let pixels = frame.pixels;
+            png(std::fs::File::create(std::path::Path::new(&dir).join(format!("equalize-{i:03}.png"))).unwrap(), s.size.0, s.size.1, &pixels);
+        }
+    }
+    s.close();
+}

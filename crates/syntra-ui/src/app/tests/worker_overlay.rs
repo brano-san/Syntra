@@ -76,6 +76,90 @@ fn workers_short_split_scrolls_without_covering_multiline_input() {
 
 use workers::{Op, list::State};
 
+#[test]
+fn long_worker_section_animates_visible_height_in_both_directions() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let mut cx = Window::default();
+    let mut gfx = Gfx::new(TestText, 1024);
+    let workers = (0..26)
+        .map(|i| {
+            let mut w = worker(&format!("w{i}"), "Review", WorkerKind::Agent, None);
+            if i >= 2 {
+                w.status = WorkerStatus::Completed;
+            }
+            w
+        })
+        .collect();
+    a.chats.get_mut(&id).unwrap().workers = Workers::restore(workers);
+    a.motion = true;
+    a.settings.reduce_motion = false;
+    let start = Instant::now();
+    let mut height = |a: &mut App, ms| {
+        a.frame(&mut gfx, FrameInfo { now: start + Duration::from_millis(ms), ..info(1280., 800.) });
+        a.surface.tree.nodes.iter().find(|n| n.role == Role::Menu).unwrap().bounds.h
+    };
+    a.show(Panel::Workers(id, None), Rect::default());
+    height(&mut a, 0);
+    let closed = height(&mut a, 250);
+    let fold = a.popup.as_ref().unwrap().entries.last().unwrap().action.clone();
+    assert_eq!(results(&a).len(), 2);
+    a.run(fold.clone(), Rect::default(), &mut cx);
+    assert_eq!(height(&mut a, 250), closed);
+    let opening = height(&mut a, 320);
+    let opened = height(&mut a, 475);
+    assert!(closed < opening && opening < opened - 10.);
+    assert_eq!(results(&a).len(), 26);
+    a.run(fold.clone(), Rect::default(), &mut cx);
+    assert_eq!(height(&mut a, 475), opened);
+    let closing = height(&mut a, 540);
+    assert!(closed < closing && closing < opened);
+    a.run(fold.clone(), Rect::default(), &mut cx);
+    assert!((height(&mut a, 540) - closing).abs() < 0.1);
+    assert_eq!(height(&mut a, 750), opened);
+    a.settings.reduce_motion = true;
+    a.run(fold.clone(), Rect::default(), &mut cx);
+    assert_eq!(height(&mut a, 751), closed);
+    a.run(fold, Rect::default(), &mut cx);
+    assert_eq!(height(&mut a, 752), opened);
+}
+
+#[test]
+fn running_sections_keep_independent_folds_during_updates_and_search() {
+    let mut a = scene(3);
+    let id = a.current().unwrap();
+    let mut cx = Window::default();
+    let mut gfx = Gfx::new(TestText, 1024);
+    let f = info(1180., 750.);
+    a.chats.get_mut(&id).unwrap().workers = Workers::restore(vec![worker("agent", "Audit", WorkerKind::Agent, None), worker("task", "Audit", WorkerKind::Task, None)]);
+    a.show(Panel::Workers(id, None), Rect::default());
+    a.frame(&mut gfx, f);
+    let folds: Vec<_> = a.popup.as_ref().unwrap().entries.iter().filter(|r| matches!(r.action, Action::WorkerControl(Op::Fold { .. }))).map(|r| r.action.clone()).collect();
+    assert_eq!(folds.len(), 2);
+    a.take_effects();
+    a.run(folds[0].clone(), Rect::default(), &mut cx);
+    assert_eq!(results(&a), ["task"]);
+    a.run(folds[1].clone(), Rect::default(), &mut cx);
+    a.chats.get_mut(&id).unwrap().workers.upsert(worker("new", "Audit", WorkerKind::Agent, None));
+    a.popup.as_mut().unwrap().workers_changed = true;
+    a.frame(&mut gfx, f);
+    assert!(results(&a).is_empty());
+    assert!(!a.popup.as_ref().unwrap().entries.iter().any(|r| matches!(r.action, Action::StopGroup(..))));
+    assert_eq!(a.surface.tree.nodes.iter().filter(|n| n.role == Role::MenuItem && n.expanded == Some(false)).count(), 2);
+    key(&mut a, &mut cx, Key::Char('f'), Mods::CTRL);
+    a.event(Event::Text("audit".into()), &mut cx);
+    assert_eq!(results(&a).len(), 3);
+    a.run(folds[0].clone(), Rect::default(), &mut cx);
+    assert_eq!(results(&a), ["task"]);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    assert!(results(&a).is_empty());
+    a.run(folds[0].clone(), Rect::default(), &mut cx);
+    assert_eq!(results(&a).len(), 2);
+    key(&mut a, &mut cx, Key::Space, Mods::NONE);
+    assert!(results(&a).is_empty());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_))));
+}
+
 fn results(a: &App) -> Vec<&str> {
     a.popup
         .as_ref()
@@ -251,21 +335,21 @@ fn worker_chevron_reverses_at_current_angle_and_respects_reduced_motion() {
         a.frame(&mut gfx, FrameInfo { now: start + Duration::from_millis(ms), ..info(1300., 800.) });
         a.surface.worker_motion.angle(id)
     };
-    assert_eq!(draw(&mut a, 0), -90.);
+    assert_eq!(draw(&mut a, 0), 0.);
     a.show(Panel::Workers(id, None), Rect::default());
     draw(&mut a, 10);
     let mid = draw(&mut a, 60);
-    assert!((-90.0..90.).contains(&mid) && mid > -90.);
+    assert!(mid > -90. && mid < 0.);
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     assert_eq!(draw(&mut a, 60), mid);
     let leaving = draw(&mut a, 100);
-    assert!(leaving < mid && leaving > -90.);
+    assert!(leaving > mid && leaving < 0.);
     a.show(Panel::Workers(id, None), Rect::default());
     assert_eq!(draw(&mut a, 100), leaving);
-    assert_eq!(draw(&mut a, 350), 90.);
+    assert_eq!(draw(&mut a, 350), -90.);
     a.settings.reduce_motion = true;
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
-    assert_eq!(draw(&mut a, 351), -90.);
+    assert_eq!(draw(&mut a, 351), 0.);
 }
 
 #[test]

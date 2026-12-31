@@ -19,7 +19,7 @@ fn completed_chats_can_send_again_while_two_background_tasks_keep_running() {
         s.answer("next-reply");
         s.wait("next turn completes while tasks remain available", idle);
         s.click(Role::Button, "0 agents · 2 tasks");
-        s.wait("two live tasks remain accessible", |t| has(t, Role::Heading, "Background tasks · 2"));
+        s.wait("two live tasks remain accessible", |t| has(t, Role::MenuItem, "Background tasks · 2"));
         s.close();
     }
 }
@@ -32,6 +32,15 @@ fn agents_take_precedence_while_both_groups_run() {
     s.event(syntra_gfx::input::Event::ReducedMotion(true));
     s.open_workers();
     s.shot("workers");
+    s.click(Role::MenuItem, "Running agents · 2");
+    assert_eq!(count(&s.tree(), Role::MenuItem, "Review changes"), 0);
+    assert_eq!(count(&s.tree(), Role::MenuItem, "Run background tests"), 3);
+    s.shot("agents-folded");
+    s.click(Role::MenuItem, "Background tasks · 3");
+    assert_eq!(count(&s.tree(), Role::MenuItem, "Run background tests"), 0);
+    s.shot("both-folded");
+    s.click(Role::MenuItem, "Background tasks · 3");
+    assert_eq!(count(&s.tree(), Role::MenuItem, "Run background tests"), 3);
     s.click(Role::MenuItem, "Stop all agents");
     assert_eq!(count(&s.tree(), Role::Button, "2 agents · 3 tasks"), 1);
     s.click(Role::MenuItem, "Confirm stop");

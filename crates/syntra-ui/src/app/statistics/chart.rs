@@ -35,6 +35,23 @@ pub(super) fn viewport(r: &Report, tracked: bool) -> &[Bucket] {
     &r.chart
 }
 
+pub(super) fn narrower(r: &Report) -> bool {
+    !r.indexing && viewport(r, true).len() < r.chart.len()
+}
+
+pub(super) fn coverage(r: &Report, loading: bool, ru: bool) -> Option<&'static str> {
+    let say = |en, other| if ru { other } else { en };
+    if loading || r.indexing {
+        Some(say("Loading coverage…", "Загружаем данные о наблюдениях…"))
+    } else if !r.chart.iter().any(|b| b.tracked) {
+        Some(say("No tracking data for this period.", "За этот период нет наблюдений."))
+    } else if !narrower(r) {
+        Some(say("All selected dates are already tracked.", "Все выбранные даты уже охвачены наблюдениями."))
+    } else {
+        None
+    }
+}
+
 pub(super) fn preference(saved: Option<u8>, metric: Metric) -> usize {
     usize::from(saved.filter(|&i| i < 5 && (metric.additive() || !matches!(i, 2 | 4))).unwrap_or(1))
 }
@@ -108,25 +125,28 @@ fn trace<B: TextBackend>(ui: &mut Ui<'_, B>, samples: &[Option<Point>], straight
 }
 
 impl App {
-    fn stats_scope<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: &Report, area: Rect) -> f32 {
+    pub(super) fn stats_scope<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: &Report, area: Rect) -> f32 {
         let (p, k) = (ui.palette, ui.scale);
         let full = ui.say("Full range", "Весь период");
         let zoom = ui.say("Tracked dates", "Дни наблюдения");
-        let available = viewport(r, true).len() < r.chart.len();
+        let hint = coverage(r, self.stats.loading, ui.russian);
+        let available = hint.is_none();
         let widths = [full, zoom].map(|s| ui.measure(s, Style::Control) + 20. * k);
         let width = widths[0] + widths[1] + 4. * k;
+        let area = Rect { w: area.w - 38. * k, ..area };
         let y = area.y + if area.w < width + 120. * k { 36. * k } else { 0. };
         let mut x = area.right() - width + 2. * k;
         ui.gfx.dl.round_rect(Rect::new(x - 2. * k, y, width, 30. * k), p.input, 7. * k);
         for (i, label) in [full, zoom].into_iter().enumerate() {
             let enabled = i == 0 || available;
-            let active = (self.stats.tracked && available) == (i == 1);
+            let active = (self.stats.tracked && viewport(r, true).len() < r.chart.len()) == (i == 1);
             let bounds = Rect::new(x, y + 2. * k, widths[i], 26. * k);
-            let action = if enabled { Action::Stats(Op::Tracked(i == 1)) } else { Action::Disabled };
+            let action = if enabled { Action::Stats(Op::Tracked(i == 1)) } else { Action::Stats(Op::Coverage) };
             if active || enabled && ui.hovered(bounds) {
                 ui.gfx.dl.round_rect(bounds, if active { p.selected } else { p.hover }, 5. * k);
             }
-            if enabled && self.focused.as_ref() == Some(&action) {
+            let focused = self.focused.as_ref() == Some(&action);
+            if focused {
                 ui.gfx.dl.outline(bounds, p.focus, 5. * k, k);
             }
             paint::center(
@@ -142,12 +162,35 @@ impl App {
                     p.secondary
                 },
             );
-            if let Some(node) = self.surface.put(bounds, action, Role::ToggleButton, label) {
+            let wrapper = if enabled { bounds } else { bounds.inset(-2. * k, -2. * k) };
+            if let Some(node) = self.surface.put(wrapper, action, Role::ToggleButton, label) {
                 node.selected = Some(active);
+                if let Some(hint) = hint.filter(|_| !enabled) {
+                    node.enabled = false;
+                    node.focusable = true;
+                    node.help = Some(hint.to_owned());
+                    if focused || ui.hovered(wrapper) {
+                        self.stats.day_tip = Some((node.bounds, hint.to_owned()));
+                    }
+                }
             }
             x += widths[i];
         }
-        y + 38. * k
+        let gear = Rect::new(area.right() + 8. * k, y, 30. * k, 30. * k);
+        let action = Action::Stats(Op::Menu(Menu::Trends));
+        let name = ui.say("Trend settings", "Настройки динамики");
+        let open = self.popup.as_ref().is_some_and(|p| p.kind == Panel::Stats(Menu::Trends));
+        ui.gfx.dl.round_rect(gear, if open || ui.hovered(gear) { p.selected } else { p.input }, 6. * k);
+        paint::sidebar_icon(ui, L::Settings, gear.x + 15. * k, gear.y + 15. * k);
+        if self.focused.as_ref() == Some(&action) {
+            ui.gfx.dl.outline(gear, p.focus, 6. * k, k);
+        }
+        if let Some(n) = self.surface.put(gear, action, Role::Button, name) {
+            n.expanded = Some(open);
+            n.help = Some(name.to_string());
+            n.show_help = true;
+        }
+        y + 34. * k
     }
     fn plot_cursor<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, plot: Rect, idx: usize, buckets: &[Bucket], label: &str) -> Option<usize> {
         let action = Action::Stats(Op::Plot(idx));
@@ -211,21 +254,13 @@ impl App {
         self.stats_heading(ui, Rect::new(x, y, w, 28. * k), heading);
         y = self.stats_scope(ui, r, Rect::new(x, y, w, 30. * k));
         let buckets = viewport(r, self.stats.tracked);
-        let mut left = x;
-        let mut controls = vec![(metric(metric_id, ru), Menu::Metric), (dimension(dim, ru), Menu::Group), (interval(r.interval, ru), Menu::Interval), (chart_name(kind, ru), Menu::Chart)];
+        let mut summary = format!("{} · {} · {} · {}", metric(metric_id, ru), dimension(dim, ru), interval(r.interval, ru), chart_name(kind, ru));
         if kind < 3 {
-            controls.push((menus::line_mode(self.settings.statistics_straight, ru), Menu::Lines));
+            summary.push_str(" · ");
+            summary.push_str(menus::line_mode(self.settings.statistics_straight, ru));
         }
-        for (label, m) in controls {
-            let width = ui.measure(label, Style::Control) + 44. * k;
-            if left + width > x + w {
-                left = x;
-                y += 34. * k;
-            }
-            self.stats_button(ui, Rect::new(left, y, width, 30. * k), Op::Menu(m), label);
-            left += width + 7. * k;
-        }
-        y += 45. * k;
+        ui.label(Rect::new(x, y, w, 22. * k), &summary, Style::Caption, p.secondary);
+        y += 34. * k;
         let names = r.chart.iter().flat_map(|b| b.series.keys()).collect::<BTreeSet<_>>();
         let mut pos = x;
         for key in &names {
@@ -323,6 +358,8 @@ impl App {
                 let mut text = format!("{} · {}\n{}", metric(metric_id, ru), r.zone, b.timestamp);
                 if !b.tracked {
                     text.push_str(ui.say("\nUntracked", "\nНет наблюдений"));
+                } else if b.totals.turns == 0 {
+                    text.push_str(ui.say("\nNo activity", "\nНет активности"));
                 }
                 ui.gfx.dl.rect(Rect::new(tick(i), plot.y, k, plot.h), p.secondary);
                 let mut cumulative = 0.;
@@ -346,74 +383,167 @@ impl App {
         plot.bottom() + 44. * k
     }
 
+    pub(super) fn token_info<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, bounds: Rect, i: usize, label: &str, tip: String) {
+        let action = Action::Stats(Op::TokenInfo(i));
+        let focused = self.focused.as_ref() == Some(&action);
+        if let Some(node) = self.surface.put(bounds, action, Role::Button, label) {
+            if focused {
+                ui.gfx.dl.outline(bounds, ui.palette.focus, 5. * ui.scale, ui.scale);
+            }
+            if focused || ui.hovered(bounds) {
+                self.stats.day_tip = Some((node.bounds, tip.clone()));
+            }
+            node.help = Some(tip);
+        }
+    }
+
     pub(super) fn stats_cache<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: &Report, area: Rect, mut y: f32) -> f32 {
         let (p, k, ru) = (ui.palette, ui.scale, ui.russian);
         let x = area.x;
-        let width = (area.w - 100. * k).max(k);
-        let labels = [ui.say("Read", "Из кеша"), ui.say("Miss", "Мимо кеша"), ui.say("Cache unknown", "Кеш неизвестен"), ui.say("Output", "Выход"), ui.say("Hit rate", "Попадания")];
-        let colors = [p.blue, p.green, p.secondary, p.amber, p.accent];
+        let rate = self.stats.cache_rate;
+        let modes = [ui.say("Token volume", "Объём токенов"), ui.say("Cache hit rate", "Доля попаданий")];
         let mut left = x;
-        for (i, (label, color)) in labels.into_iter().zip(colors).enumerate() {
-            if i == 2 && r.total.input == r.total.cache_base {
+        let width = (modes.into_iter().map(|name| ui.measure(name, Style::Control)).fold(0., f32::max) + 20. * k).min((area.w - 36. * k) / 2.);
+        ui.gfx.dl.round_rect(Rect::new(x, y, width * 2., 30. * k), p.input, 7. * k);
+        for (i, label) in modes.into_iter().enumerate() {
+            let active = (i == 1) == rate;
+            let action = Action::Stats(Op::CacheRate(i == 1));
+            let bounds = Rect::new(left, y, width, 30. * k).inset(2. * k, 2. * k);
+            if active || ui.hovered(bounds) {
+                ui.gfx.dl.round_rect(bounds, if active { p.selected } else { p.hover }, 5. * k);
+            }
+            if self.focused.as_ref() == Some(&action) {
+                ui.gfx.dl.outline(bounds, p.focus, 5. * k, k);
+            }
+            paint::center(ui, bounds, label, Style::Control, if active { p.text } else { p.secondary });
+            if let Some(n) = self.surface.put(bounds, action, Role::Button, label) {
+                n.selected = Some(active);
+            }
+            left += width;
+        }
+        let info = Rect::new(left + 5. * k, y, 30. * k, 30. * k);
+        ui.gfx.dl.outline(info.inset(6. * k, 6. * k), p.secondary, 9. * k, k);
+        paint::center(ui, info, "i", Style::Caption, p.secondary);
+        let tip = format!(
+            "{}\n{}   {} / {}",
+            ui.say("Cached reads ÷ input with known cache reads.", "Чтения из кеша / вход с известными чтениями."),
+            ui.say("Covered input", "Учтено входных токенов"),
+            display(Metric::Input, r.total.cache_base.map(|v| v as f64), ru, true),
+            display(Metric::Input, r.total.value(Metric::Input), ru, true)
+        );
+        self.token_info(ui, info, 5, ui.say("Cache coverage", "Охват данных о кеше"), tip);
+        y += 35. * k;
+        let labels = [ui.say("Reads", "Чтение"), ui.say("Misses", "Промахи"), ui.say("Output", "Выход")];
+        let colors = [p.blue, p.green, p.amber];
+        left = x;
+        let axis = if rate { Metric::Hit } else { Metric::Tokens };
+        let mut axis_name = format!("{} · {}", metric(axis, ru), interval(r.interval, ru));
+        if rate {
+            axis_name.push_str(&format!("   {}", display(Metric::Hit, r.total.value(Metric::Hit), ru, true)));
+        }
+        let axis_width = ui.measure(&axis_name, Style::Control) + 24. * k;
+        ui.label(Rect::new(left, y, axis_width, 24. * k), &axis_name, Style::Control, p.secondary);
+        left += axis_width;
+        for (i, color) in colors.into_iter().chain([p.track.alpha(65)]).enumerate() {
+            if i < 3 && rate || i == 3 && !r.chart.iter().any(|b| !b.tracked) {
                 continue;
             }
-            let w = ui.measure(label, Style::Control) + 32. * k;
+            let hidden = self.stats.muted.get(i).copied().unwrap_or_default();
+            let label = labels.get(i).copied().unwrap_or_else(|| ui.say("Untracked", "Нет наблюдений"));
+            let w = ui.measure(label, Style::Control) + 30. * k;
             if left + w > area.right() {
                 left = x;
-                y += 24. * k;
+                y += 26. * k;
             }
-            ui.gfx.dl.circle(Rect::new(left, y + 7. * k, 8. * k, 8. * k), color);
-            ui.label(Rect::new(left + 14. * k, y, w - 18. * k, 22. * k), label, Style::Control, p.text);
+            let bounds = Rect::new(left, y, w, 24. * k);
+            let dot = Rect::new(left + 5. * k, y + 8. * k, 8. * k, 8. * k);
+            if i < 3 {
+                let action = Action::Stats(Op::CacheSeries(i));
+                if ui.hovered(bounds) {
+                    ui.gfx.dl.round_rect(bounds, p.hover, 5. * k);
+                }
+                if self.focused.as_ref() == Some(&action) {
+                    ui.gfx.dl.outline(bounds, p.focus, 5. * k, k);
+                }
+                if let Some(n) = self.surface.put(bounds, action, Role::Button, label) {
+                    n.selected = Some(!hidden);
+                }
+                ui.gfx.dl.circle(dot, if hidden { p.decoration } else { color });
+            } else {
+                ui.gfx.dl.rect(dot, color);
+            }
+            ui.label(Rect::new(left + 18. * k, y, w - 18. * k, 24. * k), label, Style::Control, if hidden { p.decoration } else { p.text });
             left += w;
         }
-        let bars = Rect::new(x + 86. * k, y + 37. * k, width, 102. * k);
-        let line = Rect::new(bars.x, bars.bottom() + 24. * k, width, 66. * k);
-        let full = Rect::new(bars.x, bars.y, width, line.bottom() - bars.y);
-        let bottom = line.bottom() + 45. * k;
+        let plot = Rect::new(x + 86. * k, y + 38. * k, (area.w - 100. * k).max(k), 174. * k);
+        let bottom = plot.bottom() + 40. * k;
         if bottom < area.y || y > area.bottom() {
             return bottom;
         }
-        let high = r.chart.iter().map(|b| b.totals.input.unwrap_or_default().saturating_add(b.totals.output.unwrap_or_default())).max().unwrap_or_default().max(4).div_ceil(4) as f64 * 4.;
-        self.plot_axis(ui, &r.chart, bars, Metric::Tokens, high);
-        self.plot_axis(ui, &r.chart, line, Metric::Hit, 100.);
-        self.plot_dates(ui, &r.chart, r.interval, line);
-        let selected = self.plot_cursor(ui, full, 1, &r.chart, metric(Metric::Hit, ru));
-        let step = width / r.chart.len().max(1) as f32;
-        let bar = (step * 0.74).clamp(1., 48. * k);
-        let mut samples = vec![None; r.chart.len()];
-        for (i, b) in r.chart.iter().enumerate() {
-            let t = &b.totals;
-            let cx = bars.x + (i as f32 + 0.5) * step;
-            let unknown = t.input.map(|a| a.saturating_sub(t.cache_base.unwrap_or_default()));
-            let miss = t.cache_base.zip(t.cached).map(|(a, b)| a.saturating_sub(b));
-            let counts = [t.cached, miss, unknown, t.output];
-            let mut bot = bars.bottom();
-            for (v, c) in counts.into_iter().zip(colors) {
-                let h = (v.unwrap_or_default() as f64 / high) as f32 * bars.h;
-                bot -= h;
-                ui.gfx.dl.rect(Rect::new(cx - bar * 0.5, bot, bar, h), c.alpha(214));
+        let visible = (0..3).filter(|i| !self.stats.muted[*i]).collect::<Vec<_>>();
+        let mut high = if rate { 100. } else { 4_f64 };
+        if !rate {
+            for b in r.chart.iter().filter(|b| b.tracked) {
+                let counts = volumes(&b.totals);
+                for i in &visible {
+                    if let Some(n) = counts[*i] {
+                        high = high.max(n as f64);
+                    }
+                }
             }
-            if let Some(hit) = t.value(Metric::Hit).filter(|_| b.tracked) {
-                let top = line.bottom() - hit as f32 * line.h / 100.;
-                samples[i] = Some((cx, top, line.bottom()));
+        }
+        high = (high / 4.).ceil() * 4.;
+        self.plot_axis(ui, &r.chart, plot, axis, high);
+        self.plot_dates(ui, &r.chart, r.interval, plot);
+        let selected = self.plot_cursor(ui, plot, 1, &r.chart, &axis_name);
+        let step = plot.w / r.chart.len().max(1) as f32;
+        let bar = (step * 0.8 / visible.len().max(1) as f32).min(42. * k);
+        let mut samples = Vec::with_capacity(r.chart.len());
+        let mut measured = false;
+        for (i, b) in r.chart.iter().enumerate() {
+            let cx = plot.x + (i as f32 + 0.5) * step;
+            let counts = volumes(&b.totals);
+            let hit = b.totals.value(Metric::Hit).filter(|_| b.tracked);
+            if rate {
+                let point = hit.map(|v| (cx, plot.bottom() - v as f32 * plot.h / 100., plot.bottom()));
+                measured |= point.is_some();
+                samples.push(point);
+            } else if b.tracked {
+                for (j, &idx) in visible.iter().enumerate() {
+                    if let Some(value) = counts[idx] {
+                        measured = true;
+                        let h = (value as f64 / high) as f32 * plot.h;
+                        let start = cx + bar * (j as f32 - visible.len() as f32 * 0.5);
+                        ui.gfx.dl.round_rect(Rect::new(start, plot.bottom() - h, bar * 0.91, h), colors[idx], (bar * 0.1).min(3. * k));
+                    }
+                }
             }
             if selected == Some(i) {
-                ui.gfx.dl.rect(Rect::new(cx, full.y, k, full.h), p.secondary);
+                ui.gfx.dl.rect(Rect::new(cx, plot.y, k, plot.h), p.secondary);
                 let mut tip = b.timestamp.clone();
                 if !b.tracked {
                     tip.push_str(ui.say("\nUntracked", "\nНет наблюдений"));
+                } else if b.totals.turns == 0 {
+                    tip.push_str(ui.say("\nNo activity", "\nНет активности"));
+                } else {
+                    for (value, label) in counts.into_iter().zip(labels) {
+                        tip.push_str(&format!("\n{label}   {}", display(Metric::Tokens, value.map(|n| n as f64), ru, true)));
+                    }
+                    tip.push_str(&format!("\n{}   {} / {}   {}", modes[1], display(Metric::Cached, b.totals.value(Metric::Cached), ru, true), display(Metric::Input, b.totals.cache_base.map(|n| n as f64), ru, true), display(Metric::Hit, hit, ru, true)));
                 }
-                for (value, label) in counts.into_iter().zip(labels) {
-                    tip.push_str(&format!("\n{label}   {}", display(Metric::Tokens, value.map(|n| n as f64), ru, true)));
-                }
-                tip.push_str(&format!("\n{}   {}", labels[4], display(Metric::Hit, t.value(Metric::Hit), ru, true)));
                 self.stats.tooltip = Some(tip);
             }
         }
-        trace(ui, &samples, self.settings.statistics_straight, false, p.accent);
-        if r.total.value(Metric::Hit).is_none() {
-            paint::center(ui, line, ui.say("No cache measurements", "Нет замеров кеша"), Style::Control, p.secondary);
+        if rate {
+            trace(ui, &samples, true, false, p.accent);
+        }
+        if !measured {
+            paint::center(ui, plot, ui.say("No measurements", "Нет замеров"), Style::Control, p.secondary);
         }
         bottom
     }
+}
+
+pub(super) fn volumes(t: &syntra_core::statistics::Totals) -> [Option<u64>; 3] {
+    [t.cached, t.cache_base.zip(t.cached).and_then(|(base, read)| base.checked_sub(read)), t.output]
 }

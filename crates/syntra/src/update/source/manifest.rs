@@ -52,6 +52,7 @@ pub(super) fn authenticate(mut offer: Offer, bytes: &[u8], key: &str) -> Result<
     if !matched {
         return Err(Failure::Signature);
     }
+    offer.envelope = std::str::from_utf8(bytes).map_err(|_| Failure::Invalid)?.into();
     offer.release.notes = manifest.notes.trim().chars().filter(|c| !c.is_control() || matches!(c, '\t' | '\n')).take(32768).collect();
     Ok(offer)
 }

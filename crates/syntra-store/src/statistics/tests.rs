@@ -99,6 +99,7 @@ fn make(count: usize) -> Connection {
             stmt.execute((entry.session, entry.block, entry.at, encode(&(ENTRY_VERSION, &entry)).unwrap())).unwrap();
         }
     }
+    begin_coverage(&tx, Timestamp::now().as_millisecond()).unwrap();
     tx.commit().unwrap();
     db
 }
@@ -224,4 +225,37 @@ fn chat_history_has_bounded_stable_pages_and_filtered_drill_down() {
     let empty = query(&db, &q, &Task::Load, || false).unwrap();
     assert_eq!(empty.history_count, 0);
     assert!(empty.chats.is_empty());
+}
+
+#[test]
+fn chart_coverage_splits_coarse_edges_and_survives_empty_filters() {
+    let db = make(1);
+    db.execute("DELETE FROM statistics_cursor", []).unwrap();
+    let now = Zoned::now();
+    let from = now.date().checked_sub(10.days()).unwrap().to_string();
+    let to = now.date().tomorrow().unwrap().to_string();
+    for interval in [Interval::Day, Interval::Week, Interval::Month] {
+        let q = Query { range: Range::Custom(from.clone(), to.clone()), interval, search: "no such match".into(), ..Default::default() };
+        let r = query(&db, &q, &Task::Load, || false).unwrap();
+        assert_eq!(r.total.turns, 0);
+        assert!(r.chart.iter().any(|b| b.tracked));
+        assert!(!r.chart.first().unwrap().tracked);
+        assert!(!r.chart.last().unwrap().tracked);
+    }
+}
+
+#[test]
+fn coverage_outlives_the_first_chat_and_restarts_on_clear() {
+    let db = make(5);
+    let q = Query { range: Range::All, ..Default::default() };
+    let read = || query(&db, &q, &Task::Load, || false).unwrap();
+    let first = read().first;
+    db.execute("DELETE FROM statistics", []).unwrap();
+    begin_coverage(&db, Timestamp::now().as_millisecond()).unwrap();
+    let empty = read();
+    assert_eq!(empty.first, first);
+    assert_eq!(empty.total.turns, 0);
+    assert!(empty.chart.iter().all(|b| b.tracked));
+    clear(&db).unwrap();
+    assert_eq!(read().first, Zoned::now().date().to_string());
 }

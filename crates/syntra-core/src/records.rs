@@ -66,6 +66,7 @@ impl SessionMeta {
         if !self.titled_by_user {
             self.title.clear();
         }
+        self.settings.resume_window = None;
         self.external_id = None;
         self.history = Arc::new(SessionHistory { login: self.history.login, account: self.history.account, ..Default::default() });
     }
@@ -272,6 +273,8 @@ pub struct QuestionGroup {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuestionInput {
     #[serde(default)]
+    pub other: Option<bool>,
+    #[serde(default)]
     pub choices: Vec<usize>,
     pub choice: Option<usize>,
     pub text: String,
@@ -473,6 +476,9 @@ pub struct Settings {
     pub statistics_straight: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statistics_chart: Option<u8>,
+    pub statistics_metric: crate::statistics::Metric,
+    pub statistics_group: crate::statistics::Dimension,
+    pub statistics_interval: crate::statistics::Interval,
     pub statistics_range: crate::statistics::Range,
     pub sidebar: SidebarPreferences,
     pub activity_detail: ActivityDetail,
@@ -524,6 +530,7 @@ pub struct Settings {
     pub always_close: bool,
     pub restore_workspace: bool,
     pub continue_in_background: bool,
+    pub background_notice_shown: bool,
     #[serde(default)]
     pub provider_paths: Vec<(ProviderKind, crate::target::Target, String)>,
     pub shortcuts: std::collections::BTreeMap<String, String>,
@@ -577,6 +584,9 @@ impl Default for Settings {
             table_zoom: 100,
             statistics_straight: false,
             statistics_chart: None,
+            statistics_metric: Default::default(),
+            statistics_group: Default::default(),
+            statistics_interval: Default::default(),
             statistics_range: Default::default(),
             sidebar: SidebarPreferences::default(),
             activity_detail: ActivityDetail::Standard,
@@ -625,6 +635,7 @@ impl Default for Settings {
             project_icons: true,
             always_close: false,
             restore_workspace: true,
+            background_notice_shown: false,
             continue_in_background: cfg!(any(windows, target_os = "linux")),
             shortcuts: Default::default(),
         }

@@ -7,6 +7,7 @@ use syntra_core::target::TargetPath;
 mod questions;
 mod calls;
 mod retired;
+mod warnings;
 mod limits;
 
 const SID: SessionId = SessionId(1);
@@ -55,7 +56,12 @@ fn ready() -> (CodexAdapter, Outbox) {
 }
 
 fn send() -> AgentCommand {
-    AgentCommand::Send { message: "client".into(), text: "hello".into(), attachments: vec![], settings: ProviderSettings { awaiting_catalog: false, model: Some("m".into()), effort: Some("low".into()), permissions: PermissionMode::AcceptEdits, fast: false } }
+    AgentCommand::Send {
+        message: "client".into(),
+        text: "hello".into(),
+        attachments: vec![],
+        settings: ProviderSettings { resume_window: None, awaiting_catalog: false, model: Some("m".into()), effort: Some("low".into()), permissions: PermissionMode::AcceptEdits, fast: false },
+    }
 }
 
 fn turn(thread: &str, id: &str, status: &str) -> Value {

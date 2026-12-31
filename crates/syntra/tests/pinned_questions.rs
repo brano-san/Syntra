@@ -91,6 +91,10 @@ fn paged_claude_request_is_submitted_as_a_single_batch() {
     s.click(Role::ToggleButton, "Windows");
     s.click(Role::ToggleButton, "Linux");
     s.shot("question-checks");
+    s.click(Role::Edit, "Your answer");
+    s.text("Not included");
+    s.click(Role::ToggleButton, "Include custom answer");
+    assert_eq!(s.node(Role::ToggleButton, "Include custom answer").selected, Some(false));
     next(&mut s);
     s.click(Role::Edit, "Your answer");
     s.text("Keep my input");
@@ -100,12 +104,15 @@ fn paged_claude_request_is_submitted_as_a_single_batch() {
     s.click(Role::Edit, "Your answer");
     s.text("French");
     next(&mut s);
+    assert_eq!(s.node(Role::Edit, "Your answer").value.as_deref(), Some("Not included"));
     assert_eq!(s.node(Role::ToggleButton, "Windows").selected, Some(true));
     assert_eq!(s.node(Role::ToggleButton, "Linux").selected, Some(true));
     next(&mut s);
     assert_eq!(s.node(Role::Edit, "Your answer").value.as_deref(), Some("Keep my input"));
     s.click(Role::Button, "Send");
-    s.wait("one batch", |t| !has(t, Role::Edit, "Your answer") && nodes(t, Role::Text).iter().any(|n| n.name.starts_with("Answered:") && shows(n, "French") && shows(n, "Windows, Linux") && shows(n, "Keep my input")) && !has(t, Role::Button, "Stop"));
+    s.wait("one batch", |t| {
+        !has(t, Role::Edit, "Your answer") && nodes(t, Role::Text).iter().any(|n| n.name.starts_with("Answered:") && shows(n, "French") && shows(n, "Windows, Linux") && !shows(n, "Not included") && shows(n, "Keep my input")) && !has(t, Role::Button, "Stop")
+    });
     s.shot("question-cards");
     let mut s = s.restart(false, 1.25);
     s.wait("cards after restore", |t| ["French", "Windows, Linux", "Keep my input"].iter().all(|v| nodes(t, Role::Text).iter().filter(|n| n.name == *v).count() == 1));

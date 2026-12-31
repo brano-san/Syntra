@@ -277,10 +277,13 @@ struct Interactions {
     codex: bool,
     acp: bool,
     can_grant: bool,
+    pane_height: f32,
     disclosure: Option<(Expanded, Instant)>,
+    arrows: HashMap<u64, (Instant, crate::app::Tween)>,
     prompt_motion: Option<prompts::Motion>,
     prompt_search: Option<prompts::Search>,
     hits: Vec<Hit>,
+    approval_reveal: Vec<(u64, Region, f32)>,
     missing: Vec<(Rect, BlockId)>,
     texts: Vec<TextHit>,
     nodes: Vec<Node>,
@@ -369,6 +372,14 @@ impl TranscriptView {
             self.interact.dismissed_questions.extend_from_slice(dismissed);
             self.idle = None;
         }
+    }
+
+    pub(crate) fn set_pane_height(&mut self, height: f32) -> bool {
+        if self.interact.pane_height == height {
+            return false;
+        }
+        self.interact.pane_height = height;
+        true
     }
 
     pub fn set_provider(&mut self, provider: ProviderKind) -> bool {

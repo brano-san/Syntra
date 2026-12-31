@@ -57,9 +57,9 @@ impl Motion {
     }
     pub(in crate::app) fn angle(&self, id: SessionId) -> f32 {
         if self.owner == Some(id) {
-            self.turn * 180. - 90.
+            -90. * self.turn
         } else {
-            -90.
+            0.
         }
     }
     pub(in crate::app) fn exit<B: TextBackend>(&self, ui: &mut Ui<'_, B>) {
@@ -81,9 +81,9 @@ impl Motion {
 #[derive(Default)]
 pub(super) struct Layout {
     positions: Vec<f32>,
-    clip: ByKind<Option<(f32, f32)>>,
+    clip: BySection<Option<(f32, f32)>>,
     height: f32,
-    key: Option<(f32, f32, ByKind<f32>)>,
+    key: Option<(f32, f32, BySection<f32>)>,
 }
 impl Popup {
     pub(in crate::app) fn worker_wheel(&mut self, by: f32, animate: bool) {
@@ -132,7 +132,7 @@ impl List {
     }
 }
 impl Layout {
-    fn arrange(&mut self, rows: &[Item], line: f32, k: f32, amount: ByKind<f32>, closing: &ByKind<Vec<Item>>) {
+    fn arrange(&mut self, rows: &[Item], line: f32, k: f32, amount: BySection<f32>, closing: &BySection<Vec<Item>>) {
         if self.key == Some((line, k, amount)) && self.positions.len() == rows.len() {
             return;
         }
@@ -142,7 +142,7 @@ impl Layout {
         let mut y = 0.;
         let mut group: Option<usize> = None;
         for (i, item) in rows.iter().enumerate() {
-            if matches!(item.decor, Decor::Header(_) | Decor::Fold(..)) {
+            if matches!(item.action, A::WorkerControl(Op::Fold { .. })) {
                 if let Some(slot) = group.take() {
                     let Some((start, _)) = self.clip[slot] else { continue };
                     y = start + (y - start) * amount[slot];
@@ -153,18 +153,16 @@ impl Layout {
                 }
             }
             if matches!(item.decor, Decor::Stop) {
-                self.positions.push(y - line);
+                self.positions.push(self.positions.last().copied().unwrap_or_default());
                 continue;
             }
             self.positions.push(y);
             y += line;
-            if let Decor::Fold(kind, open) = item.decor {
-                let slot = kind as usize;
+            if let A::WorkerControl(Op::Fold { kind, active }) = item.action {
+                let slot = section_index(kind, active);
                 self.clip[slot] = Some((y, y));
                 group = Some(slot);
-                if !open {
-                    y += closing[slot].len() as f32 * line;
-                }
+                y += closing[slot].len() as f32 * line;
             }
         }
         if let Some(slot) = group {
@@ -178,51 +176,52 @@ impl Layout {
         }
         self.height = y;
     }
+
+    fn visible_height(&self, limit: f32, amount: BySection<f32>) -> f32 {
+        let mut height = self.height.min(limit);
+        for (clip, t) in self.clip.iter().zip(amount) {
+            if let Some((start, end)) = clip {
+                let rest = self.height - (end - start);
+                if rest < limit {
+                    height = height.min(rest + (limit - rest) * t);
+                }
+            }
+        }
+        height
+    }
 }
 
-fn section<B: TextBackend>(sf: &mut Surface, ui: &mut Ui<'_, B>, r: Rect, item: &Item, selected: bool, angle: f32) {
+fn section<B: TextBackend>(sf: &mut Surface, ui: &mut Ui<'_, B>, mut r: Rect, entries: &[Item], selected: Option<usize>, angle: f32, open: bool) {
     let (p, k) = (ui.palette, ui.scale);
     let mid = r.y + r.h / 2.;
-    let folded = matches!(item.decor, Decor::Fold(..));
-    let enabled = item.action != A::Disabled;
-    let mut x = r.x + 7. * k;
-    let mut right = r.right() - 6. * k;
-    let name = if let Decor::Header(header) = &item.decor {
-        if enabled {
-            let width = (ui.measure(&item.name, Style::Caption) + 16. * k).min(r.w * 0.52);
-            let stop = Rect::new(r.right() - width, mid - 14. * k, width, 28. * k);
-            let hot = selected || ui.hovered(stop);
-            if hot {
-                ui.gfx.dl.round_rect(stop, p.red.alpha(30), 6. * k);
-            }
-            let label = presentation::shorten(ui, &item.name, stop.w - 10. * k, Style::Caption);
-            paint::center(ui, stop, &label, Style::Caption, if hot { p.red } else { p.secondary });
-            sf.put(stop, item.action.clone(), Role::MenuItem, &item.name);
-            right = stop.x - 6. * k;
+    if let Some(stop_item) = entries.get(1).filter(|i| matches!(i.action, A::Open(Panel::Confirm(..)))) {
+        let width = (ui.measure(&stop_item.name, Style::Caption) + 16. * k).min(r.w * 0.52);
+        let stop = Rect::new(r.right() - width, mid - 14. * k, width, 28. * k);
+        let hot = selected == Some(1) || ui.hovered(stop);
+        if hot {
+            ui.gfx.dl.round_rect(stop, p.red.alpha(30), 6. * k);
         }
-        header
-    } else {
-        if enabled {
-            if selected || ui.hovered(r) {
-                ui.gfx.dl.round_rect(r.inset(0., k), p.hover, 6. * k);
-            }
-            ui.gfx.dl.chevron((x + 4. * k, mid), 8. * k, angle * 90., 1.4 * k, p.secondary);
-            x += 17. * k;
-        }
-        &item.name
-    };
+        let label = presentation::shorten(ui, &stop_item.name, stop.w - 10. * k, Style::Caption);
+        paint::center(ui, stop, &label, Style::Caption, if hot { p.red } else { p.secondary });
+        sf.put(stop, stop_item.action.clone(), Role::MenuItem, &stop_item.name);
+        r.w = (stop.x - r.x - 4. * k).max(0.);
+    }
+    let item = &entries[0];
+    let name = &item.name;
+    if selected == Some(0) || ui.hovered(r) {
+        ui.gfx.dl.round_rect(r.inset(0., k), p.hover, 6. * k);
+    }
+    ui.gfx.dl.chevron((r.x + 11. * k, mid), 8. * k, angle * 90., 1.4 * k, p.secondary);
+    let x = r.x + 24. * k;
+    let right = r.right() - 6. * k;
     let (label, count) = name.rsplit_once(" · ").unwrap_or((name, ""));
     let count_width = ui.measure(count, Style::Control) + k;
     let text = presentation::shorten(ui, label, (right - x - count_width - 10. * k).max(0.), Style::Strong);
     let width = ui.measure(&text, Style::Strong) + k;
     ui.label(Rect::new(x, r.y, width, r.h), &text, Style::Strong, p.text);
     ui.label(Rect::new(x + width + 7. * k, r.y, count_width, r.h), count, Style::Control, p.secondary);
-    if folded && enabled {
-        if let Some(node) = sf.put(r, item.action.clone(), Role::MenuItem, name) {
-            node.selected = Some(angle >= 0.5);
-        }
-    } else {
-        sf.put(Rect::new(r.x, r.y, right - r.x, r.h), A::Disabled, Role::Heading, name);
+    if let Some(node) = sf.put(r, item.action.clone(), Role::MenuItem, name) {
+        node.expanded = Some(open);
     }
 }
 
@@ -247,8 +246,8 @@ impl App {
         let header = if compact || confirm { (32. * k).min(available * 0.32) } else { 0. };
         let search = if toolbar { (42. * k).min((available - header) * 0.58) } else { 0. };
         let amount = std::array::from_fn(|i| {
-            let open = list.active() || list.open[i];
-            let t = list.sections[i].step(ui, f32::from(open), 165, list.initialized && !list.active());
+            let open = list.expanded(i);
+            let t = list.sections[i].step(ui, f32::from(open), 195, list.initialized);
             if t == 0. || open {
                 list.closing[i].clear();
             }
@@ -266,7 +265,13 @@ impl App {
         let empty = pop.entries.is_empty() && list.active();
         let rows_h = if empty { 82. * k } else { list.layout.height };
         let inner = (available - header - 2. * pad - search).max(0.);
-        let wanted = if compact { inner } else { rows_h.max(line).min(456. * k) };
+        let wanted = if compact {
+            inner
+        } else if empty {
+            rows_h
+        } else {
+            list.layout.visible_height(inner.min(456. * k), amount).max(line)
+        };
         list.height = if list.active() { list.height.max(wanted) } else { wanted };
         let body = list.height.min(inner);
         let height = body + header + search + 2. * pad;
@@ -365,31 +370,44 @@ impl App {
             if row.y < view.bottom() {
                 Popup::note_drawn(&mut drawn, i);
             }
-            let selected = i == pop.selected && list.focus.is_none() && list.menu.is_none();
-            if matches!(item.decor, Decor::Header(_) | Decor::Fold(..)) {
+            let focus = (list.focus.is_none() && list.menu.is_none()).then_some(pop.selected);
+            let selected = focus == Some(i);
+            if let A::WorkerControl(Op::Fold { kind, active }) = item.action {
+                let slot = section_index(kind, active);
                 if i > 0 {
                     ui.gfx.dl.rect(Rect::new(row.x + 7. * k, row.y - 6. * k, row.w - 14. * k, k), p.border);
                 }
-                let angle = match item.decor {
-                    Decor::Fold(kind, _) => amount[kind as usize],
-                    _ => 0.,
-                };
-                section(sf, ui, row, item, selected, angle);
+                section(sf, ui, row, &pop.entries[i..], focus.and_then(|n| n.checked_sub(i)), amount[slot], list.expanded(slot));
+            } else if matches!(item.action, A::Open(Panel::Confirm(..))) {
+                continue;
             } else if let A::Stream(_, Some(key)) = &item.action {
+                let Some(e) = list.get(key) else { continue };
+                let slot = section_index(e.kind, e.active);
+                let Some((_, end)) = list.layout.clip[slot] else { continue };
                 let mut clip = row;
-                if let Some(e) = list.get(key).filter(|e| !e.active) {
-                    if let Some((_, end)) = list.layout.clip[e.kind as usize] {
-                        clip.h = (base + end - row.y).clamp(0., line);
-                    }
-                }
+                clip.h = (base + end - row.y).clamp(0., line);
                 if clip.h <= 0. {
                     continue;
                 }
                 let at = ui.gfx.dl.instances.len();
                 sf.clip(Some(Rect::new(view.x, view.y, view.w, (clip.bottom().min(view.bottom()) - view.y).max(0.))));
                 sf.worker_row(ui, row, item, selected, Some(list));
+                if let Some(stop) = pop.entries.get(i + 1).filter(|r| matches!(r.decor, Decor::Stop)) {
+                    sf.row(ui, row, stop, focus == Some(i + 1), None);
+                    if matches!(&self.capture,Some(Capture::WorkerStop(field,action)) if *field==pop.field && action.as_ref()==&stop.action) {
+                        let button = Rect::new(row.right() - 30. * k, row.y + (line - 30. * k) * 0.5, 30. * k, 30. * k);
+                        if ui.hovered(button) {
+                            ui.gfx.dl.round_rect(button, p.red.alpha(38), 6. * k);
+                        }
+                    }
+                }
                 ui.gfx.dl.confine(at, clip);
+                if amount[slot] < 1. {
+                    ui.gfx.dl.fade(at, amount[slot]);
+                }
                 sf.clip(Some(view));
+            } else if matches!(item.decor, Decor::Stop) {
+                continue;
             } else if !sf.row(ui, row, item, selected, None) {
                 let enabled = item.action != A::Disabled;
                 let cancel = item.action == A::Dismiss;
@@ -413,7 +431,7 @@ impl App {
                 sf.put(row, item.action.clone(), if enabled { Role::MenuItem } else { Role::Text }, &item.name);
             }
             if matches!(&self.capture,Some(Capture::WorkerStop(field,action)) if *field==pop.field && action.as_ref()==&item.action) {
-                let button = if matches!(item.decor, Decor::Stop) { Rect::new(row.right() - 30. * k, row.y + (line - 30. * k) * 0.5, 30. * k, 30. * k) } else { row };
+                let button = row;
                 if ui.hovered(button) {
                     ui.gfx.dl.round_rect(button, p.red.alpha(38), 6. * k);
                 }

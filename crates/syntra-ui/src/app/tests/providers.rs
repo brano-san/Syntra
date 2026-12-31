@@ -872,12 +872,16 @@ fn installer_waits_for_same_environment_protocol_and_authentication() {
         a.update(Update::Setup { login: None, provider, target: Target::Local, setup: discovery(provider) });
         a.drain();
         assert!(a.maintenance.installing() && a.update_busy());
+        assert!(a.maintenance.installing_at(provider, target.clone()));
+        assert!(!a.maintenance.installing_at(ProviderKind::Codex, target.clone()));
+        assert!(!a.maintenance.installing_at(provider, Target::Local));
         if signed_out {
-            a.update(Update::Setup { login: None, provider, target: target.clone(), setup: ProviderSetup::SignedOut { executable: "/usr/bin/claude".into(), command: "claude auth login".into() } });
+            a.maintenance.verification_timeout(Instant::now() + Duration::from_secs(46));
+            a.update(Update::Setup { login: None, provider, target: target.clone(), setup: ProviderSetup::SignedOut { version: None, executable: "/usr/bin/claude".into(), command: "claude auth login".into() } });
             a.drain();
             frame(&mut a, 1100.);
             let p = a.popup.as_ref().unwrap();
-            assert!(p.entries.iter().any(|e| e.detail.contains("CLI installed. Sign in")));
+            assert!(p.entries.iter().any(|e| e.detail.contains("2.0.0 CLI installed. Sign in")));
             assert!(!p.entries.iter().any(|e| e.action == Action::Setting(Setting::ConfirmInstall)));
         } else {
             a.maintenance.verification_timeout(Instant::now() + Duration::from_secs(46));

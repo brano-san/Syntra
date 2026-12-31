@@ -514,7 +514,7 @@ impl Engine {
             self.refuse_check(id, manual);
             return;
         }
-        if self.updating(w.scope.provider, &w.scope.target) {
+        if self.signing_in(&w.scope) || self.updating(w.scope.provider, &w.scope.target) {
             self.continuation.checks.insert(id, Check { until: self.now, asked: None, look: None, seen: None, manual });
             self.postpone_check(id);
             return;
@@ -561,6 +561,7 @@ impl Engine {
             && self.settings.enabled(w.scope.provider)
             && self.settings.accepts_login(&w.scope)
             && !self.settings.hidden_logins.contains(&w.scope)
+            && !self.signing_in(&w.scope)
             && !self.updating(w.scope.provider, &w.scope.target)
             && s.connection() == Some(conn)
             && status.link == Link::Ready

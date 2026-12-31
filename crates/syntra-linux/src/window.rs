@@ -535,6 +535,17 @@ impl WindowCx for Cx<'_> {
     fn set_clipboard_png(&mut self, png: &[u8]) -> bool {
         self.state.clipboard.write(self.el, TypeHint::Image { extension_hint: Some("png") }, png)
     }
+    fn os_version(&self) -> String {
+        let mut info = std::mem::MaybeUninit::<libc::utsname>::uninit();
+        // SAFETY: uname initializes the complete structure on success.
+        if unsafe { libc::uname(info.as_mut_ptr()) } != 0 {
+            return String::new();
+        }
+        // SAFETY: uname succeeded and release is a terminated kernel release string.
+        let release = unsafe { std::ffi::CStr::from_ptr((*info.as_ptr()).release.as_ptr()) };
+        release.to_string_lossy().split('-').next().unwrap_or_default().to_owned()
+    }
+
     fn open_url(&mut self, url: &str) -> bool {
         atspi::open_url(&self.state.parent, url, Duration::ZERO, opener_failed)
     }

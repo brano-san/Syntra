@@ -100,6 +100,8 @@ impl App {
             _ => None,
         };
         if reset {
+            p.worker_list.filtered_closed.fill(false);
+            p.worker_list.initialized = false;
             p.worker_list.anchor = None;
             p.worker_list.glide = None;
         }
@@ -108,8 +110,11 @@ impl App {
                 p.worker_list.anchor = p.worker_list.anchor_at(&p.entries, p.scroll);
             }
             if !p.worker_list.active() && !p.worker_list.explicit {
+                let before = p.kind.clone();
                 self.expand_finished(p, previous.as_ref());
-                p.worker_list.initialized = false;
+                if before != p.kind {
+                    p.worker_list.initialized = false;
+                }
             }
             self.index_workers(p);
             p.workers_changed = false;
@@ -185,23 +190,31 @@ impl App {
         let Some(mut p) = self.popup.take() else { return false };
         let list = &mut p.worker_list;
         match a {
-            A::Open(Panel::Workers(id, Some(kind))) if *id == session && !list.active() => {
-                let slot = *kind as usize;
-                list.open[slot] = !list.open[slot];
-                if !list.open[slot] {
-                    list.closing[slot] = p.entries.iter().skip_while(|r| r.action != *a).skip(1).take_while(|r| matches!(r.decor, Decor::Worker { .. })).cloned().collect();
-                } else {
-                    list.closing[slot].clear();
-                }
-                list.explicit = true;
-                list.focus = None;
-                p.selected = p.entries.iter().position(|e| e.action == *a).unwrap_or(p.entries.len());
-                self.update_workers(&mut p, false);
-                p.reveal = true;
-            }
             A::WorkerControl(op) => {
                 let mut filter = false;
                 match op {
+                    Op::Fold { kind, active } => {
+                        let slot = section_index(*kind, *active);
+                        let Some(index) = p.entries.iter().position(|row| row.action == *a) else {
+                            self.popup = Some(p);
+                            return true;
+                        };
+                        let open = list.expanded(slot);
+                        if list.active() {
+                            list.filtered_closed[slot] = open;
+                        } else {
+                            list.open[slot] = Some(!open);
+                            list.explicit |= !active;
+                        }
+                        list.closing[slot].clear();
+                        if open {
+                            list.closing[slot].extend(p.entries[index + 1..].iter().take_while(|r| !matches!(r.action, A::WorkerControl(Op::Fold { .. }))).filter(|r| matches!(r.decor, Decor::Worker { .. })).cloned());
+                        }
+                        list.focus = None;
+                        p.selected = index;
+                        self.update_workers(&mut p, false);
+                        p.reveal = true;
+                    }
                     Op::Search => {
                         list.focus_search();
                         p.editor.select_all();

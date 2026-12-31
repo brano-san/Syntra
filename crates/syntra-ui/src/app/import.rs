@@ -65,6 +65,8 @@ pub(super) enum Choice {
     Source(Target),
     Provider(ProviderKind),
     Refresh,
+    RetryListing,
+    AdjacentPage(usize),
     Details,
     Sort(bool),
     Select(u64, usize),
@@ -116,7 +118,7 @@ pub(super) struct State {
     jump: Input,
     filter: Input,
     focus: Option<Action>,
-    order: Vec<Action>,
+    pub(super) order: Vec<Action>,
     menu: Option<Menu>,
     cursor: usize,
     offset: usize,
@@ -124,6 +126,7 @@ pub(super) struct State {
     manual: HashMap<usize, Destination>,
     frozen: HashMap<usize, Destination>,
     resolved: Vec<Destination>,
+    duplicates: HashSet<usize>,
     hidden: usize,
 }
 
@@ -423,7 +426,7 @@ impl App {
         }
         let s = &mut self.importing;
         let running = s.current.is_some();
-        if running && !matches!(choice, Choice::Cancel | Choice::Expand(_) | Choice::Page(_) | Choice::Close) {
+        if running && !matches!(choice, Choice::Cancel | Choice::Expand(_) | Choice::Page(_) | Choice::AdjacentPage(_) | Choice::Close) {
             return;
         }
         let field = match choice {
@@ -468,7 +471,7 @@ impl App {
                 return;
             }
             Choice::Source(_) | Choice::Provider(_) => return,
-            Choice::Refresh => {
+            Choice::Refresh | Choice::RetryListing => {
                 let t = s.target().clone();
                 let p = s.provider;
                 self.load_source(t, p, true);
@@ -486,7 +489,7 @@ impl App {
                 s.resolve(&self.projects);
                 s.position(0);
             }
-            Choice::Page(n) => s.position(n),
+            Choice::Page(n) | Choice::AdjacentPage(n) => s.position(n),
             Choice::Open(id) if s.added.contains(&id) || s.results.values().any(|(x, _)| *x == Some(id)) => {
                 self.popup = None;
                 self.reveal(id, None);
@@ -684,6 +687,13 @@ impl App {
             }
             if item.title.trim().is_empty() || item.title.trim_start().starts_with('<') {
                 item.title = format!("{} · {}", if l.0 { "Чат" } else { "Conversation" }, item.date.as_deref().unwrap_or(if l.0 { "без даты" } else { "undated" }));
+            }
+        }
+        let mut titles = HashMap::new();
+        s.duplicates.clear();
+        for (i, row) in listing.rows.iter().enumerate() {
+            if let Some(first) = titles.insert(row.title.trim(), i) {
+                s.duplicates.extend([first, i]);
             }
         }
         s.listing = listing;

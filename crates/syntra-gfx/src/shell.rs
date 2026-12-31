@@ -82,7 +82,12 @@ pub trait Waker: Send + Sync {
 pub trait WindowCx {
     fn attention(&mut self) {}
     fn activate(&mut self) {}
-    fn background_indicator(&mut self, _tooltip: Option<&str>) {}
+    fn background_indicator(&mut self, _tooltip: Option<&str>) -> bool {
+        !cfg!(windows)
+    }
+    fn request_close(&mut self) -> bool {
+        false
+    }
     fn activate_with(&mut self, _token: &str) {
         self.activate();
     }
@@ -122,6 +127,9 @@ pub trait WindowCx {
     }
     fn set_clipboard_text(&mut self, text: &str) -> bool;
     fn set_clipboard_png(&mut self, png: &[u8]) -> bool;
+    fn os_version(&self) -> String {
+        String::new()
+    }
     fn open_url(&mut self, url: &str) -> bool;
     fn open_path(&mut self, path: &Path) -> bool;
     fn reveal_path(&mut self, path: &Path) -> bool;

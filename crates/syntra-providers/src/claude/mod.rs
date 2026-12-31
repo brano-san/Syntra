@@ -118,6 +118,7 @@ enum Control {
 
 #[derive(Default)]
 struct Stream {
+    warnings: crate::diagnostic::warnings::Recent,
     retrying: bool,
     assistant_error: Option<&'static str>,
     exhausted: bool,
@@ -174,6 +175,8 @@ pub struct ClaudeAdapter {
     context_deadline: Option<(Instant, bool)>,
     result_deadline: Option<Instant>,
     commands: Vec<String>,
+    catalogue_revision: Option<u64>,
+    check_window: bool,
     slash_messages: VecDeque<NativeId>,
     compacting: bool,
     interrupt: Option<NativeId>,
@@ -251,6 +254,8 @@ impl ClaudeAdapter {
             context_deadline: None,
             result_deadline: None,
             commands: Vec::new(),
+            catalogue_revision: None,
+            check_window: true,
             slash_messages: VecDeque::new(),
             compacting: false,
             interrupt: None,
@@ -311,7 +316,7 @@ impl ClaudeAdapter {
     }
 
     fn with_attachments(&self, message: &NativeId, text: Arc<str>, attachments: Vec<Attachment>, out: &mut Outbox) -> Option<Arc<str>> {
-        if claude_slash_name(&text).is_some() {
+        if claude_slash_name(text.trim_start()).is_some() {
             self.reject(out, Some(message.clone()), RejectReason::Refused, Some(phrase!("Confirm the command in the composer", "Подтвердите команду в поле ввода")))
         } else if attachments.iter().any(|a| a.source.target != self.spec.cwd.target) {
             self.reject(
@@ -521,6 +526,13 @@ impl Adapter for ClaudeAdapter {
         if !self.asks_only && self.spec.settings.permissions != PermissionMode::Full {
             args.push("--allow-dangerously-skip-permissions");
         }
+        let override_tokens;
+        if let (Open::Resume(id), Some(window)) = (&self.spec.open, &self.spec.settings.resume_window) {
+            if !self.asks_only && id == &window.external && window.tokens >= 100_000 {
+                override_tokens = window.tokens.to_string();
+                args.extend(["--autocompact", &override_tokens]);
+            }
+        }
         match &self.spec.open {
             Open::New { wanted } => args.extend(["--session-id", wanted.as_str()]),
             Open::Resume(id) => args.extend(["--resume", id.as_str()]),
@@ -605,6 +617,10 @@ impl Adapter for ClaudeAdapter {
         if let Some(run) = &line.stop {
             self.requests.retain(|_, control| !matches!(control, Control::Stop(target) if target == run));
         }
+    }
+
+    fn slash_revision(&self) -> u64 {
+        self.catalogue_revision.unwrap_or_default()
     }
 
     fn supports_slash(&self, name: &str) -> bool {

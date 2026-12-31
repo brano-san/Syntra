@@ -103,9 +103,7 @@ impl App {
                 let name = if self.archive { l.t(L::Archive) } else { section.title(l) };
                 if !self.archive {
                     let expanded = section.expanded(&self.settings);
-                    let angle = &mut self.navigation.sections[section as usize];
-                    let animate = angle.is_some();
-                    let angle = angle.get_or_insert_with(Tween::default).step(ui, if expanded { 90. } else { 0. }, 125, animate);
+                    let angle = disclosure::fold(ui, &mut self.navigation.sections[section as usize], expanded);
                     if ui.hovered(r) || self.focused == Some(Action::FoldSection(section)) {
                         let x = (side.x + 26. * k + ui.measure(name, Style::Caption)).min(r.right() - 8. * k);
                         ui.gfx.dl.chevron((x, r.y + r.h / 2.), 8. * k, angle, 1.3 * k, p.secondary);
@@ -169,9 +167,10 @@ impl App {
                 let label = l.t(L::NoProject);
                 let name = Rect::new(guide, r.y, side.w - 78. * k, h);
                 ui.label(name, label, Style::Control, p.text);
+                let angle = disclosure::fold(ui, &mut self.navigation.unassigned, expanded);
                 if ui.hovered(r) || self.focused == Some(Action::Unassigned) {
                     let x = name.x + ui.measure(label, Style::Control).min(name.w) + 10. * k;
-                    symbols::disclosure(&mut ui.gfx.dl, x, mid, k, if expanded { 90. } else { 0. }, p.secondary);
+                    symbols::disclosure(&mut ui.gfx.dl, x, mid, k, angle, p.secondary);
                 }
                 if let Some(node) = self.surface.put(hit, Action::Unassigned, Role::TreeItem, label) {
                     node.expanded = Some(expanded);
@@ -345,7 +344,8 @@ impl App {
                 WorkRow::Heading(group, count) => {
                     let expanded = !self.navigation.folded(group);
                     let label = group.label(self.lang(), count);
-                    ui.gfx.dl.chevron((r.x + 18. * k, r.y + r.h / 2.), 7. * k, if expanded { 90. } else { 0. }, 1.3 * k, p.secondary);
+                    let angle = disclosure::fold(ui, &mut self.navigation.groups[group as usize], expanded);
+                    ui.gfx.dl.chevron((r.x + 18. * k, r.y + r.h / 2.), 7. * k, angle, 1.3 * k, p.secondary);
                     ui.label(Rect::new(r.x + 34. * k, r.y, r.w - 40. * k, r.h), &label, Style::Caption, p.secondary);
                     if let Some(node) = self.surface.put(r, Action::FoldWorkGroup(group), Role::Button, &label) {
                         node.expanded = Some(expanded);

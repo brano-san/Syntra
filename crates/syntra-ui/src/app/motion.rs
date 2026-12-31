@@ -25,7 +25,12 @@ pub(crate) struct Tween {
     start: Option<(Instant, f32)>,
 }
 impl Tween {
-    pub(super) fn at(value: f32) -> Self {
+    #[cfg(test)]
+    pub(super) fn value(&self) -> f32 {
+        self.shown
+    }
+
+    pub(crate) fn at(value: f32) -> Self {
         Self { shown: value, target: value, start: None }
     }
 

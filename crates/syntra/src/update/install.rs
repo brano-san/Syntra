@@ -1,4 +1,4 @@
-mod files;
+pub(super) mod files;
 
 use files::{digest, exists, identity, lock_file, matches_file, record, regular, sync_dir, Identity};
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ const ACK_LIMIT: Duration = Duration::from_secs(60);
 type Hash = [u8; 32];
 type Start = fn(&Path, Result<u128, Failure>) -> Result<Child, Failure>;
 
-fn io(error: std::io::Error) -> Failure {
+pub(super) fn io(error: std::io::Error) -> Failure {
     match error.kind() {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::ResourceBusy | std::io::ErrorKind::ExecutableFileBusy => Failure::Busy,
         #[cfg(windows)]
@@ -34,7 +34,7 @@ fn io(error: std::io::Error) -> Failure {
     }
 }
 
-fn lock_error(error: TryLockError) -> Failure {
+pub(super) fn lock_error(error: TryLockError) -> Failure {
     match error {
         TryLockError::WouldBlock => Failure::Busy,
         TryLockError::Error(e) => io(e),
@@ -165,9 +165,9 @@ impl Installation {
 
     pub(crate) fn candidate(&self) -> Result<PathBuf, Failure> {
         let local = self.0.as_ref().map_err(|_| Failure::Unsupported)?;
-        let _gate = local.exclusive()?;
-        local.users.unlock().map_err(io)?;
-        local.users.try_lock_shared().map_err(lock_error)?;
+        if identity(&regular(&local.exe)?)? != local.original {
+            return Err(Failure::Invalid);
+        }
         let id = files::nonce()?;
         let path = local.staged(id);
         if exists(&path)? {
@@ -192,6 +192,7 @@ impl Installation {
         let done = local.root.join(CONFIRMED);
         if record(&pending) == Ok(Some(ticket)) && exists(&done) == Ok(false) && fs::rename(pending, done).is_ok() {
             let _ = sync_dir(&local.root);
+            syntra_gfx::diagnostics::event("update.confirmed", 0);
             let _ = local.finish_handover(ticket);
         }
     }
@@ -315,6 +316,7 @@ impl Local {
     }
 
     fn restore(&self, ticket: Record) -> Result<bool, Failure> {
+        syntra_gfx::diagnostics::event("update.rollback", 0);
         let marker = self.root.join(PENDING);
         if record(&marker)? != Some(ticket) {
             return Err(Failure::Invalid);

@@ -614,6 +614,14 @@ impl App {
         self.show(Panel::QuitAll, Rect::default());
     }
 
+    pub fn tray_unavailable(&mut self) {
+        self.error(if self.lang().0 {
+            "Не удалось создать значок в области уведомлений. Окно останется открытым. Повторите попытку или выйдите через настройки."
+        } else {
+            "Could not create the tray icon. The window will stay open. Try again or quit from Settings."
+        });
+    }
+
     pub fn background_unavailable(&mut self) {
         self.confirm_quit_all();
         self.error(if self.lang().0 {
@@ -638,22 +646,30 @@ impl App {
             ("Syntra is still running", "Chats are still running, so the window stays open. To stop all sessions, go to Settings → General.")
         };
         self.error(body);
-        self.leave_window(title, body);
+        let notify = self.settings.notifications.desktop;
+        self.leave_window(title, body, notify);
     }
 
-    pub fn detach_window(&mut self) {
+    pub fn detach_window(&mut self, cx: &dyn WindowCx) {
+        self.pause_update_timer();
+        self.remember_window(cx);
         let (title, body) = if self.lang().0 {
             ("Syntra работает в фоне", "Откройте Syntra, чтобы вернуться к чатам. Завершить все сеансы можно в Настройки → Общие.")
         } else {
             ("Syntra is running in the background", "Open Syntra to return to your chats. To stop all sessions, go to Settings → General.")
         };
-        self.leave_window(title, body);
+        let notify = self.settings.notifications.desktop && !self.settings.background_notice_shown;
+        if notify {
+            self.settings.background_notice_shown = true;
+            self.save_settings();
+        }
+        self.leave_window(title, body, notify);
     }
 
-    fn leave_window(&mut self, title: &str, body: &str) {
+    fn leave_window(&mut self, title: &str, body: &str, notify: bool) {
         self.save_due(Instant::now(), true);
         self.save_layout();
-        if self.settings.notifications.desktop {
+        if notify {
             self.desktop.push(notifications::Request::Show(notifications::Alert { destination: None, title: title.into(), body: body.into(), sound: false, quiet: self.settings.notifications.quiet }));
         }
     }
@@ -696,7 +712,7 @@ impl App {
         if self.stats.open && matches!(a, A::New(_) | A::NewIn(..) | A::Reveal(..) | A::Shortcut(..) | A::Archive | A::NextAttention | A::Back(_) | A::Reopen | A::Split(_) | A::Tab(_) | A::Working(_) | A::InspectWorker(..) | A::OpenBeside(..) | A::Close(_)) {
             self.close_stats();
         }
-        if self.worker_action(&a, r, cx) {
+        if self.trend_action(&a, cx) || self.worker_action(&a, r, cx) {
             return;
         }
         if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::TableCopy(_))) && matches!(a, A::Viewer(..) | A::Dismiss) {
@@ -834,12 +850,16 @@ impl App {
                 | A::CopyCommand(_)
                 | A::OpenCopy(_)
                 | A::Provider(..)
+                | A::About(..)
                 | A::ConfigureProvider(..)
                 | A::Setting(_)
                 | A::Connect(_)
                 | A::Check(_)
                 | A::ProfileQuota(_)
                 | A::PinQuota(_)
+                | A::Authenticate(..)
+                | A::CancelAuthentication(_)
+                | A::AuthGuide(_)
                 | A::LoginRefresh(_)
                 | A::RefreshContext(..)
                 | A::Refresh(..)
@@ -869,8 +889,10 @@ impl App {
             A::Window(HitArea::Minimize) => cx.minimize(),
             A::Window(HitArea::Maximize) => cx.toggle_maximize(),
             A::Window(HitArea::Close) => {
-                self.remember_window(cx);
-                self.shutdown();
+                if !cx.request_close() {
+                    self.remember_window(cx);
+                    self.shutdown();
+                }
             }
             A::Sidebar => {
                 self.transitions.toggle_sidebar();
@@ -1172,6 +1194,7 @@ impl App {
                     self.effects.push(Effect::CancelExport(key));
                 }
             }
+            A::About(link, copy) => self.about_action(link, copy, cx),
             A::ConfigureProvider(provider, website) => self.provider_action(provider, website, cx),
             A::Setting(s) => self.setting(s),
             A::OpenSettings(page) => {
@@ -1196,6 +1219,9 @@ impl App {
             }
             A::Check(target) => self.check_install(target),
             A::Account(edit) => self.edit_account(edit),
+            A::Authenticate(scope, method) => self.authenticate(*scope, method),
+            A::CancelAuthentication(request) => self.cancel_authentication(request),
+            A::AuthGuide(url) => self.effects.push(Effect::OpenUrl { url: url.into() }),
             A::LoginRefresh(scope) => self.check_login(scope),
             A::ProfileQuota(scope) => self.request_scope(scope),
             A::PinQuota(pin) => self.toggle_quota_pin(pin),
@@ -1251,6 +1277,7 @@ impl App {
                 }
             }
             A::Field(f) => self.focus_field(f),
+            A::ClaudePanel(id, generation, op) => self.claude_action(id, generation, op, cx),
             A::Edit(f, k) => self.edit_key(f, k, Mods::CTRL, cx),
             A::Attach(id) => {
                 if self.can_attach(id, false) {

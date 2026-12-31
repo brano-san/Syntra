@@ -99,6 +99,7 @@ pub enum Event {
     Picked { token: u64, paths: Vec<PathBuf> },
     PickFailed { token: u64 },
     DeviceLost,
+    TrayOpen,
     CloseRequested,
     SessionEnding,
     InputCaughtUp,

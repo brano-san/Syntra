@@ -229,6 +229,7 @@ impl App {
                 });
                 pos = self.stats_section(ui, content, pos, |app, ui, inner, pos| app.stats_table(ui, r, inner, pos, false));
                 pos = self.stats_section(ui, content, pos, |app, ui, inner, pos| app.stats_tokens(ui, r, inner, pos));
+                pos = self.stats_section(ui, content, pos, |app, ui, inner, pos| app.stats_activity(ui, r, inner, pos));
                 pos = self.stats_section(ui, content, pos, |app, ui, inner, pos| app.stats_table(ui, r, inner, pos, true));
             }
             if !r.days.is_empty() {
@@ -246,6 +247,12 @@ impl App {
             }
             ui.gfx.dl.set_clip(Some(area));
             self.stats.paint_bar(ui, 0);
+        } else if self.stats.loading {
+            self.stats_section(ui, content, y, |app, ui, inner, pos| {
+                let header = Rect::new(inner.x, pos, inner.w, 30. * k);
+                app.stats_heading(ui, header, ui.say("Trends", "Динамика"));
+                app.stats_scope(ui, &Report::default(), header)
+            });
         }
         ui.gfx.dl.set_clip(None);
         self.surface.clip(None);

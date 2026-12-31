@@ -171,7 +171,9 @@ impl Engine {
             self.reject_with(id, None, RejectReason::Refused, MISSING_SESSION);
             return;
         };
-        let refusal = if self.updating(s.meta.provider, &s.meta.root.target) {
+        let refusal = if self.signing_in(&s.scope()) {
+            Some(authentication::LOGIN_PENDING)
+        } else if self.updating(s.meta.provider, &s.meta.root.target) {
             Some(maintenance_message())
         } else if s.failed {
             Some(SAVE_FAILED)
@@ -479,6 +481,21 @@ impl Engine {
         let mut journal = Vec::new();
         let mut attached = Vec::new();
         let mut stopping = Vec::new();
+        if let Some(required) = out.account_required {
+            if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner) {
+                self.emit(Update::AccountRequired { scope: p.scope.clone(), required });
+            }
+        }
+        for (summary, detail) in out.codex_deprecations {
+            if let Some(p) = self.processes.get(&conn).filter(|p| p.scope.provider == ProviderKind::Codex) {
+                self.emit(Update::CodexDeprecation { scope: p.scope.clone(), summary, detail });
+            }
+        }
+        if let Some(methods) = out.auth_methods {
+            if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner) {
+                self.emit(Update::AuthMethods { scope: p.scope.clone(), executable: p.executable.clone().unwrap_or_default(), methods });
+            }
+        }
         if out.retrying {
             syntra_gfx::diagnostics::event("provider.retry", conn.0);
         }

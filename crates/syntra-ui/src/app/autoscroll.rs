@@ -1,7 +1,6 @@
 use super::*;
 
 const DEAD_ZONE: f64 = 8.;
-const SPEED_LIMIT: f64 = 4500.;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -18,17 +17,20 @@ pub(super) struct AutoScroll {
     anchor: Point,
     mode: Mode,
     velocity: f64,
+    height: f64,
+    distance: f64,
     last_tick: Option<Instant>,
 }
 
-fn speed(distance: f64) -> f64 {
-    let d = (distance.abs() - DEAD_ZONE).max(0.);
-    (d * (2. + d * 0.045)).min(SPEED_LIMIT).copysign(distance)
+pub(super) fn speed(distance: f64, height: f64) -> f64 {
+    let fraction = ((distance.abs() - DEAD_ZONE) / (0.75 * height - DEAD_ZONE).max(1.)).clamp(0., 1.);
+    (height * fraction * (0.25 + 11.75 * fraction)).copysign(distance)
 }
 
 impl AutoScroll {
     fn update(&mut self, y: f32, scale: f32) -> bool {
-        let velocity = speed(f64::from(y - self.anchor.y) / f64::from(scale));
+        self.distance = f64::from(y - self.anchor.y) / f64::from(scale);
+        let velocity = speed(self.distance, self.height);
         if self.velocity == velocity {
             return false;
         }
@@ -47,8 +49,13 @@ impl AutoScroll {
         self.velocity * now.saturating_duration_since(last).as_secs_f64().min(0.05)
     }
 
-    pub(super) fn advance(&mut self, now: Instant, session: SessionId, viewport: Rect, stream: &mut Stream) -> bool {
-        if self.session != session || viewport.h <= 0. || !viewport.contains(self.anchor.x, self.anchor.y) || !stream.view.can_autoscroll(self.velocity) {
+    pub(super) fn advance(&mut self, now: Instant, session: SessionId, viewport: Rect, scale: f32, stream: &mut Stream) -> bool {
+        if self.session != session {
+            return false;
+        }
+        self.height = f64::from(viewport.h / scale);
+        self.velocity = speed(self.distance, self.height);
+        if viewport.h <= 0. || !viewport.contains(self.anchor.x, self.anchor.y) || !stream.view.can_autoscroll(self.velocity) {
             return false;
         }
         let delta = self.step(now);
@@ -70,7 +77,8 @@ impl App {
             return;
         }
         stream.draw.clear();
-        self.autoscroll = Some(AutoScroll { pane, tab, session, scope: chat.scope.clone(), anchor: Point { x, y }, mode: Mode::Pressed, velocity: 0., last_tick: None });
+        let height = f64::from(stream.bounds.h / self.scale);
+        self.autoscroll = Some(AutoScroll { pane, tab, session, scope: chat.scope.clone(), anchor: Point { x, y }, mode: Mode::Pressed, distance: 0., height, velocity: 0., last_tick: None });
         self.pointer = None;
         self.hover = None;
         self.hover_id = None;
@@ -143,6 +151,16 @@ impl App {
             return;
         }
 
+        let k = ui.scale;
+        let Point { x, y } = scroll.anchor;
+        let marker = Rect::new(x - 13. * k, y - 13. * k, 26. * k, 26. * k);
+        let dl = &mut ui.gfx.dl;
+        dl.circle(marker, ui.palette.raised);
+        dl.outline(marker, ui.palette.border, 13. * k, k);
+        dl.circle(marker.inset(11. * k, 11. * k), ui.palette.text);
+        for sign in [-1., 1.] {
+            dl.polyline(&[(x - 4. * k, y + sign * 5. * k), (x, y + sign * 9. * k), (x + 4. * k, y + sign * 5. * k)], 1.5 * k, ui.palette.text);
+        }
         if stream.view.can_autoscroll(scroll.velocity) {
             ui.animate();
         } else {

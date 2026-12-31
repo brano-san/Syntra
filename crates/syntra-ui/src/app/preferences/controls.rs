@@ -29,16 +29,7 @@ fn wrap<'a, B: TextBackend>(ui: &mut Ui<'_, B>, mut value: &'a str, w: f32, styl
 fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, top: f32) -> Card<'a> {
     let k = ui.scale;
     let large = ui.text_scale.max(1.);
-    if item.name == "Syntra" && item.action == A::Disabled {
-        let stack = width < 340. * k * large;
-        let size = ((width / k - 240.) * 0.52).clamp(96., 152.) * k;
-        let w = (width - 32. * k - if stack { 0. } else { size + 20. * k }).max(40. * k);
-        let hint = wrap(ui, &item.detail, w, Style::Control, 4);
-        let text = ui.line_height(Style::Heading(2)) + ui.line_height(Style::Caption) + 12. * k + ui.line_height(Style::Control) * hint.len() as f32;
-        let height = if stack { size + text + 32. * k } else { size.max(text) + 24. * k };
-        return Card { name: vec![], hint, control: size, top, height: height.round(), stack };
-    }
-    let control = if matches!(item.decor, Decor::InstallCommand) {
+    let control = if matches!(item.decor, Decor::InstallCommand | Decor::InstallLog) {
         96.
     } else if item.checked.is_some() {
         60.
@@ -54,8 +45,10 @@ fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, 
     let w = (width - 32. * k - item.indent as f32 * 14. * k - if !stack && control > 0. { control + 18. * k } else { 0. }).max(40. * k);
     let w = if matches!(item.decor, Decor::ProviderStatus(_)) { (w - 16. * k).max(k) } else { w };
     let name = wrap(ui, if matches!(item.action, A::Connect(_) | A::Check(_)) { item.value.as_deref().unwrap_or_default() } else { &item.name }, w, Style::Control, 4);
-    let hint = wrap(ui, &item.detail, w, fonts::preview_style(item), if matches!(item.decor, Decor::Footnote | Decor::InstallCommand) { 640 } else { 4 });
-    let content = ui.line_height(Style::Control) * name.len() as f32 + ui.line_height(fonts::preview_style(item)) * hint.len() as f32;
+    let detail = if item.tip && matches!(item.action, A::Setting(Setting::Provider(_)) | A::Disabled) && item.checked.is_some() { "" } else { &item.detail };
+    let hint = wrap(ui, detail, w, fonts::preview_style(item), if matches!(item.decor, Decor::Footnote | Decor::InstallCommand | Decor::InstallLog) { 640 } else { 4 });
+    let lines = if matches!(item.decor, Decor::InstallLog) { hint.len().min(LOG_LINES) } else { hint.len() };
+    let content = ui.line_height(Style::Control) * name.len() as f32 + ui.line_height(fonts::preview_style(item)) * lines as f32;
     let height = if matches!(item.decor, Decor::InstallRadio) {
         (content + 12. * k).max(46. * k)
     } else if matches!(item.decor, Decor::Heading) {
@@ -66,6 +59,15 @@ fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, 
         (content + 24. * k).max(64. * k)
     };
     Card { name, hint, control, top, height: height.round() + if stack { 40. * k * large } else { 0. }, stack }
+}
+
+const LOG_LINES: usize = 6;
+
+#[derive(Default)]
+pub(super) struct LogScroll {
+    bounds: Option<Rect>,
+    offset: f32,
+    limit: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -114,11 +116,19 @@ impl App {
         true
     }
 
-    pub(in crate::app) fn settings_wheel(&mut self, by: f32) -> bool {
+    pub(in crate::app) fn settings_wheel(&mut self, x: f32, y: f32, by: f32) -> bool {
         if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
             return false;
         }
-        let Some((kind, cursor)) = self.preferences.menu.as_mut() else { return false };
+        let Some((kind, cursor)) = self.preferences.menu.as_mut() else {
+            let log = &mut self.preferences.log_scroll;
+            if log.bounds.is_some_and(|rect| rect.contains(x, y)) {
+                let old = log.offset;
+                log.offset = (old - by).clamp(0., log.limit);
+                return old != log.offset;
+            }
+            return false;
+        };
         if let Some(scroll) = self.preferences.choice_scroll.as_mut().filter(|s| s.kind == *kind) {
             let delta = scroll.fractional + by / scroll.step;
             scroll.fractional = delta.fract();
@@ -136,6 +146,7 @@ impl App {
         let h = (864. * k).min(self.size.h - bar - 16. * k).max(1.);
         let r = Rect::new(((self.size.w - w) * 0.5).round(), ((self.size.h - h) * 0.5).round().max(bar), w, h);
         let large = ui.text_scale.max(1.);
+        self.preferences.log_scroll.bounds = None;
         let importing = self.preferences.page == Page::Import && pop.editor.draft.text.trim().is_empty();
         let compact_sidebar = importing && w >= 620. * k && h >= (115. + 24. * Page::ALL.len() as f32 * large) * k;
         let narrow = !compact_sidebar && (w < 705. * k * large || h < (110. + 35. * Page::ALL.len() as f32 * large) * k);
@@ -151,6 +162,7 @@ impl App {
         let width = (w - nav - 2. * pad).max(0.);
         let page = self.preferences.page;
         let update_available = self.update_available();
+        let installing = matches!(self.preferences.route, Route::Provider(provider) if self.maintenance.installing_at(provider,self.settings_target()));
         let field_id = self.popup_animation_key(pop);
         let sf = &mut self.surface;
         sf.hits.set_layer(3);
@@ -202,9 +214,13 @@ impl App {
         let title_x = x + 72. * k;
         let y = if narrow {
             let sel = Rect::new(title_x, field.bottom() + 8. * k, (width - 72. * k).max(k), 34. * k * large);
-            draw_combo(ui, sel, screen);
-            sf.put(sel, A::Setting(Setting::Menu(Select::Category)), Role::Button, screen);
-            if matches!(self.preferences.menu, Some((Select::Category, _))) {
+            let action = A::Setting(Setting::Menu(Select::Category));
+            let open = matches!(self.preferences.menu, Some((Select::Category, _)));
+            draw_combo(ui, sf, sel, screen, &action, open);
+            if let Some(node) = sf.put(sel, action, Role::Button, screen) {
+                node.expanded = Some(open);
+            }
+            if open {
                 menu_anchor = Some(sel);
             }
             sel.bottom() + 8. * k
@@ -244,9 +260,64 @@ impl App {
         let shown = pop.row_to_show();
         let mut total = 0.;
         let mut cards = Vec::with_capacity(pop.entries.len());
-        for item in &pop.entries {
-            let card = geometry(ui, item, view.w, total);
-            total += card.height + (4. * k).round();
+        let about = page == Page::About && !filter && pop.entries.len() >= 4;
+        let mut left = 0.;
+        let mut split = false;
+        if about {
+            split = view.w >= 720. * k;
+            left = if split { (view.w * 0.42).round() } else { view.w };
+            let right = if split { view.w - left - 16. * k } else { view.w };
+            let inset = (left - 32. * k).max(k);
+            let art = inset.min(192. * k);
+            let hint = wrap(ui, ui.say("A native workspace for coding agents", "Нативное рабочее пространство для ИИ-агентов"), inset, Style::Caption, 8);
+            let height = art + 64. * k + ui.line_height(Style::Heading(0)) + ui.line_height(Style::Caption) * (1 + hint.len()) as f32 + 34. * k * large;
+            cards.push(Card { name: vec![], hint, control: art, top: 0., height, stack: false });
+            let mut action_height = if split { (height - 20. * k) / 3. } else { 82. * k };
+            for item in &pop.entries[1..4] {
+                let width = (right - 92. * k).max(10. * k);
+                let name = wrap(ui, &item.name, width, Style::Heading(3), 8);
+                let hint = wrap(ui, &item.detail, width, Style::Caption, 12);
+                action_height = action_height.max(36. * k + ui.line_height(Style::Heading(3)) * name.len() as f32 + ui.line_height(Style::Caption) * hint.len() as f32);
+                cards.push(Card { name, hint, control: 0., top: 0., height: 0., stack: false });
+            }
+            if split {
+                cards[0].height = action_height * 3. + 20. * k;
+            } else {
+                total = height + 16. * k;
+            }
+            for card in &mut cards[1..] {
+                card.top = total;
+                card.height = action_height;
+                total += action_height + 10. * k;
+            }
+        }
+        if !pop.entries.iter().any(|e| matches!(e.decor, Decor::InstallLog)) {
+            self.preferences.log_scroll.offset = 0.;
+        }
+        let provider_page = matches!(self.preferences.route, Route::Provider(_)) && !filter;
+        let group_end = if provider_page { pop.entries.iter().position(|i| matches!(i.decor, Decor::Heading)).unwrap_or(pop.entries.len()) } else { 0 };
+        let primary = pop.entries.iter().position(|i| matches!(i.action, A::Setting(Setting::ConfirmInstall) | A::ConfigureProvider(_, true)));
+        let pair = primary.filter(|i| pop.entries.get(i + 1).is_some_and(|s| s.action == A::Setting(Setting::DismissInstall)) && view.w >= 394. * k * large);
+        for item in &pop.entries[cards.len()..] {
+            let i = cards.len();
+            let grouped = i > 0 && i < group_end;
+            if i == 1 && grouped {
+                total += 16. * k;
+            }
+            let mut card = geometry(ui, item, view.w, total);
+            if grouped && is_footer(&item.action) {
+                card.height = 36. * k * large;
+                if !matches!(item.action, A::Setting(Setting::DismissInstall)) || primary.is_none() {
+                    total += 12. * k;
+                    card.top = total;
+                }
+            }
+            if pair != Some(i) {
+                total += card.height + if grouped { 12. * k } else { (4. * k).round() };
+            }
+            if grouped && i + 1 == group_end {
+                total += 16. * k;
+            }
             cards.push(card)
         }
         if let Some(card) = shown.and_then(|row| cards.get(row)) {
@@ -256,7 +327,14 @@ impl App {
         sf.clip(Some(view));
         let start = ui.gfx.dl.instances.len();
         let mut drawn = 0..0;
-        for (i, (card, item)) in cards.iter().zip(&pop.entries).enumerate() {
+        if group_end > 1 {
+            let last = &cards[group_end - 1];
+            let top = cards[1].top - 16. * k;
+            let surface = Rect::new(view.x, view.y + top - pop.scroll, view.w, last.top + last.height + 16. * k - top);
+            ui.gfx.dl.round_rect(surface, if p.dark { p.sidebar } else { p.input }, 10. * k);
+            ui.gfx.dl.outline(surface, p.border, 10. * k, k);
+        }
+        for (i, (card, item)) in cards.iter_mut().zip(&pop.entries).enumerate() {
             let row = Rect::new(view.x, view.y + card.top - pop.scroll, view.w, card.height);
             if row.bottom() <= view.y || row.y >= view.bottom() {
                 continue;
@@ -267,7 +345,70 @@ impl App {
                 true => Cursor::Pointer,
                 false => Cursor::Away,
             };
-            let anchor = draw_card(ui, sf, row, card, item, cursor, &self.settings, &mut pop.provider_text, view);
+            let active = cursor != Cursor::Away;
+            if about && i < 4 {
+                let area = if i == 0 {
+                    Rect { w: left, ..row }
+                } else if split {
+                    Rect { x: row.x + left + 16. * k, w: row.w - left - 16. * k, ..row }
+                } else {
+                    row
+                };
+                draw_about(ui, sf, area, card, item, active, self.attention.pressed.is_some_and(|(x, y)| area.contains(x, y)));
+                continue;
+            }
+            if i > 0 && i < group_end && is_footer(&item.action) {
+                let mut right = row.right() - 16. * k;
+                let cancel = matches!(item.action, A::Setting(Setting::DismissInstall));
+                let primary = matches!(item.action, A::Setting(Setting::ConfirmInstall) | A::ConfigureProvider(_, true));
+                let token = if primary { paint::ButtonTone::Primary } else { paint::ButtonTone::Secondary };
+                if cancel && pair.is_some() {
+                    right -= 248. * k * large;
+                } else if !cancel || pair.is_none() && !pop.entries.get(i - 1).is_some_and(|v| is_footer(&v.action)) {
+                    ui.gfx.dl.rect(Rect::new(row.x + 16. * k, row.y - 12. * k, (row.w - 32. * k).max(k), k), p.border);
+                }
+                let width = ((if cancel { 110. } else { 236. }) * k * large).min((right - row.x - 16. * k).max(k));
+                let button = Rect::new(right - width, row.y, width, row.h);
+                paint::dialog_button(ui, button, &item.name, token, active);
+                if let Some(node) = sf.put(button, item.action.clone(), Role::MenuItem, &item.name) {
+                    node.help = (!item.detail.is_empty()).then(|| item.detail.clone());
+                }
+                continue;
+            }
+            let mut thumb = None;
+            if matches!(item.decor, Decor::InstallLog) && card.hint.len() > LOG_LINES {
+                let step = ui.line_height(fonts::preview_style(item));
+                let log = &mut self.preferences.log_scroll;
+                let count = card.hint.len();
+                log.limit = step * (count - LOG_LINES) as f32;
+                log.offset = log.offset.min(log.limit);
+                let first = count - LOG_LINES - (log.offset / step).round() as usize;
+                card.hint.truncate(first + LOG_LINES);
+                card.hint.drain(..first);
+                let top = row.y.max(view.y);
+                log.bounds = Some(Rect::new(row.x, top, row.w, view.bottom().min(row.bottom()) - top));
+                let track = LOG_LINES as f32 * step;
+                let h = track * LOG_LINES as f32 / count as f32;
+                let y = row.y + 12. * k + ui.line_height(Style::Control) * card.name.len() as f32;
+                thumb = Some(Rect::new(row.x + 5. * k, y + track * first as f32 / count as f32, 4. * k, h));
+            }
+            let open = matches!(item.action, A::Setting(Setting::Menu(kind)) if self.preferences.menu.is_some_and(|(key, _)| key == kind));
+            let anchor = draw_card(ui, sf, row, card, item, cursor, open, &self.settings, &mut pop.provider_text, view);
+            if let Some(rect) = thumb {
+                ui.gfx.dl.round_rect(rect, p.outline, 2. * k);
+            }
+            if matches!(item.action, A::Setting(Setting::InstallLog)) && installing {
+                let bar = Rect::new(row.x + 16. * k, row.bottom() - 3. * k, (row.w - 32. * k).max(k), 3. * k);
+                ui.gfx.dl.round_rect(bar, p.track, 1.5 * k);
+                let x = if self.settings.reduce_motion {
+                    0.5
+                } else {
+                    ui.wake_in(Duration::from_millis(40));
+                    0.5 + 0.5 * (now_ms().rem_euclid(1600) as f32 * std::f32::consts::TAU / 1600.).sin()
+                };
+                ui.gfx.dl.round_rect(Rect { x: bar.x + bar.w * x * 0.72, w: bar.w * 0.28, ..bar }, p.accent, 1.5 * k);
+                sf.put(bar, A::Disabled, Role::ProgressBar, &item.name);
+            }
             if let (A::Setting(Setting::Update(UpdateRequest::Cancel)), Phase::Downloading { received, total }) = (&item.action, self.updates.phase) {
                 let bar = Rect::new(row.x + 16. * k, row.bottom() - 7. * k, (row.w - 32. * k).max(0.), 3. * k);
                 ui.gfx.dl.round_rect(bar, p.track, 1.5 * k);
@@ -279,10 +420,8 @@ impl App {
                     node.value = Some(item.detail.clone());
                 }
             }
-            if let A::Setting(Setting::Menu(kind)) = item.action {
-                if self.preferences.menu.is_some_and(|(key, _)| key == kind) {
-                    menu_anchor = Some(anchor)
-                }
+            if open {
+                menu_anchor = Some(anchor);
             }
         }
         pop.drawn = drawn;
@@ -346,6 +485,7 @@ impl App {
         let start = old_scroll.map_or_else(|| selected.saturating_sub(count / 2), |s| s.start.min(selected).max((selected + 1).saturating_sub(count))).min(max);
         let h = step * count as f32 + 8. * k + head;
         let upwards = if fonts.is_some() { above > below } else { below < h + 8. * k };
+        sf.disclosures.place(ui, upwards);
         let y = if upwards { (a.y - h - 4. * k).max(4. * k) } else { a.bottom() + 4. * k };
         let bottom_search = fonts.is_some() && upwards;
         let rows_y = y + if bottom_search { 0. } else { head } + 4. * k;
@@ -452,16 +592,21 @@ impl App {
     }
 }
 
-fn draw_combo<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, value: &str) {
+fn is_footer(action: &A) -> bool {
+    matches!(action, A::Setting(Setting::ConfirmInstall | Setting::DismissInstall | Setting::CancelInstall(..)) | A::ConfigureProvider(_, true))
+}
+
+fn draw_combo<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, r: Rect, value: &str, action: &A, open: bool) {
     let (k, p) = (ui.scale, ui.palette);
     ui.gfx.dl.round_rect(r, if ui.hovered(r) { p.selected } else { p.input }, 6. * k);
     ui.gfx.dl.outline(r, p.outline, 6. * k, k);
     ui.label(Rect::new(r.x + 11. * k, r.y, r.w - 37. * k, r.h), value, Style::Control, p.text);
-    ui.gfx.dl.chevron((r.right() - 16. * k, r.y + r.h / 2.), 8. * k, 90., 1.4 * k, p.secondary)
+    let arrow = disclosure::Arrow { center: (r.right() - 16. * k, r.y + r.h / 2.), size: 8., stroke: 1.4, color: p.secondary };
+    sf.disclosures.menu(ui, action, open, arrow);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, card: &Card<'_>, item: &Item, cursor: Cursor, v: &Settings, text: &mut availability::ProviderText, clip: Rect) -> Rect {
+fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, card: &Card<'_>, item: &Item, cursor: Cursor, open: bool, v: &Settings, text: &mut availability::ProviderText, clip: Rect) -> Rect {
     let (k, p) = (ui.scale, ui.palette);
     let active = cursor != Cursor::Away;
     if matches!(item.decor, Decor::Heading) {
@@ -472,42 +617,32 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     let enabled = item.action != A::Disabled && !(matches!(item.action, A::Check(_)) && item.name == Lang(ui.russian).t(L::Checking));
     let hovered = enabled && ui.hovered(row);
     let mut at = row.inset(16. * k, 0.);
-    if item.name == "Syntra" && !enabled {
-        let size = card.control;
-        let icon = if card.stack { Rect::new((row.x + (row.w - size) * 0.5).round(), row.y + 12. * k, size, size) } else { Rect::new(at.x, (row.y + (row.h - size) / 2.).round(), size, size) };
-        paint::brand(ui, icon);
-        if !card.stack {
-            at.x += size + 20. * k;
-            at.w -= size + 20. * k;
-        }
-        let head = ui.line_height(Style::Heading(2));
-        let sub = ui.line_height(Style::Caption);
-        let line = ui.line_height(Style::Control);
-        let h = head + sub + 12. * k + line * card.hint.len() as f32;
-        let mut y = if card.stack { icon.bottom() + 8. * k } else { (row.y + (row.h - h) * 0.5).round() };
-        let mut label = |ui: &mut Ui<'_, B>, s: &str, style, color, height| {
-            let bounds = Rect::new(at.x, y, at.w, height);
-            if card.stack {
-                center(ui, bounds, s, style, color)
-            } else {
-                ui.label(bounds, s, style, color);
-            }
-            y += height;
+    let radio = matches!(item.decor, Decor::InstallRadio);
+    let inset = item.indent as f32 * 14. * k
+        + if radio {
+            28. * k
+        } else if matches!(item.decor, Decor::ProviderStatus(_)) {
+            16. * k
+        } else {
+            0.
         };
-        label(ui, &item.name, Style::Heading(2), p.text, head);
-        label(ui, env!("CARGO_PKG_VERSION"), Style::Caption, p.secondary, sub + 12. * k);
-        for text in &card.hint {
-            label(ui, text, Style::Control, p.secondary, line);
-        }
-        if let Some(node) = sf.put(row, A::Disabled, Role::Text, &item.name) {
-            node.value.clone_from(&item.value);
-        }
-        return row;
-    }
-    let inset = item.indent as f32 * 14. * k + if matches!(item.decor, Decor::ProviderStatus(_)) { 16. * k } else { 0. };
     at.x += inset;
     at.w -= inset;
     let height = 32. * k * ui.text_scale.max(1.);
+    if matches!(item.action, A::Authenticate(..)) {
+        let w = (ui.measure(&item.name, Style::Control) + 32. * k).min(at.w);
+        let area = Rect::new(at.right() - w, row.y + (row.h - height) * 0.5, w, height);
+        let tone = if matches!(item.action, A::Authenticate(_, AuthMethod::Device)) { paint::ButtonTone::Secondary } else { paint::ButtonTone::Primary };
+        paint::dialog_button(ui, area, &item.name, tone, active);
+        if let Some(node) = sf.put(area, item.action.clone(), Role::MenuItem, &item.name) {
+            node.help = Some(item.detail.clone());
+            node.show_help = !item.detail.is_empty();
+        }
+        if area.x > at.x + 100. * k {
+            ui.label(Rect { w: area.x - at.x - 10. * k, ..at }, &item.detail, Style::Caption, p.secondary);
+        }
+        return area;
+    }
     if matches!(item.action, A::Setting(Setting::ConfirmInstall | Setting::DismissInstall | Setting::CancelInstall(..))) {
         let area = Rect::new(at.right() - card.control.min(at.w), row.y + (row.h - height) * 0.5, card.control.min(at.w), height);
         let tone = if matches!(item.action, A::Setting(Setting::ConfirmInstall)) { paint::ButtonTone::Primary } else { paint::ButtonTone::Secondary };
@@ -516,7 +651,7 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
         return area;
     }
     let mut button = if card.stack { Rect::new(at.x, row.bottom() - 10. * k - height, at.w, height) } else { Rect::new(at.right() - card.control, row.y + (row.h - height) / 2., card.control, height) };
-    let width = if card.stack || card.control == 0. { at.w } else { button.x - at.x - 18. * k };
+    let width = if radio || card.stack || card.control == 0. { at.w } else { button.x - at.x - 18. * k };
     let text_h = if card.stack { button.y - row.y - 5. * k } else { row.h };
     let heading = ui.line_height(Style::Control);
     let sub = ui.line_height(fonts::preview_style(item));
@@ -524,6 +659,10 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     ui.gfx.dl.round_rect(row, if p.dark { p.sidebar } else { p.input }, 7. * k);
     if let Some(color) = sf.feedback.hover(ui, row, hovered) {
         ui.gfx.dl.round_rect(row, color, 7. * k);
+    }
+    if radio && item.checked == Some(true) {
+        ui.gfx.dl.round_rect(row.inset(12. * k, 0.), p.accent.alpha(24), 7. * k);
+        ui.gfx.dl.outline(row.inset(12. * k, 0.), p.accent, 7. * k, k);
     }
     if let Decor::ProviderStatus(ready) = item.decor {
         let spot = Rect::new(at.x - 16. * k, row.y + row.h * 0.5 - 4. * k, 8. * k, 8. * k);
@@ -547,10 +686,11 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     let value = if matches!(item.action, A::Connect(_) | A::Check(_)) { &item.name } else { item.value.as_deref().unwrap_or_default() };
     let slider = matches!(item.action, A::Setting(Setting::Slider(_)));
     if !slider {
-        let hit = if matches!(item.decor, Decor::InstallCommand) { button } else { row };
+        let hit = if matches!(item.decor, Decor::InstallCommand | Decor::InstallLog) { button } else { row };
         if let Some(n) = sf.put(hit, if enabled { item.action.clone() } else { A::Disabled }, if enabled { Role::MenuItem } else { Role::Text }, &item.name) {
             n.selected = Some(active);
             n.mark = item.checked.map(Mark::Toggle);
+            n.expanded = matches!(item.action, A::Setting(Setting::Menu(_))).then_some(open);
             n.value.clone_from(&item.value);
             if !item.detail.is_empty() {
                 n.help = Some(item.detail.clone());
@@ -575,7 +715,7 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     }
     let first = ui.gfx.dl.instances.len();
     if matches!(item.decor, Decor::InstallRadio) {
-        let ring = Rect::new(button.x + (button.w - 16. * k) * 0.5, button.y + (button.h - 16. * k) * 0.5, 16. * k, 16. * k);
+        let ring = Rect::new(row.x + 21. * k, row.y + (row.h - 16. * k) * 0.5, 16. * k, 16. * k);
         ui.gfx.dl.outline(ring, if item.checked == Some(true) { p.accent } else { p.secondary }, 8. * k, k);
         if item.checked == Some(true) {
             ui.gfx.dl.circle(ring.inset(4. * k, 4. * k), p.accent);
@@ -630,7 +770,7 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
         ui.label(Rect::new(button.x + 32. * k, button.y, (button.w - 56. * k).max(k), button.h), value, Style::Control, p.text);
         ui.gfx.dl.chevron((button.right() - 13. * k, cy), 7. * k, 0., 1.4 * k, p.secondary);
     } else if matches!(item.action, A::Setting(Setting::Menu(_))) {
-        draw_combo(ui, button, value);
+        draw_combo(ui, sf, button, value, &item.action, open);
     } else if matches!(item.action, A::Check(_) | A::Connect(_)) || !enabled && value == Lang(ui.russian).t(L::Checking) {
         paint::dialog_button(ui, button, value, if enabled { paint::ButtonTone::Primary } else { paint::ButtonTone::Busy }, active);
     } else if !value.is_empty() {
@@ -649,4 +789,86 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
         ui.gfx.dl.fade(first, 0.5);
     }
     button
+}
+
+fn draw_about<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, card: &Card<'_>, item: &Item, active: bool, pressed: bool) {
+    let (k, p) = (ui.scale, ui.palette);
+    let at = row.inset(16. * k, 0.);
+    let sub = ui.line_height(Style::Caption);
+    let dl = &mut ui.gfx.dl;
+    dl.round_rect(row, if p.dark { p.sidebar } else { p.input }, 10. * k);
+    dl.outline(row, p.border, 10. * k, k);
+    if let A::About(destination, false) = item.action {
+        if pressed && ui.hovered(row) {
+            ui.gfx.dl.round_rect(row, p.pressed, 10. * k);
+        } else if let Some(color) = sf.feedback.hover(ui, row, ui.hovered(row)) {
+            ui.gfx.dl.round_rect(row, color, 10. * k);
+        }
+        if active {
+            ui.gfx.dl.outline(row, p.focus, 10. * k, 1.5 * k);
+        }
+        let cy = row.y + row.h * 0.5;
+        let mut stroke = |points: &[(f32, f32)], x: f32, ink| {
+            let path: smallvec::SmallVec<[(f32, f32); 8]> = points.iter().map(|(dx, dy)| (x + dx * k, cy + dy * k)).collect();
+            ui.gfx.dl.polyline(&path, 1.55 * k, ink);
+        };
+        let x = at.x + 10. * k;
+        match destination {
+            Destination::Issue => {
+                stroke(&[(-9., 8.), (0., -9.), (9., 8.), (-9., 8.)], x, p.text);
+                stroke(&[(0., -3.), (0., 2.)], x, p.text);
+                stroke(&[(0., 4.), (0., 5.5)], x, p.text);
+            }
+            Destination::Repository => {
+                stroke(&[(-8., 7.), (-8., -8.), (7., -8.), (7., 9.), (-7., 9.), (-8., 7.), (-7., 5.), (7., 5.)], x, p.text);
+                stroke(&[(-4., -8.), (-4., 5.)], x, p.text);
+            }
+            Destination::Notes => {
+                stroke(&[(-7., -9.), (3., -9.), (7., -5.), (7., 9.), (-7., 9.), (-7., -9.)], x, p.text);
+                for y in [-3., 1., 5.] {
+                    stroke(&[(-4., y), (3., y)], x, p.text);
+                }
+            }
+        }
+        stroke(&[(-1., -6.), (6., -6.), (6., 1.)], at.right() - 8. * k, p.secondary);
+        stroke(&[(6., -6.), (-3., 3.)], at.right() - 8. * k, p.secondary);
+        stroke(&[(-3., -5.), (-6., -5.), (-6., 6.), (5., 6.), (5., 3.)], at.right() - 8. * k, p.secondary);
+        let head = ui.line_height(Style::Heading(3));
+        let mut y = row.y + (row.h - head * card.name.len() as f32 - sub * card.hint.len() as f32 - 4. * k) * 0.5;
+        for (lines, style, h, ink) in [(&card.name, Style::Heading(3), head, p.text), (&card.hint, Style::Caption, sub, p.secondary)] {
+            for line in lines {
+                ui.label(Rect::new(at.x + 32. * k, y, (row.w - 92. * k).max(k), h), line, style, ink);
+                y += h;
+            }
+            y += 4. * k;
+        }
+        if let Some(n) = sf.put(row, item.action.clone(), Role::Button, &item.name) {
+            n.help = Some(item.detail.clone());
+        }
+    } else {
+        let head = ui.line_height(Style::Heading(0));
+        let h = 34. * k * ui.text_scale.max(1.);
+        let y = row.y + (row.h - (card.control + 32. * k + head + sub * (1 + card.hint.len()) as f32 + h)) * 0.5;
+        let icon = Rect::new((at.x + (at.w - card.control) * 0.5).round(), y, card.control, card.control);
+        paint::brand(ui, icon);
+        let gap = 8. * k;
+        let name = Rect::new(at.x, icon.bottom() + gap, at.w, head);
+        center(ui, name, "Syntra", Style::Heading(0), p.text);
+        let version = Rect::new(at.x, name.bottom() + gap, at.w, sub);
+        center(ui, version, env!("CARGO_PKG_VERSION"), Style::Caption, p.secondary);
+        if let Some(node) = sf.put(name, A::Disabled, Role::Heading, "Syntra") {
+            node.value = Some(env!("CARGO_PKG_VERSION").to_owned());
+            node.help = Some(card.hint.join(" "));
+        }
+        let mut y = version.bottom() + gap;
+        for text in &card.hint {
+            center(ui, Rect::new(at.x, y, at.w, sub), text, Style::Caption, p.secondary);
+            y += sub;
+        }
+        let width = (ui.measure(&item.name, Style::Control) + 32. * k).min(at.w);
+        let button = Rect::new(at.x + (at.w - width) * 0.5, y + gap, width, h);
+        let enabled = item.action != A::Disabled;
+        paint::dialog_button(ui, button, &item.name, if enabled { paint::ButtonTone::Primary } else { paint::ButtonTone::Busy }, active && enabled);
+        sf.put(button, item.action.clone(), Role::Button, &item.name);
+    }
 }

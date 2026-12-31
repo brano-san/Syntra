@@ -51,6 +51,7 @@ fn desktop_is_not_a_cli_and_installing_a_separate_cli_needs_no_restart() {
     std::fs::create_dir(&alternative).unwrap();
     let cli = alternative.join("claude.exe");
     std::fs::copy(bin.join("claude.exe"), &cli).unwrap();
+    s.click(Role::MenuItem, "Change installation");
     s.click(Role::MenuItem, "Choose executable");
     s.pick(vec![cli]);
     s.wait("selected CLI", |tree| tree.nodes.iter().any(|n| n.name == "Selected executable" && n.help.as_deref().is_some_and(|h| h.contains("custom CLI"))) && tree.nodes.iter().any(|n| n.name.starts_with("Ready · ")));

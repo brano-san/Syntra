@@ -6,6 +6,18 @@ use std::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-env-changed=GITHUB_REF");
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let git = |args: &[&str]| std::process::Command::new("git").args(args).output().ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_owned());
+    if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={head}");
+    }
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]).and_then(|branch| git(&["rev-parse", "--git-path", &branch])) {
+        println!("cargo:rerun-if-changed={branch}");
+    }
+    if env::var("GITHUB_REF").ok() == Some(format!("refs/tags/{tag}")) || git(&["describe", "--tags", "--exact-match", "--dirty", "--match", &tag]).as_ref() == Some(&tag) {
+        println!("cargo:rustc-env=SYNTRA_RELEASE_TAG={tag}");
+    }
     const SOURCE: &str = "../../assets/icon/syntra-1024.png";
     const SIDE: usize = 320;
     println!("cargo:rerun-if-changed={SOURCE}");

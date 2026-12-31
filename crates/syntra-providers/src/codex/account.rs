@@ -225,6 +225,7 @@ impl CodexAdapter {
             }
             return;
         }
+        out.account_required = Some(value["requiresOpenaiAuth"] != false || value["account"].is_object());
         let owner = self.account.tag;
         let switched = self.account.signed_out || self.owner_epoch != 0 && !self.account.published;
         self.account.signed_out = false;

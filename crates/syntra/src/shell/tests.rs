@@ -182,3 +182,30 @@ fn returning_to_a_kept_window_lets_it_be_minimized_again() {
     shell.event(Event::Visible(true), &mut cx);
     assert!(!shell.kept);
 }
+
+#[cfg(windows)]
+#[test]
+fn detached_window_ignores_resize_and_toast_delivery_until_explicit_activation() {
+    let mut shell = Shell::new(false);
+    let mut cx = Counter::default();
+    let (send, receive) = bounded(4);
+    shell.connect_notifications(bounded(2).0, receive);
+    shell.initialized = true;
+    shell.detached = true;
+    shell.shown = false;
+    assert!(send.send(NotificationResponse::Access(syntra_ui::app::notifications::Access::Available)).is_ok());
+    for event in [Event::Visible(true), Event::Focus(true), Event::Wake, Event::CloseRequested] {
+        shell.event(event, &mut cx);
+        assert!(shell.detached && !shell.shown);
+        assert_eq!(cx.activations, 0);
+    }
+    assert!(send.send(NotificationResponse::Activate(None)).is_ok());
+    shell.event(Event::Wake, &mut cx);
+    assert!(!shell.detached && shell.shown);
+    assert_eq!(cx.activations, 1);
+    shell.event(Event::TrayOpen, &mut cx);
+    assert_eq!(cx.activations, 1);
+    shell.detached = true;
+    shell.event(Event::TrayOpen, &mut cx);
+    assert_eq!(cx.activations, 2);
+}

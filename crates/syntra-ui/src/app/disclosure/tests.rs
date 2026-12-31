@@ -14,7 +14,7 @@ fn statistics_menu_reverses_for_escape_outside_click_and_choice() {
     let start = Instant::now();
     let mut frame = |app: &mut App, ms| {
         app.frame(&mut gfx, FrameInfo { width: 1400., height: 900., scale: 1., now: start + Duration::from_millis(ms), maximized: false, focused: true });
-        app.surface.disclosures.0.len()
+        app.surface.disclosures.motions.len()
     };
     assert_eq!(frame(&mut app, 0), 0);
     let dates = Action::Stats(Op::Menu(Menu::Dates));
@@ -25,6 +25,9 @@ fn statistics_menu_reverses_for_escape_outside_click_and_choice() {
         let t = 400 * i as u64 + 1;
         app.run(dates.clone(), anchor, &mut cx);
         assert_eq!(frame(&mut app, t), 1);
+        assert_eq!(frame(&mut app, t + 45), 1);
+        let angle = app.surface.disclosures.motions[0].1.value();
+        assert!(angle > 0. && angle < 90.);
         assert_eq!(frame(&mut app, t + 120), 1);
         app.event(event, &mut cx);
         if i == 1 {
@@ -36,8 +39,12 @@ fn statistics_menu_reverses_for_escape_outside_click_and_choice() {
         assert_eq!(frame(&mut app, t + 270), 0);
     }
     app.settings.reduce_motion = true;
-    app.run(dates, anchor, &mut cx);
+    app.run(dates.clone(), anchor, &mut cx);
     assert_eq!(frame(&mut app, 1400), 1);
+    assert_eq!(app.surface.disclosures.motions[0].1.value(), 90.);
     app.event(Event::Key { key: Key::Escape, mods, pressed: true, repeat: false }, &mut cx);
     assert_eq!(frame(&mut app, 1401), 0);
+    app.run(dates, Rect { y: 845., ..anchor }, &mut cx);
+    assert_eq!(frame(&mut app, 1402), 1);
+    assert_eq!(app.surface.disclosures.motions[0].1.value(), -90.);
 }

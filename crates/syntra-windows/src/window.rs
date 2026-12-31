@@ -58,6 +58,7 @@ pub struct Shared {
     visible: Cell<Option<bool>>,
     pub(crate) minimum: (f32, f32),
     pub(crate) start_maximized: Cell<bool>,
+    pub(crate) hide_requested: Cell<bool>,
     surrogate: Cell<Option<u16>>,
     caption_press: Cell<Option<HitArea>>,
     double_press: Cell<Option<(u32, f32, f32)>>,
@@ -309,10 +310,12 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
             s.settings();
         }
         tray::MESSAGE if matches!(lp.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU) => {
-            s.send(Event::Visible(true));
+            syntra_gfx::diagnostics::event("window.tray_open", hwnd.0 as u64);
+            s.send(Event::TrayOpen);
             return LRESULT(0);
         }
         WM_CLOSE => {
+            syntra_gfx::diagnostics::event("window.close_intent", hwnd.0 as u64);
             s.send(Event::CloseRequested);
             return LRESULT(0);
         }
@@ -507,6 +510,7 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
                 overflow: Cell::new(false),
                 visible: Cell::default(),
                 minimum: (options.min_width, options.min_height),
+                hide_requested: Cell::default(),
                 start_maximized: Cell::new(p.is_some_and(|p| p.maximized)),
             }),
         };
@@ -871,7 +875,9 @@ impl<A: Application> Frames<A> {
             if !self.shown && self.visible {
                 syntra_gfx::diagnostics::event("window.presented", hwnd.0 as u64);
                 self.shown = true;
-                let _ = ShowWindow(hwnd, if state.start_maximized.get() { SW_MAXIMIZE } else { SW_SHOW });
+                if !state.hide_requested.get() {
+                    let _ = ShowWindow(hwnd, if state.start_maximized.get() { SW_MAXIMIZE } else { SW_SHOW });
+                }
                 syntra_gfx::diagnostics::event(if IsWindowVisible(hwnd).as_bool() { "window.visible" } else { "window.hidden" }, hwnd.0 as u64);
             }
             return Ok(());

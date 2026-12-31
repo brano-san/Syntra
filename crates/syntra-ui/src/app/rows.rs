@@ -61,14 +61,12 @@ impl Surface {
         let name = item.name.as_str();
         let mut role = if enabled { Role::MenuItem } else { Role::Text };
         match &item.decor {
-            Decor::Fold(_, _) => return false,
             Decor::Plain if matches!(item.action, Action::Open(Panel::Workers(..))) => {
                 hot(r, ui);
-                let open = matches!(item.action, Action::Open(Panel::Workers(_, None)));
-                ui.gfx.dl.chevron((r.x + 13. * k, r.y + r.h / 2.), 8. * k, if open { 90. } else { 0. }, 1.3 * k, p.secondary);
+                ui.gfx.dl.chevron((r.x + 13. * k, r.y + r.h / 2.), 8. * k, 0., 1.3 * k, p.secondary);
                 ui.label(Rect::new(r.x + 26. * k, r.y, r.w - 32. * k, r.h), name, Style::Control, p.secondary);
             }
-            Decor::Plain | Decor::InstallRadio | Decor::InstallCommand | Decor::ProviderStatus(_) => return false,
+            Decor::Plain | Decor::InstallRadio | Decor::InstallCommand | Decor::InstallLog | Decor::ProviderStatus(_) => return false,
             Decor::Process(resources) => process_usage::row(ui, r, name, *resources, item.value.is_none(), item.indent),
             Decor::Header(title) | Decor::Usage(_, title) => {
                 let icon = matches!(item.decor, Decor::Usage(..));
