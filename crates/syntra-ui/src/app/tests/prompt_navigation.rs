@@ -12,7 +12,7 @@ fn prompts_search_and_settings_leave_the_composer_untouched() {
     let s = a.chats.get_mut(&id).unwrap().current_mut().unwrap();
     let target = BlockId(s.document.len() as u32);
     let text = format!("{}marker\n{}marker", "пример\n".repeat(34), "строка\n".repeat(50));
-    let block = Arc::new(Block { id: target, at_ms: 0, revision: 1, body: Body::User { key: NativeId::unique(), text: text.into(), attachments: vec![], delivery: Delivery::Accepted, steering: false } });
+    let block = Arc::new(Block { id: target, at_ms: 0, revision: 1, body: Body::User { answers: None, key: NativeId::unique(), text: text.into(), attachments: vec![], delivery: Delivery::Accepted, steering: false } });
     let applied = s.document.apply(Patch::Put { meta: BlockMeta::of(&block), block });
     s.view.sync(applied, &s.document);
     frame(&mut a, 1280.);
@@ -43,7 +43,7 @@ fn prompts_search_and_settings_leave_the_composer_untouched() {
 
 fn append_prompt(a: &mut App, id: SessionId) {
     let s = a.chats.get_mut(&id).unwrap().current_mut().unwrap();
-    let block = Arc::new(Block { id: BlockId(s.document.len() as u32), at_ms: 0, revision: 1, body: Body::User { key: NativeId::unique(), text: "Another prompt".into(), attachments: vec![], delivery: Delivery::Accepted, steering: false } });
+    let block = Arc::new(Block { id: BlockId(s.document.len() as u32), at_ms: 0, revision: 1, body: Body::User { answers: None, key: NativeId::unique(), text: "Another prompt".into(), attachments: vec![], delivery: Delivery::Accepted, steering: false } });
     let applied = s.document.apply(Patch::Put { meta: BlockMeta::of(&block), block });
     s.view.sync(applied, &s.document);
 }
@@ -117,7 +117,7 @@ fn rail_and_reading_column_follow_each_pane_at_every_scale() {
                 let input = button(&a, &Action::Field(Field::Composer(id)));
                 if pane.w > 900. * scale {
                     assert_eq!(input.w, 760. * scale);
-                    assert!((input.x - pane.x - (pane.w - input.w) * 0.5).abs() <= 0.5);
+                    assert!((input.x - pane.x - (pane.w - input.w + (38. - 6.) * scale) * 0.5).abs() <= 0.5);
                 }
                 let anchors: Vec<_> = sessions.iter().map(|s| a.chats[s].current().unwrap().view.state().scroll).collect();
                 let y = tick.y + tick.h / 2.;

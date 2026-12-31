@@ -7,12 +7,115 @@ use std::borrow::Cow;
 
 const SETTINGS_REJECTED: &str = phrase!("Codex did not confirm the requested settings. Check the model, reasoning effort and permissions before resending.", "Codex не подтвердил настройки. Перед повторной отправкой проверьте модель, уровень усилия и разрешения.");
 
+pub(super) fn cyber_warning(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    if !has(&["cybersecurity", "cyber security", "cyber_security", "cyber risk", "cyber_risk", "cyberrisk"]) || !has(&["flagged", "risk", "restricted", "safety", "blocked", "policy"]) {
+        return None;
+    }
+    Some(syntra_core::failure::CYBER_WARNING)
+}
+
+fn safe_word(word: &str) -> bool {
+    if matches!(word.trim_end_matches(['.', ',', ')']), "https://chatgpt.com/cyber" | "https://help.openai.com" | "https://help.openai.com/") {
+        return true;
+    }
+    let digits = word.bytes().filter(u8::is_ascii_digit).count();
+    word.len() <= 72 && (!word.is_ascii() || word.len() <= 32) && digits <= 6 && (digits == 0 || word.len() <= 12 || !word.bytes().any(|c| c.is_ascii_alphabetic())) && word.chars().all(|ch| ch.is_alphanumeric() || ".,?!()'’-:;".contains(ch))
+}
+
+pub(super) fn safe_message(text: &str) -> Option<String> {
+    let text = text.trim();
+    if !(6..=1024).contains(&text.len()) || crate::credential(text) || !text.contains(' ') || text.contains(|ch: char| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let sensitive = [
+        "otp",
+        "passcode",
+        "verification code",
+        "security code",
+        "single use",
+        "one time",
+        "one-time",
+        "2fa",
+        "mfa",
+        "pin:",
+        "cookie",
+        "код подтвержден",
+        "код безопасност",
+        "код входа",
+        "одноразов",
+        "пароль",
+        "секрет",
+        "токен",
+        "ключ доступа",
+        "private",
+        "secret",
+        "token",
+        "bearer",
+        "key:",
+        "key ",
+        "password",
+        "basic ",
+        "eyj",
+        "sk-",
+        "ghp-",
+        "gho-",
+        "auth",
+        "api key",
+        "apikey",
+        "credential",
+        "passwd",
+        "passphrase",
+        "session id",
+        "signed",
+        "header",
+        "signature",
+        "pin code",
+        "access key",
+    ];
+    if sensitive.iter().any(|s| lower.contains(s)) || !text.split_whitespace().all(safe_word) {
+        return None;
+    }
+    Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+pub(super) fn cyber_details<'a>(messages: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
+    let mut details = Vec::new();
+    for message in messages.into_iter().flatten() {
+        let message = match message.trim() {
+            link @ ("https://help.openai.com" | "https://help.openai.com/" | "https://chatgpt.com/cyber") => link.to_owned(),
+            text => match safe_message(text) {
+                Some(message) => message,
+                None => continue,
+            },
+        };
+        if !details.contains(&message) {
+            details.push(message);
+        }
+    }
+    (!details.is_empty()).then(|| details.join("\n"))
+}
+
 pub(super) fn cause(error: &Value, redacted: bool) -> Option<Cow<'static, str>> {
     if redacted {
         return None;
     }
     let info = error.get("codexErrorInfo").unwrap_or(&error["data"]["codexErrorInfo"]);
     let tag = info.as_str().or_else(|| info.as_object()?.keys().next().map(String::as_str));
+    let messages = [error.as_str(), string(error, "message"), string(error, "additionalDetails"), string(&error["data"], "message"), string(error, "details"), string(error, "summary")];
+    if tag.into_iter().chain(messages.into_iter().flatten()).any(|s| cyber_warning(s).is_some()) {
+        let mut reason = syntra_core::failure::CYBER_BLOCKED.to_owned();
+        if let Some(status @ 400..=599) = info.as_object().and_then(|object| object.values().next()).and_then(|v| v["httpStatusCode"].as_u64()) {
+            reason.push_str(&format!("\nHTTP {status}"));
+        }
+        if let Some(detail) = cyber_details(messages) {
+            reason.push('\n');
+            reason.push_str(&detail);
+        }
+        return Some(reason.into());
+    }
     let specific = [tag, string(error, "code"), string(error, "message"), string(error, "additionalDetails"), string(&error["data"], "code")]
         .into_iter()
         .flatten()
@@ -22,17 +125,18 @@ pub(super) fn cause(error: &Value, redacted: bool) -> Option<Cow<'static, str>> 
     if let Some((tag, value)) = info.as_object().and_then(|object| object.iter().next()) {
         if let Some(status @ 400..=599) = value["httpStatusCode"].as_u64() {
             let reason = specific
-                .or_else(|| diagnostic::http(status))
                 .or_else(message)
-                .or_else(|| diagnostic::cause(tag))
-                .unwrap_or(phrase!("The provider rejected the request. Check the CLI and account settings.", "Провайдер отклонил запрос. Проверьте настройки CLI и аккаунта."));
+                .map(Cow::Borrowed)
+                .or_else(|| messages.into_iter().flatten().find_map(safe_message).map(Cow::Owned))
+                .or_else(|| diagnostic::http(status).or_else(|| diagnostic::cause(tag)).map(Cow::Borrowed))
+                .unwrap_or(Cow::Borrowed(phrase!("The provider rejected the request. Check the CLI and account settings.", "Провайдер отклонил запрос. Проверьте настройки CLI и аккаунта.")));
             return Some(format!("HTTP {status}. {reason}").into());
         }
         if let Some(reason) = specific.or_else(|| diagnostic::cause(tag)) {
             return Some(reason.into());
         }
     }
-    specific.or_else(|| info.as_str().and_then(diagnostic::cause)).or_else(message).map(Cow::Borrowed)
+    specific.or_else(|| info.as_str().and_then(diagnostic::cause)).or_else(message).map(Cow::Borrowed).or_else(|| messages.into_iter().flatten().find_map(safe_message).map(Cow::Owned))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Hash, PartialEq, Eq)]
@@ -131,6 +235,7 @@ pub(super) enum Pending {
     FormerStart(NativeId),
     Steer(SessionId, NativeId, NativeId),
     Interrupt(SessionId, NativeId),
+    Probe(SessionId, NativeId, NativeId),
     Compact(SessionId),
     List(SessionId, NativeId),
     Stop(SessionId, NativeId, NativeId, u32),
@@ -151,6 +256,7 @@ impl Pending {
             | Self::Start(id, ..)
             | Self::LateStart(id, ..)
             | Self::Steer(id, ..)
+            | Self::Probe(id, ..)
             | Self::Interrupt(id, _)
             | Self::Compact(id)
             | Self::List(id, _)
@@ -441,6 +547,13 @@ impl CodexAdapter {
                     );
                 }
             }
+            Pending::Probe(session, thread, turn) => {
+                if self.streams.get(&thread.0).is_some_and(|s| s.route.session == session && s.active.as_ref() == Some(&turn)) {
+                    if let Some(terminal) = array(&result, "data").iter().find(|t| string(t, "id") == Some(turn.as_str()) && matches!(string(t, "status"), Some("completed" | "failed" | "interrupted"))) {
+                        self.end(now, thread.as_str(), terminal, out);
+                    }
+                }
+            }
             Pending::Interrupt(..) | Pending::Compact(_) | Pending::Unsubscribe(_) => {}
         }
     }
@@ -508,7 +621,9 @@ impl CodexAdapter {
                 }
                 reject(out, s, message_key(&command), RejectReason::Refused, Some(detail(SETTINGS_REJECTED)));
             }
+            Pending::Probe(..) => {}
             Pending::Compact(s) => {
+                out.emit(s, Scope::Foreground, AgentEvent::Compacting(false));
                 if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
                     stream.compacting = false;
                     stream.manual_compaction = false;

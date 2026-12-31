@@ -21,7 +21,7 @@ fn conversation(delivery: Delivery, attachments: Vec<Attachment>, busy: bool) ->
         chat.status.turn = None;
     }
     let blocks = [
-        Arc::new(Block { id: BlockId(0), revision: 1, at_ms: 1_709_251_140_000, body: Body::User { key: "original".into(), text: PROMPT.into(), attachments, steering: false, delivery } }),
+        Arc::new(Block { id: BlockId(0), revision: 1, at_ms: 1_709_251_140_000, body: Body::User { answers: None, key: "original".into(), text: PROMPT.into(), attachments, steering: false, delivery } }),
         Arc::new(Block { id: BlockId(1), revision: 1, at_ms: 1_709_251_200_000, body: Body::Assistant { key: "reply".into(), text: markdown(), complete: true, summary: None, duration_ms: None } }),
     ];
     let mut doc = Document::new(blocks.iter().map(|b| BlockMeta::of(b)).collect());
@@ -35,6 +35,37 @@ fn conversation(delivery: Delivery, attachments: Vec<Attachment>, busy: bool) ->
 
 fn control(a: &App, name: &str) -> Node {
     a.surface.tree.nodes.iter().find(|n| n.name == name && n.focusable && a.doc_nodes.contains_key(&n.id)).unwrap().clone()
+}
+
+#[test]
+fn editing_blocked_prompt_keeps_attachments_and_never_resubmits() {
+    let (mut a, id) = conversation(Delivery::Accepted, vec![attachment()], false);
+    let chat = a.chats.get_mut(&id).unwrap();
+    chat.meta.provider = ProviderKind::Codex;
+    let block = Arc::new(Block { id: BlockId(2), revision: 1, at_ms: 0, body: Body::Cybersecurity { severity: syntra_core::event::Severity::Error, text: syntra_core::failure::CYBER_BLOCKED.into(), detail: None, prompt: Some(BlockId(0)) } });
+    chat.current_mut().unwrap().document.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&block), block });
+    a.take_effects();
+    a.edit_blocked_prompt(id, BlockId(2));
+    assert_eq!(a.chats[&id].editor.draft.text, format!("{PROMPT}draft"));
+    let chat = a.chats.get_mut(&id).unwrap();
+    chat.editor = Editor::default();
+    let stream = chat.current_mut().unwrap();
+    stream.loading = false;
+    let doc = &mut stream.document;
+    let original = doc.block(BlockId(0)).unwrap().clone();
+    doc.shed(0, 2..3);
+    assert!(doc.block(BlockId(0)).is_none());
+    a.edit_blocked_prompt(id, BlockId(2));
+    assert!(a.effects.iter().any(|e| matches!(e, Effect::LoadBlocks { blocks, .. } if *blocks == (0..1))));
+    a.update(Update::Blocks { session: id, stream: Scope::Foreground, requested: 0..1, blocks: vec![original] });
+    a.drain();
+    let doc = &a.chats[&id].current().unwrap().document;
+    assert!(doc.block(BlockId(0)).is_some());
+    assert!(doc.block(BlockId(2)).is_some());
+    let draft = &a.chats[&id].editor.draft;
+    assert_eq!(draft.text, PROMPT);
+    assert_eq!(draft.attachments, vec![attachment()]);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_) | Effect::CheckAttachments { .. })));
 }
 
 #[test]
@@ -84,7 +115,7 @@ fn feedback19_copy_icon_is_visible_before_tab_focus_without_moving_the_message()
 #[test]
 fn rejected_steer_only_retries_as_a_new_message_after_confirmation() {
     let (mut a, id) = conversation(Delivery::Rejected, vec![], true);
-    let block = Arc::new(Block { id: BlockId(0), revision: 2, at_ms: 1_709_251_140_000, body: Body::User { key: "original".into(), text: PROMPT.into(), attachments: vec![], steering: true, delivery: Delivery::Rejected } });
+    let block = Arc::new(Block { id: BlockId(0), revision: 2, at_ms: 1_709_251_140_000, body: Body::User { answers: None, key: "original".into(), text: PROMPT.into(), attachments: vec![], steering: true, delivery: Delivery::Rejected } });
     a.chats.get_mut(&id).unwrap().current_mut().unwrap().document.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&block), block });
     let draft = a.chats[&id].editor.draft.clone();
     a.repeat_prompt(id, BlockId(0), None);
@@ -242,7 +273,7 @@ fn rejected_resend_does_not_restore_history_into_an_empty_editor() {
     let effects = a.take_effects();
     let [Effect::Submit(sub)] = effects.as_slice() else { panic!() };
     a.update(Update::SubmissionResult { session: id, message: sub.message.clone(), stored: true });
-    let block = Arc::new(Block { id: BlockId(2), revision: 1, at_ms: 1_709_251_300_000, body: Body::User { key: sub.message.clone(), text: sub.text.clone(), attachments: vec![], steering: false, delivery: Delivery::Rejected } });
+    let block = Arc::new(Block { id: BlockId(2), revision: 1, at_ms: 1_709_251_300_000, body: Body::User { answers: None, key: sub.message.clone(), text: sub.text.clone(), attachments: vec![], steering: false, delivery: Delivery::Rejected } });
     let patch = Patch::Put { meta: BlockMeta::of(&block), block };
     let from = a.chats[&id].revision;
     a.update(Update::Session(Batch { session: id, from, through: from + 1, changes: Arc::new(vec![Change::Block { stream: Scope::Foreground, patch }]) }));

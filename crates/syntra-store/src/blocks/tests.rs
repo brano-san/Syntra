@@ -74,3 +74,40 @@ fn read_legacy_commands_and_replies_without_inventing_timing_or_streams() {
         assert!(matches!(body(&reply).unwrap(), Body::Assistant { duration_ms: None, text, .. } if text == "Answer"));
     }
 }
+
+#[test]
+fn questions_do_not_change_preexisting_user_or_approval_history() {
+    use syntra_core::event::{ApprovalRequest, ApprovalSubject, ApprovalResolution};
+    use syntra_core::ids::{ApprovalId, ConnectionId, NativeId};
+    let request = ApprovalRequest { id: ApprovalId { connection: ConnectionId(2), serial: 1 }, operation: None, blocking: true, subject: ApprovalSubject::Questions(Vec::new()), reason: None, options: vec![] };
+    for version in 1u8..=5 {
+        let user = encode(&(version, 0u32, "k", "• A — B", Vec::<String>::new(), false, Delivery::Accepted)).unwrap();
+        assert!(matches!(body(&user).unwrap(), Body::User { answers: None, text, .. } if text.as_ref() == "• A — B"));
+        let approval = encode(&(version, 4u32, &request, None::<NativeId>, Some(ApprovalResolution::Answered))).unwrap();
+        assert!(matches!(body(&approval).unwrap(), Body::Approval { answers: None, resolution: Some(ApprovalResolution::Answered), .. }));
+    }
+}
+
+#[test]
+fn version_six_keeps_answers_usage_and_cybersecurity_records() {
+    use syntra_core::{
+        event::{ApprovalRequest, ApprovalSubject},
+        ids::{ApprovalId, ConnectionId, NativeId, SessionId},
+        records::{QuestionPair, QuestionReply},
+        transcript::TurnSummary,
+    };
+    let reply = QuestionReply { session: SessionId(1), pairs: vec![QuestionPair { request: "r".into(), source: BlockId(2), question: "q".into(), order: 0, text: "A".into(), answer: "B".into() }], delivery: Delivery::Sent };
+    let user = encode(&(6u8, 0u32, "k", "• A — B", Vec::<String>::new(), false, Delivery::Accepted, Some(&reply))).unwrap();
+    assert!(matches!(body(&user).unwrap(), Body::User { answers: Some(saved), .. } if *saved == reply));
+    let request = ApprovalRequest { id: ApprovalId { connection: ConnectionId(2), serial: 1 }, operation: None, blocking: true, subject: ApprovalSubject::Questions(Vec::new()), reason: None, options: vec![] };
+    let approval = encode(&(6u8, 4u32, &request, None::<NativeId>, None::<u8>, Some(&reply))).unwrap();
+    assert!(matches!(body(&approval).unwrap(), Body::Approval { answers: Some(saved), resolution: None, .. } if *saved == reply));
+    let usage = UsageV5(LegacyUsage { input: Some(12), output: Some(3), cached_input: Some(4), cache_write: None, api_list_usd_micros: None, partial: false }, Some(1), Some(15));
+    let summary = TurnSummary { started_ms: 1, ended_ms: 5, model: Some("model".into()), usage: Some(usage), ..Default::default() };
+    let answer = encode(&(6u8, 1u32, "k", "text", true, Some(4u64), Some(summary))).unwrap();
+    let Body::Assistant { summary: Some(summary), .. } = body(&answer).unwrap() else { panic!() };
+    let usage = summary.usage.unwrap();
+    assert_eq!((summary.model.as_deref(), usage.input, usage.reasoning, usage.total), (Some("model"), Some(12), Some(1), Some(15)));
+    let warning = Body::Cybersecurity { severity: syntra_core::event::Severity::Warning, text: "risk".into(), detail: None, prompt: Some(BlockId(1)) };
+    assert_eq!(body(&encode(&(6u8, &warning)).unwrap()).unwrap(), warning);
+}

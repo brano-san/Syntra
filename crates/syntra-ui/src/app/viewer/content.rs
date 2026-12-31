@@ -17,6 +17,7 @@ pub(in crate::app) enum Command {
 pub(super) struct Expanded {
     pub block: Content,
     pub zoom: i16,
+    pub initial_zoom: i16,
     pub wrap: bool,
     pub closing: Option<Instant>,
     pub focused: Option<Step>,
@@ -55,7 +56,6 @@ pub(super) struct TablePanel {
     pub inset: f32,
     stacked: bool,
     split_tools: bool,
-    copies: Option<[(Command, &'static str, Rect); 2]>,
 }
 
 impl Viewer {
@@ -68,7 +68,7 @@ impl Viewer {
         let inset = (limit.w * 0.1 - 20. * k).clamp(8. * k, 16. * k);
         let padding = 2. * (inset + 10. * k);
         let text_scale = ui.text_scale;
-        ui.text_scale *= expanded.zoom as f32 * 0.01;
+        ui.text_scale *= expanded.initial_zoom as f32 * 0.01;
         let measured = rich.view.table_size(ui, &rich.doc, (limit.w - padding).max(1.), expanded.wrap);
         ui.text_scale = text_scale;
         let (width, height) = measured?;
@@ -76,26 +76,10 @@ impl Viewer {
         let w = (width + padding).max(toolbar).min(limit.w);
         let stacked = w < toolbar;
         let split_tools = w < 248. * k;
-        let mut header = (54. + 34. * (f32::from(stacked) + f32::from(split_tools))) * k;
-        let copies = self.more.then(|| {
-            let mut x = 12. * k;
-            let mut y = header - 10. * k;
-            let controls = [(Command::CopyPlain, ui.say("Copy as plain text", "Копировать как текст")), (Command::CopyTsv, ui.say("Copy for spreadsheets", "Копировать для таблиц"))].map(|(command, label)| {
-                let width = (ui.measure(label, Style::Control).ceil() + 18. * k).min((w - 20. * k).max(1.));
-                if x + width > w - 8. * k && x > 12. * k {
-                    y += 30. * k;
-                    x = 12. * k;
-                }
-                let rect = Rect::new(x, y, width, 30. * k);
-                x += width;
-                (command, label, rect)
-            });
-            header = y + 44. * k;
-            controls
-        });
+        let header = (54. + 34. * (f32::from(stacked) + f32::from(split_tools))) * k;
         let h = (height + header + if self.find { 48. * k } else { 6. * k }).min(limit.h);
         let bounds = limit.inset((limit.w - w) * 0.5, (limit.h - h) * 0.5);
-        Some(TablePanel { bounds, inset, stacked, split_tools, copies })
+        Some(TablePanel { bounds, inset, stacked, split_tools })
     }
 
     fn set_content(&mut self, content: Expanded) {
@@ -196,15 +180,30 @@ impl Viewer {
             if active {
                 ui.gfx.dl.round_rect(rect.inset(k, k), p.selected, 5. * k);
             }
+            let disabled = matches!(step, Step::Content(Command::Zoom(-1)) if expanded.zoom <= 70) || matches!(step, Step::Content(Command::Zoom(1)) if expanded.zoom >= 250);
             if step == Step::Content(Command::Zoom(0)) {
                 if ui.hovered(rect) {
                     ui.gfx.dl.round_rect(rect, p.hover, 5. * k);
                 }
-                center(ui, rect, &format!("{}%", expanded.zoom), Style::Caption, p.secondary);
+                center(ui, rect, &format!("{}%", expanded.zoom), Style::Code, p.secondary);
             } else {
-                icon.draw(ui, rect, if active { p.accent } else { p.secondary }, true);
+                icon.draw(
+                    ui,
+                    rect,
+                    if disabled {
+                        p.decoration
+                    } else if active {
+                        p.accent
+                    } else {
+                        p.secondary
+                    },
+                    true,
+                );
             }
-            if let Some(node) = sf.put(rect, Action::Viewer(key, step), Role::Button, name) {
+            if let Some(node) = sf.put(rect, if disabled { Action::Disabled } else { Action::Viewer(key, step) }, Role::Button, name) {
+                if step == Step::Content(Command::Zoom(0)) {
+                    node.value = Some(format!("{}%", expanded.zoom));
+                }
                 node.show_help = true;
                 node.help = Some(name.into());
                 if matches!(step, Step::Content(Command::Wrap) | Step::Find | Step::More) {
@@ -228,13 +227,6 @@ impl Viewer {
         button(ui, y, &mut right, Step::Content(Command::Zoom(0)), Glyph::ZoomIn, ui.say("Reset zoom", "Сбросить масштаб"), false, 52. * k);
         button(ui, y, &mut right, Step::Content(Command::Zoom(-1)), Glyph::ZoomOut, Glyph::ZoomOut.label(ui.russian), false, size);
         y += size + 6. * k;
-        if let Some(copies) = panel.and_then(|panel| panel.copies) {
-            for (command, label, offset) in copies {
-                let rect = Rect::new(r.x + offset.x, r.y + offset.y, offset.w, offset.h);
-                sf.button(ui, rect, action(command), label, label);
-                y = rect.bottom() + 4. * k;
-            }
-        }
         if let Some(step) = expanded.focused {
             if let Some((id, _, _)) = sf.actions.iter().rev().find(|(_, action, _)| *action == Action::Viewer(key, step)) {
                 if let Some(node) = sf.tree.nodes.iter().find(|n| n.id == *id && n.role == Role::Button) {
@@ -256,7 +248,8 @@ impl App {
         let mut viewer = Viewer::new(key, source.clone(), None, root);
         let wrap = block.kind == ContentType::Table && block.source.len() <= 65536;
         viewer.parent = parent;
-        viewer.set_content(Expanded { block, wrap, zoom: 100, closing: None, focused: None });
+        let zoom = if block.kind == ContentType::Table { self.settings.table_zoom.clamp(70, 250) } else { 100 };
+        viewer.set_content(Expanded { block, wrap, zoom, initial_zoom: zoom, closing: None, focused: None });
         self.show(Panel::Expanded(key), Rect::default());
         if let Some(p) = &mut self.popup {
             p.viewer = Some(Box::new(viewer));

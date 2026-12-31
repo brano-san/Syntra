@@ -43,6 +43,9 @@ impl WindowCx for Desk {
         self.captured = captured;
     }
     fn set_title(&mut self, _: &str) {}
+    fn activate(&mut self) {
+        self.hidden = false;
+    }
     fn hide(&mut self) {
         self.hidden = true;
     }
@@ -101,6 +104,10 @@ pub const PATIENCE: Duration = Duration::from_secs(10);
 
 impl Stage {
     pub fn open(russian: bool, width: u32, height: u32, scale: f32) -> Self {
+        Self::open_shell(Shell::new(russian), russian, width, height, scale)
+    }
+
+    pub fn open_shell(mut shell: Shell, russian: bool, width: u32, height: u32, scale: f32) -> Self {
         if russian {
             let data = PathBuf::from(std::env::var_os("SYNTRA_DATA").unwrap());
             assert!(data.parent().and_then(Path::file_name).is_some_and(|p| p.to_string_lossy().starts_with(&format!("syntra-stage-{}-", std::process::id()))));
@@ -110,7 +117,6 @@ impl Stage {
             settings.language = syntra_core::records::Language::System;
             store.save_settings(settings).unwrap().wait().unwrap();
         }
-        let mut shell = Shell::new(russian);
         let mut desk = Desk::default();
         let (sender, wakes) = channel();
         shell.start(Arc::new(Wake(sender)), &mut desk);
@@ -134,6 +140,13 @@ impl Stage {
 
     pub fn event(&mut self, event: Event) {
         self.shell.event(event, &mut self.desk);
+    }
+
+    pub fn wake_without_paint(&mut self, wait: Duration) {
+        if self.wakes.recv_timeout(wait).is_ok() {
+            while self.wakes.try_recv().is_ok() {}
+            self.event(Event::Wake);
+        }
     }
 
     pub fn step(&mut self, wait: Duration) {
@@ -306,9 +319,12 @@ impl Workshop {
         unsafe {
             std::env::set_var("PATH", &bin);
             std::env::set_var("SYNTRA_PATH_ONLY", "1");
-            #[cfg(windows)]
-            std::env::set_var("USERPROFILE", &shop.0);
+            std::env::set_var("SYNTRA_ISOLATED_DISCOVERY", "1");
             std::env::set_var("HOME", &shop.0);
+            #[cfg(windows)]
+            for variable in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+                std::env::set_var(variable, &shop.0);
+            }
             std::env::set_var("SYNTRA_DATA", shop.0.join("data"));
             std::env::set_var("SYNTRA_HOST", env!("CARGO_BIN_EXE_syntra"));
         }
@@ -316,12 +332,21 @@ impl Workshop {
     }
 
     pub fn use_provider_defaults(&self) {
+        self.provider_defaults(false);
+    }
+
+    pub fn provider_defaults(&self, auto_titles: bool) {
         use syntra_core::event::ProviderKind;
         use syntra_core::records::{DefaultModel, ProviderDefaults};
         let data = self.0.join("data");
         std::fs::create_dir_all(&data).unwrap();
+        let initial = !data.join("syntra.db").exists();
         let store = syntra_store::Store::open(data.join("syntra.db")).unwrap();
         let mut settings = store.snapshot().unwrap().wait().unwrap().settings;
+        if initial && !auto_titles {
+            settings.model_titles = false;
+            settings.claude_model_titles = false;
+        }
         settings.provider_defaults = ProviderKind::ALL.map(|p| (p, ProviderDefaults { model: DefaultModel::Provider, effort: None })).into();
         store.save_settings(settings).unwrap().wait().unwrap();
     }
@@ -347,9 +372,15 @@ impl Workshop {
 
 impl Drop for Workshop {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Err(e) = std::fs::remove_dir_all(&self.0) {
+            if cfg!(windows) && e.raw_os_error() == Some(32) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(40));
+                continue;
+            }
             eprintln!("cleanup {:?}: {e}", self.0);
             assert!(std::thread::panicking());
+            break;
         }
     }
 }
@@ -380,6 +411,17 @@ impl Stage {
             self.shot(&format!("{}-missing", env!("CARGO_CRATE_NAME")));
             panic!("no {role:?} {name:?}\n{}", describe(&self.tree()))
         })
+    }
+
+    pub fn import_provider(&mut self, name: &str) {
+        let control = self
+            .tree()
+            .nodes
+            .into_iter()
+            .find(|node| node.role == Role::Button && node.expanded.is_some() && (syntra_core::event::ProviderKind::ALL.iter().any(|p| node.name == p.display_name()) || syntra_core::event::AcpAgent::ALL.iter().any(|p| node.name == p.label())))
+            .unwrap();
+        self.hit(control.bounds);
+        self.click(Role::MenuItem, name);
     }
 
     pub fn hit(&mut self, r: Rect) {

@@ -53,6 +53,7 @@ fn missing_claude_offers_local_installers_and_switches_to_ready_codex() {
     s.click(Role::Button, "Settings");
     s.click(Role::Tab, "Providers");
     s.click(Role::MenuItem, "Claude Code");
+    s.wait("installers inspected", |tree| has(tree, Role::MenuItem, "CLI version"));
     s.click(Role::MenuItem, "CLI version");
     s.wait("missing after npm interruption", |tree| tree.nodes.iter().any(|n| n.name.contains("CLI version") && n.help.as_deref().is_some_and(|text| text.contains("CLI not found"))));
     s.shot("cli-repair");

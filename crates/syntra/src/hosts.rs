@@ -3,6 +3,7 @@ use crate::runtime::ports::{Error, HostCommand, HostEvent, HostPort, Result};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use syntra_core::ids::{ConnectionId, NativeId};
 use syntra_core::event::ProviderKind;
+use syntra_core::maintenance::InstallProgress;
 use syntra_core::target::Target;
 use syntra_host::client::{HostEvent as Event, HostHandle, Sink};
 use syntra_host::local;
@@ -32,6 +33,7 @@ type Outcome = std::result::Result<Reply, HostError>;
 struct Replies {
     waiting: HashMap<RequestId, Sender<Outcome>>,
     early: HashMap<RequestId, Outcome>,
+    progress: HashMap<RequestId, Vec<InstallProgress>>,
     closed: bool,
 }
 
@@ -44,6 +46,19 @@ impl Requests {
         if replies.closed {
             return;
         }
+        if let Ok(Reply::InstallProgress(event)) = outcome {
+            if let Some(waiting) = replies.waiting.get(&id) {
+                if waiting.capacity().is_some_and(|capacity| waiting.len() + 1 < capacity) {
+                    let _ = waiting.try_send(Ok(Reply::InstallProgress(event)));
+                }
+            } else {
+                let progress = replies.progress.entry(id).or_default();
+                if progress.len() < InstallProgress::LIMIT {
+                    progress.push(event);
+                }
+            }
+            return;
+        }
         match replies.waiting.remove(&id) {
             Some(sender) => drop(sender.try_send(outcome)),
             None => drop(replies.early.insert(id, outcome)),
@@ -51,8 +66,17 @@ impl Requests {
     }
 
     fn expect(&self, id: RequestId) -> Receiver<Outcome> {
-        let (sender, receiver) = bounded(1);
+        self.register(id, false)
+    }
+
+    fn register(&self, id: RequestId, installer: bool) -> Receiver<Outcome> {
+        let (sender, receiver) = bounded(if installer { InstallProgress::LIMIT + 1 } else { 1 });
         let mut replies = held(&self.0);
+        if let Some(events) = replies.progress.remove(&id).filter(|_| installer) {
+            for event in events {
+                let _ = sender.try_send(Ok(Reply::InstallProgress(event)));
+            }
+        }
         match replies.early.remove(&id) {
             Some(outcome) => drop(sender.try_send(outcome)),
             None if replies.closed => drop(sender.try_send(Err(unknown()))),
@@ -298,10 +322,11 @@ impl Hosts {
         }
     }
 
-    fn wait(handle: &HostHandle, id: RequestId, reply: &Receiver<Outcome>, cancel: &Cancellation, timeout: Duration) -> Result<Reply> {
+    fn wait(handle: &HostHandle, id: RequestId, reply: &Receiver<Outcome>, cancel: &Cancellation, timeout: Duration, progress: &mut dyn FnMut(InstallProgress)) -> Result<Reply> {
         let deadline = Instant::now() + timeout;
         loop {
             match reply.recv_timeout(POLL) {
+                Ok(Ok(Reply::InstallProgress(event))) => progress(event),
                 Ok(outcome) => return outcome.map_err(Error::Host),
                 Err(RecvTimeoutError::Disconnected) => return Err(Error::Closed),
                 Err(RecvTimeoutError::Timeout) => {
@@ -323,12 +348,17 @@ impl Hosts {
     }
 
     pub fn request(&self, target: &Target, request: Request, cancel: &Cancellation) -> Result<Reply> {
+        self.request_progress(target, request, cancel, &mut |_| {})
+    }
+
+    pub fn request_progress(&self, target: &Target, request: Request, cancel: &Cancellation, progress: &mut dyn FnMut(InstallProgress)) -> Result<Reply> {
         cancel.check()?;
+        let installer = matches!(request, Request::ReviewedInstall { .. });
         let (handle, requests) = self.reach(target)?;
         let timeout = match &request {
             Request::Utility { operation: syntra_core::command::Utility::Cloud { .. }, .. } => Duration::from_secs(610),
-            request if request.requires_npm_protection() => syntra_core::maintenance::NPM_STAGE_TIMEOUT + Duration::from_secs(120),
-            Request::Maintenance { .. } => Duration::from_secs(240),
+            request if request.requires_npm_protection() || matches!(request, Request::ReviewedInstall { installer: syntra_core::maintenance::Installer::Npm, .. }) => syntra_core::maintenance::NPM_STAGE_TIMEOUT + Duration::from_secs(120),
+            Request::Maintenance { .. } | Request::ReviewedInstall { .. } | Request::Install { .. } => Duration::from_secs(240),
             _ => REPLY_WAIT,
         };
         let copies = matches!(&request, Request::Utility { operation, .. } if operation.creates_copy());
@@ -336,14 +366,14 @@ impl Hosts {
         if copies {
             return Self::settle(&handle, id, &requests.expect(id), cancel, COPY_WAIT);
         }
-        Self::wait(&handle, id, &requests.expect(id), cancel, timeout)
+        Self::wait(&handle, id, &requests.register(id, installer), cancel, timeout, progress)
     }
 
     pub fn upload(&self, target: &Target, path: String, bytes: Vec<u8>, create_new: bool, cancel: &Cancellation) -> Result<Reply> {
         cancel.check()?;
         let (handle, requests) = self.reach(target)?;
         let id = handle.upload(path, bytes, create_new);
-        Self::wait(&handle, id, &requests.expect(id), cancel, REPLY_WAIT)
+        Self::wait(&handle, id, &requests.expect(id), cancel, REPLY_WAIT, &mut |_| {})
     }
 }
 

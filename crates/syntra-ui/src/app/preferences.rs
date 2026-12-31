@@ -22,6 +22,7 @@ pub(super) enum Page {
     Chat,
     Workspace,
     Providers,
+    Import,
     Accounts,
     Permissions,
     Hosts,
@@ -33,7 +34,7 @@ pub(super) enum Page {
     About,
 }
 impl Page {
-    const ALL: &'static [Self] = &[Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Accounts, Self::Permissions, Self::Hosts, Self::Usage, Self::Git, Self::Alerts, Self::Shortcuts, Self::Diagnostics, Self::About];
+    const ALL: &'static [Self] = &[Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Import, Self::Accounts, Self::Permissions, Self::Hosts, Self::Usage, Self::Git, Self::Alerts, Self::Shortcuts, Self::Diagnostics, Self::About];
     pub(super) fn label(self, l: Lang) -> &'static str {
         let (en, ru) = match self {
             Self::General => ("General", "Общие"),
@@ -41,6 +42,7 @@ impl Page {
             Self::Chat => ("Chat", "Чат"),
             Self::Workspace => ("Tabs and workspace", "Вкладки и панели"),
             Self::Providers => ("Providers", "Провайдеры"),
+            Self::Import => ("Import", "Импорт"),
             Self::Accounts => ("Accounts", "Аккаунты"),
             Self::Permissions => ("Permissions", "Разрешения"),
             Self::Hosts => ("Execution environments", "Среды выполнения"),
@@ -71,6 +73,7 @@ pub(super) enum Select {
     InterfaceFont,
     CodeFont,
     Line,
+    TableZoom,
     Accent,
     Category,
     Provider(FieldKind),
@@ -98,6 +101,7 @@ impl Select {
             Self::Theme => vec![t(L::System), t(L::Dark), t(L::Light)],
             Self::Language => Language::OPTIONS.into_iter().map(|locale| l.language_name(locale)).collect(),
             Self::Font | Self::InterfaceFont | Self::CodeFont => Vec::new(),
+            Self::TableZoom => vec!["70%", "80%", "90%", "100%", "110%", "120%", "130%", "140%", "150%", "160%", "170%", "180%", "190%", "200%", "210%", "220%", "230%", "240%", "250%"],
             Self::Line => vec!["23", "24", "25", "26"],
             Self::Accent => {
                 if l.0 {
@@ -121,6 +125,7 @@ impl Select {
             Self::Theme => s.theme as usize,
             Self::Language => Language::OPTIONS.iter().position(|v| *v == s.language).unwrap_or_default(),
             Self::Font | Self::InterfaceFont | Self::CodeFont => 0,
+            Self::TableZoom => ((s.table_zoom.clamp(70, 250) - 70) / 10) as usize,
             Self::Line => s.appearance.line_height.min(3) as usize,
             Self::Accent => s.appearance.accent.min(3) as usize,
             Self::Category => page as usize,
@@ -220,14 +225,27 @@ pub(super) enum Setting {
     DiscoverHistory,
     PromptSuggestions,
     Restore,
+    ContinueInBackground,
+    QuitAll,
     Motion,
     WindowAttention,
     Provider(ProviderKind),
     Catalog,
     Inspect(ProviderKind),
     Return,
+    History(bool),
     CheckVersion(ProviderKind),
     CancelDownload(u64),
+    ExpandInstall,
+    DismissInstall,
+    SelectInstaller(Option<syntra_core::maintenance::Installer>),
+    CheckProvider,
+    ProviderDiagnostics,
+    InstallLog,
+    ClearProgram,
+    ConfirmInstall,
+    CancelInstall(ProviderKind, u64),
+    InspectHost(ProviderKind, usize),
     Transparent,
     Blur,
     ResetBlur,
@@ -265,11 +283,11 @@ pub(super) enum Setting {
 }
 #[derive(Default)]
 pub(super) struct State {
-    page: Page,
+    pub(super) page: Page,
     route: Route,
-    parents: Vec<routes::Parent>,
+    history: routes::History,
     pub(super) suspended: Option<Box<Popup>>,
-    menu: Option<(Select, usize)>,
+    pub(super) menu: Option<(Select, usize)>,
     detail: Option<usize>,
     notes: usize,
     environment: Option<Target>,
@@ -277,6 +295,9 @@ pub(super) struct State {
     selected: Option<usize>,
     keys: shortcuts::Capture,
     font_names: Vec<String>,
+    font_index: Vec<String>,
+    choice_scroll: Option<controls::ChoiceScroll>,
+    font_search: Option<fonts::Search>,
     font_request: Option<u64>,
     pub(super) missing_fonts: [bool; 3],
     pub(super) transparent: bool,
@@ -288,37 +309,6 @@ pub(super) struct State {
     pub(super) query: bool,
 }
 impl App {
-    pub(super) fn category(&mut self, page: Page) {
-        if page == Page::Providers {
-            self.maintenance.expire();
-        }
-        if page == Page::Alerts {
-            self.desktop.push(notifications::Request::Probe);
-        }
-        self.preferences = State {
-            page,
-            missing_fonts: self.preferences.missing_fonts,
-            font_names: std::mem::take(&mut self.preferences.font_names),
-            font_request: self.preferences.font_request,
-            transparent: self.preferences.transparent,
-            contrast_mode: self.preferences.contrast_mode,
-            system_effects_disabled: self.preferences.system_effects_disabled,
-            renderer: self.preferences.renderer,
-            blur: self.preferences.blur,
-            regional_blur: self.preferences.regional_blur,
-            environment: self.preferences.environment.take(),
-            ..State::default()
-        };
-        if let Some(p) = self.popup.as_mut() {
-            p.editor = Editor::from_draft(Draft::default());
-            p.selected = 0;
-            p.scroll = 0.;
-            p.reveal = true;
-            p.follow_check = false;
-            p.entries.clear();
-        }
-        self.refresh_choices();
-    }
     pub(super) fn reload_provider_choices(&mut self, provider: ProviderKind) {
         if let Some((Select::Provider(field @ (FieldKind::Model(owner) | FieldKind::Effort(owner))), cursor)) = self.preferences.menu {
             if owner == provider {
@@ -364,6 +354,11 @@ impl App {
         Some(if self.lang().0 { ru } else { en })
     }
     pub(super) fn setting(&mut self, s: Setting) {
+        self.preferences.choice_scroll = None;
+        if let Setting::History(back) = s {
+            self.settings_history(back);
+            return;
+        }
         if self.inactive_reason(s).is_some() {
             self.preferences.menu = None;
             return;
@@ -373,6 +368,10 @@ impl App {
                 pop.selected = i;
             }
         }
+        if let Setting::Pick(role @ (Select::Font | Select::InterfaceFont | Select::CodeFont), n) = s {
+            return self.pick_font(role, n);
+        }
+        self.close_fonts();
         if let Setting::Menu(Select::Provider(field)) = s {
             self.open_provider_choices(field, None);
             if let Some(popup) = self.popup.as_mut() {
@@ -388,11 +387,11 @@ impl App {
         state.keys = shortcuts::Capture::default();
         state.menu = None;
         use Setting::*;
-        if !matches!(s, Catalog | Inspect(_)) {
+        if !matches!(s, Catalog | Inspect(_) | InspectHost(..) | Page(_) | Menu(_) | Pick(Select::Category, _) | Close) {
             state.query = false;
         }
         match s {
-            Close => return,
+            Close | History(_) => return,
             RevealBackup(index) => {
                 if let Some(copy) = self.history_backups.get(index) {
                     self.effects.push(Effect::OpenResource { target: Target::Local, path: copy.path.clone(), line: None, action: OpenAction::Reveal });
@@ -434,7 +433,8 @@ impl App {
                 let Some(&language) = Language::OPTIONS.get(n) else { return };
                 v.language = language;
             }
-            Pick(kind @ (Select::Font | Select::InterfaceFont | Select::CodeFont), n) => return self.pick_font(kind, n),
+            Pick(Select::Font | Select::InterfaceFont | Select::CodeFont, _) => return,
+            Pick(Select::TableZoom, n) => v.table_zoom = 70 + n.min(18) as i16 * 10,
             Pick(Select::Line, n) => v.appearance.line_height = n.min(3) as u8,
             Pick(Select::WorkLimit, n) => {
                 if let Some(&limit) = WorkingLimit::OPTIONS.get(n) {
@@ -492,12 +492,36 @@ impl App {
             NotifyWorker(WorkerKind::Agent) => v.notifications.agents = !v.notifications.agents,
             NotifyWorker(WorkerKind::Task) => v.notifications.tasks = !v.notifications.tasks,
             Restore => v.restore_workspace = !v.restore_workspace,
+            ContinueInBackground => v.continue_in_background = !v.continue_in_background,
+            QuitAll => return self.confirm_quit_all(),
             Motion => v.reduce_motion = !v.reduce_motion,
             WindowAttention => v.window_attention = !v.window_attention,
             CheckVersion(provider) => return self.maintain_provider(provider, None),
             CancelDownload(request) => return self.cancel_npm_download(request),
+            ConfirmInstall | ExpandInstall | DismissInstall | SelectInstaller(_) | CheckProvider | ProviderDiagnostics | InstallLog | ClearProgram => return self.installer_setting(s),
+            CancelInstall(provider, request) => return self.cancel_install(provider, request),
+            InspectHost(provider, index) => {
+                if let Some(target) = self.targets.get(index).cloned() {
+                    self.settings_route(self::Page::Providers, Route::Provider(provider));
+                    self.preferences.environment = Some(target);
+                    self.inspect_installers();
+                    self.refresh_choices();
+                }
+                return;
+            }
             Catalog => return self.settings_route(self::Page::Providers, Route::Catalog),
-            Inspect(provider) => return self.settings_route(self::Page::Providers, Route::Provider(provider)),
+            Inspect(provider) => {
+                if let Some(Panel::Setup(id)) = self.popup.as_ref().map(|p| &p.kind) {
+                    let Some(chat) = self.chats.get(id).filter(|c| c.meta.provider == provider) else { return };
+                    let target = chat.meta.root.target.clone();
+                    self.show(Panel::Settings, Rect::default());
+                    self.start_category(self::Page::Providers);
+                    self.preferences.environment = Some(target);
+                }
+                self.settings_route(self::Page::Providers, Route::Provider(provider));
+                self.inspect_installers();
+                return;
+            }
             Return => {
                 self.settings_back();
                 return;
@@ -582,8 +606,11 @@ impl App {
         if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
             return false;
         }
-        if self.capture_binding(k, m, repeat) {
+        if self.import_key(k, m, repeat) || self.capture_binding(k, m, repeat) {
             return true;
+        }
+        if self.preferences.font_search.is_some() {
+            return self.font_key(k, m, repeat);
         }
         let lang = self.lang();
         if let Some((kind, selected)) = self.preferences.menu {
@@ -604,21 +631,6 @@ impl App {
             }
             return true;
         }
-        if k == Key::Enter && self.preferences.query && matches!(self.preferences.route, Route::Fonts(_)) {
-            if !repeat {
-                self.refresh_choices();
-                let first = self.popup.as_ref().and_then(|p| {
-                    p.entries.iter().find_map(|i| match i.action {
-                        A::Setting(s @ Setting::Pick(_, _)) => Some(s),
-                        _ => None,
-                    })
-                });
-                if let Some(first) = first {
-                    self.setting(first);
-                }
-            }
-            return true;
-        }
         if k == Key::Enter && self.preferences.query && matches!(self.preferences.route, Route::Catalog) {
             self.refresh_choices();
             if !repeat {
@@ -633,7 +645,13 @@ impl App {
             }
             return true;
         }
-        if k == Key::Escape && self.settings_back() {
+        if m == (Mods { alt: true, ..Mods::NONE }) && matches!(k, Key::Left | Key::Right) {
+            if !repeat && self.popup.as_ref().is_some_and(|p| p.editor.preedit.text.is_empty()) {
+                self.settings_history(k == Key::Left);
+            }
+            return true;
+        }
+        if k == Key::Escape && !matches!(self.preferences.route, Route::Root) && self.settings_back() {
             return true;
         }
         if m.ctrl && matches!(k, Key::PageUp | Key::PageDown) {
@@ -648,7 +666,11 @@ impl App {
                 return true;
             }
             if k == Key::Escape && !p.editor.draft.text.is_empty() {
-                self.category(self.preferences.page);
+                p.editor = Editor::from_draft(Draft::default());
+                p.scroll = 0.;
+                p.selected = 0;
+                self.preferences.query = false;
+                self.refresh_choices();
                 return true;
             }
             if matches!(k, Key::Up | Key::Down | Key::Tab | Key::PageDown | Key::PageUp) {
@@ -665,6 +687,10 @@ impl App {
         false
     }
     pub(super) fn settings_search(&mut self) {
+        if self.preferences.font_search.is_some() {
+            self.filter_fonts();
+            return;
+        }
         self.preferences.query = true;
         self.preferences.menu = None;
         self.preferences.keys = shortcuts::Capture::default()

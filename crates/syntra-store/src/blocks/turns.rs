@@ -25,7 +25,7 @@ pub(crate) fn restore_failures(db: &Connection) -> Result<()> {
         while let Some(block) = blocks.next()? {
             let Ok(bytes) = block.get_ref(0)?.as_blob() else { break };
             let Ok(notice) = body(bytes) else { break };
-            if let Body::Notice { severity: Severity::Error, text, .. } = notice {
+            if let Body::Notice { severity: Severity::Error, text, .. } | Body::Cybersecurity { severity: Severity::Error, text, .. } = notice {
                 let kind = FailureKind::classify(&text);
                 failure = Some(kind);
                 if !matches!(kind, FailureKind::Other | FailureKind::Provider) {

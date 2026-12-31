@@ -143,3 +143,39 @@ fn resolved_actions_use_only_the_latest_checked_target_and_coordinates() {
         }
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn wsl_chat_routes_drive_links_outside_the_project_without_redirecting_linux_paths() {
+    let mut a = scene(0);
+    let wsl = Target::wsl("guid", "Ubuntu", "dev");
+    for (raw, local) in [
+        (r"D:\Работа\guide 1.md:31:5", true),
+        ("file:///C:/Work/notes%20file.md#L4", true),
+        ("/D:/Docs/a.txt", true),
+        ("/mnt/d/path with spaces", false),
+        ("/home/dev/a", false),
+        (r"\\wsl.localhost\Ubuntu\home\dev\src.rs", false),
+        ("file://wsl.localhost/Ubuntu/tmp/a%20b", false),
+    ] {
+        a.take_effects();
+        resolve(&mut a, 34, wsl.clone(), raw);
+        let effects = a.take_effects();
+        assert!(matches!(effects.as_slice(), [Effect::ResolveLink {target,base,..}] if target.is_local()==local && base.is_empty()==local), "{raw}");
+        assert!(matches!(a.popup.as_ref().map(|p|&p.kind),Some(Panel::Link(target,_)) if target.is_local()==local));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn drive_link_decodes_markdown_escapes_once_with_line_and_column() {
+    let mut a = scene(0);
+    a.take_effects();
+    let markdown = crate::markdown::Markdown::parse("[guide](D:/Работа/a%20b%2520.md:31:5)");
+    let url = markdown.parts[0].rich.runs[0].style.link.as_deref().unwrap();
+    let target = Target::wsl("guid", "Ubuntu", "dev");
+    resolve(&mut a, 40, target.clone(), url);
+    assert!(matches!(a.take_effects().as_slice(), [Effect::ResolveLink {target:Target::Local,link,..}] if link=="file:///D:/Работа/a%20b%2520.md:31:5"));
+    resolve(&mut a, 41, target, "/home/dev/a%20b");
+    assert!(matches!(a.take_effects().as_slice(), [Effect::ResolveLink {link,..}] if link=="/home/dev/a%20b"));
+}

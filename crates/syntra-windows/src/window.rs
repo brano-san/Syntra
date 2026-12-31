@@ -1,4 +1,5 @@
 mod messages;
+pub(crate) mod tray;
 mod blur;
 mod jobs;
 pub(crate) use jobs::Pick;
@@ -262,7 +263,11 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
             SetCursor(Some(cursor(s.cursor.get())));
             return LRESULT(1);
         }
+        WM_ACTIVATEAPP if wp.0 != 0 => crate::context::stop_attention(hwnd),
         WM_SETFOCUS | WM_KILLFOCUS => {
+            if msg == WM_SETFOCUS {
+                crate::context::stop_attention(hwnd);
+            }
             syntra_gfx::diagnostics::event(if msg == WM_SETFOCUS { "window.focus" } else { "window.blur_focus" }, hwnd.0 as u64);
             s.surrogate.set(None);
             if msg == WM_KILLFOCUS {
@@ -273,6 +278,10 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE if s.preferences.get().is_some() => {
             s.settings();
+        }
+        tray::MESSAGE if matches!(lp.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU) => {
+            s.send(Event::Visible(true));
+            return LRESULT(0);
         }
         WM_CLOSE => {
             s.send(Event::CloseRequested);
@@ -300,6 +309,7 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
             return LRESULT(0);
         }
         WM_DESTROY => {
+            tray::set(hwnd, None);
             syntra_gfx::diagnostics::event("window.destroy", hwnd.0 as u64);
             s.quit.set(true);
         }

@@ -35,10 +35,9 @@ fn reading_column_reclaims_the_rail_continuously_at_split_widths() {
         let column = ui.reading_column(area);
         let rail = ui.prompt_rail(area);
         assert!(rail.inset + rail.length + 4. <= column.x);
-        if (400..=480).contains(&w) {
-            assert!((24.0..=28.0).contains(&column.x));
-            assert!((11.5..=16.5).contains(&(area.right() - column.right())));
-        }
+        let free_left = column.x - rail.inset - rail.length;
+        let free_right = area.right() - column.right() - 6.;
+        assert!((free_left - free_right).abs() <= 1.001);
         assert!(column.w >= previous && (previous == 0. || column.w - previous < 1.1));
         previous = column.w;
     }
@@ -150,7 +149,7 @@ fn feedback14_short_expanded_table_stays_centered_at_multiple_scales() {
         t.render_at(scale, true, 0, false, &[]);
         let clip = t.view.interact.texts.first().unwrap().clip;
         assert!(clip.w < 620. * scale);
-        assert!((clip.x + clip.w * 0.5 - t.area.w * 0.5).abs() < 2. * scale);
+        assert!((clip.x + clip.w * 0.5 - (t.area.w + (38. - 6.) * scale) * 0.5).abs() < 2. * scale);
     }
 }
 

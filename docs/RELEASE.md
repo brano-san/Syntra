@@ -68,31 +68,70 @@ bash scripts/package-deb.sh
 
 ### Обновление Rust
 
-Локальная сборка, master и тег используют одну версию. Чтобы её сменить, измените `channel` в rust-toolchain.toml, `toolchain` в трёх заданиях [ci.yml](../.github/workflows/ci.yml), `rust-version` в Cargo.toml, `msrv` в clippy.toml и номер в обоих README. Закреплённая версия одновременно служит минимальной, поэтому отдельной проверки старого компилятора нет. Расхождение находит `cargo test -p syntra-lab --test repository`. Исправления новых предупреждений Clippy отправляйте вместе со сменой версии.
+Локальная сборка, master и тег используют одну версию. Чтобы её сменить, измените `channel` в rust-toolchain.toml, `toolchain` в четырёх заданиях [ci.yml](../.github/workflows/ci.yml), `rust-version` в Cargo.toml, `msrv` в clippy.toml и номер в обоих README. Закреплённая версия одновременно служит минимальной, поэтому отдельной проверки старого компилятора нет. Расхождение находит `cargo test -p syntra-lab --test repository`. Исправления новых предупреждений Clippy отправляйте вместе со сменой версии.
 
 ## Публикация
 
-Проверьте владельца `brano-san/syntra`, отсутствие одноимённых тега и выпуска, включая черновики, и весь diff относительно удалённого master. После локальных проверок отправьте проверенный коммит обычной перемоткой master и дождитесь успеха CI. В примере замените версию. Не переносите существующий тег.
+После локальных проверок отправьте `master` и легковесный тег одним атомарным push. GitHub Actions запустит два независимых пайплайна параллельно. Ожидать завершения CI для `master` перед отправкой тега не нужно.
+
+Проверьте, что `origin` указывает на `brano-san/Syntra`, просмотрите весь diff относительно удалённого `master` и замените `vX.Y.Z` на версию выпуска. При существующем теге или выпуске, включая черновик, остановитесь. Не переносите теги и не используйте принудительную отправку.
 
 ```bash
+set -euo pipefail
 tag=vX.Y.Z
+sha=$(git rev-parse HEAD)
 git fetch origin master
-git diff --check origin/master...HEAD
-git push origin HEAD:refs/heads/master
-gh run list --commit "$(git rev-parse HEAD)"
-gh run watch RUN_ID --exit-status
-git tag --no-sign "$tag" HEAD
+git merge-base --is-ancestor origin/master "$sha"
+git diff --check "origin/master...$sha"
+remote_tag=$(git ls-remote --tags origin "refs/tags/$tag")
+releases=$(gh api --paginate 'repos/brano-san/Syntra/releases?per_page=100' --jq '.[].tag_name')
+test -z "$remote_tag"
+if grep -Fxq "$tag" <<<"$releases"; then exit 1; fi
+git tag --no-sign "$tag" "$sha"
 test "$(git cat-file -t "refs/tags/$tag")" = commit
-git push origin "refs/tags/$tag"
-gh run list --branch "$tag"
-gh run watch TAG_RUN_ID --exit-status
+git push --atomic origin "$sha:refs/heads/master" "refs/tags/$tag"
+```
+
+До публикации сохраняйте `master` на коммите выпуска. Скрипт `check.sh` проверяет совпадение удалённой ветки и тега. Если push отклонён, проверьте обе удалённые ссылки и оставшийся локальный тег до повторной попытки.
+
+### Контроль обоих запусков
+
+Используйте имя ветки или тега вместе с SHA, поскольку у двух запусков один коммит. Дождитесь результатов обоих. Если один из них завершился ошибкой, проверьте и второй запуск, и состояние выпуска перед повторными действиями.
+
+```bash
+find_run() {
+  local id
+  for attempt in {1..30}; do
+    id=$(gh run list --workflow ci.yml --event push --branch "$1" --commit "$sha" --limit 1 --json databaseId --jq '.[0].databaseId // empty') || return 1
+    if [[ -n "$id" ]]; then echo "$id"; return 0; fi
+    sleep 5
+  done
+  return 1
+}
+master_run=$(find_run master)
+tag_run=$(find_run "$tag")
+test "$master_run" != "$tag_run"
+mkdir -p target
+gh run watch "$master_run" --exit-status --interval 20 >target/ci-master.log &
+master_pid=$!
+gh run watch "$tag_run" --exit-status --interval 20 >target/ci-tag.log &
+tag_pid=$!
+result=0
+wait "$master_pid" || result=1
+wait "$tag_pid" || result=1
+test "$result" = 0
+```
+
+### Проверка опубликованного выпуска
+
+```bash
 gh release view "$tag"
-test "$(gh api "repos/brano-san/syntra/git/ref/tags/$tag" --jq 'select(.object.type == "commit") | .object.sha')" = "$(git rev-parse HEAD)"
+test "$(gh api "repos/brano-san/Syntra/git/ref/tags/$tag" --jq 'select(.object.type == "commit") | .object.sha')" = "$sha"
 gh release download "$tag" --dir verified
 (cd verified && sha256sum -c SHA256SUMS)
 for archive in verified/syntra-* verified/syntra_*_amd64.deb verified/latest.json; do
-  gh attestation verify "$archive" -R brano-san/syntra --signer-workflow brano-san/syntra/.github/workflows/ci.yml --source-ref "refs/tags/$tag" --source-digest "$(git rev-parse HEAD)"
+  gh attestation verify "$archive" -R brano-san/Syntra --signer-workflow brano-san/Syntra/.github/workflows/ci.yml --source-ref "refs/tags/$tag" --source-digest "$sha"
 done
 ```
 
-В CI три независимых задания. `windows` проверяет форматирование, Clippy и тесты. `windows-package` собирает ZIP для Windows и тесты не запускает. `linux` выполняет Clippy и тесты, затем собирает tar.gz и deb. Только тег запускает `release`, и только после успеха всех трёх. Скрипт проверяет версию, репозиторий и прямую ссылку тега на коммит. Аннотированные и подписанные теги несовместимы с клиентами 0.1.1 и 0.1.2. Actions выпускает аттестацию происхождения для обоих архивов, пакета Debian и подписанного манифеста. Сертификат Authenticode не настроен. После побайтовой проверки загруженных из черновика файлов задание публикует его. Если черновик уже существует, остановитесь и проверьте его вручную. Не перезаписывайте файлы. Повторите запуск из скачанных архивов.
+Оба запуска выполняют одинаковые проверки и собирают пакеты. `windows` проверяет форматирование, Clippy и тесты. `windows-package` собирает ZIP для Windows и тесты не запускает. `linux` выполняет Clippy и тесты, затем собирает tar.gz и deb. `update-package` скачивает оба архива этого запуска и проводит их через распаковку и подготовку обновления на Windows и Linux. Только `master` сохраняет кеши сборки. Только тег запускает `release` после успеха всех четырёх собственных заданий. Публикация не зависит от результата отдельного запуска `master`. Скрипт проверяет версию, репозиторий и прямую ссылку тега на коммит. Аннотированные и подписанные теги несовместимы с клиентами 0.1.1 и 0.1.2. Actions выпускает аттестацию происхождения для обоих архивов, пакета Debian и подписанного манифеста. Сертификат Authenticode не настроен. После побайтовой проверки загруженных из черновика файлов задание публикует его. Если черновик уже существует, остановитесь и проверьте его вручную. Не перезаписывайте файлы. Повторите запуск из скачанных архивов.

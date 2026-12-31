@@ -1,6 +1,7 @@
 use super::*;
 use syntra_core::command::ProviderSettings;
 use syntra_core::phrase;
+use syntra_ui::effect::QueueOrigin;
 use syntra_core::records::{Draft, QueueDraft, QueueEdit, QueueItem, MAX_QUEUE_ITEMS, MAX_QUEUE_TEXT};
 
 const ARCHIVED: &str = phrase!("Restore the chat from the archive before sending messages.", "Верните чат из архива, чтобы отправлять сообщения.");
@@ -23,6 +24,7 @@ enum Gate {
     Validating(ConnectionId),
     Ready(ConnectionId),
     Starting(ConnectionId, NativeId),
+    Followup(ConnectionId, NativeId),
     Confirming { connection: ConnectionId, message: NativeId, turn: NativeId, completed: bool },
 }
 
@@ -78,6 +80,11 @@ fn after_submission(session: &Session, connection: ConnectionId) -> Option<Gate>
         TurnOrigin::Unknown if matches!(session.meta.provider, ProviderKind::Codex | ProviderKind::Claude) => unconfirmed.map(|u| confirming(&u.message, &turn.id, false)),
         _ => None,
     }
+}
+
+fn finished_cleanly(session: &Session) -> bool {
+    let status = session.state.status();
+    super::fork::idle(session) && session.unconfirmed.is_none() && status.link == Link::Ready && status.failure.is_none() && status.last_outcome == Some(TurnOutcome::Completed)
 }
 
 pub(super) struct Queue {
@@ -288,7 +295,7 @@ impl Engine {
         let follows = sub.steer.is_none() && confirmed_slash.is_none() && self.sessions.get(&id).and_then(|s| after_submission(s, s.connection()?)).is_some_and(|gate| !matches!(gate, Gate::Paused(_)));
         if follows {
             let draft = Draft { revision: sub.draft_revision, text: sub.text.to_string(), cursor: sub.text.len(), attachments: sub.attachments, ..Default::default() };
-            self.add_to_queue(id, Arc::new(QueueItem { message: sub.message, draft }), &sub.settings, |s| s.connection().and_then(|conn| after_submission(s, conn)));
+            self.add_to_queue(id, Arc::new(QueueItem { answers: sub.answers, message: sub.message, draft }), &sub.settings, |s| s.connection().and_then(|conn| after_submission(s, conn)));
             return;
         }
         let message = sub.message.clone();
@@ -309,13 +316,14 @@ impl Engine {
             return;
         }
         let draft = Draft { revision: sub.draft_revision, text: sub.text.to_string(), cursor: sub.text.len(), attachments: sub.attachments, ..Default::default() };
-        let item = Arc::new(QueueItem { message: sub.message, draft });
+        let item = Arc::new(QueueItem { answers: sub.answers, message: sub.message, draft });
         let Some(settings) = self.sessions.get(&id).map(|s| s.meta.settings.clone()) else { return };
         self.queues.insert(id, Queue { gate: Gate::Validating(conn), settings, ..Queue::restored(Vec::new()) });
         self.change_queue(id, QueueEdit::Add(item));
     }
 
     pub(super) fn enqueue(&mut self, id: SessionId, item: Arc<QueueItem>, during: Option<(ConnectionId, NativeId)>, settings: &ProviderSettings) {
+        let answers = item.answers.is_some();
         self.add_to_queue(id, item, settings, |s| {
             let ended = missing_reply(s).map(|(_, ended)| ended);
             match during {
@@ -324,9 +332,10 @@ impl Engine {
                 Some((_, t)) if ended.is_none_or(|ended| ended.turn != t) => return None,
                 _ => {}
             }
+            let connection = s.connection()?;
             match ended.and_then(|ended| ended.pause) {
                 Some(pause) => Some(Gate::Paused(pause)),
-                None => after_submission(s, s.connection()?),
+                None => after_submission(s, connection).or_else(|| (!answers && finished_cleanly(s)).then_some(Gate::Ready(connection))),
             }
         });
     }
@@ -374,16 +383,36 @@ impl Engine {
     }
 
     pub(super) fn queue_action(&mut self, id: SessionId, message: NativeId, action: QueueAction) {
-        if let QueueAction::Restore(item, index) = action {
+        if let QueueAction::Restore(item, index, origin) = action {
             let Some(meta) = self.sessions.get(&id).map(|s| &s.meta).or_else(|| self.saved.get(&id).map(|s| &s.0)) else { return };
             if item.message != message || meta.archived || item.draft.attachments.iter().any(|a| a.source.target != meta.root.target) {
                 self.failure(Some(id), QUEUE_CHANGED);
                 return;
             }
-            let q = self.queues.entry(id).or_insert_with(|| Queue { gate: Gate::Paused(QueuePause::ChangedTurn), ..Queue::restored(Vec::new()) });
-            if q.busy() || q.items.iter().any(|i| i.message == message) {
+            let gate = match (origin, self.sessions.get(&id)) {
+                (QueueOrigin::Paused(reason), _) => Gate::Paused(reason),
+                (QueueOrigin::Turn(conn, turn), Some(session)) if session.connection() == Some(conn) && session.during(&turn) => {
+                    let status = session.state.status();
+                    if status.turn.as_ref().is_none_or(|t| t.interrupting) {
+                        Gate::Paused(QueuePause::Stop)
+                    } else if status.link != Link::Ready || session.replacing || session.failed || !session.bound || session.meta.history.issue.is_some() {
+                        Gate::Paused(QueuePause::Connection)
+                    } else if !settings_applied(session) || !self.settings.enabled(session.meta.provider) {
+                        Gate::Paused(QueuePause::Settings)
+                    } else {
+                        after_submission(session, conn).unwrap_or(Gate::Turn(conn, turn))
+                    }
+                }
+                _ => Gate::Paused(QueuePause::ChangedTurn),
+            };
+            let settings = meta.settings.clone();
+            let q = self.queues.entry(id).or_insert_with(|| Queue { settings, ..Queue::restored(Vec::new()) });
+            if q.busy() || q.hold.is_some() || q.items.len() >= MAX_QUEUE_ITEMS || q.items.iter().any(|i| i.message == message) {
                 self.failure(Some(id), QUEUE_BUSY);
                 return;
+            }
+            if q.items.is_empty() || matches!(gate, Gate::Paused(_)) && !matches!(q.gate, Gate::Paused(_)) {
+                q.gate = gate;
             }
             self.change_queue(id, QueueEdit::Restore { item, index });
             return;
@@ -450,7 +479,6 @@ impl Engine {
                     || s.connection() != Some(connection)
                     || !s.during(&turn)
                     || status.turn.as_ref().is_none_or(|t| t.interrupting)
-                    || s.meta.provider != ProviderKind::Codex
                     || s.meta.archived
                     || s.meta.settings.awaiting_catalog
                     || !self.settings.enabled(s.meta.provider)
@@ -472,7 +500,16 @@ impl Engine {
                     return;
                 }
                 let item = &q.items[index];
-                let sub = Submission { session: id, message: message.clone(), draft_revision: 0, text: item.draft.text.as_str().into(), attachments: item.draft.attachments.clone(), settings: s.meta.settings.clone(), steer: Some((connection, turn)) };
+                let sub = Submission {
+                    answers: item.answers.clone(),
+                    session: id,
+                    message: message.clone(),
+                    draft_revision: 0,
+                    text: item.draft.text.as_str().into(),
+                    attachments: item.draft.attachments.clone(),
+                    settings: s.meta.settings.clone(),
+                    steer: Some((connection, turn)),
+                };
                 if let Some(q) = self.queues.get_mut(&id) {
                     q.sending = Some(message);
                 }
@@ -556,9 +593,7 @@ impl Engine {
                     q.hold = None;
                     if let Some((text, cursor)) = replacement {
                         if let Some(item) = q.items.iter_mut().find(|i| i.message == message) {
-                            let draft = &mut Arc::make_mut(item).draft;
-                            draft.text = text.to_string();
-                            draft.cursor = cursor;
+                            Arc::make_mut(item).edit_text(&text, cursor);
                         }
                     }
                 }
@@ -570,7 +605,12 @@ impl Engine {
                     q.items.insert(j, item);
                 }
             }
-            QueueEdit::Restore { item, index } if success => q.items.insert(index.min(q.items.len()), item),
+            QueueEdit::Restore { item, index } if success => {
+                if !matches!(q.gate, Gate::Turn(..) | Gate::Confirming { completed: false, .. } | Gate::Paused(_)) {
+                    q.gate = Gate::Paused(QueuePause::ChangedTurn);
+                }
+                q.items.insert(index.min(q.items.len()), item);
+            }
             QueueEdit::Add(item) => {
                 if success {
                     q.items.push(item.clone());
@@ -596,7 +636,12 @@ impl Engine {
             QueueEdit::Remove(message) if success => {
                 if let Some(index) = q.items.iter().position(|i| i.message == message) {
                     let item = q.items.remove(index);
-                    self.emit(Update::QueueRemoved { session: id, item, index });
+                    let origin = match &q.gate {
+                        Gate::Turn(connection, turn) | Gate::Confirming { connection, turn, completed: false, .. } => QueueOrigin::Turn(*connection, turn.clone()),
+                        Gate::Paused(reason) => QueueOrigin::Paused(*reason),
+                        _ => QueueOrigin::Paused(QueuePause::ChangedTurn),
+                    };
+                    self.emit(Update::QueueRemoved { session: id, item, index, origin });
                 }
             }
             _ => {}
@@ -653,7 +698,7 @@ impl Engine {
                         return;
                     }
                 }
-                if matches!((&q.gate,origin),(Gate::Starting(c,key),TurnOrigin::User{message}) if *c==conn && key==message)
+                if matches!((&q.gate,origin),(Gate::Starting(c,key)|Gate::Followup(c,key),TurnOrigin::User{message}) if *c==conn && key==message)
                     || matches!((&q.gate,origin),(Gate::Confirming{connection:c,message:key,turn:t,..},TurnOrigin::User{message}) if *c==conn && key==message && t==turn)
                 {
                     q.gate = Gate::Turn(conn, turn.clone());
@@ -704,7 +749,10 @@ impl Engine {
                     *completed = true;
                     return;
                 } else {
-                    q.gate = Gate::Ready(conn);
+                    q.gate = match &s.waiting {
+                        Some(message) if s.meta.provider == ProviderKind::Claude => Gate::Followup(conn, message.clone()),
+                        _ => Gate::Ready(conn),
+                    };
                     return;
                 }
             }
@@ -761,7 +809,7 @@ impl Engine {
         }
         let Some(q) = self.queues.get_mut(&id).filter(|q| !q.busy() && q.hold.is_none()) else { return };
         let (conn, validating) = match q.gate {
-            Gate::Ready(conn) => (conn, false),
+            Gate::Ready(conn) | Gate::Followup(conn, _) => (conn, false),
             Gate::Validating(conn) => (conn, true),
             _ => return,
         };
@@ -799,7 +847,7 @@ impl Engine {
             return;
         }
         let Some(item) = q.items.first() else { return };
-        let sub = Submission { session: id, message: item.message.clone(), draft_revision: 0, text: item.draft.text.as_str().into(), attachments: item.draft.attachments.clone(), settings: s.meta.settings.clone(), steer: None };
+        let sub = Submission { answers: item.answers.clone(), session: id, message: item.message.clone(), draft_revision: 0, text: item.draft.text.as_str().into(), attachments: item.draft.attachments.clone(), settings: s.meta.settings.clone(), steer: None };
         q.sending = Some(sub.message.clone());
         q.gate = Gate::Starting(conn, sub.message.clone());
         self.show_queue(id);

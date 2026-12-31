@@ -425,6 +425,82 @@ fn databases_from_released_stores_keep_binary_records_and_last_failure() {
 }
 
 #[test]
+fn the_previous_release_keeps_answers_usage_warnings_and_statistics_without_a_migration() {
+    use syntra_core::statistics::{Query, Range, Task};
+    let temp = Temp::new();
+    fs::write(temp.path(), include_bytes!("fixtures/v0.6.0.sqlite3")).unwrap();
+    let (db, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+    assert!(snapshot.unreadable_sessions.is_empty() && !snapshot.recovered_settings);
+    assert_eq!(snapshot.projects[0].workspaces[0].root, root());
+    let (target, facts) = &snapshot.targets[0];
+    assert_eq!(*target, Target::wsl("guid", "Example", "dev"));
+    assert_eq!((facts.uid, facts.home.as_str()), (Some(1000), "/home/dev"));
+    let chat = run(db.load(S));
+    assert_eq!((chat.workers.all()[0].title.as_str(), chat.workers.all()[0].status), ("Build", WorkerStatus::Completed));
+    assert_eq!(chat.failure, Some(syntra_core::failure::FailureKind::Quota));
+    assert_eq!(chat.draft.text, "unsent");
+    assert_eq!(chat.draft.queued.iter().map(|item| item.message.as_str()).collect::<Vec<_>>(), ["second", "first"]);
+    assert_eq!(chat.draft.queued[0].answers, None);
+    assert_eq!(chat.draft.queued[1].answers.as_ref().unwrap().pairs[0].answer, "Dark");
+    let file = &chat.draft.queued[0].draft.attachments[0];
+    assert_eq!((file, &*file.source.path), (&chat.draft.attachments[0], "dir/example.png"));
+    let blocks = run(db.blocks(S, MAIN, 0..chat.blocks)).blocks;
+    assert_eq!(blocks.len(), 6);
+    assert!(matches!(&blocks[0].body, Body::User { text, answers: None, .. } if text.as_ref() == "Choose a colour"));
+    assert!(matches!(&blocks[1].body, Body::Approval { answers: Some(reply), resolution: Some(ApprovalResolution::Answered), .. } if reply.pairs[0].answer == "Blue"));
+    let usage = TurnUsage { input: Some(1200), output: Some(80), cached_input: Some(300), cache_write: Some(40), api_list_usd_micros: Some(500), reasoning: Some(20), total: Some(1280), ..Default::default() };
+    assert!(matches!(&blocks[2].body, Body::Assistant { summary: Some(summary), complete: true, .. } if summary.usage == Some(usage)));
+    assert!(matches!(&blocks[3].body, Body::User { answers: Some(reply), delivery: Delivery::Accepted, .. } if reply.delivery == Delivery::Accepted && reply.pairs[0].source == BlockId(2)));
+    assert!(matches!(&blocks[4].body, Body::Cybersecurity { prompt: Some(BlockId(3)), detail: Some(detail), .. } if detail == "Example detail"));
+    assert!(matches!(&blocks[5].body, Body::Notice { text, .. } if text == "Usage limit reached"));
+    let total = db.statistics(&Query { range: Range::All, ..Default::default() }, &Task::Load, || false).unwrap().total;
+    assert_eq!((total.turns, total.failures, total.tokens), (3, 1, Some(1280)));
+    drop(db);
+    assert!(backups(&temp.path()).unwrap().is_empty());
+}
+
+#[test]
+fn damaged_settings_never_turn_on_title_generation() {
+    for (data, codex, claude) in [("not json", false, false), (r#"{"preferred":"future_agent"}"#, true, true), (r#"{"model_titles":"off","claude_model_titles":true}"#, false, true), (r#"{"claude_model_titles":null,"refresh_minutes":[]}"#, true, false)] {
+        let temp = Temp::new();
+        drop(temp.setup());
+        let sql = rusqlite::Connection::open(temp.path()).unwrap();
+        sql.execute("INSERT OR REPLACE INTO settings VALUES(1,?)", [data.as_bytes()]).unwrap();
+        drop(sql);
+        let (_db, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+        assert!(snapshot.recovered_settings, "{data}");
+        assert_eq!((snapshot.settings.model_titles, snapshot.settings.claude_model_titles), (codex, claude), "{data}");
+    }
+}
+
+#[test]
+fn a_late_confirmation_accepts_the_answers_of_an_evicted_prompt() {
+    use syntra_core::records::{QuestionPair, QuestionReply};
+    let temp = Temp::new();
+    let db = temp.setup();
+    let mut s = state();
+    event(&mut s, MAIN, AgentEvent::TextFinished { key: "ask".into(), text: "Which shade?".into() });
+    let key = NativeId::from("answer");
+    let pair = QuestionPair { request: "reply".into(), source: BlockId(0), question: "shade".into(), order: 0, text: "Which shade?".into(), answer: "Dark".into() };
+    let reply = Arc::new(QuestionReply { session: S, pairs: vec![pair], delivery: Delivery::Queued });
+    s.queue_message(0, key.clone(), reply.follow_up().into(), vec![], false);
+    s.question_message(&key, reply);
+    event(&mut s, MAIN, AgentEvent::MessageSent { key: key.clone() });
+    event(&mut s, MAIN, AgentEvent::MessageUnconfirmed { key: key.clone() });
+    commit(&db, &mut s);
+    for i in 0..32 {
+        event(&mut s, MAIN, AgentEvent::TextFinished { key: format!("line{i}").into(), text: "progress".into() });
+    }
+    commit(&db, &mut s);
+    assert!(s.transcript().block(BlockId(1)).is_none());
+    event(&mut s, MAIN, AgentEvent::MessageAccepted { key });
+    commit(&db, &mut s);
+    drop(db);
+    let blocks = run(temp.open().blocks(S, MAIN, 1..2)).blocks;
+    assert!(matches!(&blocks[0].body, Body::User { answers: Some(reply), delivery: Delivery::Accepted, .. } if reply.delivery == Delivery::Accepted));
+}
+
+#[test]
 fn backups_are_numbered_and_listed_only_after_successful_migrations() {
     let temp = Temp::new();
     for fixture in [include_bytes!("fixtures/v0.1.0.sqlite3").as_slice(), include_bytes!("fixtures/v0.1.3.sqlite3").as_slice(), include_bytes!("fixtures/v0.2.0.sqlite3").as_slice()] {
@@ -491,6 +567,12 @@ fn old_settings_keep_preferences_and_new_controls_survive_reopening() {
     let mut s = run(store.snapshot()).settings;
     assert!(!s.claude && s.codex && !s.sidebar_open && !s.enter_sends && !s.window_attention && s.reduce_motion);
     assert_eq!(s.sidebar_width, 317.);
+    assert!(s.model_titles && s.claude_model_titles && !s.statistics_straight);
+    assert_eq!(s.table_zoom, 100);
+    s.model_titles = false;
+    s.claude_model_titles = false;
+    s.statistics_straight = true;
+    s.table_zoom = 150;
     assert_eq!(s.working_limit.maximum(), Some(6));
     s.working_limit = syntra_core::records::WorkingLimit::All;
     assert_eq!(s.theme, syntra_core::records::ThemeChoice::Light);
@@ -1260,7 +1342,7 @@ fn deleted_chat_refuses_late_work_and_is_erased_after_the_next_open() {
     run(db.create_session(SessionMeta { id: other, ..meta() }));
     let alias = if cfg!(windows) { shared.to_str().unwrap().to_uppercase().into() } else { shared.clone() };
     run(db.save_draft(other, Draft { revision: 7, attachments: vec![file(alias)], ..Default::default() }));
-    let item = QueueItem { message: "next".into(), draft: Draft { revision: 80, attachments: vec![file(queued.clone())], ..Default::default() } };
+    let item = QueueItem { answers: None, message: "next".into(), draft: Draft { revision: 80, attachments: vec![file(queued.clone())], ..Default::default() } };
     run(db.edit_session(S, SessionEdit::Queue(QueueEdit::Add(Arc::new(item)))));
     run(db.save_draft(S, Draft { revision: 90, attachments: vec![file(drafted.clone())], ..Default::default() }));
     let t = db.delete_session(S, 100).unwrap();
@@ -1307,7 +1389,7 @@ fn v4_files_without_proof_of_ownership_are_retained_when_the_project_is_removed(
     let mut s = state();
     s.queue_message(1, "first".into(), "first".into(), vec![paste()], false);
     commit(&db, &mut s);
-    let item = QueueItem { message: "next".into(), draft: Draft { revision: 8, attachments: vec![paste()], ..Default::default() } };
+    let item = QueueItem { answers: None, message: "next".into(), draft: Draft { revision: 8, attachments: vec![paste()], ..Default::default() } };
     run(db.edit_session(S, SessionEdit::Queue(QueueEdit::Add(Arc::new(item)))));
     run(db.save_draft(S, Draft { revision: 9, attachments: vec![paste()], ..Default::default() }));
     drop(db);
@@ -1343,7 +1425,7 @@ fn v4_files_without_proof_of_ownership_are_retained_when_the_project_is_removed(
 fn rejected_delete_preserves_the_queue_and_draft() {
     let tmp = Temp::new();
     let db = tmp.setup();
-    let item = QueueItem { message: "next".into(), draft: Draft { revision: 8, text: "queued".into(), ..Default::default() } };
+    let item = QueueItem { answers: None, message: "next".into(), draft: Draft { revision: 8, text: "queued".into(), ..Default::default() } };
     run(db.edit_session(S, SessionEdit::Queue(QueueEdit::Add(Arc::new(item)))));
     run(db.save_draft(S, Draft { revision: 9, text: "still editing".into(), ..Default::default() }));
     let before = run(db.load(S)).draft;
@@ -1798,7 +1880,7 @@ fn randomized_session_store_roundtrip() {
                 if !unconfirmed {
                     send(&mut s, MAIN, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message: key.clone() } });
                 }
-                expected[0].push(Body::User { key, text: "question".into(), attachments: vec![], steering: false, delivery: if unconfirmed { Delivery::Unconfirmed } else { Delivery::Accepted } });
+                expected[0].push(Body::User { answers: None, key, text: "question".into(), attachments: vec![], steering: false, delivery: if unconfirmed { Delivery::Unconfirmed } else { Delivery::Accepted } });
                 if unconfirmed {
                     break;
                 }
@@ -2384,7 +2466,7 @@ fn membership_migration_preserves_related_records_and_search_index() {
     let db = temp.setup();
     run(db.bind_external(S, "original".into(), None));
     run(db.commit(vec![batch(0, 3, "migratedhistory")], |_, _| {}));
-    let item = QueueItem { message: "pending".into(), draft: Draft { revision: 5, text: "in queue".into(), ..Default::default() } };
+    let item = QueueItem { answers: None, message: "pending".into(), draft: Draft { revision: 5, text: "in queue".into(), ..Default::default() } };
     run(db.edit_session(S, SessionEdit::Queue(QueueEdit::Add(Arc::new(item)))));
     run(db.save_draft(S, Draft { revision: 6, text: "draft".into(), ..Default::default() }));
     let before = run(db.load(S));

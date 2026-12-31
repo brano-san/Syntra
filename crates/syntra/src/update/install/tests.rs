@@ -42,7 +42,7 @@ impl Fixture {
         self.exe.parent().unwrap()
     }
     fn open(&self) -> Installation {
-        Installation::at(self.exe.clone(), None, probe).unwrap()
+        Installation::at(self.exe.clone(), None, probe, || {}).unwrap()
     }
     fn tx(&self) -> (Record, PathBuf) {
         let local = self.open().0.unwrap();
@@ -148,12 +148,18 @@ fn recovers_both_sides_of_publication_and_retains_confirmed_binary() {
     assert!(!path.exists());
     assert!(!ticket.backup(f.root()).exists());
     let ticket = f.interrupt();
-    assert!(matches!(Installation::at(f.exe.clone(), None, probe), Err(Failure::Restart)));
+    let mut released = false;
+    let recovery = Installation::at(f.exe.clone(), None, probe, || {
+        assert!(!f.exe.with_extension("relaunched").exists());
+        released = true;
+    });
+    assert!(matches!(recovery, Err(Failure::Restart)));
+    assert!(released);
     assert_eq!(fs::read(&f.exe).unwrap(), OLD);
     assert!(f.exe.with_extension("relaunched").is_file());
     assert!(!ticket.backup(f.root()).exists());
     let ticket = f.interrupt();
-    let child = Installation::at(f.exe.clone(), Some(ticket.id), probe).unwrap();
+    let child = Installation::at(f.exe.clone(), Some(ticket.id), probe, || {}).unwrap();
     child.confirm();
     drop(child);
     drop(f.open());
@@ -191,9 +197,9 @@ fn corrupt_record_or_replaced_backup_never_overwrites_current_exe() {
     let f = Fixture::new();
     let ticket = f.interrupt();
     fs::write(ticket.backup(f.root()), b"unexpected").unwrap();
-    assert!(matches!(Installation::at(f.exe.clone(), None, probe), Err(Failure::Invalid)));
+    assert!(matches!(Installation::at(f.exe.clone(), None, probe, || {}), Err(Failure::Invalid)));
     fs::write(f.root().join(PENDING), b"{}").unwrap();
-    assert!(matches!(Installation::at(f.exe.clone(), None, probe), Err(Failure::Invalid)));
+    assert!(matches!(Installation::at(f.exe.clone(), None, probe, || {}), Err(Failure::Invalid)));
     assert_eq!(fs::read(&f.exe).unwrap(), NEW);
     assert!(!f.exe.with_extension("relaunched").exists());
     assert!(ticket.backup(f.root()).exists());
@@ -433,7 +439,7 @@ fn replacement_process() {
     assert_eq!(exe.file_stem().unwrap(), "syntra");
     assert_eq!(std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>(), [exe.parent().unwrap()]);
     assert!(!exe.with_file_name(format!("gh{}", std::env::consts::EXE_SUFFIX)).exists());
-    let install = Installation::open().unwrap();
+    let install = Installation::open(|| {}).unwrap();
     if std::env::var_os(TOKEN).is_some() {
         install.confirm();
         return;

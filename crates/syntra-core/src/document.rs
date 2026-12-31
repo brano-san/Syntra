@@ -18,7 +18,7 @@ impl BlockMeta {
         let text = match &block.body {
             Body::User { text, .. } => text,
             Body::Assistant { text, .. } => text.as_str(),
-            Body::Notice { text, .. } => text,
+            Body::Notice { text, .. } | Body::Cybersecurity { text, .. } => text,
             Body::Plan { steps, proposal, .. } => {
                 let proposed = proposal.as_deref().unwrap_or_default();
                 let bytes = steps.iter().map(|step| step.text.len()).sum::<usize>() + proposed.len();
@@ -56,6 +56,7 @@ pub struct Document {
     loaded: HashMap<u32, Loaded>,
     required: HashMap<u32, u32>,
     output: HashMap<u32, PendingOutput>,
+    replies: HashMap<BlockId, (BlockId, usize)>,
     bytes: usize,
     clock: u64,
 }
@@ -175,6 +176,12 @@ impl Document {
         current
     }
 
+    pub fn answered_question(&self, source: BlockId) -> Option<&crate::records::QuestionPair> {
+        let &(block, index) = self.replies.get(&source)?;
+        let Body::User { answers: Some(reply), .. } = &self.block(block)?.body else { return None };
+        reply.pairs.get(index).filter(|p| p.source == source)
+    }
+
     fn includes_output(&self, block: &Block) -> bool {
         let Some(required) = self.output.get(&block.id.0) else { return true };
         let Body::Work(group) = &block.body else { return false };
@@ -226,7 +233,18 @@ impl Document {
         self.cache(block);
     }
 
+    fn index_answers(&mut self, block: &Block) {
+        if let Body::User { answers: Some(reply), delivery: Delivery::Accepted, .. } = &block.body {
+            for (index, pair) in reply.pairs.iter().enumerate() {
+                if pair.source < block.id {
+                    self.replies.insert(pair.source, (block.id, index));
+                }
+            }
+        }
+    }
+
     fn cache(&mut self, block: Arc<Block>) {
+        self.index_answers(&block);
         let weight = block.weight();
         self.clock += 1;
         let id = block.id.0;
@@ -263,12 +281,11 @@ impl Document {
                 }
                 if let Some(loaded) = self.loaded.get_mut(&id.0) {
                     let block = Arc::make_mut(&mut loaded.block);
-                    if let Body::User { key: k, delivery, .. } = &mut block.body {
-                        if *k == key && *delivery == Delivery::Unconfirmed {
-                            *delivery = Delivery::Accepted;
-                            block.revision = revision;
-                            return Applied::Changed(id);
-                        }
+                    if block.body.confirm_delivery(&key) {
+                        block.revision = revision;
+                        let block = loaded.block.clone();
+                        self.index_answers(&block);
+                        return Applied::Changed(id);
                     }
                     self.forget(id);
                 }
@@ -392,6 +409,13 @@ impl Document {
     fn forget(&mut self, id: BlockId) {
         if let Some(gone) = self.loaded.remove(&id.0) {
             self.bytes -= gone.weight;
+            if let Body::User { answers: Some(reply), .. } = &gone.block.body {
+                for pair in &reply.pairs {
+                    if self.replies.get(&pair.source).is_some_and(|(owner, _)| *owner == id) {
+                        self.replies.remove(&pair.source);
+                    }
+                }
+            }
         }
     }
 }

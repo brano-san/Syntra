@@ -1,5 +1,53 @@
 use super::*;
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Info {
+    #[default]
+    Idle,
+    Hover,
+    Focus,
+    Click,
+    Dismissed,
+}
+
+impl Info {
+    pub(super) fn focused(self) -> bool {
+        self == Self::Focus
+    }
+
+    fn visible(self) -> bool {
+        matches!(self, Self::Hover | Self::Focus | Self::Click)
+    }
+}
+
+fn explanation(ru: bool) -> &'static str {
+    if ru {
+        "— означает, что измерение недоступно\nRAM — оценка резидентной памяти (RSS)"
+    } else {
+        "— means no measurement is available\nRAM estimates resident memory (RSS)"
+    }
+}
+
+pub(super) fn header<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, r: Rect, info: Info) {
+    let (p, k, lang) = (ui.palette, ui.scale, Lang(ui.russian));
+    let title = lang.t(L::ProcessUsage);
+    let width = (ui.measure(title, Style::Strong).ceil() + k).min((r.w - 88. * k).max(k));
+    ui.label(Rect::new(r.x + 16. * k, r.y, width, r.h), title, Style::Strong, p.text);
+    let button = Rect::new(r.x + width + 20. * k, r.y + (r.h - 24. * k) * 0.5, 24. * k, 24. * k);
+    let ink = if ui.hovered(button) || info.visible() { p.text } else { p.secondary };
+    ui.gfx.dl.outline(button.inset(5. * k, 5. * k), ink, 7. * k, 1.3 * k);
+    ui.gfx.dl.circle(Rect::new(button.x + 11. * k, button.y + 8. * k, 2. * k, 2. * k), ink);
+    ui.gfx.dl.round_rect(Rect::new(button.x + 11.2 * k, button.y + 11. * k, 1.6 * k, 5. * k), ink, 0.8 * k);
+    if info.focused() {
+        ui.gfx.dl.outline(button, p.focus, 5. * k, 1.5 * k);
+    }
+    if let Some(node) = sf.put(button, Action::ProcessInfo, Role::Button, ui.say("About measurements", "Об измерениях")) {
+        node.help = Some(explanation(lang.0).into());
+        node.expanded = Some(info.visible());
+    }
+    sf.button(ui, Rect::new(r.right() - 36. * k, r.y + 6. * k, 30. * k, 30. * k), Action::Dismiss, lang.t(L::Close), "×");
+}
+
 fn cpu(resources: Resources) -> String {
     resources.cpu_percent.map_or_else(|| "—".into(), |n| format!("{n}%"))
 }
@@ -27,6 +75,54 @@ fn status(usage: Option<&ProcessUsage>, ru: bool) -> Option<&'static str> {
 }
 
 impl App {
+    pub(super) fn toggle_process_tip(&mut self) {
+        if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::ProcessUsage) {
+            p.process_info = if p.process_info.visible() { Info::Dismissed } else { Info::Click };
+        }
+    }
+
+    pub(super) fn process_tip_key(&mut self, key: Key, repeat: bool) -> bool {
+        let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::ProcessUsage) else { return false };
+        match key {
+            Key::Tab if !repeat => p.process_info = if p.process_info.focused() { Info::Dismissed } else { Info::Focus },
+            Key::Escape if p.process_info.visible() => p.process_info = Info::Dismissed,
+            Key::Enter | Key::Space if !repeat => self.toggle_process_tip(),
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn process_tip_event(&mut self, event: &Event) {
+        let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::ProcessUsage) else { return };
+        match *event {
+            Event::Focus(false) | Event::Visible(false) | Event::MouseLeave => p.process_info = Info::Idle,
+            Event::MouseMove { x, y, .. } | Event::MouseDown { x, y, .. } if !matches!(self.surface.at(x, y), Some((Action::ProcessInfo, ..))) => p.process_info = Info::Idle,
+            _ => {}
+        }
+    }
+
+    pub(super) fn process_tip<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) -> bool {
+        let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::ProcessUsage) else { return false };
+        let Some((id, ..)) = self.surface.actions.iter().find(|(_, a, _)| *a == Action::ProcessInfo) else { return false };
+        let Some(node) = self.surface.tree.nodes.iter_mut().find(|node| node.id == *id) else { return false };
+        if p.process_info == Info::Idle && self.hover == Some(Action::ProcessInfo) && self.pointer.is_some_and(|(x, y)| node.bounds.contains(x, y)) {
+            let delay = Duration::from_millis(350);
+            let elapsed = ui.now.saturating_duration_since(self.hover_since);
+            if elapsed < delay {
+                ui.wake_in(delay - elapsed);
+                return true;
+            }
+            p.process_info = Info::Hover;
+            node.expanded = Some(true);
+        }
+        if !p.process_info.visible() {
+            return false;
+        }
+        let r = node.bounds;
+        self.anchored_tip(ui, explanation(ui.russian), r.x, r.y, r.bottom());
+        true
+    }
+
     pub fn set_process_usage(&mut self, usage: Option<ProcessUsage>) {
         self.process_usage = usage;
     }
@@ -59,6 +155,7 @@ impl App {
         } else if let Some(color) = self.surface.feedback.hover(ui, r, ui.hovered(r)) {
             ui.gfx.dl.round_rect(r, color, 6. * k);
         }
+        ui.gfx.dl.outline(r, p.border, 6. * k, k);
         let ink = if ui.hovered(r) || open { p.text } else { p.secondary };
         if compact {
             let pt = |(x, y): (f32, f32)| (r.x + r.w / 2. + x * k, r.y + r.h / 2. + y * k);
@@ -83,11 +180,7 @@ impl App {
         let ru = self.lang().0;
         let usage = self.process_usage.as_ref();
         let entry = |name: &str, data: Resources| Item::new(name, Action::Disabled).decor(Decor::Process(data)).value(&description(data, ru));
-        let mut rows = vec![
-            Item::new(if ru { "Процесс" } else { "Process" }, Action::Disabled).decor(Decor::Process(Resources::default())),
-            entry(if ru { "Всего" } else { "Total" }, usage.map(|data| data.total).unwrap_or_default()),
-            entry("Syntra", usage.map(|data| data.syntra).unwrap_or_default()),
-        ];
+        let mut rows = vec![Item::new(if ru { "Процесс" } else { "Process" }, Action::Disabled).decor(Decor::Process(Resources::default())), entry("Syntra", usage.map(|data| data.syntra).unwrap_or_default())];
         if let Some(usage) = usage {
             for &(provider, data) in &usage.agents {
                 rows.push(entry(if provider == ProviderKind::Claude { "Claude Code" } else { provider.label() }, data));
@@ -96,23 +189,33 @@ impl App {
         if let Some(text) = status(usage, ru) {
             rows.push(Item::new(text, Action::Disabled).decor(Decor::Footnote));
         }
-        rows.push(Item::new(if ru { "— нет данных · память ≈ RSS" } else { "— unavailable · memory ≈ RSS" }, Action::Disabled).decor(Decor::Footnote));
+        rows.push(entry(if ru { "Всего" } else { "Total" }, usage.map(|data| data.total).unwrap_or_default()));
         rows
     }
 }
 
 pub(super) fn row<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, name: &str, resources: Resources, header: bool) {
     let (p, k) = (ui.palette, ui.scale);
+    let total = matches!(name, "Всего" | "Total");
+    if total {
+        ui.gfx.dl.round_rect(r, p.selected, 5. * k);
+    }
     let r = r.inset(10. * k, 0.);
     let color = if header { p.secondary } else { p.text };
-    let label_style = if header { Style::Caption } else { Style::Control };
+    let label_style = if header {
+        Style::Caption
+    } else if total {
+        Style::Strong
+    } else {
+        Style::Control
+    };
     let number_style = if header { Style::Caption } else { Style::Code };
     let mem_width = (ui.measure("9999 MB", Style::Code).ceil() + 6. * k).min(0.39 * r.w);
     let cpu_width = (ui.measure("100%", Style::Code).ceil() + 6. * k).min(0.24 * r.w);
     let label_width = (r.w - mem_width - cpu_width - 18. * k).max(0.);
     let label = rows::middle(ui, name, label_width, label_style);
     ui.label(Rect { w: label_width, ..r }, &label, label_style, color);
-    if header {
+    if !total {
         ui.gfx.dl.rect(Rect::new(r.x, r.bottom() - k, r.w, k), p.border);
     }
     let percent = if header { "CPU".into() } else { cpu(resources) };

@@ -60,12 +60,24 @@ impl Surface {
             },
             |e| e.state.color(ui),
         );
-        ui.gfx.dl.circle(Rect::new(r.x + 7. * k, cy - 3.5 * k, 7. * k, 7. * k), color);
+        let cx = r.x + 12. * k;
+        let icon = Rect::new(cx - 5. * k, cy - 5. * k, 10. * k, 10. * k);
+        match state {
+            WorkerStatus::Completed => ui.gfx.dl.polyline(&[(cx - 5. * k, cy), (cx - k, cy + 4. * k), (cx + 6. * k, cy - 4. * k)], 1.6 * k, color),
+            WorkerStatus::Paused | WorkerStatus::Idle => {
+                for dx in [-3., 1.] {
+                    ui.gfx.dl.round_rect(Rect::new(cx + dx * k, icon.y, 2. * k, icon.h), color, k);
+                }
+            }
+            WorkerStatus::Running => ui.gfx.dl.circle(icon.inset(k, k), color),
+            WorkerStatus::Failed | WorkerStatus::Lost => paint::center(ui, Rect::new(r.x, r.y, 24. * k, r.h), if state == WorkerStatus::Failed { "!" } else { "×" }, Style::Strong, color),
+            WorkerStatus::Stopped => ui.gfx.dl.round_rect(icon, color, 2. * k),
+        }
         let arrow = navigation.right() - if copy.is_none() && list.is_some_and(|l| l.has_copy) { 56. * k } else { 0. };
         let right = arrow - 26. * k;
-        let duration_w = if right - r.x > 150. * k * ui.text_scale { 85. * k * ui.text_scale } else { 0. };
-        let exceptional = entry.is_some_and(|e| e.state != list::State::Running) || !active;
-        let status_w = if exceptional && right - r.x > 336. * k * ui.text_scale { 138. * k * ui.text_scale } else { 0. };
+        let duration_w = if right - r.x > 150. * k * ui.text_scale { 72. * k * ui.text_scale } else { 0. };
+
+        let status_w = if right - r.x > 360. * k * ui.text_scale { 114. * k * ui.text_scale } else { 0. };
         let start = r.x + 24. * k;
         let end = right - duration_w - status_w - 12. * k;
         let indent = (item.indent as f32 * 12. * k).min((end - start - 74. * k).max(0.));
@@ -105,11 +117,17 @@ impl Surface {
         ui.gfx.dl.chevron((arrow - 11. * k, cy), 8. * k, 0., 1.4 * k, p.secondary);
         if let Some(n) = self.put(navigation, item.action.clone(), Role::MenuItem, &item.name) {
             n.value = Some(format!("{status} · {elapsed}"));
+            n.show_help = short != item.name;
+            if n.show_help {
+                n.help = Some(item.name.clone());
+            }
             n.selected = Some(selected);
-            if !item.detail.is_empty() && (short != item.name || item.detail != item.name) {
+            if !n.show_help && !item.detail.is_empty() && item.detail != item.name {
                 n.help = Some(item.detail.clone());
-            } else if status_w == 0. && exceptional {
-                n.help = Some(status.into())
+            }
+            if status_w == 0. {
+                n.show_help = true;
+                n.help = Some(format!("{} · {status} · {elapsed}", item.name));
             }
         }
         if let Some(e) = copy {

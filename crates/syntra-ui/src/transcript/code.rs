@@ -764,7 +764,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let index = self.cache.lines.entry((leaf, base)).or_default();
         let count = index.update(text, lines);
         let diff = matches!(language, "diff" | "patch");
-        let review = diff || matches!(leaf, Leaf::Operation { field: OperationField::Input, .. });
+        let review = diff || matches!(leaf, Leaf::Operation { field: OperationField::Input, .. }) || matches!(self.block.body, Body::Approval { .. });
         let numbered = self.interact.code_options.contains(&(region, OptionKind::Numbers));
         let fold = fold && diff && count > 10;
         let open = self.interact.diffs.contains(&region);

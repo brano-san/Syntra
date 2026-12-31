@@ -22,7 +22,7 @@ impl Select {
     }
 }
 
-fn system(l: Lang) -> &'static str {
+pub(super) fn system(l: Lang) -> &'static str {
     if l.0 {
         "Системный по умолчанию"
     } else {
@@ -31,6 +31,9 @@ fn system(l: Lang) -> &'static str {
 }
 
 pub(super) fn preview_style(item: &Item) -> Style {
+    if matches!(item.decor, Decor::InstallCommand) {
+        return Style::Code;
+    }
     match item.action {
         A::Setting(Setting::Menu(Select::CodeFont)) => Style::Code,
         A::Setting(Setting::Menu(Select::Font)) => Style::Prose,
@@ -39,7 +42,24 @@ pub(super) fn preview_style(item: &Item) -> Style {
     }
 }
 
+pub(super) struct Search {
+    pub(super) editor: Editor,
+    pub(super) matches: Vec<usize>,
+    pub(super) field: u64,
+    selected: usize,
+    pub(super) query_focus: bool,
+    scroll: f32,
+    query: String,
+}
+
 impl App {
+    pub(in crate::app) fn popup_animation_key(&self, popup: &Popup) -> u64 {
+        match (&popup.kind, &self.preferences.font_search) {
+            (Panel::Settings, Some(search)) => search.field,
+            _ => popup.field,
+        }
+    }
+
     pub(super) fn font_button(&self, role: Select) -> Item {
         let l = self.lang();
         let (family, index) = role.family(&self.settings);
@@ -74,8 +94,33 @@ impl App {
             self.preferences.font_request = Some(request);
             self.effects.push(Effect::ListFonts(request));
         }
-        let page = if role == Select::InterfaceFont { Page::Appearance } else { Page::Chat };
-        self.settings_route(page, Route::Fonts(role));
+        let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings) else { return };
+        self.preferences.font_search = Some(Search {
+            editor: std::mem::replace(&mut p.editor, Editor::from_draft(Draft::default())),
+            field: std::mem::replace(&mut p.field, token()),
+            selected: p.selected,
+            scroll: p.scroll,
+            query_focus: self.preferences.query,
+            matches: Vec::new(),
+            query: String::new(),
+        });
+        self.preferences.query = true;
+        self.preferences.menu = Some((role, 0));
+        p.reveal = false;
+        self.filter_fonts();
+    }
+
+    pub(super) fn close_fonts(&mut self) {
+        let Some(search) = self.preferences.font_search.take() else { return };
+        self.preferences.menu = None;
+        self.preferences.query = search.query_focus;
+        if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings) {
+            p.field = search.field;
+            p.editor = search.editor;
+            p.selected = search.selected;
+            p.scroll = search.scroll;
+            p.reveal = false;
+        }
     }
 
     pub(in crate::app) fn receive_fonts(&mut self, request: u64, families: Vec<String>) {
@@ -83,42 +128,64 @@ impl App {
             return;
         }
         self.preferences.font_request = None;
+        self.preferences.font_index = families.iter().map(|name| name.to_lowercase()).collect();
         self.preferences.font_names = families;
-        if matches!(self.preferences.route, Route::Fonts(_)) {
-            self.refresh_choices();
-        }
+        self.filter_fonts();
     }
 
-    pub(super) fn font_rows(&self, role: Select, query: &str) -> Vec<Item> {
+    pub(super) fn filter_fonts(&mut self) {
         let l = self.lang();
-        let mut rows = vec![Item::new(l.t(L::Back), A::Setting(Setting::Return))];
+        let state = &mut self.preferences;
+        let (Some(search), Some(p), Some((role, cursor))) = (&mut state.font_search, self.popup.as_mut(), state.menu.as_mut()) else { return };
+        p.selected = search.selected;
+        p.scroll = search.scroll;
+        p.reveal = false;
+        let query = p.editor.draft.text.trim().to_lowercase();
         let (family, _) = role.family(&self.settings);
-        let legacy = role == Select::Font && self.settings.appearance.reading_font != 0;
-        for (index, name) in std::iter::once(system(l)).chain(self.preferences.font_names.iter().map(String::as_str)).enumerate() {
-            if !query.is_empty() && !name.to_lowercase().contains(query) {
-                continue;
-            }
-            let selected = if index == 0 { family.is_empty() && !legacy } else { family == name };
-            let mut item = Item::new(name, A::Setting(Setting::Pick(role, index)));
-            if selected {
-                item = item.value(if l.0 { "Выбран" } else { "Selected" });
-            }
-            rows.push(item);
+        let legacy = *role == Select::Font && self.settings.appearance.reading_font != 0;
+        let selected = if family.is_empty() && !legacy { Some(0) } else { state.font_names.iter().position(|v| v == family).map(|i| i + 1) };
+        let old_len = search.matches.len();
+        search.matches.clear();
+        if system(l).to_lowercase().contains(&query) {
+            search.matches.push(0);
         }
-        if self.preferences.font_request.is_some() {
-            rows.push(Item::new(if l.0 { "Загрузка шрифтов…" } else { "Loading fonts…" }, A::Disabled));
-        } else if self.preferences.font_names.is_empty() {
-            rows.push(Item::new(if l.0 { "Не удалось получить список шрифтов. Откройте список ещё раз." } else { "Could not load installed fonts. Reopen the list to retry." }, A::Disabled));
-        } else if rows.len() == 1 {
-            rows.push(Item::new(l.t(L::Empty), A::Disabled));
+        search.matches.extend(state.font_index.iter().enumerate().filter_map(|(i, name)| (query.is_empty() || name.contains(&query)).then_some(i + 1)));
+        state.selected = search.matches.iter().position(|&i| Some(i) == selected);
+        if search.query != query || old_len != search.matches.len() {
+            *cursor = if query.is_empty() { state.selected.unwrap_or_default() } else { 0 };
+            state.choice_scroll = None;
         }
-        rows
+        search.query = query;
     }
 
-    pub(super) fn pick_font(&mut self, role: Select, index: usize) {
-        if self.preferences.route != Route::Fonts(role) || !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings && p.entries.iter().any(|i| i.action == A::Setting(Setting::Pick(role, index)))) {
+    pub(super) fn font_key(&mut self, key: Key, mods: Mods, repeat: bool) -> bool {
+        let Some((role, cursor)) = self.preferences.menu.as_mut() else { return false };
+        let Some(search) = self.preferences.font_search.as_ref() else { return false };
+        let last = search.matches.len().saturating_sub(1);
+        match key {
+            Key::Escape => self.close_fonts(),
+            Key::Up => *cursor = cursor.saturating_sub(1),
+            Key::Down => *cursor = (*cursor + 1).min(last),
+            Key::Tab if mods.shift => *cursor = cursor.saturating_sub(1),
+            Key::Tab => *cursor = (*cursor + 1).min(last),
+            Key::PageUp => *cursor = cursor.saturating_sub(8),
+            Key::PageDown => *cursor = (*cursor + 8).min(last),
+            Key::Enter => {
+                let (role, cursor) = (*role, *cursor);
+                if !repeat {
+                    self.pick_font(role, cursor);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn pick_font(&mut self, role: Select, cursor: usize) {
+        if !self.preferences.menu.is_some_and(|(active, _)| active == role) || !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
             return;
         }
+        let Some(&index) = self.preferences.font_search.as_ref().and_then(|s| s.matches.get(cursor)) else { return };
         let name = match index.checked_sub(1) {
             Some(i) => {
                 let Some(family) = self.preferences.font_names.get(i) else { return };
@@ -136,7 +203,7 @@ impl App {
             Select::InterfaceFont => look.ui_family = name,
             _ => return,
         }
-        self.settings_back();
+        self.close_fonts();
         self.refresh_docs = true;
         self.save_settings();
     }

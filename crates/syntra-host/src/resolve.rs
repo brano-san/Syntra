@@ -5,8 +5,12 @@ use std::path::{Path, PathBuf};
 use std::io::{self, Read};
 use std::env;
 
+mod discovery;
+#[cfg(windows)]
+mod registry;
 mod search;
-pub(crate) use search::{prepare, prepare_default};
+pub(crate) use discovery::inventory;
+pub(crate) use search::{agent_path, prepare, prepare_default};
 
 pub fn facts() -> TargetFacts {
     #[cfg(unix)]
@@ -14,27 +18,6 @@ pub fn facts() -> TargetFacts {
     #[cfg(windows)]
     let (user, uid, home, distro) = (env::var("USERNAME").unwrap_or_default(), None, env::var("USERPROFILE").unwrap_or_default(), None);
     TargetFacts { os: env::consts::OS.into(), registration: None, distro, user, uid, home, helper_version: env!("CARGO_PKG_VERSION").into() }
-}
-
-fn trusted_directory(path: &Path, project: &Path, home: Option<&Path>) -> bool {
-    if !path.is_absolute() {
-        return false;
-    }
-    let Ok(dir) = path.canonicalize() else { return false };
-    if dir == project {
-        return false;
-    }
-    for ancestor in dir.ancestors().filter(|p| p.file_name().is_some_and(|part| part.eq_ignore_ascii_case("node_modules"))) {
-        let Some(parent) = ancestor.parent().filter(|p| project.starts_with(p)) else { continue };
-        let repo = project.ancestors().find(|p| p.join(".git").exists());
-        if repo.is_some_and(|root| parent.starts_with(root)) {
-            return false;
-        }
-        if parent == project && !(dir == ancestor.join(".bin") && home.is_some_and(|p| p.canonicalize().is_ok_and(|p| p == project))) {
-            return false;
-        }
-    }
-    true
 }
 
 pub(crate) fn install_tools(launch: &Launch) -> InstallTools {
@@ -51,71 +34,9 @@ pub(crate) fn install_tools(launch: &Launch) -> InstallTools {
     }
 }
 
-#[cfg(windows)]
-fn windows_path() -> Option<String> {
-    use windows::Win32::System::Registry::*;
-    use windows::core::{w, PCWSTR};
-
-    fn read(root: HKEY, key: PCWSTR) -> Option<String> {
-        let mut value = vec![0u16; 32768];
-        let mut bytes = size_of_val(value.as_slice()) as u32;
-        let mut kind = REG_VALUE_TYPE::default();
-        // SAFETY: Both strings are null-terminated and the writable buffer size includes the terminator in bytes.
-        unsafe {
-            RegGetValueW(root, key, w!("Path"), RRF_RT_ANY, Some(&mut kind), Some(value.as_mut_ptr().cast()), Some(&mut bytes)).ok().ok()?;
-        }
-        if !matches!(kind, REG_SZ | REG_EXPAND_SZ) {
-            return None;
-        }
-        String::from_utf16(&value[..(bytes as usize / 2).saturating_sub(1)]).ok()
-    }
-    let process = env::var("PATH").unwrap_or_default();
-    let system = read(HKEY_LOCAL_MACHINE, w!("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"));
-    let user = read(HKEY_CURRENT_USER, w!("Environment"));
-    (system.is_some() || user.is_some()).then(|| merge_paths(process, [system, user]))
-}
-
-#[cfg(windows)]
-fn merge_paths(process: String, extra: [Option<String>; 2]) -> String {
-    let mut seen = std::collections::HashSet::new();
-    let paths = std::iter::once(&process).chain(extra.iter().flatten()).flat_map(env::split_paths).filter(|p| p.is_absolute() && seen.insert(p.to_string_lossy().to_lowercase()));
-    env::join_paths(paths).ok().and_then(|p| p.into_string().ok()).unwrap_or(process)
-}
-
-#[cfg(windows)]
-fn npm_cli(name: &str, dirs: &[PathBuf], cwd: &Path, args: &mut Vec<String>, selected: Option<&Path>) -> Result<(PathBuf, PathBuf), HostError> {
-    for dir in dirs {
-        let exe = dir.join(format!("{name}.exe"));
-        if selected.is_none_or(|p| p == exe) && exe.is_file() {
-            return Ok((exe.clone(), exe));
-        }
-        let shim = dir.join(format!("{name}.cmd"));
-        if selected.is_some_and(|p| p != shim) || !shim.is_file() {
-            continue;
-        }
-        let entry = if name == "kimi" { "node_modules/@moonshot-ai/kimi-code/dist/main.mjs" } else { "node_modules/@qwen-code/qwen-code/cli-entry.js" };
-        let script = dir.join(entry);
-        let mut text = String::new();
-        std::fs::File::open(&shim)?.take(8192).read_to_string(&mut text)?;
-        if script.is_file() && text.replace('\\', "/").contains(entry) {
-            let node = dir.join("node.exe");
-            let node = if node.is_file() { node } else { find("node.exe", dirs, cwd, 0)? };
-            args.insert(0, script.into_os_string().into_string().map_err(|_| HostError::new(HostErrorKind::Unsupported, "invalid script path"))?);
-            return Ok((node, shim));
-        }
-        return check(&shim, dirs, cwd, 0).map(|file| (file, shim));
-    }
-    find_entry(name, &[], cwd, 0)
-}
-
 fn find(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<PathBuf, HostError> {
-    find_entry(name, dirs, cwd, depth).map(|(file, _)| file)
-}
-
-fn find_entry(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<(PathBuf, PathBuf), HostError> {
     if name.contains(['/', '\\']) {
-        let path = cwd.join(name);
-        return check(&path, dirs, cwd, depth).map(|file| (file, path));
+        return check(&cwd.join(name), dirs, cwd, depth);
     }
     let mut error: Option<HostError> = None;
     #[cfg(windows)]
@@ -130,7 +51,7 @@ fn find_entry(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<(Pa
             let path = dir.join(file);
             if path.is_file() {
                 match check(&path, dirs, cwd, depth) {
-                    Ok(file) => return Ok((file, path)),
+                    Ok(path) => return Ok(path),
                     Err(e) if depth > 0 && e.kind == HostErrorKind::ForeignExecutable => return Err(e),
                     Err(e) => {
                         if error.as_ref().is_none_or(|old| old.kind == HostErrorKind::ForeignExecutable && e.kind != HostErrorKind::ForeignExecutable) {
@@ -394,6 +315,7 @@ fn winget(local: &Path, cwd: &Path) -> Option<PathBuf> {
     }
     let mut candidates = std::fs::read_dir(root.join("Packages"))
         .ok()?
+        .take(512)
         .filter_map(Result::ok)
         .filter(|p| p.file_type().is_ok_and(|t| t.is_dir()) && p.file_name().to_string_lossy().to_ascii_lowercase().starts_with("openai.codex_"))
         .filter_map(|p| winget_binary(&p.path()))

@@ -79,7 +79,7 @@ fn event(s: &mut SessionState, scope: Scope, event: AgentEvent) {
 }
 
 fn item(name: &str) -> Arc<QueueItem> {
-    Arc::new(QueueItem { message: name.into(), draft: Draft { revision: 7, text: "@src/main.rs 🦀".into(), cursor: 4, attachments: vec![Attachment { source: root(), media_type: "text/plain".into(), image: false }], ..Default::default() } })
+    Arc::new(QueueItem { answers: None, message: name.into(), draft: Draft { revision: 7, text: "@src/main.rs 🦀".into(), cursor: 4, attachments: vec![Attachment { source: root(), media_type: "text/plain".into(), image: false }], ..Default::default() } })
 }
 
 fn edit(db: &Store, edit: QueueEdit) -> Result<()> {

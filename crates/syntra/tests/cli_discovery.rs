@@ -39,10 +39,10 @@ fn focus_shows_only_new_chats_and_opens_the_ready_import_list() {
     assert!(!has(&s.tree(), Role::TreeItem, "Terminal chat"));
     s.shot("discovery-count");
     s.click(Role::Button, "1 new CLI chat");
-    s.node(Role::MenuItem, "Terminal chat");
+    s.node(Role::ToggleButton, "Terminal chat");
     s.shot("discovery-list");
-    s.click(Role::MenuItem, "Terminal chat");
-    s.click(Role::MenuItem, "Import selected");
+    s.click(Role::ToggleButton, "Terminal chat");
+    s.click(Role::Button, "Import selected (1)");
     s.wait_text("1 imported");
     s.key(Key::Escape, Mods::NONE);
     assert!(!has(&s.tree(), Role::Button, "new CLI chat"));
@@ -52,8 +52,8 @@ fn focus_shows_only_new_chats_and_opens_the_ready_import_list() {
     s.event(Event::Focus(true));
     s.wait("previous copy excluded", |t| has(t, Role::Button, "1 new CLI chat"));
     s.click(Role::Button, "1 new CLI chat");
-    s.node(Role::MenuItem, "Another conversation");
-    assert!(!has(&s.tree(), Role::MenuItem, "Terminal chat"));
+    s.node(Role::ToggleButton, "Another conversation");
+    assert!(!has(&s.tree(), Role::ToggleButton, "Terminal chat"));
     let stress = std::env::var_os("SYNTRA_HISTORY_STRESS").is_some();
     if stress {
         let payload = "fixture ".repeat(19200);

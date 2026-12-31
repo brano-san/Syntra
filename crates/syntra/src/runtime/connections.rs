@@ -12,6 +12,7 @@ enum StartMode {
     Normal,
     Prepare,
     Check,
+    Recheck,
 }
 
 pub(super) struct Host {
@@ -343,8 +344,17 @@ impl Engine {
         self.start_process(scope, session, StartMode::Normal);
     }
 
+    pub(super) fn recheck_provider(&mut self, scope: QuotaScope) {
+        if self.updating(scope.provider, &scope.target) {
+            self.emit(Update::Setup { login: scope.login, provider: scope.provider, target: scope.target, setup: ProviderSetup::Failed { reason: maintenance_message().into() } });
+            return;
+        }
+        self.start_process(scope, None, StartMode::Recheck);
+    }
+
     fn start_process(&mut self, scope: QuotaScope, session: Option<SessionId>, mode: StartMode) {
         let prepare = mode == StartMode::Prepare;
+        let fresh = mode == StartMode::Recheck;
         if self.closing.is_some() || !self.settings.enabled(scope.provider) {
             return;
         }
@@ -360,7 +370,8 @@ impl Engine {
             }
             return;
         }
-        let shared = self.processes.iter().find(|(_, p)| scope.provider == ProviderKind::Codex && p.scope == scope).map(|(c, _)| *c);
+        let isolated = session.and_then(|id| self.sessions.get(&id)).is_some_and(|s| s.meta.history.issue == Some(DisconnectReason::StopUnconfirmed));
+        let shared = self.processes.iter().find(|(_, p)| !isolated && !fresh && scope.provider == ProviderKind::Codex && p.scope == scope && p.catalog_owner).map(|(c, _)| *c);
         let conn = shared.unwrap_or_else(ConnectionId::fresh);
         let spec = session.and_then(|id| {
             self.sessions.get_mut(&id).map(|slot| {
@@ -390,7 +401,7 @@ impl Engine {
                     adapter,
                     members: HashSet::new(),
                     launched: false,
-                    refresh_path: mode == StartMode::Check,
+                    refresh_path: matches!(mode, StartMode::Check | StartMode::Recheck),
                     executable: None,
                     setup: ProviderSetup::Checking,
                     signed_out: false,
@@ -449,8 +460,15 @@ impl Engine {
         true
     }
 
+    pub(super) fn apply_provider_override(&self, scope: &QuotaScope, launch: &mut syntra_providers::LaunchPlan) {
+        if let Some(path) = self.settings.provider_path(scope.provider, &scope.target) {
+            launch.env.push((format!("SYNTRA_{}_PATH", launch.program.to_ascii_uppercase().replace('-', "_")), Some(path.to_owned())));
+        }
+    }
+
     pub(super) fn profile_launch(&self, p: &Process) -> Option<syntra_providers::LaunchPlan> {
         let mut launch = p.adapter.launch();
+        self.apply_provider_override(&p.scope, &mut launch);
         if p.scope.login.is_some() {
             if !self.settings.accepts_login(&p.scope) {
                 return None;
@@ -525,7 +543,11 @@ impl Engine {
             }
         }
         let spec = slot.spec();
-        self.call(conn, |a, out| a.attach(id, spec, out));
+        let prior = slot.state.workers().all().iter().map(|worker| worker.run).max().unwrap_or_default();
+        self.call(conn, |a, out| {
+            a.attach(id, spec, out);
+            a.set_worker_run_floor(id, prior);
+        });
     }
 
     pub(super) fn account_check(&mut self, conn: ConnectionId, check: syntra_providers::AccountCheck) {
@@ -576,7 +598,7 @@ impl Engine {
                     }
                 });
             }
-            if p.members.is_empty() {
+            if p.members.is_empty() && reason != DisconnectReason::StopUnconfirmed {
                 self.stop(conn, reason, String::new());
             } else if p.executable.is_some() {
                 self.call(conn, |a, out| a.detach(id, out));
@@ -594,9 +616,10 @@ impl Engine {
         if uncertain_first_write {
             Arc::make_mut(&mut slot.meta.history).claude_unwritten = false;
         }
+        slot.stop = None;
+        slot.refresh_context = false;
         slot.replacing = false;
         slot.wakeup_due = None;
-        slot.interrupt_deadline = None;
         let validating = self.queues.get(&id).is_some_and(queue::Queue::validating);
         let unsent = slot.pending.take().map(|p| p.submission.message).or_else(|| slot.waiting.take().filter(|key| writes.queued.contains(&(id, key.clone()))));
         slot.waiting = None;
@@ -621,7 +644,8 @@ impl Engine {
     pub(super) fn stop(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
         if !matches!(reason, DisconnectReason::Requested | DisconnectReason::SignedOut) && !detail.is_empty() {
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && (p.probe_until.is_some() || p.account_until.is_some())) {
-                self.emit(Update::Setup { login: p.scope.login, provider: p.scope.provider, target: p.scope.target.clone(), setup: ProviderSetup::Failed { reason: detail.clone() } });
+                let setup = if reason == DisconnectReason::ProtocolError && p.scope.provider.is_acp() && !p.initialized { ProviderSetup::Incompatible { reason: detail.clone() } } else { ProviderSetup::Failed { reason: detail.clone() } };
+                self.emit(Update::Setup { login: p.scope.login, provider: p.scope.provider, target: p.scope.target.clone(), setup });
             }
         }
         if let Some(process) = self.processes.get(&conn).filter(|p| p.launched && self.closing.is_none()) {
@@ -773,6 +797,10 @@ impl Engine {
                     _ => None,
                 };
                 let (reason, setup) = match error.kind {
+                    HostErrorKind::NotFound if matches!(error.message.as_str(), "claude desktop only" | "codex desktop only") => (DisconnectReason::ExecutableMissing, ProviderSetup::Desktop { reason: error.to_string() }),
+                    HostErrorKind::Unsupported if matches!(error.message.as_str(), "incompatible provider executable" | "invalid provider override" | "missing native program" | "expected ELF or interpreter directive") => {
+                        (DisconnectReason::ExecutableMissing, ProviderSetup::Incompatible { reason: error.to_string() })
+                    }
                     HostErrorKind::NotFound | HostErrorKind::CliMissing(_) => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.to_string(), tools }),
                     HostErrorKind::ForeignExecutable | HostErrorKind::CliForeign(_) => (DisconnectReason::ExecutableMissing, ProviderSetup::Foreign { found: error.to_string(), tools }),
                     HostErrorKind::TargetMismatch => (DisconnectReason::TargetMismatch, ProviderSetup::Failed { reason: error.to_string() }),
@@ -864,7 +892,7 @@ impl Engine {
                 idle.into_iter().chain(p.adapter.response_deadline())
             })
             .chain(self.sessions.values().filter_map(|s| s.wakeup_due))
-            .chain(self.sessions.values().filter_map(|s| s.restarting.map(|(_, end)| end).or_else(|| s.interrupt_deadline.as_ref().map(|(_, end)| *end))))
+            .chain(self.sessions.values().filter_map(|s| s.restarting.map(|(_, end)| end)))
             .chain(self.hosts.values().filter(|h| !h.ready).map(|h| h.connecting_until))
             .min()
     }
@@ -894,9 +922,6 @@ impl Engine {
             if slot.restarting.is_some_and(|(_, end)| end <= now) {
                 slot.restarting = None;
                 expired_restarts.push(id);
-            }
-            if let Some((turn, _)) = slot.interrupt_deadline.take_if(|(_, end)| *end <= now) {
-                slot.state.offer_force_stop(&turn);
             }
         }
         for id in expired_restarts {

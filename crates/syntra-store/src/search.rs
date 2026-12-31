@@ -12,7 +12,7 @@ pub fn plain(body: &Body) -> Cow<'_, str> {
         Body::User { text, .. } => return Cow::Borrowed(text),
         Body::Image { alt, .. } => return Cow::Borrowed(alt),
         Body::Boundary { .. } => return Cow::Borrowed(""),
-        Body::Notice { text, detail, .. } => {
+        Body::Notice { text, detail, .. } | Body::Cybersecurity { text, detail, .. } => {
             fields.push(text);
             fields.extend(detail.as_deref());
         }

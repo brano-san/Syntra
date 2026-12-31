@@ -167,12 +167,18 @@ fn create_bound(db: &Connection, m: SessionMeta, inherited: bool) -> Result<()> 
     let project = (!m.projectless()).then_some(m.project.0);
     if !inherited && m.history.review.is_none() {
         if let Some(id) = project {
+            if m.history.source.is_some() && !db.prepare_cached("SELECT 1 FROM projects WHERE id=? AND NOT archived")?.exists([id])? {
+                return Err(Error::Missing);
+            }
             let root = db.query_row("SELECT root FROM workspaces WHERE id=? AND project=? AND project NOT IN removed_projects", (m.workspace.0, id), |r| r.get::<_, Vec<u8>>(0)).optional()?.ok_or(Error::Missing)?;
             if decode::<TargetPath>(&root)? != m.root {
                 return Err(Error::AlreadyBound);
             }
-        } else if !m.isolated_root() || db.prepare_cached("SELECT 1 FROM workspaces WHERE id=?")?.exists([m.workspace.0])? {
-            return Err(Error::AlreadyBound);
+        } else {
+            let detached = m.project.0 == 0 && m.root.path.is_empty() && m.history.source.is_some() && m.history.import_stamp.is_some() && m.external_id.is_none();
+            if !detached && !m.isolated_root() || db.prepare_cached("SELECT 1 FROM workspaces WHERE id=?")?.exists([m.workspace.0])? {
+                return Err(Error::AlreadyBound);
+            }
         }
     }
     if let Some(facts) = m.facts.as_ref() {
@@ -345,7 +351,14 @@ fn settings(db: &Connection) -> Result<(Settings, bool)> {
     if let Ok(settings) = from_record(&data) {
         return Ok((settings, false));
     }
-    let Ok(mut fields) = from_record::<serde_json::Map<String, serde_json::Value>>(&data) else { return Ok((Settings::default(), true)) };
+    let Ok(mut fields) = from_record::<serde_json::Map<String, serde_json::Value>>(&data) else {
+        return Ok((Settings { model_titles: false, claude_model_titles: false, ..Settings::default() }, true));
+    };
+    for name in ["model_titles", "claude_model_titles"] {
+        if let Some(value) = fields.get_mut(name).filter(|value| !value.is_boolean()) {
+            *value = false.into();
+        }
+    }
     fields.retain(|name, value| serde_json::from_value::<Settings>(serde_json::json!({(name): value})).is_ok());
     Ok((serde_json::from_value(serde_json::Value::Object(fields))?, true))
 }

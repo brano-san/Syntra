@@ -43,6 +43,31 @@ fn setup_and_link_errors_never_show_launch_paths() {
 }
 
 #[test]
+fn desktop_without_cli_and_incompatible_candidates_never_become_ready() {
+    use syntra_host::proto::{HostError, HostErrorKind};
+    for (kind, message) in [(HostErrorKind::NotFound, "claude desktop only"), (HostErrorKind::Unsupported, "incompatible provider executable")] {
+        let (mut e, log) = engine();
+        e.setup(Target::Local);
+        ready(&mut e);
+        let connection = *e.processes.iter().find(|(_, p)| p.scope.provider == ProviderKind::Claude).unwrap().0;
+        e.host_event(HostEvent::SpawnFailed { connection, error: HostError { kind, message: message.into() } });
+        let updates = log.ui.lock().unwrap();
+        let status = updates.iter().rev().find_map(|u| match u {
+            Update::Setup { provider: ProviderKind::Claude, setup, .. } => Some(setup),
+            _ => None,
+        });
+        if kind == HostErrorKind::NotFound {
+            assert!(matches!(status, Some(ProviderSetup::Desktop { reason }) if reason.contains("Claude Code CLI") && reason.contains("stream-json")));
+        } else {
+            assert!(matches!(status, Some(ProviderSetup::Incompatible { reason }) if reason.contains("PATH")));
+        }
+        drop(updates);
+        e.setup(Target::Local);
+        assert!(e.processes.iter().any(|(id, p)| *id != connection && p.scope.provider == ProviderKind::Claude));
+    }
+}
+
+#[test]
 fn transcript_localizes_failed_turns_and_missing_rejection_details() {
     for language in [Language::Russian, Language::English] {
         let (mut e, log) = engine();
@@ -124,7 +149,7 @@ fn pending_default_never_opens_a_provider() {
 fn install_provider(provider: ProviderKind, request: u64) -> Effect {
     use syntra_core::maintenance::{Method, Ticket};
     let ticket = Ticket { executable: "fixture".into(), provider, installed: "1.0.0".into(), latest: "1.1.0".into(), method: Method::Npm, channel: "latest".into() };
-    Effect::Maintain { request, target: Target::Local, provider, install: Some(Box::new(ticket)) }
+    Effect::Maintain { request, target: Target::Local, provider, install: Some(syntra_core::maintenance::Operation::Update(Box::new(ticket))) }
 }
 
 #[test]
@@ -147,7 +172,7 @@ fn shared_installation_cannot_be_updated_while_in_use_and_does_not_interrupt_wor
 #[test]
 fn review_npm_download_allows_chats_and_cancel_while_deferred_or_running() {
     let provider = ProviderKind::Codex;
-    let Effect::Maintain { install: Some(ticket), .. } = install_provider(provider, 7) else { panic!() };
+    let Effect::Maintain { install: Some(syntra_core::maintenance::Operation::Update(ticket)), .. } = install_provider(provider, 7) else { panic!() };
     let download = Effect::DownloadNpm { request: 7, target: Target::Local, ticket };
     let (mut e, log) = engine();
     e.effect(download.clone());
@@ -188,4 +213,20 @@ fn maintenance_blocks_competing_installs_and_releases_the_target_after_failure()
     assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Maintenance { request: 11, result: Err(MaintenanceFailure::Unsupported) })));
     e.effect(Effect::Reconnect { session: A });
     assert!(e.sessions[&A].connection().is_some());
+}
+
+#[test]
+fn cancel_deferred_install_is_request_and_target_specific() {
+    use syntra_core::maintenance::{Installer, Operation};
+    use syntra_ui::effect::MaintenanceFailure;
+    let (mut e, log) = engine();
+    let effect = |request, target, operation| Effect::Maintain { request, target, provider: ProviderKind::Codex, install: Some(operation) };
+    e.effect(effect(500, Target::Local, Operation::Install(Installer::Official, "preview".into())));
+    e.effect(effect(500, Target::wsl("guid", "Ubuntu", "dev"), Operation::Cancel));
+    e.effect(effect(501, Target::Local, Operation::Cancel));
+    assert!(log.ui.lock().unwrap().iter().all(|u| !matches!(u, Update::Maintenance { .. })));
+    e.effect(effect(500, Target::Local, Operation::Cancel));
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Maintenance { request: 500, result: Err(MaintenanceFailure::Cancelled) })));
+    ready(&mut e);
+    assert!(!e.updating(ProviderKind::Codex, &Target::Local));
 }

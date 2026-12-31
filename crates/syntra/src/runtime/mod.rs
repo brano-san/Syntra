@@ -2,6 +2,7 @@ pub mod ports;
 pub mod metrics;
 mod storage;
 mod recovery;
+mod lifecycle;
 mod review;
 mod fork;
 mod import;
@@ -240,8 +241,9 @@ struct Pending {
 struct Session {
     turn_git: Option<(ConnectionId, NativeId, Arc<syntra_core::git::GitStats>)>,
     wakeup_due: Option<Instant>,
-    interrupt_deadline: Option<(NativeId, Instant)>,
     restarting: Option<(ConnectionId, Instant)>,
+    stop: Option<lifecycle::Stop>,
+    refresh_context: bool,
     last_review: u64,
     edit_preview: Option<(ConnectionId, NativeId, String, syntra_core::git::EditVersion)>,
     suggested_turn: Option<(ConnectionId, u32)>,
@@ -273,8 +275,9 @@ impl Session {
         Self {
             turn_git: None,
             wakeup_due: None,
-            interrupt_deadline: None,
             restarting: None,
+            stop: None,
+            refresh_context: false,
             last_review: 0,
             edit_preview: None,
             suggested_turn: None,
@@ -554,6 +557,7 @@ impl Engine {
             .chain(self.reviews.values().filter_map(|r| r.deadline))
             .chain(self.sides.values().map(|s| s.deadline))
             .chain(self.storage.due)
+            .chain(self.lifecycle_deadline())
             .chain(self.idle_deadline())
             .chain(self.quota_deadline())
             .chain(self.continuation_deadline())
@@ -583,6 +587,7 @@ impl Engine {
             return;
         }
         self.expire_replies();
+        self.tick_lifecycle();
         self.publish(false);
         self.tick_phone();
         if self.storage.due.is_some_and(|due| due <= self.now) {
@@ -677,7 +682,6 @@ impl Engine {
                     s.state.wakeup(None);
                 }
             }
-            Effect::ForceStop { session, connection, turn, members } => self.force_stop(session, connection, turn, members),
             Effect::RestartClaude { session, connection } => self.restart_claude(session, connection, None),
             Effect::Reconnect { session } => self.reconnect(session),
             Effect::Recover { session, restart } => self.recover(session, restart),
@@ -693,6 +697,7 @@ impl Engine {
             Effect::PrepareCodex { target } => self.prepare_codex(target),
             Effect::ReleasePreparedCodex { target } => self.release_prepared_codex(&target),
             Effect::RefreshSetup { target } => self.setup(target),
+            Effect::RecheckProvider { provider, target } => self.recheck_provider(QuotaScope { provider, target, login: None }),
             Effect::CheckProfile(scope) => self.check_profile(scope),
             Effect::RefreshQuota { login, target, provider, profile, request } => self.check_usage(QuotaScope { login, provider, target }, profile, request),
             Effect::Submit(sub) => self.direct_submit(sub, None),
@@ -713,10 +718,20 @@ impl Engine {
                 if s.connection() != Some(connection) || s.meta.provider != ProviderKind::Claude || s.state.status().turn.is_some() || s.waiting.as_ref() != Some(&message) || !s.state.transcript().is_sent_prompt(&message) {
                     return;
                 }
-                let Some(deadline) = self.processes.get(&connection).and_then(|p| p.adapter.response_deadline()) else { return };
+                if self.processes.get(&connection).is_none_or(|p| p.adapter.response_deadline().is_none()) {
+                    return;
+                }
                 self.pause_queue(session, QueuePause::Stop);
-                self.call(connection, |a, out| a.expire_response(deadline, out));
+                for _ in 0..5 {
+                    if self.sessions.get(&session).is_none_or(|s| s.connection() != Some(connection) || s.waiting.as_ref() != Some(&message)) {
+                        return;
+                    }
+                    let Some(deadline) = self.processes.get(&connection).and_then(|p| p.adapter.response_deadline()) else { return };
+                    self.call(connection, |a, out| a.expire_response(deadline, out));
+                }
             }
+            Effect::EndUnconfirmed { session, connection, turn } => self.end_unconfirmed(session, connection, turn),
+            Effect::RefreshContext { session, connection } => self.refresh_context(session, connection, true),
             Effect::CancelGallery { key, close } => {
                 self.pool.cancel_gallery(key, close);
                 self.storage.cancel_gallery(close);

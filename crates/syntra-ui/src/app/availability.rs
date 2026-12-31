@@ -77,6 +77,8 @@ impl App {
             (_, Some(HostStatus::Connecting)) => return None,
             (Some(t), Some(HostStatus::Ready(f))) if t.accepts(c.meta.facts.as_deref(), f).is_err() => L::HostMismatch,
             _ => match self.setup.get(&(provider, original.clone(), c.meta.history.login)) {
+                Some(ProviderSetup::Desktop { .. }) => L::DesktopDetected,
+                Some(ProviderSetup::Incompatible { .. }) => L::IncompatibleCli,
                 Some(ProviderSetup::Missing { .. }) => L::CliMissing,
                 Some(ProviderSetup::Foreign { .. }) => L::CliForeign,
                 Some(ProviderSetup::SignedOut { .. }) => L::LoginRequired,
@@ -154,7 +156,9 @@ impl App {
         }
         match step {
             Step::Connect => self.effects.push(Effect::ConnectTarget { target }),
-            Step::Check if review.scope.provider.is_acp() || review.scope.login.is_some() => self.check_login(review.scope.clone()),
+            Step::Check if review.scope.login.is_some() => self.check_login(review.scope.clone()),
+            Step::Check if matches!(review.reason, L::DesktopDetected | L::IncompatibleCli | L::CliMissing | L::CliForeign | L::CheckFailed) => self.recheck_provider(review.scope.provider, target),
+            Step::Check if review.scope.provider.is_acp() => self.check_login(review.scope.clone()),
             Step::Check => self.check_install(target),
             Step::Model => self.show(Panel::Select(id, Selector::Model), Rect::default()),
             Step::Environments => {
@@ -227,6 +231,30 @@ impl App {
         rows.push(copy(url).help(if l.0 { "Инструкция по установке" } else { "Installation guide" }));
     }
 
+    fn install_help(&self, provider: ProviderKind, target: &Target, setup: Option<&ProviderSetup>, review: Option<&Arc<Review>>) -> Vec<Item> {
+        let l = self.lang();
+        let tools = match setup {
+            Some(ProviderSetup::Missing { tools, .. } | ProviderSetup::Foreign { tools, .. }) => *tools,
+            Some(ProviderSetup::Desktop { .. }) => None,
+            _ => return Vec::new(),
+        };
+        let mut rows = Vec::new();
+        if let Some(repair) = self.npm_recovery(provider, target) {
+            rows.push(Item::new(repair.detail, Action::Disabled).decor(Decor::Footnote));
+        }
+        self.install_rows(&mut rows, provider, target, tools);
+        let Some(review) = review else {
+            rows.push(Item::new(l.t(L::Settings), Action::Open(Panel::Settings)));
+            return rows;
+        };
+        if let Some(other) = self.ready_alternative(provider, target) {
+            let label = if l.0 { "Перейти на" } else { "Switch to" };
+            rows.push(Item::new(format!("{label} {}", other.display_name()), Action::Diagnose(review.clone(), Step::Switch(other))));
+        }
+        rows.push(Item::new(preferences::Page::Hosts.label(l), Action::Diagnose(review.clone(), Step::Environments)));
+        rows
+    }
+
     pub(super) fn setup_items(&self, chat: &Chat) -> Vec<Item> {
         let l = self.lang();
         let row = |key, action| Item::new(l.t(key), action);
@@ -242,12 +270,39 @@ impl App {
             rows.push(row(L::Connecting, Action::Disabled));
             return rows;
         }
+        let review = self.before_send(chat);
+        if chat.meta.history.login.is_none() && !review.as_ref().is_some_and(|r| matches!(r.reason, L::HostUnavailable | L::HostMismatch | L::NoDistro)) {
+            let setup = self.setup.get(&(provider, target.clone(), None));
+            let current = if matches!(setup, Some(ProviderSetup::Checking)) && self.checking_install(target) { self.maintenance.last_setup(provider, target) } else { setup };
+            let diagnosis = match current {
+                Some(ProviderSetup::Desktop { reason } | ProviderSetup::Incompatible { reason } | ProviderSetup::Failed { reason }) => Some(reason.as_str()),
+                Some(ProviderSetup::Missing { searched, .. }) => Some(searched.as_str()),
+                Some(ProviderSetup::Foreign { found, .. }) => Some(found.as_str()),
+                _ => None,
+            };
+            if let Some(reason) = diagnosis {
+                rows.push(Item::new(l.pick(reason), Action::Disabled).decor(Decor::Diagnostic));
+                let check = if self.checking_install(target) { Action::Disabled } else { review.as_ref().map_or_else(|| Action::Check(target.clone()), |r| Action::Diagnose(r.clone(), Step::Check)) };
+                rows.push(Item::new(
+                    if self.checking_install(target) {
+                        l.t(L::Checking)
+                    } else if l.0 {
+                        "Проверить снова"
+                    } else {
+                        "Check again"
+                    },
+                    check,
+                ));
+                rows.push(Item::new(if l.0 { "Настроить провайдера" } else { "Configure provider" }, Action::Setting(Setting::Inspect(provider))));
+                rows.extend(self.install_help(provider, target, current, review.as_ref()));
+                return rows;
+            }
+        }
         if self.checking_install(target) {
             rows.push(row(L::Checking, Action::Disabled));
             rows.push(row(L::Settings, Action::Open(Panel::Settings)));
             return rows;
         }
-        let review = self.before_send(chat);
         let mut check = L::Setup;
         if let Some(r) = &review {
             if matches!(r.reason, L::HostUnavailable | L::HostMismatch | L::NoDistro) {
@@ -265,7 +320,7 @@ impl App {
             }
         }
         let setup = self.setup.get(&(provider, target.clone(), chat.meta.history.login));
-        if chat.meta.history.login.is_some() && !matches!(setup, Some(ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. })) {
+        if chat.meta.history.login.is_some() && !matches!(setup, Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Incompatible { .. } | ProviderSetup::Foreign { .. })) {
             let scope = chat.meta.quota_scope();
             rows.push(Item::new(self.login_name(&scope), Action::Open(Panel::Login(scope.clone()))));
             rows.extend(self.login_rows(&scope).into_iter().filter(|row| matches!(row.action, Action::LoginRefresh(_) | Action::CopyCommand(_))));
@@ -282,7 +337,9 @@ impl App {
                 rows.push(login);
                 check = L::CheckLogin;
             }
-            Some(ProviderSetup::Missing { searched, .. }) => rows.push(row(L::Install, Action::Disabled).help(l.pick(searched))),
+            Some(ProviderSetup::Desktop { reason }) => rows.push(row(L::Install, Action::Setting(Setting::Inspect(provider))).help(l.pick(reason))),
+            Some(ProviderSetup::Incompatible { reason }) => rows.push(row(L::IncompatibleCli, Action::Setting(Setting::Inspect(provider))).help(l.pick(reason))),
+            Some(ProviderSetup::Missing { searched, .. }) => rows.push(row(L::Install, Action::Setting(Setting::Inspect(provider))).help(l.pick(searched))),
             Some(ProviderSetup::Foreign { found, .. }) => rows.push(row(L::Foreign, Action::Disabled).help(l.pick(found))),
             Some(ProviderSetup::Ready { .. }) => {
                 if let Some(r) = &review {
@@ -291,28 +348,17 @@ impl App {
                         rows.push(row(L::ChooseModel, Action::Diagnose(r.clone(), Step::Model)));
                     }
                 } else {
-                    rows.push(row(L::Ready, Action::Dismiss));
+                    rows.push(row(L::Ready, Action::Setting(Setting::Inspect(provider))));
                 }
             }
             Some(ProviderSetup::Failed { reason }) => rows.push(Item::new(l.pick(reason), Action::Disabled).decor(Decor::Footnote)),
             _ => rows.push(row(L::Checking, Action::Disabled)),
         }
-        let mut settings = row(L::Settings, Action::Open(Panel::Settings));
-        if let Some(ProviderSetup::Missing { tools, .. } | ProviderSetup::Foreign { tools, .. }) = setup {
-            if let Some(repair) = self.npm_recovery(provider, target) {
-                rows.push(Item::new(repair.detail, Action::Disabled).decor(Decor::Footnote));
-            }
-            self.install_rows(&mut rows, provider, target, *tools);
-            if let Some(r) = &review {
-                if let Some(other) = self.ready_alternative(provider, target) {
-                    let label = if l.0 { "Перейти на" } else { "Switch to" };
-                    rows.push(Item::new(format!("{label} {}", other.display_name()), Action::Diagnose(r.clone(), Step::Switch(other))));
-                }
-                settings = Item::new(preferences::Page::Hosts.label(l), Action::Diagnose(r.clone(), Step::Environments));
-            }
-        }
+        let help = self.install_help(provider, target, setup, review.as_ref());
+        let settings = help.is_empty().then(|| row(L::Settings, Action::Open(Panel::Settings)));
+        rows.extend(help);
         rows.push(row(check, review.map_or_else(|| if provider.is_acp() || chat.meta.history.login.is_some() { Action::LoginRefresh(chat.meta.quota_scope()) } else { Action::Check(target.clone()) }, |r| Action::Diagnose(r, Step::Check))));
-        rows.push(settings);
+        rows.extend(settings);
         rows
     }
 }
@@ -337,5 +383,199 @@ pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, re
     if let Some(node) = surface.put(r, Action::Diagnose(review, Step::Inspect), Role::Button, &full) {
         node.show_help = label != full || ui.measure(label, Style::Caption) > text.w;
         node.help = Some(full);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ProviderText {
+    text: String,
+    bounds: Rect,
+    dragging: bool,
+    focus: bool,
+    anchor: Option<(f32, f32)>,
+    pointer: Option<(f32, f32)>,
+    start: usize,
+    end: usize,
+}
+
+impl ProviderText {
+    pub(super) fn clear_bounds(&mut self) {
+        self.bounds = Rect::default();
+    }
+    fn range(&self) -> std::ops::Range<usize> {
+        self.start.min(self.end)..self.start.max(self.end)
+    }
+    pub(super) fn draw<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, line: Rect, clip: Rect, text: &str, lines: &[&str], role: Style) {
+        if self.text != text {
+            *self = Self { text: text.to_owned(), ..Default::default() };
+        }
+        self.bounds = overlap(Rect { h: line.h * lines.len() as f32, ..line }, clip);
+        let at = |ui: &mut Ui<'_, B>, (x, y): (f32, f32)| {
+            let index = ((y - line.y) / line.h).floor().max(0.) as usize;
+            let Some(part) = lines.get(index) else { return text.len() };
+            if part.is_empty() {
+                return text.len();
+            }
+            let start = (part.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
+            let byte = ui.gfx.hit(part, ui.style(role), (x - line.x).max(0.)).min(part.len());
+            start.saturating_add(part.floor_char_boundary(byte)).min(text.len())
+        };
+        if let Some(pt) = self.anchor.take() {
+            self.start = at(ui, pt);
+            self.end = self.start;
+        }
+        if let Some(pt) = self.pointer.take() {
+            self.end = at(ui, pt);
+        }
+        let range = self.range();
+        if self.focus && !range.is_empty() {
+            for (i, &part) in lines.iter().enumerate() {
+                if part.is_empty() {
+                    continue;
+                }
+                let offset = (part.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
+                let start = range.start.saturating_sub(offset).min(part.len());
+                let end = range.end.saturating_sub(offset).min(part.len());
+                if start < end {
+                    let x = ui.measure(&part[..start], role);
+                    let width = ui.measure(&part[..end], role) - x;
+                    ui.gfx.dl.rect(Rect::new(line.x + x, line.y + line.h * i as f32, width, line.h), ui.palette.selected);
+                }
+            }
+        }
+    }
+}
+
+impl App {
+    pub(super) fn provider_selection(&mut self, event: &Event, cx: &mut dyn WindowCx) -> bool {
+        if self.ignore_settings_text() {
+            return false;
+        }
+        let Some(popup) = self.popup.as_mut() else { return false };
+        let text = &mut popup.provider_text;
+        if !matches!(popup.kind, Panel::Setup(_) | Panel::Settings) || text.bounds.w <= 0. || text.bounds.h <= 0. {
+            return false;
+        }
+        match *event {
+            Event::MouseDown { x, y, button: MouseButton::Left, clicks, .. } if text.bounds.contains(x, y) => {
+                text.focus = true;
+                text.dragging = true;
+                text.anchor = Some((x, y));
+                if clicks > 1 {
+                    text.anchor = None;
+                    text.start = 0;
+                    text.end = text.text.len();
+                }
+                cx.capture_pointer(true);
+            }
+            Event::MouseMove { x, y, .. } if text.dragging => {
+                text.pointer = Some((x, y));
+            }
+            Event::MouseUp { x, y, button: MouseButton::Left, .. } if text.dragging => {
+                text.dragging = false;
+                text.pointer = Some((x, y));
+                cx.capture_pointer(false);
+            }
+            Event::Key { key: Key::Char('a'), mods, pressed: true, .. } if text.focus && mods == Mods::CTRL => {
+                text.start = 0;
+                text.end = text.text.len();
+            }
+            Event::Key { key: Key::Char('c'), mods, pressed: true, .. } if text.focus && mods == Mods::CTRL => {
+                if !text.range().is_empty() {
+                    self.clipboard = Some(text.text[text.range()].into());
+                }
+            }
+            Event::CaptureLost | Event::Focus(false) | Event::MouseDown { .. } | Event::Key { pressed: true, .. } => {
+                text.focus = false;
+                text.dragging = false;
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn provider_dialog<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, popup: &mut Popup) -> bool {
+        if !matches!(popup.kind, Panel::Setup(_)) {
+            return false;
+        }
+        let [title, reason, check, configure, more @ ..] = popup.entries.as_slice() else { return false };
+        if !matches!(reason.decor, Decor::Diagnostic) {
+            return false;
+        }
+        let (p, k, l) = (ui.palette, ui.scale, self.lang());
+        let w = (536. * k * ui.text_scale.max(1.)).min(self.size.w - 24. * k).max(k);
+        let width = (w - 40. * k).max(k);
+        let mut lines = Vec::new();
+        let mut remaining = reason.name.as_str();
+        while !remaining.is_empty() && lines.len() < 256 {
+            let (line, rest) = paint::wrap_line(ui, remaining, width, Style::Control);
+            lines.push(line);
+            remaining = rest;
+        }
+        let line = ui.line_height(Style::Control);
+        let head = ui.line_height(Style::Heading(2)) + 22. * k;
+        let check_width = ui.measure(&check.name, Style::Control) + 32. * k;
+        let primary_width = ui.measure(&configure.name, Style::Control) + 32. * k;
+        let stacked = check_width + primary_width + 8. * k > width;
+        let button = line + 15. * k;
+        let footer = (if stacked { 2. * button + 8. * k } else { button }) + 36. * k;
+        let text = line * lines.len() as f32;
+        let (gap, option) = (10. * k, 44. * k * ui.text_scale.max(1.));
+        let amount = text + if more.is_empty() { 0. } else { gap + option * more.len() as f32 };
+        let h = (head + footer + amount + 20. * k).min(self.size.h - 16. * k);
+        let r = Rect::new(((self.size.w - w) * 0.5).round(), ((self.size.h - h) * 0.5).round(), w, h);
+        let sf = &mut self.surface;
+        sf.hits.set_layer(3);
+        sf.group(Role::Dialog, &title.name, r, Region::Menu, popup.field);
+        sf.put(self.size, Action::Dismiss, Role::Pane, l.t(L::Close));
+        sf.put(r, Action::Disabled, Role::Pane, &title.name);
+        ui.gfx.dl.shadow(r, p.shadow, 12. * k, 22. * k);
+        ui.gfx.dl.round_rect(r, p.window, 12. * k);
+        ui.gfx.dl.outline(r, p.outline, 12. * k, k);
+        let heading = Rect::new(r.x + 20. * k, r.y + 4. * k, width - 28. * k, head);
+        ui.label(heading, &title.name, Style::Heading(2), p.text);
+        sf.put(heading, Action::Disabled, Role::Heading, &title.name);
+        sf.button(ui, Rect::new(r.right() - 42. * k, heading.y + (head - 32. * k) * 0.5, 32. * k, 32. * k), Action::Dismiss, l.t(L::Close), "×");
+        let body = Rect::new(heading.x, heading.bottom() + 6. * k, width, (h - head - footer - 20. * k).max(k));
+        if std::mem::take(&mut popup.reveal) {
+            if let Some(index) = popup.selected.checked_sub(4).filter(|i| *i < more.len()) {
+                let at = text + gap + option * index as f32;
+                popup.scroll = popup.scroll.min(at).max(at + option - body.h);
+            }
+        }
+        popup.scroll = popup.scroll.min((amount - body.h).max(0.)).max(0.);
+        let first = ui.gfx.dl.instances.len();
+        let row = Rect::new(body.x, body.y - popup.scroll, width, line);
+        popup.provider_text.draw(ui, row, body, &reason.name, &lines, Style::Control);
+        for (i, part) in lines.iter().enumerate() {
+            ui.label(Rect { y: row.y + i as f32 * line, ..row }, part, Style::Control, p.secondary);
+        }
+        sf.put(body, Action::Disabled, Role::Text, &reason.name);
+        sf.clip(Some(body));
+        for (i, item) in more.iter().enumerate() {
+            let area = Rect::new(body.x, row.y + text + gap + option * i as f32, width, option);
+            if area.bottom() <= body.y || area.y >= body.bottom() {
+                continue;
+            }
+            let active = self.tabbed && popup.selected == i + 4;
+            if sf.row(ui, area, item, active, None) {
+                continue;
+            }
+            let button = area.inset(0., 5. * k);
+            paint::dialog_button(ui, button, &item.name, paint::ButtonTone::Secondary, active);
+            if let Some(node) = sf.put(button, item.action.clone(), Role::MenuItem, &item.name) {
+                node.selected = Some(active);
+            }
+        }
+        sf.clip(None);
+        ui.gfx.dl.confine(first, body);
+        let primary = Rect::new(if stacked { body.x } else { body.right() - primary_width }, r.bottom() - button - 16. * k, if stacked { body.w } else { primary_width }, button);
+        let secondary = if stacked { Rect { y: primary.y - button - 8. * k, ..primary } } else { Rect::new(primary.x - check_width - 8. * k, primary.y, check_width, button) };
+        for (index, item, rect, tone) in [(2, check, secondary, paint::ButtonTone::Secondary), (3, configure, primary, paint::ButtonTone::Primary)] {
+            paint::dialog_button(ui, rect, &item.name, if item.action == Action::Disabled { paint::ButtonTone::Busy } else { tone }, self.tabbed && popup.selected == index);
+            sf.put(rect, item.action.clone(), if item.action == Action::Disabled { Role::Text } else { Role::MenuItem }, &item.name);
+        }
+        true
     }
 }

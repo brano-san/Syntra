@@ -173,3 +173,55 @@ fn partial_coverage_and_time_windows() {
     assert_eq!(t.input, Some(2000));
     assert_eq!(t.cache_base, Some(1000));
 }
+
+#[test]
+fn independent_year_range_includes_leap_day_and_keeps_scope() {
+    let now = "2024-02-29T00:01+03:00[Europe/Moscow]".parse::<Zoned>().unwrap();
+    let (a, b) = dates::year(&now, 0).unwrap();
+    assert_eq!((a.to_string(), b.to_string()), ("2024-01-01".into(), "2025-01-01".into()));
+    assert_eq!(dates::year(&now, -1).unwrap().1, a);
+    assert_eq!(a.duration_until(b).as_secs() / 86400, 366);
+    let db = make(8);
+    let current = Zoned::now();
+    let calendar_shift = i32::from(current.yesterday().unwrap().year()) - i32::from(current.year());
+    let mut q = Query { range: Range::Today, calendar_shift, ..Default::default() };
+    q.filters.insert(Dimension::Provider, BTreeSet::from(["Claude".into()]));
+    let report = query(&db, &q, &Task::Load, || false).unwrap();
+    assert_eq!(report.total.turns, 0);
+    assert_eq!(report.days.values().map(|t| t.turns).sum::<u64>(), 4);
+    assert!((365..=366).contains(&report.days.len()));
+    assert!(report.days.first_key_value().unwrap().0.ends_with("-01-01"));
+    assert!(report.days.last_key_value().unwrap().0.ends_with("-12-31"));
+    q.calendar_shift -= 1;
+    let previous = query(&db, &q, &Task::Load, || false).unwrap();
+    assert!(previous.days.values().all(|t| t.turns == 0));
+    assert_eq!(previous.previous, report.previous);
+}
+
+#[test]
+fn chat_history_has_bounded_stable_pages_and_filtered_drill_down() {
+    let db = make(2100);
+    let mut q = Query { range: Range::All, page: 49, page_size: 8, ..Default::default() };
+    let report = query(&db, &q, &Task::Load, || false).unwrap();
+    assert_eq!(report.history_count, 1000);
+    assert_eq!(report.chats.len(), 8);
+    assert_eq!(report.chats[0].session, 393);
+    assert_eq!(report.chats[0].turns, 2);
+    q.page = 0;
+    q.history_chat = Some(393);
+    let turns = query(&db, &q, &Task::Load, || false).unwrap();
+    assert_eq!(turns.history_count, 2);
+    assert_eq!(turns.history.len(), 2);
+    assert!(turns.history.iter().all(|e| e.session == 393));
+    assert_eq!(turns.history[0].block, 392);
+    assert_eq!(turns.total, report.total);
+    q.history_chat = None;
+    q.search = "Chat 1000".into();
+    let filtered = query(&db, &q, &Task::Load, || false).unwrap();
+    assert_eq!(filtered.history_count, 1);
+    assert_eq!(filtered.chats[0].session, 1000);
+    q.search = "missing".into();
+    let empty = query(&db, &q, &Task::Load, || false).unwrap();
+    assert_eq!(empty.history_count, 0);
+    assert!(empty.chats.is_empty());
+}

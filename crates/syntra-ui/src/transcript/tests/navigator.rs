@@ -3,7 +3,7 @@ use super::super::navigator::Command;
 use syntra_core::transcript::{BlockKind, Patch};
 
 fn prompt(i: u32, text: &str) -> Arc<Block> {
-    block(i, Body::User { key: NativeId::unique(), text: text.into(), attachments: vec![], steering: false, delivery: Delivery::Accepted })
+    block(i, Body::User { answers: None, key: NativeId::unique(), text: text.into(), attachments: vec![], steering: false, delivery: Delivery::Accepted })
 }
 
 fn press(t: &mut Test, key: Key, alt: bool) {
@@ -110,7 +110,7 @@ fn changing_reading_width_preserves_the_visible_source_and_fixed_rail() {
         assert_eq!(t.view.state().scroll, anchor);
         let item = t.view.interact.nodes.iter().find(|n| n.role == Role::ListItem).unwrap().bounds;
         assert_eq!(item.w, width);
-        assert_eq!(item.x, t.area.x + (t.area.w - width) / 2.);
+        assert_eq!(item.x, t.area.x + (t.area.w - width + 38. - 6.) / 2.);
         assert_eq!(tick, hit(&t, Command::Jump(BlockId(0))));
     }
 }

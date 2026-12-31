@@ -343,11 +343,21 @@ pub(super) fn arguments(s: &str, warnings: &mut u32) -> String {
 }
 
 pub(super) fn title(input: &str) -> Option<String> {
-    let line = input.trim().lines().next()?.trim();
+    let mut line = input.trim();
+    while let Some(markup) = line.strip_prefix('<') {
+        let (tag, _) = markup.split_once('>')?;
+        let name = tag.split_whitespace().next()?;
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')) {
+            return None;
+        }
+        let (_, tail) = line.split_once(&format!("</{name}>"))?;
+        line = tail.trim_start();
+    }
+    let line = line.lines().next()?.trim();
     if line.is_empty() || matches!(line.to_ascii_lowercase().as_str(), "none" | "<none>" | "null" | "untitled conversation") {
         return None;
     }
     let safe = line.replace(HIDDEN, "…").replace(syntra_core::phrase!("[Attachment unavailable]", "[Вложение недоступно]"), "…");
-    let safe = super::short(&safe, 100);
+    let safe = super::short(&safe, 512);
     (!safe.is_empty()).then_some(safe)
 }

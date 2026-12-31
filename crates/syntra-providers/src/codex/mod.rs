@@ -52,6 +52,7 @@ struct Session {
     spec: SessionSpec,
     thread: Option<NativeId>,
     queued: Option<Box<AgentCommand>>,
+    prior: u32,
     skills: Option<skills::Catalog>,
 }
 
@@ -243,7 +244,7 @@ impl Adapter for CodexAdapter {
         self.connection
     }
     fn launch(&self) -> LaunchPlan {
-        LaunchPlan { program: "codex".into(), args: vec!["app-server".into()], env: Vec::new(), cwd: self.sessions.values().next().map_or_else(|| ".".into(), |s| s.spec.cwd.path.to_string()) }
+        LaunchPlan { program: "codex".into(), args: vec!["app-server".into()], env: Vec::new(), cwd: self.sessions.values().next().map_or_else(String::new, |s| s.spec.cwd.path.to_string()) }
     }
 
     fn started(&mut self, _now_ms: i64, out: &mut Outbox) {
@@ -259,6 +260,12 @@ impl Adapter for CodexAdapter {
         self.call(Pending::Initialize, "initialize", params, out);
     }
 
+    fn set_worker_run_floor(&mut self, session: SessionId, prior: u32) {
+        if let Some(slot) = self.sessions.get_mut(&session) {
+            slot.prior = prior;
+        }
+    }
+
     fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox) {
         if self.sessions.contains_key(&session) {
             reject(out, session, None, RejectReason::Busy, None);
@@ -269,7 +276,7 @@ impl Adapter for CodexAdapter {
             out.emit(session, Scope::Foreground, AgentEvent::Disconnected { reason, detail: String::new(), resumable: matches!(spec.open, Open::Resume(_)) });
             return;
         }
-        self.sessions.insert(session, Session { spec, thread: None, queued: None, skills: None });
+        self.sessions.insert(session, Session { spec, thread: None, queued: None, skills: None, prior: 0 });
         if self.phase == Phase::Ready {
             self.open(session, out);
         }
@@ -316,6 +323,18 @@ impl Adapter for CodexAdapter {
         for stream in self.streams.values_mut().filter(|s| s.starting.as_ref().is_some_and(|start| start.message == *message)) {
             stream.starting = None;
         }
+    }
+
+    fn probe_turn(&mut self, session: SessionId, turn: &NativeId, out: &mut Outbox) {
+        let Some(thread) = self.sessions.get(&session).and_then(|s| s.thread.clone()) else { return };
+        if self.streams.get(&thread.0).is_some_and(|s| s.active.as_ref() == Some(turn)) {
+            let params = json!({"threadId":thread,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"});
+            self.call(Pending::Probe(session, thread, turn.clone()), "thread/turns/list", params, out);
+        }
+    }
+
+    fn retry_interrupt(&mut self, session: SessionId, turn: &NativeId) {
+        self.pending.retain(|_, p| !matches!(p, Pending::Interrupt(id, t) | Pending::Probe(id, _, t) if *id == session && t == turn));
     }
 
     fn discard(&mut self, line: &crate::Line) {

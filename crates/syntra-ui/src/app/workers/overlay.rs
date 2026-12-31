@@ -11,8 +11,8 @@ impl App {
         };
         if let Some(w) = focused.filter(|w| w.status != WorkerStatus::Running) {
             *expanded = Some(w.kind);
-        } else if expanded.is_none() && [WorkerKind::Agent, WorkerKind::Task].into_iter().all(|kind| chat.workers.running(kind).next().is_none()) {
-            *expanded = [WorkerKind::Agent, WorkerKind::Task].into_iter().find(|&kind| chat.workers.finished(kind).next().is_some());
+        } else if expanded.is_none() && KINDS.into_iter().all(|kind| chat.workers.running(kind).next().is_none()) {
+            *expanded = KINDS.into_iter().find(|&kind| chat.workers.finished(kind).next().is_some());
         }
     }
 }
@@ -46,7 +46,7 @@ impl Motion {
         }
         let open = id.is_some();
         let target = f32::from(open);
-        self.turn = self.angle.follow(ui, target, 180);
+        self.turn = disclosure::turn(ui, &mut self.angle, open);
         self.progress = self.visibility.step(ui, target, if open { 165 } else { 135 }, true);
         if !open && self.turn == 0. {
             self.owner = None;
@@ -81,9 +81,9 @@ impl Motion {
 #[derive(Default)]
 pub(super) struct Layout {
     positions: Vec<f32>,
-    clip: [Option<(f32, f32)>; 2],
+    clip: ByKind<Option<(f32, f32)>>,
     height: f32,
-    key: Option<(f32, f32, [f32; 2])>,
+    key: Option<(f32, f32, ByKind<f32>)>,
 }
 impl Popup {
     pub(in crate::app) fn worker_wheel(&mut self, by: f32, animate: bool) {
@@ -132,13 +132,13 @@ impl List {
     }
 }
 impl Layout {
-    fn arrange(&mut self, rows: &[Item], line: f32, k: f32, amount: [f32; 2], closing: &[Vec<Item>; 2]) {
+    fn arrange(&mut self, rows: &[Item], line: f32, k: f32, amount: ByKind<f32>, closing: &ByKind<Vec<Item>>) {
         if self.key == Some((line, k, amount)) && self.positions.len() == rows.len() {
             return;
         }
         self.key = Some((line, k, amount));
         self.positions.clear();
-        self.clip = [None; 2];
+        self.clip.fill(None);
         let mut y = 0.;
         let mut group: Option<usize> = None;
         for (i, item) in rows.iter().enumerate() {
@@ -240,7 +240,7 @@ impl App {
         let compact = area.h < 152. * k;
         let bottom = area.bottom() - if compact { 0. } else { 10. * k };
         let available = (bottom - if compact { area.y } else { (area.y + 12. * k).min(48. * k) }).max(0.);
-        let width = if compact { area.w } else { (552. * k).min((self.size.w - 24. * k).max(0.)) };
+        let width = if compact { area.w } else { (690. * k).min((self.size.w - 24. * k).max(0.)) };
         let line = if compact { 30. * k } else { 35. * k };
         let pad = if compact { 0. } else { 10. * k };
         let toolbar = list.toolbar() && !confirm;

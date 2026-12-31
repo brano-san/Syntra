@@ -136,7 +136,7 @@ impl Chat {
             return None;
         }
         if let Some(reported) = self.status.effective_model.as_deref() {
-            if selected.is_some() && selected != context_model(models, Some(reported)) {
+            if self.status.measured_model.as_deref() != Some(reported) && selected.is_some() && selected != context_model(models, Some(reported)) {
                 return None;
             }
         }
@@ -167,7 +167,7 @@ impl Chat {
 impl App {
     pub(super) fn manage_providers(&mut self) {
         self.show(Panel::Settings, Rect::default());
-        self.category(preferences::Page::Providers);
+        self.start_category(preferences::Page::Providers);
     }
 
     pub(super) fn model_names(&self, c: &Chat) -> (String, String) {
@@ -254,6 +254,8 @@ impl App {
         if models.is_empty() {
             let status = match self.setup.get(&(m.provider, m.root.target.clone(), m.history.login)) {
                 Some(ProviderSetup::SignedOut { .. }) => L::SignedOut,
+                Some(ProviderSetup::Desktop { .. }) => L::DesktopDetected,
+                Some(ProviderSetup::Incompatible { .. }) => L::IncompatibleCli,
                 Some(ProviderSetup::Missing { .. }) => L::Missing,
                 Some(ProviderSetup::Foreign { .. }) => L::Foreign,
                 Some(ProviderSetup::Failed { .. }) => L::CheckFailed,

@@ -26,6 +26,9 @@ pub struct Query {
     pub interval: Interval,
     pub search: String,
     pub page: usize,
+    pub page_size: usize,
+    pub history_chat: Option<u64>,
+    pub calendar_shift: i32,
     pub split_models: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -163,7 +166,7 @@ impl Totals {
             Agents => self.agents?,
             Tools => self.tool_ms?,
             Waiting => self.wait_ms?,
-            Hit => return ratio(self.cached?, self.cache_base?),
+            Hit => return ratio(self.cached?, self.cache_base?).map(|v| v.clamp(0., 100.)),
             Errors => return ratio(self.failures, self.outcomes),
             Duration => return if self.timed == 0 { None } else { Some(self.milliseconds as f64 / self.timed as f64) },
         } as f64)
@@ -212,7 +215,17 @@ impl Entry {
     }
 }
 #[derive(Clone, Debug, Default, Serialize)]
+pub struct ChatUsage {
+    pub session: u64,
+    pub date: String,
+    pub turns: usize,
+    pub tokens: Option<u64>,
+    pub measured: usize,
+}
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Bucket {
+    pub tracked: bool,
+    pub timestamp: String,
     pub label: String,
     pub totals: Totals,
     pub series: BTreeMap<String, Totals>,
@@ -239,8 +252,20 @@ pub struct Report {
     pub chart: Vec<Bucket>,
     pub days: BTreeMap<String, Totals>,
     pub history: Vec<Entry>,
+    pub chats: Vec<ChatUsage>,
+    pub history_count: usize,
+    pub today: String,
+    pub midnight_ms: u64,
 }
 pub const PAGE: usize = 64;
+impl Query {
+    pub fn limit(&self) -> usize {
+        match self.page_size {
+            8 | 16 | 32 | PAGE => self.page_size,
+            _ => 16,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Task {

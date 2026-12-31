@@ -66,6 +66,7 @@ pub struct Outbox {
     pub retrying: bool,
     pub version: Option<String>,
     pub title: Option<(SessionId, String)>,
+    pub confirmed_input: Vec<(SessionId, ApprovalId)>,
     pub events: Vec<Routed>,
     pub account: Vec<AgentEvent>,
     pub account_check: Option<AccountCheck>,
@@ -175,6 +176,7 @@ pub trait Adapter: Send {
         false
     }
     fn launch(&self) -> LaunchPlan;
+    fn set_worker_run_floor(&mut self, _session: SessionId, _prior: u32) {}
     fn set_probe_cwd(&mut self, _cwd: &str) {}
     fn started(&mut self, now_ms: i64, out: &mut Outbox);
     fn written(&mut self, _message: &NativeId, _out: &mut Outbox) {}
@@ -189,6 +191,11 @@ pub trait Adapter: Send {
     }
     fn command(&mut self, now_ms: i64, session: SessionId, command: AgentCommand, out: &mut Outbox);
     fn refresh_models(&mut self, _out: &mut Outbox) {}
+    fn refresh_context(&mut self, _session: SessionId, _out: &mut Outbox) -> bool {
+        false
+    }
+    fn probe_turn(&mut self, _session: SessionId, _turn: &NativeId, _out: &mut Outbox) {}
+    fn retry_interrupt(&mut self, _session: SessionId, _turn: &NativeId) {}
     fn refresh_account(&mut self, now_ms: i64, out: &mut Outbox);
     fn abandon_refresh(&mut self) {}
     fn line(&mut self, now_ms: i64, line: &[u8], out: &mut Outbox);

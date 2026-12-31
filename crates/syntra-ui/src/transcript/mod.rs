@@ -150,8 +150,9 @@ pub struct Response {
     pub(crate) quote: Option<Result<String, Label>>,
     pub pending: Option<u64>,
     pub retry: Option<BlockId>,
-    pub(crate) draft_reply: Option<String>,
+    pub(crate) edit_prompt: Option<BlockId>,
     pub(crate) approval_mode: bool,
+    pub(crate) grant: Option<ApprovalId>,
     pub(crate) metrics: Option<(BlockId, Arc<syntra_core::transcript::TurnSummary>)>,
     pub(crate) content: Option<Content>,
     pub gallery: Option<GalleryImage>,
@@ -271,8 +272,10 @@ struct OutputPosition {
 
 #[derive(Default)]
 struct Interactions {
+    dismissed_questions: Vec<BlockId>,
     codex: bool,
     acp: bool,
+    can_grant: bool,
     disclosure: Option<(Expanded, Instant)>,
     prompt_motion: Option<prompts::Motion>,
     prompt_search: Option<prompts::Search>,
@@ -303,7 +306,18 @@ struct Interactions {
     loading: HashSet<(BlockId, Leaf, u64, u32)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum ReplyMode {
+    Send,
+    Queue,
+}
+
+mod delivery;
+pub(crate) use delivery::Flight;
+
 pub struct TranscriptView {
+    pub(crate) flights: Vec<Flight>,
+    pub(crate) airborne: Vec<syntra_gfx::render::Instance>,
     session: SessionId,
     id: u64,
     state: ViewState,
@@ -328,20 +342,44 @@ pub struct TranscriptView {
 }
 
 impl TranscriptView {
+    pub(crate) fn animate_submission(&mut self, message: syntra_core::ids::NativeId, revision: u64, source: Rect, queued: bool) {
+        self.flights.clear();
+        self.idle = None;
+        self.flights.push(Flight::new(message, revision, source, queued));
+    }
+
+    pub(crate) fn set_dismissed_questions(&mut self, dismissed: &[BlockId]) {
+        if self.interact.dismissed_questions != dismissed {
+            for id in self.interact.dismissed_questions.iter().chain(dismissed) {
+                self.scroll.invalidate(*id);
+            }
+            self.interact.dismissed_questions.clear();
+            self.interact.dismissed_questions.extend_from_slice(dismissed);
+            self.idle = None;
+        }
+    }
+
     pub fn set_provider(&mut self, provider: ProviderKind) -> bool {
         let codex = provider == ProviderKind::Codex;
-        if self.interact.codex == codex && self.interact.acp == provider.is_acp() {
+        let can_grant = provider.supports_permission(syntra_core::command::PermissionMode::Full);
+        if self.interact.codex == codex && self.interact.acp == provider.is_acp() && self.interact.can_grant == can_grant {
             return false;
         }
         self.release_layout();
         self.interact.codex = codex;
         self.interact.acp = provider.is_acp();
+        self.interact.can_grant = can_grant;
         true
     }
 
     pub(crate) fn set_tab_focus(&mut self, focus: Option<u64>) -> bool {
         if self.tab_focus == focus {
             return false;
+        }
+        if let Some(action @ Action::CopyPreview(..)) = &self.interact.keyboard {
+            if !self.interact.hits.iter().any(|h| Some(h.id) == focus && &h.action == action) {
+                self.interact.keyboard = None;
+            }
         }
         self.tab_focus = focus;
         self.idle = None;
@@ -370,6 +408,8 @@ impl TranscriptView {
             tab_focus: None,
             idle: None,
             progress: None,
+            flights: vec![],
+            airborne: vec![],
             hidden: false,
             scroll: scroll::Controller::default(),
             navigator: navigator::Navigator::default(),
@@ -418,6 +458,12 @@ impl TranscriptView {
                 cache::discard(self.id, id);
                 self.interact.loading.retain(|(b, ..)| *b != id);
                 if let Some(b) = document.block(id) {
+                    if let Body::User { answers: Some(reply), .. } = &b.body {
+                        for pair in &reply.pairs {
+                            cache::discard(self.id, pair.source);
+                            self.scroll.invalidate(pair.source);
+                        }
+                    }
                     if matches!(b.body, Body::Approval { resolution: Some(_), .. }) {
                         self.interact.questions.clear(id)
                     }
@@ -504,6 +550,8 @@ impl TranscriptView {
     }
     pub fn release_layout(&mut self) {
         self.idle = None;
+        self.flights.clear();
+        self.airborne.clear();
         cache::release(self.id);
         self.heights = heights::Heights::default();
         self.metrics = [0.; 7];
@@ -512,11 +560,13 @@ impl TranscriptView {
         self.scroll.clear_layout();
         self.navigator = navigator::Navigator::default();
         let questions = std::mem::take(&mut self.interact.questions);
-        self.interact = Interactions { codex: self.interact.codex, questions, ..Interactions::default() };
+        self.interact = Interactions { codex: self.interact.codex, acp: self.interact.acp, can_grant: self.interact.can_grant, questions, ..Interactions::default() };
     }
 
     pub fn heap_bytes(&self) -> usize {
-        self.idle.as_ref().map_or(0, frame::Idle::bytes)
+        let animation = self.flights.iter().map(Flight::bytes).sum::<usize>() + self.airborne.capacity() * size_of::<syntra_gfx::render::Instance>();
+        animation
+            + self.idle.as_ref().map_or(0, frame::Idle::bytes)
             + self.heights.bytes()
             + self.navigator.bytes()
             + self.scroll.bytes()

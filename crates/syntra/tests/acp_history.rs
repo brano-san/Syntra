@@ -38,15 +38,15 @@ fn feedback35_acp_histories_are_read_only_imported_without_cli_or_live_owner() {
     s.release(point, MouseButton::Right);
     s.click(Role::MenuItem, "Import conversations");
     for (agent, path, data) in samples {
-        s.click(Role::MenuItem, agent.label());
+        s.import_provider(agent.label());
         let title = match agent {
             AcpAgent::Qwen => "Qwen example",
             AcpAgent::Kimi => "Kimi example",
             _ => "Vibe example",
         };
-        s.wait("one saved chat", |t| count(t, Role::MenuItem, title) == 1);
-        s.click(Role::MenuItem, title);
-        s.click(Role::MenuItem, "Import selected");
+        s.wait("one saved chat", |t| count(t, Role::ToggleButton, title) == 1);
+        s.click(Role::ToggleButton, title);
+        s.click(Role::Button, "Import selected");
         s.wait_text("1 imported");
         assert_eq!(fs::read_to_string(root.join(path)).unwrap(), data);
         if agent == AcpAgent::Kimi && std::env::var_os("SYNTRA_SHOTS").is_some() {

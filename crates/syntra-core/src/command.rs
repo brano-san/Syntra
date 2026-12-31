@@ -206,6 +206,7 @@ pub enum RejectReason {
     Unsupported,
     Busy,
     Refused,
+    Unconfirmed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

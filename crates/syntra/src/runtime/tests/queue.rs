@@ -29,7 +29,7 @@ fn finish(e: &mut Engine, id: SessionId, turn: &str, outcome: TurnOutcome) {
 }
 
 fn enqueue(e: &mut Engine, log: &Log, id: SessionId, name: &str) -> u64 {
-    let item = Arc::new(QueueItem { message: name.into(), draft: Draft { revision: 1, text: name.into(), ..Default::default() } });
+    let item = Arc::new(QueueItem { answers: None, message: name.into(), draft: Draft { revision: 1, text: name.into(), ..Default::default() } });
     let s = &e.sessions[&id];
     e.effect(Effect::Enqueue { session: id, item, during: Some((s.connection().unwrap(), s.state.status().turn.as_ref().unwrap().id.clone())), settings: s.meta.settings.clone() });
     log.ticket(|w| matches!(w,Write::Save(Effect::EditSession{session,edit:SessionEdit::Queue(QueueEdit::Add(_))}) if *session==id))
@@ -247,7 +247,9 @@ fn claude_review_background_queue_recovers_after_hook_or_interrupt_with_and_with
             result["is_error"] = json!(true);
         }
         frame(&mut e, result);
+        finish_other_writes(&mut e, connection);
         advance(&mut e, 121000);
+        finish_other_writes(&mut e, connection);
         assert!(e.sessions[&A].waiting.is_none());
         assert_eq!(sent(&e, A), if echo { Delivery::Accepted } else { Delivery::Unconfirmed });
         if stop || !echo {
@@ -287,14 +289,19 @@ fn claude_review_late_replay_after_background_result_does_not_invent_an_active_t
     frame(&mut e, json!({"type":"result","subtype":"success","origin":{"kind":"task-notification"}}));
     frame(&mut e, json!({"type":"user","uuid":request["uuid"],"isReplay":true,"session_id":session.as_str(),"message":request["message"]}));
     advance(&mut e, 5000);
+    finish_other_writes(&mut e, connection);
     assert_eq!(sent(&e, A), Delivery::Accepted);
     assert!(e.sessions[&A].state.status().turn.is_none());
     assert!(e.sessions[&A].waiting.is_none());
-    assert_eq!(log.lines().len(), 1);
+    assert_eq!(prompts(&log), ["question"]);
     assert_eq!(view(&log, A).pause, Some(QueuePause::ChangedTurn));
     e.queue_action(A, "next".into(), QueueAction::Continue);
     ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
-    assert_eq!(log.requests()[1]["message"]["content"], "next");
+    assert_eq!(prompts(&log), ["question", "next"]);
+}
+
+fn prompts(log: &Log) -> Vec<String> {
+    log.requests().iter().filter(|v| v["type"] == "user").map(|v| v["message"]["content"].as_str().unwrap().to_owned()).collect()
 }
 
 #[test]
@@ -332,15 +339,16 @@ fn claude_review_hook_stop_and_enqueue_in_any_order_leave_the_next_prompt_sendab
                 end["user_message_uuid"] = first["uuid"].clone();
             }
             frame(&mut e, end);
+            finish_other_writes(&mut e, connection);
             advance(&mut e, 121000);
+            finish_other_writes(&mut e, connection);
             assert!(e.sessions[&A].waiting.is_none(), "{order:?} {echo}");
             assert_eq!(sent(&e, A), if echo { Delivery::Accepted } else { Delivery::Unconfirmed });
             assert_eq!(view(&log, A).pause, Some(QueuePause::Stop));
             e.queue_action(A, "next".into(), QueueAction::Continue);
             ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
-            let lines = log.lines();
-            assert_eq!(lines.len(), 3);
-            assert_eq!(serde_json::from_slice::<Value>(&lines[2].1).unwrap()["message"]["content"], "next");
+            assert_eq!(prompts(&log), [first["message"]["content"].as_str().unwrap(), "next"], "{order:?} {echo}");
+            assert_eq!(log.requests().iter().filter(|v| v["request"]["subtype"] == "interrupt").count(), 1);
         }
     }
 }
@@ -385,11 +393,6 @@ fn steer_from_queue_is_targeted_and_committed_before_dispatch() {
         let steer = |e: &mut Engine| e.queue_action(A, "second".into(), QueueAction::Steer(connection, "turn".into()));
         steer(&mut e);
         assert!(log.lines().is_empty());
-        if kind == ProviderKind::Claude {
-            assert!(!view(&log, A).busy);
-            assert_eq!(view(&log, A).items.len(), 2);
-            continue;
-        }
         assert!(view(&log, A).busy);
         steer(&mut e);
         let ticket = log.ticket(|w| matches!(w, Write::Submit { .. }));
@@ -567,7 +570,7 @@ fn limit_refusal_leaves_the_queue_unchanged() {
     for i in 0..32 {
         committed(&mut e, &log, A, &format!("item-{i}"));
     }
-    let item = Arc::new(QueueItem { message: "overflow".into(), draft: Draft { text: "refused".into(), ..Default::default() } });
+    let item = Arc::new(QueueItem { answers: None, message: "overflow".into(), draft: Draft { text: "refused".into(), ..Default::default() } });
     e.effect(Effect::Enqueue { session: A, item, during: Some((conn, "turn".into())), settings: Default::default() });
     assert_eq!(view(&log, A).items.len(), 32);
     let updates = log.ui.lock().unwrap();
@@ -843,7 +846,7 @@ fn pending_text(session: SessionId, message: &str, text: &str, revision: u64) ->
 fn restored_queue_never_replaces_composer_or_leaks_into_draft_write() {
     let log = Arc::new(Log::default());
     let mut startup = Startup::default();
-    let item = Arc::new(QueueItem { message: "one".into(), draft: Draft { text: "queued".into(), revision: 1, ..Default::default() } });
+    let item = Arc::new(QueueItem { answers: None, message: "one".into(), draft: Draft { text: "queued".into(), revision: 1, ..Default::default() } });
     let draft = Draft { text: "composer".into(), queued: vec![item.clone()], revision: 2, ..Default::default() };
     startup.snapshot.sessions.push(syntra_ui::effect::StoredSession { meta: meta(A, ProviderKind::Codex), revision: 3, blocks: 1, workers: Default::default(), draft: draft.clone(), view: Default::default() });
     let mut e = Engine::new(startup, ports(&log), work::Pool::new(log.clone()).unwrap(), Arc::default());
@@ -870,7 +873,7 @@ fn sqlite_restart_preserves_both_editors_when_closed_before_add_and_take_receipt
     let (send, receive) = bounded(16);
     e.ports.store = Box::new(crate::library::Library::new(db, &[project], send).unwrap());
     let receipt = || receive.recv_timeout(Duration::from_secs(5)).unwrap();
-    let item = Arc::new(QueueItem { message: "one".into(), draft: Draft { text: "queued".into(), revision: 1, ..Default::default() } });
+    let item = Arc::new(QueueItem { answers: None, message: "one".into(), draft: Draft { text: "queued".into(), revision: 1, ..Default::default() } });
     for session in [B, A] {
         open(&mut e, session, ProviderKind::Codex);
         e.effect(Effect::Enqueue { session, item: item.clone(), during: None, settings: Default::default() });
@@ -1173,7 +1176,7 @@ fn feedback25_clear_refuses_stale_or_queued_sessions_and_drops_old_remote_bindin
         old.external_id = Some("old-session".into());
         e.saved.insert(A, (old.clone(), Resume { through: 9, next_block: 4, ..Default::default() }));
         let clear = || Effect::ClearSession { session: A, turn: None, connection: None, revision: 9 };
-        e.queues.insert(A, super::super::queue::Queue::restored(vec![Arc::new(QueueItem { message: "queued".into(), draft: Default::default() })]));
+        e.queues.insert(A, super::super::queue::Queue::restored(vec![Arc::new(QueueItem { answers: None, message: "queued".into(), draft: Default::default() })]));
         e.effect(clear());
         assert!(!e.storage.clearing(A));
         e.queues.remove(&A);
@@ -1203,7 +1206,7 @@ fn follow_up(e: &mut Engine, log: &Log) {
 
 fn follow_up_during(e: &mut Engine, log: &Log, during: Option<(ConnectionId, NativeId)>) {
     let settings = e.sessions[&A].meta.settings.clone();
-    let item = Arc::new(QueueItem { message: "beta".into(), draft: Draft { revision: 6, text: "beta".into(), ..Default::default() } });
+    let item = Arc::new(QueueItem { answers: None, message: "beta".into(), draft: Draft { revision: 6, text: "beta".into(), ..Default::default() } });
     e.effect(Effect::Enqueue { session: A, item, during, settings });
     ack(e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Add(_)), .. }))));
 }
@@ -1242,6 +1245,46 @@ fn a_message_added_before_the_first_turn_follows_it_exactly_once() {
         begin(&mut e, A, "two", "beta");
         finish(&mut e, A, "two", TurnOutcome::Completed);
         assert_eq!(sends(&log), ["msg", "beta"]);
+        assert!(view(&log, A).items.is_empty());
+    }
+}
+
+#[test]
+fn every_provider_releases_each_durable_item_once_and_in_order() {
+    use syntra_core::event::AcpAgent;
+    for provider in ProviderKind::ALL.into_iter().chain(AcpAgent::ALL.iter().copied().map(ProviderKind::Acp)) {
+        let (mut e, log) = engine();
+        if !e.settings.enabled(provider) {
+            e.settings.toggle_provider(provider);
+        }
+        let conn = start(&mut e, &log, A, provider);
+        if provider.is_acp() {
+            ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { session: A, .. })));
+        }
+        begin(&mut e, A, "initial", "request");
+        committed(&mut e, &log, A, "one");
+        committed(&mut e, &log, A, "two");
+        assert!(log.lines().is_empty());
+        for (prior, next) in [("initial", "one"), ("one", "two")] {
+            finish(&mut e, A, prior, TurnOutcome::Completed);
+            let ticket = log.ticket(|w| matches!(w, Write::Submit { .. }));
+            ack(&mut e, ticket);
+            ack(&mut e, ticket);
+            e.written(conn, Some(next.into()));
+            begin(&mut e, A, next, next);
+        }
+        finish(&mut e, A, "two", TurnOutcome::Completed);
+        let keys: Vec<_> = log
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, cmd)| match cmd {
+                AgentCommand::Send { message, .. } => message.clone(),
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(keys, [NativeId::from("one"), NativeId::from("two")], "{provider:?}");
         assert!(view(&log, A).items.is_empty());
     }
 }
@@ -1403,7 +1446,7 @@ fn a_message_never_goes_out_with_permissions_restored_by_a_failed_save() {
         assert!(updates.iter().any(|u| matches!(u, Update::SubmissionResult { message, stored: false, .. } if message.as_str() == name)));
         assert!(updates.iter().any(|u| matches!(u, Update::Failure { message, .. } if message.contains("Chat settings changed"))));
     };
-    let item = || Arc::new(QueueItem { message: "beta".into(), draft: Draft { revision: 6, text: "beta".into(), ..Default::default() } });
+    let item = || Arc::new(QueueItem { answers: None, message: "beta".into(), draft: Draft { revision: 6, text: "beta".into(), ..Default::default() } });
 
     for running in [false, true] {
         for direct in [false, true] {
@@ -1755,7 +1798,7 @@ fn steering_from_the_queue_is_refused_with_outdated_permissions() {
 
 fn add_message(e: &mut Engine, name: &str) {
     let settings = e.sessions[&A].meta.settings.clone();
-    let item = Arc::new(QueueItem { message: name.into(), draft: Draft { text: name.into(), ..Default::default() } });
+    let item = Arc::new(QueueItem { answers: None, message: name.into(), draft: Draft { text: name.into(), ..Default::default() } });
     e.effect(Effect::Enqueue { session: A, item, during: None, settings });
 }
 
@@ -1884,6 +1927,82 @@ fn stop_after_the_store_answers_withdraws_only_what_was_not_written() {
             assert_eq!(view(&log, A).items.len(), usize::from(more));
             if more {
                 assert_eq!(view(&log, A).pause, Some(QueuePause::Stop));
+            }
+        }
+    }
+}
+
+#[test]
+fn claude_queue_waits_for_live_input_that_the_cli_started_after_the_turn_boundary() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    begin(&mut e, A, "base", "initial");
+    committed(&mut e, &log, A, "first");
+    committed(&mut e, &log, A, "second");
+    e.queue_action(A, "second".into(), QueueAction::Steer(conn, "base".into()));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.written(conn, Some("second".into()));
+    finish(&mut e, A, "base", TurnOutcome::Completed);
+    assert_eq!(view(&log, A).items.len(), 1);
+    assert!(!view(&log, A).busy);
+    begin(&mut e, A, "follow-up", "second");
+    assert_eq!(log.lines(), [(conn, b"steer".to_vec())]);
+    finish(&mut e, A, "follow-up", TurnOutcome::Completed);
+    let next = log.ticket(|w| matches!(w, Write::Submit { .. }));
+    ack(&mut e, next);
+    ack(&mut e, next);
+    let commands = log.commands.lock().unwrap();
+    assert!(matches!(&commands[..], [
+        (_, AgentCommand::Steer { message: second, .. }),
+        (_, AgentCommand::Send { message: first, .. }),
+    ] if second.as_str()=="second" && first.as_str()=="first"));
+}
+
+#[test]
+fn undo_removal_only_restores_an_active_gate_for_the_original_turn() {
+    for changed in [false, true] {
+        for count in [1, 3] {
+            let (mut e, log) = engine();
+            let connection = start(&mut e, &log, A, ProviderKind::Codex);
+            begin(&mut e, A, "turn", "request");
+            for i in 0..count {
+                committed(&mut e, &log, A, &format!("item-{i}"));
+            }
+            let original = view(&log, A).items;
+            let index = count / 2;
+            let key = original[index].message.clone();
+            e.queue_action(A, key.clone(), QueueAction::Remove);
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Remove(_)), .. }))));
+            let restore = log
+                .ui
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|u| match u {
+                    Update::QueueRemoved { item, index, origin, .. } => Some(QueueAction::Restore(item.clone(), *index, origin.clone())),
+                    _ => None,
+                })
+                .unwrap();
+            if changed {
+                finish(&mut e, A, "turn", TurnOutcome::Interrupted);
+                begin(&mut e, A, "new", "next");
+            }
+            e.queue_action(A, key.clone(), restore.clone());
+            e.queue_action(A, key.clone(), restore);
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Restore { .. }), .. }))));
+            let queue = view(&log, A);
+            assert_eq!(queue.items, original);
+            assert_eq!(queue.pause.is_some(), changed);
+            assert!(log.lines().is_empty());
+            let steer = QueueAction::Steer(connection, (if changed { "new" } else { "turn" }).into());
+            e.queue_action(A, key.clone(), steer.clone());
+            if !changed {
+                ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+                e.queue_action(A, key, steer);
+                assert_eq!(log.lines(), [(connection, b"steer".to_vec())]);
+            } else {
+                assert!(log.lines().is_empty());
+                assert!(!view(&log, A).busy);
             }
         }
     }
@@ -2031,5 +2150,135 @@ fn a_late_reply_for_a_whole_earlier_turn_cancels_the_wait() {
         ack(&mut e, last_submit(&log));
         finish_other_writes(&mut e, connection);
         assert_eq!(codex_starts(&log), ["head", "second", "beta"], "{reconnected}");
+    }
+}
+
+#[test]
+fn undo_after_a_stop_or_settings_change_stays_paused_when_the_receipt_arrives_late() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Change {
+        None,
+        Stop,
+        Settings,
+    }
+    for change in [Change::None, Change::Stop, Change::Settings] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, ProviderKind::Claude);
+        e.effect(Effect::Submit(submit(A)));
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        e.written(connection, Some("msg".into()));
+        event(&mut e, A, AgentEvent::TurnStarted { turn: "turn".into(), origin: TurnOrigin::Unknown });
+        follow_up(&mut e, &log);
+        assert_eq!(view(&log, A).pause, None);
+        e.queue_action(A, "beta".into(), QueueAction::Remove);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Remove(_)), .. }))));
+        assert!(!e.queues.contains_key(&A));
+        let restore = log
+            .ui
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|u| match u {
+                Update::QueueRemoved { item, index, origin, .. } => Some(QueueAction::Restore(item.clone(), *index, origin.clone())),
+                _ => None,
+            })
+            .unwrap();
+        match change {
+            Change::None => {}
+            Change::Stop => e.effect(Effect::Agent(CommandEnvelope { session: A, connection, command: AgentCommand::Interrupt { turn: "turn".into() } })),
+            Change::Settings => e.effect(Effect::EditSession { session: A, edit: SessionEdit::Settings(ProviderSettings { model: Some("other".into()), ..Default::default() }) }),
+        }
+        e.queue_action(A, "beta".into(), restore);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Restore { .. }), .. }))));
+        event(&mut e, A, AgentEvent::UserTurnConfirmed { turn: "turn".into(), message: "msg".into() });
+        event(&mut e, A, AgentEvent::MessageAccepted { key: "msg".into() });
+        finish(&mut e, A, "turn", TurnOutcome::Completed);
+        advance(&mut e, 60_000);
+        let expected = match change {
+            Change::None => None,
+            Change::Stop => Some(QueuePause::Stop),
+            Change::Settings => Some(QueuePause::Settings),
+        };
+        assert_eq!(view(&log, A).pause, expected, "{change:?}");
+        assert_eq!(view(&log, A).items.len(), 1, "{change:?}");
+        if change == Change::None {
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { batch, .. } if batch.session == A)));
+            assert_eq!(sends(&log), ["msg", "beta"]);
+        } else {
+            assert_eq!(sends(&log), ["msg"], "{change:?}");
+        }
+    }
+}
+
+#[test]
+fn undo_during_a_follow_up_never_sends_before_the_follow_up_turn_ends() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Claude);
+    begin(&mut e, A, "base", "initial");
+    committed(&mut e, &log, A, "first");
+    committed(&mut e, &log, A, "second");
+    e.queue_action(A, "second".into(), QueueAction::Steer(connection, "base".into()));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.written(connection, Some("second".into()));
+    finish(&mut e, A, "base", TurnOutcome::Completed);
+    e.queue_action(A, "first".into(), QueueAction::Remove);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Remove(_)), .. }))));
+    let restore = log
+        .ui
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|u| match u {
+            Update::QueueRemoved { item, index, origin, .. } => Some(QueueAction::Restore(item.clone(), *index, origin.clone())),
+            _ => None,
+        })
+        .unwrap();
+    e.queue_action(A, "first".into(), restore);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Restore { .. }), .. }))));
+    event(&mut e, A, AgentEvent::MessageAccepted { key: "second".into() });
+    assert!(view(&log, A).pause.is_some());
+    begin(&mut e, A, "follow-up", "second");
+    finish(&mut e, A, "follow-up", TurnOutcome::Completed);
+    advance(&mut e, 60_000);
+    assert!(sends(&log).is_empty());
+    assert_eq!(view(&log, A).items.len(), 1);
+}
+
+#[test]
+fn an_answer_queued_in_an_idle_chat_waits_for_the_user() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    begin(&mut e, A, "turn", "request");
+    finish(&mut e, A, "turn", TurnOutcome::Completed);
+    let settings = e.sessions[&A].meta.settings.clone();
+    let item = Arc::new(QueueItem { answers: Some(Arc::new(syntra_core::records::QuestionReply { session: A, pairs: Vec::new(), delivery: Delivery::Queued })), message: "answer".into(), draft: Draft { text: "answer".into(), ..Default::default() } });
+    e.effect(Effect::Enqueue { session: A, item, during: None, settings });
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Add(_)), .. }))));
+    assert_eq!(view(&log, A).items.len(), 1);
+    assert_eq!(view(&log, A).pause, Some(QueuePause::ChangedTurn));
+    assert!(sends(&log).is_empty());
+}
+
+#[test]
+fn a_follow_up_that_arrives_after_the_first_turn_is_sent_only_when_that_turn_completed() {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        for outcome in [TurnOutcome::Completed, TurnOutcome::Interrupted, TurnOutcome::Failed { message: "failed".into() }] {
+            let (mut e, log) = engine();
+            let connection = start(&mut e, &log, A, provider);
+            e.effect(Effect::Submit(submit(A)));
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+            e.written(connection, Some("msg".into()));
+            begin(&mut e, A, "turn", "msg");
+            finish(&mut e, A, "turn", outcome.clone());
+            follow_up(&mut e, &log);
+            if outcome == TurnOutcome::Completed {
+                ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+                assert_eq!(sends(&log), ["msg", "beta"], "{provider:?}");
+            } else {
+                assert_eq!(sends(&log), ["msg"], "{provider:?} {outcome:?}");
+                assert_eq!(view(&log, A).pause, Some(QueuePause::ChangedTurn));
+                assert_eq!(view(&log, A).items.len(), 1);
+            }
+        }
     }
 }

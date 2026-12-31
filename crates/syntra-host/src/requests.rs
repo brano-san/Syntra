@@ -15,6 +15,7 @@ mod utility;
 #[cfg(test)]
 mod tests;
 mod maintenance;
+pub(crate) use maintenance::parse_version;
 
 const RESPONSE: usize = MAX_FRAME - 4096;
 const MAX_ENTRIES: usize = 8192;
@@ -32,6 +33,7 @@ struct Task {
     chunks: Receiver<(u64, Payload)>,
 }
 struct Pending {
+    installing: bool,
     stop: Arc<AtomicBool>,
     chunks: Option<Sender<(u64, Payload)>>,
 }
@@ -61,7 +63,10 @@ impl Pool {
             let tx = tx.clone();
             std::thread::Builder::new().name("host-request".into()).spawn(move || {
                 for task in rx {
-                    let result = run(task.request, &task.stop, task.chunks, &files, &changes, &usage);
+                    let mut progress = |event| {
+                        let _ = tx.send((task.id, Ok(Reply::InstallProgress(event))));
+                    };
+                    let result = run(task.request, &task.stop, task.chunks, &files, &changes, &usage, &mut progress);
                     if tx.send((task.id, result)).is_err() {
                         break;
                     }
@@ -72,6 +77,10 @@ impl Pool {
     }
     pub fn submit(&mut self, id: RequestId, request: Request) -> Result<(), HostError> {
         let write = matches!(request, Request::Write { .. });
+        let installing = matches!(request, Request::ReviewedInstall { .. } | Request::Install { .. } | Request::Maintenance { install: Some(_), .. });
+        if installing && self.pending.values().any(|p| p.installing) {
+            return Err(HostError::new(HostErrorKind::TooLarge, "CLI installation still active"));
+        }
         if self.pending.contains_key(&id) || (write && self.pending.values().filter(|p| p.chunks.is_some()).count() >= 2) {
             return Err(HostError::new(HostErrorKind::TooLarge, "request already active or upload capacity exhausted"));
         }
@@ -85,7 +94,7 @@ impl Pool {
             &self.tasks
         };
         queue.try_send(Task { id, request, stop: stop.clone(), chunks }).map_err(|_| HostError::new(HostErrorKind::TooLarge, "request queue full"))?;
-        self.pending.insert(id, Pending { stop, chunks: write.then_some(tx) });
+        self.pending.insert(id, Pending { installing, stop, chunks: write.then_some(tx) });
         Ok(())
     }
     pub fn upload(&mut self, id: RequestId, offset: u64, bytes: Payload) {
@@ -131,11 +140,14 @@ fn check(stop: &AtomicBool) -> Result<(), HostError> {
     }
 }
 
-fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, files: &files::Cache, changes: &changes::Cache, usage: &crate::usage::Registry) -> Result<Reply, HostError> {
+fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, files: &files::Cache, changes: &changes::Cache, usage: &crate::usage::Registry, progress: &mut dyn FnMut(syntra_core::maintenance::InstallProgress)) -> Result<Reply, HostError> {
     check(stop)?;
     let result = match request {
         Request::ProcessUsage => Reply::ProcessUsage(usage.snapshot(stop)),
         Request::Resolve { mut launch } => Reply::Resolved { executable: resolve::prepare_default(&mut launch, true)?, version: None },
+        Request::InspectInstall(provider) => Reply::Inventory(maintenance::inventory(provider, stop)?),
+        Request::ReviewedInstall { provider, installer, preview } => maintenance::install(provider, installer, Some(&preview), stop, progress)?,
+        Request::Install { provider, installer } => maintenance::install(provider, installer, None, stop, &mut |_| {})?,
         Request::Maintenance { launch, provider, install } => maintenance::run(launch, provider, install.as_deref(), false, stop)?,
         Request::NpmDownload { launch, ticket } => maintenance::run(launch, ticket.provider, Some(&ticket), true, stop)?,
         Request::ReadImage { root, path, live, at_ms, offset, expected } => image::read(&root, &path, live, None, at_ms, offset, expected)?,

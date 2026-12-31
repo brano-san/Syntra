@@ -5,6 +5,7 @@ use syntra_core::transcript::{AgentActivity, ViewedImage};
 fn wording(status: WorkerStatus, many: bool, ru: bool) -> &'static str {
     let (en, one, several) = match status {
         WorkerStatus::Running => ("started work", "начал работу", "начали работу"),
+        WorkerStatus::Paused => ("reached a limit", "достиг лимита", "достигли лимита"),
         WorkerStatus::Idle => ("paused", "приостановил работу", "приостановили работу"),
         WorkerStatus::Completed => ("finished work", "завершил работу", "завершили работу"),
         WorkerStatus::Failed => ("failed", "завершил работу с ошибкой", "завершили работу с ошибкой"),
@@ -150,7 +151,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 let status = wording(event.status, false, self.ui.russian);
                 let color = match event.status {
                     WorkerStatus::Failed | WorkerStatus::Lost => p.red,
-                    WorkerStatus::Stopped => p.amber,
+                    WorkerStatus::Stopped | WorkerStatus::Paused => p.amber,
                     _ => p.secondary,
                 };
                 let time = if self.w > self.px(320.) { self.px(50.) } else { 0. };

@@ -189,6 +189,7 @@ pub(super) struct Pool {
     pub results: Receiver<Completed>,
     sender: Sender<Completed>,
     maintenance: HashMap<u64, (QuotaScope, bool)>,
+    installs: HashSet<u64>,
     utilities: HashMap<u64, (ProviderKind, Target)>,
     pending: HashMap<u64, (Key, Cancellation, usize)>,
     next: u64,
@@ -241,6 +242,7 @@ impl Pool {
             sender: tx,
             discovery: None,
             maintenance: HashMap::new(),
+            installs: HashSet::new(),
             utilities: HashMap::new(),
             git: git::Monitor::default(),
             turn_heads,
@@ -572,6 +574,10 @@ impl Engine {
             }
             return;
         }
+        if let Effect::Maintain { request, target, provider, install: Some(syntra_core::maintenance::Operation::Cancel) } = &effect {
+            self.cancel_install(*request, target, *provider);
+            return;
+        }
         if let Effect::CheckImage { key, file } = &effect {
             if self.closing.is_none()
                 && self.window
@@ -813,10 +819,17 @@ impl Engine {
     }
 
     pub(super) fn completed(&mut self, job: Completed) {
+        if let Ok(Output { update: Some(Update::Installing { request, event }), .. }) = &job.result {
+            if matches!(self.pool.pending.get(&job.id), Some((Key::Maintenance(id), cancel, _)) if id == request && cancel.check().is_ok()) {
+                self.emit(Update::Installing { request: *request, event: *event });
+            }
+            return;
+        }
         let Some((key, cancel, _)) = self.pool.pending.remove(&job.id) else { return };
         self.pool.utilities.remove(&job.id);
+        self.pool.installs.remove(&job.id);
         if let Some((scope, install)) = self.pool.maintenance.remove(&job.id) {
-            if cancel.check().is_ok() {
+            if cancel.check().is_ok() || matches!(key, Key::Maintenance(_)) {
                 self.finish_maintenance(key, scope, install, job.result);
             }
             return;
@@ -1239,19 +1252,20 @@ fn resolve(port: &dyn WorkPort, target: &Target, base: String, link: String, can
     } else {
         path
     };
-    if !valid_path(target, path) || !valid_path(target, &base) {
+    let external = cfg!(windows) && target.is_local() && base.is_empty() && Path::new(path).is_absolute();
+    if !valid_path(target, path) || !external && !valid_path(target, &base) {
         return Ok(ResolvedLink::Blocked {
             reason: phrase!("This link contains an invalid path. Check the file name and the project folder.", "В ссылке указан недопустимый путь. Проверьте имя файла и папку проекта.").into()
         });
     }
-    match stat(port, target, path.into(), Some(base.clone()), cancel) {
+    match stat(port, target, path.into(), (!external).then(|| base.clone()), cancel) {
         Ok(info) => {
             if !valid_path(target, &info.path) {
                 return Ok(ResolvedLink::Blocked {
                     reason: phrase!("The link resolves to a path that Syntra cannot open. Select the file directly.", "Ссылка ведёт по пути, который Syntra не может открыть. Выберите файл напрямую.").into()
                 });
             }
-            let outside = !inside(port, target, &base, &info.path, cancel)?;
+            let outside = external || !inside(port, target, &base, &info.path, cancel)?;
             Ok(ResolvedLink::File { path: info.path, line, column, directory: info.directory, outside })
         }
         Err(Error::Host(e)) if e.kind == HostErrorKind::NotFound => Ok(ResolvedLink::Missing { path: path.into() }),
@@ -1320,7 +1334,10 @@ impl Job {
                 Update::ImportListing { request, listing }
             }
             Effect::ImportOne { request, entry, project, workspace } => {
-                let (archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider, port, c)?.for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
+                let (mut archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider, port, c)?.for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
+                if archive.preview.title.is_empty() {
+                    archive.preview.title.clone_from(&entry.title);
+                }
                 return Ok(Output { archive: Some(Box::new(import::Imported { request, project, workspace, archive, stamp })), ..Output::default() });
             }
             Effect::WatchGit { roots, include_untracked } => {

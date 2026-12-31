@@ -15,6 +15,8 @@ pub(super) struct Frame<'a> {
     #[serde(rename = "isReplay")]
     replay: bool,
     supersedes: Value,
+    command_uuid: Option<&'a str>,
+    state: Value,
     session_id: Option<&'a str>,
     #[serde(borrow)]
     suggestion: Option<&'a serde_json::value::RawValue>,
@@ -96,7 +98,7 @@ pub(super) struct Parent {
     identified: bool,
     after_write: bool,
     notification: Option<NativeId>,
-    paused: bool,
+    pub(super) paused: bool,
     resumed: bool,
     pending: VecDeque<Option<String>>,
     usage: Option<TurnUsage>,
@@ -167,6 +169,7 @@ struct Part<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
     id: Option<&'a str>,
+    usage: Value,
     #[serde(borrow)]
     text: Cow<'a, str>,
 }
@@ -278,6 +281,58 @@ impl ClaudeAdapter {
         out.prompt_suggestion = self.suggestion_turn.take().map(|turn| (self.session, turn, text.trim().to_owned()));
     }
 
+    fn acknowledge_input(&mut self, frame: &Frame<'_>, out: &mut Outbox) {
+        let Some((key, target)) = self.live_input.as_ref() else { return };
+        if frame.session_id != Some(self.external.as_str()) {
+            return;
+        }
+        let accepted = match frame.kind {
+            "user" => frame.uuid == Some(key.as_str()),
+            "assistant" | "stream_event" | "result" => frame.prompt_ids().any(|id| id == key.as_str()),
+            "command_lifecycle" if frame.command_uuid == Some(key.as_str()) => {
+                if matches!(frame.state.as_str(), Some("cancelled" | "canceled" | "dropped" | "failed")) {
+                    let message = key.clone();
+                    self.live_input = None;
+                    self.input_deadline = None;
+                    self.reject(out, Some(message), RejectReason::Refused, Some(phrase!("Claude Code did not process this follow-up.", "Claude Code не обработал уточнение.")));
+                    return;
+                }
+                if frame.state == "completed" {
+                    let key = key.clone();
+                    self.live_input = None;
+                    self.input_deadline = None;
+                    self.emit(out, AgentEvent::MessageAccepted { key });
+                    return;
+                }
+                frame.state == "started"
+            }
+            _ => false,
+        };
+        if !accepted {
+            return;
+        }
+        let key = key.clone();
+        let same_turn = self.turn(&Scope::Foreground) == Some(target);
+        self.live_input = None;
+        self.input_deadline = None;
+        if same_turn {
+            self.emit(out, AgentEvent::MessageAccepted { key });
+        } else {
+            self.emit(out, AgentEvent::MessageAccepted { key: key.clone() });
+            if self.turn(&Scope::Foreground).is_none() {
+                self.open(&Scope::Foreground, Some(key), out);
+            }
+            self.emit(
+                out,
+                AgentEvent::Notice {
+                    severity: Severity::Info,
+                    text: phrase!("The previous turn ended before Claude processed your follow-up. Claude is handling it in a new turn.", "Предыдущий ход завершился до обработки уточнения. Claude обрабатывает его в новом ходе.").into(),
+                    detail: None,
+                },
+            );
+        }
+    }
+
     pub(super) fn receive(&mut self, now: i64, f: Frame<'_>, size: usize, out: &mut Outbox) {
         if f.kind == "prompt_suggestion" {
             self.prompt_suggestion(&f, size, out);
@@ -286,12 +341,9 @@ impl ClaudeAdapter {
         let scope = self.workers.scope(self.connection, f.parent_tool_use_id, f.agent_id);
         if f.kind == "user" && f.replay {
             if scope == Scope::Foreground && f.session_id == Some(self.external.as_str()) && f.message["role"] == "user" {
-                if self.steering.as_ref().is_some_and(|s| Some(s.uuid.as_str()) == f.uuid) {
+                if self.live_input.as_ref().is_some_and(|(key, _)| Some(key.as_str()) == f.uuid) {
                     self.echoes_prompt_ids = true;
-                    if let Some(sent) = self.steering.take() {
-                        self.delivery_wait = None;
-                        self.emit(out, AgentEvent::MessageAccepted { key: sent.key });
-                    }
+                    self.acknowledge_input(&f, out);
                 } else if self.sent.as_ref().is_some_and(|s| Some(s.uuid.as_str()) == f.uuid) || self.has_late_prompt(&f) {
                     self.identify(&f, out);
                 }
@@ -301,8 +353,17 @@ impl ClaudeAdapter {
         if scope == Scope::Foreground && matches!((f.kind, f.subtype), ("stream_event" | "assistant" | "result", _) | ("system", "api_retry")) && f.session_id.is_some_and(|id| !id.is_empty() && id != self.external.as_str()) {
             return;
         }
+        if scope == Scope::Foreground && self.awaiting_input() && matches!(f.kind, "assistant" | "stream_event") && !self.answers_known_prompt(&f) {
+            return;
+        }
         if f.uuid.is_some_and(|uuid| !self.new_uuid(uuid)) {
             return;
+        }
+        if scope == Scope::Foreground {
+            self.acknowledge_input(&f, out);
+        }
+        if f.kind == "stream_event" && f.event.kind == "message_start" && f.event.message.id.or(f.api_message_id).is_some_and(|id| !id.is_empty()) {
+            self.worker_progress(&scope, f.run_id, now, out);
         }
         if self.streams.len() >= LIMIT && !self.streams.contains_key(&scope) {
             self.overflow(out);
@@ -322,7 +383,7 @@ impl ClaudeAdapter {
                 ("assistant", _) => f.message["model"].as_str(),
                 _ => None,
             };
-            if let Some(id) = model.filter(|v| !v.is_empty() && v.len() <= 256 && !v.starts_with('<')) {
+            if let Some(id) = model.filter(|v| !v.is_empty() && v.len() <= 256 && !v.starts_with('<') && !v.contains(char::is_control) && !crate::credential(v)) {
                 self.streams.entry(scope.clone()).or_default().model = Some(id.to_owned());
                 self.emit(out, AgentEvent::EffectiveModel(id.to_owned()));
             }
@@ -361,6 +422,17 @@ impl ClaudeAdapter {
                     }
                 }
                 "init" | "status" => {
+                    if f.subtype == "status" && f.session_id.is_some_and(|s| !s.is_empty() && s != self.external.as_str()) && scope == Scope::Foreground {
+                        return;
+                    }
+                    if scope == Scope::Foreground && f.subtype == "status" {
+                        if f.status == "compacting" && self.interrupt.is_none() && !self.awaiting_input() {
+                            self.begin(&scope, out);
+                            self.emit(out, AgentEvent::Compacting(true));
+                        } else if f.status.is_null() || f.status == "requesting" {
+                            self.emit(out, AgentEvent::Compacting(false));
+                        }
+                    }
                     if let Some(mode) = f.mode.filter(|_| scope == Scope::Foreground) {
                         let reported = permission(mode);
                         self.mode_unconfirmed = reported.is_none();
@@ -421,7 +493,6 @@ impl ClaudeAdapter {
                     self.recovered(&scope, f.session_id, out);
                 }
                 if let Some(stream) = self.streams.get_mut(&scope) {
-                    stream.assistant_tokens = message_tokens(&f.message["usage"]);
                     if let Some(turn) = &stream.turn {
                         for uuid in items(&f.supersedes).iter().filter_map(Value::as_str) {
                             if let Some(keys) = stream.assistant_blocks.remove(&NativeId::from(uuid)) {
@@ -430,6 +501,12 @@ impl ClaudeAdapter {
                                     out.emit(self.session, scope.clone(), AgentEvent::AssistantSuperseded { turn: turn.clone(), key });
                                 }
                             }
+                        }
+                    }
+                    if let Some(used_tokens) = message_tokens(&f.message["usage"]) {
+                        stream.assistant_tokens = Some(used_tokens);
+                        if scope == Scope::Foreground {
+                            self.emit(out, AgentEvent::Context(ContextUsage { used_tokens, window_tokens: None }));
                         }
                     }
                 }
@@ -454,7 +531,7 @@ impl ClaudeAdapter {
                 }
             }
             "result" => self.result(now, scope, &f, out),
-            "keep_alive" | "tool_progress" | "tool_use_summary" | "auth_status" => {}
+            "command_lifecycle" | "keep_alive" | "tool_progress" | "tool_use_summary" | "auth_status" => {}
             _ => self.unknown += 1,
         }
     }
@@ -472,6 +549,10 @@ impl ClaudeAdapter {
 
     fn has_late_prompt(&self, f: &Frame<'_>) -> bool {
         self.late_prompts.iter().any(|sent| f.prompt_ids().any(|id| id == sent.uuid.as_str()))
+    }
+
+    fn answers_known_prompt(&self, f: &Frame<'_>) -> bool {
+        self.has_late_prompt(f) || self.live_input.as_ref().is_some_and(|(key, _)| f.prompt_ids().any(|id| id == key.as_str())) || !self.echoes_prompt_ids && self.late_prompts.iter().any(|sent| !sent.replayed)
     }
 
     fn identify(&mut self, f: &Frame<'_>, out: &mut Outbox) {
@@ -493,7 +574,7 @@ impl ClaudeAdapter {
             return;
         }
         let Some(sent) = &self.sent else {
-            if let Some(key) = late.filter(|_| !self.parent.user && self.steering.is_none()) {
+            if let Some(key) = late.filter(|_| !self.parent.user && self.live_input.is_none()) {
                 self.begin(&Scope::Foreground, out);
                 self.confirm_turn(key, out);
             }
@@ -544,9 +625,14 @@ impl ClaudeAdapter {
     }
 
     pub(super) fn begin(&mut self, scope: &Scope, out: &mut Outbox) {
+        self.open(scope, None, out)
+    }
+
+    fn open(&mut self, scope: &Scope, message: Option<NativeId>, out: &mut Outbox) {
         if self.turn(scope).is_some() {
             if *scope == Scope::Foreground && std::mem::take(&mut self.parent.paused) {
                 self.parent.resumed = true;
+                self.result_deadline = None;
             }
             return;
         }
@@ -555,11 +641,15 @@ impl ClaudeAdapter {
         let origin = match scope {
             Scope::Worker(id) => TurnOrigin::Worker { id: id.clone() },
             Scope::Foreground => {
+                self.discard_context();
                 self.compacting = false;
                 if let Some(pending) = self.pending.take() {
                     self.reject(out, Some(pending.key), RejectReason::Busy, None);
                 }
-                if let Some(sent) = &self.sent {
+                if let Some(message) = message {
+                    self.parent.user = true;
+                    TurnOrigin::User { message }
+                } else if let Some(sent) = &self.sent {
                     self.parent.after_write = sent.written;
                     self.parent.notification = self.notification.take();
                     TurnOrigin::Unknown
@@ -572,7 +662,7 @@ impl ClaudeAdapter {
         };
         if *scope == Scope::Foreground {
             self.delivery_wait = None;
-            self.suggestion_turn = None;
+            self.suggestion_turn = (self.prompt_suggestions && matches!(origin, TurnOrigin::User { .. })).then(|| turn.clone());
         }
         self.streams.entry(scope.clone()).or_default().turn = Some(turn.clone());
         out.emit(self.session, scope.clone(), AgentEvent::TurnStarted { turn, origin });
@@ -584,18 +674,21 @@ impl ClaudeAdapter {
         stream.assistant_blocks.clear();
         stream.tracked_blocks = 0;
         if *scope == Scope::Foreground {
-            if self.steering.is_some() && (outcome == TurnOutcome::Interrupted || self.interrupt.is_some()) {
-                self.unconfirmed(out);
-            } else if self.sent.is_some() || self.steering.is_some() {
+            if self.sent.is_some() {
                 self.delivery_wait = Some(DeliveryWait::NextTurn(Instant::now() + DELIVERY_WAIT));
+            }
+            if self.live_input.as_ref().is_some_and(|(_, target)| *target == turn) {
+                self.input_deadline = Some(Instant::now() + Duration::from_secs(if outcome == TurnOutcome::Interrupted || self.interrupt.is_some() { 3 } else { 30 }));
             }
             self.user_turn_ended |= self.parent.user;
             self.parent = Parent::default();
+            self.workers.end_parent();
         }
         self.close_segment(scope, out);
         if scope == &Scope::Foreground {
             self.interrupt = None;
-            self.requests.retain(|_, r| !matches!(r, Control::Interrupt(_)));
+            self.result_deadline = None;
+            self.requests.retain(|_, r| !matches!(r, Control::Interrupt(_) | Control::Probe));
         } else {
             self.streams.remove(scope);
         }
@@ -625,7 +718,7 @@ impl ClaudeAdapter {
 
     pub(super) fn finish_wait(&mut self, out: &mut Outbox) {
         if self.parent.paused && self.parent.pending.is_empty() && !self.workers.running_agents() {
-            self.end(&Scope::Foreground, if self.interrupt.is_some() { TurnOutcome::Interrupted } else { TurnOutcome::Completed }, out);
+            self.end(&Scope::Foreground, TurnOutcome::Completed, out);
         }
     }
 
@@ -655,6 +748,10 @@ impl ClaudeAdapter {
             return;
         }
         if e.kind == "message_start" {
+            if let Some(used_tokens) = message_tokens(&e.message.usage).filter(|n| *n > 0) {
+                stream.assistant_tokens = Some(used_tokens);
+                out.emit(self.session, scope.clone(), AgentEvent::Context(ContextUsage { used_tokens, window_tokens: None }));
+            }
             stream.current = Some(id.clone())
         }
         if stream.messages.len() >= LIMIT && !stream.messages.contains_key(&id) {
@@ -773,13 +870,16 @@ impl ClaudeAdapter {
     }
 
     fn awaiting_input(&self) -> bool {
-        self.user_turn_ended && self.turn(&Scope::Foreground).is_none() && self.sent.is_none() && self.steering.is_none() && self.notification.is_none() && !self.compacting
+        self.user_turn_ended && self.turn(&Scope::Foreground).is_none() && self.sent.is_none() && self.notification.is_none() && !self.compacting
     }
 
     fn result(&mut self, now: i64, scope: Scope, f: &Frame<'_>, out: &mut Outbox) {
         let origin = f.origin.as_ref().unwrap_or(&Value::Null);
         if scope == Scope::Foreground {
             if self.awaiting_input() && !self.has_late_prompt(f) {
+                return;
+            }
+            if self.parent.user && origin["kind"] == "task-notification" && origin["runId"].as_str().is_some_and(|run| self.workers.prior_run(run)) {
                 return;
             }
             if let Some(index) = f.result_index {
@@ -805,7 +905,7 @@ impl ClaudeAdapter {
                 let model = stream.model.as_deref().or_else(|| self.applied.model.as_deref().filter(|s| *s != "default"));
                 let window_tokens = context_window(&f.models, model);
                 out.emit(self.session, scope.clone(), AgentEvent::Context(ContextUsage { used_tokens, window_tokens }));
-            } else if scope == Scope::Foreground && f.subtype == "success" {
+            } else if scope == Scope::Foreground && stream.compacted && f.subtype == "success" {
                 self.emit(out, AgentEvent::ContextUnavailable);
             }
         }
@@ -876,6 +976,7 @@ impl ClaudeAdapter {
             }
             if !self.parent.pending.is_empty() || self.workers.running_agents() {
                 self.close_segment(&scope, out);
+                self.result_deadline = Some(Instant::now() + Duration::from_secs(3));
                 self.parent.paused = true;
                 self.parent.resumed = false;
                 return;

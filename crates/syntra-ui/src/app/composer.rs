@@ -6,6 +6,14 @@ mod attachments;
 pub(super) use attachments::{Preview, Strip};
 pub(super) use footer::{FooterMode, provider};
 pub(super) use prompt::PromptSuggestion;
+fn dot_rise(elapsed: Duration, index: usize) -> f32 {
+    let ms = (elapsed.as_micros() % 960_000) as f32 * 0.001 - index as f32 * 120.;
+    if !(0.0..360.).contains(&ms) {
+        return 0.;
+    }
+    1.5 * (1. - (ms * std::f32::consts::TAU / 360.).cos())
+}
+
 impl App {
     pub(super) fn body<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, focused: bool, ime: &mut Option<Rect>) {
         let folder = self.folder_status(id);
@@ -41,7 +49,12 @@ impl App {
         let clearing = c.clearing.is_some();
         let wakeup = c.status.connection.zip(c.status.wakeup_ms);
         let api = self.api_key_billing(&c.meta.quota_scope(), Some(c));
-        let status = if clearing {
+        let recovery = c.status.stop_unconfirmed.then(|| c.live()).flatten();
+        let status = if recovery.is_some() {
+            ui.say("Stop unconfirmed", "Остановка не подтверждена").to_owned()
+        } else if c.status.compacting && c.status.turn.is_none() {
+            ui.say("Compacting context…", "Сжимаю контекст…").to_owned()
+        } else if clearing {
             l.t(if c.pending.is_some() { L::ClearQueued } else { L::ClearWaiting }).to_owned()
         } else if c.clear_failed {
             l.t(L::ClearRetry).to_owned()
@@ -53,8 +66,18 @@ impl App {
         } else {
             self.codex_status(c, l)
         };
-        let pet = self.settings.footer.pet && !clearing && !c.clear_failed && c.meta.provider == ProviderKind::Codex && c.scope == Scope::Foreground && matches!(self.settings.codex_ui.pet.as_str(), "cat" | "dog" | "owl");
-        let status_height = if status.is_empty() && !pet { 0. } else { ui.line_height(Style::Caption).max(24. * k) };
+        let pet = recovery.is_none() && self.settings.footer.pet && !clearing && !c.clear_failed && c.meta.provider == ProviderKind::Codex && c.scope == Scope::Foreground && matches!(self.settings.codex_ui.pet.as_str(), "cat" | "dog" | "owl");
+        let retry = ui.say("Retry", "Повторить");
+        let end = ui.say("Stop session…", "Остановить сеанс…");
+        let recovery_row = (ui.line_height(Style::Control) + 8. * k).max(28. * k);
+        let stacked = recovery.is_some() && ui.measure(retry, Style::Control) + ui.measure(end, Style::Control) + 28. * k > w;
+        let status_height = if recovery.is_some() {
+            recovery_row * if stacked { 3. } else { 2. }
+        } else if status.is_empty() && !pet {
+            0.
+        } else {
+            ui.line_height(Style::Caption).max(24. * k)
+        };
         let startup = self.before_send(c);
         let account = self.account_line(c);
         let startup_height = if startup.is_some() || account.is_some() { (ui.line_height(Style::Caption) + 4. * k).max(22. * k) } else { 0. };
@@ -72,7 +95,7 @@ impl App {
             let start = workers::inspector(ui, &mut self.surface, c, column, input, &self.zone);
             toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref().filter(|_| self.tabbed));
             let document = Rect::new(r.x, start, r.w, (input.y - start).max(0.));
-            self.transcript_area(ui, id, document, input.y);
+            self.transcript_area(ui, id, document, input.y, focused, ime);
             return;
         }
         let suggesting = self.suggestions.as_ref().is_some_and(|s| s.session == id);
@@ -85,36 +108,40 @@ impl App {
         let steer = live.is_some() && c.can_steer() && filled;
         let padding = if spacious { 60. } else { 22. } * k;
         let attachments = c.meta.provider.supports_file_references();
-        let mut edit_width = (reading.w
-            - if spacious {
-                28.
-            } else if !attachments {
-                58.
-            } else if steer {
-                126.
-            } else {
-                86.
-            } * k)
-            .max(1.);
+        let show_queue = live.is_some() && filled && w >= if steer { 212. } else { 162. } * k;
+        let side = 14. * k;
+        let edit_width = (w - side * 2.).max(1.);
+        let first = if attachments { 28. * k } else { 0. };
+        let last = (30. + if steer { 36. } else { 0. } + if show_queue { 36. } else { 0. }) * k;
+        let inline = (edit_width - first - last).max(1.);
         let minimum = if spacious { 80. * k } else { (line + padding).max(46. * k) };
         let max_height = (r.h * 0.40).min(248. * k).min(r.h - footer - chip - 68. * k).max(minimum);
         let limit = max_height - padding;
         let (content, mut measured) = if expansion >= 1. { (line, None) } else { c.editor.measure(ui, edit_width, limit, &mut self.surface.composer_layout) };
-        let toggle = expanded || expansion > 0. || (content >= limit && (!c.editor.draft.text.is_empty() || !c.editor.preedit.text.is_empty()) && measured.as_ref().is_none_or(|layout| layout.height() > limit));
-        let collapsed = (content + padding).max(minimum) + chip;
-        let full = (r.h - footer - 14. * k - c.outbox.composer_clearance(k)).max(80. * k + chip);
+        let composing = !c.editor.preedit.text.is_empty();
+        let occupied = measured.as_ref().and_then(|layout| layout.lines().last()).map_or(composing, |last| last.width > inline);
+        let multiline = content > line;
+        let extra = if spacious {
+            0.
+        } else if occupied {
+            32. * k
+        } else if multiline {
+            (28. * k - line).max(0.)
+        } else {
+            0.
+        };
+        let toggle = expanded || expansion > 0. || measured.is_none() && content >= limit && (!c.editor.draft.text.is_empty() || composing) || content + extra > limit || measured.as_ref().is_some_and(|layout| layout.height() > limit);
+        let minimum = if toggle { minimum.max(76. * k).max(54. * k + line) } else { minimum };
+        let separate = toggle || spacious || occupied;
+        let padding = if toggle { 54. * k } else { padding + extra };
+        let collapsed = (content + padding).min(max_height).max(minimum) + chip;
+        let full = (r.h - footer - 14. * k - c.outbox.composer_clearance(k) - c.questions.clearance(k)).max((80. * k).max(minimum) + chip);
         let height = blend(collapsed, full);
-        let mut left = if spacious || !attachments { 14. } else { 42. } * k;
-        if toggle && (spacious || !attachments || collapsed - chip < 72. * k) {
-            left += 28. * k;
-            edit_width = (edit_width - 28. * k).max(1.);
+        if toggle {
             measured = None;
         }
-        if expansion > 0. {
-            left = blend(left, 42. * k);
-            edit_width = blend(edit_width, (wide.w - 56. * k).max(1.));
-            measured = None;
-        }
+        let single = !separate && !multiline;
+        let tail = if !separate && multiline { first } else { 0. };
         let greeting = if shared.is_some() && !suggesting {
             (r.h - collapsed - footer).clamp(0., 66. * k)
         } else if spacious && r.h - collapsed - footer > 68. * k {
@@ -172,18 +199,23 @@ impl App {
                 ui.gfx.dl.circle(attach, p.track)
             }
             let color = if folder.is_some() { p.decoration } else { p.text };
-            for (dx, dy) in [(8., 14.2), (14.2, 8.)] {
-                ui.gfx.dl.round_rect(Rect::new(attach.x + dx * k, attach.y + dy * k, (30. - 2. * dx) * k, (30. - 2. * dy) * k), color, k)
-            }
+            crate::ui::symbols::Symbol::Plus.draw(&mut ui.gfx.dl, attach, 16. * k, color);
             self.surface.put(attach, if folder.is_some() { Action::Disabled } else { Action::Attach(id) }, Role::Button, l.t(L::Attach));
         }
-        if toggle {
-            let b = Rect::new(x + if left > 42. * k { 40. } else { 8. } * k, top + chip + 7. * k, 26. * k, 26. * k);
-            expansion_button(ui, &mut self.surface, id, b, expanded);
-        }
-        let inset = if spacious { 12. * k } else { (collapsed - chip - content) * 0.5 };
-        let edit = Rect::new(x + left, top + blend(inset, 12. * k) + chip, edit_width, height - blend(padding, 60. * k) - chip);
-        let hint = if let Some(text) = suggestion {
+        let corner = Rect::new(input.right() - 34. * k, top + chip + 7. * k, 27. * k, 27. * k);
+        c.editor.corner = toggle.then_some(corner.inset(-5. * k, -2. * k));
+        let inset = if separate {
+            12. * k
+        } else if multiline {
+            11. * k
+        } else {
+            (collapsed - chip - content) * 0.5
+        };
+        let edit = Rect::new(x + side + if single { first } else { 0. }, top + inset + chip, if single { inline } else { edit_width }, height - padding - chip);
+        let lifting = ui.animate && c.streams.get(&Scope::Foreground).is_some_and(|s| s.view.flights.iter().any(|f| f.progress(ui.now, true) < 0.6));
+        let hint = if lifting {
+            ""
+        } else if let Some(text) = suggestion {
             prompt::draw(ui, edit, text);
             ""
         } else if let Some(status) = folder {
@@ -195,17 +227,41 @@ impl App {
         } else {
             l.t(L::Prompt)
         };
-        if let Some(caret) = c.editor.draw_measured(ui, edit, focus, hint, measured.as_ref()) {
+        if let Some(caret) = c.editor.draw_measured(ui, edit, focus, hint, measured.as_ref(), tail) {
             *ime = Some(caret)
         }
+        self.surface.composer_paints.push((id, c.editor.draft.revision, c.editor.glyphs.clone()));
         if let Some(layout) = measured.filter(|layout| layout.heap_bytes() <= 32 * 1024) {
             self.surface.composer_layout = Some(layout);
+        }
+        if toggle {
+            expansion_button(ui, &mut self.surface, id, corner, expanded);
         }
         let send = Rect::new(input.right() - 38. * k, bottom, 30. * k, 30. * k);
         let interrupting = c.interrupt.is_some() || c.status.turn.as_ref().is_some_and(|t| t.interrupting);
         let delivery = c.delivery_wait();
         let waiting = delivery.is_some();
         let generating = live.is_some() || waiting;
+        if show_queue {
+            let b = Rect::new(send.x - if steer { 72. } else { 36. } * k, bottom, 30. * k, 30. * k);
+            if ui.hovered(b) {
+                ui.gfx.dl.circle(b, p.track);
+            }
+            for i in [9., 14., 19.] {
+                ui.gfx.dl.round_rect(Rect::new(b.x + 7. * k, b.y + i * k, if i == 19. { 9. } else { 16. } * k, 1.7 * k), p.text, k);
+            }
+            if let Some(node) = self.surface.put(b, Action::Submit(id, None), Role::Button, l.t(L::QueueAdd)) {
+                node.show_help = true;
+                node.help = Some(
+                    if c.status.ready.as_ref().is_some_and(|r| r.capabilities.steer) {
+                        ui.say("Queue after the current turn", "В очередь после текущего хода")
+                    } else {
+                        ui.say("This provider cannot accept live input. Queue for the next turn.", "Провайдер не принимает ввод во время работы. Добавить в очередь на следующий ход.")
+                    }
+                    .into(),
+                );
+            }
+        }
         let (a, hint) = if let Some((conn, turn)) = live {
             if steer && !interrupting {
                 let b = Rect::new(send.x - 36. * k, bottom, 30. * k, 30. * k);
@@ -217,16 +273,18 @@ impl App {
                 ui.gfx.dl.polyline(&[(11., 9.), (21., 9.), (21., 19.)].map(pt), 1.7 * k, p.text);
                 if let Some(node) = self.surface.put(b, Action::Submit(id, Some((conn, turn.clone()))), Role::Button, l.t(L::Steer)) {
                     node.show_help = true;
-                    let help = if c.meta.provider == ProviderKind::Claude {
-                        ui.say("Claude may read this after a tool call or in the next turn", "Claude может прочитать уточнение после вызова инструмента или в следующем ходе")
-                    } else {
-                        ui.say("Steer the active turn without stopping it", "Уточнить текущий ход без остановки")
-                    };
-                    node.help = Some(help.into());
+                    node.help = Some(
+                        if c.meta.provider == ProviderKind::Claude {
+                            ui.say("Send now. If the turn ends first, Claude starts a new turn.", "Отправить сразу. Если ход успеет завершиться, Claude начнёт новый.")
+                        } else {
+                            ui.say("Steer the active turn without stopping it", "Уточнить текущий ход без остановки")
+                        }
+                        .into(),
+                    );
                 }
             }
-            if c.status.force_stop_available {
-                (Action::Open(Panel::ForceStop(id, conn, turn)), L::Stop)
+            if recovery.is_some() {
+                (Action::Stop(id, conn, turn), L::Stop)
             } else if interrupting {
                 (Action::Disabled, L::Stop)
             } else if c.status.ready.as_ref().is_some_and(|r| r.capabilities.interrupt) {
@@ -252,10 +310,19 @@ impl App {
             } else {
                 L::Send
             };
-            (if folder.is_none() && filled && self.settings.enabled(c.meta.provider) { Action::Submit(id, None) } else { Action::Disabled }, hint)
+            (
+                if c.detached_copy() {
+                    Action::Open(Panel::Select(id, Selector::Project))
+                } else if folder.is_none() && filled && self.settings.enabled(c.meta.provider) {
+                    Action::Submit(id, None)
+                } else {
+                    Action::Disabled
+                },
+                hint,
+            )
         };
         let enabled = a != Action::Disabled;
-        let busy = if generating { interrupting && !enabled } else { sending || c.attaching > 0 };
+        let busy = if generating { interrupting && recovery.is_none() } else { sending || c.attaching > 0 };
         let failed = matches!(c.status.link, Link::Lost { .. }) && !generating;
         let (fill, ink) = if !enabled {
             (p.track, p.secondary)
@@ -270,21 +337,37 @@ impl App {
         if enabled && ui.hovered(send) {
             ui.gfx.dl.ring(send, p.glow.alpha(100), 1.6 * k)
         }
+        if !busy || !ui.animate || self.navigation.hidden {
+            c.wait_since = None;
+        }
         if busy {
-            for dx in [7., 13., 19.] {
-                ui.gfx.dl.circle(Rect::new(send.x + dx * k, send.y + 13. * k, 4. * k, 4. * k), ink)
+            let time = if ui.animate && !self.navigation.hidden {
+                let elapsed = ui.now.saturating_duration_since(*c.wait_since.get_or_insert(ui.now));
+                let cycle = elapsed.as_micros() % 960_000;
+                if cycle < 600_000 {
+                    ui.animate();
+                } else {
+                    ui.wake_in(Duration::from_micros((960_000 - cycle) as u64));
+                }
+                elapsed
+            } else {
+                Duration::ZERO
+            };
+            for i in 0..3 {
+                let x = send.x + send.w * 0.5 + (i as f32 - 1.) * 6. * k;
+                let y = send.y + send.h * 0.5 - dot_rise(time, i) * k;
+                ui.gfx.dl.circle(Rect::new(x - 1.5 * k, y - 1.5 * k, 3. * k, 3. * k), ink)
             }
         } else if generating {
             ui.gfx.dl.round_rect(send.inset(9.5 * k, 9.5 * k), ink, 1.5 * k)
         } else {
-            ui.gfx.dl.round_rect(Rect::new(send.x + 14. * k, send.y + 8.5 * k, 2. * k, 14. * k), ink, k);
-            ui.gfx.dl.polyline(&[(8.5, 15.), (15., 8.5), (21.5, 15.)].map(|(x, y)| (send.x + x * k, send.y + y * k)), 2. * k, ink)
+            let point = |(x, y): (f32, f32)| (send.x + send.w * 0.5 + x * k, send.y + send.h * 0.5 + y * k);
+            ui.gfx.dl.polyline(&[(0., -6.5), (0., 6.5)].map(point), 2. * k, ink);
+            ui.gfx.dl.polyline(&[(-6.5, 0.), (0., -6.5), (6.5, 0.)].map(point), 2. * k, ink)
         }
         if let Some(node) = self.surface.put(send, a, Role::Button, l.t(hint)) {
-            if c.status.force_stop_available {
-                node.show_help = true;
-                node.name = ui.say("Stop chat process", "Остановить процесс чата").into();
-                node.help = Some(node.name.clone());
+            if recovery.is_some() {
+                node.help = Some(retry.into());
             } else if waiting {
                 node.show_help = true;
                 node.help = Some(ui.say("Stop waiting for delivery confirmation · The message may still be processed", "Перестать ждать подтверждения доставки · Сообщение ещё может быть обработано").into());
@@ -292,7 +375,7 @@ impl App {
                 node.help = Some(ui.say("Stopping…", "Остановка…").into());
             } else if generating && enabled {
                 node.show_help = true;
-                node.help = Some(ui.say("Stop the current conversation turn · Esc in the composer", "Остановить текущий ход чата · Esc в поле ввода").into());
+                node.help = Some(ui.say("Stop the current conversation turn", "Остановить текущий ход чата").into());
             }
         }
         toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref().filter(|_| self.tabbed));
@@ -310,7 +393,16 @@ impl App {
         if let Some(startup) = startup {
             availability::draw(ui, &mut self.surface, startup, startup_row);
         }
-        if status_height > 0. {
+        if let Some((connection, turn)) = recovery {
+            let at = Rect::new(x, input.bottom() + footer - status_height, w, recovery_row);
+            ui.label(at, &status, Style::Control, p.amber);
+            self.surface.put(at, Action::Disabled, Role::Status, &status);
+            let retry_width = if stacked { w } else { ui.measure(retry, Style::Control) + 14. * k };
+            let first = Rect::new(x, at.bottom(), retry_width, recovery_row);
+            let second = if stacked { Rect { y: first.bottom(), ..first } } else { Rect::new(first.right(), first.y, w - retry_width, recovery_row) };
+            self.surface.button(ui, first, Action::Stop(id, connection, turn.clone()), retry, retry);
+            self.surface.button(ui, second, Action::Open(Panel::EndUnconfirmed(id, connection, turn)), end, end);
+        } else if status_height > 0. {
             let mut row = Rect::new(x, input.bottom() + footer - status_height, w, status_height);
             if pet {
                 let icon = Rect::new(row.x, row.y, (28. * k).min(row.w), row.h);
@@ -355,8 +447,14 @@ impl App {
                 self.surface.put(row, Action::Open(Panel::CodexExtra(id, L::CodexStatusline)), Role::Status, &status);
             }
         }
+        if let Some(s) = c.streams.get_mut(&Scope::Foreground) {
+            s.view.flights.retain(|f| !ui.gfx.atlas_reset && f.progress(ui.now, ui.animate) < 1.);
+            s.view.airborne.clear();
+        }
+        let room = Rect::new(x, r.y, w, top - r.y);
+        let edge = questions::draw(ui, &mut self.surface, c, room, self.focused.as_ref().filter(|_| focused && self.popup.is_none()), ime);
         let queue = queue::Context { enabled: self.settings.enabled(c.meta.provider), steer: queue_steer, focus: self.focused.as_ref().filter(|_| focused && self.popup.is_none()), capture: self.capture.as_ref(), ime };
-        let mut y = queue::draw(ui, &mut self.surface, c, queue, Rect::new(x, r.y, w, top - r.y));
+        let mut y = queue::draw(ui, &mut self.surface, c, queue, Rect::new(x, r.y, w, edge - r.y));
         if new || expansion >= 1. || y - r.y < 18. * k {
             if !new {
                 if let Some(stream) = c.current_mut() {
@@ -388,6 +486,7 @@ impl App {
                 }
                 Some(ProviderSetup::SignedOut { command, .. }) => format!("{} · {command}.", l.t(L::Login)),
                 Some(ProviderSetup::Foreign { .. }) => l.t(L::Foreign).to_owned(),
+                Some(ProviderSetup::Desktop { reason } | ProviderSetup::Incompatible { reason }) => l.pick(reason).into_owned(),
                 Some(ProviderSetup::Missing { .. }) => l.t(L::Install).to_owned(),
                 _ => l
                     .t(match lost {
@@ -460,10 +559,10 @@ impl App {
             self.surface.button(ui, button, Action::Open(Panel::Context(id)), label, text);
         }
         let y = self.limit_card(ui, id, Rect::new(x, r.y, w, (y - r.y).max(0.)));
-        self.transcript_area(ui, id, r, y)
+        self.transcript_area(ui, id, r, y, focused, ime)
     }
 
-    fn transcript_area<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, mut y: f32) {
+    fn transcript_area<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, mut y: f32, focused: bool, ime: &mut Option<Rect>) {
         let Some(c) = self.chats.get_mut(&id) else { return };
         let p = ui.palette;
         let k = ui.scale;
@@ -545,12 +644,31 @@ impl App {
                     s.draw.extend_from_slice(instances)
                 }
             }
+            if focused && self.focus == Region::Document && self.popup.is_none() {
+                if let Some((_, Some(mut caret))) = s.view.question_editor() {
+                    caret.x += shift;
+                    *ime = Some(caret);
+                }
+            }
             s.view.paint_progress(ui, doc, &s.document, &c.status);
             if shift != 0. {
                 ui.gfx.dl.shift(first, shift, 0.);
             }
             if doc != viewport {
                 ui.gfx.dl.confine(first, viewport);
+            }
+            if s.view.following() && doc == viewport {
+                for f in &s.view.flights {
+                    if let Some((range, target)) = &f.target {
+                        f.show(ui, first + range.start..first + range.end, *target);
+                        ui.gfx.dl.confine(first + range.start, r);
+                    }
+                }
+            }
+            if !s.view.airborne.is_empty() {
+                let first = ui.gfx.dl.instances.len();
+                ui.gfx.dl.instances.append(&mut s.view.airborne);
+                ui.gfx.dl.confine(first, r);
             }
             for mut thumb in s.view.scroll_thumbs() {
                 thumb.x += shift;
@@ -577,7 +695,11 @@ impl App {
                 self.surface.tree.nodes.push(node);
             }
         }
-        let pending = c.status.approvals.iter().find(|a| !a.answered && !c.answered.contains(&a.request.id) && (!doc::INLINE_APPROVALS || c.scope != Scope::Foreground || !s.visible.contains(&a.block.0) || s.document.block(a.block).is_none()));
+        let pending = c
+            .status
+            .approvals
+            .iter()
+            .find(|a| (a.worker.is_some() || !a.request.pinned_question()) && !a.answered && !c.answered.contains(&a.request.id) && (!doc::INLINE_APPROVALS || c.scope != Scope::Foreground || !s.visible.contains(&a.block.0) || s.document.block(a.block).is_none()));
         if let Some(a) = pending {
             let row = Rect::new(x, y - 30. * k, w, 28. * k);
             ui.gfx.dl.round_rect(row, p.input, 6. * k);
@@ -591,18 +713,18 @@ impl App {
                 ApprovalSubject::Command { command, kind: CommandRequest::Run, extra, cwd: None } if extra.is_empty() && !command.contains(['\n', '\r']) => Some(crate::transcript::visible_controls(l.pick(command).into_owned())),
                 _ => None,
             };
-            let option_width = choices.iter().map(|o| ui.measure(&l.option(o), Style::Control) + 24. * k).sum::<f32>();
+            let option_width = choices.iter().map(|o| ui.measure(&l.approval_button(o), Style::Control) + 24. * k).sum::<f32>();
             if let Some(command) = summary.filter(|command| {
                 a.worker.is_none()
                     && a.request.reason.is_none()
                     && !choices.is_empty()
-                    && choices.iter().all(|o| o.detail.is_none() && matches!(o.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAndStop | ApprovalChoice::AllowSession))
+                    && choices.iter().all(|o| o.detail.is_none() && matches!(o.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAndStop))
                     && ui.measure(command, Style::Code) + option_width + 16. * k < rest.w
             }) {
                 ui.label(Rect::new(rest.x, rest.y, rest.w - option_width, rest.h), &command, Style::Code, p.text);
                 let mut left = rest.right() - option_width;
                 for o in choices {
-                    let label = l.option(o);
+                    let label = l.approval_button(o);
                     let width = ui.measure(&label, Style::Control) + 24. * k;
                     self.surface.button(ui, Rect::new(left, row.y, width, row.h), Action::Answer(id, a.request.id, o.id.clone()), &format!("{label} · {command}"), &label);
                     left += width
@@ -672,9 +794,8 @@ fn expansion_button<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, i
         node.expanded = Some(expanded);
     }
     let hover = ui.hovered(area);
-    if expanded || hover {
-        ui.gfx.dl.round_rect(area, if expanded { p.pressed } else { p.track }, 6. * k);
-    }
+    ui.gfx.dl.round_rect(area, if hover { p.track } else { p.pressed }, 6. * k);
+    ui.gfx.dl.outline(area, if hover { p.focus } else { p.outline }, 6. * k, k);
     let ink = if expanded || hover { p.text } else { p.secondary };
     let center = (area.x + area.w * 0.5, area.y + area.h * 0.5);
     for sign in [-1., 1.] {

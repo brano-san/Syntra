@@ -133,6 +133,12 @@ fn prose_links_keep_balanced_parentheses_and_code_paths() {
     let links: Vec<_> = md.parts[0].rich.runs.iter().filter_map(|r| r.style.link.as_deref()).collect();
     assert_eq!(links, [r"https://example.org/a_(b)", r"C:\work\Мой файл.rs:2:5", "src/новый файл.rs"]);
     assert!(!is_link("javascript:demo.txt", false));
+    assert_eq!(drive_uri("D:/docs/100%/a%20b%2520.md"), "file:///D:/docs/100%25/a%20b%2520.md");
+    assert!(!is_link("file://remote.invalid/path/file.txt", false));
+    for url in ["file://wsl.localhost/Ubuntu/tmp/a%20b", "file://wsl$/Ubuntu/tmp/file", "file://localhost/C:/notes.txt"] {
+        let doc = Markdown::parse(url);
+        assert!(doc.parts[0].rich.runs.iter().any(|r| r.style.link.as_deref() == Some(url)));
+    }
 }
 
 #[test]

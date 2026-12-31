@@ -106,3 +106,19 @@ fn startup_failures_use_the_system_language_until_the_profile_loads() {
         assert!(shell.app.accessibility().unwrap().nodes.iter().any(|node| node.name == expected));
     }
 }
+
+#[test]
+fn shutdown_releases_the_single_instance_claim_and_never_detaches_again() -> std::io::Result<()> {
+    use crate::owner::Owner;
+    let key = std::env::temp_dir().join(format!("shell-owner-{}", syntra_core::ids::NativeId::unique().as_str()));
+    let mut shell = Shell::new(false).with_owner(Owner::open(&key)?);
+    let mut cx = Counter::default();
+    assert!(Owner::open(&key)?.is_none());
+    shell.event(Event::SessionEnding, &mut cx);
+    assert!(shell.hidden && !shell.detached);
+    assert!(Owner::open(&key)?.is_some());
+    shell.event(Event::CloseRequested, &mut cx);
+    shell.event(Event::Wake, &mut cx);
+    assert!(shell.hidden && !shell.detached);
+    Ok(())
+}

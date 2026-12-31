@@ -236,6 +236,12 @@ pub(super) fn approval_text(subject: &ApprovalSubject) -> String {
     }
 }
 
+pub(super) fn option_offset(request: &syntra_core::event::ApprovalRequest, index: usize, ru: bool) -> usize {
+    let subject = pick(&approval_text(&request.subject), ru).len();
+    let reason = request.reason.as_ref().map_or(0, |reason| 1 + pick(reason, ru).len());
+    subject + reason + 1 + request.options.iter().take(index).map(|opt| 1 + crate::strings::Lang(ru).option(opt).len()).sum::<usize>()
+}
+
 pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, out: &mut String, ru: bool, root: &str, activity: Option<&ActivityView>) {
     let range = (from.min(to), from.max(to));
     for block in blocks.iter().filter(|b| b.id >= range.0.block && b.id <= range.1.block) {
@@ -243,10 +249,11 @@ pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, ou
         let text_range = selection(Leaf::Text);
         let plain = |out: &mut String, s: &str| write(out, cut(s, 0, &text_range), "\n");
         match &block.body {
+            Body::User { answers: Some(reply), .. } | Body::Approval { answers: Some(reply), .. } => plain(out, &reply.copy_text()),
             Body::User { text, .. } => plain(out, text),
             Body::Assistant { text, complete, .. } if activity.is_some_and(|view| view.codex) => markdown_text(&Markdown::codex_localized(text, !complete, ru), text, text_range, out),
             Body::Assistant { text, .. } => markdown_text(&Markdown::parse(text), text, text_range, out),
-            Body::Notice { text, detail, .. } => {
+            Body::Notice { text, detail, .. } | Body::Cybersecurity { text, detail, .. } => {
                 let text = pick(text, ru);
                 plain(out, &text);
                 if let Some(detail) = detail {

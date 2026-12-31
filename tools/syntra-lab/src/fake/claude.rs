@@ -348,15 +348,26 @@ impl Claude {
             "user_temporary",
         )
     }
+    fn command_rule(command: &Value) -> Value {
+        json!([{"type":"addRules","rules":[{"toolName":"PowerShell","ruleContent":command}],"behavior":"allow","destination":"localSettings"}])
+    }
+    fn ask_command(&mut self) -> io::Result<()> {
+        let command = format!("$files = Get-ChildItem -LiteralPath 'C:\\Examples\\Shared documents\\Проект Орчард\\Source files'\n{}$files | Select-Object Name, Length", "$files = $files | Sort-Object Name\n".repeat(12));
+        let input = json!({"command":command,"cwd":"C:\\Examples\\Shared documents\\Проект Орчард\\Development branch"});
+        self.ask_tool("PowerShell", input, Self::command_rule(&json!(command)), "Inspect project files")
+    }
     fn ask(&mut self, question: bool) -> io::Result<()> {
         let (name, input, suggestions) = if question {
             ("AskUserQuestion", json!({"questions":[{"header":"Language","question":QUESTION,"multiSelect":false,"options":options()}]}), json!([]))
         } else {
             ("Edit", self.edit_input(), json!([{"type":"setMode","mode":"acceptEdits","destination":"session"}]))
         };
+        self.ask_tool(name, input, suggestions, if question { QUESTION } else { "sample.txt" })
+    }
+    fn ask_tool(&mut self, name: &'static str, input: Value, suggestions: Value, description: &str) -> io::Result<()> {
         let (tool, message) = self.tool(name, &input)?;
         let request = id();
-        send(json!({"type":"control_request","request_id":request,"request":{"subtype":"can_use_tool","tool_name":name,"display_name":name,"input":input,"description":if question{QUESTION}else{"sample.txt"},"permission_suggestions":suggestions,"tool_use_id":tool}}))?;
+        send(json!({"type":"control_request","request_id":request,"request":{"subtype":"can_use_tool","tool_name":name,"display_name":name,"input":input,"description":description,"permission_suggestions":suggestions,"tool_use_id":tool}}))?;
         self.ask = Some(Ask { request, tool, name, input, message });
         Ok(())
     }
@@ -367,6 +378,21 @@ impl Claude {
         let Some(ask) = self.ask.take() else { return Ok(()) };
         self.stop(&ask.message, Some("tool_use"))?;
         let answer = &v["response"];
+        if ask.name == "PowerShell" {
+            let verdict = if answer == &json!({"behavior":"allow","updatedInput":ask.input}) {
+                "accepted once"
+            } else if answer == &json!({"behavior":"allow","updatedInput":ask.input,"updatedPermissions":Self::command_rule(&ask.input["command"])}) {
+                "accepted localSettings"
+            } else if answer == &json!({"behavior":"deny","message":"The user declined."}) {
+                "rejected once"
+            } else if answer == &json!({"behavior":"deny","message":"The user declined.","interrupt":true}) {
+                "rejected with interrupt"
+            } else {
+                "unexpected permission response"
+            };
+            self.result(&ask.tool, json!(verdict), json!({}), "user_temporary")?;
+            return self.answer(verdict);
+        }
         if answer["behavior"] != "allow" {
             self.denials.push(json!({"tool_name":ask.name,"tool_use_id":ask.tool,"tool_input":ask.input}));
             let reason = answer["message"].as_str().unwrap_or("The user declined.");
@@ -397,7 +423,7 @@ impl Claude {
     fn snapshot(&self) -> io::Result<()> {
         self.system(json!({"subtype":"background_tasks_changed","tasks":self.workers.iter().map(|w|&w.entry).collect::<Vec<_>>()}))
     }
-    fn spawn(&mut self, agent: bool, parent: Option<String>) -> io::Result<String> {
+    fn spawn(&mut self, agent: bool, parent: Option<String>, duration: Duration) -> io::Result<String> {
         let task = format!("{}{}", if agent { "a" } else { "b" }, id());
         let run = id();
         let kind = if agent { "local_agent" } else { "local_bash" };
@@ -434,7 +460,7 @@ impl Claude {
             started["prompt"] = json!(desc);
             started["spawn_depth"] = json!(if parent.is_some() { 2 } else { 1 });
         }
-        let due = Instant::now() + if parent.is_some() { Duration::from_secs(2) } else { WORK_TIME };
+        let due = Instant::now() + duration;
         self.workers.push(Worker { entry, tool: tool.clone(), due, parent });
         self.snapshot()?;
         self.system(started)?;
@@ -555,7 +581,7 @@ impl Claude {
         if input == "hold before turn" {
             return Ok(());
         }
-        if self.replay && v["priority"] == "next" && self.slow.is_some() && input == "hold until stop" {
+        if self.replay && self.slow.is_some() && input == "hold until stop" {
             return Ok(());
         }
         if self.replay || self.slow.is_some() || self.ask.is_some() || self.burst.len() != 0 {
@@ -613,23 +639,35 @@ impl Claude {
                     Ok(())
                 }
             }
+            "approve-powershell" => self.ask_command(),
+            "question-pages" => self.ask_tool(
+                "AskUserQuestion",
+                json!({"questions":[
+                    {"header":"Language","question":QUESTION,"multiSelect":false,"options":options()},
+                    {"header":"Scope","question":"Which platforms?","multiSelect":true,"options":[{"label":"Windows"},{"label":"Linux"}]},
+                    {"header":"Details","question":"Any extra details?","multiSelect":false,"options":[]}
+                ]}),
+                json!([]),
+                "Report settings",
+            ),
             "approve" | "question" => self.ask(op == "question"),
             "approve-live" => {
                 self.check_next_tool = true;
                 self.ask(false)
             }
             "agents" | "tasks" | "nested" => {
+                let (arg, duration) = arg.strip_suffix(" quick").map_or((arg, WORK_TIME), |arg| (arg, Duration::from_secs(2)));
                 let (primary, tasks) = arg.split_once(" tasks ").filter(|_| op == "agents").map_or((arg, 0), |(n, tasks)| (n, count(tasks)));
                 let requested = if op == "nested" { 2 } else { count(primary) + tasks };
                 if requested > 256usize.saturating_sub(self.workers.len()) {
                     return self.finish("Lab supports 256 concurrent workers", Some("error"));
                 }
                 if op == "nested" {
-                    let parent = self.spawn(true, None)?;
-                    self.spawn(true, Some(parent))?;
+                    let parent = self.spawn(true, None, duration)?;
+                    self.spawn(true, Some(parent), Duration::from_secs(2))?;
                 } else {
                     for index in 0..requested {
-                        self.spawn(op == "agents" && index < requested - tasks, None)?;
+                        self.spawn(op == "agents" && index < requested - tasks, None, duration)?;
                     }
                 }
                 self.answer("started")

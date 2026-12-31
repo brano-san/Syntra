@@ -12,11 +12,12 @@ pub(super) struct PanelState {
     pub adding: Option<Arc<QueueItem>>,
     pub taking: Option<(Arc<QueueItem>, u64)>,
     offset: usize,
+    reveal: Option<NativeId>,
     visible: usize,
     area: Rect,
     collapsed: bool,
     editing: Option<Editing>,
-    removed: Option<(Arc<QueueItem>, usize, Instant)>,
+    removed: Option<(Arc<QueueItem>, usize, Instant, QueueOrigin)>,
     preview: Option<preview::Preview>,
     motion: draw::Motion,
     drag_scroll: Option<Instant>,
@@ -77,7 +78,7 @@ impl PanelState {
     }
 
     pub(super) fn save_due(&mut self, session: SessionId, settings: &ProviderSettings, now: Instant, force: bool, effects: &mut Vec<Effect>) -> Option<Duration> {
-        if self.removed.as_ref().is_some_and(|(_, _, until)| *until <= now) {
+        if self.removed.as_ref().is_some_and(|(_, _, until, _)| *until <= now) {
             self.removed = None;
         }
         let edit = self.editing.as_mut().filter(|e| !e.saving)?;
@@ -97,13 +98,13 @@ impl PanelState {
         }
     }
 
-    pub(super) fn removed(&mut self, item: Arc<QueueItem>, index: usize) {
-        self.removed = Some((item, index, Instant::now() + Duration::from_secs(8)));
+    pub(super) fn removed(&mut self, item: Arc<QueueItem>, index: usize, origin: QueueOrigin) {
+        self.removed = Some((item, index, Instant::now() + Duration::from_secs(8), origin));
     }
 
     pub(super) fn undo(&self, message: &NativeId) -> Option<QueueAction> {
-        let (item, index, until) = self.removed.as_ref()?;
-        (item.message == *message && *until > Instant::now() && !self.state.busy).then(|| QueueAction::Restore(item.clone(), *index))
+        let (item, index, until, origin) = self.removed.as_ref()?;
+        (item.message == *message && *until > Instant::now() && !self.state.busy).then(|| QueueAction::Restore(item.clone(), *index, origin.clone()))
     }
 
     pub(super) fn update(&mut self, state: QueueView) {
@@ -201,6 +202,31 @@ impl Chat {
     }
 
     pub(super) fn submission_result(&mut self, message: NativeId, stored: bool) {
+        let from_panel = self.questions.stored(&message, stored);
+        if self.pending_reply.as_ref() == Some(&message) {
+            self.pending_reply = None;
+            if !stored && !from_panel {
+                let text = self.outbox.adding.as_ref().filter(|item| item.message == message).map(|item| item.draft.text.as_str()).or_else(|| self.pending.as_ref().filter(|p| p.message == message).map(|p| p.text.as_ref()));
+                if let Some(text) = text {
+                    let draft = &self.editor.draft.text;
+                    let prefix = if draft.is_empty() || draft.ends_with('\n') { "" } else { "\n" };
+                    self.editor.select(draft.len(), false);
+                    self.editor.insert(&format!("{prefix}{text}"), false);
+                }
+            }
+        }
+        let revision = self.editor.draft.revision;
+        let queued = self.outbox.adding.as_ref().is_some_and(|item| item.message == message && item.draft.revision == revision);
+        let sent = self.pending.as_ref().is_some_and(|p| p.message == message && p.draft_revision == revision);
+        if stored && revision != 0 && (queued || sent) && !self.outbox.awaiting_slash && self.editor.viewport.w > 0. {
+            if let Some(stream) = self.streams.get_mut(&Scope::Foreground) {
+                if queued && !self.outbox.collapsed {
+                    self.outbox.reveal = Some(message.clone());
+                }
+                stream.view.animate_submission(message.clone(), self.editor.draft.revision, self.editor.viewport, queued);
+                stream.draw.clear();
+            }
+        }
         if !stored && self.outbox.taking.as_ref().is_some_and(|(item, _)| item.message == message) {
             self.outbox.taking = None;
         } else if self.outbox.adding.as_ref().is_some_and(|item| item.message == message) {
@@ -310,13 +336,10 @@ impl App {
             return None;
         }
         let target = &c.meta.root.target;
-        let ready = matches!(self.hosts.get(target),Some(HostStatus::Ready(facts)) if target.accepts(c.meta.facts.as_deref(),facts).is_ok())
-            && self.targets.contains(target)
-            && matches!(self.setup.get(&(c.meta.provider, target.clone(), c.meta.history.login)), Some(ProviderSetup::Ready { .. }));
+        let ready = matches!(self.hosts.get(target),Some(HostStatus::Ready(facts)) if target.accepts(c.meta.facts.as_deref(),facts).is_ok()) && self.targets.contains(target);
         let wanted = &c.meta.settings;
         let matches = c.status.applied.as_ref().is_some_and(|a| wanted.permissions == a.permissions && wanted.fast == a.fast && (wanted.model.is_none() || wanted.model == a.model) && (wanted.effort.is_none() || wanted.effort == a.effort));
-        if c.meta.provider != ProviderKind::Codex
-            || !self.settings.enabled(c.meta.provider)
+        if !self.settings.enabled(c.meta.provider)
             || c.status.link != Link::Ready
             || !matches
             || c.meta.archived

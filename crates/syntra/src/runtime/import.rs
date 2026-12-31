@@ -139,6 +139,45 @@ fn parse_error(issue: Issue) -> Error {
     }
 }
 
+fn observe_tail(port: &dyn WorkPort, cancel: &Cancellation, file: &TargetPath, size: u64, from: u64, parser: &mut Parser) -> Result<()> {
+    let mut end = size;
+    let mut pending = Vec::new();
+    while end > from && size - end < LINE_LIMIT as u64 {
+        let start = from.max(end.saturating_sub(u64::from(CHUNK)));
+        let mut bytes = Vec::with_capacity((end - start) as usize);
+        let mut offset = start;
+        while offset < end {
+            cancel.check()?;
+            let limit = (end - offset) as u32;
+            let Reply::Bytes { bytes: chunk, total } = port.request(&file.target, Request::Read { path: file.path.to_string(), offset, limit }, cancel)? else { return Err(Error::InvalidData) };
+            if total != size {
+                return Err(Error::Busy);
+            }
+            if chunk.0.is_empty() || chunk.0.len() > limit as usize {
+                return Err(Error::InvalidData);
+            }
+            offset += chunk.0.len() as u64;
+            bytes.extend_from_slice(&chunk.0);
+        }
+        bytes.append(&mut pending);
+        let first = if start == from { 0 } else { bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1) };
+        let mut found = false;
+        for line in bytes[first..].split(|b| *b == b'\n') {
+            cancel.check()?;
+            if !line.is_empty() {
+                found |= parser.observe_tail(line);
+            }
+        }
+        if found || first > LINE_LIMIT {
+            break;
+        }
+        bytes.truncate(first);
+        pending = bytes;
+        end = start;
+    }
+    Ok(())
+}
+
 impl Roots {
     pub(super) fn new(home: TargetPath, provider: ProviderKind, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Self> {
         let Capability::Local { format, .. } = capability(provider) else { return Err(Error::Unsupported) };
@@ -259,6 +298,7 @@ impl Roots {
                 Err(error) if interrupted(&error) => return Err(error),
                 Err(_) => {
                     listing.unreadable += 1;
+                    listing.unavailable += 1;
                     continue;
                 }
             }
@@ -307,7 +347,14 @@ impl Roots {
                         }
                         Err(error) if interrupted(&error) => return Err(error),
                         Err(error) if suffix.is_some() => return Err(error),
-                        Err(_) => listing.unreadable += 1,
+                        Err(error) => {
+                            listing.unreadable += 1;
+                            match error {
+                                Error::TooLarge => listing.oversized += 1,
+                                Error::InvalidData => {}
+                                _ => listing.unavailable += 1,
+                            }
+                        }
                     }
                 }
                 if !truncated {
@@ -318,7 +365,7 @@ impl Roots {
         if self.format == Format::Codex {
             lineage::group(&mut listing);
         }
-        listing.rows.sort_by_key(|row| std::cmp::Reverse(row.at_ms));
+        listing.rows.sort_by_key(|row| std::cmp::Reverse(row.last_activity_ms));
         Ok(listing)
     }
 
@@ -375,6 +422,7 @@ impl Roots {
                 }
             }
             if preview && offset >= PREVIEW_BYTES as u64 && offset < size && (self.format != Format::Codex || parser.has_title() || offset >= 2 << 20) {
+                observe_tail(port, cancel, &file, size, offset - line.len() as u64, &mut parser)?;
                 return Ok(Parsed { parser, complete: false, stat, digest: [0; 32] });
             }
         }
@@ -395,7 +443,7 @@ impl Roots {
 
 impl Engine {
     pub(super) fn import_archive(&mut self, imported: Imported) {
-        let Imported { request, project, mut workspace, mut stamp, archive: Archive { preview, records, warnings, agents } } = imported;
+        let Imported { request, project, workspace, mut stamp, archive: Archive { preview, records, warnings, agents } } = imported;
         let target = &preview.file.target;
         let provider = preview.provider;
         if !self.settings.enabled(provider) || &workspace.root.target != target || !self.hosts.get(target).is_some_and(|h| h.ready) {
@@ -418,17 +466,9 @@ impl Engine {
             });
             return;
         }
-        let isolated = workspace.root.path.is_empty();
-        if isolated {
-            if !target.is_local() || workspace.id.0 == 0 || project.0 != workspace.id.0 {
-                self.emit(Update::ImportFailed { request, message: Error::TargetMismatch.to_string() });
-                return;
-            }
-            let Some(root) = projectless_root(workspace.id) else {
-                self.emit(Update::ImportFailed { request, message: syntra_core::phrase!("Could not create an isolated chat folder.", "Не удалось создать отдельную папку чата.").into() });
-                return;
-            };
-            workspace.root = root;
+        if (project.0 == 0) != workspace.root.path.is_empty() || workspace.id.0 == 0 {
+            self.emit(Update::ImportFailed { request, message: Error::TargetMismatch.to_string() });
+            return;
         }
         stamp.account = self.history_account(&QuotaScope { login: None, provider, target: target.clone() });
         let id = SessionId::fresh();
@@ -436,7 +476,7 @@ impl Engine {
         let root_id = preview.source.session.clone();
         let mut meta = SessionMeta {
             id,
-            project: if isolated { ProjectId(0) } else { project },
+            project,
             workspace: workspace.id,
             root: workspace.root,
             facts: self.facts.get(target).cloned().map(Arc::new),
@@ -449,7 +489,7 @@ impl Engine {
             pinned: false,
             archived: false,
             created_ms: preview.at_ms,
-            active_ms: preview.at_ms,
+            active_ms: preview.last_activity_ms,
         };
         let mut state = SessionState::new(id, Resume::default());
         let mut batches = vec![];

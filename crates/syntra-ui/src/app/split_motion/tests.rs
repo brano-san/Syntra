@@ -124,3 +124,26 @@ fn zoom_reuses_closing_draws_without_retaining_a_live_pane() {
     assert!(m.exits.is_empty());
     tick(&mut m, &layout, middle + Duration::from_millis(230), true, false);
 }
+
+#[test]
+fn invalidating_the_glyph_atlas_keeps_each_restoring_pane_in_motion() {
+    let (mut layout, mut m, now) = start();
+    let first = layout.focused();
+    layout.split_with_new(first, Side::Right).unwrap();
+    layout.split_with_new(first, Side::Right).unwrap();
+    let full = tick(&mut m, &layout, now, false, false);
+    let mut gfx = Gfx::new(syntra_gfx::testing::TestText, 1024);
+    for &(id, _) in &full.panes {
+        let mut solo = full.clone();
+        solo.panes = vec![(id, SPACE)];
+        solo.dividers.clear();
+        m.advance(&mut solo, SPACE, now, false);
+        gfx.atlas_reset = true;
+        m.capture(&gfx, &layout, None);
+        assert_eq!(tick(&mut m, &layout, now, true, true).area(id), Some(SPACE));
+        m.capture(&gfx, &layout, None);
+        let mid = tick(&mut m, &layout, now + Duration::from_millis(80), true, true);
+        assert!(mid.area(id).unwrap().w > full.area(id).unwrap().w && mid.area(id).unwrap().w < SPACE.w);
+        assert_eq!(tick(&mut m, &layout, now + Duration::from_millis(250), true, false).panes, full.panes);
+    }
+}

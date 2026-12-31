@@ -2,6 +2,8 @@ use super::*;
 use syntra_core::event::ProviderKind;
 use syntra_core::maintenance::{version, Issue, Method, Report, Ticket, NPM_STAGE_TIMEOUT};
 
+mod install;
+pub(super) use install::{install, inventory};
 mod npm;
 mod source;
 #[cfg(test)]
@@ -70,7 +72,7 @@ fn prepare(mut launch: Launch, provider: ProviderKind, refresh: bool) -> Result<
     Ok((exe, launch))
 }
 
-fn parse_version(provider: ProviderKind, output: &[u8]) -> Option<String> {
+pub(crate) fn parse_version(provider: ProviderKind, output: &[u8]) -> Option<String> {
     let line = std::str::from_utf8(output).ok()?.trim();
     let value = match provider {
         ProviderKind::Acp(_) => return None,
@@ -79,7 +81,7 @@ fn parse_version(provider: ProviderKind, output: &[u8]) -> Option<String> {
     };
     let base = if let Some((base, suffix)) = value.split_once('-') {
         let (tag, number) = suffix.split_once('.')?;
-        if !matches!(tag, "alpha" | "beta" | "rc") || number.is_empty() || number.len() > 10 || !number.bytes().all(|c| c.is_ascii_digit()) {
+        if !matches!(tag, "alpha" | "beta" | "rc") || number.split('.').count() > 2 || number.split('.').any(|n| n.is_empty() || n.len() > 10 || !n.bytes().all(|c| c.is_ascii_digit())) {
             return None;
         }
         base
@@ -175,7 +177,7 @@ pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticke
         return reply(report);
     }
     let update = match &installation {
-        Installation::Npm(prefix) => npm::command(prefix, &ticket, &prepared),
+        Installation::Npm(prefix) => npm::command(prefix, &ticket, &prepared, stop),
         Installation::Native => {
             let mut command = prepared;
             command.args.push("update".into());

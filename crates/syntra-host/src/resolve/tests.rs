@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+use super::discovery::{places, Scope};
 use super::search::{prepare_with, SearchPaths};
 use std::fs;
 
@@ -13,7 +14,8 @@ fn review_provider_in_subfolder_rejects_ancestor_node_modules() {
         fs::create_dir_all(dir).unwrap();
     }
     let cwd = project.canonicalize().unwrap();
-    let trusted = [&modules, &nested].map(|dir| trusted_directory(dir, &cwd, None));
+    let scope = Scope::new(cwd, &repo, repo.canonicalize().unwrap());
+    let trusted = [&modules, &nested].map(|dir| scope.allows(dir));
     fs::remove_dir_all(repo).unwrap();
     assert_eq!(trusted, [false, false]);
 }
@@ -34,18 +36,19 @@ fn refreshed_registry_path_preserves_process_precedence_and_filters_projects() {
     let mut launch = Launch { program: Program::Named("codex.exe".into()), cwd: project.to_str().unwrap().into(), args: vec![], env: vec![] };
     let process = first.to_str().unwrap().to_string();
     let system = env::join_paths([&project, &modules, &first]).unwrap().into_string().unwrap();
-    let path = |user| merge_paths(process.clone(), [Some(system.clone()), user]);
+    let path = |user: Option<String>| [Some(process.clone()), Some(system.clone()), user].into_iter().flatten().collect::<Vec<_>>().join(";");
     let cache = SearchPaths::default();
-    assert_eq!(prepare_with(&mut launch.clone(), &cache, false, || Some(path(None)), None).unwrap_err().kind, HostErrorKind::NotFound);
+    let places = places(&root);
+    assert_eq!(prepare_with(&mut launch.clone(), &cache, false, || Some(path(None)), &places).unwrap_err().kind, HostErrorKind::NotFound);
     fs::write(installed.join("codex.exe"), []).unwrap();
     let refresh = || Some(path(Some(installed.to_str().unwrap().into())));
     let mut updated = launch.clone();
-    assert_eq!(Path::new(&prepare_with(&mut updated, &cache, false, refresh, None).unwrap()), installed.join("codex.exe"));
+    assert_eq!(Path::new(&prepare_with(&mut updated, &cache, false, refresh, &places).unwrap()), installed.join("codex.exe"));
     let child_path = updated.env[0].1.as_ref().unwrap();
     assert_eq!(env::split_paths(child_path).collect::<Vec<_>>(), [first.clone(), installed.clone()]);
     fs::write(first.join("codex.exe"), []).unwrap();
-    assert_eq!(Path::new(&prepare_with(&mut launch.clone(), &cache, true, refresh, None).unwrap()), installed.join("codex.exe"));
-    assert_eq!(Path::new(&prepare_with(&mut launch, &SearchPaths::default(), true, refresh, None).unwrap()), first.join("codex.exe"));
+    assert_eq!(Path::new(&prepare_with(&mut launch.clone(), &cache, true, refresh, &places).unwrap()), installed.join("codex.exe"));
+    assert_eq!(Path::new(&prepare_with(&mut launch, &SearchPaths::default(), true, refresh, &places).unwrap()), first.join("codex.exe"));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -58,7 +61,7 @@ fn native_claude_is_a_fallback_only_for_default_search() {
     fs::write(&exe, []).unwrap();
     let mut launch = Launch { program: Program::Named("claude".into()), cwd: home.to_str().unwrap().into(), args: vec![], env: vec![] };
     let cache = SearchPaths::default();
-    let prepare = |launch: &mut Launch| prepare_with(launch, &cache, false, || Some(String::new()), Some(home.clone()));
+    let prepare = |launch: &mut Launch| prepare_with(launch, &cache, false, || Some(String::new()), &places(&home));
     assert_eq!(Path::new(&prepare(&mut launch.clone()).unwrap()), exe);
     launch.env.push(("Path".into(), Some(String::new())));
     assert_eq!(prepare(&mut launch).unwrap_err().kind, HostErrorKind::NotFound);
@@ -82,4 +85,23 @@ fn feedback_16_winget_shim_resolves_native_only_and_rejects_stale_files() {
     assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("feedback_16"));
     assert!(winget(&root, &dir).is_none());
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+#[ignore = "requires installed Claude Desktop, standalone Claude Code and Codex, and the OpenAI.Codex package"]
+fn installed_windows_provider_sources() {
+    let claude = registry::package("Claude_pzs8sxrjxfjjc").unwrap();
+    assert!(!discovery::console(&claude.join("app/Claude.exe")));
+    let codex = registry::package("OpenAI.Codex_2p2nqsd0c76g0").unwrap().join("app/resources/codex.exe");
+    assert!(discovery::console(&codex));
+    for name in ["claude", "codex"] {
+        let mut launch = Launch { program: Program::Named(name.into()), args: vec![], env: vec![], cwd: facts().home };
+        let candidate = PathBuf::from(prepare(&mut launch).unwrap());
+        assert!(candidate.ends_with(format!("{name}.exe")));
+        assert!(candidate.components().any(|c| c.as_os_str() == "node_modules"));
+        let stale = prepare_with(&mut Launch { program: Program::Named(name.into()), args: vec![], env: vec![], cwd: facts().home }, &SearchPaths::default(), true, || Some(String::new()), &discovery::Places::current()).unwrap();
+        assert_eq!(candidate, PathBuf::from(stale));
+    }
+    let mut launch = Launch { program: Program::Named("codex".into()), args: vec!["app-server".into()], env: vec![("SYNTRA_CODEX_PATH".into(), Some(codex.to_string_lossy().into()))], cwd: facts().home };
+    assert_eq!(Path::new(&prepare(&mut launch).unwrap()), codex);
 }

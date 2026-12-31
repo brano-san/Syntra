@@ -224,3 +224,25 @@ fn only_codex_token_counts_may_follow_the_mark() {
     f.append("{\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\"}}\n");
     assert_eq!(f.since(&mark), Some(Finding::Uncertain));
 }
+
+#[test]
+fn import_last_activity_tracks_segments_and_children_without_changing_creation() {
+    let mut listing = Listing::default();
+    let root = "12345678-1000-4000-8000-000000000001";
+    let child = "12345678-1000-4000-8000-000000000002";
+    for (id, hour) in [(root, 10), (root, 13), (child, 14)] {
+        let file = TargetPath { target: Target::Local, path: format!("sessions/2026/01/01/rollout-2026-01-01T{hour:02}-00-00-{id}.jsonl").into() };
+        let mut parser = Format::Codex.preview(file, 1, 100);
+        parser.line(json!({"timestamp":format!("2026-01-01T{hour:02}:00:00.123Z"),"type":"session_meta","payload":{"id":id,"source":{"subagent":{"parent_thread_id":if id==child{Some(root)}else{None}}}}}).to_string().as_bytes()).unwrap();
+        parser.line(br#"{"type":"event_msg","payload":{"type":"user_message","message":"Title"}}"#).unwrap();
+        listing.rows.push(Arc::new(parser.finish_preview(true).unwrap()));
+    }
+    let mut only_segments = listing.clone();
+    only_segments.rows.pop();
+    lineage::group(&mut only_segments);
+    assert_eq!(only_segments.rows[0].last_activity_ms, 1767272400123);
+    lineage::group(&mut listing);
+    assert_eq!(listing.rows.len(), 1);
+    assert_eq!(listing.rows[0].at_ms, 1767261600123);
+    assert_eq!(listing.rows[0].last_activity_ms, 1767276000123);
+}

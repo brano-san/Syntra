@@ -101,7 +101,6 @@ pub enum Effect {
     ReviewSession { parent: SessionId, connection: ConnectionId, request: u64, source: NativeId, profile: syntra_core::quota::QuotaProfile, args: String },
     SandboxClaude { session: SessionId, connection: ConnectionId, enforce: bool },
     CancelWakeupWait { session: SessionId, connection: ConnectionId, at_ms: i64 },
-    ForceStop { session: SessionId, connection: ConnectionId, turn: NativeId, members: Vec<SessionId> },
     RestartClaude { session: SessionId, connection: ConnectionId },
     SideAsk { codex: Option<NativeId>, session: SessionId, parent: ConnectionId, request: u64, prompt: Arc<str>, profile: syntra_core::quota::QuotaProfile },
     SideCancel { session: SessionId, request: u64 },
@@ -121,6 +120,8 @@ pub enum Effect {
     Queue { session: SessionId, message: NativeId, action: QueueAction, settings: ProviderSettings },
     Agent(CommandEnvelope),
     StopDeliveryWait { session: SessionId, connection: ConnectionId, message: NativeId },
+    EndUnconfirmed { session: SessionId, connection: ConnectionId, turn: NativeId },
+    RefreshContext { session: SessionId, connection: ConnectionId },
     Reconnect { session: SessionId },
     Recover { session: SessionId, restart: bool },
     ReleaseSession { session: SessionId },
@@ -128,10 +129,11 @@ pub enum Effect {
     PrepareCodex { target: Target },
     ReleasePreparedCodex { target: Target },
     CheckProfile(syntra_core::quota::QuotaScope),
-    Maintain { request: u64, target: Target, provider: ProviderKind, install: Option<Box<syntra_core::maintenance::Ticket>> },
+    Maintain { request: u64, target: Target, provider: ProviderKind, install: Option<syntra_core::maintenance::Operation> },
     DownloadNpm { request: u64, target: Target, ticket: Box<syntra_core::maintenance::Ticket> },
     CancelNpmDownload(u64),
     RefreshSetup { target: Target },
+    RecheckProvider { target: Target, provider: ProviderKind },
     LimitChoice { session: SessionId, generation: NativeId, choice: syntra_core::quota::LimitChoice },
     RefreshQuota { login: Option<u64>, provider: ProviderKind, target: Target, profile: syntra_core::quota::QuotaProfile, request: u64 },
     LoadIndex { session: SessionId, stream: Scope },
@@ -192,6 +194,7 @@ pub struct ForkRequest {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Submission {
+    pub answers: Option<Arc<syntra_core::records::QuestionReply>>,
     pub session: SessionId,
     pub message: NativeId,
     pub draft_revision: u64,
@@ -220,6 +223,7 @@ pub enum FilePreview {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaintenanceFailure {
+    Install(syntra_core::maintenance::InstallError),
     InUse,
     Busy,
     Environment,
@@ -227,12 +231,18 @@ pub enum MaintenanceFailure {
     Permission,
     Unsupported,
     Interrupted,
+    Cancelled,
+    Installer,
+    Verification,
+    AlreadyInstalled,
 }
 
 #[derive(Clone, Debug)]
 pub enum Update {
     HistoryBackups(Vec<syntra_core::records::HistoryBackup>),
     IconSaved { project: ProjectId, revision: u32, has_icon: bool },
+    Inventory { request: u64, inventory: syntra_core::maintenance::Inventory },
+    Installing { request: u64, event: syntra_core::maintenance::InstallProgress },
     ChatRoot { session: SessionId, workspace: WorkspaceId, root: Option<TargetPath> },
     Maintenance { request: u64, result: Result<Box<syntra_core::maintenance::Report>, MaintenanceFailure> },
     NpmDownloaded { request: u64, prefix: String },
@@ -258,7 +268,8 @@ pub enum Update {
     Queue { session: SessionId, state: QueueView },
     QueueEditStarted { session: SessionId, item: Arc<syntra_core::records::QueueItem> },
     QueueEditFinished { session: SessionId, message: NativeId, success: bool },
-    QueueRemoved { session: SessionId, item: Arc<syntra_core::records::QueueItem>, index: usize },
+    QueueRemoved { session: SessionId, item: Arc<syntra_core::records::QueueItem>, index: usize, origin: QueueOrigin },
+    ApprovalNotSent { session: SessionId, id: syntra_core::ids::ApprovalId },
     SubmissionResult { session: SessionId, message: NativeId, stored: bool },
     AttachmentsChecked { request: u64, available: bool },
     ClearResult { session: SessionId, revision: Option<u64>, released: bool },
@@ -466,7 +477,7 @@ pub enum QueueAction {
     Up,
     Down,
     Reorder(NativeId),
-    Restore(Arc<syntra_core::records::QueueItem>, usize),
+    Restore(Arc<syntra_core::records::QueueItem>, usize, QueueOrigin),
     Edit,
     SaveDraft(Arc<str>, usize),
     Finish(Option<(Arc<str>, usize)>),
@@ -490,6 +501,12 @@ pub enum QueuePause {
     Storage,
     ChangedTurn,
     Unanswered,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QueueOrigin {
+    Turn(ConnectionId, NativeId),
+    Paused(QueuePause),
 }
 
 #[derive(Clone, Debug, Default)]

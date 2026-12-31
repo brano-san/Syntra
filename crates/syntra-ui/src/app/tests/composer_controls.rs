@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn worker_indicators_center_the_ink_between_the_dot_and_chevron() {
+    use syntra_gfx::render::kind;
+    for (kind, count) in [(WorkerKind::Agent, 2), (WorkerKind::Task, 9), (WorkerKind::Agent, 12)] {
+        let mut a = scene(0);
+        let id = a.current().unwrap();
+        a.settings.sidebar_open = false;
+        for i in 0..count {
+            a.chats.get_mut(&id).unwrap().workers.upsert(worker(&format!("job-{i}"), "worker", kind, None));
+        }
+        let mut gfx = Gfx::new(TestText, 1024);
+        for language in [Language::Russian, Language::English] {
+            a.settings.language = language;
+            for scale in [1., 1.25, 1.5] {
+                for width in [1150., 370.] {
+                    a.frame(&mut gfx, FrameInfo { scale, ..info(width * scale, 720. * scale) });
+                    let r = button(&a, &Action::Open(Panel::Workers(id, None)));
+                    let parts = || gfx.dl.instances.iter().filter(|i| r.contains(i.rect[0] + i.rect[2] / 2., i.rect[1] + i.rect[3] / 2.));
+                    let dot = parts().find(|i| i.kind == kind::SOLID && i.rect[2] == 8. * scale).unwrap().rect;
+                    let bounds = |glyph: bool| {
+                        let mut edges = [r.right(), r.bottom(), r.x, r.y];
+                        for i in parts().filter(|i| if glyph { i.kind == kind::GLYPH } else { i.kind == kind::SOLID && i.rect[2] < 2. * scale }) {
+                            let [x, y, w, h] = i.rect;
+                            edges = [edges[0].min(x), edges[1].min(y), edges[2].max(x + w), edges[3].max(y + h)];
+                        }
+                        assert!(edges[0] < edges[2]);
+                        edges
+                    };
+                    let [left, top, right, bottom] = bounds(true);
+                    let [start, up, end, down] = bounds(false);
+                    let center = (r.y + r.h / 2.).round();
+                    assert_eq!(dot[1] + dot[3] / 2., center);
+                    assert!(((up + down) / 2. - center).abs() < 0.01);
+                    assert!(((top + bottom) / 2. - center).abs() <= 0.5);
+                    assert!(((dot[0] - r.x) - (r.right() - end)).abs() < 0.01);
+                    let gap = left - dot[0] - dot[2];
+                    assert!(gap > 0. && (gap - (start - right)).abs() <= 1.5);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn compact_footer_keeps_access_and_model_in_place_as_tasks_arrive() {
     for width in [320., 360., 418., 480.] {
         let mut a = scene(0);
@@ -147,15 +190,16 @@ fn footer_waits_for_spare_room_before_restoring_labels() {
     let mut gfx = Gfx::new(TestText, 1024);
     let mut layout = |width| {
         a.frame(&mut gfx, info(width, 720.));
-        a.chats[&id].footer_mode
+        (a.chats[&id].footer_mode, button(&a, &Action::Field(Field::Composer(id))).w)
     };
-    let full = layout(800.);
-    let threshold = (225..800).rev().find(|width| layout(*width as f32) != full).unwrap() as f32;
-    let compact = layout(threshold);
+    let full = layout(800.).0;
+    let threshold = (225..800).rev().find(|width| layout(*width as f32).0 != full).unwrap() as f32;
+    let (compact, available) = layout(threshold);
     for dx in [1., 0., 1., 0., 1.] {
-        assert_eq!(layout(threshold + dx), compact);
+        assert_eq!(layout(threshold + dx).0, compact);
     }
-    assert_eq!(layout(threshold + 9.), full);
+    let restored = (1..20).map(|growth| layout(threshold + growth as f32)).find(|(_, width)| *width >= available + 7.).unwrap();
+    assert_eq!(restored.0, full);
 }
 
 #[test]
@@ -627,18 +671,10 @@ fn lifecycle_buttons_follow_connection_turn_and_billing_state() {
         let chat = a.chats.get_mut(&id).unwrap();
         chat.interrupt = chat.live();
         chat.status.turn.as_mut().unwrap().interrupting = true;
-        chat.status.force_stop_available = true;
         frame(&mut a, width);
-        let panel = Panel::ForceStop(id, conn, turn.clone());
-        button(&a, &Action::Open(panel.clone()));
-        a.show(panel, Rect::default());
-        frame(&mut a, width);
-        let popup = a.popup.take().unwrap();
-        assert!(popup.confirmation());
-        assert_eq!(popup.entries.last().unwrap().action, Action::ForceStop(id, conn, turn.clone(), vec![id]));
+        assert!(!a.surface.actions.iter().any(|(_, action, _)| matches!(action, Action::Stop(..))));
         let chat = &a.chats[&id];
         let mut status = chat.status.clone();
-        status.force_stop_available = false;
         status.interrupt_rejections += 1;
         status.turn.as_mut().unwrap().interrupting = false;
         a.update(Update::Session(Batch { session: id, from: chat.revision, through: chat.revision + 1, changes: Arc::new(vec![Change::Status(Box::new(status))]) }));
@@ -703,5 +739,110 @@ fn review_api_key_is_visible_before_first_send_for_the_selected_profile() {
         a.setup.remove(&(ProviderKind::Claude, target, None));
         frame(&mut a, width);
         assert!(!a.surface.tree.nodes.iter().any(|n| n.name.contains(label)));
+    }
+}
+
+#[test]
+fn escape_releases_focus_tab_restores_selection_and_ctrl_space_opens_chat() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.focus_field(Field::Composer(id));
+    a.event(Event::Text("draft line\nsecond".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Home, Mods::CTRL);
+    key(&mut a, &mut cx, Key::End, Mods::CTRL_SHIFT);
+    let original = a.chats[&id].editor.selection();
+    assert_eq!(original, 0.."draft line\nsecond".len());
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    assert_eq!(a.field(), None);
+    key(&mut a, &mut cx, Key::Tab, Mods::NONE);
+    assert_eq!(a.field(), Some(Field::Composer(id)));
+    assert_eq!(a.chats[&id].editor.selection(), original);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    key(&mut a, &mut cx, Key::Space, Mods::CTRL);
+    assert_ne!(a.current(), Some(id));
+    assert_eq!(a.chats[&id].editor.selection(), original);
+}
+
+#[test]
+fn slash_suggestions_follow_deletion_and_caret_without_refocusing() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.focus_field(Field::Composer(id));
+    a.chats.get_mut(&id).unwrap().editor.select_all();
+    a.event(Event::Text("/clear".into()), &mut cx);
+    for suffix in ["x", " "] {
+        assert!(a.suggestions.is_some());
+        a.event(Event::Text(suffix.into()), &mut cx);
+        key(&mut a, &mut cx, Key::Backspace, Mods::NONE);
+        assert!(a.suggestions.is_some());
+    }
+    key(&mut a, &mut cx, Key::Home, Mods::CTRL);
+    assert!(a.suggestions.is_none());
+    key(&mut a, &mut cx, Key::End, Mods::CTRL);
+    assert!(a.suggestions.is_some());
+}
+
+#[test]
+fn waiting_dots_stagger_inside_a_stable_disabled_button_and_settle() {
+    let mut a = scene(0);
+    let id = a.current().unwrap();
+    a.chats.get_mut(&id).unwrap().attaching = 1;
+    let mut gfx = Gfx::new(TestText, 1024);
+    let start = Instant::now();
+    let mut bounds = None;
+    for ms in [0, 180, 300, 420, 600, 960, 1140] {
+        a.settings.reduce_motion = ms == 1140;
+        a.frame(&mut gfx, FrameInfo { now: start + Duration::from_millis(ms), ..info(720., 720.) });
+        let name = a.lang().t(L::Attaching);
+        let mut nodes = a.surface.tree.nodes.iter().filter(|n| n.role == Role::Button && n.name == name);
+        let r = nodes.next().unwrap().bounds;
+        assert!(nodes.next().is_none());
+        assert_eq!(r, *bounds.get_or_insert(r));
+        let dots = gfx.dl.instances.iter().filter(|i| i.rect[2] == 3. && i.rect[3] == 3. && r.contains(i.rect[0], i.rect[1])).collect::<Vec<_>>();
+        assert_eq!(dots.len(), 3);
+        for (i, dot) in dots.iter().enumerate() {
+            let rise = r.y + r.h * 0.5 - dot.rect[1] - 1.5;
+            if ms == 180 + i as u64 * 120 {
+                assert_eq!(rise, 3.);
+            } else if ms >= 600 || ms == 0 {
+                assert_eq!(rise, 0.);
+            }
+            assert!((0. ..=3.).contains(&rise));
+        }
+    }
+    a.settings.reduce_motion = false;
+    frame(&mut a, 720.);
+    assert!(a.chats[&id].wait_since.is_some());
+    a.chats.get_mut(&id).unwrap().attaching = 0;
+    frame(&mut a, 720.);
+    assert!(a.chats[&id].wait_since.is_none());
+}
+
+#[test]
+fn wrapped_and_scrolled_cyrillic_paste_keeps_symmetric_insets() {
+    for width in [320., 460., 1280.] {
+        let mut a = scene(1);
+        let id = a.current().unwrap();
+        a.settings.reduce_motion = true;
+        a.settings.sidebar_open = false;
+        let editor = &mut a.chats.get_mut(&id).unwrap().editor;
+        editor.insert(&"Привет".repeat(900), false);
+        editor.select_all();
+        for expanded in [false, true] {
+            let editor = &mut a.chats.get_mut(&id).unwrap().editor;
+            if expanded {
+                editor.toggle_expansion();
+            }
+            editor.scroll(-72.);
+            frame(&mut a, width);
+            let area = button(&a, &Action::Field(Field::Composer(id)));
+            let view = a.chats[&id].editor.viewport;
+            assert_eq!(view.x - area.x, 14.);
+            assert_eq!(area.right() - view.right(), 14.);
+            assert!(view.bottom() <= button(&a, &Action::Attach(id)).y);
+            assert!(a.chats[&id].editor.can_scroll(72.) || a.chats[&id].editor.can_scroll(-72.));
+        }
     }
 }

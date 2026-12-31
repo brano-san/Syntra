@@ -241,7 +241,7 @@ fn discovery_stops_reading_at_a_foreign_directory() {
     let roots = import::Roots::new(home(), ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
     let listing = roots.scan(log.as_ref(), &cancel).unwrap();
     assert_eq!(listing.rows.len(), 1);
-    assert_eq!(log.history_bytes.load(Ordering::Relaxed), (32 + 256) << 10);
+    assert_eq!(log.history_bytes.load(Ordering::Relaxed), ((32 + 256) << 10) + body.to_string().len() + 1);
     let (archive, _) = roots.load(log.as_ref(), &cancel, &listing.rows[0]).unwrap();
     assert_eq!(archive.records.len(), 2);
 }
@@ -641,4 +641,29 @@ fn finished_agent_history_is_released_after_saving_and_stays_readable() {
     assert!(matches!(&saved.blocks[1].body, Body::Assistant { text, complete: true, .. } if text == "partial and the rest"));
     drop(store);
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn import_last_activity_reads_only_metadata_from_the_tail_of_a_partial_preview() {
+    let (_, log) = engine();
+    let wsl = Target::wsl("fixture-history", "Test", "mock");
+    let cancel = Cancellation::default();
+    let roots = import::Roots::new(TargetPath { target: wsl, path: "/home/mock".into() }, ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
+    let mut bytes = CLAUDE.to_vec();
+    bytes.extend_from_slice(b"\n");
+    bytes.extend(std::iter::repeat_n(b' ', 600_000));
+    bytes.extend_from_slice(
+        br#"
+{"type":"assistant","sessionId":"12345678-1000-4000-8000-000000000001","uuid":"last","timestamp":"2026-01-03T10:00:00.123Z","message":{"role":"assistant","content":"Tail answer"}}
+"#,
+    );
+    *log.history_file.lock().unwrap() = Some(Ok(bytes));
+    let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+    let row = &listing.rows[0];
+    assert_eq!(row.count, None);
+    assert_eq!(row.at_ms, 1767261600123);
+    assert_eq!(row.last_activity_ms, 1767434400123);
+    let (archive, _) = roots.load(log.as_ref(), &cancel, row).unwrap();
+    assert_eq!(archive.preview.at_ms, row.at_ms);
+    assert_eq!(archive.preview.last_activity_ms, row.last_activity_ms);
 }

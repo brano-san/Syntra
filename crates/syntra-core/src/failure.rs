@@ -1,6 +1,10 @@
 use crate::phrase;
 use serde::{Deserialize, Serialize};
 
+pub const CYBER_WARNING: &str = phrase!("Cybersecurity warning\nCodex flagged a possible cybersecurity risk.", "Предупреждение о кибербезопасности\nCodex обнаружил потенциальный риск в запросе.");
+pub const CYBER_BLOCKED: &str = phrase!("Codex blocked the request\nThe request was rejected due to a possible cybersecurity risk.", "Запрос заблокирован Codex\nЗапрос отклонён из-за возможного риска для кибербезопасности.");
+pub const CYBER_RESOLVED: &str = phrase!("Cybersecurity warning · Turn completed", "Предупреждение о кибербезопасности · Ход завершён");
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {

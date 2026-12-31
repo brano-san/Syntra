@@ -112,6 +112,9 @@ pub enum Request {
     ReadImage { root: String, path: String, live: Option<(syntra_core::event::ProviderKind, Option<String>)>, at_ms: i64, offset: u64, expected: Option<ImageStamp> },
     Maintenance { launch: Launch, provider: syntra_core::event::ProviderKind, install: Option<Box<syntra_core::maintenance::Ticket>> },
     ProcessUsage,
+    Install { provider: syntra_core::event::ProviderKind, installer: syntra_core::maintenance::Installer },
+    InspectInstall(syntra_core::event::ProviderKind),
+    ReviewedInstall { provider: syntra_core::event::ProviderKind, installer: syntra_core::maintenance::Installer, preview: String },
     ReadProfileImage { root: String, path: String, live: (syntra_core::event::ProviderKind, Option<String>), login: u64, at_ms: i64, offset: u64, expected: Option<ImageStamp> },
     NpmDownload { launch: Launch, ticket: Box<syntra_core::maintenance::Ticket> },
 }
@@ -143,6 +146,9 @@ pub enum Reply {
     ImageBytes { bytes: Payload, stamp: ImageStamp },
     Maintenance(Box<syntra_core::maintenance::Report>),
     ProcessUsage(crate::usage::Snapshot),
+    Inventory(syntra_core::maintenance::Inventory),
+    InstallFailed(syntra_core::maintenance::InstallError),
+    InstallProgress(syntra_core::maintenance::InstallProgress),
     NpmDownloaded { prefix: String },
 }
 

@@ -2,10 +2,7 @@ use super::*;
 
 impl App {
     pub(in crate::app) fn settings_entries(&self, p: &Popup) -> Vec<Item> {
-        let query = p.editor.draft.text.trim().to_lowercase();
-        if let Route::Fonts(role) = self.preferences.route {
-            return self.font_rows(role, &query);
-        }
+        let query = self.preferences.font_search.as_ref().map_or(&p.editor, |s| &s.editor).draft.text.trim().to_lowercase();
         if !matches!(self.preferences.route, Route::Root) || self.preferences.page == Page::Accounts {
             let mut rows = self.options(self.preferences.page);
             if !query.is_empty() && !matches!(self.preferences.route, Route::Confirm(_)) {
@@ -15,6 +12,9 @@ impl App {
                 }
             }
             return rows;
+        }
+        if query.is_empty() && self.preferences.page == Page::Import {
+            return Vec::new();
         }
         if query.is_empty() {
             return self.options(self.preferences.page);
@@ -88,6 +88,13 @@ impl App {
                     v.restore_workspace,
                     Setting::Restore,
                 ),
+                switch(
+                    say("Continue running chats after closing Syntra", "Продолжать работу чатов после закрытия Syntra"),
+                    say("Reopen Syntra to return to active chats. Work stops at sign-out or shutdown.", "Откройте Syntra снова, чтобы вернуться к активным чатам. При выходе из системы или выключении работа прекращается."),
+                    v.continue_in_background,
+                    Setting::ContinueInBackground,
+                ),
+                Item::new(say("Stop all and quit…", "Остановить всё и выйти…"), A::Setting(Setting::QuitAll)).value(say("Confirm…", "Подтвердить…")),
                 Item::new(t(L::Phone), A::Open(Panel::Phone)).value(self.phone_label()).help(say("Read-only status on Android over a private network", "Только чтение статусов на Android по локальной сети")),
                 Item::new(Page::Shortcuts.label(l), A::Setting(Setting::Page(Page::Shortcuts))).value(say("Customize", "Настроить")).help(say("Change key bindings or restore the defaults", "Изменить сочетания или вернуть исходные")),
             ],
@@ -185,6 +192,7 @@ impl App {
                 self.font_button(Select::Font),
                 self.font_button(Select::CodeFont),
                 menu(say("Line height", "Высота строки"), say("At 100% text size", "При размере текста 100%"), Select::Line),
+                menu(say("Default table zoom", "Масштаб таблиц по умолчанию"), say("Applied each time the full-screen viewer opens", "При каждом открытии таблицы на весь экран"), Select::TableZoom),
                 menu(say("Activity detail", "Детализация активности"), say("Group commands, files and images in the conversation", "Группировка команд, файлов и изображений в переписке"), Select::Activity),
                 switch(say("Collapse long user messages", "Сворачивать длинные сообщения"), say("Show the beginning of prompts longer than 10 lines", "Показывать начало ваших сообщений длиннее 10 строк"), v.appearance.collapse_prompts, Setting::CollapsePrompts),
                 range(say("Conversation width", "Ширина переписки"), say("Maximum width in logical pixels, default 760", "Максимальная ширина в логических пикселях, по умолчанию 760"), RangeKind::Width),
@@ -197,6 +205,7 @@ impl App {
                 switch(say("Recent chats", "Недавние чаты"), say("Show recently opened conversations in the sidebar", "Показать недавно открытые чаты в боковой панели"), v.sidebar.recent, Setting::Recent),
             ],
             Page::Providers => self.provider_rows(),
+            Page::Import => vec![Item::new(say("Import conversations", "Импорт чатов"), A::OpenImport(None)).value(Page::Import.label(l))],
             Page::Accounts => self.account_settings(),
             Page::Permissions => vec![self.access_item()],
             Page::Hosts => self.environments(),
@@ -341,6 +350,8 @@ impl App {
         match self.setup.get(&(provider, target.clone(), None)) {
             Some(ProviderSetup::Ready { version, executable, .. }) => (version.as_ref().map_or_else(|| t(L::Ready).into(), |v| format!("{} · {v}", t(L::Ready))), Some(executable.clone())),
             Some(ProviderSetup::SignedOut { executable, .. }) => (t(L::SignedOut).into(), Some(executable.clone())),
+            Some(ProviderSetup::Desktop { reason }) => (t(L::DesktopDetected).into(), Some(l.pick(reason).into_owned())),
+            Some(ProviderSetup::Incompatible { reason }) => (t(L::IncompatibleCli).into(), Some(l.pick(reason).into_owned())),
             Some(ProviderSetup::Missing { searched, .. }) => (t(L::Missing).into(), Some(l.pick(searched).into_owned())),
             Some(ProviderSetup::Foreign { found, .. }) => (t(L::Foreign).into(), Some(l.pick(found).into_owned())),
             Some(ProviderSetup::Failed { reason }) => (t(L::CheckFailed).into(), Some(l.pick(reason).into_owned())),
@@ -371,7 +382,7 @@ impl App {
                 let (summary, diag) = self.provider_summary(target, provider);
                 detail.push_str(&format!("   {} · {summary}", provider.label()));
                 if let Some(diag) = diag.filter(|_| open) {
-                    more.push(Item::new(provider.label(), A::Disabled).help(diag).value(&summary));
+                    more.push(Item::new(provider.label(), A::Setting(Setting::InspectHost(provider, i))).help(diag).value(&summary));
                 }
                 match self.setup.get(&(provider, target.clone(), None)) {
                     Some(ProviderSetup::SignedOut { executable, command }) => {
@@ -383,6 +394,7 @@ impl App {
                     Some(ProviderSetup::Missing { tools, .. } | ProviderSetup::Foreign { tools, .. }) if open => {
                         self.install_rows(&mut more, provider, target, *tools);
                     }
+                    Some(ProviderSetup::Desktop { .. }) if open => self.install_rows(&mut more, provider, target, None),
                     _ if open => more.extend(self.npm_recovery(provider, target)),
                     _ => {}
                 }

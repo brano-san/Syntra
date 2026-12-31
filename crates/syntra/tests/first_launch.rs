@@ -24,7 +24,7 @@ fn first_launch_without_programs_or_a_folder_keeps_the_draft_and_offers_setup() 
     s.shot("first-launch");
     s.click(Role::MenuItem, "Chat without a project");
     s.click(Role::Button, "CLI not found");
-    let tree = s.wait_text("Check installation");
+    let tree = s.wait("setup actions", |t| has(t, Role::MenuItem, "Check again") && has(t, Role::MenuItem, "Configure provider") && has(t, Role::MenuItem, "Execution environments"));
     assert!(nodes(&tree, Role::Edit).iter().any(|edit| edit.value.as_deref() == Some(DRAFT)));
     assert!(!has(&tree, Role::Text, DRAFT));
     s.shot("first-launch-setup");

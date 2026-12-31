@@ -149,13 +149,20 @@ fn host_loss_takes_priority_over_stale_models_and_old_actions_cannot_reconnect()
 fn cli_diagnosis_is_scoped_to_the_active_new_chat_and_enabled_provider() {
     let provider = ProviderKind::Codex;
     let target = Target::wsl("guid", "Ubuntu", "dev");
-    for (setup, reason, detail) in [(ProviderSetup::Missing { searched: "/bin".into(), tools: None }, L::CliMissing, L::Install), (ProviderSetup::Foreign { found: "codex.exe".into(), tools: None }, L::CliForeign, L::Foreign)] {
+    for (setup, reason) in [
+        (ProviderSetup::Desktop { reason: "Desktop".into() }, L::DesktopDetected),
+        (ProviderSetup::Incompatible { reason: "invalid".into() }, L::IncompatibleCli),
+        (ProviderSetup::Missing { searched: "/bin".into(), tools: None }, L::CliMissing),
+        (ProviderSetup::Foreign { found: "codex.exe".into(), tools: None }, L::CliForeign),
+    ] {
         let (mut a, id) = fresh(provider, &target);
         a.update(Update::Host { target: target.clone(), status: ready("guid") });
         a.update(Update::Setup { login: None, provider, target: Target::Local, setup: model_setup("Other") });
         a.update(Update::Setup { login: None, provider, target: target.clone(), setup });
         inspect(&mut a, id, reason);
-        assert!(a.popup.as_ref().unwrap().entries.iter().any(|row| row.name == a.lang().t(detail)));
+        let rows = &a.popup.as_ref().unwrap().entries;
+        assert!(rows.iter().any(|row| matches!(row.decor, Decor::Diagnostic) && row.action == Action::Disabled));
+        assert!(rows.iter().any(|row| row.action == Action::Setting(Setting::Inspect(provider))));
         let check = action(&a, Step::Check);
         let mut cx = Window::default();
         key(&mut a, &mut cx, Key::Escape, Mods::NONE);
@@ -434,6 +441,7 @@ fn feedback06_claude_title_is_separate_opt_in_and_only_uses_the_first_safe_promp
     let mut app = scene(1);
     let id = app.current().unwrap();
     app.settings.model_titles = true;
+    app.settings.claude_model_titles = false;
     let c = app.chats.get_mut(&id).unwrap();
     c.meta.provider = ProviderKind::Claude;
     c.meta.titled_by_user = false;

@@ -146,6 +146,21 @@ fn restart_defers_for_agents_hidden_chats_and_unsaved_editors() {
 }
 
 #[test]
+fn a_planned_wakeup_keeps_the_app_running_only_while_the_chat_is_connected() {
+    let mut a = scene(1);
+    for c in a.chats.values_mut() {
+        *c = Chat::stored(StoredSession { meta: c.meta.clone(), revision: c.revision, blocks: 0, workers: Default::default(), draft: Default::default(), view: Default::default() });
+    }
+    assert!(!a.has_managed_work());
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.status.wakeup_ms = Some(900_000);
+    assert!(!a.has_managed_work());
+    a.chats.get_mut(&id).unwrap().status.connection = Some(ConnectionId(4));
+    assert!(a.has_managed_work());
+}
+
+#[test]
 fn restart_persists_unassigned_drafts_in_layout_even_on_retry() {
     let mut a = App::new(false);
     a.update(Update::Loaded(Box::default()));

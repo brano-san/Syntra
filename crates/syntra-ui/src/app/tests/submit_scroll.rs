@@ -62,7 +62,7 @@ fn accepted(a: &mut App, p: Submission) -> Arc<Block> {
     let id = p.session;
     a.update(Update::SubmissionResult { session: id, message: p.message.clone(), stored: true });
     a.drain();
-    append(a, id, Body::User { key: p.message, text: p.text, attachments: p.attachments, delivery: Delivery::Accepted, steering: false })
+    append(a, id, Body::User { answers: None, key: p.message, text: p.text, attachments: p.attachments, delivery: Delivery::Accepted, steering: false })
 }
 
 fn assert_bottom(a: &App, id: SessionId) {
@@ -79,7 +79,7 @@ fn third_review_stop_is_available_while_claude_waits_for_a_turn() {
     a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
     let connection = a.chats[&id].status.connection.unwrap();
     let expected = Effect::StopDeliveryWait { session: id, connection, message: "question".into() };
-    let prompt = append(&mut a, id, Body::User { key: "question".into(), text: "Question".into(), attachments: vec![], delivery: Delivery::Sent, steering: false });
+    let prompt = append(&mut a, id, Body::User { answers: None, key: "question".into(), text: "Question".into(), attachments: vec![], delivery: Delivery::Sent, steering: false });
     for (width, language) in [(500., Language::Russian), (1280., Language::English)] {
         a.settings.language = language;
         frame(&mut a, width);
@@ -92,7 +92,7 @@ fn third_review_stop_is_available_while_claude_waits_for_a_turn() {
     a.focus_field(Field::Composer(id));
     a.take_effects();
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
-    assert!(a.take_effects().contains(&expected));
+    assert!(!a.take_effects().contains(&expected));
     a.run_fork_command(id, "stop", "");
     assert!(a.take_effects().contains(&expected));
     delivery(&mut a, id, prompt, Delivery::Unconfirmed);

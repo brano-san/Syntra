@@ -170,3 +170,53 @@ fn login_completing_before_the_catalogue_keeps_the_probe_alive() {
     assert!(!e.processes.contains_key(&conn));
     assert!(matches!(last_status(&log,ProviderKind::Codex,&Target::Local),ProviderSetup::Ready{models,..} if models.len()==1 && models[0].id=="late"));
 }
+
+#[test]
+fn a_replaced_probe_never_overwrites_the_result_for_the_new_executable() {
+    use syntra_host::proto::{HostError, HostErrorKind};
+    #[derive(Clone, Copy, Debug)]
+    enum Late {
+        Failed,
+        Exited,
+        Answered,
+        Expired,
+    }
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        for late in [Late::Failed, Late::Exited, Late::Answered, Late::Expired] {
+            let (mut e, log) = engine();
+            e.connect(Target::Local);
+            ready(&mut e);
+            let recheck = || Effect::RecheckProvider { target: Target::Local, provider };
+            let probe = |e: &Engine| *e.processes.iter().find(|(_, p)| p.scope.provider == provider && p.catalog_owner).unwrap().0;
+            let answer = |e: &mut Engine, connection, executable: &str| {
+                e.host_event(HostEvent::Spawned { connection, executable: executable.into() });
+                let mut out = Outbox::default();
+                out.account.push(AgentEvent::ModelsListed { models: Vec::new() });
+                out.account.push(AgentEvent::Quota(QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Reported, buckets: Vec::new(), coverage: QuotaCoverage::Full { asked_ms: 0 }, blocked: None }));
+                e.route(connection, out);
+            };
+            e.effect(recheck());
+            let old = probe(&e);
+            advance(&mut e, 1000);
+            e.effect(recheck());
+            let new = probe(&e);
+            assert_ne!(old, new);
+            answer(&mut e, new, "new");
+            let current = last_status(&log, provider, &Target::Local);
+            assert!(matches!(&current, ProviderSetup::Ready { executable, .. } if executable == "new"), "{provider:?} {current:?}");
+            let shown = log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::Setup { .. })).count();
+            match late {
+                Late::Failed => e.host_event(HostEvent::SpawnFailed { connection: old, error: HostError { kind: HostErrorKind::NotFound, message: "old".into() } }),
+                Late::Exited => {
+                    e.host_event(HostEvent::Spawned { connection: old, executable: "old".into() });
+                    exit(&mut e, old);
+                }
+                Late::Answered => answer(&mut e, old, "old"),
+                Late::Expired => advance(&mut e, 60_000),
+            }
+            assert!(!e.processes.contains_key(&old), "{provider:?} {late:?}");
+            assert_eq!(last_status(&log, provider, &Target::Local), current, "{provider:?} {late:?}");
+            assert_eq!(log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::Setup { .. })).count(), shown, "{provider:?} {late:?}");
+        }
+    }
+}

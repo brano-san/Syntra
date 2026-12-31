@@ -1,11 +1,18 @@
 use super::*;
-use syntra_core::statistics::{Dataset, Dimension as Dim, Interval, Metric, Query, Range as Period, Report, Task, PAGE};
+use syntra_core::statistics::{Dataset, Dimension as Dim, Interval, Metric, Query, Range as Period, Report, Task};
 use std::collections::BTreeSet;
 
 mod draw;
 mod chart;
 mod labels;
 mod tables;
+mod menus;
+mod calendar;
+mod history;
+pub(super) use history::page_numbers;
+mod input;
+#[cfg(test)]
+mod tests;
 use labels::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +29,9 @@ pub(super) enum Menu {
     Clear,
     Columns,
     Search,
+    Lines,
+    Page,
+    Size,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Op {
@@ -29,7 +39,7 @@ pub(super) enum Op {
     Close,
     Reload,
     Menu(Menu),
-    Dismiss,
+    Search(String),
     Date(Period),
     Shift(i32),
     Filter(Dim, String),
@@ -43,11 +53,22 @@ pub(super) enum Op {
     Sort(usize),
     Column(usize),
     Variants,
-    Page(i32),
+    ProjectSort(usize),
+    Page(usize),
+    PageButton { target: usize, index: usize, bottom: bool },
+    PageSize(usize),
+    History(Option<u64>),
+    Straight(bool),
+    Year(i32),
+    Skyline(bool),
+    Tracked(bool),
+    Day(usize),
+    Level(usize),
+    Plot(usize),
+    Pan(usize, i32),
     Detail(usize),
     Save(Dataset, bool),
     Clear,
-    Apply,
     More(bool),
 }
 #[derive(Default)]
@@ -60,26 +81,34 @@ pub(super) struct Dashboard {
     error: bool,
     pub refresh: Option<Instant>,
     saved: Option<(Region, Option<Action>)>,
-    menu: Option<(Menu, Rect)>,
-    input: String,
-    offset: usize,
-    wheel: f32,
     scroll: f32,
     max: f32,
     pub(super) area: Rect,
-    table: Rect,
-
-    pan: f32,
-    pan_max: f32,
+    track: Rect,
+    drag: Option<(usize, f32)>,
+    tables: [Rect; 3],
+    tracks: [Rect; 3],
+    pan: [f32; 3],
+    pan_max: [f32; 3],
+    project_sort: usize,
+    project_asc: bool,
+    back: (usize, f32),
+    history_top: f32,
+    reveal_page: bool,
+    skyline: bool,
+    tracked: bool,
+    calendar: calendar::Cache,
+    day_tip: Option<(Rect, String)>,
+    tilt: Tween,
+    level: Option<usize>,
+    cursor: [usize; 2],
+    key_tip: Option<(f32, f32)>,
     metric: Metric,
     chart_type: usize,
     hidden: BTreeSet<String>,
     sort: usize,
     ascending: bool,
     columns: BTreeSet<usize>,
-    menu_ops: Vec<(String, Op)>,
-    cap: usize,
-    selected: bool,
     pending: bool,
     busy: bool,
     tooltip: Option<String>,
@@ -94,7 +123,6 @@ impl Dashboard {
             return;
         }
         self.loading = false;
-        self.menu_ops.clear();
         self.busy = false;
         if std::mem::take(&mut self.pending) {
             self.refresh = Some(Instant::now());
@@ -109,9 +137,9 @@ impl Dashboard {
         self.exported = self.export && !self.error;
         self.export = false;
         if let Some(r) = report {
-            if r.indexing {
-                self.refresh = Some(Instant::now() + Duration::from_secs(1));
-            }
+            self.refresh = Some(Instant::now() + if r.indexing { Duration::from_secs(1) } else { Duration::from_millis(r.midnight_ms.max(1000)) });
+            self.tracked &= chart::viewport(&r, true).len() < r.chart.len();
+            self.calendar = calendar::Cache::default();
             self.report = Some(r);
             self.fade = Some(Instant::now());
         }
@@ -124,6 +152,14 @@ impl App {
             return;
         }
         d.received(request, report);
+        if let Some(r) = &d.report {
+            let last = r.history_count.saturating_sub(1) / d.query.limit();
+            if !d.pending && !d.error && d.query.page > last {
+                d.query.page = last;
+                self.stats_request(Task::Load);
+                return;
+            }
+        }
         if d.report.is_some() && !d.error && d.query.range != self.settings.statistics_range {
             self.settings.statistics_range = d.query.range.clone();
             self.save_settings();
@@ -153,7 +189,7 @@ impl App {
             self.focused = selected;
         }
         self.stats.open = false;
-        self.stats.menu = None;
+        self.stats.drag = None;
         self.stats.refresh = None;
         self.refresh_docs = true;
     }
@@ -162,12 +198,14 @@ impl App {
         if d.busy && matches!(op, Op::Clear | Op::Save(..)) {
             return;
         }
-        if !matches!(op, Op::Filter(..) | Op::Column(..) | Op::Toggle) {
+        if !matches!(op, Op::Filter(..) | Op::Column(..) | Op::Toggle | Op::Skyline(_)) {
             self.focused = None;
         }
-        d.menu_ops.clear();
-        let preserve = matches!(op, Op::Reload | Op::Variants);
-        let menu = d.menu.take();
+        if matches!(op, Op::Date(_) | Op::Shift(_) | Op::Day(_) | Op::Reset | Op::Clear) {
+            d.tracked = false;
+            d.cursor = [0; 2];
+        }
+        let preserve = matches!(op, Op::Reload | Op::Variants | Op::Toggle | Op::Year(..) | Op::Interval(..) | Op::Group(..));
         d.tooltip = None;
         match op {
             Op::Close => {
@@ -180,37 +218,49 @@ impl App {
             }
             Op::Toggle => {
                 d.open = true;
+                d.tracked = false;
+                d.chart_type = chart::preference(self.settings.statistics_chart, d.metric);
                 d.saved = Some((self.focus, self.focused.take()));
                 self.focus = Region::Document;
                 d.query.range = self.settings.statistics_range.clone();
                 self.drawer = false;
             }
-            Op::Dismiss => return,
             Op::Menu(m) => {
-                d.offset = 0;
-                d.input = match m {
-                    Menu::Custom => d.report.as_ref().map(|r| format!("{} {}", r.from, r.to)).unwrap_or_default(),
-                    Menu::Search => d.query.search.clone(),
-                    _ => String::new(),
-                };
-                d.selected = !d.input.is_empty();
-                d.menu_ops.clear();
-                d.menu = Some((m, anchor));
+                self.show(Panel::Stats(m), anchor);
                 return;
             }
-            Op::Apply => {
-                if matches!(menu, Some((Menu::Custom, _))) {
-                    let mut words = d.input.split_whitespace();
-                    if let (Some(a), Some(b), None) = (words.next(), words.next(), words.next()) {
-                        d.query.range = Period::Custom(a.into(), b.into());
-                        d.query.shift = 0;
-                    } else {
-                        d.menu = menu;
-                        return;
-                    }
-                } else {
-                    d.query.search = d.input.trim().into();
-                }
+            Op::Search(s) => d.query.search = s,
+            Op::Straight(v) => {
+                self.settings.statistics_straight = v;
+                self.save_settings();
+                return;
+            }
+            Op::Year(n) => d.query.calendar_shift = (d.query.calendar_shift + n).clamp(-999, 0),
+            Op::Tracked(tracked) => {
+                d.tracked = tracked;
+                d.cursor[0] = 0;
+                return;
+            }
+            Op::Skyline(skyline) => {
+                d.skyline = skyline;
+                return;
+            }
+            Op::Day(i) => {
+                let Some(date) = d.report.as_ref().and_then(|r| r.days.keys().nth(i)).cloned() else { return };
+                d.query.range = Period::Custom(date.clone(), date);
+                d.query.shift = 0;
+            }
+            Op::Level(i) => {
+                d.level = (d.level != Some(i)).then_some(i);
+                return;
+            }
+            Op::Plot(i) => {
+                self.focused = Some(Action::Stats(Op::Plot(i)));
+                return;
+            }
+            Op::Pan(i, n) => {
+                d.pan[i] = (d.pan[i] + n as f32 * 112. * self.scale).clamp(0., d.pan_max[i]);
+                return;
             }
             Op::Clear => {
                 if d.error {
@@ -242,9 +292,6 @@ impl App {
                 if set.is_empty() {
                     d.query.filters.remove(&dim);
                 }
-                if matches!(menu, Some((Menu::Values(_), _))) {
-                    d.menu = menu;
-                }
             }
             Op::Reset => {
                 d.query.filters.clear();
@@ -258,14 +305,17 @@ impl App {
             }
             Op::Metric(metric) => {
                 d.metric = metric;
-                if !metric.additive() && matches!(d.chart_type, 2 | 4) {
-                    d.chart_type = 0
-                }
+                d.chart_type = chart::preference(self.settings.statistics_chart, d.metric);
                 return;
             }
             Op::Interval(i) => d.query.interval = i,
             Op::Chart(i) => {
+                if i >= 5 || !d.metric.additive() && matches!(i, 2 | 4) {
+                    return;
+                }
                 d.chart_type = i;
+                self.settings.statistics_chart = Some(i as u8);
+                self.save_settings();
                 return;
             }
             Op::Legend(name) => {
@@ -287,7 +337,7 @@ impl App {
                 if !d.columns.remove(&i) {
                     d.columns.insert(i);
                 }
-                d.menu = menu;
+                self.show(Panel::Stats(Menu::Columns), anchor);
                 return;
             }
             Op::More(projects) => {
@@ -297,8 +347,33 @@ impl App {
             Op::Variants => {
                 d.query.split_models = !d.query.split_models;
             }
-            Op::Page(n) => {
-                d.query.page = d.query.page.saturating_add_signed(n as isize);
+            Op::ProjectSort(i) => {
+                d.project_asc = d.project_sort == i && !d.project_asc;
+                d.project_sort = i;
+                return;
+            }
+            Op::Page(n) | Op::PageButton { target: n, .. } => {
+                d.query.page = n;
+                d.reveal_page = true;
+                self.stats_request(Task::Load);
+                return;
+            }
+            Op::PageSize(n) => {
+                d.query.page_size = n;
+                d.query.page = 0;
+                d.reveal_page = true;
+                self.stats_request(Task::Load);
+                return;
+            }
+            Op::History(chat) => {
+                if chat.is_some() {
+                    d.back = (d.query.page, d.scroll);
+                    d.query.page = 0;
+                    d.reveal_page = true;
+                } else {
+                    (d.query.page, d.scroll) = d.back;
+                }
+                d.query.history_chat = chat;
                 self.stats_request(Task::Load);
                 return;
             }
@@ -314,113 +389,12 @@ impl App {
                 return;
             }
         }
-        d.query.page = 0;
-        if d.menu.is_none() && !preserve {
+        if !preserve {
+            d.query.page = 0;
+            d.query.history_chat = None;
+            d.reveal_page = false;
             d.scroll = 0.;
         }
         self.stats_request(Task::Load);
-    }
-    pub(super) fn stats_event(&mut self, event: &Event, cx: &mut dyn WindowCx) -> bool {
-        let d = &mut self.stats;
-        let editing = matches!(d.menu, Some((Menu::Search | Menu::Custom | Menu::Values(_), _)));
-        match *event {
-            Event::Wheel { x, y, dx, dy, mods, .. } if d.area.contains(x, y) => {
-                if d.menu.is_some() {
-                    d.wheel -= dy * 3.;
-                    d.offset = d.offset.saturating_add_signed(d.wheel as isize);
-                    d.wheel = d.wheel.fract();
-                } else if d.table.contains(x, y) && (mods.shift || dx != 0.) {
-                    d.pan = (d.pan + if dx != 0. { dx } else { -dy } * 57. * self.scale).clamp(0., d.pan_max);
-                } else {
-                    d.scroll = (d.scroll - dy * 62. * self.scale).clamp(0., d.max);
-                }
-                true
-            }
-            Event::Text(ref s) => {
-                if editing && (if d.selected { 0 } else { d.input.len() }) + s.len() < 256 && !s.contains(char::is_control) {
-                    if std::mem::take(&mut d.selected) {
-                        d.input.clear();
-                    }
-                    d.menu_ops.clear();
-                    d.input.push_str(s);
-                    d.offset = 0;
-                }
-                true
-            }
-            Event::Preedit(_) | Event::Files { .. } => true,
-            Event::Key { key, mods, pressed: true, repeat } => {
-                if repeat && matches!(key, Key::Escape | Key::Enter | Key::Space) {
-                    return true;
-                }
-                let op = match key {
-                    Key::Escape => {
-                        if d.menu.is_some() {
-                            Op::Dismiss
-                        } else {
-                            Op::Close
-                        }
-                    }
-                    Key::Char('f' | 'F') if mods.ctrl => Op::Menu(Menu::Search),
-                    Key::Char('a' | 'A') if mods.ctrl && editing => {
-                        d.selected = true;
-                        return true;
-                    }
-                    Key::Backspace if editing => {
-                        d.menu_ops.clear();
-                        if std::mem::take(&mut d.selected) {
-                            d.input.clear();
-                        } else {
-                            d.input.pop();
-                        }
-                        d.offset = 0;
-                        return true;
-                    }
-                    Key::Enter if editing && !matches!(d.menu, Some((Menu::Values(_), _))) => Op::Apply,
-                    Key::Tab | Key::Enter | Key::Up | Key::Down | Key::Space if !editing || matches!(d.menu, Some((Menu::Values(_), _))) => {
-                        let is_menu = d.menu.is_some();
-                        let region = if is_menu { Region::Menu } else { Region::Document };
-                        let ops = self.surface.actions.iter().filter(|(_, a, r)| matches!(a, Action::Stats(_)) && *r == region).collect::<Vec<_>>();
-                        if key != Key::Enter && key != Key::Space {
-                            let back = mods.shift || key == Key::Up;
-                            let (pos, len) =
-                                if is_menu { (d.menu_ops.iter().position(|(_, op)| matches!(&self.focused,Some(Action::Stats(active)) if active==op)), d.menu_ops.len()) } else { (ops.iter().position(|(_, a, _)| Some(a) == self.focused.as_ref()), ops.len()) };
-                            if len == 0 {
-                                return true;
-                            }
-                            let i = if back { (pos.unwrap_or(0) + len - 1) % len } else { pos.map_or(0, |p| (p + 1) % len) };
-                            self.focused = Some(if is_menu {
-                                d.offset = d.offset.min(i).max((i + 1).saturating_sub(d.cap));
-                                Action::Stats(d.menu_ops[i].1.clone())
-                            } else {
-                                ops[i].1.clone()
-                            });
-                            return true;
-                        }
-                        let Some((id, Action::Stats(op), _)) = ops.into_iter().find(|(_, a, _)| self.focused.as_ref() == Some(a)) else { return true };
-                        let anchor = self.surface.tree.nodes.iter().find(|n| n.id == *id).map(|n| n.bounds).unwrap_or_default();
-                        self.stats_action(op.clone(), anchor, cx);
-                        return true;
-                    }
-                    Key::Home => {
-                        d.scroll = 0.;
-                        return true;
-                    }
-                    Key::End => {
-                        d.scroll = d.max;
-                        return true;
-                    }
-                    Key::PageDown | Key::PageUp => {
-                        d.scroll = (d.scroll + d.area.h * if key == Key::PageDown { 0.8 } else { -0.8 }).clamp(0., d.max);
-                        return true;
-                    }
-                    Key::Char('k' | 'K') if mods.ctrl && !editing => return false,
-                    _ => return true,
-                };
-                let anchor = Rect::new(d.area.x + 20., d.area.y + 44., 100., 1.);
-                self.stats_action(op, anchor, cx);
-                true
-            }
-            _ => false,
-        }
     }
 }

@@ -117,6 +117,7 @@ fn recent_insertion_and_project_chat_click_respect_the_drag_threshold() {
 fn sidebar_chat_docks_on_every_edge_and_exactly_between_panes() {
     for (x, y, side) in [(310., 385., Side::Left), (1240., 385., Side::Right), (770., 90., Side::Top), (770., 680., Side::Bottom)] {
         let mut a = scene(0);
+        a.settings.reduce_motion = true;
         let mut cx = Window::default();
         let id = a.chats.values().find(|c| c.meta.title == "История сообщений").unwrap().meta.id;
         frame(&mut a, 1280.);

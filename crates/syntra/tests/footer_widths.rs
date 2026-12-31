@@ -8,14 +8,14 @@ use syntra_core::{
     command::{PermissionMode, ProviderSettings},
     event::*,
     ids::*,
-    layout::Layout,
+    layout::{Destination, Layout, Side},
     records::*,
     session::SessionState,
     target::{Target, TargetPath},
 };
 use syntra_gfx::{
     a11y::{Role, Tree},
-    input::{Event, HitArea},
+    input::{Event, HitArea, Mods, MouseButton},
     shell::{Application, FrameInfo, FrameOutcome, Waker, WindowCx},
     text::{Gfx, TextBackend},
 };
@@ -45,9 +45,14 @@ impl Application for Scene {
     }
 }
 
-fn fixture(language: Language, theme: ThemeChoice) -> Scene {
+fn fixture(language: Language, theme: ThemeChoice, split: bool) -> Scene {
     let mut layout = Layout::new();
-    let tab = layout.open_tab(layout.focused(), 0).unwrap();
+    let mut tab = layout.open_tab(layout.focused(), 0).unwrap();
+    if split {
+        for _ in 0..2 {
+            tab = layout.open_at(Destination::Edge { pane: layout.focused(), side: Side::Right }).unwrap();
+        }
+    }
     let session = SessionId::fresh();
     layout.set_session(tab, Some(session)).unwrap();
     let settings = Settings { sidebar_open: false, language, theme, ..Default::default() };
@@ -112,6 +117,36 @@ fn fixture(language: Language, theme: ThemeChoice) -> Scene {
 }
 
 #[test]
+#[ignore = "Windows D3D11 context in the rightmost pane"]
+fn context_panel() {
+    for dpi in [100, 125, 150, 200] {
+        let scale = dpi as f32 / 100.;
+        let (width, height) = (1440 * dpi / 100, 760 * dpi / 100);
+        let mut screen = Offscreen::new(width, height, scale, false).unwrap();
+        for (language, theme, lang) in [(Language::Russian, ThemeChoice::Dark, "ru"), (Language::English, ThemeChoice::Light, "en")] {
+            let mut scene = fixture(language, theme, true);
+            scene.1 = 1440.;
+            screen.shot(&mut scene).unwrap();
+            let tree = scene.accessibility().unwrap();
+            let anchor = tree.nodes.iter().find(|n| n.role == Role::Button && (n.name.contains("87,7%") || n.name.contains("87.7%"))).unwrap().bounds;
+            let (x, y) = stage::center(anchor);
+            let mut desk = stage::Desk::default();
+            scene.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut desk);
+            scene.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE }, &mut desk);
+            let image = screen.shot(&mut scene).unwrap();
+            if let Some(dir) = env::var_os("SYNTRA_SHOTS") {
+                let path = Path::new(&dir).join(format!("context-{lang}-{dpi}.png"));
+                stage::png(File::create(path).unwrap(), width, height, &image.rgba);
+            }
+            let tree = scene.accessibility().unwrap();
+            let panel = tree.nodes.iter().find(|n| n.role == Role::Menu).unwrap().bounds;
+            assert!(panel.x >= 960. * scale && panel.w <= 320. * scale);
+            assert!((anchor.y - panel.bottom() - 6. * scale).abs() <= 1.);
+        }
+    }
+}
+
+#[test]
 #[ignore = "Windows D3D11 composer at eight widths and five scales"]
 fn footer_widths() {
     let widths = [800., 600., 450., 400., 350., 300., 250., 225., 225.];
@@ -122,7 +157,7 @@ fn footer_widths() {
         let strip = 100 * dpi / 100;
         let mut screen = Offscreen::new(stride, height, scale, false).unwrap();
         for (language, theme, lang) in [(Language::Russian, ThemeChoice::Dark, "ru"), (Language::English, ThemeChoice::Light, "en")] {
-            let mut scene = fixture(language, theme);
+            let mut scene = fixture(language, theme, false);
             let mut pixels = vec![];
             let mut previous = None;
             let mut baseline = None;
@@ -132,7 +167,7 @@ fn footer_widths() {
                 let tree = scene.accessibility().unwrap();
                 let field = tree.nodes.iter().find(|n| n.role == Role::Edit).unwrap().bounds;
                 let controls = tree.nodes.iter().filter(|n| n.role == Role::Button && n.bounds.y >= field.bottom()).collect::<Vec<_>>();
-                assert!(controls.iter().any(|n| n.name.contains("GPT-6.3 Astra") && n.name.contains("Fast")));
+                assert!(controls.iter().any(|n| n.name.contains("GPT-6.3 Astra") && n.name.contains("Fast")), "{width} {dpi} {lang} {field:?}");
                 assert!(controls.iter().any(|n| n.name.starts_with("12 ")));
                 assert!(controls.iter().any(|n| n.name.contains("Full access") || n.name.contains("Полный доступ")));
                 let mut x = field.x;

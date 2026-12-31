@@ -191,6 +191,7 @@ pub enum AgentEvent {
     MessageUnconfirmed {
         key: NativeId,
     },
+    Compacting(bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,6 +439,21 @@ pub struct ApprovalRequest {
     pub options: Vec<ApprovalOption>,
 }
 
+impl ApprovalRequest {
+    pub fn pinned_question(&self) -> bool {
+        matches!(&self.subject, ApprovalSubject::Questions(items) if !items.is_empty() && items.len() <= 16 && items.iter().all(|q| !q.secret && q.choices.len() <= 64))
+            && self.options.iter().any(|o| o.kind == ApprovalChoice::Answer && matches!(o.id.as_str(), "codex-input" | "claude-input" | "accept"))
+    }
+
+    pub fn question_key(&self) -> NativeId {
+        self.operation.clone().unwrap_or_else(|| format!("request-{}-{}", self.id.connection.0, self.id.serial).into())
+    }
+
+    pub fn conversational(&self) -> bool {
+        self.options.iter().any(|o| o.kind == ApprovalChoice::Answer && matches!(o.id.as_str(), "codex-input" | "claude-input"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalSubject {
@@ -538,6 +554,7 @@ pub enum WorkerStatus {
     Failed,
     Stopped,
     Lost,
+    Paused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -638,4 +655,5 @@ pub enum DisconnectReason {
     AccountMismatch,
     MissingHistory,
     HistoryUnverified,
+    StopUnconfirmed,
 }

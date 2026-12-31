@@ -152,3 +152,37 @@ fn reduced_motion_hidden_windows_and_resizing_settle_immediately() {
     assert!(app.frame(&mut g, frame).next.is_none());
     assert_eq!(app.space.x, app.settings.sidebar_width);
 }
+
+#[test]
+fn restored_tab_samples_the_intermediate_pane_even_below_minimum_width() {
+    let mut app = quiet(2);
+    let mut cx = Window::default();
+    let mut g = Gfx::new(TestText, 1024);
+    let start = Instant::now();
+    let draw = |app: &mut App, g: &mut Gfx<TestText>, ms| app.frame(g, FrameInfo { now: start + Duration::from_millis(ms), ..info(1280., 720.) });
+    let focus = app.layout.focused();
+    let other = *app.layout.focus_history().iter().find(|&&p| p != focus).unwrap();
+    let tab = app.layout.pane(other).unwrap().active.unwrap();
+    let id = app.session(tab).unwrap();
+    app.chats.get_mut(&id).unwrap().meta.title = "Разработка · Geometry 漢字 🦀 ".repeat(5);
+    app.layout.open_at(Destination::Root { side: Side::Right }).unwrap();
+    draw(&mut app, &mut g, 0);
+    let original = button(&app, &Action::Tab(tab));
+    app.run(Action::ZoomPane(focus), Rect::default(), &mut cx);
+    draw(&mut app, &mut g, 1);
+    draw(&mut app, &mut g, 250);
+    app.run(Action::ZoomPane(focus), Rect::default(), &mut cx);
+    draw(&mut app, &mut g, 251);
+    let mut widths = Vec::new();
+    for ms in [274, 302, 345, 460] {
+        draw(&mut app, &mut g, ms);
+        let visible = app.solved.area(other).unwrap();
+        assert_eq!(app.rails[&other].strip.w, visible.w);
+        let current = button(&app, &Action::Tab(tab));
+        assert!(current.right() <= visible.x + visible.w + 0.01);
+        widths.push(current.w);
+    }
+    assert!(widths.windows(2).all(|pair| pair[0] <= pair[1]), "{widths:?}");
+    assert!(widths[0] < widths[1] && widths[1] < original.w, "{widths:?}");
+    assert_eq!(button(&app, &Action::Tab(tab)), original);
+}

@@ -36,6 +36,9 @@ fn projects_pins_history_and_section_preferences_survive_restart() {
     s.move_to(center(from));
     s.node(Role::Button, "New chat · Meadow");
     s.shot("sidebar-project-hover");
+    s.hit(from);
+    s.shot("sidebar-toggle");
+    s.hit(from);
     let point = (to.x + 52., to.y + 2.);
     s.press(center(from), MouseButton::Left);
     s.move_to(point);

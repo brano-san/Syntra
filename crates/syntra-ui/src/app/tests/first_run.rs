@@ -21,7 +21,7 @@ fn put(id: u32, body: Body) -> Change {
 }
 
 fn prompt(id: u32, key: &NativeId, text: &str, delivery: Delivery) -> Change {
-    put(id, Body::User { key: key.clone(), text: text.into(), attachments: vec![], steering: false, delivery })
+    put(id, Body::User { answers: None, key: key.clone(), text: text.into(), attachments: vec![], steering: false, delivery })
 }
 
 fn answer(text: &str) -> Arc<Block> {
@@ -276,7 +276,7 @@ fn removing_or_taking_the_waiting_message_makes_the_chat_ready_again() {
         key(&mut a, &mut cx, Key::Enter, Mods::NONE);
         let effects = a.take_effects();
         let Some(Effect::Submit(first)) = effects.iter().find(|e| matches!(e, Effect::Submit(_))) else { panic!() };
-        let item = Arc::new(QueueItem { message: first.message.clone(), draft: Draft { text: "alpha".into(), ..Default::default() } });
+        let item = Arc::new(QueueItem { answers: None, message: first.message.clone(), draft: Draft { text: "alpha".into(), ..Default::default() } });
         a.update(Update::Queue { session: id, state: QueueView { items: vec![item.clone()], ..Default::default() } });
         a.update(Update::SubmissionResult { session: id, message: first.message.clone(), stored: true });
         settle(&mut a);
@@ -286,7 +286,7 @@ fn removing_or_taking_the_waiting_message_makes_the_chat_ready_again() {
             a.queue_action(id, item.message.clone(), QueueAction::Take(revision));
             a.update(Update::Taken { session: id, draft: Draft { revision, ..item.draft.clone() } });
         } else {
-            a.update(Update::QueueRemoved { session: id, item, index: 0 });
+            a.update(Update::QueueRemoved { session: id, item, index: 0, origin: crate::effect::QueueOrigin::Paused(QueuePause::Restart) });
         }
         a.update(Update::Queue { session: id, state: QueueView::default() });
         settle(&mut a);

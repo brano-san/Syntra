@@ -270,6 +270,18 @@ fn initialize(a: &mut AcpAdapter, caps: Value) -> Outbox {
     result(a, json!({"protocolVersion":1,"agentInfo":{"version":"1.0"},"agentCapabilities":caps}))
 }
 
+#[test]
+fn discovery_rejects_another_known_agent_before_opening_a_session() {
+    for name in ["Qwen Code", "qwen"] {
+        let mut a = AcpAdapter::probe(AcpAgent::OpenCode, LINK, SID, spec());
+        let mut start = Outbox::default();
+        a.started(0, &mut start);
+        let out = result(&mut a, json!({"protocolVersion":1,"agentInfo":{"name":name}, "agentCapabilities":{}}));
+        assert!(out.lines.is_empty());
+        assert!(matches!(out.account.as_slice(), [AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, .. }]));
+    }
+}
+
 fn ready(agent: AcpAgent, mut value: Value) -> (AcpAdapter, Outbox) {
     let mut a = AcpAdapter::new(agent, LINK, SID, spec());
     let open = initialize(&mut a, json!({"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{},"fork":{}}}));
@@ -425,7 +437,7 @@ fn silent_setup_and_configuration_expire_once_without_prompt_or_retry() {
 }
 
 #[test]
-fn only_interruption_limits_a_running_prompt_or_pending_approval() {
+fn missing_cancel_preserves_the_running_prompt_until_an_explicit_retry_or_result() {
     for completes in [false, true] {
         let mut a = active();
         assert_eq!(a.response_deadline(), None);
@@ -435,18 +447,16 @@ fn only_interruption_limits_a_running_prompt_or_pending_approval() {
         let mut out = Outbox::default();
         a.expire_response(Instant::now() + Duration::from_secs(86400), &mut out);
         assert!(out.events.is_empty() && out.lines.is_empty());
-        command(&mut a, AgentCommand::Interrupt { turn });
-        let deadline = a.response_deadline().unwrap();
+        command(&mut a, AgentCommand::Interrupt { turn: turn.clone() });
         if completes {
             result(&mut a, json!({"stopReason":"cancelled"}));
         }
-        a.expire_response(deadline, &mut out);
-        assert_eq!(out.events.is_empty(), completes);
+        a.expire_response(Instant::now() + Duration::from_secs(20), &mut out);
+        assert!(out.events.is_empty() && out.lines.is_empty());
         assert_eq!(a.response_deadline(), None);
-        assert!(out.lines.is_empty());
-        if !completes {
-            assert!(out.events.iter().any(|r| matches!(r.event, AgentEvent::TurnEnded { outcome: TurnOutcome::Unknown, .. })));
-        }
+        a.retry_interrupt(a.session, &turn);
+        let retried = command(&mut a, AgentCommand::Interrupt { turn });
+        assert_eq!(retried.lines.len(), usize::from(!completes));
     }
 }
 
@@ -1771,5 +1781,18 @@ fn fifth_acp_secret_inputs_stay_hidden_next_to_ordinary_words() {
     for title in ["Bearer abcdef", "sk-abcdef", "password: hunter2", "/srv/sk-learn"] {
         let out = frame(&mut active(), review_request(json!({"title":title,"kind":"read","rawInput":{"path":"file.rs"}})));
         assert!(!format!("{:?}", out.events).contains(title));
+    }
+}
+
+#[test]
+fn no_acp_agent_treats_a_live_message_as_another_prompt() {
+    for &agent in AcpAgent::ALL {
+        let (mut adapter, _) = ready(agent, config("ollama/qwen:14b"));
+        let sent = command(&mut adapter, send(Some("ollama/qwen:14b")));
+        adapter.written(sent.lines[0].message.as_ref().unwrap(), &mut Outbox::default());
+        let turn = adapter.turn.as_ref().unwrap().id.clone();
+        let out = command(&mut adapter, AgentCommand::Steer { turn, message: "follow".into(), text: "follow".into(), attachments: vec![] });
+        assert!(out.lines.is_empty());
+        assert!(out.events.iter().any(|e| matches!(&e.event, AgentEvent::CommandRejected { reason: RejectReason::Unsupported, .. })));
     }
 }

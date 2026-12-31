@@ -13,13 +13,15 @@ fn an_isolated_host_finds_providers_only_in_its_own_path() {
     for folder in [&allowed, &installed] {
         fs::create_dir_all(folder).unwrap();
     }
-    let install = |folder: &Path, name: &str| fs::copy(env!("CARGO_BIN_EXE_syntra-hostd"), folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))).unwrap();
+    let child = Path::new(env!("CARGO_BIN_EXE_syntra-hostd")).with_file_name("examples").join(format!("child{}", std::env::consts::EXE_SUFFIX));
+    let install = |folder: &Path, name: &str| fs::copy(&child, folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))).unwrap();
     install(&installed, "claude");
     install(&installed, "codex");
     fs::write(root.join(".profile"), "PATH=\"$HOME/.local/bin\"\n").unwrap();
     // SAFETY: This binary runs one test and configures its environment before starting the host.
     unsafe {
         std::env::set_var("HOME", &root);
+        std::env::set_var("USERPROFILE", &root);
         std::env::set_var("PATH", &allowed);
         std::env::set_var("SYNTRA_PATH_ONLY", "1");
     }

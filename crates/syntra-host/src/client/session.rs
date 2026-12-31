@@ -210,6 +210,12 @@ impl Session {
                     Ok(Action::Frame(ToHost::Request { id, ref request })) if transport.version.load(Ordering::Acquire) < 11 && request.requires_npm_protection() => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) })?;
                     }
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::InspectInstall(_) | Request::ReviewedInstall { .. } })) if transport.version.load(Ordering::Acquire) < 10 => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Reviewed installation requires host protocol 10")) })?;
+                    }
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::Install { .. } })) if transport.version.load(Ordering::Acquire) < 9 => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "CLI installation requires host protocol 9")) })?;
+                    }
                     Ok(Action::Frame(ToHost::Request { id, request: Request::ProcessUsage })) if transport.version.load(Ordering::Acquire) < 8 => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Process usage requires host protocol 8")) })?;
                     }
@@ -438,8 +444,13 @@ impl Session {
             }
             FromHost::Pong { nonce } => self.heartbeat.pong(nonce, shared),
             FromHost::Reply { id, result } => {
-                self.remove_upload(id);
-                if self.shared.lock().requests.remove(&id) {
+                let pending = if matches!(result, Ok(Reply::InstallProgress(_))) {
+                    self.shared.lock().requests.contains(&id)
+                } else {
+                    self.remove_upload(id);
+                    self.shared.lock().requests.remove(&id)
+                };
+                if pending {
                     self.shared.emit(HostEvent::Reply { id, result });
                 }
             }

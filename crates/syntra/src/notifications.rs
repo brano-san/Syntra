@@ -76,13 +76,14 @@ impl Desktop {
         }
     }
 
-    pub(super) fn receive(&self, app: &mut App, cx: &mut dyn WindowCx) {
-        let Some(service) = &self.0 else { return };
+    pub(super) fn receive(&self, app: &mut App, cx: &mut dyn WindowCx) -> bool {
+        let Some(service) = &self.0 else { return false };
+        let mut activated = false;
         for response in service.responses.try_iter() {
             match response {
                 Response::Access(access) => app.notification_access(access),
                 Response::Activate(dest) => {
-                    cx.activate();
+                    activated = true;
                     if let Some(dest) = dest {
                         app.activate_notification(dest, cx);
                     }
@@ -90,6 +91,7 @@ impl Desktop {
             }
             cx.request_frame();
         }
+        activated
     }
 }
 

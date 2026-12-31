@@ -75,13 +75,13 @@ struct Local {
 pub(crate) struct Installation(Result<Local, Option<Obstacle>>);
 
 impl Installation {
-    pub(crate) fn open() -> Result<Self, Failure> {
+    pub(crate) fn open(before_relaunch: impl FnOnce()) -> Result<Self, Failure> {
         let exe = std::env::current_exe().and_then(fs::canonicalize).map_err(io)?;
         let token = std::env::var(TOKEN).ok().and_then(|t| u128::from_str_radix(&t, 16).ok());
-        Self::at(exe, token, launch)
+        Self::at(exe, token, launch, before_relaunch)
     }
 
-    fn at(exe: PathBuf, token: Option<u128>, start: Start) -> Result<Self, Failure> {
+    fn at(exe: PathBuf, token: Option<u128>, start: Start, before_relaunch: impl FnOnce()) -> Result<Self, Failure> {
         let root = exe.parent().ok_or(Failure::Invalid)?.to_owned();
         let packaged = exists(&root.join(".syntra-managed"));
         if let Err(obstacle) = files::updatable(&exe, std::env::var_os("HOME").map(PathBuf::from)) {
@@ -120,6 +120,7 @@ impl Installation {
             local.users.unlock().map_err(io)?;
             if changed {
                 drop(gate);
+                before_relaunch();
                 start(&local.exe, Err(Failure::Restart))?;
                 return Err(Failure::Restart);
             }

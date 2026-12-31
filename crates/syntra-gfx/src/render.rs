@@ -55,6 +55,8 @@ pub mod kind {
     pub const TEXTURE: u32 = 3;
     pub const SHADOW: u32 = 5;
     pub const LCD_GLYPH: u32 = 7;
+    pub const BAND: u32 = 8;
+    pub const SEGMENT: u32 = 9;
 }
 
 #[repr(C)]
@@ -175,11 +177,16 @@ impl DrawList {
     }
 
     pub fn fade(&mut self, from: usize, k: f32) {
+        self.fade_range(from..self.instances.len(), k);
+    }
+
+    pub fn fade_range(&mut self, range: std::ops::Range<usize>, k: f32) {
         let k = k.clamp(0.0, 1.0);
         if k >= 1.0 {
             return;
         }
-        for i in self.instances.iter_mut().skip(from) {
+        let Some(items) = self.instances.get_mut(range) else { return };
+        for i in items {
             i.color = times_alpha(i.color, k);
             grayscale(i);
         }
@@ -250,6 +257,29 @@ impl DrawList {
         let (sin, cos) = degrees.to_radians().sin_cos();
         let points = CHEVRON_POINTS.map(|(fx, fy)| (center.0 + size * (fx * cos - fy * sin), center.1 + size * (fx * sin + fy * cos)));
         self.polyline(&points, stroke, color);
+    }
+
+    pub fn band(&mut self, left: (f32, f32, f32), right: (f32, f32, f32), color: Color, alpha: [f32; 2]) {
+        let (x, a, b) = left;
+        let (end, c, d) = right;
+        let y = a.min(c) - 1.;
+        let height = b.max(d) - y + 1.;
+        if end > x && height > 2. {
+            self.push(Rect::new(x, y, end - x, height), [a - y, b - y, c - y, d - y], color, alpha[0], alpha[1], kind::BAND);
+        }
+    }
+
+    pub fn stroke_path(&mut self, points: &[(f32, f32)], width: f32, color: Color) {
+        if !width.is_finite() || width <= 0. {
+            return;
+        }
+        let radius = width * 0.5;
+        let margin = radius + 1.;
+        for pair in points.windows(2) {
+            let ((x, y), (u, v)) = (pair[0], pair[1]);
+            let rect = Rect::new(x.min(u) - margin, y.min(v) - margin, (u - x).abs() + 2. * margin, (v - y).abs() + 2. * margin);
+            self.push(rect, [x - rect.x, y - rect.y, u - rect.x, v - rect.y], color, radius, 0., kind::SEGMENT);
+        }
     }
 
     pub fn polyline(&mut self, points: &[(f32, f32)], stroke: f32, color: Color) {

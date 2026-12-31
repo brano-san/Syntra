@@ -3,6 +3,24 @@ use super::*;
 use syntra_host::proto::HostErrorKind;
 
 #[test]
+fn installer_events_never_replace_the_final_reply_or_leak_into_other_requests() {
+    let replies = Requests::default();
+    let id = RequestId(7);
+    let other = replies.expect(RequestId(3));
+    replies.complete(id, Ok(Reply::InstallProgress(InstallProgress::Started)));
+    let rx = replies.register(id, true);
+    for _ in 0..50 {
+        replies.complete(id, Ok(Reply::InstallProgress(InstallProgress::Downloading)));
+    }
+    replies.complete(id, Ok(Reply::InstallFailed(syntra_core::maintenance::InstallError::TimedOut)));
+    let results: Vec<_> = rx.try_iter().collect();
+    assert_eq!(results.len(), InstallProgress::LIMIT + 1);
+    assert_eq!(results[0], Ok(Reply::InstallProgress(InstallProgress::Started)));
+    assert!(matches!(results.last(), Some(Ok(Reply::InstallFailed(_)))));
+    assert!(other.is_empty());
+}
+
+#[test]
 fn loss_before_registration_preserves_early_reply_and_resolves_waiters() {
     let replies = Requests::default();
     let pending = replies.expect(RequestId(1));

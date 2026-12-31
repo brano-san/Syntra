@@ -2,6 +2,8 @@ use super::*;
 
 pub(super) fn explanation(l: Lang, reason: DisconnectReason) -> &'static str {
     match (reason, l.0) {
+        (DisconnectReason::StopUnconfirmed, true) => "Прошлый сеанс отсоединён. Остановка его работы не подтверждена. История сохранена.",
+        (DisconnectReason::StopUnconfirmed, false) => "Previous session detached. Its work may still be running. Local history is preserved.",
         (DisconnectReason::MissingHistory, true) => "Ветка не найдена. Локальная история сохранена.",
         (DisconnectReason::MissingHistory, false) => "Thread not found. Your local history is safe.",
         (DisconnectReason::AccountMismatch, true) => "Открыт другой аккаунт. Войдите в исходный аккаунт.",
@@ -32,6 +34,10 @@ impl Review {
 }
 
 impl Chat {
+    pub(super) fn detached_copy(&self) -> bool {
+        self.meta.root.path.is_empty() && self.imported_copy()
+    }
+
     pub(super) fn imported_copy(&self) -> bool {
         self.meta.history.source.is_some()
             && self.meta.history.issue.is_none()
@@ -152,7 +158,7 @@ impl App {
         rows.push(Item::new(format!("{provider} · {}", l.target(&chat.meta.root.target)), Action::Disabled).value(project).help(if chat.meta.isolated_root() { l.t(L::Projectless) } else { chat.meta.root.path.as_ref() }));
         let enabled = self.settings.enabled(chat.meta.provider) && chat.status.connection.is_none();
         rows.push(Item::new(say("A new thread cannot see the previous context or tool state.", "Новой ветке недоступны история и состояние инструментов."), Action::Disabled));
-        if enabled {
+        if enabled && issue != DisconnectReason::StopUnconfirmed {
             rows.push(Item::new(say("Check original account and target again", "Проверить исходный аккаунт и среду ещё раз"), Action::Recover(id, false)));
         }
         if enabled && issue != DisconnectReason::AccountMismatch {
@@ -212,6 +218,10 @@ impl App {
         let Some(chat) = self.chats.get_mut(&id) else { return };
         chat.editor.prepend_context(text);
         self.effects.push(chat.save_draft());
+        if chat.detached_copy() {
+            self.show(Panel::Select(id, Selector::Project), Rect::default());
+            return;
+        }
         self.popup = None;
         self.focus_field(Field::Composer(id));
     }

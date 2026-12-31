@@ -20,7 +20,6 @@ pub struct SessionStatus {
     pub acp_mode: Option<String>,
     pub effective_model: Option<String>,
     pub turn: Option<Turn>,
-    pub force_stop_available: bool,
     pub interrupt_rejections: u64,
     pub wakeup_ms: Option<i64>,
     pub last_outcome: Option<TurnOutcome>,
@@ -28,7 +27,11 @@ pub struct SessionStatus {
     pub last_finished_turn: Option<NativeId>,
     pub approvals: Vec<PendingApproval>,
     pub async_questions: Option<(BlockId, Arc<[Question]>)>,
+    pub reply_question: Option<BlockId>,
+    pub compacting: bool,
+    pub stop_unconfirmed: bool,
     pub context: Option<ContextUsage>,
+    pub measured_model: Option<String>,
     pub turn_files: Option<Arc<TurnFiles>>,
     pub finished_turns: u32,
     pub worker_history: HashMap<NativeId, (u32, WorkerHistory)>,
@@ -142,6 +145,10 @@ pub enum Activity {
 }
 
 impl SessionStatus {
+    pub fn question_block(&self) -> Option<BlockId> {
+        self.async_questions.as_ref().map(|(id, _)| *id).or(self.reply_question)
+    }
+
     pub fn activity_with(&self, workers: &Workers) -> Activity {
         match self.activity() {
             Activity::Quiet if workers.has_running_agents() => Activity::Running,
@@ -156,7 +163,7 @@ impl SessionStatus {
     pub fn activity(&self) -> Activity {
         if self.approvals.iter().any(|pending| !pending.answered) {
             Activity::NeedsAnswer
-        } else if self.turn.is_some() {
+        } else if self.turn.is_some() || self.compacting {
             Activity::Running
         } else {
             Activity::Quiet
@@ -186,7 +193,15 @@ pub struct TurnRecord {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum QuestionChange {
+    Asked { block: BlockId, key: NativeId, request: Option<ApprovalId>, items: Arc<[Question]>, form: bool },
+    Confirmed(ApprovalId),
+    Failed(ApprovalId),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Change {
+    Question(QuestionChange),
     Turn(TurnRecord),
     Block { stream: Scope, patch: Patch },
     Workers(Workers),
@@ -207,6 +222,8 @@ impl Batch {
             .iter()
             .map(|change| match change {
                 Change::Block { patch, .. } => patch.weight(),
+                Change::Question(QuestionChange::Asked { items, .. }) => items.iter().map(|q| q.text.len() + q.header.len() + q.id.len() + q.choices.iter().map(|o| o.label.len() + o.description.len()).sum::<usize>()).sum(),
+                Change::Question(_) => size_of::<Change>(),
                 Change::Workers(_) => size_of::<Change>(),
                 Change::Turn(turn) => size_of::<Change>() + turn.summary.as_ref().map_or(0, |summary| summary.weight()) + turn.git.as_ref().map_or(0, |git| git.head.capacity() + git.worktree.capacity()),
                 Change::Status(s) => size_of::<SessionStatus>() + s.turn_files.as_ref().map_or(0, |files| files.bytes + (files.files.len() + files.review.len()) * 64),
@@ -260,6 +277,7 @@ pub struct SessionState {
     turn_start: u32,
     deferred_prompt: Option<NativeId>,
     recorded_end: u32,
+    questions: Vec<QuestionChange>,
     finished: Vec<TurnRecord>,
     usage: Option<TurnUsage>,
     turn_settings: Option<ProviderSettings>,
@@ -268,6 +286,7 @@ pub struct SessionState {
     edits: Edits,
     closed_approvals: HashSet<ApprovalId>,
     unwritten_replies: HashSet<ApprovalId>,
+    input_receipts: HashMap<ApprovalId, bool>,
     flushed: u64,
     revision: u64,
     workers_dirty: bool,
@@ -296,6 +315,7 @@ impl SessionState {
             turn_start: 0,
             deferred_prompt: None,
             recorded_end: resume.next_block,
+            questions: Vec::new(),
             finished: vec![],
             usage: None,
             turn_settings: None,
@@ -304,6 +324,7 @@ impl SessionState {
             edits: Edits::default(),
             closed_approvals: HashSet::new(),
             unwritten_replies: HashSet::new(),
+            input_receipts: HashMap::new(),
             flushed: resume.through,
             revision: resume.through,
             workers_dirty: false,
@@ -395,6 +416,8 @@ impl SessionState {
             stream.errors.clear();
         }
         self.status.async_questions = None;
+        self.status.compacting = false;
+        self.status.reply_question = None;
         self.status.link = Link::Connecting;
         self.status.worker_history.clear();
         self.status.connection = Some(connection);
@@ -407,19 +430,43 @@ impl SessionState {
         self.status.context = None;
         self.closed_approvals.clear();
         self.unwritten_replies.clear();
+        self.input_receipts.clear();
         self.changed_status();
     }
 
     pub fn queue_message(&mut self, at_ms: i64, key: NativeId, text: Arc<str>, attachments: Vec<Attachment>, steering: bool) -> u64 {
         self.revision += 1;
-        self.status_dirty |= self.status.async_questions.take().is_some();
+        self.status_dirty |= self.status.async_questions.take().is_some() | self.status.reply_question.take().is_some();
         self.main.transcript.user_message(at_ms, key, text, attachments, steering, Delivery::Queued);
         self.revision
+    }
+
+    pub fn stop_unconfirmed(&mut self, turn: &NativeId) {
+        if self.status.turn.as_ref().is_some_and(|t| t.id == *turn && t.interrupting) && !self.status.stop_unconfirmed {
+            self.status.stop_unconfirmed = true;
+            self.changed_status();
+        }
+    }
+
+    pub fn question_message(&mut self, message: &NativeId, answers: Arc<crate::records::QuestionReply>) {
+        if self.id == answers.session {
+            self.main.transcript.question_message(message, answers);
+        }
+    }
+
+    pub fn question_reply(&mut self, id: ApprovalId, answers: &crate::command::Answers) {
+        if let Some(p) = self.status.approvals.iter().find(|p| p.request.id == id && !p.answered) {
+            if let Some(reply) = crate::records::QuestionReply::from_request(self.id, p.block, &p.request, answers) {
+                self.main.transcript.question_reply(p.block, reply)
+            }
+        }
     }
 
     pub fn interrupting(&mut self, turn: &NativeId) -> bool {
         let Some(current) = self.status.turn.as_mut().filter(|current| current.id == *turn) else { return false };
         current.interrupting = true;
+        self.status.stop_unconfirmed = false;
+        self.status.compacting = false;
         self.changed_status();
         true
     }
@@ -432,13 +479,6 @@ impl SessionState {
     pub fn wakeup(&mut self, at_ms: Option<i64>) {
         if self.status.wakeup_ms != at_ms {
             self.status.wakeup_ms = at_ms;
-            self.changed_status();
-        }
-    }
-
-    pub fn offer_force_stop(&mut self, turn: &NativeId) {
-        if self.status.turn.as_ref().is_some_and(|t| t.id == *turn && t.interrupting) && !self.status.force_stop_available {
-            self.status.force_stop_available = true;
             self.changed_status();
         }
     }
@@ -466,20 +506,29 @@ impl SessionState {
         let SessionEvent { at_ms, scope, event, .. } = envelope;
         let foreground = scope == Scope::Foreground;
         if foreground && matches!(event, AgentEvent::TextDelta { .. } | AgentEvent::TextFinished { .. } | AgentEvent::UserMessage { .. } | AgentEvent::Disconnected { .. }) {
-            self.status_dirty |= self.status.async_questions.take().is_some();
+            self.status_dirty |= self.status.async_questions.take().is_some() | self.status.reply_question.take().is_some();
         }
         match event {
+            AgentEvent::Compacting(compacting) => {
+                if foreground && self.status.turn.as_ref().is_none_or(|t| !t.interrupting) {
+                    self.status_dirty |= self.status.compacting != compacting;
+                    self.status.compacting = compacting;
+                }
+            }
             AgentEvent::AsyncQuestions { key, turn, questions } => {
                 if foreground && self.main.turn.as_ref() == Some(&turn) && !questions.is_empty() {
                     if let Some(id) = self.main.transcript.message_id(&key) {
+                        self.questions.push(QuestionChange::Asked { block: id, key, request: None, items: questions.clone(), form: false });
                         self.status.async_questions = Some((id, questions));
                         self.status_dirty = true;
                     }
                 }
             }
             AgentEvent::Ready(ready) if foreground => {
-                self.status.effective_model = None;
-                self.status.context = None;
+                if self.status.ready.as_ref().is_none_or(|prior| prior.external_id != ready.external_id) || self.status.applied.as_ref().is_none_or(|s| s.model != ready.settings.model) {
+                    self.status.effective_model = None;
+                    self.status.context = None;
+                }
                 self.status.link = Link::Ready;
                 self.status.applied = Some(ready.settings.clone());
                 self.status.ready = Some(ready);
@@ -497,7 +546,9 @@ impl SessionState {
                     self.reported_model = Some(id.clone());
                 }
                 if foreground && self.status.effective_model.as_ref() != Some(&id) {
-                    self.status.context = None;
+                    if self.status.effective_model.as_ref().or_else(|| self.status.applied.as_ref()?.model.as_ref()) != Some(&id) {
+                        self.status.context = None;
+                    }
                     self.status.effective_model = Some(id);
                     self.status_dirty = true;
                 }
@@ -515,8 +566,10 @@ impl SessionState {
                     self.status_dirty |= self.status.context.take().is_some();
                 }
             }
-            AgentEvent::Context(context) if foreground => {
+            AgentEvent::Context(mut context) if foreground => {
+                context.window_tokens = context.window_tokens.filter(|w| *w > 0).or_else(|| self.status.context?.window_tokens);
                 self.status_dirty |= self.status.context != Some(context);
+                self.status.measured_model.clone_from(&self.status.effective_model);
                 self.status.context = Some(context);
             }
             AgentEvent::Disconnected { reason, detail, resumable } if foreground => self.disconnected(at_ms, reason, detail, resumable),
@@ -549,6 +602,7 @@ impl SessionState {
             AgentEvent::ApprovalRequested(request) => self.approval_requested(at_ms, scope, request),
             AgentEvent::ApprovalResolved { id, resolution } => self.close_approval(at_ms, id, resolution),
             AgentEvent::ApprovalReplyFailed { id, retryable: true } => {
+                self.questions.push(QuestionChange::Failed(id));
                 self.reply_failed(id);
             }
             AgentEvent::ApprovalReplyFailed { id, .. } => self.close_approval(at_ms, id, ApprovalResolution::Withdrawn),
@@ -586,6 +640,8 @@ impl SessionState {
             }
             AgentEvent::UserTurnConfirmed { turn, message } => {
                 if let Some(active) = self.status.turn.as_mut().filter(|a| foreground && a.id == turn && matches!(a.origin, TurnOrigin::Unknown)) {
+                    let prompt = self.main.transcript.message_id(&message);
+                    self.main.transcript.turn_prompt(prompt);
                     active.origin = TurnOrigin::User { message };
                     self.status_dirty = true;
                 }
@@ -595,6 +651,7 @@ impl SessionState {
                     if let Some(id) = id {
                         active.origin = TurnOrigin::Worker { id };
                     }
+                    self.main.transcript.turn_prompt(None);
                     self.deferred_prompt = Some(pending);
                     self.status_dirty = true;
                 }
@@ -612,22 +669,27 @@ impl SessionState {
                 if let Some(active) = self.status.turn.as_mut().filter(|t| foreground && t.id == turn && t.interrupting) {
                     active.interrupting = false;
                     self.status.interrupt_rejections = self.status.interrupt_rejections.wrapping_add(1);
-                    self.status.force_stop_available = false;
+                    self.status.stop_unconfirmed = false;
                     self.status_dirty = true;
                     self.main.transcript.notice(at_ms, Severity::Warning, detail, None);
                 }
             }
             AgentEvent::CommandRejected { message, detail, reason } => {
                 let failed = foreground && message.is_some() && detail.is_some() && self.main.turn.is_none() && reason == crate::command::RejectReason::Refused;
+                let prompt = message.as_ref().and_then(|key| self.main.transcript.message_id(key));
                 if let Some(message) = message {
-                    self.main.transcript.delivered(&message, Delivery::Rejected);
+                    self.main.transcript.delivered(&message, if reason == crate::command::RejectReason::Unconfirmed { Delivery::Unconfirmed } else { Delivery::Rejected });
                 }
                 if let Some(detail) = detail {
                     if failed {
                         self.status.failure = Some(FailureKind::classify(&detail));
                         self.status_dirty = true;
                     }
-                    self.main.transcript.notice(at_ms, if failed { Severity::Error } else { Severity::Warning }, detail, None);
+                    if let Some(extra) = detail.strip_prefix(crate::failure::CYBER_BLOCKED).filter(|_| failed) {
+                        self.main.transcript.rejected_cyber(at_ms, prompt, extra);
+                    } else {
+                        self.main.transcript.notice(at_ms, if failed { Severity::Error } else { Severity::Warning }, detail, None);
+                    }
                 }
             }
             AgentEvent::Notice { severity: Severity::Error, text, detail } => {
@@ -643,7 +705,7 @@ impl SessionState {
             }
             event => {
                 if foreground && matches!(event, AgentEvent::HistoryBoundary { compacted: true, .. }) {
-                    self.status_dirty |= self.status.context.take().is_some();
+                    self.status_dirty |= self.status.context.take().is_some() | std::mem::take(&mut self.status.compacting);
                 }
                 transcribe(&mut self.stream_mut(scope).transcript, at_ms, event);
             }
@@ -704,6 +766,7 @@ impl SessionState {
             self.usage = None;
             self.deferred_prompt = None;
             self.status.async_questions = None;
+            self.status.reply_question = None;
             self.turn_settings = self.status.applied.clone();
             self.reported_model = None;
             self.multiple_models = false;
@@ -715,6 +778,7 @@ impl SessionState {
             }
             .unwrap_or(self.first_turn_block as u32)
             .max(self.recorded_end);
+            self.main.transcript.turn_prompt((self.turn_start < self.first_turn_block as u32).then_some(BlockId(self.turn_start)));
             self.status.turn_files = None;
             self.edits = Edits::default();
             if self.status.failure.is_none() || !matches!(origin, TurnOrigin::Worker { .. }) {
@@ -747,6 +811,9 @@ impl SessionState {
         if let TurnOutcome::Failed { message } = &mut outcome {
             *message = stream.transcript.failure(at_ms, &mut stream.errors, std::mem::take(message), None);
         }
+        if outcome == TurnOutcome::Completed {
+            stream.transcript.resolve_cyber_warning();
+        }
         if outcome == TurnOutcome::Interrupted {
             stream.transcript.notice(at_ms, Severity::Info, phrase!("Stopped", "Остановлено").into(), None);
         }
@@ -766,8 +833,14 @@ impl SessionState {
             self.close_approval(at_ms, id, ApprovalResolution::Withdrawn);
         }
         if owner.is_none() {
+            for (id, _) in self.input_receipts.drain() {
+                self.main.transcript.question_delivery(id, Delivery::Unconfirmed);
+                self.questions.push(QuestionChange::Failed(id));
+            }
             if self.deferred_prompt.is_some() && self.main.transcript.len() == self.first_turn_block && outcome == TurnOutcome::Completed {
                 self.deferred_prompt = None;
+                self.status.compacting = false;
+                self.status.stop_unconfirmed = false;
                 self.status.turn = None;
                 self.status_dirty = true;
                 return;
@@ -783,6 +856,12 @@ impl SessionState {
                     .turn_summary(duration, crate::transcript::TurnSummary { started_ms: current.started_ms, ended_ms: at_ms, model, effort: settings.and_then(|s| s.effort.clone()), fast: settings.map(|s| s.fast), usage: self.usage, ..Default::default() });
                 if outcome == TurnOutcome::Completed && !after_failure {
                     self.main.transcript.finish_reply(self.first_turn_block as u32, duration, summary.clone());
+                    if self.status.async_questions.is_none() && !current.interrupting && !matches!(current.origin, TurnOrigin::Worker { .. }) {
+                        self.status.reply_question = self.main.transcript.live().filter(|b| b.id.0 >= self.first_turn_block as u32).last().and_then(|block| match &block.body {
+                            crate::transcript::Body::Assistant { text, complete: true, .. } if asks_for_choice(text) => Some(block.id),
+                            _ => None,
+                        });
+                    }
                 }
                 Some(summary)
             });
@@ -813,8 +892,9 @@ impl SessionState {
                     completed: outcome == TurnOutcome::Completed,
                 });
             }
+            self.status.compacting = false;
             self.status.turn = None;
-            self.status.force_stop_available = false;
+            self.status.stop_unconfirmed = false;
             self.status_dirty = true;
             if after_failure || outcome != TurnOutcome::Completed {
                 self.status.async_questions = None;
@@ -845,6 +925,11 @@ impl SessionState {
         if worker.is_none() && request.blocking && self.main.turn.is_some() {
             self.main.transcript.request_interval(at_ms, true);
         }
+        if worker.is_none() && request.pinned_question() {
+            if let ApprovalSubject::Questions(items) = &request.subject {
+                self.questions.push(QuestionChange::Asked { block, key: request.question_key(), request: Some(request.id), items: items.clone().into(), form: !request.conversational() });
+            }
+        }
         self.status.approvals.push(PendingApproval { request, worker, block, answered: false, failures: 0 });
         self.status_dirty = true;
     }
@@ -855,6 +940,12 @@ impl SessionState {
         }
         if resolution != ApprovalResolution::Withdrawn && self.status.approvals.iter().any(|p| p.request.id == id && p.answered) {
             self.unwritten_replies.insert(id);
+            if let Some(a) = self.status.approvals.iter().find(|a| a.request.id == id && matches!(a.request.subject, ApprovalSubject::Questions(_))) {
+                self.input_receipts.insert(id, !a.request.options.iter().any(|o| o.id == "codex-input"));
+            }
+        }
+        if resolution == ApprovalResolution::Withdrawn {
+            self.questions.push(QuestionChange::Failed(id));
         }
         self.main.transcript.approval_resolved(id, resolution);
         if self.status.approvals.iter().any(|p| p.request.id == id && p.request.blocking && p.worker.is_none()) {
@@ -865,13 +956,33 @@ impl SessionState {
         self.status_dirty = true;
     }
 
+    pub fn confirm_input(&mut self, id: ApprovalId) {
+        if let Some(confirmed) = self.input_receipts.get_mut(&id) {
+            *confirmed = true;
+            self.finish_input(id);
+        }
+    }
+
+    fn finish_input(&mut self, id: ApprovalId) {
+        if !self.unwritten_replies.contains(&id) && self.input_receipts.get(&id) == Some(&true) {
+            self.input_receipts.remove(&id);
+            self.main.transcript.question_delivery(id, Delivery::Accepted);
+            self.questions.push(QuestionChange::Confirmed(id));
+            self.revision += 1;
+        }
+    }
+
     pub fn approval_written(&mut self, id: ApprovalId) {
-        self.unwritten_replies.remove(&id);
+        if self.unwritten_replies.remove(&id) {
+            self.finish_input(id);
+        }
     }
 
     pub fn approval_withdrawn(&mut self, id: ApprovalId) {
         if self.unwritten_replies.remove(&id) {
+            self.input_receipts.remove(&id);
             self.revision += 1;
+            self.questions.push(QuestionChange::Failed(id));
             self.main.transcript.approval_resolved(id, ApprovalResolution::Withdrawn);
         }
     }
@@ -937,6 +1048,7 @@ impl SessionState {
             };
             self.note(at_ms, text);
         }
+        self.input_receipts.clear();
         if !self.unwritten_replies.is_empty() {
             self.unwritten_replies.clear();
             self.unconfirmed_reply(at_ms);
@@ -952,9 +1064,10 @@ impl SessionState {
         }
         self.status.link = if quiet { Link::Idle } else { Link::Lost { reason, detail, resumable } };
         self.status.acp_mode = None;
-        self.status.connection = None;
         self.status.wakeup_ms = None;
-        self.status.force_stop_available = false;
+        self.status.compacting = false;
+        self.status.connection = None;
+        self.status.stop_unconfirmed = false;
         self.status.last_finished_turn = None;
         self.status.turn_files = None;
         self.edits = Edits::default();
@@ -966,7 +1079,7 @@ impl SessionState {
     }
 
     pub fn has_changes(&self) -> bool {
-        self.workers_dirty || self.status_dirty || self.main.transcript.is_dirty() || self.streams.values().any(|stream| stream.transcript.is_dirty())
+        !self.questions.is_empty() || self.workers_dirty || self.status_dirty || self.main.transcript.is_dirty() || self.streams.values().any(|stream| stream.transcript.is_dirty())
     }
 
     pub fn take_batch(&mut self) -> Option<Batch> {
@@ -982,6 +1095,7 @@ impl SessionState {
             changes.extend(stream.transcript.take_patches().into_iter().map(|patch| Change::Block { stream: scope.clone(), patch }));
             stream.transcript.evict(LIVE_BLOCKS, LIVE_BYTES);
         }
+        changes.extend(self.questions.drain(..).map(Change::Question));
         changes.extend(self.finished.drain(..).map(Change::Turn));
         if std::mem::take(&mut self.workers_dirty) {
             changes.push(Change::Workers(self.workers.clone()));
@@ -999,7 +1113,7 @@ impl SessionState {
         let (workers, offline) = (&self.workers, self.status.connection.is_none());
         let finished = |id: &NativeId| {
             workers.get(id).is_none_or(|worker| match worker.status {
-                WorkerStatus::Completed | WorkerStatus::Failed | WorkerStatus::Stopped => true,
+                WorkerStatus::Completed | WorkerStatus::Failed | WorkerStatus::Stopped | WorkerStatus::Paused => true,
                 WorkerStatus::Lost => offline,
                 _ => false,
             })
@@ -1023,6 +1137,69 @@ impl SessionState {
             }
         }
     }
+}
+
+pub fn asks_for_choice(text: &str) -> bool {
+    if text.len() > 16_384 || text.contains("```") || text.contains("~~~") {
+        return false;
+    }
+    let mut choices = 0;
+    for line in text.lines().rev().filter(|s| !s.trim().is_empty()) {
+        if line.starts_with("    ") || line.starts_with('\t') {
+            return false;
+        }
+        let line = line.trim();
+        if let Some(choice) = ["- ", "* ", "• ", "+ "].iter().find_map(|prefix| line.strip_prefix(prefix)) {
+            if choice.trim().is_empty() || choice.starts_with('>') || choice.len() > 1024 {
+                return false;
+            }
+            choices += 1;
+            continue;
+        }
+        let question = line.trim_matches(['*', '_']).trim().to_lowercase();
+        return (2..=12).contains(&choices)
+            && question.ends_with('?')
+            && [
+                "which ",
+                "what would you ",
+                "what do you ",
+                "what should ",
+                "how should ",
+                "how would you ",
+                "would you ",
+                "do you want ",
+                "do you prefer ",
+                "should i ",
+                "shall i ",
+                "can you choose ",
+                "какой ",
+                "какую ",
+                "какие ",
+                "каким ",
+                "какое ",
+                "что выб",
+                "что предпоч",
+                "что делаем",
+                "что сделать",
+                "что дальше",
+                "как поступ",
+                "как продолж",
+                "как лучше ",
+                "как хотите",
+                "как хочешь",
+                "куда ",
+                "нужно ли ",
+                "хотите ",
+                "хочешь ",
+                "выберите ",
+                "выбери ",
+                "продолжить",
+                "запросить ",
+            ]
+            .iter()
+            .any(|prefix| question.starts_with(prefix));
+    }
+    false
 }
 
 fn worker_state(worker: &Worker) -> (WorkerKind, u32, WorkerStatus) {

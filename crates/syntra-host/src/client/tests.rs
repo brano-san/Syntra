@@ -83,6 +83,46 @@ fn git_protocol_eight_keeps_both_boolean_fields_and_rejects_notices() {
 }
 
 #[test]
+fn installation_keeps_its_released_wire_positions_and_versions() {
+    use syntra_core::event::ProviderKind::Codex;
+    use syntra_core::maintenance::{InstallError, InstallProgress, Installer, Inventory};
+    let install = Request::Install { provider: Codex, installer: Installer::Official };
+    let inspect = Request::InspectInstall(Codex);
+    let reviewed = Request::ReviewedInstall { provider: Codex, installer: Installer::Npm, preview: "a".into() };
+    let codex = postcard::to_stdvec(&Codex).unwrap();
+    assert_eq!(postcard::to_stdvec(&install).unwrap(), [&[16], codex.as_slice(), &[0]].concat());
+    assert_eq!(postcard::to_stdvec(&inspect).unwrap(), [&[17], codex.as_slice()].concat());
+    assert_eq!(postcard::to_stdvec(&reviewed).unwrap(), [&[18], codex.as_slice(), &[1, 1, b'a']].concat());
+    let replies = [Reply::Inventory(Inventory::default()), Reply::InstallFailed(InstallError::TimedOut), Reply::InstallProgress(InstallProgress::Started), Reply::NpmDownloaded { prefix: String::new() }];
+    assert_eq!(replies.map(|reply| postcard::to_stdvec(&reply).unwrap()[0]), [14, 15, 16, 17]);
+
+    let (tx, commands) = bounded(4);
+    let (responses, rx) = bounded(4);
+    let (events, seen) = bounded(4);
+    let transport = Transport::channels(tx, rx);
+    let negotiated = transport.version.clone();
+    let host = connect(
+        transport,
+        Box::new(move |e| {
+            let _ = events.send(e);
+        }),
+        |_| Ok(()),
+    )
+    .unwrap();
+    responses.send(FromHost::Welcome { facts: crate::server::facts() }).unwrap();
+    let wait = Duration::from_secs(2);
+    assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Ready(_))));
+    for (request, needed) in [(install, 9), (inspect, 10), (reviewed, 10)] {
+        negotiated.store(needed - 1, Ordering::Release);
+        let id = host.request(request.clone());
+        assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+        negotiated.store(needed, Ordering::Release);
+        let id = host.request(request.clone());
+        assert_eq!(commands.recv_timeout(wait).unwrap(), ToHost::Request { id, request });
+    }
+}
+
+#[test]
 fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspection() {
     use syntra_core::git::{AgentEdit, EditAction, GitQuery};
     let (tx, commands) = bounded(4);
@@ -107,6 +147,8 @@ fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspecti
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let launch = Launch { program: Program::Named("codex".into()), cwd: "/repo".into(), args: vec![], env: vec![] };
     let id = host.request(Request::Maintenance { launch, provider: syntra_core::event::ProviderKind::Codex, install: None });
+    assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+    let id = host.request(Request::Install { provider: syntra_core::event::ProviderKind::Codex, installer: syntra_core::maintenance::Installer::Official });
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let id = host.request(Request::ProcessUsage);
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));

@@ -47,7 +47,9 @@ pub(super) fn usage_status(app: &App, scope: &QuotaScope, q: Option<&QuotaEntry>
     if matches!(setup, Some(ProviderSetup::Checking)) || matches!(app.hosts.get(&scope.target), Some(HostStatus::Connecting)) {
         return l.t(L::Checking);
     }
-    if matches!(setup, Some(ProviderSetup::Missing { .. } | ProviderSetup::Failed { .. } | ProviderSetup::Foreign { .. })) || matches!(availability, Some(QuotaAvailability::Failed { .. } | QuotaAvailability::Unsupported)) {
+    if matches!(setup, Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Incompatible { .. } | ProviderSetup::Failed { .. } | ProviderSetup::Foreign { .. }))
+        || matches!(availability, Some(QuotaAvailability::Failed { .. } | QuotaAvailability::Unsupported))
+    {
         return say("Unavailable", "Недоступно");
     }
     if matches!(availability, Some(QuotaAvailability::Unlimited)) {
@@ -469,7 +471,7 @@ impl App {
             && self.settings.enabled(scope.provider)
             && !matches!(self.checks.get(scope), Some(Check::Cooldown(_)))
             && (scope.target.is_local() || matches!(self.hosts.get(&scope.target), Some(HostStatus::Ready(_))))
-            && !matches!(self.setup.get(&(scope.provider, scope.target.clone(), scope.login)), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }))
+            && !matches!(self.setup.get(&(scope.provider, scope.target.clone(), scope.login)), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Incompatible { .. } | ProviderSetup::Foreign { .. }))
             && !self.quota.entry(scope).is_some_and(|q| matches!(q.availability, QuotaAvailability::SignedOut | QuotaAvailability::Unsupported))
     }
 
@@ -615,7 +617,7 @@ impl App {
         let centered = 2. * area.right() - self.size.w;
         let available = if centered >= 48. * k { centered.min(area.w) } else { area.w };
         let drag = (available - 48. * k).clamp(0., 64. * k);
-        let r = Rect::new(area.right() - available, area.y, available, area.h).inset(drag * 0.5, 4. * k);
+        let r = Rect::new(area.right() - available, area.y, available, area.h).inset(drag * 0.5, 3. * k);
         let l = Lang(ui.russian);
         let p = ui.palette;
         let now = ui.now_ms;
@@ -888,7 +890,13 @@ impl App {
                     };
                     let action = match self.hosts.get(target) {
                         Some(HostStatus::Lost { .. } | HostStatus::Idle) | None if matches!(target, Target::Wsl(_)) => Action::Connect(target.clone()),
-                        _ if matches!(self.setup.get(&(provider, target.clone(), scope.login)), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. })) => Action::ManageProviders,
+                        _ if matches!(
+                            self.setup.get(&(provider, target.clone(), scope.login)),
+                            Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Incompatible { .. } | ProviderSetup::Foreign { .. })
+                        ) =>
+                        {
+                            Action::ManageProviders
+                        }
                         _ => action,
                     };
                     let mut row = Item::new(hint, action);

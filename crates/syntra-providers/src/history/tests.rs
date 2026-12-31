@@ -594,7 +594,7 @@ fn every_provider_decides_how_history_is_handled() {
         };
         assert!(format.discover(&file, false));
         assert!(!format.discover("projects/../auth.json", false));
-        assert_eq!(format.page(8), 8..16);
+        assert_eq!(format.page(8), 8..28);
         let mut parser = format.preview(TargetPath { target: Target::Local, path: file.into() }, 1, data.len() as u64);
         for line in data.lines() {
             parser.line(line.as_bytes()).unwrap();
@@ -707,4 +707,24 @@ fn desktop_browser_marker_and_namespace_survive_import() {
     let archive = parser.import().unwrap();
     assert!(archive.records.iter().any(|(_, r)| matches!(r,Record::Tool{operation,..} if operation.title=="cua_repl/js")));
     assert!(archive.records.iter().any(|(_, r)| matches!(r,Record::Assistant{text,..} if text==marker && syntra_core::directives::readable(text)=="Обнаружил недоступность браузерного подключения")));
+}
+
+#[test]
+fn import_titles_exclude_internal_markup_and_never_expose_raw_ids() {
+    let mut parser = codex_parser();
+    for line in [
+        r#"{"type":"session_meta","payload":{"id":"12345678-1000-4000-8000-000000000001"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"user_message","message":"<system-reminder>internal text</system-reminder>"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"user_message","message":"<environment_context>internal</environment_context>\nПодготовить отчёт"}}"#,
+    ] {
+        parser.line(line.as_bytes()).unwrap();
+    }
+    assert_eq!(parser.finish_preview(true).unwrap().title, "Подготовить отчёт");
+    let mut parser = codex_parser();
+    parser.line(br#"{"type":"event_msg","payload":{"type":"user_message","message":"<system-reminder>hidden"}}"#).unwrap();
+    assert!(parser.finish_preview(true).unwrap().title.is_empty());
+    let mut parser = codex_parser();
+    parser.line(br#"{"type":"event_msg","payload":{"type":"user_message","message":"Earlier prompt"}}"#).unwrap();
+    parser.line(br#"{"type":"session_meta","payload":{"id":"12345678-1000-4000-8000-000000000001","thread_name":"Saved title"}}"#).unwrap();
+    assert_eq!(parser.finish_preview(true).unwrap().title, "Saved title");
 }

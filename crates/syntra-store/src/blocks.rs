@@ -13,7 +13,7 @@ use OperationField::{Diff, Input, Output};
 mod tests;
 pub(super) mod turns;
 
-const BODY_VERSION: u8 = 6;
+const BODY_VERSION: u8 = 7;
 const BASE: i64 = -1;
 const KINDS: [BlockKind; 8] = [BlockKind::User, BlockKind::Assistant, BlockKind::Work, BlockKind::Plan, BlockKind::Approval, BlockKind::Image, BlockKind::Notice, BlockKind::Boundary];
 
@@ -75,7 +75,7 @@ struct LegacySummary {
     agents: Option<u32>,
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
 struct LegacyUsage {
     input: Option<u64>,
     output: Option<u64>,
@@ -85,7 +85,7 @@ struct LegacyUsage {
     partial: bool,
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
 pub(crate) struct UsageV5(LegacyUsage, Option<u64>, Option<u64>);
 
 pub(crate) fn upgrade_summary(old: syntra_core::transcript::TurnSummary<UsageV5>) -> syntra_core::transcript::TurnSummary {
@@ -129,13 +129,24 @@ pub fn historical_summary(db: &Connection, session: SessionId, turn: &syntra_cor
 
 pub fn body(bytes: &[u8]) -> Result<Body> {
     let (&version, data) = bytes.split_first().ok_or(Error::InvalidData)?;
-    if version == 5 {
+    if (1..=6).contains(&version) {
         let (kind, fields) = postcard::take_from_bytes::<u32>(data)?;
-        if matches!(KINDS.get(kind as usize), Some(BlockKind::Assistant)) {
-            let (key, text, complete, duration_ms, summary): (_, String, bool, Option<u64>, Option<syntra_core::transcript::TurnSummary<UsageV5>>) = decode(fields)?;
-            return Ok(Body::Assistant { key, text, complete, duration_ms, summary: summary.map(upgrade_summary).map(Arc::new) });
+        match KINDS.get(kind as usize) {
+            Some(BlockKind::User) if version < 6 => {
+                let (key, text, attachments, steering, delivery) = decode(fields)?;
+                return Ok(Body::User { key, text, attachments, steering, delivery, answers: None });
+            }
+            Some(BlockKind::Approval) if version < 6 => {
+                let (request, worker, resolution) = decode(fields)?;
+                return Ok(Body::Approval { request, worker, resolution, answers: None });
+            }
+            Some(BlockKind::Assistant) if version >= 5 => {
+                let (key, text, complete, duration_ms, summary): (_, String, bool, Option<u64>, Option<syntra_core::transcript::TurnSummary<UsageV5>>) = decode(fields)?;
+                return Ok(Body::Assistant { key, text, complete, duration_ms, summary: summary.map(upgrade_summary).map(Arc::new) });
+            }
+            _ if version >= 5 => return decode(data),
+            _ => {}
         }
-        return decode(data);
     }
     if version == 4 {
         let (kind, fields) = postcard::take_from_bytes::<u32>(data)?;
@@ -211,6 +222,7 @@ pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> R
         let mut turn_open = None;
         for change in batch.changes.iter() {
             match change {
+                Change::Question(_) => {}
                 Change::Turn(turn) => {
                     turns::insert(db, session, turn)?;
                     crate::statistics::index(db, session, turn, false)?;
@@ -295,11 +307,9 @@ pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> R
             let (old, bytes): (u32, Vec<u8>) = db.prepare_cached("SELECT revision,body FROM blocks WHERE id=? AND kind=0")?.query_row([owner], |r| Ok((r.get(0)?, r.get(1)?)))?;
             if *revision > old {
                 let mut prompt = body(&bytes)?;
-                let Body::User { key: k, delivery, .. } = &mut prompt else { return Err(Error::InvalidPatch) };
-                if k != key || *delivery != Delivery::Unconfirmed {
+                if !prompt.confirm_delivery(key) {
                     return Err(Error::InvalidPatch);
                 }
-                *delivery = Delivery::Accepted;
                 db.prepare_cached("UPDATE blocks SET revision=?,body=? WHERE id=?")?.execute((*revision, encode(&(BODY_VERSION, prompt))?, owner))?;
             }
         }
@@ -580,7 +590,7 @@ fn inline(b: &Body, leaf: Leaf) -> Option<&str> {
             }
         }
         (Body::User { text, .. }, Leaf::Text) => Some(text),
-        (Body::Assistant { text, .. } | Body::Notice { text, .. }, Leaf::Text) => Some(text),
+        (Body::Assistant { text, .. } | Body::Notice { text, .. } | Body::Cybersecurity { text, .. }, Leaf::Text) => Some(text),
         (Body::Image { alt, .. }, Leaf::Text) => Some(alt),
         (Body::Plan { proposal: Some(text), .. }, Leaf::Text) => Some(text),
         _ => None,

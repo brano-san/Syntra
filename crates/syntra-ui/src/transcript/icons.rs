@@ -33,6 +33,8 @@ pub(crate) enum Glyph {
     ZoomOut,
     Numbers,
     Wrap,
+    Choice { multiple: bool, selected: bool },
+    Confirmed,
 }
 
 impl Glyph {
@@ -84,6 +86,21 @@ impl Glyph {
             c
         };
         match self {
+            Self::Confirmed => dl.check(rect(1., 1., 14., 14.), color),
+            Self::Choice { multiple, selected } => {
+                let mark = rect(2., 2., 12., 12.);
+                if multiple {
+                    dl.outline(mark, color, 3. * k, stroke);
+                    if selected {
+                        dl.check(mark, color);
+                    }
+                } else {
+                    dl.ring(mark, color, stroke);
+                    if selected {
+                        dl.circle(mark.inset(3. * k, 3. * k), color);
+                    }
+                }
+            }
             Self::Metrics => {
                 dl.polyline(&[(1.5, 1.5), (1.5, 14.), (14.5, 14.)].map(point), stroke, color);
                 for (a, top) in [(4.5, 8.), (8.5, 3.), (12.5, 6.)] {

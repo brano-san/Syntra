@@ -572,7 +572,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let label = relative(&path, root);
         let mut title = file_title(change, label, root);
         let counts = [(format!("+{}", change.added), p.green), (format!("−{}", change.removed), p.red)].map(|(s, c)| {
-            let width = self.ui.measure(&s, TextRole::Caption).ceil() + gap;
+            let width = self.ui.signed_width(&s) + gap;
             (s, c, width)
         });
         let suffix = counts.iter().map(|(_, _, width)| width).sum::<f32>();
@@ -614,7 +614,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         }
         x = if stacked { gap } else { buttons - suffix };
         for (text, c, width) in counts {
-            self.label(Rect::new(x, self.y, width, row.h), text, TextRole::Caption, c);
+            self.item(Rect::new(x, self.y, width, row.h), Draw::Signed(text, c), None);
             x += width;
         }
         let y = self.y;

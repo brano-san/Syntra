@@ -13,44 +13,76 @@ fn accepted(out: &Outbox) -> Vec<&str> {
 }
 
 #[test]
-fn steering_probe_checks_version_turn_and_exact_replay_uuid() {
-    for (enabled, version, supported) in [(false, "2.1.347", false), (true, "2.1.211", false), (true, "2.1.347", true)] {
-        let mut a = adapter();
-        if enabled {
-            a.enable_steering_probe();
+fn steering_checks_turn_session_and_exact_replay_uuid() {
+    let mut a = adapter();
+    assert_eq!(a.launch().args.iter().filter(|arg| *arg == "--replay-user-messages").count(), 1);
+    a.started(0, &mut Outbox::default());
+    let ready = reply(&mut a, &json!("init"), json!({"claude_code_version":"2.1.211"}));
+    assert!(matches!(&ready.events[0].event, AgentEvent::Ready(r) if r.capabilities.steer));
+    let first = cmd(&mut a, send("question", Default::default()));
+    let steer = |turn: &str, message: &str| AgentCommand::Steer { turn: turn.into(), message: message.into(), text: "message".into(), attachments: vec![] };
+    let echo = |uuid: &Value| json!({"type":"user","uuid":uuid,"isReplay":true,"session_id":"0e1a1069-5a46-468b-a1fc-2499b14cc939","message":{"role":"user","content":"message"}});
+    assert_eq!(accepted(&input(&mut a, echo(&parsed(&first.lines[0])["uuid"]))), ["question"]);
+    input(&mut a, assistant("tool", json!([{"type":"tool_use","id":"read","name":"Read","input":{"file_path":"demo"}}])));
+    rejected(&cmd(&mut a, steer("old", "clarify")), RejectReason::StaleTurn);
+    let line = cmd(&mut a, steer("t1", "clarify"));
+    assert_eq!(line.lines[0].only_during, Some("t1".into()));
+    assert!(accepted(&line).is_empty());
+    assert!(accepted(&input(&mut a, echo(&json!("foreign")))).is_empty());
+    let replay = echo(&parsed(&line.lines[0])["uuid"]);
+    let mut other = replay.clone();
+    other["session_id"] = json!("foreign");
+    assert!(accepted(&input(&mut a, other)).is_empty());
+    assert_eq!(accepted(&input(&mut a, replay.clone())), ["clarify"]);
+    assert!(accepted(&input(&mut a, replay)).is_empty());
+    assert_eq!(cmd(&mut a, steer("t1", "no-echo")).lines.len(), 1);
+    input(&mut a, json!({"type":"result","subtype":"success"}));
+    let mut expired = Outbox::default();
+    a.expire_response(a.response_deadline().unwrap(), &mut expired);
+    assert!(expired.lines.is_empty() && a.is_idle());
+    rejected(&expired, RejectReason::Unconfirmed);
+    assert_eq!(accepted(&input(&mut a, echo(&json!("no-echo")))), ["no-echo"]);
+    assert!(accepted(&input(&mut a, echo(&json!("no-echo")))).is_empty());
+}
+
+#[test]
+fn a_late_follow_up_opens_its_own_turn_from_the_prompt_id_of_the_answer() {
+    let mut a = adapter();
+    a.started(0, &mut Outbox::default());
+    reply(&mut a, &json!("init"), json!({"claude_code_version":"2.1.347"}));
+    let first = cmd(&mut a, send("question", Default::default()));
+    let session = "0e1a1069-5a46-468b-a1fc-2499b14cc939";
+    let answer = |id: &str, prompt: &Value| json!({"type":"assistant","uuid":id,"session_id":session,"user_message_uuid":prompt,"message":{"id":id,"content":[{"type":"text","text":"reply"}]}});
+    assert_eq!(accepted(&input(&mut a, answer("a1", &parsed(&first.lines[0])["uuid"]))), ["question"]);
+    cmd(&mut a, AgentCommand::Steer { turn: "t1".into(), message: "clarify".into(), text: "more".into(), attachments: vec![] });
+    input(&mut a, json!({"type":"result","subtype":"success"}));
+    assert!(input(&mut a, answer("a2", &json!("foreign"))).events.is_empty());
+    let out = input(&mut a, answer("a3", &json!("clarify")));
+    assert_eq!(accepted(&out), ["clarify"]);
+    assert_eq!(out.events.iter().filter(|r| matches!(&r.event, AgentEvent::TurnStarted { origin: TurnOrigin::User { message }, .. } if message.as_str() == "clarify")).count(), 1);
+    assert!(out.events.iter().any(|r| matches!(&r.event, AgentEvent::TextFinished { text, .. } if text.as_ref() == "reply")));
+}
+
+#[test]
+fn an_unread_follow_up_is_released_soon_after_stop_and_a_late_echo_still_confirms_it() {
+    use std::time::{Duration, Instant};
+    for stopped in [true, false] {
+        let mut a = initialized();
+        let uuid = written_prompt(&mut a, "question");
+        let answer = json!({"type":"assistant","uuid":"a1","session_id":a.external.as_str(),"user_message_uuid":uuid,"message":{"id":"a1","content":[{"type":"text","text":"reply"}]}});
+        assert_eq!(accepted(&input(&mut a, answer)), ["question"]);
+        cmd(&mut a, AgentCommand::Steer { turn: "t1".into(), message: "clarify".into(), text: "more".into(), attachments: vec![] });
+        if stopped {
+            cmd(&mut a, AgentCommand::Interrupt { turn: "t1".into() });
         }
-        assert_eq!(a.launch().args.iter().any(|arg| arg == "--replay-user-messages"), enabled);
-        a.started(0, &mut Outbox::default());
-        let ready = reply(&mut a, &json!("init"), json!({"claude_code_version":version}));
-        assert!(matches!(&ready.events[0].event, AgentEvent::Ready(r) if r.capabilities.steer == supported));
-        if !supported {
-            continue;
-        }
-        let first = cmd(&mut a, send("question", Default::default()));
-        let echo = |uuid: &Value| json!({"type":"user","uuid":uuid,"isReplay":true,"session_id":"0e1a1069-5a46-468b-a1fc-2499b14cc939","message":{"role":"user","content":"message"}});
-        assert_eq!(accepted(&input(&mut a, echo(&parsed(&first.lines[0])["uuid"]))), ["question"]);
-        input(&mut a, assistant("tool", json!([{"type":"tool_use","id":"read","name":"Read","input":{"file_path":"demo"}}])));
-        let steer = |turn: &str| AgentCommand::Steer { turn: turn.into(), message: "clarify".into(), text: "message".into(), attachments: vec![] };
-        rejected(&cmd(&mut a, steer("old")), RejectReason::StaleTurn);
-        let line = cmd(&mut a, steer("t1"));
-        assert_eq!(line.lines[0].only_during, Some("t1".into()));
-        let json = parsed(&line.lines[0]);
-        assert_eq!(json["priority"], "next");
-        assert!(accepted(&line).is_empty());
-        assert!(accepted(&input(&mut a, echo(&json!("foreign")))).is_empty());
-        let replay = echo(&json["uuid"]);
-        let mut other = replay.clone();
-        other["session_id"] = json!("foreign");
-        assert!(accepted(&input(&mut a, other)).is_empty());
-        assert_eq!(accepted(&input(&mut a, replay.clone())), ["clarify"]);
-        assert!(accepted(&input(&mut a, replay)).is_empty());
-        let next = cmd(&mut a, AgentCommand::Steer { turn: "t1".into(), message: "no-echo".into(), text: "unread".into(), attachments: vec![] });
-        assert_eq!(next.lines.len(), 1);
         input(&mut a, json!({"type":"result","subtype":"success"}));
-        let mut expired = Outbox::default();
-        a.expire_response(a.response_deadline().unwrap(), &mut expired);
-        assert!(expired.lines.is_empty() && a.is_idle());
-        assert!(matches!(&expired.events[0].event, AgentEvent::MessageUnconfirmed { key } if key.as_str() == "no-echo"));
+        let mut out = Outbox::default();
+        a.expire_response(Instant::now() + Duration::from_secs(4), &mut out);
+        let released = |out: &Outbox| out.events.iter().filter(|r| matches!(&r.event, AgentEvent::CommandRejected { message: Some(key), reason: RejectReason::Unconfirmed, .. } if key.as_str() == "clarify")).count();
+        assert_eq!(released(&out), usize::from(stopped));
+        assert!(out.lines.iter().all(|line| line.message.is_none()));
+        let echo = json!({"type":"user","uuid":"clarify","isReplay":true,"session_id":a.external.as_str(),"message":{"role":"user","content":"more"}});
+        assert_eq!(accepted(&input(&mut a, echo)), ["clarify"], "{stopped}");
     }
 }
 
@@ -210,7 +242,7 @@ fn followup_background_wait_allows_slow_start_and_activity_renews_both_deadlines
         }
         let mut deadline = a.response_deadline().unwrap();
         assert!(deadline > Instant::now() + Duration::from_secs(110));
-        for frame in [json!({"type":"system","subtype":"hook_progress","hook_event":"UserPromptSubmit"}), json!({"type":"system","subtype":"status","status":"compacting"})] {
+        for frame in [json!({"type":"system","subtype":"hook_progress","hook_event":"UserPromptSubmit"}), json!({"type":"system","subtype":"hook_response","hook_event":"UserPromptSubmit"})] {
             std::thread::sleep(Duration::from_millis(2));
             input(&mut a, frame);
             assert!(a.response_deadline().unwrap() > deadline);
@@ -223,7 +255,7 @@ fn followup_background_wait_allows_slow_start_and_activity_renews_both_deadlines
             input(&mut a, frame);
             assert_eq!(a.response_deadline(), Some(deadline));
         }
-        let start = if after_background { json!({"type":"stream_event","api_message_id":"slow","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}}) } else { json!({"type":"system","subtype":"init"}) };
+        let start = if after_background { json!({"type":"stream_event","api_message_id":"slow","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}}) } else { json!({"type":"system","subtype":"status","status":"compacting"}) };
         input(&mut a, start);
         assert!(a.response_deadline().is_none());
         assert_eq!(accepted(&input(&mut a, json!({"type":"result","subtype":"success","user_message_uuid":uuid}))), ["slow"]);

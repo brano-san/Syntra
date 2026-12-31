@@ -238,12 +238,18 @@ impl App {
     }
     pub(super) fn field(&self) -> Option<Field> {
         if let Some(p) = &self.popup {
+            if self.import_active() && !self.preferences.query {
+                return self.importing.field();
+            }
             return p.editable().then_some(Field::Dialog(p.field));
         }
         if self.stats.open {
             return None;
         }
         if self.focus == Region::Composer && self.focused.as_ref().is_none_or(|a| matches!(a, Action::Field(_))) {
+            if let Some(Action::Field(f @ Field::Question(id, block, i))) = self.focused {
+                return (self.current() == Some(id) && self.chats[&id].scope == Scope::Foreground && self.chats[&id].questions.input(block, i).is_some()).then_some(f);
+            }
             if let Some(Action::Field(f @ Field::Queue(id, generation))) = self.focused {
                 return (self.current() == Some(id) && self.chats[&id].outbox.active(generation)).then_some(f);
             }
@@ -258,19 +264,30 @@ impl App {
     }
     fn editor(&mut self, f: Field) -> Option<&mut Editor> {
         match f {
+            Field::Question(id, block, i) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).and_then(|c| c.questions.editor(block, i)),
             Field::Queue(id, generation) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).and_then(|c| c.outbox.editor(generation)),
             Field::Side(id) => self.sides.get_mut(&id).filter(|s| s.visible).map(|s| &mut s.editor),
             Field::Composer(id) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).map(|c| &mut c.editor),
+            Field::Dialog(id) if self.import_active() && self.importing.owns(id) => Some(self.importing.editor(id)),
             Field::Dialog(id) => self.popup.as_mut().filter(|p| p.field == id).map(|p| &mut p.editor),
         }
     }
     pub(super) fn focus_field(&mut self, f: Field) {
         if let Field::Dialog(field) = f {
+            if self.import_active() {
+                self.preferences.query = !self.importing.owns(field);
+                self.importing.focus_field(field);
+            }
             if let Some(p) = self.popup.as_mut().filter(|p| p.field == field && matches!(p.kind, Panel::Workers(..))) {
                 p.worker_list.focus_search();
             }
         }
-        if let Field::Side(id) | Field::Queue(id, _) = f {
+        if let Field::Question(id, block, i) = f {
+            if let Some(chat) = self.chats.get_mut(&id) {
+                chat.questions.focus_editor(block, i);
+            }
+        }
+        if let Field::Side(id) | Field::Queue(id, _) | Field::Question(id, ..) = f {
             self.focus_session(id);
             self.focus = Region::Composer;
             self.focused = Some(Action::Field(f));
@@ -307,6 +324,9 @@ impl App {
             } else if matches!(f, Field::Dialog(_)) {
                 let limit = 4096usize.saturating_sub(e.draft.text.len() - e.selection().len());
                 e.insert(&text[..text.floor_char_boundary(limit.min(text.len()))].replace(['\n', '\r'], " "), typing)
+            } else if matches!(f, Field::Question(..)) && e.draft.text.len() - e.selection().len() + text.len() > 16384 {
+                self.error(if self.lang().0 { "Сократите ответ до 16 КиБ." } else { "Shorten your answer to 16 KiB." });
+                return;
             } else if matches!(f, Field::Queue(..)) && e.draft.text.len() - e.selection().len() + text.len() > syntra_core::records::MAX_QUEUE_TEXT {
                 self.error(if self.lang().0 { "Максимальный размер сообщения в очереди — 1 МиБ." } else { "A queued message can contain up to 1 MiB of text." });
                 return;
@@ -367,6 +387,11 @@ impl App {
     }
 
     fn edited(&mut self, f: Field, inserted: usize) {
+        if let Field::Question(id, block, i) = f {
+            if let Some(c) = self.chats.get_mut(&id) {
+                c.questions.edited(block, i);
+            }
+        }
         if let Field::Composer(id) = f {
             if let Some(chat) = self.chats.get_mut(&id) {
                 chat.invalidate_pending_suggestion();
@@ -377,6 +402,10 @@ impl App {
             self.suggest(id, inserted);
         }
         if let Field::Dialog(id) = f {
+            if self.import_active() && self.importing.owns(id) {
+                self.import_edited(id);
+                return;
+            }
             if let Some(p) = self.popup.as_mut().filter(|p| p.field == id) {
                 if p.viewer.is_some() {
                     return;
@@ -392,10 +421,6 @@ impl App {
                 p.filters.open = None;
                 if p.kind == Panel::Palette {
                     p.entries.clear();
-                }
-                if p.kind == Panel::Import {
-                    self.importing.filter(p);
-                    return;
                 }
                 if p.kind == Panel::Settings {
                     self.settings_search();
@@ -449,6 +474,11 @@ impl App {
             } else {
                 e.key(k, m);
                 if before == e.draft.revision {
+                    if let Field::Composer(id) = f {
+                        if matches!(k, Key::Left | Key::Right | Key::Home | Key::End | Key::Up | Key::Down) {
+                            self.suggest(id, 0);
+                        }
+                    }
                     return;
                 }
             }
@@ -495,6 +525,15 @@ impl App {
     }
     fn key(&mut self, k: Key, m: Mods, repeat: bool, cx: &mut dyn WindowCx) {
         use Key::*;
+        if let Some(id) = self.return_composer.take().filter(|id| self.current() == Some(*id) && self.popup.is_none() && self.focus == Region::Document) {
+            if k == Tab && m == Mods::NONE {
+                self.focus_field(Field::Composer(id));
+                return;
+            }
+        }
+        if self.process_tip_key(k, repeat) {
+            return;
+        }
         if self.suggestion_key(k, m, repeat, cx) {
             return;
         }
@@ -502,6 +541,23 @@ impl App {
             Char(c) => Char(c.to_ascii_lowercase()),
             _ => k,
         };
+        if self.popup.is_none() && self.focus == Region::Document {
+            if let Some((id, scope, node)) = self.current().and_then(|id| {
+                let c = self.chats.get(&id)?;
+                Some((id, c.scope.clone(), c.current()?.view.question_editor()?.0))
+            }) {
+                if m.ctrl && k == Char('v') || m.shift && k == Insert {
+                    let request = token();
+                    self.primary_paste = Some((request, PrimaryTarget::Question(id, scope, node)));
+                    cx.request_clipboard(request);
+                    return;
+                }
+                if matches!(k, Tab | Up | Down | Left | Right | Home | End | Backspace | Delete | Escape | Enter | Space) || m.ctrl && matches!(k, Char('a' | 'z' | 'y')) {
+                    self.doc_event(id, &Event::Key { key: k, mods: m, pressed: true, repeat }, cx);
+                    return;
+                }
+            }
+        }
         if self.worker_key(k, m, repeat, cx) {
             return;
         }
@@ -558,6 +614,30 @@ impl App {
             }
             return;
         }
+        if let Some(Action::Question(id, block, questions::Op::Choose(i, j))) = self.focused {
+            if self.popup.is_none() && self.current() == Some(id) && k == Enter && !m.alt {
+                if !repeat {
+                    self.activate_choice(id, block, i, j);
+                }
+                return;
+            }
+        }
+        if let Some(f @ Field::Question(id, block, _)) = self.field() {
+            if matches!(k, Escape | Enter) && !m.alt {
+                if let Some(ed) = self.editor(f).filter(|ed| !ed.preedit.text.is_empty()) {
+                    if k == Escape {
+                        ed.preedit = Preedit::default();
+                    }
+                } else if k == Escape {
+                    self.focus_field(Field::Composer(id));
+                } else if m.shift {
+                    self.insert(f, "\n", false);
+                } else if !repeat {
+                    self.submit_question(id, block);
+                }
+                return;
+            }
+        }
         if let Some(Field::Side(id)) = self.field() {
             if k == Escape {
                 self.side_action(id, side::Op::Close);
@@ -607,9 +687,6 @@ impl App {
                 self.cancel(cx);
                 return;
             }
-            if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) {
-                self.close_import();
-            }
             if self.resume_settings() || self.tuning_back() {
                 return;
             }
@@ -632,11 +709,9 @@ impl App {
                         self.run(Action::ExpandComposer(id), Rect::default(), cx);
                         return;
                     }
-                    if let Some((conn, t)) = self.chats[&id].live() {
-                        self.run(Action::Stop(id, conn, t), Rect::default(), cx)
-                    } else if let Some((conn, key)) = self.chats[&id].delivery_wait() {
-                        self.run(Action::StopDeliveryWait(id, conn, key), Rect::default(), cx)
-                    }
+                    self.focus = Region::Document;
+                    self.focused = Some(Action::Doc(id));
+                    self.return_composer = Some(id);
                 }
             }
             return;
@@ -836,6 +911,7 @@ impl App {
                 return;
             }
             let action = match k {
+                Space if m == Mods::CTRL && self.field().is_none() => Some(Action::New(pane)),
                 Char('t') => Some(if m.shift { Action::Reopen } else { Action::New(pane) }),
                 Char('w') => old.map(Action::Close),
                 Char('b') => Some(Action::Sidebar),
@@ -846,9 +922,20 @@ impl App {
                 Char('f') => self.current().map(|s| Action::Open(Panel::Find(s))),
                 Char('l') => self.current().map(|s| Action::Field(Field::Composer(s))),
                 Char('\\') | Char('|') | Char('d') => Some(Action::Split(if m.shift { Side::Bottom } else { Side::Right })),
-                Char(n @ '1'..='9') => {
-                    if self.layout.jump_to_tab(n as usize - '1' as usize).is_ok() {
-                        self.changed_layout(old)
+                Char(n @ '1'..='9') if m == Mods::CTRL => {
+                    if repeat || self.capture.is_some() || self.field().and_then(|f| self.editor(f)).is_some_and(|e| !e.preedit.text.is_empty()) {
+                        return;
+                    }
+                    if let Ok(tab) = self.layout.jump_to_tab(n as usize - '1' as usize) {
+                        if let Some(rail) = self.rails.get_mut(&pane) {
+                            rail.shown = None;
+                        }
+                        if old != Some(tab) {
+                            self.changed_layout(old);
+                        }
+                        if let Some(id) = self.current() {
+                            self.focus_field(Field::Composer(id));
+                        }
                     }
                     return;
                 }
@@ -872,8 +959,10 @@ impl App {
         if k == F(6) || k == Tab {
             self.cycle(m.shift, k == F(6));
             if let Some(Action::DocumentItem(id, node)) = self.focused {
-                if self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.prompt_button(node)) {
+                if self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.prompt_button(node) || s.view.preview_button(node)) {
                     self.focus_session(id);
+                    self.focus = Region::Document;
+                    self.focused = Some(Action::DocumentItem(id, node));
                     self.doc_event(id, &Event::A11yFocus(node), cx);
                 }
             }
@@ -993,6 +1082,7 @@ impl App {
             s.draw.clear()
         }
         let retry = response.retry;
+        let edit_prompt = response.edit_prompt;
         let metrics = response.metrics.take().map(|(block, summary)| (block, summary, c.meta.provider, c.meta.root.target.clone()));
         if response.capture {
             self.capture = Some(Capture::Doc(id));
@@ -1014,22 +1104,16 @@ impl App {
         if let Some(worker) = response.worker.take() {
             self.run(Action::Stream(id, Some(worker)), Rect::default(), cx);
         }
+        if let Some(approval) = response.grant {
+            if let Some(turn) = self.chats.get(&id).and_then(|c| {
+                let turn = &c.status.turn.as_ref()?.id;
+                c.grant_option(approval, turn).map(|_| turn.clone())
+            }) {
+                self.show(Panel::Grant(id, approval, turn), Rect::default());
+            }
+        }
         if response.approval_mode {
             self.run(Action::ApprovalMode(id), hit.map_or(Rect::default(), |(_, rect)| rect), cx);
-        }
-        if let Some(mut text) = response.draft_reply.take() {
-            if let Some(chat) = self.chats.get_mut(&id).filter(|chat| chat.scope == Scope::Foreground) {
-                let end = chat.editor.draft.text.len();
-                if end > 0 && !chat.editor.draft.text.ends_with('\n') {
-                    text.insert(0, '\n');
-                }
-                chat.editor.select(end, false);
-                chat.prompt_suggestion = None;
-                chat.vim_normal = false;
-                let field = Field::Composer(id);
-                self.focus_field(field);
-                self.insert(field, &text, false);
-            }
         }
         if response.quota {
             self.run(Action::Open(Panel::Quota), Rect::default(), cx);
@@ -1039,6 +1123,9 @@ impl App {
         self.doc_result(response, effects);
         if let Some((block, summary, provider, target)) = metrics {
             self.show_turn_metrics(id, block, provider, &target, summary, hit.map_or(Rect::default(), |(_, rect)| rect));
+        }
+        if let Some(block) = edit_prompt {
+            self.edit_blocked_prompt(id, block);
         }
         if let Some(block) = retry {
             self.repeat_prompt(id, block, None)
@@ -1050,6 +1137,61 @@ impl App {
             }
         }
         redraw
+    }
+    pub(super) fn send_answer(&mut self, id: SessionId, mode: crate::transcript::ReplyMode, text: String, answers: Option<Arc<QuestionReply>>) -> Result<(), String> {
+        let Some(c) = self.chats.get_mut(&id) else { return Err(text) };
+        let queue = mode == crate::transcript::ReplyMode::Queue;
+        if c.scope != Scope::Foreground
+            || !self.settings.enabled(c.meta.provider)
+            || c.status.turn.is_some() && (c.status.link != Link::Ready || c.status.connection.is_none())
+            || c.clear_failed
+            || !c.persisted
+            || c.meta.root.path.is_empty()
+            || c.pending.is_some()
+            || c.outbox.adding.is_some()
+            || c.outbox.taking.is_some()
+            || c.clearing.is_some()
+            || c.meta.archived
+            || c.meta.history.issue.is_some()
+            || c.status.approvals.iter().any(|p| !queue || !p.request.pinned_question() || p.worker.is_some())
+            || !queue && if c.live().is_some() { !c.can_steer() } else { !c.outbox.state.items.is_empty() }
+        {
+            self.error(if self.lang().0 { "Сейчас отправить нельзя. Ответ сохранён." } else { "Cannot send now. Your answer has been kept." });
+            return Err(text);
+        }
+        if !c.opened {
+            let Some(external) = c.meta.external_id.clone() else { return Err(text) };
+            self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open: Open::Resume(external) });
+            c.opened = true;
+        }
+        let message = NativeId::unique();
+        c.pending_reply = Some(message.clone());
+        if queue {
+            let item = Arc::new(QueueItem { answers, message, draft: Draft { text, ..Default::default() } });
+            c.outbox.adding = Some(item.clone());
+            self.effects.push(Effect::Enqueue { session: id, item, during: c.live(), settings: c.meta.settings.clone() });
+        } else {
+            let submission = Submission { answers, session: id, message, draft_revision: 0, text: text.into(), attachments: vec![], settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer: c.live() };
+            c.follow_on_submit();
+            c.pending = Some(submission.clone());
+            self.effects.push(Effect::Submit(submission));
+        }
+        Ok(())
+    }
+
+    pub(super) fn append_answer(&mut self, id: SessionId, mut text: String) {
+        if let Some(chat) = self.chats.get_mut(&id).filter(|chat| chat.scope == Scope::Foreground) {
+            let end = chat.editor.draft.text.len();
+            if end > 0 && !chat.editor.draft.text.ends_with('\n') {
+                text.insert(0, '\n');
+            }
+            chat.editor.select(end, false);
+            chat.prompt_suggestion = None;
+            chat.vim_normal = false;
+            let field = Field::Composer(id);
+            self.focus_field(field);
+            self.insert(field, &text, false);
+        }
     }
     pub(super) fn transcript_command(&mut self, id: SessionId, scope: Scope, command: TextCommand, anchor: Rect) {
         let active = self.current() == Some(id);
@@ -1107,6 +1249,9 @@ impl App {
     }
     fn down(&mut self, e: &Event, cx: &mut dyn WindowCx) {
         let Event::MouseDown { x, y, button, clicks, mods } = *e else { return };
+        if clicks > 1 && self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::FullAccess(_) | Panel::FullDefault | Panel::Grant(..) | Panel::QuitAll)) {
+            return;
+        }
         self.tabbed = false;
         self.pointer = Some((x, y));
         if let Some(stream) = self.current().and_then(|id| self.chats.get_mut(&id)).and_then(Chat::current_mut) {
@@ -1116,6 +1261,10 @@ impl App {
         }
         self.copied = None;
         let owner = self.popup.as_ref().map(|p| p.field);
+        if button == MouseButton::Left && self.grab_choice_scrollbar(x, y) {
+            cx.capture_pointer(true);
+            return;
+        }
         if let Some(ratio) = self.surface.feedback.grab(x, y, owner).filter(|_| button == MouseButton::Left) {
             let offset = self.popup.as_ref().map_or(self.side_scroll, |p| p.viewer.as_ref().map_or(p.scroll, |v| v.source_offset()));
             self.capture = Some(Capture::Scroll { owner, start: y, offset, ratio });
@@ -1125,6 +1274,8 @@ impl App {
         if matches!(button, MouseButton::Back | MouseButton::Forward) {
             if self.popup.is_none() {
                 self.run(Action::Back(button == MouseButton::Back), Rect::default(), cx);
+            } else {
+                self.settings_history(button == MouseButton::Back);
             }
             return;
         }
@@ -1150,7 +1301,7 @@ impl App {
             }
         }
         if clicks == 2 && button == MouseButton::Left && self.popup.is_none() {
-            if matches!(a, Action::Queue(..) | Action::QueueFinish(..) | Action::QueueUndo(..)) {
+            if matches!(a, Action::Question(..) | Action::Queue(..) | Action::QueueFinish(..) | Action::QueueUndo(..)) {
                 return;
             }
             if let Action::Tab(tab) = a {
@@ -1207,7 +1358,10 @@ impl App {
             }
             return;
         }
-        if !self.stats.open && self.popup.is_none() && !matches!(a, Action::Tab(_) | Action::New(_) | Action::Divider(..) | Action::Resize) {
+        if !matches!(a, Action::Close(_)) {
+            self.attention.inherited = None;
+        }
+        if !self.stats.open && self.popup.is_none() && !matches!(a, Action::Tab(_) | Action::Close(_) | Action::New(_) | Action::Divider(..) | Action::Resize) {
             if let Some(p) = self.pane_at(x, y).filter(|_| x >= self.space.x && !self.on_side(x, y)) {
                 if p != self.layout.focused() {
                     let old = self.active();
@@ -1276,6 +1430,11 @@ impl App {
                 self.focused = Some(Action::Doc(id));
                 self.doc_event(id, e, cx);
             }
+            Action::Queue(_, _, QueueAction::Steer(..) | QueueAction::Edit | QueueAction::Remove) | Action::QueueUndo(..) => {
+                if clicks == 1 {
+                    self.capture = Some(Capture::QueueButton(Box::new(a)));
+                }
+            }
             Action::Delete(_) | Action::DeleteProject(_) | Action::Clear(..) if self.popup.as_ref().is_some_and(Popup::confirmation) => {
                 if let Some(field) = owner.filter(|_| clicks == 1) {
                     self.capture = Some(Capture::Confirm(field, Box::new(a)));
@@ -1303,11 +1462,12 @@ impl App {
         let (ox, oy) = self.pointer.replace((x, y)).unwrap_or((x, y));
         let p = Point { x, y };
         match &mut self.capture {
-            Some(Capture::WorkerStop(..) | Capture::Confirm(..)) => {}
+            Some(Capture::WorkerStop(..) | Capture::Confirm(..) | Capture::QueueButton(..)) => {}
             Some(Capture::Queue(id, _)) => {
                 let over = self.chats.get(id).is_some_and(|c| c.outbox.drop_index(x, y).is_some());
                 cx.set_cursor(if over { CursorIcon::Grabbing } else { CursorIcon::NotAllowed });
             }
+            Some(Capture::ChoiceScroll(grip)) => self.preferences.move_choice_scrollbar(y, *grip),
             Some(Capture::Scroll { owner, start, offset, ratio }) => {
                 let value = (*offset + (y - *start) * *ratio).max(0.);
                 if let Some(field) = owner {
@@ -1417,6 +1577,13 @@ impl App {
         }
         self.pointer = self.size.contains(x, y).then_some((x, y));
         match self.capture.take() {
+            Some(Capture::QueueButton(action)) => {
+                if self.popup.is_none() {
+                    if let Some((hit, rect, _)) = self.surface.at(x, y).filter(|(hit, _, _)| hit == action.as_ref()) {
+                        self.run(hit, rect, cx);
+                    }
+                }
+            }
             Some(Capture::Confirm(field, action)) => {
                 if let Some((hit, rect, _)) = self.surface.at(x, y).filter(|(hit, _, _)| hit.same_confirmation(&action) && self.popup.as_ref().is_some_and(|p| p.field == field && p.confirmation())) {
                     self.run(hit, rect, cx);
@@ -1467,10 +1634,16 @@ impl App {
         if matches!(e, Event::Focus(false) | Event::Visible(false) | Event::CloseRequested | Event::SessionEnding) {
             self.remember_window(cx);
         }
+        if matches!(e, Event::Focus(true)) {
+            self.installer_return();
+        }
         if matches!(e, Event::Focus(true) | Event::Visible(true)) {
             self.image_files.invalidate();
         }
         if matches!(e, Event::MouseDown { .. } | Event::Wheel { .. } | Event::Key { pressed: true, .. } | Event::Focus(false) | Event::Visible(false) | Event::A11yInvoke(_)) {
+            if !matches!(e, Event::Key { .. }) {
+                self.return_composer = None;
+            }
             if let Some((_, PendingLink::Preview(request, _))) = self.pending_link.take() {
                 if let Some(v) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()).filter(|v| v.resolving == Some(request)) {
                     v.resolving = None;
@@ -1492,6 +1665,7 @@ impl App {
             self.discover_history();
         }
         self.attention.event(&e);
+        self.process_tip_event(&e);
         self.flush_window(cx);
         if self.closing {
             return;
@@ -1558,6 +1732,10 @@ impl App {
                 }
             }
         }
+        if self.provider_selection(&e, cx) {
+            cx.request_frame();
+            return;
+        }
         if self.popup.as_ref().is_some_and(|p| p.viewer.is_some()) && self.viewer_event(&e, cx) {
             cx.request_frame();
             return;
@@ -1584,13 +1762,15 @@ impl App {
             Event::Wheel { x, y, dx, dy, precise, .. } => {
                 self.hover_since = Instant::now();
                 self.copied = None;
-                if matches!(self.capture, Some(Capture::Doc(_))) {
+                if let Some(Capture::Doc(id)) = self.capture {
+                    self.doc_event(id, &e, cx);
+                    cx.request_frame();
                     return;
                 }
                 let by = -(if dy != 0. { dy } else { dx }) * if precise { 1. } else { 34. * self.scale };
                 if let Some((Action::Side(id, side::Op::Body), ..)) = self.surface.at(x, y) {
                     self.side_event(id, &e, cx);
-                } else if self.settings_wheel(by) || self.suggestion_wheel(x, y, by) {
+                } else if self.import_wheel(by) || self.settings_wheel(by) || self.suggestion_wheel(x, y, by) {
                     cx.request_frame();
                 } else if let Some(p) = &mut self.popup {
                     if p.worker_list.menu.is_some() {
@@ -1629,7 +1809,9 @@ impl App {
                             self.scroll_tabs(p, by)
                         }
                     } else if let Some(id) = self.layout.pane(p).ok().and_then(|p| p.active).and_then(|t| self.session(t)) {
-                        if let Some((Action::Field(f @ Field::Queue(..)), ..)) = self.surface.at(x, y) {
+                        if self.chats.get_mut(&id).is_some_and(|c| c.scope == Scope::Foreground && c.questions.wheel(x, y, by)) {
+                            cx.request_frame();
+                        } else if let Some((Action::Field(f @ Field::Queue(..)), ..)) = self.surface.at(x, y) {
                             if let Some(editor) = self.editor(f) {
                                 editor.scroll(by);
                             }
@@ -1688,7 +1870,11 @@ impl App {
                 }
             }
             Event::Preedit(p) => {
-                if let Some(f) = self.field() {
+                if self.popup.is_none() && self.focus == Region::Document {
+                    if let Some(id) = self.current() {
+                        self.doc_event(id, &Event::Preedit(p), cx);
+                    }
+                } else if let Some(f) = self.field() {
                     if let Field::Composer(id) = f {
                         if let Some(chat) = self.chats.get_mut(&id).filter(|_| !p.text.is_empty()) {
                             chat.invalidate_pending_suggestion();
@@ -1723,6 +1909,7 @@ impl App {
             Event::Picked { token, paths } => {
                 if let Some(path) = paths.first() {
                     match self.requests.remove(&token) {
+                        Some(Request::Program(provider, target)) => self.provider_path(provider, target, Some(path)),
                         Some(Request::Folder(project, session)) => self.add_folder(project, session, path.to_string_lossy().into_owned()),
                         Some(Request::Stats(data)) => self.stats_request(syntra_core::statistics::Task::Export(path.clone(), data)),
                         Some(Request::Export(chat)) => self.start_export(token, chat, path.clone()),
@@ -1765,6 +1952,11 @@ impl App {
                             }
                         }
                         _ => {
+                            if let Some(pop) = self.popup.as_mut().filter(|p| p.kind == Panel::ProcessUsage) {
+                                pop.process_info = if a == Action::ProcessInfo { process_usage::Info::Focus } else { process_usage::Info::Dismissed };
+                                cx.request_frame();
+                                return;
+                            }
                             if let Some(pop) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort) | Panel::Workers(..) | Panel::AllWorkers { .. } | Panel::WorkLimit | Panel::WorkOptions | Panel::Working(_))) {
                                 if let Some(index) = pop.entries.iter().position(|i| i.action == a && a != Action::Disabled) {
                                     pop.selected = index;

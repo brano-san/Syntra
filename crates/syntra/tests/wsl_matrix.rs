@@ -62,11 +62,17 @@ fn four_panes_two_providers_two_hosts() {
     assert_eq!(nodes(&s.tree(), Role::Heading).iter().filter(|n| n.name.starts_with("Codex ·")).count(), 1);
     s.settle();
     s.shot("feedback31-wsl-pool");
-    let pins: Vec<_> = nodes(&s.tree(), Role::MenuItem).into_iter().filter(|n| n.name.starts_with("Pin #")).map(|n| n.name.clone()).collect();
-    assert_eq!(pins.len(), 1);
-    s.click(Role::MenuItem, &pins[0]);
-    let alias = pins[0].strip_prefix("Pin ").unwrap();
-    s.wait("one selected quota", |tree| has(tree, Role::MenuItem, &format!("Unpin {alias}")));
+    let tree = s.tree();
+    let codex = nodes(&tree, Role::Heading).into_iter().find(|n| n.name.starts_with("Codex ·")).unwrap();
+    let alias = codex.name.split(" · ").find(|part| part.starts_with('#')).unwrap();
+    let pin = format!("Pin {alias}");
+    assert_eq!(count(&tree, Role::MenuItem, &pin), 1);
+    s.click(Role::MenuItem, &pin);
+    s.wait("only the shared Codex quota is pinned", |tree| {
+        nodes(tree, Role::MenuItem).iter().filter(|n| n.name.starts_with("Unpin #")).count() == 1
+            && count(tree, Role::MenuItem, &format!("Unpin {alias}")) == 1
+            && nodes(tree, Role::Heading).iter().any(|n| n.name.starts_with("Codex ·") && n.name.contains(alias) && n.name.contains("Pinned"))
+    });
     s.settle();
     s.shot("feedback31-wsl-pinned");
     s.key(Key::Escape, Mods::NONE);

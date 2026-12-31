@@ -4,6 +4,7 @@ use super::*;
 pub(in crate::app) enum State {
     Running,
     Idle,
+    Paused,
     Question,
     Permission,
     Completed,
@@ -12,7 +13,7 @@ pub(in crate::app) enum State {
     Stopped,
 }
 
-pub(super) const STATES: [State; 8] = [State::Running, State::Idle, State::Question, State::Permission, State::Completed, State::Failed, State::Lost, State::Stopped];
+pub(super) const STATES: [State; 9] = [State::Running, State::Idle, State::Paused, State::Question, State::Permission, State::Completed, State::Failed, State::Lost, State::Stopped];
 
 impl State {
     fn of(w: &Worker, c: &Chat) -> Self {
@@ -30,6 +31,7 @@ impl State {
                     Self::Running
                 }
             }
+            WorkerStatus::Paused => Self::Paused,
             WorkerStatus::Completed => Self::Completed,
             WorkerStatus::Failed => Self::Failed,
             WorkerStatus::Lost => Self::Lost,
@@ -40,6 +42,7 @@ impl State {
     pub(super) fn label(self, l: Lang) -> &'static str {
         match self {
             Self::Running => l.t(L::Running),
+            Self::Paused => l.t(L::WorkerPaused),
             Self::Idle => {
                 if l.0 {
                     "Ожидание"
@@ -79,7 +82,7 @@ impl State {
             Self::Running => p.blue,
             Self::Completed => p.green,
             Self::Failed | Self::Lost => p.red,
-            Self::Permission | Self::Question | Self::Idle => p.amber,
+            Self::Permission | Self::Question | Self::Idle | Self::Paused => p.amber,
             Self::Stopped => p.secondary,
         }
     }
@@ -104,7 +107,7 @@ pub(in crate::app) struct List {
     pub(super) terms: Vec<String>,
     pub(super) kind: Option<WorkerKind>,
     pub(super) states: HashSet<State>,
-    pub(super) open: [bool; 2],
+    pub(super) open: ByKind<bool>,
     pub(super) explicit: bool,
     pub(super) show: bool,
 
@@ -117,8 +120,8 @@ pub(in crate::app) struct List {
     pub(super) layout: overlay::Layout,
     pub(super) anchor: Option<(WorkerRun, bool, f32)>,
     pub(super) bounds: Rect,
-    pub(super) closing: [Vec<Item>; 2],
-    pub(super) sections: [motion::Tween; 2],
+    pub(super) closing: ByKind<Vec<Item>>,
+    pub(super) sections: ByKind<motion::Tween>,
     pub(super) initialized: bool,
     operations: HashMap<Scope, HashMap<NativeId, Option<Operation>>>,
     pub(super) has_copy: bool,
@@ -126,7 +129,7 @@ pub(in crate::app) struct List {
     pub(super) by_id: HashMap<NativeId, usize>,
     pub(super) stopping: Option<ConnectionId>,
     pub(super) parent: Option<Box<Popup>>,
-    pub(super) counts: [usize; 8],
+    pub(super) counts: [usize; STATES.len()],
     pub(super) total: usize,
 }
 
@@ -376,7 +379,7 @@ impl List {
     }
     pub(super) fn refilter(&mut self, query: &str) {
         self.terms = query.split_whitespace().map(|s| s.chars().flat_map(char::to_lowercase).collect()).collect();
-        self.counts = [0; 8];
+        self.counts.fill(0);
         self.total = 0;
         for e in &mut self.entries {
             let found = self.kind.is_none_or(|k| k == e.kind) && self.terms.iter().all(|term| e.text.contains(term));
@@ -406,7 +409,7 @@ impl List {
 
     pub(in crate::app) fn rows(&self, id: SessionId, l: Lang) -> Vec<Item> {
         let mut rows = Vec::new();
-        for kind in [WorkerKind::Agent, WorkerKind::Task] {
+        for kind in KINDS {
             let agents = kind == WorkerKind::Agent;
             for active in [true, false] {
                 let group = || self.entries.iter().filter(|e| e.kind == kind && e.active == active);

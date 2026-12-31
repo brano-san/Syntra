@@ -7,7 +7,11 @@ fn turn(e: &mut Engine, id: SessionId, name: &str) {
 }
 
 fn interrupt(e: &mut Engine, connection: ConnectionId) {
-    e.command(CommandEnvelope { session: A, connection, command: AgentCommand::Interrupt { turn: "turn".into() } });
+    e.effect(Effect::Agent(CommandEnvelope { session: A, connection, command: AgentCommand::Interrupt { turn: "turn".into() } }));
+}
+
+fn end(e: &mut Engine, connection: ConnectionId) {
+    e.effect(Effect::EndUnconfirmed { session: A, connection, turn: "turn".into() });
 }
 
 fn worker(id: &str, status: WorkerStatus) -> AgentEvent {
@@ -67,6 +71,32 @@ fn stale_interrupt_with_live_codex_process_is_rejected_before_adapter() {
 }
 
 #[test]
+fn terminal_before_timeout_wins_once_and_blocks_stale_recovery() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "turn".into(), origin: TurnOrigin::Unknown });
+    interrupt(&mut e, conn);
+    advance(&mut e, 2999);
+    assert!(log.turn_probes.lock().unwrap().is_empty());
+    advance(&mut e, 1);
+    assert_eq!(*log.turn_probes.lock().unwrap(), [(A, "turn".into())]);
+    advance(&mut e, 6999);
+    assert!(!e.sessions[&A].state.status().stop_unconfirmed);
+    for _ in 0..2 {
+        event(&mut e, A, AgentEvent::TurnEnded { turn: "turn".into(), outcome: TurnOutcome::Completed });
+    }
+    advance(&mut e, 1);
+    interrupt(&mut e, conn);
+    end(&mut e, conn);
+    let status = e.sessions[&A].state.status();
+    assert_eq!(status.finished_turns, 1);
+    assert!(status.turn.is_none() && !status.stop_unconfirmed);
+    assert_eq!(status.last_outcome, Some(TurnOutcome::Completed));
+    assert_eq!(status.connection, Some(conn));
+    assert_eq!(log.commands.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn rejected_stop_unlocks_only_matching_turn_and_keeps_queue_paused() {
     for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let (mut e, log) = engine();
@@ -84,39 +114,80 @@ fn rejected_stop_unlocks_only_matching_turn_and_keeps_queue_paused() {
         assert_eq!(e.sessions[&A].state.status().interrupt_rejections, 1);
         assert_eq!(queue::view(&log, A).pause, Some(QueuePause::Stop));
         advance(&mut e, 16000);
-        assert!(!e.sessions[&A].state.status().force_stop_available);
+        assert!(!e.sessions[&A].state.status().stop_unconfirmed);
         interrupt(&mut e, conn);
         assert_eq!(log.commands.lock().unwrap().len(), 2);
     }
 }
 
 #[test]
-fn stuck_stop_requires_explicit_confirmation_of_current_members() {
+fn missing_ack_allows_one_retry_and_only_ends_the_affected_session() {
     for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let (mut e, log) = engine();
         let conn = start(&mut e, &log, A, provider);
-        let mut members = vec![A];
-        if provider == ProviderKind::Codex {
-            assert_eq!(start(&mut e, &log, B, provider), conn);
-            members.push(B);
+        let other = start(&mut e, &log, B, provider);
+        for id in [A, B] {
+            event(&mut e, id, AgentEvent::TurnStarted { turn: "turn".into(), origin: TurnOrigin::Unknown });
         }
+        interrupt(&mut e, conn);
+        interrupt(&mut e, conn);
+        advance(&mut e, 3000);
+        event(&mut e, A, AgentEvent::TextDelta { key: "late".into(), text: "partial".into() });
+        end(&mut e, conn);
+        advance(&mut e, 7000);
+        assert!(e.sessions[&A].state.status().stop_unconfirmed);
+        assert!(e.sessions[&A].during(&"turn".into()));
+        assert_eq!(log.commands.lock().unwrap().len(), 1);
+        interrupt(&mut e, conn);
+        assert_eq!(log.commands.lock().unwrap().len(), 2);
+        assert!(!e.sessions[&A].state.status().stop_unconfirmed);
+        advance(&mut e, 3000);
+        advance(&mut e, 7000);
+        end(&mut e, conn);
+        let session = &e.sessions[&A];
+        assert_eq!(session.connection(), None);
+        assert!(!session.state.status().stop_unconfirmed);
+        assert_eq!(session.meta.history.issue, (provider == ProviderKind::Codex).then_some(DisconnectReason::StopUnconfirmed));
+        assert_eq!(e.sessions[&B].connection(), Some(other));
+        assert!(e.sessions[&B].during(&"turn".into()));
+        assert_eq!(log.host.lock().unwrap().iter().filter(|cmd| matches!(cmd, HostCommand::Kill { connection, .. } if *connection == conn)).count(), usize::from(provider == ProviderKind::Claude));
+        let before = e.sessions[&A].state.revision();
+        let mut stale = Outbox::default();
+        stale.emit(A, Scope::Foreground, AgentEvent::TurnEnded { turn: "turn".into(), outcome: TurnOutcome::Completed });
+        e.route(conn, stale);
+        assert_eq!(e.sessions[&A].state.revision(), before);
+    }
+}
+
+#[test]
+fn stuck_stop_ends_only_the_chosen_chat_and_never_replays() {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        let (mut e, log) = engine();
+        let conn = start(&mut e, &log, A, provider);
+        let shared = provider == ProviderKind::Codex;
+        let other = start(&mut e, &log, B, provider);
+        assert_eq!(other == conn, shared);
         turn(&mut e, A, "turn");
         interrupt(&mut e, conn);
         e.written(conn, None);
-        let force = |connection, members| Effect::ForceStop { session: A, connection, turn: "turn".into(), members };
-        advance(&mut e, 14999);
-        e.effect(force(conn, members.clone()));
-        assert!(!e.sessions[&A].state.status().force_stop_available);
+        advance(&mut e, 3000);
+        advance(&mut e, 6999);
+        end(&mut e, conn);
+        assert!(!e.sessions[&A].state.status().stop_unconfirmed);
         advance(&mut e, 1);
-        assert!(e.sessions[&A].state.status().force_stop_available);
-        e.effect(force(ConnectionId::fresh(), members.clone()));
-        e.effect(force(conn, Vec::new()));
-        assert!(e.processes.contains_key(&conn));
-        e.effect(force(conn, members));
+        assert!(e.sessions[&A].state.status().stop_unconfirmed);
+        end(&mut e, ConnectionId::fresh());
+        e.effect(Effect::EndUnconfirmed { session: A, connection: conn, turn: "other".into() });
+        e.effect(Effect::EndUnconfirmed { session: B, connection: other, turn: "turn".into() });
+        assert_eq!(e.sessions[&A].connection(), Some(conn));
+        end(&mut e, conn);
         assert_eq!(e.sessions[&A].state.status().last_outcome, Some(TurnOutcome::Unknown));
-        assert_eq!(log.host.lock().unwrap().iter().filter(|h| matches!(h,HostCommand::Kill {connection,..} if *connection == conn)).count(), 1);
+        assert_eq!(e.sessions[&B].connection(), Some(other));
+        assert_eq!(e.processes.contains_key(&conn), shared);
+        assert_eq!(log.host.lock().unwrap().iter().filter(|h| matches!(h,HostCommand::Kill {connection,..} if *connection == conn)).count(), usize::from(!shared));
         e.reconnect(A);
-        assert!(e.sessions[&A].connection().is_some_and(|c| c != conn));
+        assert!(e.sessions[&A].connection() != Some(conn));
+        assert_eq!(e.sessions[&A].connection().is_some(), !shared);
         assert_eq!(log.commands.lock().unwrap().len(), 1);
     }
 }
@@ -345,13 +416,21 @@ fn wakeup_keeps_claude_alive_until_due_or_manual_cancel() {
             assert!(e.sessions[&A].state.status().turn.is_some());
             feed(&mut e, br#"{"type":"result","subtype":"success"}"#);
         }
+        for _ in 0..4 {
+            e.tick();
+            e.written(conn, None);
+        }
+        for request in log.requests().iter().filter(|v| v["request"]["subtype"] == "get_context_usage") {
+            let answer = serde_json::json!({"type":"control_response","response":{"request_id":request["request_id"],"subtype":"error","error":"unsupported"}});
+            feed(&mut e, answer.to_string().as_bytes());
+        }
         e.tick();
         assert_eq!(e.sessions[&A].state.status().wakeup_ms, None);
         advance(&mut e, 599999);
         assert!(e.processes.contains_key(&conn));
         advance(&mut e, 1);
         assert!(!e.processes.contains_key(&conn));
-        assert!(log.lines().is_empty());
+        assert!(log.requests().iter().all(|v| v["type"] == "control_request"));
     }
 }
 
@@ -489,4 +568,23 @@ fn wakeup_events_are_ignored_by_default() {
     e.tick();
     advance(&mut e, 601000);
     assert!(!e.processes.contains_key(&conn));
+}
+
+#[test]
+fn persisted_context_is_scoped_to_the_verified_thread_and_cleared_on_compaction() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    let usage = ContextUsage { used_tokens: 17, window_tokens: Some(50) };
+    event(&mut e, A, AgentEvent::Context(usage));
+    e.publish(true);
+    assert_eq!(e.sessions[&A].meta.history.context.as_ref().unwrap().usage, usage);
+    exit(&mut e, conn);
+    e.reconnect(A);
+    let next = e.sessions[&A].connection().unwrap();
+    e.host_event(HostEvent::Spawned { connection: next, executable: "cli".into() });
+    assert_eq!(e.sessions[&A].state.status().context, Some(usage));
+    event(&mut e, A, AgentEvent::HistoryBoundary { compacted: true, automatic: true });
+    e.publish(true);
+    assert!(e.sessions[&A].state.status().context.is_none());
+    assert!(e.sessions[&A].meta.history.context.is_none());
 }

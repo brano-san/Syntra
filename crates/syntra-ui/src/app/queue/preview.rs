@@ -59,6 +59,10 @@ impl App {
         }
         let Some(q) = self.chats.get_mut(&id).map(|c| &mut c.outbox) else { return false };
         let Some(item) = q.state.items.iter().find(|i| i.message == *key) else { return false };
+        if !files && !q.motion.truncated(key) {
+            q.preview = None;
+            return false;
+        }
         if q.preview.as_ref().is_some_and(|p| p.key != *key || p.files != files) {
             q.preview = None;
         }

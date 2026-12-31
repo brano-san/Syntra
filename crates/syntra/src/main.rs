@@ -14,6 +14,11 @@ fn main() -> ExitCode {
     if let Some(code) = syntra_host::program::run_if_asked() {
         return code;
     }
+    let mut owner = match syntra::owner::Owner::claim() {
+        Ok(Some(owner)) => Some(owner),
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(_) => None,
+    };
     #[cfg(windows)]
     if syntra::activate_running() {
         return ExitCode::SUCCESS;
@@ -29,7 +34,7 @@ fn main() -> ExitCode {
     if trace {
         diagnostics::command(diagnostics::Command::Start);
     }
-    let (shell, updater) = match syntra::update::Updater::start() {
+    let (shell, updater) = match syntra::update::Updater::start(|| drop(owner.take())) {
         Ok((updater, port)) => (Shell::new(locale::russian_system()).with_updates(port), Some(updater)),
         Err(syntra_core::update::Failure::Restart) => return ExitCode::SUCCESS,
         Err(syntra_core::update::Failure::Busy) => {
@@ -43,7 +48,7 @@ fn main() -> ExitCode {
     };
     #[cfg(windows)]
     syntra::notification_identity();
-    let shell = shell.with_notifications().preload();
+    let shell = shell.with_owner(owner).with_notifications().preload();
     drop(startup);
     #[cfg(windows)]
     let outcome = syntra_windows::run_when_ready(shell, options, Shell::ready_to_show);

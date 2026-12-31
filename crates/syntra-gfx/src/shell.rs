@@ -79,6 +79,7 @@ pub trait Waker: Send + Sync {
 pub trait WindowCx {
     fn attention(&mut self) {}
     fn activate(&mut self) {}
+    fn background_indicator(&mut self, _tooltip: Option<&str>) {}
     fn request_frame(&mut self);
     fn set_cursor(&mut self, cursor: CursorIcon);
     fn capture_pointer(&mut self, on: bool);

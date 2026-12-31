@@ -133,6 +133,9 @@ impl Chat {
     }
 
     pub(super) fn work_operation(&self, l: Lang) -> Option<String> {
+        if self.status.stop_unconfirmed {
+            return Some(if l.0 { "Остановка не подтверждена" } else { "Stop unconfirmed" }.into());
+        }
         if self.status.turn.as_ref().is_some_and(|t| t.interrupting) {
             return Some(if l.0 { "Останавливает работу" } else { "Stopping" }.into());
         }

@@ -58,6 +58,7 @@ pub struct TextLayout {
     baseline: Option<f32>,
     fallback: Span,
     width: f32,
+    exclusion: (f32, f32, f32),
     line_height: f32,
     tab_width: f32,
     wrap: bool,
@@ -100,6 +101,7 @@ impl TextLayout {
     pub fn new(width: f32, line_height: f32, tab_width: f32, wrap: bool) -> Self {
         Self {
             width: width.max(0.),
+            exclusion: (0., 0., 0.),
             line_height: line_height.max(1.),
             tab_width: tab_width.max(1.),
             wrap,
@@ -119,6 +121,10 @@ impl TextLayout {
             x: 0.,
             complete: false,
         }
+    }
+
+    pub fn exclude_right(&mut self, y: f32, height: f32, width: f32) {
+        self.exclusion = (y, y + height, width);
     }
 
     pub fn restart(mut self, width: f32, line_height: f32, tab_width: f32, wrap: bool) -> Self {
@@ -285,7 +291,10 @@ impl TextLayout {
             if unit.tab {
                 unit.width = self.tab(x);
             }
-            if x + unit.width <= self.width + 0.001 {
+            let top = self.lines.len() as f32 * self.line_height;
+            let (start, end, inset) = self.exclusion;
+            let width = if top < end && top + self.line_height > start { (self.width - inset).max(1.) } else { self.width };
+            if x + unit.width <= width + 0.001 {
                 break;
             }
             if self.pending.is_empty() {

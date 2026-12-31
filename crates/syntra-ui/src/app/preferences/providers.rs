@@ -1,4 +1,5 @@
 use super::*;
+use syntra_core::maintenance::Operation;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::app) enum FieldKind {
@@ -29,7 +30,7 @@ fn picker(field: FieldKind, name: impl Into<String>, value: &str, detail: impl I
 
 impl App {
     pub(super) fn settings_target(&self) -> Target {
-        self.preferences.environment.clone().filter(|t| self.targets.contains(t)).or_else(|| self.current().and_then(|id| self.chats.get(&id)).map(|c| c.meta.root.target.clone())).unwrap_or(Target::Local)
+        self.preferences.environment.clone().or_else(|| self.current().and_then(|id| self.chats.get(&id)).map(|c| c.meta.root.target.clone())).unwrap_or(Target::Local)
     }
 
     fn settings_models(&self, provider: ProviderKind) -> &[ModelInfo] {
@@ -58,7 +59,7 @@ impl App {
                     };
                     choices.push((title, Value::Install(target, Box::new(ticket.clone()))));
                 }
-                choices.push((if l.0 { "Проверить ещё раз" } else { "Check again" }.into(), Value::Check));
+                choices.push((if l.0 { "Проверить снова" } else { "Check again" }.into(), Value::Check));
                 Value::NoAction
             }
             FieldKind::Preferred => {
@@ -123,9 +124,10 @@ impl App {
         }
         match (field, value) {
             (FieldKind::Application(p), Value::Check) => return self.maintain_provider(p, None),
-            (FieldKind::Application(p), Value::Install(_, ticket)) => return self.maintain_provider(p, Some(ticket)),
+            (FieldKind::Application(p), Value::Install(_, ticket)) => return self.maintain_provider(p, Some(Operation::Update(ticket))),
             (FieldKind::Environment, Value::Environment(target)) => {
                 self.preferences.environment = Some(target);
+                self.inspect_installers();
                 return;
             }
             (FieldKind::Preferred, Value::Preferred(provider)) => self.settings.preferred = provider,
@@ -162,6 +164,9 @@ impl App {
     }
 
     pub(super) fn toggle_provider(&mut self, provider: ProviderKind) {
+        if self.maintenance.provider_busy(provider) {
+            return;
+        }
         self.settings.toggle_provider(provider);
         self.discovered = Default::default();
         self.prune_reminders();
@@ -213,9 +218,7 @@ impl App {
             _ => None,
         };
         let catalog = matches!(self.preferences.route, Route::Catalog);
-        if selected.is_some() || catalog {
-            rows.push(Item::new(l.t(L::Back), A::Setting(Setting::Return)).value(l.t(L::Providers)));
-        } else {
+        if selected.is_none() && !catalog {
             let preferred = self.settings.preferred_provider();
             if let Some(p) = preferred {
                 let hint = if p == self.settings.preferred {
@@ -229,7 +232,7 @@ impl App {
             }
             rows.push(Item::new(l.t(L::Accounts), Action::Open(Panel::Accounts(None))).help(say("CLI profiles, sign-in and defaults", "Профили CLI, вход и выбор по умолчанию")));
         }
-        if self.targets.len() > 1 {
+        if selected.is_some() || self.targets.len() > 1 || !target.is_local() {
             rows.push(picker(
                 FieldKind::Environment,
                 say("Check availability in", "Проверить доступность в среде"),
@@ -266,22 +269,25 @@ impl App {
                 rows.push(Item::new(name, A::Setting(Setting::Inspect(p))).help(detail).value(if on { &status } else { say("Set up", "Настроить") }));
                 continue;
             }
+            rows.extend(self.provider_status(p, &target));
             if let ProviderKind::Acp(a) = p {
                 let text = say("Install and sign in to this CLI in the selected environment. CLI charges may apply.", "Установите CLI и войдите в выбранной среде. Возможны расходы по тарифу CLI.");
                 rows.push(Item::new(integration, A::Disabled).help(format!("{text} {} {}", a.program(), a.args().join(" "))));
             }
             let mut item = Item::new(name, A::Setting(Setting::Provider(p))).help(format!("{} · {status}", l.target(&target))).value(l.t(if on { L::On } else { L::Off }));
             item.checked = Some(on);
+            if self.maintenance.provider_busy(p) {
+                item.action = A::Disabled;
+                item.detail = say("Wait for CLI installation to finish before disabling this provider.", "Перед отключением провайдера дождитесь завершения установки CLI.").into();
+            }
             rows.push(item);
             if !on {
                 continue;
             }
-            if let ProviderKind::Acp(agent) = p {
-                let (summary, diag) = self.provider_summary(&target, p);
-                let scope = QuotaScope { provider: p, target: target.clone(), login: None };
-                let action = if matches!(self.setup.get(&(p, target.clone(), None)), Some(ProviderSetup::Checking)) { A::Disabled } else { A::LoginRefresh(scope) };
-                let help = diag.unwrap_or_else(|| say("Checks CLI and models. May create an empty session.", "Проверка CLI и моделей может создать пустую сессию.").into());
-                rows.push(Item::new(format!("{} · {}", l.t(L::Setup), agent.program()), action).value(&summary).help(help));
+            if p.is_acp() {
+                if target.is_local() {
+                    rows.push(Item::new(say("Choose executable…", "Выбрать исполняемый файл…"), A::ConfigureProvider(p, false)).value(say("Browse…", "Обзор…")));
+                }
                 if let Some(ProviderSetup::SignedOut { executable, command }) = self.setup.get(&(p, target.clone(), None)) {
                     rows.push(self.login_item(&target, p, executable, command));
                 }
@@ -289,8 +295,10 @@ impl App {
                     continue;
                 }
             } else {
-                rows.push(self.application_row(p, &target));
-                rows.extend(self.npm_recovery(p, &target));
+                rows.extend(self.installation_rows(p, &target));
+                if let Some(ProviderSetup::SignedOut { executable, command }) = self.setup.get(&(p, target.clone(), None)) {
+                    rows.push(self.login_item(&target, p, executable, command));
+                }
             }
             let catalogue = self.settings_models(p);
             let current = self.settings.for_new_chat(p, catalogue);
@@ -322,7 +330,6 @@ impl App {
             return rows;
         }
         if self.settings.enabled_providers().any(ProviderKind::has_local_history) {
-            rows.push(Item::new(say("Import conversations", "Импортировать чаты"), A::OpenImport(None)).value(say("Import", "Импорт")));
             let on = self.settings.discover_cli_history;
             let mut item = Item::new(say("Check for new CLI chats", "Искать новые чаты CLI"), A::Setting(Setting::DiscoverHistory))
                 .help(say("On focus, read CLI history previews to count chats for open projects. No automatic import.", "При возврате в окно читать начало файлов истории CLI и считать чаты открытых проектов. Без автоматического импорта."))
@@ -332,17 +339,5 @@ impl App {
         }
         rows.push(Item::new(Page::Hosts.label(l), A::Setting(Setting::Page(Page::Hosts))).help(say("Check installations and manage sign-in for each environment", "Проверить установку и вход отдельно для каждой среды")).value(say("Manage", "Управление")));
         rows
-    }
-
-    pub(in crate::app) fn settings_wheel(&mut self, by: f32) -> bool {
-        if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
-            return false;
-        }
-        let Some((kind, n)) = self.preferences.menu else { return false };
-        let key = if by < 0. { Key::Up } else { Key::Down };
-        if n > 0 || by > 0. {
-            self.settings_key(key, Mods::NONE, false);
-        }
-        self.preferences.menu.is_some_and(|(active, _)| active == kind)
     }
 }

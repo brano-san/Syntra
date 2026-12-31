@@ -94,6 +94,9 @@ pub struct Shell {
     next_visible: HashSet<SessionId>,
     shown: bool,
     hidden: bool,
+    detached: bool,
+    owner: Option<crate::owner::Owner>,
+    standalone: bool,
     waker: Option<Arc<dyn Waker>>,
 }
 
@@ -132,7 +135,51 @@ impl Shell {
             next_visible: HashSet::new(),
             shown: true,
             hidden: false,
+            detached: false,
+            owner: None,
+            standalone: false,
             waker: None,
+        }
+    }
+
+    pub fn with_owner(mut self, owner: Option<crate::owner::Owner>) -> Self {
+        self.owner = owner;
+        self.standalone = true;
+        self
+    }
+
+    fn reattach(&mut self, cx: &mut dyn WindowCx) {
+        if self.hidden || self.app.should_hide() {
+            return;
+        }
+        if self.detached {
+            self.detached = false;
+            self.shown = true;
+            cx.background_indicator(None);
+            self.app.event(Event::Visible(true), cx);
+        }
+        cx.activate();
+        cx.request_frame();
+    }
+
+    fn close_window(&mut self, cx: &mut dyn WindowCx) {
+        if self.detached {
+            return;
+        }
+        if self.standalone && !self.hidden && self.initialized && self.app.background_enabled() && self.app.has_managed_work() {
+            if self.runtime.is_none() || !self.owner.as_ref().is_some_and(crate::owner::Owner::ready) {
+                self.app.background_unavailable();
+                cx.request_frame();
+                return;
+            }
+            self.detached = true;
+            self.shown = false;
+            self.app.event(Event::Visible(false), cx);
+            self.app.detach_window();
+            cx.background_indicator(Some(if self.russian { "Syntra · Чаты работают в фоне. Открыть Syntra" } else { "Syntra · Chats running in background. Open Syntra" }));
+            cx.hide();
+        } else {
+            self.app.event(Event::CloseRequested, cx);
         }
     }
 
@@ -246,6 +293,9 @@ impl Shell {
     }
 
     fn receive(&mut self, cx: &mut dyn WindowCx) {
+        if self.owner.as_ref().is_some_and(crate::owner::Owner::activated) {
+            self.reattach(cx);
+        }
         if let Some(reading) = self.monitor.as_ref().and_then(Monitor::receive) {
             self.app.set_process_usage(Some(reading));
             cx.request_frame();
@@ -378,6 +428,10 @@ impl Shell {
                         self.app.update(Update::AttachmentsChecked { request: *request, available: false });
                         None
                     }
+                    Effect::RecheckProvider { target, provider } => {
+                        self.app.update(Update::Setup { target: target.clone(), provider: *provider, login: None, setup: syntra_ui::model::ProviderSetup::Failed { reason: message.clone() } });
+                        None
+                    }
                     Effect::RefreshQuota { request, .. } => {
                         self.app.update(Update::QuotaChecked { request: *request, success: false });
                         None
@@ -406,7 +460,14 @@ impl Shell {
                         self.app.update(Update::DeleteResult { session: *session, deleted: false });
                         Some(*session)
                     }
-                    Effect::Agent(cmd) => Some(cmd.session),
+                    Effect::Agent(cmd) => {
+                        match &cmd.command {
+                            syntra_core::command::AgentCommand::ResolveApproval { id, .. } => self.app.update(Update::ApprovalNotSent { session: cmd.session, id: *id }),
+                            syntra_core::command::AgentCommand::ChangePermission { request, .. } => self.app.update(Update::CommandResult { session: cmd.session, connection: cmd.connection, request: *request, rows: None }),
+                            _ => {}
+                        }
+                        Some(cmd.session)
+                    }
                     Effect::AttachFiles { session, .. } | Effect::StorePastedImage { session, .. } => {
                         self.app.update(Update::Attached { session: *session, attachments: Vec::new() });
                         None
@@ -509,16 +570,30 @@ impl Shell {
                 waker.wake();
             }
         }
+        if self.detached && !self.app.should_hide() {
+            if self.runtime.is_none() || !self.owner.as_ref().is_some_and(crate::owner::Owner::ready) {
+                self.reattach(cx);
+            } else if !self.app.has_managed_work() && self.updates.as_ref().is_none_or(Receiver::is_empty) && self.waiting.is_empty() {
+                self.app.event(Event::CloseRequested, cx);
+            }
+        }
         self.deliver();
         if self.app.should_hide() && !self.hidden {
             self.hidden = true;
+            if self.detached {
+                cx.background_indicator(None);
+                self.detached = false;
+            }
+            self.owner = None;
             cx.hide();
         }
         self.sync_monitor();
         self.follow_reminders();
         if let Some(desktop) = &mut self.desktop {
             desktop.post(&mut self.app, self.waker.as_ref());
-            desktop.receive(&mut self.app, cx);
+            if desktop.receive(&mut self.app, cx) {
+                self.reattach(cx);
+            }
         }
         self.app.flush_window(cx);
     }
@@ -533,6 +608,11 @@ impl Application for Shell {
 
     fn start(&mut self, waker: Arc<dyn Waker>, _cx: &mut dyn WindowCx) {
         syntra_gfx::diagnostics::wake_with(waker.clone());
+        if let Some(owner) = &mut self.owner {
+            if owner.listen(waker.clone()).is_err() {
+                self.owner = None;
+            }
+        }
         self.waker = Some(waker.clone());
         let (updates, updates_rx) = bounded(4);
         let (asks, asks_rx) = bounded(2);
@@ -569,6 +649,8 @@ impl Application for Shell {
                 None => self.saving = None,
             },
             Event::Wake => self.receive(cx),
+            Event::CloseRequested => self.close_window(cx),
+            Event::Visible(true) if self.detached => self.reattach(cx),
             _ if !self.initialized && !self.startup_event(&event) => {}
             other => {
                 if matches!(other, Event::Focus(true) | Event::Visible(true)) {

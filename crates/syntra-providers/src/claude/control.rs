@@ -1,6 +1,16 @@
 use super::*;
 
 impl ClaudeAdapter {
+    pub(super) fn discard_context(&mut self) {
+        self.context_deadline = None;
+        self.requests.retain(|_, r| !matches!(r, Control::Context));
+    }
+
+    pub(super) fn read_context(&mut self, retry: bool, out: &mut Outbox) {
+        self.context_deadline = Some((std::time::Instant::now() + std::time::Duration::from_secs(2), retry));
+        self.control(out, Control::Context, json!({"subtype":"get_context_usage"}));
+    }
+
     pub(super) fn control(&mut self, out: &mut Outbox, control: Control, request: Value) {
         self.serial += 1;
         let id = if matches!(control, Control::Init) { "init".to_owned() } else { format!("r{}", self.serial) };
@@ -9,6 +19,9 @@ impl ClaudeAdapter {
             Control::Interrupt(turn) => out.write_urgent(self.session, Some(turn.clone()), bytes),
             Control::Stop(run) => out.write_stop(self.session, run.clone(), bytes),
             _ => out.write(Some(self.session), bytes),
+        }
+        if matches!(control, Control::Mode(_) | Control::LiveMode(..)) {
+            self.mode_deadline = Some((std::time::Instant::now() + std::time::Duration::from_secs(10), id.clone()));
         }
         self.requests.insert(id, control);
     }
@@ -43,7 +56,7 @@ impl ClaudeAdapter {
             self.control(out, Control::Mode(desired.permissions), json!({"subtype":"set_permission_mode","mode":mode(desired.permissions)}));
         } else {
             let uuid = NativeId::unique();
-            let line = user_line(&pending.text, &uuid, false);
+            let line = user_line(&pending.text, &uuid);
             if let Some(name) = slash {
                 if self.slash_messages.len() >= 256 {
                     self.slash_messages.pop_front();
@@ -61,7 +74,6 @@ impl ClaudeAdapter {
 
     fn initialize(&mut self, data: &Value, out: &mut Outbox) {
         self.initialized = true;
-        self.can_steer = self.steering_probe && data["claude_code_version"] == "2.1.347";
         self.remote_available = data["remote_control_available"] == true;
         self.account_tag = init_account_tag(data);
         let account = &data["account"];
@@ -139,8 +151,8 @@ impl ClaudeAdapter {
                 executable: None,
                 provider_version: data["claude_code_version"].as_str().map(str::to_owned),
                 capabilities: Capabilities {
-                    steer: self.can_steer,
                     interrupt: true,
+                    steer: !self.asks_only,
                     resume: true,
                     fork: true,
                     approvals: true,
@@ -188,6 +200,9 @@ impl ClaudeAdapter {
             return;
         }
         let Some(control) = self.requests.remove(string(r, "request_id")) else { return };
+        if matches!(control, Control::Mode(_) | Control::LiveMode(..)) {
+            self.mode_deadline = None;
+        }
         let data = &r["response"];
         let consistent = match &control {
             Control::Mode(mode) | Control::LiveMode(mode, _) => ["mode", "current_permission_mode", "permissionMode"].iter().filter_map(|name| data.get(name)).all(|v| v.as_str().and_then(permission) == Some(*mode)),
@@ -206,6 +221,18 @@ impl ClaudeAdapter {
                 }
                 let detail = reason.unwrap_or(phrase!("Claude Code rejected the connection. Check the CLI version and configuration.", "Claude Code отклонил подключение. Проверьте версию и настройки CLI."));
                 self.disconnect(out, error, DisconnectReason::ProtocolError, detail.into());
+            }
+            Control::Probe => {}
+            Control::Context => {
+                if success && !self.busy() && !self.closed && !self.signed_out {
+                    if let (Some(used_tokens), Some(window)) = (data["totalTokens"].as_u64(), data["maxTokens"].as_u64().filter(|w| *w > 0)) {
+                        self.context_deadline = None;
+                        if let Some(model) = data["model"].as_str().filter(|m| !m.is_empty() && m.len() <= 256 && !m.contains(char::is_control) && !crate::credential(m)) {
+                            self.emit(out, AgentEvent::EffectiveModel(model.to_owned()));
+                        }
+                        self.emit(out, AgentEvent::Context(ContextUsage { used_tokens, window_tokens: Some(window) }));
+                    }
+                }
             }
             Control::Usage(asked) => self.usage(asked, success, data, error, out),
             Control::Remote(request, enabled) => {

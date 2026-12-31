@@ -29,7 +29,7 @@ impl Popup {
 
     pub(super) fn confirmation(&self) -> bool {
         self.entries.last().is_some_and(|entry| matches!(entry.action, Action::RunCodex(..) | Action::RunSeparateReview(..) | Action::RunRemote(_) | Action::CodexExtra(_, "voice", _)))
-            || matches!(self.kind, Panel::FullDefault | Panel::FullAccess(_) | Panel::ForceStop(..) | Panel::Clear(_) | Panel::Delete(_) | Panel::DeleteProject(_) | Panel::ConfirmedSlash(_))
+            || matches!(self.kind, Panel::QuitAll | Panel::Grant(..) | Panel::FullDefault | Panel::FullAccess(_) | Panel::EndUnconfirmed(..) | Panel::Clear(_) | Panel::Delete(_) | Panel::DeleteProject(_) | Panel::ConfirmedSlash(_))
     }
 }
 
@@ -42,7 +42,8 @@ impl App {
             Panel::CodexExtra(_, L::CodexVoice) => ui.say("Start voice dictation?", "Начать диктовку?"),
             Panel::ConfirmedSlash(ref review) if review.provider.is_acp() => ui.say("Run agent command?", "Выполнить команду агента?"),
             Panel::ConfirmedSlash(_) => ui.say("Run Claude command?", "Выполнить команду Claude?"),
-            Panel::ForceStop(..) => ui.say("Stop chat process?", "Остановить процесс чата?"),
+            Panel::QuitAll => ui.say("Stop all and quit?", "Остановить всё и выйти?"),
+            Panel::EndUnconfirmed(..) => ui.say("Stop this session?", "Остановить сеанс?"),
             Panel::Clear(_) => l.t(L::ClearChat),
             Panel::Delete(_) => ui.say("Delete chat", "Удалить чат"),
             Panel::DeleteProject(_) => l.t(L::RemoveProject),
@@ -56,7 +57,7 @@ impl App {
         let Some((confirm, rows)) = entries.split_last() else { return };
         let Some((cancel, details)) = rows.split_last() else { return };
         let Some((subject, body)) = details.split_first() else { return };
-        let danger = matches!(pop.kind, Panel::ForceStop(..) | Panel::Clear(_) | Panel::Delete(_) | Panel::DeleteProject(_));
+        let danger = matches!(pop.kind, Panel::QuitAll | Panel::EndUnconfirmed(..) | Panel::Clear(_) | Panel::Delete(_) | Panel::DeleteProject(_));
         let color = if danger { p.red } else { p.amber };
         let preferred = if matches!(pop.kind, Panel::Delete(_)) { 496. } else { 464. };
         let w = (preferred * k * ui.text_scale.max(1.)).min(self.size.w - 24. * k).max(1.);

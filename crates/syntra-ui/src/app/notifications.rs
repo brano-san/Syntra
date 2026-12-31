@@ -68,6 +68,7 @@ enum Key {
     Limit(NativeId, LimitPhase),
     Turn(Option<ConnectionId>, NativeId),
     Request(ApprovalId),
+    Question(Option<ConnectionId>, BlockId),
     Delivery(NativeId),
     Lost(Option<ConnectionId>),
     Worker(NativeId, u32),
@@ -190,7 +191,7 @@ impl App {
         if self.gallery.visible() {
             self.close_gallery(cx);
         }
-        if self.popup.as_ref().is_some_and(|p| p.confirmation() || matches!(p.kind, Panel::Import | Panel::Confirm(..)) || p.editable() && !p.editor.draft.text.is_empty()) {
+        if self.popup.as_ref().is_some_and(|p| p.confirmation() || matches!(p.kind, Panel::Confirm(..)) || p.editable() && !p.editor.draft.text.is_empty()) {
             self.desktop.deferred = Some(dest);
             self.error(if self.lang().0 { "Переход к чату после закрытия диалога." } else { "The chat will open when this dialog closes." });
             return;
@@ -417,6 +418,9 @@ impl App {
                     events.push((Some(a.block), Key::Request(a.request.id), if question { Kind::Question } else { Kind::Permission }));
                 }
             }
+            if let Some(block) = s.question_block().filter(|block| prefs.questions && before.question_block() != Some(*block)) {
+                events.push((Some(block), Key::Question(s.connection, block), Kind::Question));
+            }
             let ignored = before.turn.as_ref().is_some_and(|t| t.interrupting || matches!(t.origin, TurnOrigin::Worker { .. }));
             if !ignored && s.finished_turns > before.finished_turns && matches!(s.last_outcome, Some(TurnOutcome::Failed { .. } | TurnOutcome::Unknown)) {
                 if let Some(id) = &s.last_finished_turn {
@@ -444,7 +448,7 @@ impl App {
         if failure.is_some() || current.failure.is_some() {
             c.alerts.deferred = None;
             events.retain(|(_, _, kind)| !matches!(kind, Kind::Agent | Kind::Task));
-        } else if !prefs.replies || current.turn.is_some() || current.last_finished_turn.is_none() {
+        } else if !prefs.replies || (prefs.questions && current.question_block().is_some()) || current.turn.is_some() || current.last_finished_turn.is_none() {
             c.alerts.deferred = None;
         } else if current.finished_turns > before.finished_turns {
             c.alerts.deferred = final_reply(before, current, b);

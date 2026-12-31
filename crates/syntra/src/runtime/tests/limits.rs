@@ -575,7 +575,9 @@ fn exchange(e: &mut Engine, log: &Log, conn: ConnectionId, sent: &mut usize, rep
             if let Some(answer) = reply(&rpc) {
                 e.host_event(HostEvent::Line { connection: conn, bytes: answer.to_string().into_bytes() });
             }
-            seen.push(rpc);
+            if name(&rpc) != "get_context_usage" {
+                seen.push(rpc);
+            }
         }
     }
     seen

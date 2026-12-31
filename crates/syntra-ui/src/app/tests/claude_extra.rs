@@ -145,7 +145,7 @@ fn remote_control_is_confirmed_once_and_bound_to_the_current_profile() {
             0 => c.status.connection = Some(ConnectionId::fresh()),
             1 => c.status.ready.as_mut().unwrap().capabilities.remote_control_available = Some(false),
             2 => a.quota = QuotaCache::default(),
-            _ => c.pending = Some(Submission { session: id, message: "prompt".into(), draft_revision: 0, text: "message".into(), attachments: vec![], settings: Default::default(), steer: None }),
+            _ => c.pending = Some(Submission { answers: None, session: id, message: "prompt".into(), draft_revision: 0, text: "message".into(), attachments: vec![], settings: Default::default(), steer: None }),
         }
         a.run(submit, Rect::default(), &mut Window::default());
         assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_))));
@@ -165,5 +165,13 @@ fn remote_control_is_confirmed_once_and_bound_to_the_current_profile() {
         a.update(Update::CommandResult { session: id, connection: *connection, request: *request, rows: Some(vec![]) });
         a.drain();
         assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.name.starts_with("Claude подтвердил")));
+        a.chats.values_mut().for_each(|c| {
+            c.status.turn = None;
+            c.status.approvals.clear();
+            c.workers = Default::default();
+        });
+        assert_eq!(a.has_managed_work(), enabled);
+        a.chats.get_mut(&id).unwrap().status.connection = Some(ConnectionId::fresh());
+        assert!(!a.has_managed_work());
     }
 }

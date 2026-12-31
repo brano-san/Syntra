@@ -132,11 +132,35 @@ impl App {
     pub(super) fn begin_link(&mut self, request: u64, target: Target, base: String, mut link: String, viewer_href: Option<String>) {
         let anchor = self.pointer.map(|(x, y)| Rect::new(x, y, 1., 1.)).unwrap_or_default();
         let parent = viewer_href.as_ref().and_then(|_| self.popup.take()).map(Box::new);
+        let mut target = target;
+        let mut base = base;
         let (menu, raw, heading) = if web_link(&link) {
             (ResolvedLink::Url(link), None, None)
         } else {
             let raw = viewer_href.unwrap_or_else(|| link.clone());
             let heading = if parent.is_some() { None } else { viewer::document_link(&mut link) };
+            if cfg!(windows) {
+                let uri = link.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:"));
+                let path = if uri {
+                    let rest = &link[5..];
+                    let local = if rest.get(..12).is_some_and(|s| s.eq_ignore_ascii_case("//localhost/")) { &rest[11..] } else { rest.strip_prefix("//").unwrap_or(rest) };
+                    crate::markdown::decoded(local)
+                } else {
+                    link.clone()
+                };
+                let drive = path.strip_prefix('/').unwrap_or(&path);
+                if matches!(drive.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic()) {
+                    if !target.is_local() {
+                        target = Target::Local;
+                        base.clear();
+                    }
+                    if !uri {
+                        link = drive.to_owned();
+                    }
+                } else if uri && (path.get(..14).is_some_and(|s| s.eq_ignore_ascii_case("wsl.localhost/")) || path.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("wsl$/"))) {
+                    link = format!("//{path}");
+                }
+            }
             self.effects.push(Effect::ResolveLink { request, target: target.clone(), base, link });
             (ResolvedLink::Pending { request }, Some(raw), heading)
         };
@@ -150,7 +174,7 @@ impl App {
     }
 
     pub(super) fn close_link(&mut self) -> bool {
-        if !self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Link(..))) {
+        if !self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Link(..) | Panel::TableCopy(_))) {
             return false;
         }
         self.popup = self.popup.take().and_then(|p| p.link_parent).map(|p| *p);

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod stage;
 use stage::*;
-use syntra_gfx::a11y::Role;
+use syntra_gfx::{a11y::Role, input::MouseButton};
 use std::time::{Duration, Instant};
 
 fn settle(s: &mut Stage, ms: u64) {
@@ -33,7 +33,27 @@ fn active_steer_and_durable_queue_edit_are_independent() {
     s.wait_text("streaming");
     s.say(0, "text Hold this for Claude");
     s.wait("Claude queue", |t| has(t, Role::Button, "Edit queued message · 1 · text Hold"));
-    assert!(!has(&s.tree(), Role::Button, "Send now"));
+    s.wait("Claude live input from queue", |t| has(t, Role::Button, "Send now"));
+    settle(&mut s, 320);
+    let edit = s.in_pane(0, Role::Button, "Edit queued message · 1");
+    s.move_to(center(edit.bounds));
+    settle(&mut s, 650);
+    assert!(!has(&s.tree(), Role::Text, "text Hold this for Claude"));
+    let remove = s.in_pane(0, Role::Button, "Remove from queue");
+    s.hit(remove.bounds);
+    s.wait("undo available for the only item", |t| has(t, Role::Button, "Undo removal"));
+    s.click(Role::Button, "Undo removal");
+    s.wait("same turn keeps live input after undo", |t| has(t, Role::Button, "Send now") && !has(t, Role::Text, "Steered: text Hold this"));
+    settle(&mut s, 250);
+    let send = s.in_pane(0, Role::Button, "Send now");
+    s.press(center(send.bounds), MouseButton::Left);
+    settle(&mut s, 80);
+    assert_eq!(s.in_pane(0, Role::Button, "Send now").bounds, send.bounds);
+    s.shot("queue-pressed");
+    s.release(center(send.bounds), MouseButton::Left);
+    s.wait("Claude reads the follow-up in the active turn", |t| has(t, Role::Text, "Steered: text Hold this for Claude") && !has(t, Role::Button, "Edit queued message · 1 · text Hold"));
+    assert_eq!(count(&s.tree(), Role::Button, "Stop"), 1);
+    assert_eq!(nodes(&s.tree(), Role::Text).iter().map(|n| n.name.matches("Steered: text Hold this for Claude").count()).sum::<usize>(), 1);
     s.say(1, "slow 60");
     s.wait("two active turns", |t| count(t, Role::Button, "Stop") == 2);
     s.ctrl('o');
@@ -43,7 +63,7 @@ fn active_steer_and_durable_queue_edit_are_independent() {
         s.say(1, text);
         s.wait("Codex queue", |t| has(t, Role::Button, &format!("· {}", text.lines().next().unwrap())));
     }
-    s.wait("Steer only Codex", |t| nodes(t, Role::Button).iter().filter(|n| n.name.starts_with("Send now")).count() == 2);
+    s.wait("Steer both Codex queued messages", |t| nodes(t, Role::Button).iter().filter(|n| n.name.starts_with("Send now")).count() == 2);
     settle(&mut s, 200);
     point_until(&mut s, "Attachments · 1", "main.rs");
     s.shot("queue-files");
@@ -60,6 +80,7 @@ fn active_steer_and_durable_queue_edit_are_independent() {
     s.wait("undo available", |t| nodes(t, Role::Button).iter().any(|n| n.name.contains("Undo removal") && n.enabled));
     s.click(Role::Button, "Undo removal");
     s.wait("restored", |t| has(t, Role::Button, "Edit queued message · 1 · text Save"));
+    s.shot("queue-undo");
     let collapse = s.in_pane(1, Role::Button, "Collapse queue");
     s.hit(collapse.bounds);
     s.wait("collapsed", |t| has(t, Role::Button, "Expand queue") && !has(t, Role::Button, "Edit queued message · 1 · text Save"));
@@ -73,6 +94,9 @@ fn active_steer_and_durable_queue_edit_are_independent() {
     s.wait("editing", |t| has(t, Role::Edit, "Edit queued message"));
     s.ctrl('a');
     s.text("text Updated only this item");
+    let edits = s.tree();
+    assert!(nodes(&edits, Role::Edit).iter().any(|e| e.value.as_deref() == Some("text Updated only this item")));
+    assert!(nodes(&edits, Role::Edit).iter().any(|e| e.value.as_deref() == Some("keep this composer draft")));
     s.shot("queue-edit");
     s = s.restart(false, 1.);
     s.wait("both drafts restored", |t| {

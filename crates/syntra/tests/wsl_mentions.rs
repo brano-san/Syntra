@@ -90,17 +90,19 @@ Path("src/main.rs").write_text("fn linux() {{}}\n")
     s.press(point, MouseButton::Right);
     s.release(point, MouseButton::Right);
     s.click(Role::MenuItem, "Import conversations");
-    s.click(Role::MenuItem, "Codex");
+    s.click(Role::Button, "Local ·");
+    s.click(Role::MenuItem, &remote.distro);
+    s.import_provider("Codex");
     s.wait_text("**Hello**");
-    s.click(Role::MenuItem, "Select filtered");
+    s.click(Role::Button, "Select all matching");
     s.shot("wsl-import");
-    s.click(Role::MenuItem, "Import selected");
+    s.click(Role::Button, "Import selected");
     s.wait_text("1 imported");
     for (agent, _, _) in samples {
-        s.click(Role::MenuItem, agent.label());
-        s.wait("one saved chat in WSL", |tree| nodes(tree, Role::MenuItem).iter().any(|n| n.name.ends_with(" example")));
-        s.click(Role::MenuItem, "Select filtered");
-        s.click(Role::MenuItem, "Import selected");
+        s.import_provider(agent.label());
+        s.wait("one saved chat in WSL", |tree| nodes(tree, Role::ToggleButton).iter().any(|n| n.name.ends_with(" example")));
+        s.click(Role::Button, "Select all matching");
+        s.click(Role::Button, "Import selected");
         s.wait_text("1 imported");
         if agent == AcpAgent::Kimi {
             s.shot("feedback35-wsl-kimi");

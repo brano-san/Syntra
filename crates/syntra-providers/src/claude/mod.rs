@@ -110,6 +110,8 @@ enum Control {
     Usage(i64),
     Remote(u64, bool),
     Interrupt(NativeId),
+    Probe,
+    Context,
     Stop(WorkerRun),
 }
 
@@ -140,6 +142,7 @@ pub struct ClaudeAdapter {
     applied: ProviderSettings,
     default_efforts: HashMap<String, String>,
     mode_unconfirmed: bool,
+    mode_deadline: Option<(Instant, String)>,
     initialized: bool,
     started: bool,
     prompt_suggestions: bool,
@@ -165,9 +168,10 @@ pub struct ClaudeAdapter {
     sent: Option<Sent>,
     late_prompts: VecDeque<LatePrompt>,
     delivery_wait: Option<DeliveryWait>,
-    steering_probe: bool,
-    can_steer: bool,
-    steering: Option<Sent>,
+    live_input: Option<(NativeId, NativeId)>,
+    input_deadline: Option<Instant>,
+    context_deadline: Option<(Instant, bool)>,
+    result_deadline: Option<Instant>,
     commands: Vec<String>,
     slash_messages: VecDeque<NativeId>,
     compacting: bool,
@@ -215,6 +219,7 @@ impl ClaudeAdapter {
             applied,
             default_efforts: HashMap::new(),
             mode_unconfirmed: false,
+            mode_deadline: None,
             initialized: false,
             started: false,
             prompt_suggestions: false,
@@ -240,9 +245,10 @@ impl ClaudeAdapter {
             sent: None,
             late_prompts: VecDeque::new(),
             delivery_wait: None,
-            steering_probe: false,
-            can_steer: false,
-            steering: None,
+            live_input: None,
+            input_deadline: None,
+            context_deadline: None,
+            result_deadline: None,
             commands: Vec::new(),
             slash_messages: VecDeque::new(),
             compacting: false,
@@ -259,12 +265,6 @@ impl ClaudeAdapter {
             uuids: HashSet::new(),
             malformed: 0,
             unknown: 0,
-        }
-    }
-
-    pub fn enable_steering_probe(&mut self) {
-        if !self.started && !self.asks_only {
-            self.steering_probe = true;
         }
     }
 
@@ -289,7 +289,7 @@ impl ClaudeAdapter {
         self.turn(&Scope::Foreground).is_some()
             || self.pending.is_some()
             || self.sent.is_some()
-            || self.steering.is_some()
+            || self.live_input.is_some()
             || self.compacting
             || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_) | Control::LiveMode(..)))
     }
@@ -306,9 +306,43 @@ impl ClaudeAdapter {
         if let Some(sent) = self.sent.take() {
             self.emit(out, AgentEvent::MessageUnconfirmed { key: sent.key.clone() });
             self.remember_prompt(sent, false);
-        } else if let Some(sent) = self.steering.take() {
-            self.emit(out, AgentEvent::MessageUnconfirmed { key: sent.key });
         }
+    }
+
+    fn with_attachments(&self, message: &NativeId, text: Arc<str>, attachments: Vec<Attachment>, out: &mut Outbox) -> Option<Arc<str>> {
+        if claude_slash_name(&text).is_some() {
+            self.reject(out, Some(message.clone()), RejectReason::Refused, Some(phrase!("Confirm the command in the composer", "Подтвердите команду в поле ввода")))
+        } else if attachments.iter().any(|a| a.source.target != self.spec.cwd.target) {
+            self.reject(
+                out,
+                Some(message.clone()),
+                RejectReason::Unsupported,
+                Some(phrase!("Claude Code cannot read an attachment from another host. Choose files from the same host as the project.", "Claude Code не может прочитать вложение с другого компьютера. Выберите файлы там, где открыт проект.")),
+            )
+        } else if attachments.iter().any(|a| a.source.path.contains(['\n', '\r', '"'])) {
+            self.reject(
+                out,
+                Some(message.clone()),
+                RejectReason::Unsupported,
+                Some(phrase!(
+                    "Claude Code cannot read paths containing a double quote or line break. Rename the file or folder and attach it again.",
+                    "Claude Code не принимает пути с двойной кавычкой или переносом строки. Переименуйте файл или папку и прикрепите вложение заново."
+                )),
+            )
+        } else {
+            return Some(if attachments.is_empty() {
+                text
+            } else {
+                let mut content = text.to_string();
+                for a in attachments {
+                    content.push_str("\n@\"");
+                    content.push_str(&a.source.path);
+                    content.push('"')
+                }
+                content.into()
+            });
+        }
+        None
     }
 
     fn prepare(&mut self, pending: Pending, out: &mut Outbox) {
@@ -326,6 +360,7 @@ impl ClaudeAdapter {
                 Some(phrase!("Claude Code does not support read-only mode for this request. The message was not sent.", "Claude Code не поддерживает режим только для чтения для этого запроса. Сообщение не отправлено.")),
             );
         } else {
+            self.discard_context();
             self.suggestion_turn = None;
             self.pending = Some(pending);
             self.advance(out);
@@ -361,6 +396,11 @@ impl ClaudeAdapter {
         }
         self.closed = true;
         self.delivery_wait = None;
+        self.live_input = None;
+        self.input_deadline = None;
+        self.mode_deadline = None;
+        self.context_deadline = None;
+        self.result_deadline = None;
         if signed_out(error) || self.signed_out {
             reason = DisconnectReason::SignedOut;
             self.sign_out(out)
@@ -390,12 +430,8 @@ fn operation_key(connection: ConnectionId, id: &str) -> NativeId {
     format!("c{}/op/{id}", connection.0).into()
 }
 
-fn user_line(text: &str, uuid: &NativeId, steer: bool) -> Vec<u8> {
-    let mut message = json!({"type":"user","uuid":uuid,"message":{"role":"user","content":text},"session_id":"","parent_tool_use_id":null});
-    if steer {
-        message["priority"] = json!("next");
-    }
-    encode(message)
+fn user_line(text: &str, uuid: &NativeId) -> Vec<u8> {
+    encode(json!({"type":"user","uuid":uuid,"message":{"role":"user","content":text},"session_id":"","parent_tool_use_id":null}))
 }
 
 fn signed_out(error: &str) -> bool {
@@ -460,15 +496,26 @@ impl Adapter for ClaudeAdapter {
         self.prompt_suggestions
     }
     fn launch(&self) -> LaunchPlan {
-        let mut args = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio", "--permission-mode", mode(self.spec.settings.permissions)];
+        let mut args = vec![
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--replay-user-messages",
+            "--forward-subagent-text",
+            "--permission-prompt-tool",
+            "stdio",
+            "--permission-mode",
+            mode(self.spec.settings.permissions),
+        ];
         if let Some(model) = &self.spec.settings.model {
             args.extend(["--model", model]);
         }
         if let Some(effort) = &self.spec.settings.effort {
             args.extend(["--effort", effort]);
-        }
-        if self.steering_probe {
-            args.push("--replay-user-messages");
         }
         if !self.asks_only && self.spec.settings.permissions != PermissionMode::Full {
             args.push("--allow-dangerously-skip-permissions");
@@ -516,6 +563,12 @@ impl Adapter for ClaudeAdapter {
         }
     }
 
+    fn set_worker_run_floor(&mut self, session: SessionId, prior: u32) {
+        if self.session == session {
+            self.workers.prior = prior;
+        }
+    }
+
     fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox) {
         if session != self.session || spec != self.spec {
             out.emit(session, Scope::Foreground, AgentEvent::CommandRejected { message: None, reason: RejectReason::StaleConnection, detail: None })
@@ -538,11 +591,12 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn discard(&mut self, line: &crate::Line) {
+        if self.live_input.as_ref().is_some_and(|(key, _)| Some(key) == line.message.as_ref()) {
+            self.live_input = None;
+            self.input_deadline = None;
+        }
         if line.message.is_some() && self.sent.as_ref().map(|sent| &sent.key) == line.message.as_ref() {
             self.sent = None;
-            self.delivery_wait = None;
-        } else if line.message.is_some() && self.steering.as_ref().map(|sent| &sent.key) == line.message.as_ref() {
-            self.steering = None;
             self.delivery_wait = None;
         } else if line.slash.is_some() {
             self.compacting = false;
@@ -577,51 +631,23 @@ impl Adapter for ClaudeAdapter {
                 }
             }
             AgentCommand::Send { message, text, attachments, settings } => {
-                if claude_slash_name(&text).is_some() {
-                    self.reject(out, Some(message), RejectReason::Refused, Some(phrase!("Confirm the command in the composer", "Подтвердите команду в поле ввода")))
-                } else if attachments.iter().any(|a| a.source.target != self.spec.cwd.target) {
-                    self.reject(
-                        out,
-                        Some(message),
-                        RejectReason::Unsupported,
-                        Some(phrase!("Claude Code cannot read an attachment from another host. Choose files from the same host as the project.", "Claude Code не может прочитать вложение с другого компьютера. Выберите файлы там, где открыт проект.")),
-                    )
-                } else if attachments.iter().any(|a| a.source.path.contains(['\n', '\r', '"'])) {
-                    self.reject(
-                        out,
-                        Some(message),
-                        RejectReason::Unsupported,
-                        Some(phrase!(
-                            "Claude Code cannot read paths containing a double quote or line break. Rename the file or folder and attach it again.",
-                            "Claude Code не принимает пути с двойной кавычкой или переносом строки. Переименуйте файл или папку и прикрепите вложение заново."
-                        )),
-                    )
-                } else {
-                    let text = if attachments.is_empty() {
-                        text
-                    } else {
-                        let mut content = text.to_string();
-                        for a in attachments {
-                            content.push_str("\n@\"");
-                            content.push_str(&a.source.path);
-                            content.push('"')
-                        }
-                        content.into()
-                    };
+                if let Some(text) = self.with_attachments(&message, text, attachments, out) {
                     self.prepare(Pending { key: message, text, settings, slash: false }, out)
                 }
             }
             AgentCommand::Steer { turn, message, text, attachments } => {
                 if active != Some(&turn) || self.interrupt.is_some() {
-                    self.reject(out, Some(message), RejectReason::StaleTurn, None)
-                } else if !self.can_steer || !attachments.is_empty() || claude_slash_name(&text).is_some() || text.trim().is_empty() {
-                    self.reject(out, Some(message), RejectReason::Unsupported, None)
-                } else if self.sent.is_some() || self.steering.is_some() || !self.approvals.is_empty() || self.signed_out || !self.parent.user || self.parent.slash {
-                    self.reject(out, Some(message), RejectReason::Busy, None)
-                } else {
-                    let uuid = NativeId::unique();
-                    out.write_message(session, message.clone(), Some(turn), user_line(&text, &uuid, true));
-                    self.steering = Some(Sent { key: message, uuid, written: false });
+                    self.reject(out, Some(message), RejectReason::StaleTurn, None);
+                    return;
+                }
+                if !self.initialized || self.signed_out || self.asks_only || self.mode_unconfirmed || self.live_input.is_some() || self.sent.is_some() || self.parent.slash || !self.approvals.is_empty() {
+                    self.reject(out, Some(message), RejectReason::Busy, None);
+                    return;
+                }
+                if let Some(text) = self.with_attachments(&message, text, attachments, out) {
+                    let bytes = encode(json!({"type":"user","uuid":message,"session_id":self.external,"message":{"role":"user","content":text},"parent_tool_use_id":null}));
+                    self.live_input = Some((message.clone(), turn.clone()));
+                    out.write_message(session, message, Some(turn), bytes);
                 }
             }
             AgentCommand::ChangePermission { turn, mode: target, request } => {
@@ -656,8 +682,10 @@ impl Adapter for ClaudeAdapter {
                     self.reject(out, None, RejectReason::Busy, None)
                 } else {
                     self.suggestion_turn = None;
+                    self.discard_context();
                     self.compacting = true;
-                    out.write_slash(session, None, "compact", user_line("/compact", &NativeId::unique(), false))
+                    self.emit(out, AgentEvent::Compacting(true));
+                    out.write_slash(session, None, "compact", user_line("/compact", &NativeId::unique()))
                 }
             }
             AgentCommand::ReadWorker { .. } | AgentCommand::MessageWorker { .. } => self.reject(out, None, RejectReason::Unsupported, None),
@@ -717,16 +745,76 @@ impl Adapter for ClaudeAdapter {
         self.disconnect(out, stderr_tail, DisconnectReason::ProcessExited, detail)
     }
 
-    fn response_deadline(&self) -> Option<Instant> {
-        match self.delivery_wait {
-            Some(DeliveryWait::FirstResponse(deadline) | DeliveryWait::NextTurn(deadline)) => Some(deadline),
-            None => None,
+    fn refresh_context(&mut self, session: SessionId, out: &mut Outbox) -> bool {
+        if self.session != session || self.asks_only || self.closed || !self.initialized || self.signed_out || self.busy() {
+            return false;
+        }
+        if self.context_deadline.is_none() {
+            self.read_context(false, out);
+        }
+        true
+    }
+
+    fn probe_turn(&mut self, session: SessionId, turn: &NativeId, out: &mut Outbox) {
+        if self.session == session && self.turn(&Scope::Foreground) == Some(turn) && !self.closed {
+            if self.parent.paused {
+                self.end(&Scope::Foreground, TurnOutcome::Completed, out);
+            } else if !self.requests.values().any(|r| matches!(r, Control::Probe)) {
+                self.control(out, Control::Probe, json!({"subtype":"get_status"}));
+            }
         }
     }
 
+    fn retry_interrupt(&mut self, session: SessionId, turn: &NativeId) {
+        if self.session == session && self.interrupt.as_ref() == Some(turn) {
+            self.interrupt = None;
+            self.requests.retain(|_, r| !matches!(r, Control::Interrupt(_) | Control::Probe));
+        }
+    }
+
+    fn response_deadline(&self) -> Option<Instant> {
+        let delivery = self.delivery_wait.as_ref().map(|(DeliveryWait::FirstResponse(at) | DeliveryWait::NextTurn(at))| *at);
+        delivery.into_iter().chain(self.input_deadline).chain(self.mode_deadline.as_ref().map(|(at, _)| *at)).chain(self.result_deadline).chain(self.context_deadline.map(|(at, _)| at)).min()
+    }
+
     fn expire_response(&mut self, now: Instant, out: &mut Outbox) {
-        if self.response_deadline().is_some_and(|deadline| now >= deadline) {
+        if matches!(self.delivery_wait, Some(DeliveryWait::FirstResponse(at) | DeliveryWait::NextTurn(at)) if now >= at) {
             self.unconfirmed(out);
+        }
+        if self.mode_deadline.as_ref().is_some_and(|(at, _)| now >= *at) {
+            let control = self.mode_deadline.take().and_then(|(_, id)| self.requests.remove(&id));
+            match control {
+                Some(Control::LiveMode(_, request)) => {
+                    self.mode_unconfirmed = true;
+                    self.emit(out, AgentEvent::CommandResult { request, rows: None });
+                }
+                Some(Control::Mode(_)) => {
+                    self.mode_unconfirmed = true;
+                    if let Some(p) = self.pending.take() {
+                        self.reject(out, Some(p.key), RejectReason::Refused, Some(phrase!("Claude Code did not confirm the permission mode. The message was not sent.", "Claude Code не подтвердил режим разрешений. Сообщение не отправлено.")));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.result_deadline.is_some_and(|at| now >= at) {
+            self.result_deadline = None;
+            if self.parent.paused {
+                self.end(&Scope::Foreground, TurnOutcome::Completed, out);
+            }
+        }
+        if let Some((_, retry)) = self.context_deadline.filter(|(at, _)| now >= *at) {
+            self.discard_context();
+            if !retry && !self.busy() && !self.closed && !self.signed_out {
+                self.read_context(true, out);
+            }
+        }
+        if self.input_deadline.is_some_and(|end| now >= end) {
+            self.input_deadline = None;
+            if let Some((message, _)) = self.live_input.take() {
+                self.remember_prompt(Sent { key: message.clone(), uuid: message.clone(), written: true }, false);
+                self.reject(out, Some(message), RejectReason::Unconfirmed, Some(phrase!("Claude Code did not confirm delivery. Check the conversation before resending.", "Claude Code не подтвердил доставку. Перед повторной отправкой проверьте переписку.")));
+            }
         }
     }
 

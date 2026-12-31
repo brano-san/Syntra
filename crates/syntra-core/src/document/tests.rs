@@ -224,3 +224,31 @@ fn first_new_prompt_keeps_large_history_indexes_compact() {
     document.set_meta(BlockId(99_999), reply);
     assert_eq!(&document.prompts()[49_999..], &[BlockId(99_998), BlockId(100_000)]);
 }
+
+#[test]
+fn a_late_confirmation_links_the_answers_of_an_unloaded_prompt() {
+    use crate::records::{QuestionPair, QuestionReply};
+    use crate::transcript::Delivery;
+    for loaded in [true, false] {
+        let pair = QuestionPair { request: key("ask"), source: BlockId(0), question: "q".into(), order: 0, text: "Which?".into(), answer: "Left".into() };
+        let reply = QuestionReply { session: crate::ids::SessionId(1), pairs: vec![pair], delivery: Delivery::Unconfirmed };
+        let mut block = Block { id: BlockId(1), at_ms: 1, revision: 4, body: Body::User { answers: Some(Arc::new(reply)), key: key("m"), text: "Left".into(), attachments: vec![], steering: false, delivery: Delivery::Unconfirmed } };
+        let meta = BlockMeta::of(&block);
+        let mut document = Document::new(vec![meta, meta]);
+        if loaded {
+            document.supply([Arc::new(block.clone())]);
+        }
+        assert!(document.answered_question(BlockId(0)).is_none());
+        let applied = document.apply(Patch::ConfirmDelivery { block: BlockId(1), revision: 5, key: key("m") });
+        assert_eq!(applied, if loaded { Applied::Changed(BlockId(1)) } else { Applied::Missing(BlockId(1)) });
+        if !loaded {
+            assert!(block.body.confirm_delivery(&key("m")));
+            assert!(!block.body.confirm_delivery(&key("m")));
+            block.revision = 5;
+            assert!(document.supply([Arc::new(block)]));
+        }
+        assert_eq!(document.answered_question(BlockId(0)).unwrap().answer, "Left");
+        let Body::User { answers: Some(reply), delivery, .. } = &document.block(BlockId(1)).unwrap().body else { panic!() };
+        assert_eq!((reply.delivery, *delivery), (Delivery::Accepted, Delivery::Accepted));
+    }
+}

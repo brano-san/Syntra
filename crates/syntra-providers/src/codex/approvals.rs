@@ -25,6 +25,7 @@ pub(super) struct Approvals {
     serial: u32,
     open: HashMap<ApprovalId, Request>,
     closed: HashSet<RpcId>,
+    awaiting: HashMap<RpcId, InputReceipt>,
 }
 
 #[derive(PartialEq)]
@@ -33,6 +34,13 @@ struct Identity {
     thread: String,
     turn: Option<NativeId>,
     item: Option<String>,
+}
+
+struct InputReceipt {
+    id: ApprovalId,
+    session: SessionId,
+    thread: String,
+    turn: Option<NativeId>,
 }
 
 struct Request {
@@ -83,7 +91,7 @@ impl Options {
                             continue;
                         }
                         let words: Vec<String> = args.iter().filter_map(Value::as_str).map(str::to_owned).collect();
-                        let rule = shell::from_words(words.clone()).map_or_else(|| shell::joined(&words), |script| format!("{}: {}", script.shell, script.text));
+                        let rule = shell::joined(&words);
                         ("rule", ApprovalChoice::AllowRule { rule }, ApprovalResolution::Allowed)
                     } else if let (Some(mode), Some(destination)) = (field(network, "action"), field(network, "host")) {
                         if !matches!(mode.as_str(), "allow" | "deny")
@@ -127,13 +135,9 @@ impl Options {
                 if command.len() > MAX_INPUT || incomplete(&command) || cwd.as_deref().is_some_and(incomplete) || (command.trim().is_empty() && extra.is_empty()) {
                     return None;
                 }
-                let command = match shell::script(&command) {
-                    Some(script) if !command.contains('\\') => {
-                        extra.insert(0, format!("{} {}", phrase!("Shell:", "Оболочка:"), script.shell));
-                        script.text
-                    }
-                    _ => command,
-                };
+                if let Some(invocation) = shell::invocation(&command).filter(|_| !command.contains('\\')) {
+                    extra.insert(0, format!("{} {invocation}", phrase!("Shell", "Оболочка")));
+                }
                 ApprovalSubject::Command { command, cwd, kind, extra }
             }
             "item/fileChange/requestApproval" => {
@@ -189,7 +193,9 @@ impl Options {
                 if questions.is_empty() {
                     return None;
                 }
-                self.add("answer", ApprovalChoice::Answer, Reply::Questions(questions.clone()));
+                let source = v["questions"].to_string();
+                let pin = stream.route.scope == Scope::Foreground && questions.len() <= 16 && questions.iter().all(|q| !q.secret && q.choices.len() <= 64) && source.len() <= 32768 && !crate::credential(&source);
+                self.add(if pin { "codex-input" } else { "answer" }, ApprovalChoice::Answer, Reply::Questions(questions.clone()));
                 self.add("decline", ApprovalChoice::Deny, Reply::Static(json!({"answers":{}}), ApprovalResolution::Denied));
                 ApprovalSubject::Questions(questions)
             }
@@ -440,6 +446,10 @@ impl CodexAdapter {
             }
             return;
         }
+        if method == "item/tool/requestUserInput" && table.open.values().any(|r| r.identity.thread == thread && r.identity.turn == identity.turn && r.identity.item == identity.item && r.choices.contains_key("codex-input")) {
+            table.reject(out, owner, rpc, -32602);
+            return;
+        }
         if !supported(method) {
             self.diagnostics.unknown += 1;
             table.reject(out, owner, rpc, -32601);
@@ -529,6 +539,9 @@ impl Approvals {
         let key = crate::ReplyKey::Codex { thread: req.identity.thread.clone(), rpc: reply["id"].take() };
         out.write_scoped(session, req.route.scope.clone(), req.identity.turn.clone(), Some((id, key)), bytes);
         req.route.emit(out, AgentEvent::ApprovalResolved { id, resolution });
+        if req.choices.contains_key("codex-input") && self.awaiting.len() < 256 {
+            self.awaiting.insert(req.rpc.clone(), InputReceipt { id, session, thread: req.identity.thread.clone(), turn: req.identity.turn.clone() });
+        }
         self.closed.insert(req.rpc.clone());
         self.open.remove(&id);
     }
@@ -549,6 +562,11 @@ impl Approvals {
 
     pub(super) fn resolved(&mut self, thread: &str, v: &Value, out: &mut Outbox) {
         if let Ok(rpc) = serde_json::from_value::<RpcId>(v["requestId"].clone()) {
+            if self.awaiting.get(&rpc).is_some_and(|r| r.thread == thread) {
+                if let Some(r) = self.awaiting.remove(&rpc) {
+                    out.confirmed_input.push((r.session, r.id));
+                }
+            }
             out.withdrawn.push(crate::ReplyKey::Codex { thread: thread.to_owned(), rpc: v["requestId"].clone() });
             self.withdraw(|r| r.identity.thread == thread && r.rpc == rpc, false, out);
             if !matches!(&rpc,RpcId::Str(id) if id.len()>256) && self.closed.len() + self.open.len() < 65536 && !self.open.values().any(|r| r.rpc == rpc) {
@@ -562,14 +580,17 @@ impl Approvals {
     }
 
     pub(super) fn end(&mut self, thread: &str, turn: &NativeId, out: &mut Outbox) {
+        self.awaiting.retain(|_, r| r.thread != thread || r.turn.as_ref().is_some_and(|t| t != turn));
         self.withdraw(|r| r.identity.thread == thread && r.identity.turn.as_ref().is_none_or(|t| t == turn), false, out);
     }
 
     pub(super) fn close_thread(&mut self, thread: &str, out: &mut Outbox) {
+        self.awaiting.retain(|_, r| r.thread != thread);
         self.withdraw(|r| r.identity.thread == thread, false, out);
     }
 
     pub(super) fn detach(&mut self, session: SessionId, out: &mut Outbox) {
+        self.awaiting.retain(|_, r| r.session != session);
         self.withdraw(|r| r.route.session == session, true, out);
     }
 }

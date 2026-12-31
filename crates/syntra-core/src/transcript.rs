@@ -1,6 +1,8 @@
 use crate::command::Attachment;
+use crate::records::QuestionReply;
 use crate::document::BlockMeta;
 use crate::event::*;
+use crate::failure::{CYBER_WARNING, CYBER_BLOCKED, CYBER_RESOLVED};
 use crate::ids::{ApprovalId, NativeId};
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,7 @@ pub enum Body {
         attachments: Vec<Attachment>,
         steering: bool,
         delivery: Delivery,
+        answers: Option<Arc<QuestionReply>>,
     },
     Assistant {
         key: NativeId,
@@ -50,6 +53,7 @@ pub enum Body {
         request: ApprovalRequest,
         worker: Option<NativeId>,
         resolution: Option<ApprovalResolution>,
+        answers: Option<Arc<QuestionReply>>,
     },
     Image {
         key: NativeId,
@@ -65,6 +69,12 @@ pub enum Body {
         compacted: bool,
         #[serde(default)]
         automatic: bool,
+    },
+    Cybersecurity {
+        severity: Severity,
+        text: String,
+        detail: Option<String>,
+        prompt: Option<BlockId>,
     },
 }
 
@@ -347,6 +357,20 @@ pub enum BlockKind {
     Boundary,
 }
 
+impl Body {
+    pub fn confirm_delivery(&mut self, message: &NativeId) -> bool {
+        let Self::User { key, delivery: delivery @ Delivery::Unconfirmed, answers, .. } = self else { return false };
+        if key != message {
+            return false;
+        }
+        *delivery = Delivery::Accepted;
+        if let Some(reply) = answers {
+            Arc::make_mut(reply).delivery = Delivery::Accepted;
+        }
+        true
+    }
+}
+
 impl Block {
     pub fn kind(&self) -> BlockKind {
         match self.body {
@@ -356,7 +380,7 @@ impl Block {
             Body::Plan { .. } => BlockKind::Plan,
             Body::Approval { .. } => BlockKind::Approval,
             Body::Image { .. } => BlockKind::Image,
-            Body::Notice { .. } => BlockKind::Notice,
+            Body::Notice { .. } | Body::Cybersecurity { .. } => BlockKind::Notice,
             Body::Boundary { .. } => BlockKind::Boundary,
         }
     }
@@ -365,7 +389,7 @@ impl Block {
         match &self.body {
             Body::Assistant { complete, .. } => *complete,
             Body::Work(group) => group.is_settled(),
-            Body::Approval { resolution, .. } => resolution.is_some(),
+            Body::Approval { resolution, answers, .. } => resolution.is_some() && answers.as_ref().is_none_or(|a| a.delivery != Delivery::Queued),
             Body::User { delivery, .. } => !matches!(delivery, Delivery::Queued | Delivery::Sent),
             _ => true,
         }
@@ -378,7 +402,7 @@ impl Block {
     pub fn weight(&self) -> usize {
         size_of::<Self>()
             + match &self.body {
-                Body::User { text, attachments, .. } => text.len() + attachments.len() * size_of::<Attachment>(),
+                Body::User { text, attachments, answers, .. } => answers.as_deref().map_or(0, QuestionReply::weight) + text.len() + attachments.len() * size_of::<Attachment>(),
                 Body::Assistant { text, summary, .. } => text.capacity() + summary.as_deref().map_or(0, TurnSummary::weight),
                 Body::Work(group) => {
                     group.operations.iter().map(|record| record.weight()).sum::<usize>()
@@ -388,11 +412,11 @@ impl Block {
                         + group.order.capacity() * size_of::<WorkItem>()
                 }
                 Body::Plan { steps, proposal, .. } => steps.iter().map(|step| step.text.len() + size_of::<PlanStep>()).sum::<usize>() + proposal.as_ref().map_or(0, |text| text.len()),
-                Body::Approval { .. } => 1024,
+                Body::Approval { answers, .. } => 1024 + answers.as_deref().map_or(0, QuestionReply::weight),
                 Body::Image { image: ImageSource::Encoded { bytes, .. }, .. } => bytes.len(),
                 Body::Image { image: ImageSource::Stored { key, path, .. }, alt, .. } => alt.len() + key.as_str().len() + path.as_ref().map_or(0, String::len),
                 Body::Image { alt, .. } => alt.len(),
-                Body::Notice { text, detail, .. } => text.len() + detail.as_ref().map_or(0, String::len),
+                Body::Notice { text, detail, .. } | Body::Cybersecurity { text, detail, .. } => text.len() + detail.as_ref().map_or(0, String::len),
                 Body::Boundary { .. } => 0,
             }
     }
@@ -459,6 +483,8 @@ impl Dirty {
 
 #[derive(Debug, Default)]
 struct TurnActivity {
+    cyber: Option<BlockId>,
+    prompt: Option<BlockId>,
     cwd: String,
     agent_group: Option<BlockId>,
     evicted_reply: Option<(BlockId, u32)>,
@@ -601,6 +627,19 @@ pub struct Transcript {
     cut: BTreeMap<u32, Option<(i64, u32)>>,
 }
 
+fn cyber_details(previous: Option<&str>, incoming: Option<&str>) -> Option<String> {
+    let mut lines = Vec::new();
+    for line in incoming.into_iter().chain(previous).flat_map(str::lines).map(str::trim).filter(|s| !s.is_empty()) {
+        if lines.len() == 6 {
+            break;
+        }
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 const EARLY_LIMIT: usize = 64;
 const CUT_LIMIT: usize = 16;
 const SETTLED_KEY_LIMIT: usize = 4096;
@@ -671,6 +710,8 @@ impl Transcript {
     }
 
     pub fn close(&mut self) {
+        self.activity.cyber = None;
+        self.activity.prompt = None;
         self.closed_through = self.next;
         self.evicted_unconfirmed.clear();
         self.open_work = None;
@@ -688,7 +729,7 @@ impl Transcript {
         let (mut blocks, mut bytes, mut gone) = (usize::from(retained.is_some()), retained.map_or(0, |b| b.weight()), Vec::new());
         for (id, block) in self.live.iter().rev() {
             let correctable = *id >= self.closed_through && block.is_correctable();
-            if !block.is_settled() || correctable || self.turn_plan == Some(block.id) || retained.is_some_and(|b| b.id == block.id) || self.dirty.contains_key(id) {
+            if !block.is_settled() || correctable || self.turn_plan == Some(block.id) || self.activity.cyber == Some(block.id) || retained.is_some_and(|b| b.id == block.id) || self.dirty.contains_key(id) {
                 continue;
             }
             blocks += 1;
@@ -772,7 +813,7 @@ impl Transcript {
             return;
         }
         let at = slot(Domain::Message, &key);
-        let id = self.append(at_ms, Body::User { key, text, attachments, steering, delivery });
+        let id = self.append(at_ms, Body::User { answers: None, key, text, attachments, steering, delivery });
         self.index.insert(at, id);
     }
 
@@ -801,6 +842,39 @@ impl Transcript {
         Some(id)
     }
 
+    pub(crate) fn question_message(&mut self, message: &NativeId, reply: Arc<QuestionReply>) {
+        let Some(id) = self.known(Domain::Message, message) else { return };
+        self.change(id, |body| match body {
+            Body::User { answers, text, delivery: Delivery::Queued, .. } if !reply.pairs.is_empty() && reply.follow_up() == text.as_ref() => {
+                *answers = Some(reply);
+                true
+            }
+            _ => false,
+        });
+    }
+
+    pub(crate) fn question_reply(&mut self, id: BlockId, reply: Arc<QuestionReply>) {
+        self.change(id, |body| match body {
+            Body::Approval { answers, resolution: None, .. } => {
+                *answers = Some(reply);
+                true
+            }
+            _ => false,
+        });
+    }
+
+    pub(crate) fn question_delivery(&mut self, approval: ApprovalId, delivery: Delivery) {
+        let Some(id) = self.known(Domain::Approval, approval) else { return };
+        self.change(id, |body| match body {
+            Body::Approval { answers: Some(reply), request, .. } => {
+                let local = !request.options.iter().any(|o| o.id == "codex-input");
+                Arc::make_mut(reply).delivery = if local && delivery == Delivery::Accepted { Delivery::Sent } else { delivery };
+                true
+            }
+            _ => false,
+        });
+    }
+
     pub fn delivered(&mut self, key: &NativeId, next: Delivery) {
         if next == Delivery::Accepted {
             if let Some(i) = self.evicted_unconfirmed.iter().position(|(k, ..)| k == key) {
@@ -812,8 +886,11 @@ impl Transcript {
         }
         let Some(id) = self.known(Domain::Message, key) else { return };
         self.change(id, |body| match body {
-            Body::User { key: k, delivery, .. } if k == key && next.follows(*delivery) => {
+            Body::User { key: k, delivery, answers, .. } if k == key && next.follows(*delivery) => {
                 *delivery = next;
+                if let Some(reply) = answers {
+                    Arc::make_mut(reply).delivery = next;
+                }
                 true
             }
             _ => false,
@@ -823,6 +900,19 @@ impl Transcript {
     pub fn begin_turn(&mut self) {
         self.close_turn();
         self.activity = TurnActivity { start: self.next, evicted_content: Some(BTreeMap::new()), ..Default::default() };
+    }
+
+    pub(crate) fn turn_prompt(&mut self, prompt: Option<BlockId>) {
+        self.activity.prompt = prompt;
+        if let Some(id) = self.activity.cyber {
+            self.change(id, |body| match body {
+                Body::Cybersecurity { prompt: previous, .. } if *previous != prompt => {
+                    *previous = prompt;
+                    true
+                }
+                _ => false,
+            });
+        }
     }
 
     pub(crate) fn turn_cwd(&mut self, cwd: &str) {
@@ -1188,7 +1278,7 @@ impl Transcript {
             return None;
         }
         let at = slot(Domain::Approval, request.id);
-        let id = self.append(at_ms, Body::Approval { request, worker, resolution: None });
+        let id = self.append(at_ms, Body::Approval { answers: None, request, worker, resolution: None });
         self.index.insert(at, id);
         Some(id)
     }
@@ -1196,7 +1286,10 @@ impl Transcript {
     pub fn approval_resolved(&mut self, approval: ApprovalId, outcome: ApprovalResolution) {
         let Some(id) = self.known(Domain::Approval, approval) else { return };
         self.change(id, |body| match body {
-            Body::Approval { resolution, .. } if resolution.is_none() || outcome == ApprovalResolution::Withdrawn => {
+            Body::Approval { resolution, answers, .. } if resolution.is_none() || outcome == ApprovalResolution::Withdrawn => {
+                if let Some(reply) = answers.as_mut().filter(|_| outcome == ApprovalResolution::Withdrawn) {
+                    Arc::make_mut(reply).delivery = Delivery::Rejected;
+                }
                 *resolution = Some(outcome);
                 true
             }
@@ -1205,13 +1298,69 @@ impl Transcript {
     }
 
     pub fn notice(&mut self, at_ms: i64, severity: Severity, text: String, detail: Option<String>) {
-        self.append(at_ms, Body::Notice { severity, text, detail });
+        if severity == Severity::Warning && text == CYBER_WARNING {
+            self.cyber_notice(at_ms, severity, detail);
+        } else {
+            self.append(at_ms, Body::Notice { severity, text, detail });
+        }
+    }
+
+    pub(crate) fn rejected_cyber(&mut self, at_ms: i64, prompt: Option<BlockId>, detail: &str) {
+        self.append(at_ms, Body::Cybersecurity { severity: Severity::Error, text: CYBER_BLOCKED.into(), detail: cyber_details(None, Some(detail)), prompt });
+    }
+
+    pub(crate) fn resolve_cyber_warning(&mut self) {
+        if let Some(id) = self.activity.cyber.take() {
+            self.change(id, |body| {
+                let Body::Cybersecurity { severity: severity @ Severity::Warning, text, .. } = body else { return false };
+                *severity = Severity::Info;
+                *text = CYBER_RESOLVED.into();
+                true
+            });
+        }
+    }
+
+    fn cyber_notice(&mut self, at_ms: i64, severity: Severity, detail: Option<String>) -> BlockId {
+        let title = if severity == Severity::Error { CYBER_BLOCKED } else { CYBER_WARNING };
+        if let Some(id) = self.activity.cyber {
+            self.change(id, |body| {
+                let Body::Cybersecurity { severity: old, text, detail: previous, .. } = body else { return false };
+                if *old == Severity::Error && severity != Severity::Error {
+                    return false;
+                }
+                let merged = cyber_details(previous.as_deref(), detail.as_deref());
+                if *old == severity && *previous == merged {
+                    return false;
+                }
+                *old = severity;
+                *text = title.into();
+                *previous = merged;
+                true
+            });
+            return id;
+        }
+        let id = self.append(at_ms, Body::Cybersecurity { severity, text: title.into(), detail: cyber_details(None, detail.as_deref()), prompt: self.activity.prompt });
+        self.activity.cyber = Some(id);
+        id
     }
 
     pub(crate) fn failure(&mut self, at_ms: i64, errors: &mut Vec<BlockId>, text: String, detail: Option<String>) -> String {
         use crate::failure::{FailureKind, generic};
+        if let Some(extra) = text.strip_prefix(CYBER_BLOCKED) {
+            let id = self.cyber_notice(at_ms, Severity::Error, cyber_details(detail.as_deref(), Some(extra)));
+            if !errors.contains(&id) {
+                if errors.len() == 16 {
+                    errors.remove(0);
+                }
+                errors.push(id);
+            }
+            return CYBER_BLOCKED.into();
+        }
         let kind = FailureKind::classify(&text);
         for &id in errors.iter().rev() {
+            if self.activity.cyber == Some(id) && generic(&text) {
+                return CYBER_BLOCKED.into();
+            }
             let Some(Body::Notice { text: old, detail: previous, .. }) = self.block(id).map(|b| &b.body) else { continue };
             let old_kind = FailureKind::classify(old);
             let explains = |cause, fallback, message: &str| match (cause, fallback) {
@@ -1286,7 +1435,14 @@ pub fn settle_body(body: &mut Body, foreground: OperationStatus, background: Opt
             *resolution = Some(ApprovalResolution::Withdrawn);
             true
         }
-        Body::User { delivery: delivery @ (Delivery::Queued | Delivery::Sent), .. } if background.is_some() => {
+        Body::Approval { answers: Some(reply), .. } if reply.delivery == Delivery::Queued && background.is_some() => {
+            Arc::make_mut(reply).delivery = Delivery::Unconfirmed;
+            true
+        }
+        Body::User { delivery: delivery @ (Delivery::Queued | Delivery::Sent), answers, .. } if background.is_some() => {
+            if let Some(reply) = answers {
+                Arc::make_mut(reply).delivery = Delivery::Unconfirmed;
+            }
             *delivery = Delivery::Unconfirmed;
             true
         }

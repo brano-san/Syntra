@@ -1,0 +1,16 @@
+# Background work
+
+Syntra keeps the existing runtime, provider handles, protocol state and database writer together while work is active. The Windows window is hidden and the Linux window is unmapped. Both stop painting and sending read receipts. The window model consumes the same bounded stream of ordered updates as it does in the foreground. This avoids a second writer, subscription or history replay when the window returns. Rendering caches can remain resident. Closing the window is intended to keep work going, and does not guarantee a lower memory footprint.
+
+## Ownership and activation
+
+A launcher claims one activation endpoint for the canonical data directory before starting the updater or opening the workspace. Separate data directories have independent owners. The endpoint accepts only a wake-up. Chat data, input, credentials and provider commands never cross it. On Windows the local auto-reset event uses an owner-only access control list. Linux uses an abstract Unix socket with the effective user ID in the name and checks peer credentials on both ends. The database lock remains the final arbiter of write ownership. If activation cannot be established, the application warns on close and offers a confirmed stop instead of hiding an unreachable owner.
+
+## Lifecycle
+
+- Closing an idle window exits normally. With ongoing work, the default is to save the layout and drafts and detach the window. Windows shows a notification-area icon. If desktop notifications are enabled, both platforms request a silent notification. Open Syntra from the launcher to reconnect even if the desktop suppresses notifications.
+- A hidden owner keeps servicing pipes, questions, approvals and already authorized queued messages. The target, account, model, working directory and session remain bound. Pending decisions require user input. Returning through a launcher or notification reveals the live window. The owner shuts down after the last operation completes and pending requests have been resolved.
+- **Stop all and quit** requires confirmation and initiates the normal bounded shutdown of managed hosts. Turning off continuation restores this behavior on ordinary close without an extra confirmation. An update restart is deferred while work is active. A provider installation must finish or be cancelled before an ordinary exit. Confirming **Stop all and quit** also cancels managed installation work. Check for any external installer still running before retrying.
+- A stop is scoped to the current connection and turn. After three seconds without confirmation the runtime requests a supported status probe. At ten seconds the user can retry or explicitly end the affected session. A shared connection is isolated at chat scope. Ending one session must never terminate a shared provider or the background owner.
+- Sign-out, OS shutdown, power loss and crashes end the continuity guarantee. Recovery uses the last committed history. Syntra marks interrupted work and requires a decision before resuming a paused queue. It never repeats a pending command just because the user reopened the window.
+- Local CLI and WSL processes retain their original host. A WSL shutdown or failed transport interrupts the affected session. External tasks and independently launched provider processes remain outside Syntra’s ownership.

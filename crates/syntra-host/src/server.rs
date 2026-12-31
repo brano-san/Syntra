@@ -153,7 +153,9 @@ fn dispatch(input: Receiver<ToHost>, version: u16, mut send: impl FnMut(FromHost
                 },
                 recv(pool.results) -> result => {
                     if let Ok((id, result)) = result {
-                        pool.complete(id);
+                        if !matches!(result, Ok(Reply::InstallProgress(_))) {
+                            pool.complete(id);
+                        }
                         if lost.is_none() {
                             reply = Some(FromHost::Reply { id, result });
                         }

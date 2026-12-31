@@ -47,7 +47,13 @@ impl Viewer {
                 }
                 return;
             }
-            let mut path = if self.content.is_some() && self.parent.is_none() { decoded(path) } else { path_from(&self.page.source.path, &decoded(path)) };
+            let mut path = if path.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+                path.to_owned()
+            } else if self.content.is_some() && self.parent.is_none() {
+                decoded(path)
+            } else {
+                path_from(&self.page.source.path, &decoded(path))
+            };
             if let Some(line) = line {
                 path.push_str(&format!(":{line}"));
             } else {
@@ -181,7 +187,7 @@ impl App {
                 }
                 Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat: false, .. } if !v.find => {
                     if let Some(step) = expanded.focused {
-                        self.viewer_step(key, step, cx);
+                        self.run(Action::Viewer(key, step), Rect::default(), cx);
                         return true;
                     }
                 }
@@ -232,6 +238,17 @@ impl App {
                 if matches!(k, Key::Up | Key::Down) {
                     wheel = Some(Event::Wheel { x: v.body.x, y: v.body.y, dx: 0., dy: if k == Key::Up { 1. } else { -1. }, mods, precise: false });
                 }
+            }
+            Event::Wheel { x, y, dy, mods, .. } if mods.ctrl && v.content.as_ref().is_some_and(|c| c.block.kind == crate::transcript::ContentType::Table) => {
+                if v.body.contains(x, y) && dy != 0. {
+                    let step = if dy > 0. { 1 } else { -1 };
+                    if let (Some(rich), Some(expanded)) = (&mut v.rich, &v.content) {
+                        let ratio = (expanded.zoom + step * 10).clamp(70, 250) as f32 / expanded.zoom as f32;
+                        rich.view.zoom_at(x, y, ratio);
+                    }
+                    self.content_command(content::Command::Zoom(step), cx);
+                }
+                return true;
             }
             Event::Wheel { x, y, dx, dy, precise, .. } => {
                 if !v.page.rendered {

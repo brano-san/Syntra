@@ -18,6 +18,10 @@ impl RemoteResult {
     pub(in crate::app) fn waiting(&self, connection: Option<ConnectionId>) -> bool {
         self.success.is_none() && Some(self.op.connection) == connection
     }
+
+    pub(in crate::app) fn connected(&self, connection: Option<ConnectionId>) -> bool {
+        self.op.enabled && self.success == Some(true) && Some(self.op.connection) == connection
+    }
 }
 
 impl App {
@@ -36,7 +40,10 @@ impl App {
                 || c.outbox.state.busy
                 || c.outbox.adding.is_some()
                 || c.outbox.taking.is_some()
-                || matches!(self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login)), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. })))
+                || matches!(
+                    self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login)),
+                    Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Incompatible { .. } | ProviderSetup::Foreign { .. })
+                ))
         {
             return None;
         }

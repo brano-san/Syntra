@@ -38,10 +38,13 @@ fn background_priority_focus_and_restart() {
         s.settle();
         marked(&mut s, title, state);
     }
-    s.node(Role::TreeItem, "Orchard · Needs a decision");
+    assert_eq!(s.node(Role::TreeItem, "Orchard").expanded, Some(true));
+    assert!(!has(&s.tree(), Role::TreeItem, "Orchard · Needs a decision"));
+    s.shot("projects-expanded");
     themes(&mut s, "1280x720");
     s.click(Role::TreeItem, "Orchard");
     s.node(Role::TreeItem, "Orchard · Needs a decision");
+    s.shot("projects-collapsed");
     assert!(!has(&s.tree(), Role::TreeItem, "approve"));
     s.key(Key::F(8), Mods::NONE);
     s.wait_text("Allow once");

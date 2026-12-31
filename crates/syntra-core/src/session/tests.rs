@@ -137,6 +137,30 @@ fn worker(id: &str, status: WorkerStatus) -> Worker {
 }
 
 #[test]
+fn cyber_notice_survives_eviction_and_only_changes_in_its_own_stream() {
+    use crate::failure::{CYBER_WARNING, CYBER_BLOCKED};
+    let mut s = state();
+    s.queue_message(0, "prompt".into(), "hello".into(), vec![], false);
+    feed(&mut s, AgentEvent::TurnStarted { turn: "parent".into(), origin: TurnOrigin::User { message: "prompt".into() } });
+    let warning = AgentEvent::Notice { severity: Severity::Warning, text: CYBER_WARNING.into(), detail: Some("Contact support".into()) };
+    feed(&mut s, warning.clone());
+    let child = Scope::Worker("child".into());
+    assert!(s.apply(event_on(LINK, child.clone(), AgentEvent::TurnStarted { turn: "child-turn".into(), origin: TurnOrigin::Unknown })));
+    assert!(s.apply(event_on(LINK, child, warning)));
+    s.take_batch();
+    for i in 0..40 {
+        feed(&mut s, AgentEvent::Notice { severity: Severity::Info, text: i.to_string(), detail: None });
+    }
+    s.take_batch();
+    s.take_batch();
+    let before = s.transcript().len();
+    feed(&mut s, AgentEvent::TurnEnded { turn: "parent".into(), outcome: TurnOutcome::Failed { message: format!("{CYBER_BLOCKED}\nHTTP 403") } });
+    assert_eq!(s.transcript().len(), before);
+    assert!(matches!(&s.transcript().block(BlockId(1)).unwrap().body, Body::Cybersecurity {severity:Severity::Error,prompt:Some(BlockId(0)),detail:Some(d),..} if d.contains("Contact support") && d.contains("HTTP 403")));
+    assert!(matches!(s.stream(&"child".into()).unwrap().live().next().unwrap().body, Body::Cybersecurity { severity: Severity::Warning, prompt: None, .. }));
+}
+
+#[test]
 fn terminal_failures_are_scoped_by_connection_turn_and_stream() {
     let quota = "Usage limit reached";
     let generic = "Codex could not finish the turn";
@@ -487,7 +511,7 @@ impl Invariants {
         for p in &status.approvals {
             assert_eq!(Some(p.request.id.connection), status.connection);
             assert!(live.insert(p.request.id) && !s.closed_approvals.contains(&p.request.id));
-            assert!(matches!(&s.transcript().block(p.block).unwrap().body, Body::Approval { request, worker, resolution: None } if request == &p.request && worker == &p.worker));
+            assert!(matches!(&s.transcript().block(p.block).unwrap().body, Body::Approval { answers: None, request, worker, resolution: None } if request == &p.request && worker == &p.worker));
         }
         for w in s.workers().all() {
             let key = (w.id.clone(), w.run);
@@ -947,5 +971,41 @@ fn a_requested_disconnect_is_not_reported_as_a_lost_connection() {
         feed(&mut state, AgentEvent::Disconnected { reason, detail: String::new(), resumable: true });
         let notes: Vec<_> = state.transcript().live().filter_map(|b| if let Body::Notice { text, .. } = &b.body { Some(text.to_string()) } else { None }).collect();
         assert_eq!(notes, [format!("\u{1e}{}\u{1f}{}\u{1e}", expected.0, expected.1)]);
+    }
+}
+
+#[test]
+fn direct_choice_questions_exclude_lists_code_quotes_and_rhetorical_prompts() {
+    for yes in ["Какой вариант выбрать?\n\n- А\n- Б", "Summary\n**What should I do next?**\n* A\n* B"] {
+        assert!(asks_for_choice(yes));
+    }
+    for no in ["Things to do\n- A\n- B", "Who knows?\n- A\n- B", "> Which one?\n> - A\n> - B", "    Which one?\n    - A\n    - B", "~~~\nWhich one?\n- A\n- B", "Which one?\n- A", "Which one?\n- A\n- B\nDone."] {
+        assert!(!asks_for_choice(no));
+    }
+}
+
+#[test]
+fn input_receipt_requires_host_write_and_matching_server_resolution_in_either_order() {
+    let id = ApprovalId { connection: ConnectionId(12), serial: 42 };
+    for first_write in [true, false] {
+        let mut state = SessionState::new(SessionId(5), Resume::default());
+        state.unwritten_replies.insert(id);
+        state.input_receipts.insert(id, false);
+        state.confirm_input(ApprovalId { serial: 43, ..id });
+        if first_write {
+            state.approval_written(id)
+        } else {
+            state.confirm_input(id)
+        }
+        assert!(!state.has_changes());
+        if first_write {
+            state.confirm_input(id)
+        } else {
+            state.approval_written(id)
+        }
+        assert!(matches!(state.take_batch().unwrap().changes.as_slice(),[Change::Question(QuestionChange::Confirmed(key))] if *key==id));
+        state.confirm_input(id);
+        state.approval_written(id);
+        assert!(!state.has_changes());
     }
 }

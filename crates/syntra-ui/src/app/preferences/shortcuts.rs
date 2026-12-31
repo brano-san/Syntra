@@ -204,7 +204,7 @@ pub(super) struct Capture {
 
 impl App {
     pub(in crate::app) fn ignore_settings_text(&self) -> bool {
-        self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) && (self.preferences.keys.recording.is_some() || self.preferences.menu.is_some())
+        self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) && (self.preferences.keys.recording.is_some() || self.preferences.menu.is_some() && self.preferences.font_search.is_none())
     }
 
     pub(in crate::app) fn shortcut_keys(&self, k: Key, m: Mods) -> Option<(Key, Mods)> {

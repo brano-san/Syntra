@@ -33,6 +33,13 @@ impl Chat {
         let outbox = queue::PanelState::restored(s.draft.queued_edit.take());
         let clear_failed = s.draft.requires_fresh_context && (s.blocks != 0 || s.meta.external_id.is_some() || s.meta.history.forked_from.is_some());
         s.draft.requires_fresh_context = clear_failed;
+        let mut status = SessionStatus::default();
+        if let Some(saved) = s.meta.history.context.as_ref().filter(|c| s.meta.history.issue.is_none() && s.meta.external_id.as_ref() == Some(&c.external) && s.meta.settings.model == c.model) {
+            status.context = Some(saved.usage);
+            status.applied = Some(s.meta.settings.clone());
+            status.effective_model = saved.effective_model.clone();
+            status.measured_model = saved.effective_model.clone();
+        }
         Self {
             clearing: None,
             clear_failed,
@@ -48,15 +55,18 @@ impl Chat {
             meta: s.meta,
             revision: s.revision,
             blocks: s.blocks,
-            status: SessionStatus::default(),
+            status,
             operation: None,
             provisional: false,
             title_excerpt: None,
             title_request: None,
+            questions: questions::Panel::restore(s.view.questions.as_deref()),
             last_duration: s.view.work_duration,
             limit_phase: None,
             work_result: s.view.work_result,
             interrupted: s.view.interrupted,
+            completed_turn: s.view.completed_turn.clone(),
+            close_through: None,
             turn_git: None,
             notice: attention::Notice::restore(s.view.unread_result),
             alerts: Default::default(),
@@ -70,6 +80,7 @@ impl Chat {
             editor: Editor::from_draft(s.draft),
             footer_mode: Default::default(),
             composer_expansion: Default::default(),
+            wait_since: None,
             pending_workspace: None,
             prompt_suggestion: None,
             held_prompt: None,
@@ -83,8 +94,10 @@ impl Chat {
             answered: HashSet::new(),
             interrupt: None,
             changing_mode: None,
+            grant_after_ack: None,
             fork_revision: None,
             pending: None,
+            pending_reply: None,
             outbox,
             limit_text: Default::default(),
             attaching: 0,
@@ -137,19 +150,28 @@ impl Chat {
         self.weight = 0;
     }
     fn view_metadata_changed(&self) -> bool {
-        self.saved.work_result != self.work_result || self.saved.work_duration != self.last_duration || self.saved.unread_result != self.notice.unread() || self.saved.interrupted != self.interrupted
+        self.questions.dirty
+            || self.saved.completed_turn != self.completed_turn
+            || self.saved.work_result != self.work_result
+            || self.saved.work_duration != self.last_duration
+            || self.saved.unread_result != self.notice.unread()
+            || self.saved.interrupted != self.interrupted
     }
     pub(super) fn save_view(&mut self, out: &mut Vec<Effect>) {
         if self.clearing.is_some() {
             return;
         }
         let unread = self.notice.unread();
+        let pending = self.questions.snapshot(&self.saved.questions);
         let Some(s) = self.current().filter(|s| !s.loading) else {
             if self.view_metadata_changed() {
+                self.saved.questions = pending;
+                self.questions.dirty = false;
                 self.saved.work_result = self.work_result;
                 self.saved.work_duration = self.last_duration;
                 self.saved.unread_result = unread;
                 self.saved.interrupted = self.interrupted;
+                self.saved.completed_turn.clone_from(&self.completed_turn);
                 if self.persisted {
                     out.push(Effect::SaveView { session: self.meta.id, at_revision: self.revision, view: self.saved.clone() });
                 }
@@ -157,16 +179,19 @@ impl Chat {
             return;
         };
         let mut state = s.view.state();
+        state.questions = pending;
         state.work_result = self.work_result;
         state.work_duration = self.last_duration;
         state.unread_result = unread;
         state.interrupted = self.interrupted;
+        state.completed_turn.clone_from(&self.completed_turn);
         if self.scope == Scope::Foreground && s.view.following() {
             state.read_until = self.blocks.checked_sub(1).map(BlockId)
         } else if self.scope != Scope::Foreground {
             state.read_until = self.saved.read_until;
             state.parent = self.streams.get(&Scope::Foreground).filter(|s| !s.loading).map(|s| s.view.state()).or_else(|| self.parent_view.clone()).map(Box::new);
         }
+        self.questions.dirty = false;
         if state != self.saved {
             self.saved = state;
             if self.persisted {
@@ -198,7 +223,8 @@ impl Chat {
                                 timed = Some(block.id.0);
                             }
                             self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
-                            if let Body::User { key, delivery, text, attachments, steering } = &block.body {
+                            if let Body::User { key, delivery, text, attachments, steering, .. } = &block.body {
+                                self.questions.delivery(key, *delivery);
                                 if self.meta.provider == ProviderKind::Claude && !steering && *delivery == Delivery::Sent {
                                     self.sent_prompt = Some(key.clone());
                                 } else if self.sent_prompt.as_ref() == Some(key) {
@@ -243,6 +269,7 @@ impl Chat {
                         s.view.sync(applied, &s.document);
                     }
                 }
+                Change::Question(event) => self.questions.receive(event),
                 Change::Turn(turn) => ended = Some(turn.first..turn.end),
                 Change::Workers(w) => {
                     notify |= self.status.failure.is_none() && attention::worker_completed(&self.workers, w, prefs);
@@ -255,12 +282,15 @@ impl Chat {
                             stream.draw.clear();
                         }
                     }
+                    let finished = st.finished_turns > self.status.finished_turns && !self.replays_completion(st);
                     if st.turn.is_some() {
+                        self.completed_turn = None;
                         self.work_result = None;
                         self.interrupted = false;
                     } else if st.failure.is_some() && self.status.failure != st.failure {
                         self.work_result = Some(WorkResult::Failed);
-                    } else if st.finished_turns > self.status.finished_turns || self.status.turn.is_some() {
+                    } else if finished || self.status.turn.is_some() {
+                        self.completed_turn = st.last_finished_turn.clone().map(|turn| (turn, self.blocks));
                         self.work_result = Some(match st.last_outcome {
                             Some(TurnOutcome::Completed) if st.failure.is_none() => WorkResult::Done,
                             Some(TurnOutcome::Interrupted) => WorkResult::Stopped,
@@ -272,15 +302,15 @@ impl Chat {
                     } else if self.status.turn.as_ref().map(|t| &t.id) != st.turn.as_ref().map(|t| &t.id) {
                         self.last_duration = None;
                     }
-                    let finished = st.finished_turns.saturating_sub(self.status.finished_turns);
+                    let turns = st.finished_turns.saturating_sub(self.status.finished_turns);
                     let untimed = match timed {
-                        Some(block) => finished > 0 && (st.last_outcome != Some(TurnOutcome::Completed) || ended.as_ref().is_some_and(|turn| !turn.contains(&block))),
-                        None => finished > u32::from(self.status.turn.is_some()),
+                        Some(block) => turns > 0 && (st.last_outcome != Some(TurnOutcome::Completed) || ended.as_ref().is_some_and(|turn| !turn.contains(&block))),
+                        None => turns > u32::from(self.status.turn.is_some()),
                     };
                     if untimed {
                         self.last_duration = None;
                     }
-                    notify |= self.notice.session(&self.status, st, &self.workers, prefs);
+                    notify |= self.notice.session(&self.status, st, &self.workers, prefs, finished);
                     if self.status.connection != st.connection || self.status.last_finished_turn != st.last_finished_turn || st.activity() != Activity::Quiet || st.failure.is_some() || st.link != Link::Ready {
                         self.prompt_suggestion = None;
                     }
@@ -289,6 +319,7 @@ impl Chat {
                     } else if self.status.turn_files.is_none() || self.status.connection != st.connection || self.status.turn_id() != st.turn_id() {
                         self.turn_git = git.map(Arc::downgrade);
                     }
+                    self.questions.connection(st);
                     let interrupt_rejected = self.status.interrupt_rejections != st.interrupt_rejections;
                     self.status.clone_from(st);
                     if st.connection.is_none() {
@@ -296,10 +327,11 @@ impl Chat {
                     }
                     if self.changing_mode.is_some_and(|(connection, _, _)| Some(connection) != st.connection || st.link != Link::Ready) {
                         self.changing_mode = None;
+                        self.grant_after_ack = None;
                     }
                     self.opened |= self.status.connection.is_some();
                     self.answered.clear();
-                    if self.interrupt != self.live() || interrupt_rejected {
+                    if st.stop_unconfirmed || self.interrupt != self.live() || interrupt_rejected {
                         self.interrupt = None
                     }
                     if self.status.turn.is_some() {
@@ -310,6 +342,12 @@ impl Chat {
         }
         notify |= self.notice.agents_updated(&self.workers, prefs);
         self.revision = b.through;
+        if self.close_through.is_some_and(|through| through <= b.through) {
+            if self.close_through == Some(b.through) {
+                self.dismiss_completion();
+            }
+            self.close_through = None;
+        }
         notify
     }
 }
@@ -376,6 +414,8 @@ impl App {
                 | Update::PromptSuggestion { .. }
         );
         match u {
+            Update::Inventory { request, inventory } => self.maintenance.inventory(request, inventory),
+            Update::Installing { request, event } => self.maintenance.progress(request, event),
             Update::Maintenance { request, result } => self.finish_maintenance(request, result),
             Update::NpmDownloaded { request, prefix } => self.npm_downloaded(request, prefix),
             Update::Phone(state) => self.phone = state,
@@ -484,10 +524,10 @@ impl App {
                     }
                 }
             }
-            Update::QueueRemoved { session, item, index } => {
+            Update::QueueRemoved { session, item, index, origin } => {
                 if let Some(c) = self.chat_for_update(session) {
                     c.left_queue(&item.message);
-                    c.outbox.removed(item, index);
+                    c.outbox.removed(item, index, origin);
                 }
             }
             Update::Queue { session, state } => {
@@ -495,6 +535,9 @@ impl App {
                     c.started |= !state.items.is_empty();
                     if !state.items.is_empty() || state.busy {
                         c.prompt_suggestion = None;
+                    }
+                    if let Some(stream) = c.streams.get_mut(&Scope::Foreground) {
+                        stream.view.flights.retain(|f| !f.queued || state.items.iter().any(|next| next.message == f.message));
                     }
                     c.outbox.update(state);
                 }
@@ -515,6 +558,18 @@ impl App {
                     self.sidebar_dirty = true;
                 }
                 self.imported(request, added, warnings);
+            }
+            Update::ApprovalNotSent { session, id } => {
+                if let Some(c) = self.chat_for_update(session) {
+                    c.questions.not_sent(id);
+                    if c.status.connection == Some(id.connection) {
+                        c.answered.remove(&id);
+                        if let Some(p) = c.status.approvals.iter_mut().find(|p| p.request.id == id) {
+                            p.answered = false;
+                        }
+                        self.sidebar_dirty = true;
+                    }
+                }
             }
             Update::SubmissionResult { session, message, stored } => {
                 let hidden = self.deleting.contains_key(&session);
@@ -603,6 +658,7 @@ impl App {
             Update::CommandResult { session, connection, request, rows } => {
                 if let Some(chat) = self.chats.get_mut(&session).filter(|c| c.changing_mode.is_some_and(|(conn, token, _)| conn == connection && token == request)) {
                     if let Some((_, _, mode)) = chat.changing_mode.take() {
+                        let grant = chat.grant_after_ack.take();
                         if chat.status.connection != Some(connection) || rows.is_none() {
                             self.error(if self.lang().0 {
                                 "Claude Code не подтвердил смену режима. Проверьте ограничения и текущий режим."
@@ -613,7 +669,11 @@ impl App {
                             chat.inherited_access = false;
                             let mut settings = chat.meta.settings.clone();
                             settings.permissions = mode;
+                            let answer = grant.and_then(|(id, turn)| chat.grant_option(id, &turn).map(|option| (id, option)));
                             self.edit_meta(session, SessionEdit::Settings(settings));
+                            if let Some((id, option)) = answer {
+                                self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::ResolveApproval { id, option, answers: Answers::default(), note: None } }));
+                            }
                         }
                     }
                     return;
@@ -761,9 +821,18 @@ impl App {
                             p.workers_changed |= p.worker_list.invalidate(&stream, block);
                         }
                     }
-                    s.document.supply(blocks);
+                    let current = s.document.supply(blocks);
                     for id in ids {
                         s.view.sync(Applied::Changed(id), &s.document)
+                    }
+                    if stream == Scope::Foreground {
+                        if current {
+                            self.loaded_prompt(session, &requested);
+                        } else if self.resend.awaits(session, &requested) {
+                            if let Some(blocks) = s.document.missing(requested) {
+                                self.effects.push(Effect::LoadBlocks { session, stream, blocks });
+                            }
+                        }
                     }
                 }
             }
@@ -814,18 +883,14 @@ impl App {
                 let root = self.projects.iter().find(|p| p.id == project).and_then(|p| p.workspaces.iter().find(|w| w.id == workspace)).map(|w| &w.root);
                 let pending = self.folders.iter().position(|f| f.project.is_none_or(|p| p == project) && root == Some(&f.root));
                 if let Some(PendingFolder { project: parent, session, .. }) = pending.and_then(|i| self.folders.remove(i)) {
-                    if let Some(id) = session.filter(|id| self.chats.get(id).is_some_and(|c| !c.started)) {
+                    if let Some(id) = session.filter(|id| self.chats.get(id).is_some_and(|c| !c.started || c.detached_copy())) {
                         let tab = self.layout.session_tab(id);
                         self.choose(id, Choice::Workspace(project, workspace));
                         if let Some(moved) = tab.and_then(|tab| self.session(tab)).filter(|moved| *moved != id) {
                             self.copy_moved(id, moved);
                         }
                     } else if parent.is_none() && session.is_none() {
-                        if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) {
-                            self.import_folder_added(project, workspace);
-                        } else {
-                            self.new_in(project, workspace);
-                        }
+                        self.new_in(project, workspace);
                     }
                 }
             }
@@ -865,6 +930,7 @@ impl App {
             Update::Setup { provider, .. } if !self.settings.enabled(provider) => {}
             Update::Setup { login, provider, target, setup } => {
                 if login.is_none() && !matches!(setup, ProviderSetup::Checking) {
+                    self.maintenance.observed(provider, &target, &setup);
                     self.installation.remove(&(provider, target.clone()));
                 }
                 let online = !matches!(self.hosts.get(&target), Some(HostStatus::Lost { .. } | HostStatus::Idle));
@@ -1194,7 +1260,7 @@ impl App {
         }
         let mut changed = false;
         for id in due {
-            if self.chats[&id].meta.root.path.is_empty() {
+            if self.chats[&id].meta.root.path.is_empty() && !self.chats[&id].persisted {
                 changed = true;
             } else if self.chats[&id].persisted {
                 self.effects.push(self.chats[&id].save_draft())

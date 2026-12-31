@@ -97,7 +97,7 @@ pub(super) fn prefix(provider: ProviderKind, path: &Path, installed: &str, launc
     Some(prefix.to_owned())
 }
 
-fn tools(launch: &Launch) -> Option<(String, PathBuf)> {
+fn tools(launch: &Launch, stop: &AtomicBool) -> Option<(String, PathBuf)> {
     let mut node = launch.clone();
     node.program = Program::Named("node".into());
     let resolved = resolve::prepare(&mut node).ok();
@@ -122,23 +122,53 @@ fn tools(launch: &Launch) -> Option<(String, PathBuf)> {
     if pkg.name != "npm" || version(&pkg.version)?[0] >= 12 {
         return None;
     }
+    let probe = Launch { program: Program::Path(exe.clone()), cwd: launch.cwd.clone(), args: vec!["--version".into()], env: vec![] };
+    let output = process::isolated(&exe, &probe, 128, Duration::from_secs(3), stop).ok()?;
+    let node_version = std::str::from_utf8(&output).ok()?.trim().strip_prefix('v')?;
+    if version(node_version)?[0] < 18 {
+        return None;
+    }
     Some((exe, cli))
 }
 
-pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch) -> Option<(String, Launch, Option<Launch>)> {
-    let (node, cli) = tools(launch)?;
-    let (name, _, _) = package(ticket.provider)?;
-    let home = Path::new(&launch.cwd);
-    if !prefix.is_absolute() || prefix.parent().is_none() || prefix.metadata().ok()?.permissions().readonly() || home.join(".npmrc").try_exists().ok()? || std::env::var_os("NPM_CONFIG_REGISTRY").is_some() {
+pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch, stop: &AtomicBool) -> Option<(String, Launch, Option<Launch>)> {
+    if prefix.metadata().ok()?.permissions().readonly() {
         return None;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let owner = prefix.join("lib/node_modules").join(name).metadata().ok()?.uid();
+        let owner = prefix.join("lib/node_modules").join(package(ticket.provider)?.0).metadata().ok()?.uid();
         if owner == 0 || Some(owner) != resolve::facts().uid {
             return None;
         }
+    }
+    let (node, mut command) = base_command(prefix, launch, stop)?;
+    let cache = cache_command(&command, ticket)?;
+    command.args.extend(["install", "--prefer-offline"].map(str::to_owned));
+    command.args.extend(package_arguments(ticket.provider, &ticket.latest)?);
+    Some((node, command, Some(cache)))
+}
+
+pub(super) fn initial(provider: ProviderKind, launch: &Launch, stop: &AtomicBool) -> Option<(String, Launch)> {
+    #[cfg(windows)]
+    let (prefix, modules) = (PathBuf::from(std::env::var_os("APPDATA")?).join("npm"), "node_modules");
+    #[cfg(unix)]
+    let (prefix, modules) = (Path::new(&launch.cwd).join(".local"), "lib/node_modules");
+    if prefix.join(modules).join(package(provider)?.0).try_exists().ok()? {
+        return None;
+    }
+    let (node, mut command) = base_command(&prefix, launch, stop)?;
+    command.args.insert(1, "install".into());
+    command.args.extend(package_arguments(provider, "latest")?);
+    Some((node, command))
+}
+
+fn base_command(prefix: &Path, launch: &Launch, stop: &AtomicBool) -> Option<(String, Launch)> {
+    let (node, cli) = tools(launch, stop)?;
+    let home = Path::new(&launch.cwd);
+    if !prefix.is_absolute() || prefix.parent().is_none() || home.join(".npmrc").try_exists().ok()? || std::env::var_os("NPM_CONFIG_REGISTRY").is_some() {
+        return None;
     }
     let mut command = launch.clone();
     command.program = Program::Path(node.clone());
@@ -165,13 +195,17 @@ pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch) -> Option
         }
         command.args.push(format!("--{option}={}", disabled.to_str()?));
     }
-    let cache = cache_command(&command, ticket)?;
-    command.args.extend(["install", "--prefer-offline", "--include=optional"].map(str::to_owned));
-    if ticket.provider == ProviderKind::Codex {
-        command.args.push("--ignore-scripts".into());
+    Some((node, command))
+}
+
+fn package_arguments(provider: ProviderKind, release: &str) -> Option<Vec<String>> {
+    let (name, _, _) = package(provider)?;
+    let mut args = vec!["--include=optional".to_owned()];
+    if provider == ProviderKind::Codex {
+        args.push("--ignore-scripts".into());
     }
-    command.args.push(format!("{name}@{}", ticket.latest));
-    Some((node, command, Some(cache)))
+    args.push(format!("{name}@{release}"));
+    Some(args)
 }
 
 pub(super) fn cache_command(base: &Launch, ticket: &Ticket) -> Option<Launch> {

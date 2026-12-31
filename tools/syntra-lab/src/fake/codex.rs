@@ -263,6 +263,19 @@ impl Driver for Codex {
                     return chat.answer(&reply);
                 }
                 let (op, arg) = script(&p["input"]);
+                if op == "cyber" {
+                    let message = "This request was flagged for possible cybersecurity risk.";
+                    notify("warning", json!({"threadId":chat.key, "turnId":chat.turn, "message":message, "details":"Contact support at https://help.openai.com/"}))?;
+                    if arg == "continue" {
+                        return chat.answer("Request completed.");
+                    }
+                    std::thread::sleep(Duration::from_millis(800));
+                    chat.active = false;
+                    let mut turn = chat.turn_info("failed");
+                    turn["error"] = json!({"message":message,"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":403}},"additionalDetails":null});
+                    notify("turn/completed", json!({"threadId":chat.key,"turn":turn}))?;
+                    return chat.status_changed(&[]);
+                }
                 if op == "limit" {
                     if let Some(quota) = interrupted_limit(Some(arg))? {
                         self.quota = quota;
@@ -282,7 +295,13 @@ impl Driver for Codex {
                 if matches!(op, "approve" | "question") {
                     let serial = self.serial;
                     self.serial += 1;
-                    return chat.ask(serial, op == "question", arg);
+                    chat.ask(serial, op == "question", arg)?;
+                    if op == "question" && arg == "expired" {
+                        chat.ask = None;
+                        notify("serverRequest/resolved", json!({"threadId":chat.key,"requestId":serial}))?;
+                        return chat.answer("Checking finished.");
+                    }
+                    return Ok(());
                 }
                 chat.prompt(op, arg, content(&p["input"]), &self.quota)
             }
@@ -663,6 +682,18 @@ impl Chat {
         match op {
             "report-settings" => self.answer(&format!("effort {} tier {}", self.settings["effort"].as_str().unwrap_or("unset"), self.settings["serviceTier"].as_str().unwrap_or("unset"))),
             "text" => self.answer(arg),
+            "question-stack" => {
+                let mut first = self.message("commentary")?;
+                first["text"] = json!("Which release policy should we use?");
+                first["delivery"] = json!("async");
+                first["questions"] = json!([{"title":"Which release policy should we use?", "options":["Stable releases only","Include preview builds","Other"]}]);
+                send(self.completed(&self.turn, first.clone()))?;
+                send(self.completed(&self.turn, first))?;
+                self.text("Checking for updates.", "commentary")?;
+                self.output(&self.turn, self.command(COMMAND)?, true)?;
+                self.text("Which language should we use?\n\n- English\n- Italian", "commentary")?;
+                self.answer("The update check is complete.")
+            }
             "async-question" => {
                 let mut item = self.message("final_answer")?;
                 item["delivery"] = json!("async");

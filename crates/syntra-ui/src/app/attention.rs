@@ -44,15 +44,23 @@ impl Notice {
         }
     }
 
+    pub(super) fn dismiss_question(&mut self, block: BlockId) -> bool {
+        if self.answer != Some(block) {
+            return false;
+        }
+        self.answer = None;
+        true
+    }
+
     pub(super) fn mark(self) -> Option<Mark> {
         self.answer.map(|_| Mark::Answer).or(self.result)
     }
 
     pub(super) fn status(&mut self, before: &SessionStatus, after: &SessionStatus, prefs: Notifications) -> bool {
-        self.session(before, after, &Workers::default(), prefs)
+        self.session(before, after, &Workers::default(), prefs, after.finished_turns > before.finished_turns)
     }
 
-    pub(super) fn session(&mut self, before: &SessionStatus, after: &SessionStatus, workers: &Workers, prefs: Notifications) -> bool {
+    pub(super) fn session(&mut self, before: &SessionStatus, after: &SessionStatus, workers: &Workers, prefs: Notifications, finished: bool) -> bool {
         let mut new = false;
         let mut answer = None;
         for a in after.approvals.iter().filter(|a| !a.answered) {
@@ -62,17 +70,24 @@ impl Notice {
                 answer = Some(a.block);
             }
         }
+        if let Some(block) = after.question_block() {
+            let added = before.question_block() != Some(block);
+            new |= added && prefs.questions;
+            if added || self.answer == Some(block) {
+                answer.get_or_insert(block);
+            }
+        }
         self.answer = answer;
-        if after.turn.is_some() && after.turn_id() != before.turn_id() || after.finished_turns > before.finished_turns {
+        if after.turn.is_some() && after.turn_id() != before.turn_id() || finished {
             self.result = None;
             self.waiting_for_agents = false;
         }
-        if after.turn.is_none() && after.finished_turns > before.finished_turns {
+        if after.turn.is_none() && finished {
             match after.last_outcome {
                 Some(TurnOutcome::Completed) if workers.has_running_agents() => self.waiting_for_agents = true,
                 Some(TurnOutcome::Completed) => {
                     self.result = Some(Mark::Finished);
-                    new |= prefs.replies;
+                    new |= prefs.replies && (!prefs.questions || after.question_block().is_none());
                 }
                 Some(TurnOutcome::Failed { .. } | TurnOutcome::Unknown) => {
                     self.fail();
@@ -123,6 +138,7 @@ pub(super) fn worker_completed(before: &Workers, after: &Workers, prefs: Notific
 #[derive(Default)]
 pub(super) struct Window {
     pub(super) projects: HashMap<ProjectId, Mark>,
+    pub(super) inherited: Option<(SessionId, u32)>,
     pub(super) pressed: Option<(f32, f32)>,
     lost_focus: bool,
     frame_unfocused: bool,
@@ -133,6 +149,9 @@ pub(super) struct Window {
 
 impl Window {
     pub(super) fn event(&mut self, event: &Event) {
+        if matches!(event, Event::Wheel { .. } | Event::Key { pressed: true, .. } | Event::Text(_) | Event::A11yInvoke(_)) {
+            self.inherited = None;
+        }
         match *event {
             Event::MouseDown { button: MouseButton::Left, x, y, .. } => self.pressed = Some((x, y)),
             Event::MouseUp { button: MouseButton::Left, .. } | Event::CaptureLost | Event::Focus(false) | Event::Visible(false) | Event::MouseLeave => self.pressed = None,
@@ -178,6 +197,25 @@ impl Window {
 }
 
 impl Chat {
+    pub(super) fn replays_completion(&self, status: &SessionStatus) -> bool {
+        status.turn.is_none()
+            && status.last_outcome == Some(TurnOutcome::Completed)
+            && self.work_result == Some(WorkResult::Dismissed)
+            && self.completed_turn.as_ref().is_some_and(|(turn, blocks)| status.last_finished_turn.as_ref() == Some(turn) && self.blocks == *blocks)
+    }
+
+    pub(super) fn dismiss_completion(&mut self) -> bool {
+        if self.work_activity() != Activity::Quiet || self.status.failure.is_some() || self.notice.result == Some(Mark::Failed) || self.limit_phase.is_some() {
+            return false;
+        }
+        if self.work_result != Some(WorkResult::Done) && self.notice.result != Some(Mark::Finished) {
+            return false;
+        }
+        self.notice.result = None;
+        self.work_result = Some(WorkResult::Dismissed);
+        true
+    }
+
     pub(super) fn pending_request(&self) -> Option<(L, BlockId)> {
         let mut permission = None;
         for item in self.status.approvals.iter().filter(|item| !item.answered) {
@@ -216,6 +254,54 @@ impl Chat {
 }
 
 impl App {
+    fn pending_status<'a>(&'a self, chat: &'a Chat) -> (u64, &'a SessionStatus) {
+        let queued = self.queue.iter().filter_map(|update| match update {
+            Update::Session(batch) if batch.session == chat.meta.id => Some(batch),
+            _ => None,
+        });
+        let mut through = chat.revision;
+        let mut status = &chat.status;
+        for batch in chat.waiting.iter().chain(queued) {
+            if batch.through > through {
+                through = batch.through;
+                if let Some(next) = batch.changes.iter().rev().find_map(|change| match change {
+                    Change::Status(next) => Some(next.as_ref()),
+                    _ => None,
+                }) {
+                    status = next;
+                }
+            }
+        }
+        (through, status)
+    }
+
+    pub(super) fn closing_completion(&self, t: TabId) -> Option<(SessionId, u64)> {
+        let id = self.session(t)?;
+        let chat = self.chats.get(&id)?;
+        if chat.work_activity() == Activity::Quiet && (chat.work_result.is_some() || chat.notice.result.is_some()) {
+            return Some((id, chat.revision));
+        }
+        let (through, status) = self.pending_status(chat);
+        let matches_turn = chat.status.turn.as_ref().is_none_or(|turn| status.last_finished_turn.as_ref() == Some(&turn.id));
+        (matches_turn && status.turn.is_none() && status.failure.is_none() && status.last_outcome == Some(TurnOutcome::Completed)).then_some((id, through))
+    }
+
+    pub(super) fn inherited_completion(&self) -> Option<(SessionId, u32)> {
+        let id = self.current()?;
+        let (_, status) = self.pending_status(self.chats.get(&id)?);
+        status.turn.is_none().then_some((id, status.finished_turns))
+    }
+
+    pub(super) fn acknowledge_close(&mut self, id: SessionId, through: u64) {
+        let Some(chat) = self.chats.get_mut(&id) else { return };
+        if through > chat.revision {
+            chat.close_through = Some(through);
+        } else if through == chat.revision && chat.dismiss_completion() {
+            chat.save_view(&mut self.effects);
+            self.sidebar_dirty = true;
+        }
+    }
+
     pub fn drain_background(&mut self) -> bool {
         if self.queue.is_empty() || !self.attention.background() {
             return false;
@@ -248,6 +334,9 @@ impl App {
             return;
         }
         if let Some(c) = self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground) {
+            if self.attention.inherited == Some((id, c.status.finished_turns)) {
+                return;
+            }
             if let Some(s) = c.current().filter(|s| c.notice.mark().is_some() && !s.loading) {
                 let before = c.notice;
                 let mut next = before;

@@ -2,7 +2,7 @@ use super::*;
 use syntra_core::command::Attachment;
 
 fn user(id: u32, text: &str) -> Arc<Block> {
-    block(id, Body::User { key: NativeId::unique(), text: text.into(), attachments: vec![], steering: false, delivery: Delivery::Accepted })
+    block(id, Body::User { answers: None, key: NativeId::unique(), text: text.into(), attachments: vec![], steering: false, delivery: Delivery::Accepted })
 }
 
 fn toggle(t: &mut Test) {
@@ -63,7 +63,7 @@ fn prompts_preserve_manual_expansion_and_anchor_across_reflow_and_restore() {
 fn prompts_fold_preview_keeps_attachments_and_exact_copy() {
     let text = "Задание\n".repeat(90_000);
     let attachment = Attachment { source: TargetPath { target: Target::Local, path: "/work/source.txt".into() }, media_type: "text/plain".into(), image: false };
-    let mut t = Test::new(vec![block(0, Body::User { key: "key".into(), text: text.clone().into(), attachments: vec![attachment], steering: false, delivery: Delivery::Accepted })]);
+    let mut t = Test::new(vec![block(0, Body::User { answers: None, key: "key".into(), text: text.clone().into(), attachments: vec![attachment], steering: false, delivery: Delivery::Accepted })]);
     let stats = t.frame();
     assert!(stats.layout_bytes < 4096);
     assert!(t.contains("source.txt"));

@@ -11,7 +11,8 @@ fn accepts_only_identifiable_versions_without_command_output() {
     assert_eq!(parse_version(Codex, b"codex-cli 0.177.4\r\n").as_deref(), Some("0.177.4"));
     assert_eq!(parse_version(Claude, b"2.1.347 (Claude Code)\n").as_deref(), Some("2.1.347"));
     assert_eq!(parse_version(Codex, b"codex-cli 0.178.0-alpha.7").as_deref(), Some("0.178.0-alpha.7"));
-    for input in ["0.9.0", "claude 1.0.0", "codex-cli 1.2", "codex-cli 2.3.4\nanother line", "codex-cli 1.2.3-rc.secrets", "codex-cli 1.2.3;exit", "codex-cli 2.1.2.3", "codex-cli 03.1.2"] {
+    assert_eq!(parse_version(Codex, b"codex-cli 0.180.0-alpha.5.1").as_deref(), Some("0.180.0-alpha.5.1"));
+    for input in ["codex-cli 1.2.3-alpha.5.", "codex-cli 1.2.3-beta.1.1.1", "0.9.0", "claude 1.0.0", "codex-cli 1.2", "codex-cli 2.3.4\nanother line", "codex-cli 1.2.3-rc.secrets", "codex-cli 1.2.3;exit", "codex-cli 2.1.2.3", "codex-cli 03.1.2"] {
         assert_eq!(parse_version(Codex, input.as_bytes()), None);
     }
     assert_eq!(parse_version(Claude, b"codex-cli 0.177.4\n"), None);

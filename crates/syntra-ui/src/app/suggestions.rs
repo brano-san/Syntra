@@ -145,7 +145,7 @@ impl App {
     pub(super) fn dispatch_slash(&mut self, id: SessionId, cx: &mut dyn WindowCx) -> bool {
         let Some(chat) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return true };
         let draft = &chat.editor.draft.text;
-        if chat.meta.provider.is_acp() && !draft.starts_with('/') && claude_slash_name(draft.trim_start()).is_some() {
+        if !draft.starts_with('/') && (draft.split_whitespace().next().is_some_and(|s| s.eq_ignore_ascii_case("/compact")) || chat.meta.provider.is_acp() && claude_slash_name(draft.trim_start()).is_some()) {
             self.error(if self.lang().0 {
                 "Уберите пробел перед командой. Для обычного текста добавьте обратную косую черту перед /."
             } else {
@@ -174,12 +174,21 @@ impl App {
             self.error(if l.0 { "Проверка песочницы доступна только для локального Codex в Windows." } else { "The sandbox check requires local Codex on Windows." });
             return true;
         }
-        if lower == "compact" && args.trim().is_empty() {
+        if lower == "compact" {
+            if chat.meta.provider == ProviderKind::Codex && !args.trim().is_empty() {
+                self.error(if l.0 { "В Codex команда /compact не принимает аргументы." } else { "Codex does not accept arguments for /compact." });
+                return true;
+            }
+            if chat.status.connection.is_none() || chat.status.link != Link::Ready {
+                self.error(if l.0 { "Для сжатия подключитесь к сессии чата." } else { "Connect to the chat session before compacting." });
+                return true;
+            }
             if command.is_none() {
                 self.error(if l.0 { "Текущее подключение не поддерживает сжатие контекста." } else { "The current connection does not support context compaction." });
                 return true;
             }
             if chat.live().is_some()
+                || chat.status.compacting
                 || !chat.status.approvals.is_empty()
                 || chat.pending.is_some()
                 || chat.meta.archived
@@ -299,9 +308,9 @@ impl App {
         }
         self.run(action, Rect::default(), cx);
         match lower.as_str() {
-            "theme" => self.category(preferences::Page::Appearance),
-            "notifications" => self.category(preferences::Page::Alerts),
-            "doctor" | "checkup" => self.category(preferences::Page::Diagnostics),
+            "theme" => self.start_category(preferences::Page::Appearance),
+            "notifications" => self.start_category(preferences::Page::Alerts),
+            "doctor" | "checkup" => self.start_category(preferences::Page::Diagnostics),
             _ => {}
         }
         if lower == "rename" && !args.trim().is_empty() {
@@ -342,7 +351,7 @@ impl App {
         let root = &chat.meta.root;
         let prefix = &draft.text[..end];
         let skill = prefix.starts_with('$') && chat.meta.provider == ProviderKind::Codex;
-        if end == draft.text.len() && end <= 97 && (skill || prefix.starts_with('/')) && !prefix.contains(char::is_whitespace) && (inserted >= end || previous.as_ref().is_some_and(|p| !p.commands.is_empty())) {
+        if end == draft.text.len() && end <= 97 && (skill || prefix.starts_with('/')) && !prefix.contains(char::is_whitespace) {
             let mut menu = Suggestions::new(session, chat, 0);
             menu.query = prefix[usize::from(!skill)..].to_lowercase();
             let l = self.lang();

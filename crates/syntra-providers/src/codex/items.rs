@@ -168,7 +168,30 @@ impl Stream {
     }
 }
 
+fn conversational_choices(text: &str) -> Option<Arc<[Question]>> {
+    if !syntra_core::session::asks_for_choice(text) || crate::credential(text) {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    if ["permission", "privilege", "elevat", "approval", "authorize", "sudo", "uac", "права", "прав?", "разреш", "доступ", "подтверд", "пароль"].iter().any(|word| lower.contains(word)) {
+        return None;
+    }
+    let mut choices = Vec::new();
+    for line in text.lines().rev().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(label) = ["- ", "* ", "• ", "+ "].iter().find_map(|s| line.strip_prefix(s)) {
+            choices.push(QuestionChoice { label: label.trim().to_owned(), description: String::new() });
+        } else {
+            choices.reverse();
+            return Some(Arc::from([Question { id: "0".into(), header: String::new(), text: line.to_owned(), choices, multiple: false, optional: false, free_text: true, secret: false }]));
+        }
+    }
+    None
+}
+
 fn async_questions(v: &Value) -> Option<Arc<[Question]>> {
+    if v["questions"].is_null() {
+        return conversational_choices(string(v, "text")?);
+    }
     let list = v["questions"].as_array().filter(|list| (1..=8).contains(&list.len()))?;
     let mut budget = 16_384usize;
     let mut field = |v: &Value| {
@@ -246,10 +269,24 @@ impl CodexAdapter {
                 }
                 let questions = (stream.active.as_ref().map(NativeId::as_str) == Some(turn) && route.scope == Scope::Foreground && !self.approvals.secret_sent).then(|| async_questions(v)).flatten();
                 let mut text = string(v, "text").map(Arc::from);
-                if let Some(items) = &questions {
-                    if text.as_deref().is_none_or(|s: &str| s.trim().is_empty()) {
-                        text = Some(items.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("\n\n").into());
+                if let Some(items) = questions.as_ref().filter(|_| v["questions"].is_array()) {
+                    let mut history = string(v, "text").unwrap_or_default().to_owned();
+                    for q in items.iter() {
+                        if !history.contains(&q.text) {
+                            if !history.is_empty() {
+                                history.push_str("\n\n");
+                            }
+                            history.push_str(&q.text);
+                        }
+                        if !q.choices.is_empty() && !q.choices.iter().all(|o| history.contains(&o.label)) {
+                            history.push('\n');
+                            for choice in &q.choices {
+                                history.push_str("\n- ");
+                                history.push_str(&choice.label);
+                            }
+                        }
                     }
+                    text = Some(history.into());
                 }
                 route.emit(
                     out,

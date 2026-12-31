@@ -31,9 +31,10 @@ PSIn vs_main(VSIn i) {
     PSIn o;
     o.pos = float4(p / viewport * float2(2, -2) + float2(-1, 1), 0, 1);
     o.local = corner * i.rect.zw;
-    o.uv = lerp(i.uv.xy, i.uv.zw, corner);
+    o.uv = lerp(i.uv.xy, i.uv.zw, i.kind == 8 ? corner.xx : corner);
+    if (i.kind == 9) o.uv = i.uv.xy;
     o.color = float4(i.color.rgb * i.color.a, i.color.a);
-    o.size = i.rect.zw;
+    o.size = i.kind == 9 ? i.uv.zw : i.rect.zw;
     o.clip = i.clip;
     o.params = i.params;
     o.kind = i.kind;
@@ -65,6 +66,17 @@ float4 ps_main(PSIn i) : SV_Target {
     if (i.kind == 3) {
         float4 texel = image.Sample(samp, i.uv);
         return float4(texel.rgb * texel.a,texel.a) * i.color.a;
+    }
+    if (i.kind == 8) {
+        float t = saturate((i.local.y - i.uv.x) / max(i.uv.y - i.uv.x, 0.001));
+        float coverage = saturate(min(i.local.y - i.uv.x, i.uv.y - i.local.y) + 0.5);
+        return i.color * (coverage * lerp(i.params.x, i.params.y, t));
+    }
+    if (i.kind == 9) {
+        float2 delta = i.size - i.uv;
+        float2 offset = i.local - i.uv;
+        float t = saturate(dot(offset, delta) / max(dot(delta, delta), 0.000001));
+        return i.color * saturate(i.params.x + 0.5 - length(offset - t * delta));
     }
     float r = i.params.x;
     float border = i.params.y;

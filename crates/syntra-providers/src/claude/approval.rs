@@ -246,7 +246,12 @@ impl ClaudeAdapter {
         let id = ApprovalId { connection: self.connection, serial: self.approvals.serial };
         let input = request["input"].take();
         let name = string(&request, "tool_name");
-        let choices = options(&request, name, id.serial);
+        let mut choices = options(&request, name, id.serial);
+        if name == "AskUserQuestion" && scope == Scope::Foreground && size <= 32768 && !crate::credential(&input.to_string()) {
+            if let Some(choice) = choices.iter_mut().find(|c| c.option.kind == ApprovalChoice::Answer) {
+                choice.option.id = "claude-input".into();
+            }
+        }
         let subject = subject(name, &input, &request, &self.spec.cwd.path);
         if name == "ExitPlanMode" {
             if let Some(text) = input["plan"].as_str() {

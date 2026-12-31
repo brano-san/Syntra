@@ -117,8 +117,9 @@ impl SplitMotion {
     pub(super) fn capture<B: TextBackend>(&mut self, gfx: &Gfx<B>, layout: &Layout, zoomed: Option<PaneId>) {
         if gfx.atlas_reset || gfx.dl.instances.is_empty() {
             self.exits.clear();
-            self.panes.clear();
-            self.clock = None;
+            for pane in &mut self.panes {
+                pane.draw = 0..0;
+            }
             return;
         }
         if zoomed.is_none() && self.panes.len() == 1 && layout.focused() == self.panes[0].id {
