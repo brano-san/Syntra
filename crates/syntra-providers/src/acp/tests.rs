@@ -921,6 +921,11 @@ fn fourth_acp_ordinary_requests_show_cards_for_every_profile() {
         json!({"title":"Search","kind":"search","rawInput":{"ignoreCase":true}}),
         json!({"title":"Review","_meta":{"effect_kind":"skill","skill_name":"review"}}),
         json!({"title":"Write","kind":"edit","content":[{"type":"diff","path":"file.rs","newText":"ok"}]}),
+        json!({"title":"task-master-ai_get_tasks","kind":"other","rawInput":{},"locations":[]}),
+        json!({"title":"get_tasks (task-master-ai MCP Server)","kind":"other","rawInput":{"status":"open"}}),
+        json!({"title":"browser_get_cookies","kind":"other","rawInput":{"limit":5}}),
+        json!({"title":"Folder","kind":"execute","rawInput":{"command":"make","cwd":"/work/task-manager"}}),
+        json!({"title":"Arguments","kind":"other","rawInput":{"server":"task-master-ai"}}),
     ];
     let mut declined = vec![];
     for &agent in AcpAgent::ALL {
@@ -1628,4 +1633,17 @@ fn feedback22_opencode_retry_is_scoped_to_the_parent_and_stops_on_cancel() {
     a.interrupt(turn, &mut Outbox::default());
     assert_eq!(recovered(update(&mut a, reply)), 0);
     assert_eq!(recovered(result(&mut a, json!({"stopReason":"cancelled"}))), 0);
+}
+
+#[test]
+fn fifth_acp_secret_inputs_stay_hidden_next_to_ordinary_words() {
+    for input in [json!({"text":"task-manager\nsk-abcdef"}), json!({"text":"task-sk-abcdef"}), json!({"text":"disk-usage --password hunter2"}), json!({"task-token":"x","authorization":"Basic YTpi"})] {
+        let out = frame(&mut active(), review_request(json!({"title":"Arguments","kind":"other","rawInput":input})));
+        assert!(!format!("{:?}", out.events).contains("abcdef") && !format!("{:?}", out.events).contains("hunter2") && !format!("{:?}", out.events).contains("YTpi"));
+        assert_eq!(wire(&out)["result"]["outcome"]["optionId"], "no", "{input}");
+    }
+    for title in ["Bearer abcdef", "sk-abcdef", "password: hunter2", "/srv/sk-learn"] {
+        let out = frame(&mut active(), review_request(json!({"title":title,"kind":"read","rawInput":{"path":"file.rs"}})));
+        assert!(!format!("{:?}", out.events).contains(title));
+    }
 }

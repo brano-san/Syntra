@@ -77,6 +77,11 @@ pub(super) fn credentials(text: &str) -> bool {
     fields.iter().any(|&field| text.match_indices(field).any(|(at, name)| text[at + name.len()..].trim_start_matches(['"', '\'', ' ', '\t']).starts_with([':', '='])))
 }
 
+fn sensitive_input(text: &str) -> bool {
+    let words = ["task-", "desk-", "disk-", "risk-", "mask-"].iter().fold(text.to_ascii_lowercase(), |text, word| text.replace(word, " "));
+    crate::credential(&words) || credentials(text)
+}
+
 fn operation_kind(kind: &str) -> OperationKind {
     match kind {
         "read" => OperationKind::Read,
@@ -110,7 +115,7 @@ fn directory(raw: &Value, root: &str, old: Option<&Operation>) -> Option<String>
     let mut directory = None;
     for value in DIRECTORIES.iter().filter_map(|&key| raw.get(key)).filter(|v| !v.is_null() && *v != "") {
         let path = location(value.as_str()?)?;
-        if path.trim().is_empty() || crate::credential(path) {
+        if path.trim().is_empty() {
             return None;
         }
         let path = if config::absolute(path) || path.starts_with(['~', '$', '%']) {
@@ -163,11 +168,11 @@ fn operation(agent: AcpAgent, v: &Value, cwd: &str, old: Option<&Operation>) -> 
         old.and_then(|op| op.input.clone())
     } else {
         let s = v["rawInput"].to_string();
-        (s.len() <= 64 << 10 && !crate::credential(&s) && !credentials(&s)).then(|| s.into())
+        (s.len() <= 64 << 10 && !sensitive_input(&s)).then(|| s.into())
     };
     let paths = if v["locations"].is_array() { locations(v).take(PATH_PREVIEW).map(str::to_owned).collect() } else { old.map(|op| op.paths.clone()).unwrap_or_default() };
     let cwd = directory(&v["rawInput"], cwd, old);
-    let title = if crate::credential(title) || credentials(title) { phrase!("Hidden tool input", "Параметры инструмента скрыты") } else { title };
+    let title = if credentials(title) { phrase!("Hidden tool input", "Параметры инструмента скрыты") } else { title };
     let title = if agent == AcpAgent::Vibe && named == "skill" {
         identifier(field(meta, "skill_name")).map(|skill| format!("{} · {skill}", phrase!("Skill", "Навык")))
     } else if agent == AcpAgent::Qwen && meta["provenance"] == "mcp" {
@@ -424,7 +429,7 @@ impl AcpAdapter {
         if !v["title"].is_null() {
             let title = field(v, "title");
             let readable = !title.trim().is_empty() && title.len() <= SNAPSHOT_LIMIT && !title.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t'));
-            tool.source_title = (readable && !crate::credential(title) && !credentials(title)).then(|| title.to_owned());
+            tool.source_title = (readable && !credentials(title)).then(|| title.to_owned());
             tool.hidden_title = tool.source_title.is_none() && v["title"] != "";
         }
         let progress = before.title != tool.digest.title
