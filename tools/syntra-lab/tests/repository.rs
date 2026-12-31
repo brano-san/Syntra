@@ -89,7 +89,7 @@ fn documents_match_the_host_protocol_and_the_workflow() {
     assert!(read("docs/architecture/images.md").contains(&format!("протокол {images} предоставляет `ReadProfileImage`")));
     let npm = client.lines().find(|line| line.contains("request.requires_npm_protection()")).unwrap();
     let npm = npm.split("Ordering::Acquire) < ").nth(1).unwrap().split(' ').next().unwrap();
-    assert!(read("docs/architecture/provider-maintenance.md").contains(&format!("Установка через npm требует версии {npm} ")));
+    assert!(read("docs/architecture/provider-maintenance.md").contains(&format!("Обновление через npm с предварительной загрузкой требует версии {npm} ")));
     let release = read("docs/RELEASE.md");
     let pin = release.lines().find(|line| line.contains("`toolchain`") && line.contains("ci.yml")).unwrap();
     assert!(pin.contains("во всех установках Rust"), "{pin}");
