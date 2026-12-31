@@ -128,6 +128,7 @@ pub(super) enum Pending {
     Configure(SessionId, Box<AgentCommand>),
     Start(SessionId, NativeId),
     LateStart(SessionId, NativeId),
+    FormerStart(NativeId),
     Steer(SessionId, NativeId, NativeId),
     Interrupt(SessionId, NativeId),
     Compact(SessionId),
@@ -154,7 +155,7 @@ impl Pending {
             | Self::Compact(id)
             | Self::List(id, _)
             | Self::Stop(id, ..) => Some(*id),
-            Self::Initialize | Self::Account | Self::Limits(_) | Self::Models(..) | Self::Detached(_) => None,
+            Self::Initialize | Self::Account | Self::Limits(_) | Self::Models(..) | Self::Detached(_) | Self::FormerStart(_) => None,
         }
     }
 }
@@ -353,7 +354,7 @@ impl CodexAdapter {
             Pending::Latest(_, thread) => {
                 if self.streams.get(&thread.0).is_some_and(|s| s.unknown_turn) {
                     if let Some(turn) = array(&result, "data").first().filter(|v| v["status"] == "inProgress").and_then(|v| string(v, "id")) {
-                        self.begin(now, thread.as_str(), turn, TurnOrigin::Unknown, out);
+                        self.resume_turn(now, thread.as_str(), turn, out);
                     }
                 }
             }
@@ -384,6 +385,7 @@ impl CodexAdapter {
                     return;
                 };
                 let Some(stream) = self.streams.get_mut(&thread.0) else { return };
+                stream.named_by_reply(turn);
                 let completed = stream.starting.take().filter(|s| s.message == message && stream.active.is_none()).and_then(|mut s| s.completions.remove(turn));
                 out.emit(session, Scope::Foreground, AgentEvent::SettingsApplied(stream.settings.clone()));
                 if let Some((outcome, limit)) = completed {
@@ -403,7 +405,7 @@ impl CodexAdapter {
                         self.quota_exhausted(out);
                     }
                     self.list_terminals(thread.as_str(), out);
-                } else if stream.active.is_some() || stream.closed.iter().any(|id| id.as_str() == turn) {
+                } else if stream.active.is_some() || stream.over(turn) {
                     if stream.active.as_ref().map(NativeId::as_str) == Some(turn) {
                         out.emit(session, Scope::Foreground, AgentEvent::UserTurnConfirmed { turn: turn.into(), message: message.clone() });
                     }
@@ -412,7 +414,8 @@ impl CodexAdapter {
                     self.begin(now, thread.as_str(), turn, TurnOrigin::User { message }, out);
                 }
             }
-            Pending::LateStart(session, key) => out.emit(session, Scope::Foreground, AgentEvent::MessageAccepted { key }),
+            Pending::LateStart(session, message) => self.late_reply(now, session, message, &result, out),
+            Pending::FormerStart(thread) => self.former_reply(&thread, &result),
             Pending::List(_, thread) => self.terminal_page(now, thread, &result, out),
             Pending::Stop(_, thread, process, run) => self.stopped(now, thread, process, run, result["terminated"] == true, out),
             Pending::Steer(session, key, turn) => {
@@ -527,7 +530,7 @@ impl CodexAdapter {
             }
             Pending::Latest(s, _) => reject(out, s, None, RejectReason::Refused, Some(detail(phrase!("Codex could not find the active turn. Reconnect to refresh the chat.", "Codex не нашёл активный ход. Подключитесь заново, чтобы обновить чат.")))),
             Pending::Interrupt(s, _) => reject(out, s, None, RejectReason::Refused, Some(detail(phrase!("Codex did not confirm the stop request. Check whether the turn is still running.", "Codex не подтвердил остановку. Проверьте, продолжается ли ход.")))),
-            Pending::Detached(_) | Pending::Unsubscribe(_) | Pending::LateStart(..) => {}
+            Pending::Detached(_) | Pending::Unsubscribe(_) | Pending::LateStart(..) | Pending::FormerStart(_) => {}
         }
     }
 }

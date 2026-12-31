@@ -253,6 +253,12 @@ fn merge_input(draft: &mut Draft, current: &Draft) {
 
 impl App {
     pub(super) fn queue_action(&mut self, id: SessionId, message: NativeId, action: QueueAction) {
+        if action == QueueAction::Stop {
+            if let Some(settings) = self.chats.get(&id).map(|c| c.meta.settings.clone()) {
+                self.effects.push(Effect::Queue { session: id, message, action, settings });
+            }
+            return;
+        }
         if let QueueAction::Steer(conn, turn) = &action {
             if self.chats.get(&id).and_then(|c| self.queue_steer(c)).as_ref() != Some(&(*conn, turn.clone())) {
                 self.error(if self.lang().0 { "Ход изменился. Проверьте очередь." } else { "The turn changed. Check the queue." });

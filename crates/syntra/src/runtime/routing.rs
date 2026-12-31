@@ -199,13 +199,17 @@ impl Engine {
     }
 
     pub(super) fn cancel_unwritten(&mut self, id: SessionId) {
+        self.cancel_unwritten_because(id, rejection(RejectReason::Busy));
+    }
+
+    pub(super) fn cancel_unwritten_because(&mut self, id: SessionId, detail: &str) {
         let Some(s) = self.sessions.get_mut(&id) else { return };
         let Some(conn) = s.connection() else { return };
         if let Some(pending) = s.pending.take() {
             if let Some(p) = self.processes.get_mut(&conn) {
                 p.deferred.retain(|session| *session != id);
             }
-            self.reject(id, Some(pending.submission.message), RejectReason::Busy);
+            self.reject_with(id, Some(pending.submission.message), RejectReason::Busy, detail);
             return;
         }
         let Some(key) = s.waiting.as_ref() else { return };
@@ -213,7 +217,7 @@ impl Engine {
         if s.permitted.is_some() || buffered {
             let key = s.waiting.take();
             s.permitted = None;
-            self.reject(id, key, RejectReason::Busy);
+            self.reject_with(id, key, RejectReason::Busy, detail);
             self.disconnect(id, DisconnectReason::Requested, String::new());
         }
     }

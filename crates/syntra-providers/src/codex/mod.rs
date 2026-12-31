@@ -26,6 +26,7 @@ use rpc::{Pending, RpcId};
 use threads::{Route, Stream};
 
 const MAX_PENDING: usize = 1024;
+const MAX_FORMER: usize = 64;
 const MAX_INPUT: usize = 256 << 10;
 const MAX_BUFFER: usize = 512 << 10;
 const IGNORED_NOTIFICATIONS: &[&str] = &["remoteControl/status/changed", "mcpServer/startupStatus/updated", "turn/diff/updated", "rawResponseItem/completed", "rawResponse/completed", "item/reasoning/textDelta", "item/reasoning/summaryPartAdded", "item/plan/delta"];
@@ -71,6 +72,7 @@ pub struct CodexAdapter {
     models: Vec<ModelDefaults>,
     streams: HashMap<Arc<str>, Stream>,
     detached: VecDeque<Arc<str>>,
+    earlier: VecDeque<(Arc<str>, threads::Earlier)>,
     buffered: VecDeque<threads::Deferred>,
     buffered_bytes: usize,
     approvals: approvals::Approvals,
@@ -122,6 +124,7 @@ impl CodexAdapter {
             models: Vec::new(),
             streams: HashMap::new(),
             detached: VecDeque::new(),
+            earlier: VecDeque::new(),
             buffered: VecDeque::new(),
             buffered_bytes: 0,
             approvals: Default::default(),
@@ -151,6 +154,11 @@ impl CodexAdapter {
             if let Some(command) = state.queued {
                 reject(out, session, message_key(&command), RejectReason::Refused, None);
             }
+            if let Some(thread) = &state.thread {
+                for known in self.streams.get_mut(&thread.0).map(Stream::known_turns).unwrap_or_default() {
+                    self.remember_turn(&thread.0, known);
+                }
+            }
             self.streams.retain(|thread, stream| {
                 if stream.route.session != session {
                     return true;
@@ -162,7 +170,17 @@ impl CodexAdapter {
                 false
             });
             self.approvals.detach(session, out);
+            for pending in self.pending.values_mut().filter(|p| p.session() == Some(session)) {
+                if let (Pending::Start(..) | Pending::LateStart(..), Some(thread)) = (&*pending, &state.thread) {
+                    *pending = Pending::FormerStart(thread.clone());
+                }
+            }
             self.pending.retain(|_, p| p.session() != Some(session));
+            let mut former: Vec<_> = self.pending.iter().filter_map(|(&id, p)| matches!(p, Pending::FormerStart(_)).then_some(id)).collect();
+            former.sort_unstable_by(|a, b| b.cmp(a));
+            for id in former.into_iter().skip(MAX_FORMER) {
+                self.pending.remove(&id);
+            }
             out.emit(session, Scope::Foreground, AgentEvent::Disconnected { reason, detail, resumable });
         }
     }
@@ -257,8 +275,9 @@ impl Adapter for CodexAdapter {
 
     fn unanswered_end(&self, session: SessionId, message: &NativeId) -> Option<(NativeId, TurnOutcome)> {
         let thread = self.sessions.get(&session)?.thread.as_ref()?;
-        let starting = self.streams.get(&thread.0)?.starting.as_ref().filter(|start| start.message == *message)?;
-        starting.completions.iter().next().map(|(turn, (outcome, _))| (NativeId(turn.clone()), outcome.clone()))
+        let stream = self.streams.get(&thread.0)?;
+        let starting = stream.starting.as_ref().filter(|start| start.message == *message)?;
+        stream.closed.iter().rev().find_map(|turn| starting.completions.get(&turn.0).map(|(outcome, _)| (turn.clone(), outcome.clone())))
     }
 
     fn forget_reply(&mut self, session: SessionId, message: &NativeId) {

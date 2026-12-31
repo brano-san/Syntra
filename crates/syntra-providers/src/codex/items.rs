@@ -114,7 +114,7 @@ impl Stream {
         if delta.is_empty() || id.is_empty() || turn.is_empty() {
             return;
         }
-        if self.active.as_ref().is_none_or(|t| t.as_str() != turn) && self.closed.iter().any(|old| old.as_str() == turn) {
+        if self.active.as_ref().is_none_or(|t| t.as_str() != turn) && self.over(turn) {
             let background = self.items.lookup(turn, id).and_then(|item| item.command.as_ref()).is_some_and(|op| op.background);
             if method != "item/commandExecution/outputDelta" || !background {
                 return;

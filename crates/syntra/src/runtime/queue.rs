@@ -9,6 +9,8 @@ const QUEUE_BUSY: &str = phrase!("Syntra is updating the queue. Wait for the cha
 const QUEUE_CHANGED: &str = phrase!("The message is no longer in the queue. Check whether it was sent or removed.", "Сообщения больше нет в очереди. Проверьте, не отправлено ли оно или не удалено.");
 const RESTORING: &str = phrase!("The chat is being restored. Wait for it to reopen before sending.", "Чат восстанавливается. Дождитесь его открытия перед отправкой.");
 
+const STOPPED: &str = phrase!("The queue was stopped before this message was sent.", "Очередь остановлена до отправки этого сообщения.");
+
 fn settings_applied(session: &Session) -> bool {
     let desired = &session.meta.settings;
     session.state.status().applied.as_ref().is_some_and(|applied| desired.permissions == applied.permissions && desired.fast == applied.fast && (desired.model.is_none() || desired.model == applied.model) && (desired.effort.is_none() || desired.effort == applied.effort))
@@ -34,12 +36,13 @@ pub(super) struct Ended {
     turn: NativeId,
     pause: Option<QueuePause>,
     until: Instant,
+    inferred: bool,
 }
 
 impl Ended {
     pub fn new(turn: NativeId, interrupting: bool, outcome: &TurnOutcome, now: Instant) -> Self {
         let pause = if interrupting || *outcome == TurnOutcome::Interrupted { Some(QueuePause::Stop) } else { (*outcome != TurnOutcome::Completed).then_some(QueuePause::Error) };
-        Self { turn, pause, until: now + REPLY_WAIT }
+        Self { turn, pause, until: now + REPLY_WAIT, inferred: false }
     }
 }
 
@@ -146,16 +149,21 @@ impl Engine {
 
     pub(super) fn unanswered_ends(&mut self, conn: ConnectionId) {
         let Some(p) = self.processes.get(&conn) else { return };
-        let mut ended = Vec::new();
+        let mut changed = Vec::new();
         for &id in &p.members {
             let Some(s) = self.sessions.get_mut(&id).filter(|s| s.state.status().turn.is_none()) else { continue };
-            let Some(unconfirmed) = s.unconfirmed.as_mut().filter(|u| u.ended.is_none()) else { continue };
-            if let Some((turn, outcome)) = p.adapter.unanswered_end(id, &unconfirmed.message) {
-                unconfirmed.ended = Some(Ended::new(turn, false, &outcome, self.now));
-                ended.push(id);
+            let Some(unconfirmed) = s.unconfirmed.as_mut().filter(|u| u.ended.as_ref().is_none_or(|ended| ended.inferred)) else { continue };
+            let found = p.adapter.unanswered_end(id, &unconfirmed.message);
+            if found.as_ref().map(|(turn, _)| turn) == unconfirmed.ended.as_ref().map(|ended| &ended.turn) {
+                continue;
             }
+            unconfirmed.ended = found.map(|(turn, outcome)| Ended { inferred: true, ..Ended::new(turn, false, &outcome, self.now) });
+            if let Some(q) = self.queues.get_mut(&id).filter(|q| q.awaits(&unconfirmed.message)) {
+                q.gate = Gate::Starting(conn, unconfirmed.message.clone());
+            }
+            changed.push(id);
         }
-        for id in ended {
+        for id in changed {
             self.show_wait(id);
         }
     }
@@ -370,9 +378,7 @@ impl Engine {
             return;
         }
         if action == QueueAction::Stop {
-            if self.waits(id) {
-                self.pause_queue(id, QueuePause::Stop);
-            }
+            self.stop_queue(id, &message);
             return;
         }
         if let QueueAction::SaveDraft(text, cursor) = action {
@@ -513,6 +519,17 @@ impl Engine {
         self.change_queue(id, edit);
     }
 
+    fn stop_queue(&mut self, id: SessionId, message: &NativeId) {
+        let running = self.queues.get(&id).is_some_and(|q| !matches!(q.gate, Gate::Paused(_)));
+        let taken = self.sessions.get(&id).is_some_and(|s| s.pending.as_ref().map(|p| &p.submission.message).or(s.waiting.as_ref()) == Some(message));
+        if running || taken {
+            self.cancel_unwritten_because(id, STOPPED);
+        }
+        if running {
+            self.pause_queue(id, QueuePause::Stop);
+        }
+    }
+
     pub(super) fn queue_saved(&mut self, id: SessionId, edit: QueueEdit, success: bool) {
         let Some(q) = self.queues.get_mut(&id) else { return };
         if !matches!(edit, QueueEdit::Draft(_)) {
@@ -604,7 +621,10 @@ impl Engine {
         let Some(q) = self.queues.get_mut(&id) else { return };
         let Some(s) = self.sessions.get(&id) else { return };
         let Some(conn) = s.connection() else { return };
-        if matches!(q.gate, Gate::Paused(_)) {
+        if let Gate::Paused(pause) = q.gate {
+            if pause == QueuePause::Unanswered && matches!(event, AgentEvent::TurnStarted { turn, .. } if !s.during(turn)) {
+                self.pause_queue(id, QueuePause::ChangedTurn);
+            }
             return;
         }
         let status = s.state.status();

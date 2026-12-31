@@ -393,3 +393,29 @@ fn a_queue_without_a_codex_reply_explains_the_wait_and_offers_a_way_out() {
         assert!(effects.iter().any(|e| matches!(e, Effect::Reconnect { session } if *session == id)));
     }
 }
+
+#[test]
+fn stop_reaches_the_runtime_while_the_queue_is_saved_or_edited() {
+    for state in ["busy", "editing", "taking", "sent"] {
+        let mut a = scene(1);
+        let id = a.current().unwrap();
+        a.chats.get_mut(&id).unwrap().status.turn = None;
+        let item = Arc::new(QueueItem { message: "next".into(), draft: Draft { text: "queued".into(), ..Default::default() } });
+        a.update(Update::Queue { session: id, state: QueueView { items: vec![item.clone()], waiting: true, busy: state == "busy", ..Default::default() } });
+        frame(&mut a, 1280.);
+        let stop = Action::Queue(id, "next".into(), QueueAction::Stop);
+        assert!(a.surface.actions.iter().any(|(_, shown, _)| *shown == stop));
+        let outbox = &mut a.chats.get_mut(&id).unwrap().outbox;
+        match state {
+            "editing" => {
+                outbox.start(&item);
+            }
+            "taking" => outbox.taking = Some((item.clone(), 1)),
+            "sent" => outbox.state = QueueView::default(),
+            _ => {}
+        }
+        a.take_effects();
+        a.run(stop, Rect::default(), &mut Window::default());
+        assert!(matches!(&a.take_effects()[..], [Effect::Queue { session, message, action: QueueAction::Stop, .. }] if *session == id && message.as_str() == "next"), "{state}");
+    }
+}
