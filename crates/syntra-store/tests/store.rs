@@ -309,6 +309,31 @@ fn fork_is_atomic_searchable_and_independent_of_the_original() {
 }
 
 #[test]
+fn turn_git_survives_reopen_and_never_uses_another_turn() {
+    use syntra_core::git::{GitStats, TurnGit};
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let mut s = state();
+    for (n, head) in ["a", "b", "c", ""].into_iter().enumerate() {
+        let turn: NativeId = format!("t-{n}").into();
+        event(&mut s, MAIN, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::Unknown });
+        if !head.is_empty() {
+            s.remember_turn_git(&GitStats { worktree: "/repo".into(), baseline: Some(head.repeat(40)), changed: u32::from(n == 1), ..Default::default() });
+            s.remember_turn_git(&GitStats { worktree: "/repo".into(), baseline: Some("d".repeat(40)), ..Default::default() });
+        }
+        event(&mut s, MAIN, AgentEvent::TextFinished { key: format!("a-{n}").into(), text: "answer".into() });
+        event(&mut s, MAIN, AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed });
+    }
+    commit(&db, &mut s);
+    drop(db);
+    let db = tmp.open();
+    for (n, head) in ["a", "b", "c"].into_iter().enumerate() {
+        assert_eq!(run(db.turn_git(S, BlockId(n as u32))), Some(TurnGit { worktree: "/repo".into(), head: head.repeat(40), dirty: n == 1 }));
+    }
+    assert_eq!(run(db.turn_git(S, BlockId(3))), None);
+}
+
+#[test]
 fn turn_usage_joins_the_prompt_and_answer_after_reopening_and_never_leaks_into_next_turn() {
     let tmp = Temp::new();
     let db = tmp.setup();

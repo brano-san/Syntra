@@ -201,6 +201,11 @@ impl Session {
                     Ok(Action::Frame(ToHost::Request { id, request })) if request.needs_copies() && transport.version.load(Ordering::Acquire) < COPIES_VERSION => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "working copies require a newer host protocol")) })?;
                     }
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::ReadGit { query: syntra_core::git::GitQuery::Since { .. } | syntra_core::git::GitQuery::Untracked { .. } | syntra_core::git::GitQuery::TurnStart, .. } }))
+                        if transport.version.load(Ordering::Acquire) < 11 =>
+                    {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) })?;
+                    }
                     Ok(Action::Frame(ToHost::Request { id, request: Request::ProcessUsage })) if transport.version.load(Ordering::Acquire) < 8 => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Process usage requires host protocol 8")) })?;
                     }

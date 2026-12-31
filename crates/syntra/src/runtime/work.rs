@@ -35,6 +35,7 @@ impl Cancellation {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
     Git,
+    TurnStart(SessionId, ConnectionId),
     ReadGit(u64),
     Edit(SessionId, u64),
     Copy,
@@ -45,6 +46,7 @@ enum Key {
     InspectTurn(u64),
     Statistics(u64),
     TurnUsage(u64),
+    TurnGit(u64),
     Utility(u64),
     Maintenance(u64),
     Fonts(u64),
@@ -80,6 +82,7 @@ impl Key {
             Effect::ExportChat { request, .. } => Key::Export(*request),
             Effect::InspectTurn { request, .. } => Key::InspectTurn(*request),
             Effect::LoadTurnUsage { request, .. } => Key::TurnUsage(*request),
+            Effect::LoadTurnGit { request, .. } => Key::TurnGit(*request),
             Effect::ImportOne { request, entry, .. } => Key::Import(*request, entry.provider),
             Effect::Maintain { request, .. } => Key::Maintenance(*request),
             Effect::Utility { request, .. } => Key::Utility(*request),
@@ -112,6 +115,7 @@ impl Key {
 }
 
 enum Check {
+    TurnStart(SessionId, ConnectionId),
     Icon(icons::Task),
     History(Box<import::Check>),
     Edit(Box<AgentEdit>),
@@ -150,6 +154,7 @@ impl From<Update> for Output {
 
 pub(super) struct Pool {
     git: git::Monitor,
+    turn_heads: Sender<Job>,
     jobs: Sender<Job>,
     captures: Sender<capture::Capture>,
     capture_keys: HashMap<u64, (SessionId, NativeId)>,
@@ -170,7 +175,7 @@ impl Pool {
     }
 
     pub(super) fn depths(&self) -> [usize; 4] {
-        [self.jobs.len(), self.deferred.len(), self.pending.values().map(|(_, _, b)| b).sum(), self.deferred.iter().map(|(_, _, b)| b).sum()]
+        [self.jobs.len() + self.turn_heads.len(), self.deferred.len(), self.pending.values().map(|(_, _, b)| b).sum(), self.deferred.iter().map(|(_, _, b)| b).sum()]
     }
     pub fn new(port: Arc<dyn WorkPort>) -> std::io::Result<Self> {
         let (jobs, rx) = bounded::<Job>(64);
@@ -189,9 +194,7 @@ impl Pool {
                     },
                     recv(rx) -> job => {
                         let Ok(job) = job else { break };
-                        let id = job.id;
-                        let result = job.cancel.check().and_then(|_| job.execute(port.as_ref()));
-                        Completed { id, result }
+                        job.complete(port.as_ref())
                     },
                 };
                 if tx.send(completed).is_err() {
@@ -199,7 +202,30 @@ impl Pool {
                 }
             })?;
         }
-        Ok(Self { sender: tx, maintenance: HashMap::new(), utilities: HashMap::new(), git: git::Monitor::default(), jobs, captures, capture_keys: HashMap::new(), image_requests: VecDeque::new(), results, deferred: VecDeque::new(), pending: HashMap::new(), next: 0 })
+        let (turn_heads, heads) = bounded::<Job>(8);
+        let completed = tx.clone();
+        thread::Builder::new().name("git-head".into()).spawn(move || {
+            for job in heads {
+                if completed.send(job.complete(port.as_ref())).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self {
+            sender: tx,
+            maintenance: HashMap::new(),
+            utilities: HashMap::new(),
+            git: git::Monitor::default(),
+            turn_heads,
+            jobs,
+            captures,
+            capture_keys: HashMap::new(),
+            image_requests: VecDeque::new(),
+            results,
+            deferred: VecDeque::new(),
+            pending: HashMap::new(),
+            next: 0,
+        })
     }
 
     fn cancel(&self, key: Key) {
@@ -258,6 +284,7 @@ impl Pool {
 
     fn queue_with_check(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target], check: Option<Check>) -> Result<()> {
         let key = match (&effect, &check) {
+            (_, Some(Check::TurnStart(id, connection))) => Key::TurnStart(*id, *connection),
             (Effect::RefreshIcon(project), Some(Check::Icon(task))) if task.automatic => Key::AutoIcon(*project),
             _ => Key::of(&effect),
         };
@@ -279,7 +306,7 @@ impl Pool {
         let cancel = Cancellation::default();
         let id = self.next;
         let revisions = match &effect {
-            Effect::WatchGit { roots, .. } => roots.iter().map(|root| self.git.known.get(root).copied()).collect(),
+            Effect::WatchGit { roots, .. } => roots.iter().map(|root| if self.git.refresh.remove(root) { None } else { self.git.known.get(root).copied() }).collect(),
             _ => Vec::new(),
         };
         let utility = match &effect {
@@ -287,7 +314,8 @@ impl Pool {
             _ => None,
         };
         let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone(), revisions, check };
-        self.jobs.try_send(job).map_err(|_| Error::Busy)?;
+        let queue = if matches!(key, Key::TurnStart(..)) { &self.turn_heads } else { &self.jobs };
+        queue.try_send(job).map_err(|_| Error::Busy)?;
         if let Some(scope) = utility {
             self.utilities.insert(id, scope);
         }
@@ -357,6 +385,7 @@ impl Engine {
             Key::InspectTurn(request) => self.emit(Update::TurnDetails { request, preview: None }),
             Key::Statistics(request) => self.emit(Update::Statistics { request, report: None }),
             Key::TurnUsage(request) => self.emit(Update::TurnUsage { request, usage: None }),
+            Key::TurnGit(request) => self.emit(Update::TurnGit { request, git: None }),
             Key::Compare(request) => {
                 use syntra_core::history::ComparisonIssue;
                 let issue = if matches!(error, Error::Closed) { ComparisonIssue::Offline } else { ComparisonIssue::Unreadable };
@@ -418,7 +447,7 @@ impl Engine {
             Key::GalleryIndex(_) | Key::GalleryPage(_) => phrase!("Could not load images from this chat.", "Не удалось загрузить изображения чата."),
             Key::History => phrase!("Could not search chat history.", "Не удалось выполнить поиск по истории чатов."),
             Key::Find(_) => phrase!("Could not search this chat.", "Не удалось выполнить поиск в чате."),
-            Key::InspectTurn(_) => phrase!("Could not load turn details.", "Не удалось загрузить подробности хода."),
+            Key::InspectTurn(_) | Key::TurnGit(_) => phrase!("Could not load turn details.", "Не удалось загрузить подробности хода."),
             Key::Statistics(_) => phrase!("Cannot load statistics.", "Не удалось загрузить статистику."),
             Key::TurnUsage(_) => phrase!("Could not load token usage for this turn.", "Не удалось загрузить расход токенов за этот ход."),
             Key::Transcript(_) => phrase!("Could not load the conversation.", "Не удалось загрузить историю чата."),
@@ -697,6 +726,21 @@ impl Engine {
         }
         if key == Key::Git {
             self.git_reply(job.result.ok().and_then(|output| output.git).map(|reply| *reply));
+            return;
+        }
+        if let Key::TurnStart(id, connection) = key {
+            let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(connection)) else { return };
+            let Some(pending) = s.pending.as_mut() else { return };
+            let GitPreparation::Reading { job: expected, deadline } = pending.git else { return };
+            if expected != job.id {
+                return;
+            }
+            let base = match job.result.ok().and_then(|out| out.update) {
+                Some(Update::GitData { data: Ok(GitData::Files(stats)), .. }) if self.now < deadline && self.settings.git_turns => Some(Arc::from(stats)),
+                _ => None,
+            };
+            pending.git = GitPreparation::Done(base);
+            self.dispatch(id);
             return;
         }
         match job.result {
@@ -1121,6 +1165,12 @@ fn attachment(source: TargetPath) -> Attachment {
 }
 
 impl Job {
+    fn complete(self, port: &dyn WorkPort) -> Completed {
+        let id = self.id;
+        let result = self.cancel.check().and_then(|_| self.execute(port));
+        Completed { id, result }
+    }
+
     fn execute(self, port: &dyn WorkPort) -> Result<Output> {
         let c = &self.cancel;
         let effect = match self.effect {

@@ -230,6 +230,12 @@ impl App {
                     v.chat_copies,
                     Setting::ChatCopies,
                 ),
+                switch(
+                    say("Changes since a turn (experimental)", "Изменения с начала хода (эксперимент)"),
+                    say("Read HEAD before sending a message. Compare tracked files from a message menu.", "Читать HEAD перед отправкой сообщения. Сравнение отслеживаемых файлов доступно в меню сообщения."),
+                    v.git_turns,
+                    Setting::GitTurns,
+                ),
             ],
             Page::Alerts => vec![
                 switch(say("Desktop notifications", "Системные уведомления"), say("Notify about events in live conversations", "Только о новых событиях в чатах"), v.notifications.desktop, Setting::NotifyDesktop),

@@ -756,6 +756,34 @@ fn file_review_is_bounded_to_the_original_turn_and_a_complete_chain_of_changes()
 }
 
 #[test]
+fn file_review_requires_completed_local_modifications_but_not_line_counts() {
+    use crate::git::{GitFile, GitFileKind};
+    use ChangeKind::{Add, Delete, Modify};
+    use TurnOutcome::{Completed, Failed, Interrupted};
+    for (outcome, kind, moved, dir, allowed) in [
+        (Interrupted, Modify, false, "/root", false),
+        (Failed { message: "failed".into() }, Modify, false, "/root", false),
+        (Completed, Add, false, "/root", false),
+        (Completed, Delete, false, "/root", false),
+        (Completed, Modify, true, "/root", false),
+        (Completed, Modify, false, "/other", false),
+        (Completed, Modify, false, "/root", true),
+    ] {
+        let mut s = state();
+        turn(&mut s, "test");
+        let files = vec![GitFile { path: "other".into(), status: "??".into(), kind: GitFileKind::Unreadable, ..Default::default() }];
+        s.capture_git(Arc::new(GitStats { baseline: Some("a".repeat(40)), worktree: "/root".into(), files, changed: 1, untracked: 1, coverage: GitCoverage::IncompleteCounts, ..Default::default() }));
+        let operation = Operation { kind: OperationKind::Edit, cwd: Some(dir.into()), ..command(false) };
+        feed(&mut s, AgentEvent::OperationStarted { key: "edit".into(), operation });
+        let changes = vec![FileChange { path: "f".into(), moved_to: moved.then(|| "moved".to_owned()), kind, added: 1, removed: 1, diff: Some("patch".into()) }];
+        feed(&mut s, AgentEvent::OperationFinished { key: "edit".into(), result: OperationResult { status: OperationStatus::Succeeded, changes, ..OperationResult::running() } });
+        feed(&mut s, AgentEvent::TurnEnded { turn: "test".into(), outcome });
+        assert_eq!(s.agent_edit(LINK, &"test".into(), "f").is_some(), allowed);
+        assert!(s.agent_edit(LINK, &"test".into(), "moved").is_none());
+    }
+}
+
+#[test]
 fn file_review_requires_a_full_prior_snapshot_and_a_small_patch() {
     for scenario in 0..5 {
         let mut s = state();
@@ -763,7 +791,7 @@ fn file_review_requires_a_full_prior_snapshot_and_a_small_patch() {
         let mut base = GitStats { baseline: Some("a".repeat(40)), worktree: "/root".into(), ..GitStats::default() };
         match scenario {
             0 => base.baseline = Some("a".repeat(10)),
-            1 => base.partial = true,
+            1 => base.coverage = GitCoverage::IncompleteList,
             2 => base.changed = 1,
             _ => {}
         }

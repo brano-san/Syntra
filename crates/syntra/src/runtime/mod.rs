@@ -208,7 +208,15 @@ impl Runtime {
     }
 }
 
+enum GitPreparation {
+    Initial,
+    Reading { job: u64, deadline: Instant },
+    WaitingForTurn,
+    Done(Option<Arc<syntra_core::git::GitStats>>),
+}
+
 struct Pending {
+    git: GitPreparation,
     submission: Submission,
     confirmed_slash: Option<(ConnectionId, u64)>,
     through: u64,
@@ -217,6 +225,7 @@ struct Pending {
 }
 
 struct Session {
+    turn_git: Option<(ConnectionId, NativeId, Arc<syntra_core::git::GitStats>)>,
     last_review: u64,
     edit_preview: Option<(ConnectionId, NativeId, String, syntra_core::git::EditVersion)>,
     suggested_turn: Option<(ConnectionId, u32)>,
@@ -245,6 +254,7 @@ impl Session {
         let through = resume.through;
         let bound = meta.external_id.is_some() && meta.facts.is_some();
         Self {
+            turn_git: None,
             last_review: 0,
             edit_preview: None,
             suggested_turn: None,
@@ -530,6 +540,9 @@ impl Engine {
         self.idle();
         self.quotas();
         self.resume_due();
+        if self.settings.git_turns {
+            self.expire_turn_git();
+        }
         self.poll_git();
         self.poll_icons();
     }
@@ -636,6 +649,7 @@ impl Engine {
             | Effect::LocateImage { session, .. }
             | Effect::GalleryPage { session, .. }
             | Effect::LoadTurnUsage { session, .. }
+            | Effect::LoadTurnGit { session, .. }
             | Effect::InspectTurn { session, .. }
             | Effect::LoadIndex { session, .. }
             | Effect::LoadBlocks { session, .. }
@@ -668,6 +682,9 @@ impl Engine {
                     self.disable_usage();
                     self.pool.cancel_import(None);
                     self.stop_disabled();
+                }
+                if !self.settings.git_turns {
+                    self.expire_turn_git();
                 }
                 self.write(Write::Save(effect));
             }

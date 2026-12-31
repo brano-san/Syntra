@@ -66,9 +66,25 @@ impl Engine {
             }
             slot.text_only = matches!(event, AgentEvent::TextDelta { .. }) && (slot.text_only || !slot.state.has_changes());
             let capture = scope == Scope::Foreground && matches!(&event, AgentEvent::TurnStarted { turn, .. } if !slot.state.during(&scope, turn));
+            if capture || scope == Scope::Foreground && matches!(&event, AgentEvent::TurnEnded { turn, .. } if slot.during(turn)) {
+                self.pool.git_activity(&slot.meta.root);
+            }
+            let confirm = scope == Scope::Foreground && matches!(&event, AgentEvent::UserTurnConfirmed { turn, .. } if slot.during(turn));
             metrics::event(&event);
             slot.state.apply(SessionEvent { connection, session: id, scope, event, at_ms: self.ms });
-            if capture {
+            let fresh = if capture || confirm {
+                slot.turn_git.take_if(|(conn, message, _)| *conn == connection && slot.state.status().turn.as_ref().is_some_and(|t| matches!(&t.origin, TurnOrigin::User { message: key } if key == message))).map(|(_, _, stats)| stats)
+            } else {
+                None
+            };
+            if let Some(base) = fresh.as_ref().filter(|_| self.settings.git_turns) {
+                slot.state.remember_turn_git(base);
+            }
+            if capture && slot.state.status().turn.is_some() {
+                if let Some(pending) = slot.pending.as_mut().filter(|p| matches!(p.git, GitPreparation::Reading { .. })) {
+                    self.pool.cancel_turn_git(pending);
+                    pending.git = GitPreparation::WaitingForTurn;
+                }
                 slot.edit_preview = None;
                 if let Some(base) = self.pool.git_base(&slot.meta.root) {
                     slot.state.capture_git(base);
@@ -171,7 +187,7 @@ impl Engine {
         }
         s.messages.push_back(sub.message.clone());
         let through = s.state.queue_message(self.ms, sub.message.clone(), sub.text.clone(), sub.attachments.clone(), sub.steer.is_some());
-        s.pending = Some(Pending { submission: sub, confirmed_slash, through, submitted: false, acknowledged: false });
+        s.pending = Some(Pending { submission: sub, confirmed_slash, through, submitted: false, acknowledged: false, git: GitPreparation::Initial });
         self.publish_one(id);
     }
 
@@ -179,6 +195,7 @@ impl Engine {
         let Some(s) = self.sessions.get_mut(&id) else { return };
         let Some(conn) = s.connection() else { return };
         if let Some(pending) = s.pending.take() {
+            self.pool.cancel_turn_git(&pending);
             if let Some(p) = self.processes.get_mut(&conn) {
                 p.deferred.retain(|session| *session != id);
             }
@@ -218,7 +235,17 @@ impl Engine {
             }
             return;
         }
-        let Some(Pending { submission: Submission { steer, text, attachments, message, mut settings, .. }, confirmed_slash, .. }) = s.pending.take() else { return };
+        if let Some(pending) = s.pending.as_mut().filter(|p| p.submission.steer.is_none()) {
+            if self.settings.git_turns && matches!(pending.git, GitPreparation::Initial) {
+                if let Some(job) = self.pool.prepare_turn_git(id, conn, &s.meta.root) {
+                    pending.git = GitPreparation::Reading { job, deadline: self.now + Duration::from_secs(1) };
+                }
+            }
+            if matches!(pending.git, GitPreparation::Reading { .. }) || matches!(pending.git, GitPreparation::WaitingForTurn) && s.state.status().turn.is_some() {
+                return;
+            }
+        }
+        let Some(Pending { submission: Submission { steer, text, attachments, message, mut settings, .. }, confirmed_slash, git, .. }) = s.pending.take() else { return };
         let command = if let Some((expected, turn)) = steer {
             if expected != conn || !s.during(&turn) || s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
                 self.reject(id, Some(message), RejectReason::StaleTurn);
@@ -247,6 +274,12 @@ impl Engine {
                 AgentCommand::Send { message: message.clone(), text, attachments, settings }
             }
         };
+        if !matches!(command, AgentCommand::Steer { .. }) {
+            s.turn_git = match git {
+                GitPreparation::Done(Some(base)) if self.settings.git_turns => Some((conn, message.clone(), base)),
+                _ => None,
+            };
+        }
         s.permitted = Some(message.clone());
         s.waiting = Some(message);
         let now = self.ms;

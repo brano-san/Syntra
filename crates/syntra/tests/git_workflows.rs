@@ -31,6 +31,13 @@ fn connect_an_existing_worktree_and_discuss_changes_in_the_original_chat() {
     git(&root, &["commit", "-m", "fixture"]);
     git(&root, &["worktree", "add", "-b", "review", other.to_str().unwrap()]);
     std::fs::write(other.join("src/main.rs"), "pending edits\n").unwrap();
+    shop.use_provider_defaults();
+    {
+        let db = syntra_store::Store::open(shop.0.join("data/syntra.db")).unwrap();
+        let mut settings = db.snapshot().unwrap().wait().unwrap().settings;
+        settings.git_turns = true;
+        db.save_settings(settings).unwrap().wait().unwrap();
+    }
     let mut s = shop.start(false, 1280, 800, 1.);
     s.event(Event::ReducedMotion(true));
     s.text("Keep this draft");
@@ -77,7 +84,7 @@ fn connect_an_existing_worktree_and_discuss_changes_in_the_original_chat() {
     s.shot("git-diff-lines");
     s.click(Role::MenuItem, "run();");
     std::fs::write(&file, "use app::run;\nfn main() {\n    run();\n}\n").unwrap();
-    s.click(Role::MenuItem, "Add to draft");
+    s.click(Role::MenuItem, "Add and continue");
     s.wait_text("File or HEAD changed");
     s.shot("git-diff-stale");
     s.click(Role::MenuItem, "Reload changes");
@@ -88,17 +95,70 @@ fn connect_an_existing_worktree_and_discuss_changes_in_the_original_chat() {
     s.shot("git-diff-confirm");
     s.resize(360, 480, 1.);
     s.shot("git-diff-narrow");
+    s.click(Role::MenuItem, "Add and continue");
+    s.wait_text("Draft quotes · 1/8");
+    s.shot("git-diff-continue");
+    s.click(Role::MenuItem, "use app::run;");
+    s.click(Role::MenuItem, "Add and continue");
+    s.wait_text("Draft quotes · 2/8");
+    std::fs::write(root.join("notes.txt"), "review note\n").unwrap();
+    s.click(Role::MenuItem, "Back to files");
+    s.wait("second file", |t| has(t, Role::MenuItem, "notes.txt"));
+    s.click(Role::MenuItem, "notes.txt");
+    s.wait("another file in same review", |t| has(t, Role::MenuItem, "review note"));
+    s.click(Role::MenuItem, "review note");
     s.click(Role::MenuItem, "Add to draft");
     s.resize(1280, 800, 1.);
-    s.wait("new line in draft", |t| nodes(t, Role::Edit).iter().any(|node| shows(node, "After · 3")));
+    s.wait("last quote in draft", |t| nodes(t, Role::Edit).iter().any(|node| shows(node, "review note")));
     let draft = s.node(Role::Edit, "Write").value.unwrap();
-    assert!(draft.contains("src/main.rs") && draft.contains("HEAD ") && draft.contains("run();"));
+    assert!(draft.contains("src/main.rs") && draft.contains("After · 3") && draft.contains("notes.txt"));
+    assert_eq!(draft.matches("HEAD ").count(), 3);
+    assert!(draft.find("run();").unwrap() < draft.find("use app::run;").unwrap());
+    assert!(draft.find("use app::run;").unwrap() < draft.find("review note").unwrap());
     assert!(!has(&s.tree(), Role::Button, "Stop"));
     s.shot("git-diff-draft");
+    s.ctrl('a');
+    s.key(Key::Backspace, Mods::NONE);
+    inspect_earlier_turn(&mut s, &root);
     s.close();
     let db = syntra_store::Store::open(shop.0.join("data/syntra.db")).unwrap();
     let snapshot = db.snapshot().unwrap().wait().unwrap();
     let project = snapshot.projects.iter().find(|p| p.name == "Orchard").unwrap();
     assert_eq!(project.workspaces.len(), 2);
     assert!(project.workspaces.iter().any(|w| w.root.target.is_local() && Path::new(w.root.path.as_ref()) == other));
+}
+
+fn inspect_earlier_turn(s: &mut Stage, root: &Path) {
+    s.say(0, "text First answer");
+    s.answer("First answer");
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "first turn"]);
+    std::fs::write(root.join("notes.txt"), "review note\nmanual change\n").unwrap();
+    s.say(0, "text Second answer");
+    s.answer("Second answer");
+    git(root, &["commit", "-am", "second turn"]);
+    std::fs::write(root.join("third.txt"), "third\nlast\n").unwrap();
+    s.say(0, "text Third answer");
+    s.answer("Third answer");
+    git(root, &["add", "third.txt"]);
+    git(root, &["commit", "-m", "third turn"]);
+    let index = std::fs::read(root.join(".git/index")).unwrap();
+    let tree = s.tree();
+    let response = nodes(&tree, Role::Text).into_iter().find(|n| n.name == "Second answer").unwrap().bounds;
+    let inside = (response.x + 10., response.y + response.h / 2.);
+    s.press(inside, MouseButton::Right);
+    s.release(inside, MouseButton::Right);
+    s.click(Role::MenuItem, "Changes since turn start");
+    let list = s.wait("historical comparison", |t| has(t, Role::MenuItem, "third.txt"));
+    assert!(has(&list, Role::MenuItem, "notes.txt"));
+    assert!(!has(&list, Role::MenuItem, "src/main.rs"));
+    s.wait_text("worktree was dirty");
+    s.shot("git-turn-files");
+    s.click(Role::MenuItem, "notes.txt");
+    s.wait_text("manual change");
+    s.resize(410, 620, 1.);
+    s.shot("git-turn-read-only");
+    s.key(Key::Escape, Mods::NONE);
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(std::fs::read_to_string(root.join("notes.txt")).unwrap(), "review note\nmanual change\n");
 }

@@ -553,6 +553,9 @@ impl App {
                     if scope == Scope::Foreground {
                         if let Some(block) = block {
                             rows.push(row(L::TurnUsage, A::Open(Panel::TurnUsage(id, block, turn_usage::Report::Loading))));
+                            if self.settings.git_turns {
+                                rows.push(Item::new(if l.0 { "Изменения с начала хода" } else { "Changes since turn start" }, A::Diff(p.field, diff::Step::SinceTurn(id, block))));
+                            }
                         }
                         if let Some(review) = block.and_then(|b| self.review_turn(id, b)) {
                             rows.push(row(L::ForkAt, A::Open(Panel::Turn(Arc::new(review)))));
@@ -908,7 +911,7 @@ impl App {
             _ => (L::Settings, 240., false),
         };
         let width = (width * k).min((self.size.w - 16. * k).max(1.));
-        if pop.reveal && matches!(&pop.kind, Panel::Diff(view) if view.title() == L::ReviewEdits) {
+        if pop.reveal && matches!(&pop.kind, Panel::Diff(view) if view.wrap_rows()) {
             self.wrap_edit_rows(ui, &mut pop, width);
         }
         let providers = match pop.kind {
@@ -1174,14 +1177,14 @@ impl App {
             }
             let enabled = item.action != A::Disabled;
             let setup_button = matches!(pop.kind, Panel::Setup(_)) && (enabled || item.name == l.t(L::Checking));
-            if setup_button || matches!(item.action, A::Import(import::Choice::Import) | A::Recover(_, true) | A::AddContext(..) | A::CreateBranch(..) | A::Worktree(_, worktrees::Step::Connect) | A::Diff(_, diff::Step::Insert)) {
+            if setup_button || matches!(item.action, A::Import(import::Choice::Import) | A::Recover(_, true) | A::AddContext(..) | A::CreateBranch(..) | A::Worktree(_, worktrees::Step::Connect) | A::Diff(_, diff::Step::Insert | diff::Step::Continue)) {
                 let button = rr.inset(6. * k, if setup_button { 5. } else { 1. } * k);
                 let label = if let Some(value) = &item.value { format!("{} · {value}", item.name) } else { item.name.clone() };
                 let width = (ui.measure(&label, Style::Control) + 32. * k).min(button.w);
                 let button = if setup_button { button.inset(10. * k, 0.) } else { Rect::new(button.x, button.y, width, button.h) };
                 let tone = if !enabled {
                     paint::ButtonTone::Busy
-                } else if matches!(item.action, A::Open(Panel::Settings) | A::Dismiss | A::CopyCommand(_)) {
+                } else if matches!(item.action, A::Open(Panel::Settings) | A::Dismiss | A::CopyCommand(_) | A::Diff(_, diff::Step::Continue)) {
                     paint::ButtonTone::Secondary
                 } else {
                     paint::ButtonTone::Primary

@@ -453,6 +453,11 @@ impl Engine {
         if *scope != Scope::Foreground {
             return;
         }
+        if matches!(event, AgentEvent::TurnStarted { origin: TurnOrigin::Worker { .. } | TurnOrigin::Unknown, .. } | AgentEvent::TurnEnded { .. } | AgentEvent::Notice { severity: Severity::Error, .. })
+            && self.sessions.get(&id).and_then(|s| s.pending.as_ref()).is_some_and(|p| matches!(p.git, GitPreparation::Reading { .. } | GitPreparation::WaitingForTurn))
+        {
+            return;
+        }
         if matches!(event, AgentEvent::TurnStarted { turn, .. } if self.sessions.get(&id).is_some_and(|s| !s.during(turn))) || matches!(event, AgentEvent::Notice { severity: Severity::Error, .. }) {
             self.cancel_unwritten(id);
         }

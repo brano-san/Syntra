@@ -1,7 +1,7 @@
 use crate::command::{Attachment, ProviderSettings};
 use crate::event::*;
 use crate::failure::FailureKind;
-use crate::git::{AgentEdit, EditDecision, GitStats, MAX_PATCH_BYTES, MAX_PATCHES};
+use crate::git::{AgentEdit, EditDecision, GitCoverage, GitStats, TurnGit, MAX_PATCH_BYTES, MAX_PATCHES};
 use crate::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use crate::phrase;
 use crate::transcript::{Block, BlockId, Delivery, Patch, Transcript};
@@ -41,6 +41,7 @@ pub struct TurnFiles {
 #[derive(Default, Debug)]
 struct Edits {
     base: Option<Arc<GitStats>>,
+    start: Option<TurnGit>,
     patches: BTreeMap<Arc<str>, Option<Vec<Arc<str>>>>,
     bytes: usize,
 }
@@ -161,6 +162,8 @@ impl SessionStatus {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<TurnGit>,
     pub turn: NativeId,
     pub source: Option<NativeId>,
     pub first: u32,
@@ -201,7 +204,7 @@ impl Batch {
             .map(|change| match change {
                 Change::Block { patch, .. } => patch.weight(),
                 Change::Workers(_) => size_of::<Change>(),
-                Change::Turn(turn) => size_of::<Change>() + turn.summary.as_ref().map_or(0, |summary| summary.weight()),
+                Change::Turn(turn) => size_of::<Change>() + turn.summary.as_ref().map_or(0, |summary| summary.weight()) + turn.git.as_ref().map_or(0, |git| git.head.capacity() + git.worktree.capacity()),
                 Change::Status(s) => size_of::<SessionStatus>() + s.turn_files.as_ref().map_or(0, |files| files.bytes + (files.files.len() + files.review.len()) * 64),
             })
             .sum()
@@ -310,9 +313,20 @@ impl SessionState {
     }
 
     pub fn capture_git(&mut self, git: Arc<GitStats>) {
-        if self.status.turn.is_some() && self.status.turn_files.is_none() && self.edits.base.is_none() && !git.partial && git.changed as usize == git.files.len() && git.baseline.as_ref().is_some_and(|id| matches!(id.len(), 40 | 64)) {
+        if self.status.turn.is_none() || self.status.turn_files.is_some() || self.edits.base.is_some() {
+            return;
+        }
+        if git.coverage != GitCoverage::IncompleteList && git.changed as usize == git.files.len() && git.baseline.as_ref().is_some_and(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())) {
             self.edits.base = Some(git);
         }
+    }
+
+    pub fn remember_turn_git(&mut self, git: &GitStats) {
+        if self.status.turn.is_none() || self.status.turn_files.is_some() || self.edits.start.is_some() {
+            return;
+        }
+        let Some(head) = git.baseline.as_ref().filter(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())) else { return };
+        self.edits.start = Some(TurnGit { worktree: git.worktree.clone(), head: head.clone(), dirty: git.changed > 0 || git.coverage != GitCoverage::Complete });
     }
 
     pub fn agent_edit(&self, connection: ConnectionId, turn: &NativeId, path: &str) -> Option<AgentEdit> {
@@ -716,6 +730,7 @@ impl SessionState {
                     TurnOrigin::Unknown => None,
                 });
                 self.finished.push(TurnRecord {
+                    git: self.edits.start.take(),
                     usage: self.usage.take(),
                     summary,
                     user_prompt,

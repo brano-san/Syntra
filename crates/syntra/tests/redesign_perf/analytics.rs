@@ -132,7 +132,7 @@ fn seed(store: &Store) {
                         tool_ms: Some(weight * 450),
                         ..Default::default()
                     };
-                    Change::Turn(TurnRecord { turn: format!("t{n}").into(), source: None, first: n * 2, end: n * 2 + 2, completed: true, failed: false, interrupted: false, user_prompt: Some(true), usage: Some(usage), summary: Some(Arc::new(summary)) })
+                    Change::Turn(TurnRecord { git: None, turn: format!("t{n}").into(), source: None, first: n * 2, end: n * 2 + 2, completed: true, failed: false, interrupted: false, user_prompt: Some(true), usage: Some(usage), summary: Some(Arc::new(summary)) })
                 })
                 .collect();
             store.commit_buffered(vec![Batch { session: id, from: 0, through: 1, changes: Arc::new(changes) }]).unwrap().wait().unwrap();

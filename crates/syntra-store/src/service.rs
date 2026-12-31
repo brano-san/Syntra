@@ -735,6 +735,12 @@ impl Reads {
     pub fn missing_image(&self, session: SessionId, key: NativeId) -> Result<Ticket<ImageOrigin>> {
         self.request(Kind::Other, move |db| images::missing(db, session, &key))
     }
+    pub fn turn_git(&self, s: SessionId, block: BlockId) -> Result<Ticket<Option<syntra_core::git::TurnGit>>> {
+        self.request(Kind::Other, move |db| {
+            revision(db, s)?;
+            Ok(blocks::turns::at(db, s, block)?.and_then(|record| record.git))
+        })
+    }
     pub fn usage(&self, s: SessionId, block: BlockId) -> Result<Ticket<Option<syntra_core::event::TurnUsage>>> {
         self.request(Kind::Other, move |db| {
             revision(db, s)?;

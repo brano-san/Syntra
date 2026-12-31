@@ -160,7 +160,7 @@ fn git_updates_do_not_move_on_hover_and_unsubscribe_with_the_sidebar() {
     frame(&mut a, 1280.);
     let root = a.projects[0].workspaces[0].root.clone();
     assert!(a.take_effects().iter().any(|e| matches!(e,Effect::WatchGit{roots,..} if roots.contains(&root))));
-    let file = GitFile { path: "src/lib.rs".into(), status: "M".into(), additions: 21, deletions: 6, binary: false };
+    let file = GitFile { path: "src/lib.rs".into(), status: "M".into(), additions: 21, deletions: 6, kind: Default::default() };
     let stats = GitStats { worktree: root.path.to_string(), changed: 1, additions: 21, deletions: 6, files: vec![file], ..Default::default() };
     a.update(Update::Git { root: root.clone(), stats: Some(Arc::new(stats)) });
     frame(&mut a, 1280.);

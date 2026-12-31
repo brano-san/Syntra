@@ -63,6 +63,26 @@ fn frame_limit_includes_the_request_envelope() {
 }
 
 #[test]
+fn git_protocol_eight_keeps_both_boolean_fields_and_rejects_notices() {
+    use syntra_core::git::{DiffNotice, GitCoverage, GitData, GitFile, GitFileKind, GitStats};
+    let files = [GitFileKind::Filtered, GitFileKind::Uncounted].map(|kind| GitFile { kind, ..Default::default() }).into();
+    let stats = GitStats { files, coverage: GitCoverage::IncompleteCounts, ..Default::default() };
+    let reply = |data| FromHost::Reply { id: RequestId(1), result: Ok(Reply::GitData(data)) };
+    let msg = reply(GitData::Files(Box::new(stats)));
+    assert_eq!(msg.clone().for_version(11), msg);
+    let old = msg.clone().for_version(8);
+    assert_eq!(msg.for_version(10), old);
+    let bytes = postcard::to_stdvec(&old).unwrap();
+    assert_eq!(&bytes[bytes.len() - 2..], &[1, 1]);
+    assert_eq!(postcard::from_bytes::<FromHost>(&bytes).unwrap(), old);
+    assert_eq!(postcard::from_bytes::<GitCoverage>(&[0]).unwrap(), GitCoverage::Complete);
+    assert_eq!(postcard::from_bytes::<GitFileKind>(&[0]).unwrap(), GitFileKind::Text);
+    for version in [8, 10] {
+        assert!(matches!(reply(GitData::Notice(DiffNotice::Empty)).for_version(version), FromHost::Reply { result: Err(_), .. }));
+    }
+}
+
+#[test]
 fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspection() {
     use syntra_core::git::{AgentEdit, EditAction, GitQuery};
     let (tx, commands) = bounded(4);
@@ -92,7 +112,9 @@ fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspecti
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let profile = Request::ReadProfileImage { root: "/repo".into(), path: "a.png".into(), live: (syntra_core::event::ProviderKind::Codex, None), login: 1, at_ms: 1, offset: 0, expected: None };
     let branch = Request::Utility { cwd: "/repo".into(), operation: syntra_core::command::Utility::WorktreeBranch("one".into()) };
-    let queries = [GitQuery::ReviewTargets, GitQuery::ReviewBase, GitQuery::Copies].map(|query| Request::ReadGit { cwd: "/repo".into(), query });
+    let since = GitQuery::Since { worktree: "/repo".into(), head: "a".repeat(40), path: None };
+    let untracked = GitQuery::Untracked { worktree: "/repo".into(), path: "a".into() };
+    let queries = [GitQuery::ReviewTargets, GitQuery::ReviewBase, GitQuery::Copies, since, untracked, GitQuery::TurnStart].map(|query| Request::ReadGit { cwd: "/repo".into(), query });
     for (version, request) in [4, 10].into_iter().flat_map(|version| queries.iter().chain([&profile, &branch]).map(move |request| (version, request.clone()))) {
         negotiated.store(version, Ordering::Release);
         let id = host.request(request);

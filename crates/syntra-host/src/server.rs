@@ -18,7 +18,7 @@ const FLUSH_TIME: Duration = Duration::from_millis(50);
 const MAX_DEFERRED_REPLIES: usize = 132;
 
 pub fn serve(mut input: impl Read + Send + 'static, mut output: impl Write + Send + 'static) -> Result<(), FrameError> {
-    frame::handshake_server(&mut input, &mut output)?;
+    let version = frame::handshake_server(&mut input, &mut output)?;
     let (tx, rx) = bounded(32);
     let (errors, failed) = bounded(1);
     thread::Builder::new().name("host-reader".into()).spawn(move || {
@@ -39,7 +39,7 @@ pub fn serve(mut input: impl Read + Send + 'static, mut output: impl Write + Sen
         }
     })?;
     let mut buf = Vec::new();
-    dispatch(rx, move |msg, _| frame::write_frame(&mut output, &msg, &mut buf))?;
+    dispatch(rx, move |msg, _| frame::write_frame(&mut output, &msg.for_version(version), &mut buf))?;
     if let Ok(e) = failed.try_recv() {
         return Err(e);
     }

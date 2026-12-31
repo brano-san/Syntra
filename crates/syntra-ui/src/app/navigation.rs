@@ -363,8 +363,15 @@ impl App {
         for file in files {
             let path = std::path::Path::new(&file.path);
             let safe = path.components().all(|c| matches!(c, std::path::Component::Normal(_))) && !file.path.contains(['\n', '\r', '\0']) && !file.path.is_empty();
-            let patch = !file.binary && stats.baseline.is_some();
-            let action = if safe && (patch || !file.status.contains('D')) { Action::InspectChange(root.clone(), file.path.clone()) } else { Action::Disabled };
+            use syntra_core::git::GitFileKind;
+            let patch = file.kind.can_diff() && stats.baseline.is_some();
+            let action = if !safe || !file.kind.can_diff() && file.kind != GitFileKind::Binary || !patch && file.status.contains('D') {
+                Action::Disabled
+            } else if stats.untracked_copy(file) {
+                Action::InspectUntracked(root.clone(), file.path.clone())
+            } else {
+                Action::InspectChange(root.clone(), file.path.clone())
+            };
             let scope = match (file.status.as_bytes(), lang.0) {
                 (b"??", true) => "Новый файл",
                 (b"??", false) => "Untracked",
@@ -376,21 +383,17 @@ impl App {
                 ([_, _], false) => "Staged and unstaged",
                 _ => "",
             };
-            let count = if file.binary {
-                if lang.0 {
-                    "Двоичный".into()
-                } else {
-                    "Binary".into()
-                }
-            } else {
-                format!("+{}   −{}", file.additions, file.deletions)
-            };
+            let count = file_count(file, lang.0);
             let count = if scope.is_empty() { count } else { format!("{scope} · {count}") };
             if previous != Some(group(file)) {
                 previous = Some(group(file));
                 rows.push(Item::new(scope, Action::Disabled).decor(Decor::Heading));
             }
-            rows.push(Item::new(&file.path, action).help(format!("{}  {}\n{count}", file.status, file.path)).value(&count).decor(Decor::Change { additions: file.additions, deletions: file.deletions, binary: file.binary, status: file.status.clone() }));
+            let mut item = Item::new(&file.path, action).help(format!("{}  {}\n{count}", file.status, file.path)).value(&count);
+            if matches!(file.kind, GitFileKind::Text | GitFileKind::Binary) {
+                item = item.decor(Decor::Change { additions: file.additions, deletions: file.deletions, binary: file.kind == GitFileKind::Binary, status: file.status.clone() });
+            }
+            rows.push(item);
         }
         if stats.files.len() < stats.changed as usize {
             rows.push(Item::new(if lang.0 { "Показана часть файлов" } else { "File list truncated" }, Action::Disabled));
@@ -499,6 +502,21 @@ impl App {
     }
 }
 
+pub(super) fn file_count(file: &syntra_core::git::GitFile, ru: bool) -> String {
+    use syntra_core::git::GitFileKind::*;
+    match (file.kind, ru) {
+        (Text | Link, _) => format!("+{}   −{}", file.additions, file.deletions),
+        (Binary, true) => "Двоичный".into(),
+        (Binary, false) => "Binary".into(),
+        (Filtered, true) => "Фильтр Git не применён".into(),
+        (Filtered, false) => "Git filter not applied".into(),
+        (Unreadable, true) => "Файл недоступен".into(),
+        (Unreadable, false) => "File unavailable".into(),
+        (Uncounted, true) => "Строки не подсчитаны".into(),
+        (Uncounted, false) => "Lines not counted".into(),
+    }
+}
+
 pub(super) fn stats_detail(stats: &GitStats, ru: bool) -> String {
     let (counts, range, status) = git_summary(stats, ru);
     let label = if ru { "Папка" } else { "Folder" };
@@ -509,7 +527,7 @@ fn git_summary(stats: &GitStats, ru: bool) -> (String, String, String) {
     let base = stats.baseline.as_deref().map_or_else(|| if ru { "без коммитов".into() } else { "no commits".into() }, |base| format!("HEAD {}", base.get(..10).unwrap_or(base)));
     let branch = if stats.branch.is_empty() { "HEAD" } else { &stats.branch };
     let (a, d, f, s, u, n) = (stats.additions, stats.deletions, stats.changed, stats.staged, stats.unstaged, stats.untracked);
-    let partial = if !stats.partial {
+    let partial = if stats.coverage == syntra_core::git::GitCoverage::Complete {
         ""
     } else if ru {
         " · неполные данные"

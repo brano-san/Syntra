@@ -57,7 +57,38 @@ pub struct GitStats {
     pub worktree: String,
     pub baseline: Option<String>,
     pub files: Vec<GitFile>,
-    pub partial: bool,
+    pub coverage: GitCoverage,
+}
+
+impl GitStats {
+    pub fn untracked_copy(&self, file: &GitFile) -> bool {
+        file.status == "??" && self.files.iter().any(|other| other.status != "??" && other.path == file.path)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GitCoverage {
+    #[default]
+    Complete,
+    IncompleteList,
+    IncompleteCounts,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GitFileKind {
+    #[default]
+    Text,
+    Binary,
+    Filtered,
+    Unreadable,
+    Link,
+    Uncounted,
+}
+
+impl GitFileKind {
+    pub fn can_diff(self) -> bool {
+        matches!(self, Self::Text | Self::Uncounted)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -66,7 +97,26 @@ pub struct GitFile {
     pub status: String,
     pub additions: u64,
     pub deletions: u64,
-    pub binary: bool,
+    pub kind: GitFileKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnGit {
+    pub worktree: String,
+    pub head: String,
+    pub dirty: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffNotice {
+    Renamed,
+    Permissions,
+    Empty,
+    TypeChanged,
+    Encoding,
+    Controls,
+    Filtered,
+    NoText,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +193,9 @@ pub enum GitQuery {
     ReviewTargets,
     ReviewBase,
     Copies,
+    Untracked { worktree: String, path: String },
+    Since { worktree: String, head: String, path: Option<String> },
+    TurnStart,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,12 +227,14 @@ pub enum GitData {
     ReviewTargets(Box<ReviewTargets>),
     ReviewBase(ReviewBase),
     Copies { root: String, copies: Vec<WorkingCopy> },
+    Notice(DiffNotice),
 }
 
 impl GitData {
     pub fn weight(&self) -> usize {
         let size = |tree: &Worktree| tree.path.capacity() + tree.head.capacity() + tree.branch.as_ref().map_or(0, String::capacity) + size_of::<Worktree>();
         match self {
+            Self::Notice(_) => size_of::<DiffNotice>(),
             Self::Worktrees(trees) => trees.iter().map(size).sum(),
             Self::Copies { root, copies } => root.capacity() + copies.iter().map(|copy| size(&copy.tree) + size_of::<WorkingCopy>()).sum::<usize>(),
             Self::Verified(tree) => size(tree),
