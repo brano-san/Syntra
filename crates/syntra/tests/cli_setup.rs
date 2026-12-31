@@ -10,9 +10,12 @@ fn missing_claude_offers_local_installers_and_switches_to_ready_codex() {
     let shop = Workshop::new();
     let bin = shop.0.join(".local/bin");
     std::fs::remove_file(bin.join("claude.exe")).unwrap();
-    for tool in ["node.exe", "npm.cmd", "winget.exe"] {
+    for tool in ["node.exe", "npm.cmd"] {
         std::fs::write(bin.join(tool), []).unwrap();
     }
+    let apps = shop.0.join("Microsoft/WindowsApps");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::write(apps.join("winget.exe"), []).unwrap();
     {
         let data = shop.0.join("data");
         std::fs::create_dir_all(&data).unwrap();
