@@ -190,43 +190,53 @@ pub(crate) enum Origin {
     Unknown,
 }
 
-#[derive(Default)]
+const STRAY_PREEDIT: Duration = Duration::from_millis(150);
+const STRAY_COMMIT: Duration = Duration::from_secs(2);
+
 pub(crate) struct Composition {
-    enabled: bool,
+    ordered: bool,
+    enabled: Option<Instant>,
     active: bool,
-    unsettled: bool,
+    ended: bool,
+    cancelled: bool,
 }
 impl Composition {
-    pub(crate) fn enabled(&mut self) {
-        self.enabled = true;
+    pub(crate) fn new(ordered: bool) -> Self {
+        Self { ordered, enabled: None, active: false, ended: false, cancelled: false }
+    }
+    pub(crate) fn enabled(&mut self, now: Instant) {
+        self.enabled = Some(now);
+        self.cancelled &= !self.ordered;
     }
     pub(crate) fn disabled(&mut self) {
-        self.enabled = false;
-        self.unsettled |= std::mem::take(&mut self.active);
+        self.enabled = None;
+        self.cancelled |= std::mem::take(&mut self.active) | std::mem::take(&mut self.ended);
     }
-    pub(crate) fn key(&mut self) {
-        if self.enabled {
-            self.unsettled = false;
-        }
+    fn stray(&self, now: Instant, within: Duration) -> bool {
+        self.cancelled && self.enabled.is_some_and(|since| now.saturating_duration_since(since) < within)
     }
-    pub(crate) fn preedit(&mut self, empty: bool) -> bool {
+    pub(crate) fn preedit(&mut self, empty: bool, now: Instant) -> bool {
         if empty {
-            self.unsettled |= std::mem::take(&mut self.active);
+            self.ended |= std::mem::take(&mut self.active);
             return false;
         }
-        if !self.enabled || self.active {
+        if self.enabled.is_none() || self.active || self.stray(now, STRAY_PREEDIT) {
             return false;
         }
         self.active = true;
-        self.unsettled = false;
+        self.ended = false;
+        self.cancelled = false;
         true
     }
-    pub(crate) fn commit(&mut self) -> Origin {
-        let known = std::mem::take(&mut self.active) | std::mem::take(&mut self.unsettled);
-        match (known, self.enabled) {
-            (true, _) => Origin::Known,
-            (false, true) => Origin::New,
-            (false, false) => Origin::Unknown,
+    pub(crate) fn commit(&mut self, now: Instant) -> Origin {
+        let stray = self.stray(now, STRAY_COMMIT);
+        let cancelled = std::mem::take(&mut self.cancelled);
+        let known = std::mem::take(&mut self.active) | std::mem::take(&mut self.ended);
+        match self.enabled {
+            _ if known => Origin::Known,
+            None if cancelled => Origin::Known,
+            Some(_) if !stray => Origin::New,
+            _ => Origin::Unknown,
         }
     }
 }

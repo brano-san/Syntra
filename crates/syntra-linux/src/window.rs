@@ -288,7 +288,7 @@ impl State {
             placement,
             minimum: (opts.min_width, opts.min_height),
             ime: None,
-            composition: input::Composition::default(),
+            composition: input::Composition::new(!el.is_wayland()),
             recovering: false,
             appearance: [None; 3],
             meta: false,
@@ -782,9 +782,6 @@ impl Cx<'_> {
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 let pressed = event.state == ElementState::Pressed;
-                if pressed {
-                    self.state.composition.key();
-                }
                 let key = input::key(event.physical_key, input::layout_key(event.location, &event.logical_key, &event.key_without_modifiers));
                 {
                     self.emit(app, Event::Key { key, mods, pressed, repeat: event.repeat });
@@ -797,18 +794,18 @@ impl Cx<'_> {
             }
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
                 let cursor = cursor.map(|(i, _)| i).filter(|&i| text.is_char_boundary(i));
-                if self.state.composition.preedit(text.is_empty()) {
+                if self.state.composition.preedit(text.is_empty(), Instant::now()) {
                     self.emit(app, Event::CompositionStart);
                 }
                 self.emit(app, Event::Preedit(Preedit { text, cursor }));
             }
-            WindowEvent::Ime(Ime::Enabled) if self.state.ime.is_some() => self.state.composition.enabled(),
+            WindowEvent::Ime(Ime::Enabled) if self.state.ime.is_some() => self.state.composition.enabled(Instant::now()),
             WindowEvent::Ime(Ime::Disabled) => {
                 self.state.composition.disabled();
                 self.emit(app, Event::Preedit(Preedit::default()));
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                let origin = self.state.composition.commit();
+                let origin = self.state.composition.commit(Instant::now());
                 if origin == input::Origin::New {
                     self.emit(app, Event::CompositionStart);
                 }

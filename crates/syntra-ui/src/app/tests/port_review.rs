@@ -289,3 +289,15 @@ fn a_stale_assistive_selection_leaves_the_focus_alone() {
     a.event(Event::A11ySelect { id: field, start: 1, end: 9 }, &mut cx);
     assert_eq!((a.current(), a.field()), (Some(other), Some(Field::Composer(other))));
 }
+
+#[test]
+fn leaving_a_field_after_its_composition_ended_restarts_the_input_method_once() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    compose(&mut a, &mut cx, "ni");
+    a.event(Event::Preedit(Preedit::default()), &mut cx);
+    assert_eq!(cx.compositions_cancelled, 0);
+    key(&mut a, &mut cx, Key::Char('t'), Mods::CTRL);
+    write(&mut a, &mut cx, "ab");
+    assert_eq!(cx.compositions_cancelled, 1);
+}

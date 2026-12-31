@@ -487,6 +487,11 @@ impl App {
         }
     }
     fn settle_composition(&mut self, cx: &mut dyn WindowCx) {
+        if self.composing.is_none() && !self.composition_left && self.composition_home.as_ref().is_some_and(|home| *home != self.typing_recipient()) {
+            self.composition_left = true;
+            cx.cancel_composition();
+            return;
+        }
         if self.composing.as_ref().is_none_or(|to| *to == self.typing_recipient()) {
             return;
         }
@@ -494,6 +499,7 @@ impl App {
     }
     fn cancel_composition(&mut self, cx: &mut dyn WindowCx) -> bool {
         let Some(origin) = self.composing.take() else { return false };
+        self.composition_left = true;
         cx.cancel_composition();
         let preedit = origin.and_then(|to| self.destination(&to)).map(|editor| std::mem::take(&mut editor.preedit));
         preedit.is_some_and(|preedit| !preedit.text.is_empty())
@@ -504,6 +510,7 @@ impl App {
             Event::CompositionStart => {
                 self.composing = Some(self.typing_recipient());
                 self.composition_home.clone_from(&self.composing);
+                self.composition_left = false;
                 None
             }
             Event::Preedit(_) if moved => None,
@@ -515,6 +522,7 @@ impl App {
             }
             Event::Commit(text) => {
                 self.composing = None;
+                self.composition_home = None;
                 Some(Event::Text(text))
             }
             e => Some(e),
@@ -2336,6 +2344,7 @@ impl App {
                 self.composing = (!p.text.is_empty()).then(|| self.typing_recipient());
                 if self.composing.is_some() {
                     self.composition_home.clone_from(&self.composing);
+                    self.composition_left = false;
                 }
                 let typing = self.typing();
                 if let Some((Typing::Answer(id), _)) = typing {
