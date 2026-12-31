@@ -1,7 +1,7 @@
 use super::*;
 use syntra_core::command::Utility;
 use std::collections::BTreeMap;
-use syntra_core::git::{WorkingCopy, Worktree, BRANCH_EXISTS, COPY_BRANCH_ONLY, COPY_FAILED, COPY_UNFINISHED};
+use syntra_core::git::{WorkingCopy, Worktree, BRANCH_EXISTS, COPY_BRANCH_ONLY, COPY_CONFLICT, COPY_FAILED, COPY_UNFINISHED};
 use syntra_host::proto::{HostError, HostErrorKind, ToHost};
 
 struct Repo {
@@ -125,7 +125,7 @@ fn slow_checkout(repo: &Repo) {
     git(&repo.root, &["config", "filter.slow.clean", "cat"]);
 }
 
-fn cancel_when_ready(repo: &Repo, operation: Utility, before: impl FnOnce()) -> HostError {
+fn request_when_ready(repo: &Repo, operation: Utility, before: impl FnOnce()) -> syntra_host::proto::RequestId {
     let ready = repo.sandbox.0.join("ready");
     let id = repo.host.request(Request::Utility { cwd: repo.root.to_str().unwrap().into(), operation });
     let deadline = std::time::Instant::now() + WAIT;
@@ -134,8 +134,147 @@ fn cancel_when_ready(repo: &Repo, operation: Utility, before: impl FnOnce()) -> 
         std::thread::sleep(Duration::from_millis(20));
     }
     before();
+    id
+}
+
+fn cancel_when_ready(repo: &Repo, operation: Utility, before: impl FnOnce()) -> HostError {
+    let id = request_when_ready(repo, operation, before);
     assert!(repo.host.send(ToHost::Cancel { id }));
     reply(&repo.rx, id).unwrap_err()
+}
+
+fn paused_checkout(repo: &Repo, attributes: &str, command: &str) {
+    fs::write(repo.root.join(".gitattributes"), format!("{attributes}\n")).unwrap();
+    git(&repo.root, &["add", "."]);
+    git(&repo.root, &["commit", "--quiet", "-m", "filter"]);
+    git(&repo.root, &["config", "filter.pause.smudge", &format!("touch ../ready; for i in $(seq 100); do if [ -f ../resume ]; then break; fi; sleep 0.1; done; {command}")]);
+    git(&repo.root, &["config", "filter.pause.clean", "cat"]);
+}
+
+#[test]
+fn a_file_created_before_git_writes_it_is_never_overwritten() {
+    for workers in ["1", "4"] {
+        let repo = Repo::new("early-file");
+        git(&repo.root, &["config", "checkout.workers", workers]);
+        git(&repo.root, &["config", "checkout.thresholdForParallelism", "0"]);
+        fs::create_dir(repo.root.join("build")).unwrap();
+        fs::write(repo.root.join("build/tracked"), "committed\n").unwrap();
+        git(&repo.root, &["add", "--force", "build/tracked"]);
+        paused_checkout(&repo, "file-0.txt filter=pause", "cat");
+        let copy = repo.sandbox.0.join("main-topic");
+        let id = request_when_ready(&repo, Utility::WorktreeBranch("topic".into()), || {
+            fs::write(copy.join("file-7.txt"), "mine").unwrap();
+            fs::create_dir_all(copy.join("build")).unwrap();
+            let _ = fs::write(copy.join("build/tracked"), "mine");
+            fs::write(repo.sandbox.0.join("resume"), "").unwrap();
+        });
+        assert_eq!(reply(&repo.rx, id).unwrap_err().to_string(), COPY_CONFLICT, "workers: {workers}");
+        assert_eq!(fs::read_to_string(copy.join("file-7.txt")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(copy.join("build/tracked")).unwrap(), "mine");
+        assert_eq!(fs::read(copy.join("file-6.txt")).unwrap(), fs::read(repo.root.join("file-6.txt")).unwrap());
+        assert_eq!(repo.branches(), "main topic");
+        let left = repo.copy("main-topic");
+        assert!(left.incomplete && !left.locked);
+        assert!(syntra_host::unfinished_copy(copy.join("build").to_str().unwrap()));
+        assert!(!syntra_host::unfinished_copy(repo.root.to_str().unwrap()));
+        assert_eq!(repo.query(GitQuery::VerifyWorktree(left.tree)).unwrap_err().message, "Git worktree incomplete");
+        shutdown(&repo.host, &repo.rx);
+    }
+}
+
+#[test]
+fn a_failing_required_filter_keeps_the_folder_and_files_added_to_it() {
+    for (operation, branches) in [(Utility::WorktreeBranch("one".into()), "main one"), (Utility::Worktree("one".into()), "main")] {
+        let repo = Repo::new("failed-filter");
+        paused_checkout(&repo, "file-3.txt filter=pause", "false");
+        git(&repo.root, &["config", "filter.pause.required", "true"]);
+        let copy = repo.sandbox.0.join("main-one");
+        let mut open = None;
+        let id = request_when_ready(&repo, operation.clone(), || {
+            write_own_files(&copy);
+            open = Some(fs::File::open(copy.join("notes.txt")).unwrap());
+            fs::write(repo.sandbox.0.join("resume"), "").unwrap();
+        });
+        assert_eq!(reply(&repo.rx, id).unwrap_err().to_string(), COPY_UNFINISHED);
+        assert_eq!(repo.branches(), branches);
+        assert!(repo.copy("main-one").incomplete);
+        nothing_is_removed_later(repo, "main-one", operation);
+        drop(open);
+    }
+}
+
+#[test]
+fn a_cancel_at_any_moment_reports_what_is_really_on_disk() {
+    let repo = Repo::new("late-cancel");
+    let started = std::time::Instant::now();
+    repo.run(Utility::WorktreeBranch("whole".into())).unwrap();
+    let whole = started.elapsed();
+    let late = (0..24).map(|i| whole.saturating_sub(Duration::from_millis(36)) + Duration::from_millis(i * 3));
+    for (i, delay) in (0..12).map(|i| whole * i / 12).chain(late).enumerate() {
+        let name = format!("t{i}");
+        let copy = repo.sandbox.0.join(format!("main-{name}"));
+        let id = repo.host.request(Request::Utility { cwd: repo.root.to_str().unwrap().into(), operation: Utility::WorktreeBranch(name.clone()) });
+        std::thread::sleep(delay);
+        repo.host.send(ToHost::Cancel { id });
+        let result = reply(&repo.rx, id);
+        let branch = repo.branches().split(' ').any(|branch| branch == name);
+        let listed = copy.exists().then(|| repo.copy(&format!("main-{name}")).incomplete);
+        let expected = match &result {
+            Ok(_) => (Some(false), true),
+            Err(error) if error.kind == HostErrorKind::Cancelled => (None, false),
+            Err(error) if error.to_string() == COPY_BRANCH_ONLY => (None, true),
+            Err(error) if error.to_string() == COPY_UNFINISHED => (Some(true), true),
+            Err(error) if error.to_string() == COPY_FAILED => (Some(false), true),
+            Err(error) => panic!("{error:?}"),
+        };
+        assert_eq!((listed, branch), expected, "{i}: {result:?}");
+    }
+    shutdown(&repo.host, &repo.rx);
+}
+
+#[test]
+fn a_new_copy_matches_git_worktree_add_and_runs_its_hook() {
+    let repo = Repo::new("same-as-git");
+    fs::write(repo.root.join(".gitattributes"), "*.crlf text eol=crlf\n*.up filter=up\n").unwrap();
+    git(&repo.root, &["config", "filter.up.smudge", "tr a-z A-Z"]);
+    git(&repo.root, &["config", "filter.up.clean", "tr A-Z a-z"]);
+    for folder in ["deep", "outside"] {
+        fs::create_dir(repo.root.join(folder)).unwrap();
+        fs::write(repo.root.join(folder).join("text.up"), "text\n").unwrap();
+    }
+    fs::write(repo.root.join("line.crlf"), "line\n").unwrap();
+    let library = repo.sandbox.0.join("library");
+    fs::create_dir(&library).unwrap();
+    git(&library, &["init", "--quiet"]);
+    git(&library, &["commit", "--quiet", "--allow-empty", "-m", "library"]);
+    git(&repo.root, &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "../library", "lib"]);
+    git(&repo.root, &["add", "."]);
+    git(&repo.root, &["commit", "--quiet", "-m", "variety"]);
+    install_hook(&repo, "echo \"$*\" > \"$PWD.hook\"; git rev-parse --show-toplevel > /dev/null");
+    for sparse in [false, true] {
+        if sparse {
+            git(&repo.root, &["sparse-checkout", "set", "--cone", "deep"]);
+        }
+        let (ours, theirs) = (format!("ours-{sparse}"), format!("theirs-{sparse}"));
+        repo.run(Utility::Worktree(ours.clone())).unwrap();
+        let output = Command::new("git").current_dir(&repo.root).args(["worktree", "add", "--quiet", "--detach", &format!("../main-{theirs}")]).output().unwrap();
+        assert!(output.status.success());
+        let files = |name: &str| {
+            let root = repo.sandbox.0.join(format!("main-{name}"));
+            contents(&root).into_iter().filter(|(path, _)| !path.ends_with(".git") || path.is_dir()).map(|(path, bytes)| (path.strip_prefix(&root).unwrap().to_owned(), bytes)).collect::<Vec<_>>()
+        };
+        assert_eq!(files(&ours), files(&theirs), "sparse: {sparse}");
+        assert_eq!(repo.sandbox.0.join(format!("main-{ours}/outside")).exists(), !sparse);
+        let hook = |name: &str| fs::read_to_string(repo.sandbox.0.join(format!("main-{name}.hook"))).unwrap();
+        assert_eq!(hook(&ours), hook(&theirs));
+        assert!(hook(&ours).starts_with(&"0".repeat(40)));
+        let copy = repo.sandbox.0.join(format!("main-{ours}"));
+        let status = Command::new("git").current_dir(&copy).args(["status", "--porcelain"]).output().unwrap();
+        assert!(status.status.success() && status.stdout.is_empty(), "{status:?}");
+        let admin = repo.root.join(".git/worktrees").join(format!("main-{ours}"));
+        assert!(!admin.join("index.lock").exists() && !admin.join("syntra-empty").exists());
+    }
+    shutdown(&repo.host, &repo.rx);
 }
 
 fn write_own_files(copy: &Path) {
@@ -208,24 +347,6 @@ fn cancelling_before_the_folder_exists_keeps_the_new_branch_and_says_so() {
     assert_eq!(error.to_string(), COPY_BRANCH_ONLY);
     assert!(!repo.sandbox.0.join("main-topic").exists());
     assert_eq!((repo.trees().len(), repo.branches().as_str()), (1, "main topic"));
-    shutdown(&repo.host, &repo.rx);
-}
-
-#[test]
-fn a_failed_checkout_reports_what_git_left() {
-    let repo = Repo::new("failed-checkout");
-    fs::write(repo.root.join(".gitattributes"), "file-7.txt filter=broken\n").unwrap();
-    git(&repo.root, &["add", "."]);
-    git(&repo.root, &["commit", "--quiet", "-m", "filter"]);
-    git(&repo.root, &["config", "filter.broken.smudge", "false"]);
-    git(&repo.root, &["config", "filter.broken.required", "true"]);
-    let error = repo.run(Utility::WorktreeBranch("topic".into())).unwrap_err();
-    assert_eq!(error.to_string(), COPY_BRANCH_ONLY);
-    assert!(!repo.sandbox.0.join("main-topic").exists());
-    assert_eq!(repo.branches(), "main topic");
-    let error = repo.run(Utility::Worktree("one".into())).unwrap_err();
-    assert_eq!(error.message, "Git worktree creation failed");
-    assert_eq!(repo.trees().len(), 1);
     shutdown(&repo.host, &repo.rx);
 }
 

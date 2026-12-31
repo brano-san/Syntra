@@ -104,7 +104,7 @@ impl Browser {
                     rows.push(Item::new(l.t(L::ExistingTree), action(Step::Connect)));
                 }
                 if !copy.main {
-                    app.own_removal_rows(&self.source.target, self.main.as_deref().unwrap_or(&self.source.path), &tree.path, copy.incomplete, &mut rows);
+                    app.own_removal_rows(&self.source.target, self.main.as_deref().unwrap_or(&self.source.path), &tree.path, (copy.incomplete, copy.locked), &mut rows);
                 }
             }
         }

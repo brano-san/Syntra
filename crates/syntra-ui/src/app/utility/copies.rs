@@ -69,10 +69,9 @@ impl App {
     }
 
     pub(super) fn track_copy(&mut self, request: u64, mut d: Arc<Dialog>) {
-        let top = self.copy_top(&d).map(str::to_owned);
         let edit = Arc::make_mut(&mut d);
         edit.running = Some((request, false));
-        edit.source.found = top.map(Ok);
+
         edit.input = false;
         self.utilities.pending.insert(request, d.clone());
         self.show(Panel::Utility(d), Rect::default());
@@ -94,9 +93,7 @@ impl App {
         let mut known = false;
         for d in self.utilities.pending.values_mut().chain(open).filter(|d| d.source.request == request) {
             known = true;
-            if d.running.is_some() {
-                continue;
-            }
+
             Arc::make_mut(d).source.found = Some(match data {
                 Some(GitData::Copies { root, .. }) => Ok(root.clone()),
                 _ => Err(reason.unwrap_or_default().to_owned()),
@@ -136,12 +133,8 @@ impl App {
         self.show(Panel::Utility(d), Rect::default());
     }
 
-    fn copy_top<'a>(&'a self, d: &'a Dialog) -> Option<&'a str> {
-        d.source.found.as_ref().and_then(|found| found.as_deref().ok()).or_else(|| self.navigation.stats.get(&d.root).map(|stats| stats.worktree.as_str()))
-    }
-
     pub(super) fn new_copy_path(&self, d: &Dialog, name: &str) -> Option<String> {
-        let top = self.copy_top(d)?.trim_end_matches(['/', '\\']);
+        let top = d.source.found.as_ref()?.as_deref().ok()?.trim_end_matches(['/', '\\']);
         let at = top.rfind(['/', '\\'])? + 1;
         Some(format!("{}{}", &top[..at], copy_folder(&top[at..], name)))
     }
@@ -172,7 +165,7 @@ impl App {
         Some(format!("wsl.exe -d {} -u {} --exec {command}", powershell(&wsl.distro)?, powershell(&wsl.user)?))
     }
 
-    pub(in crate::app) fn own_removal_rows(&self, target: &Target, root: &str, path: &str, unfinished: bool, rows: &mut Vec<Item>) {
+    pub(in crate::app) fn own_removal_rows(&self, target: &Target, root: &str, path: &str, (unfinished, locked): (bool, bool), rows: &mut Vec<Item>) {
         let l = self.lang();
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
         rows.push(Item::new(say("Open folder", "Открыть папку"), Action::OpenCopy(TargetPath { target: target.clone(), path: path.into() })));
@@ -184,19 +177,22 @@ impl App {
                 None => Item::new(shown, Action::Disabled).decor(Decor::Diagnostic),
             });
         };
-        if unfinished {
+        if locked {
             command("unlock", Some(path));
         }
         command("remove", Some(path));
         if unfinished {
             command("prune", None);
         }
+        if locked {
+            lines(rows, say("The copy is locked. Git removes it only after unlock.", "Копия заблокирована. Git удалит её только после unlock."));
+        }
         lines(
             rows,
             if unfinished {
                 say(
-                    "Syntra does not delete working copies. First check the folder for files you need. Run unlock, then remove. Git refuses to remove a copy with missing files. In that case delete the folder yourself and run prune. The branch stays, commits outside any branch are lost.",
-                    "Syntra не удаляет рабочие копии. Сначала проверьте, нет ли в папке нужных файлов. Выполните unlock, затем remove. Git откажет, если в копии не хватает файлов. Тогда удалите папку сами и выполните prune. Ветка останется, коммиты вне веток потеряются.",
+                    "Syntra does not delete working copies. First check the folder for files you need. Git refuses to remove a copy with missing files. In that case delete the folder yourself and run prune. The branch stays, commits outside any branch are lost.",
+                    "Syntra не удаляет рабочие копии. Сначала проверьте, нет ли в папке нужных файлов. Git откажет, если в копии не хватает файлов. Тогда удалите папку сами и выполните prune. Ветка останется, коммиты вне веток потеряются.",
                 )
             } else {
                 say(
@@ -222,7 +218,7 @@ impl App {
             } else {
                 rows.push(Item::new(l.t(L::ExistingTree), Action::Worktree(p.field, worktrees::Step::Browse(d.project, d.root.clone()))));
             }
-            self.own_removal_rows(&d.root.target, &d.root.path, path, unfinished, rows);
+            self.own_removal_rows(&d.root.target, &d.root.path, path, (unfinished, false), rows);
             rows.push(Item::new(l.t(L::Close), Action::Dismiss));
             return;
         }

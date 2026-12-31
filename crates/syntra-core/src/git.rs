@@ -81,10 +81,13 @@ pub struct WorkingCopy {
     pub tree: Worktree,
     pub incomplete: bool,
     pub main: bool,
+    pub locked: bool,
 }
 
 pub const COPY_CANCELLED: &str = phrase!("Creation cancelled. No folder or branch was created.", "Создание отменено. Папка и ветка не созданы.");
-pub const COPY_UNFINISHED: &str = phrase!("Git stopped before writing all files. An unfinished copy remains on disk.", "Git остановлен до окончания записи файлов. На диске осталась незавершённая копия.");
+pub const COPY_UNFINISHED: &str = phrase!("Git did not write all files. An unfinished copy remains on disk.", "Git записал не все файлы. На диске осталась незавершённая копия.");
+pub const COPY_CONFLICT: &str =
+    phrase!("A file already existed where Git was going to write its own. The existing file was kept. An unfinished copy remains on disk.", "На месте файла, который записывал Git, уже был другой. Он сохранён без изменений. На диске осталась незавершённая копия.");
 pub const COPY_TIMED_OUT: &str = phrase!("Git did not finish in 30 minutes and was stopped. An unfinished copy remains on disk.", "Git не закончил за 30 минут и остановлен. На диске осталась незавершённая копия.");
 pub const COPY_FAILED: &str = phrase!("Git wrote all files but did not finish the last step, possibly a hook. The copy remains on disk.", "Git записал все файлы, но не завершил последний шаг, возможно хук. Копия осталась на диске.");
 pub const COPY_BRANCH_ONLY: &str = phrase!("Git did not create the folder, but the repository now has the branch.", "Git не создал папку, но ветка уже есть в репозитории.");
@@ -99,7 +102,7 @@ pub fn leaves_folder(message: &str) -> bool {
 }
 
 pub fn leaves_unfinished(message: &str) -> bool {
-    [COPY_UNFINISHED, COPY_TIMED_OUT].contains(&message)
+    [COPY_UNFINISHED, COPY_CONFLICT, COPY_TIMED_OUT].contains(&message)
 }
 
 pub fn valid_branch(name: &str) -> bool {

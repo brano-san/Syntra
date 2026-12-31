@@ -14,11 +14,12 @@ fn entry(fields: &[&str], main: bool) -> Option<WorkingCopy> {
     let branch = fields.iter().find_map(|s| s.strip_prefix("branch refs/heads/")).map(str::to_owned);
     let path = if cfg!(windows) { path.replace('/', "\\") } else { path.to_owned() };
     let incomplete = !main && (fields.contains(&"locked initializing") || unwritten(Path::new(&path)));
-    Some(WorkingCopy { tree: Worktree { path, head: head.to_owned(), branch }, incomplete, main })
+    let locked = fields.iter().any(|s| *s == "locked" || s.starts_with("locked "));
+    Some(WorkingCopy { tree: Worktree { path, head: head.to_owned(), branch }, incomplete, main, locked })
 }
 
-fn unwritten(path: &Path) -> bool {
-    linked_git_dir(path).is_some_and(|dir| dir.is_dir() && !dir.join("index").exists())
+pub(super) fn unwritten(path: &Path) -> bool {
+    linked_git_dir(path).is_some_and(|dir| dir.join("commondir").is_file() && !dir.join("index").exists())
 }
 
 pub(super) fn list(git: &Git<'_>) -> Result<Vec<Worktree>, HostError> {

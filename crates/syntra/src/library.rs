@@ -113,6 +113,10 @@ impl Writer {
             }
             return Ok((None, After::Updates(vec![added])));
         }
+        if root.target.is_local() && syntra_host::unfinished_copy(&root.path) {
+            let reason = phrase!("Git has not finished this working copy, so files are missing.", "Git не закончил эту рабочую копию, часть файлов отсутствует.");
+            return Err(Error::Service(reason.into()));
+        }
         let workspace = Workspace { id: WorkspaceId::fresh(), root };
         let added = workspace.id;
         let (ticket, project) = match project {

@@ -70,6 +70,7 @@ impl fmt::Display for HostError {
             "Git worktree unavailable" => phrase!("Cannot locate a Git worktree. Check that the selected folder belongs to a repository.", "Не найдена рабочая копия Git. Проверьте, что выбранная папка входит в репозиторий."),
             "Git worktree creation failed" => phrase!("Git could not create the worktree. Check HEAD and write access to the parent folder.", "Git не создал рабочую копию. Проверьте наличие коммита HEAD и права на запись в родительской папке."),
             "Git worktree unfinished" => git::COPY_UNFINISHED,
+            "Git worktree has existing files" => git::COPY_CONFLICT,
             "Git branch without worktree" => git::COPY_BRANCH_ONLY,
             "Git worktree created with errors" => git::COPY_FAILED,
             "Git worktree timed out" => git::COPY_TIMED_OUT,

@@ -92,6 +92,10 @@ fn worktree(root: &str) -> Option<PathBuf> {
     canonical.ancestors().find(|dir| dir.join(".git").exists()).map(Path::to_owned)
 }
 
+pub fn unfinished_copy(folder: &str) -> bool {
+    worktree(folder).is_some_and(|root| worktrees::unwritten(&root))
+}
+
 fn linked_git_dir(root: &Path) -> Option<PathBuf> {
     let marker = root.join(".git");
     let meta = marker.symlink_metadata().ok()?;

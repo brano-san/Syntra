@@ -1742,6 +1742,31 @@ fn hidden_text_batches_flush_on_visibility_or_control_events() {
 }
 
 #[test]
+fn an_unfinished_copy_is_not_added_as_an_ordinary_folder() {
+    let folder = std::env::temp_dir().join(NativeId::unique().as_str());
+    let (copy, admin) = (folder.join("copy"), folder.join("admin"));
+    std::fs::create_dir_all(copy.join("deep")).unwrap();
+    std::fs::create_dir(&admin).unwrap();
+    std::fs::write(copy.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+    let db = Arc::new(syntra_store::Store::open(&folder.join("history.db")).unwrap());
+    let (send, receive) = bounded(4);
+    let mut library = crate::library::Library::new(db, &[], send).unwrap();
+    let mut add = |path: &std::path::Path| {
+        library.send(1, Write::Save(Effect::AddWorkspace { project: None, target: Target::Local, path: path.to_str().unwrap().into() })).unwrap();
+        receive.recv_timeout(GRACE).unwrap().result
+    };
+    for path in [&copy, &copy.join("deep")] {
+        assert!(add(path).unwrap_err().to_string().contains("Git has not finished this working copy"));
+    }
+    assert!(add(&folder).is_ok());
+    std::fs::write(admin.join("index"), "").unwrap();
+    assert!(add(&copy).is_ok());
+    drop(library);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
 fn cancelling_a_copy_always_reports_one_result() {
     use syntra_core::command::Utility;
     let (mut e, log) = engine();

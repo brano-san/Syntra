@@ -1,6 +1,6 @@
 use super::*;
 use super::super::worktrees::Step;
-use syntra_core::git::{GitData, GitQuery, WorkingCopy, Worktree, COPY_FAILED, COPY_UNFINISHED};
+use syntra_core::git::{GitData, GitQuery, WorkingCopy, Worktree, COPY_CONFLICT, COPY_FAILED, COPY_UNFINISHED};
 
 fn click_tree(a: &mut App, step: Step) {
     let p = a.popup.as_ref().unwrap();
@@ -10,7 +10,7 @@ fn click_tree(a: &mut App, step: Step) {
 }
 
 fn copy(tree: &Worktree) -> WorkingCopy {
-    WorkingCopy { tree: tree.clone(), incomplete: false, main: false }
+    WorkingCopy { tree: tree.clone(), incomplete: false, main: false, locked: false }
 }
 
 fn load(a: &mut App, source: &TargetPath, project: ProjectId, selected: &Worktree) {
@@ -273,15 +273,21 @@ fn copies_offer_the_folder_and_the_users_own_git_command_but_never_removal() {
     let (_, project, source, tree) = local(&a);
     let main = WorkingCopy { main: true, ..copy(&Worktree { path: source.path.to_string(), ..tree.clone() }) };
     let quoted = |args: &str, path: &str| format!("git -C '{}' worktree {args} '{path}'", source.path);
-    for incomplete in [false, true] {
-        browse(&mut a, &source, project, vec![main.clone(), WorkingCopy { incomplete, ..copy(&tree) }]);
+    for (incomplete, locked) in [(false, false), (true, false), (true, true)] {
+        browse(&mut a, &source, project, vec![main.clone(), WorkingCopy { incomplete, locked, ..copy(&tree) }]);
         assert_eq!(steps(&a).iter().filter(|s| matches!(s, Step::Pick(_))).collect::<Vec<_>>(), [&Step::Pick(1)]);
         if incomplete {
             assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.name == tree.path && i.value.as_deref() == Some("Не завершена")));
         }
         click_tree(&mut a, Step::Pick(1));
         assert_eq!(steps(&a).contains(&Step::Connect), !incomplete);
-        let expected = if incomplete { vec![quoted("unlock", &tree.path), quoted("remove", &tree.path), format!("git -C '{}' worktree prune", source.path)] } else { vec![quoted("remove", &tree.path)] };
+        let mut expected = vec![quoted("remove", &tree.path)];
+        if locked {
+            expected.insert(0, quoted("unlock", &tree.path));
+        }
+        if incomplete {
+            expected.push(format!("git -C '{}' worktree prune", source.path));
+        }
         assert_eq!(commands(&a), expected);
         assert!(!commands(&a).iter().any(|command| command.contains("force") || command.contains(" -f")));
         opened(&mut a, &tree.path);
@@ -325,8 +331,6 @@ fn a_new_copy_is_offered_in_the_project_menu_only_with_the_setting() {
 fn creation_waits_for_the_real_folder_and_shows_why_it_is_unknown() {
     for named in [true, false] {
         let mut a = scene(1);
-        a.settings.git_stats = false;
-        a.navigation.stats.clear();
         let id = if named { unstarted(&mut a).0 } else { a.current().unwrap() };
         let open = |a: &mut App| {
             if named {
@@ -340,6 +344,8 @@ fn creation_waits_for_the_real_folder_and_shows_why_it_is_unknown() {
             let [Effect::ReadGit { request, query: GitQuery::Copies, .. }] = effects.as_slice() else { panic!("{effects:?}") };
             *request
         };
+        let root = a.chats[&id].meta.root.clone();
+        a.navigation.stats.insert(root, Arc::new(syntra_core::git::GitStats { worktree: "/stale/cache".into(), ..Default::default() }));
         if !named {
             let c = a.chats.get_mut(&id).unwrap();
             c.meta.provider = ProviderKind::Codex;
@@ -374,7 +380,7 @@ fn creation_waits_for_the_real_folder_and_shows_why_it_is_unknown() {
 #[test]
 fn a_stopped_creation_names_the_copy_that_stays_on_disk() {
     let expected = local(&scene(1)).3.path;
-    for (detail, unfinished) in [(COPY_UNFINISHED, true), (COPY_FAILED, false)] {
+    for (detail, unfinished) in [(COPY_UNFINISHED, true), (COPY_CONFLICT, true), (COPY_FAILED, false)] {
         let mut a = scene(1);
         let (id, owner) = unstarted(&mut a);
         let request = create(&mut a, id, "topic");
@@ -387,7 +393,7 @@ fn a_stopped_creation_names_the_copy_that_stays_on_disk() {
             assert!(shown.contains(part), "{part}: {shown}");
         }
         assert_eq!(steps(&a).iter().any(|step| matches!(step, Step::Browse(..))), !unfinished);
-        assert_eq!(commands(&a).len(), if unfinished { 4 } else { 2 });
+        assert_eq!(commands(&a).len(), if unfinished { 3 } else { 2 });
         assert!(commands(&a).iter().any(|command| command.contains(" worktree remove ") && command.ends_with(&format!("'{expected}'"))));
         opened(&mut a, &expected);
         assert!(a.folders.is_empty() && !a.creating_copy());
