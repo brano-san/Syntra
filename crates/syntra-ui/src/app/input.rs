@@ -390,13 +390,10 @@ impl App {
             }
             _ => e.insert(text, typing),
         }
+        let covered = matches!(*to, Recipient::Dialog(_, editor) if self.preferences.search_covered(editor));
         match *to {
             Recipient::Composer(id) => self.edited(Field::Composer(id), text.len()),
-            Recipient::Dialog(field, editor) => {
-                if !self.preferences.search_covered(editor) {
-                    self.edited(Field::Dialog(field), text.len())
-                }
-            }
+            Recipient::Dialog(field, _) if !covered => self.edited(Field::Dialog(field), text.len()),
             _ => {}
         }
     }
