@@ -87,7 +87,7 @@ The database lives at `%LOCALAPPDATA%\Syntra\syntra.db` on Windows or `~/.local/
 
 ## Contributing
 
-Report bugs in [GitHub Issues](https://github.com/brano-san/syntra/issues) with reproduction steps, OS and provider versions. Remove private data first. Read the [project guide](docs/PROJECT.md) and [contributor instructions](AGENTS.md). See the [status](docs/STATUS.md), [known issues](docs/KNOWN_ISSUES.md), [benchmarks](docs/PERFORMANCE.md), [release notes](docs/releases/0.7.1.md), [updates](docs/architecture/updates.md) and [installation guide](docs/architecture/installers.md).
+Report bugs in [GitHub Issues](https://github.com/brano-san/syntra/issues) with reproduction steps, OS and provider versions. Remove private data first. Read the [project guide](docs/PROJECT.md) and [contributor instructions](AGENTS.md). See the [status](docs/STATUS.md), [known issues](docs/KNOWN_ISSUES.md), [benchmarks](docs/PERFORMANCE.md), [release notes](docs/releases/0.7.0.md), [updates](docs/architecture/updates.md) and [installation guide](docs/architecture/installers.md).
 
 ## License
 
