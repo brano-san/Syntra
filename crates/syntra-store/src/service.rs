@@ -419,6 +419,7 @@ impl Store {
             validate(db, &notes, &mut HashMap::new())?;
             for (session, revision, view) in views {
                 catalog::view(db, session, revision, view)?;
+                db.execute("UPDATE sessions SET interrupted=1 WHERE id=? AND interrupted=2", [session.0])?;
             }
             blocks::apply(db, notes.iter())
         })
