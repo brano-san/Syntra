@@ -9,7 +9,7 @@ fn view(items: &[&Arc<QueueItem>], busy: bool) -> QueueView {
 fn a_removed_message_stays_available_until_it_is_back_in_the_queue() {
     let item = Arc::new(QueueItem { answers: None, message: "one".into(), draft: Draft { text: "Keep me".into(), ..Default::default() } });
     let mut panel = PanelState::default();
-    let mut sweep = |panel: &mut PanelState| {
+    let sweep = |panel: &mut PanelState| {
         panel.save_due(SessionId(1), &ProviderSettings::default(), Instant::now(), false, &mut Vec::new());
         panel.removed.is_some()
     };
