@@ -10,6 +10,7 @@ const RETRY_COUNT: u8 = 12;
 const BUSY_FLOOR: Duration = Duration::from_secs(30);
 const BUSY_CEILING: Duration = Duration::from_secs(10 * 60);
 const CHANGED_CHECKS: u8 = 3;
+const TURN_WAIT: Duration = Duration::from_secs(120);
 const QUIET_OPEN: Duration = Duration::from_secs(30 * 60);
 const QUIET_UNCLEAR: Duration = Duration::from_secs(2 * 60);
 
@@ -54,6 +55,15 @@ struct Attempt {
     sent: bool,
     turn: Option<NativeId>,
     confirmed: bool,
+    accepted: Option<Instant>,
+}
+
+pub(super) fn replaces_wait(command: &AgentCommand) -> bool {
+    match command {
+        AgentCommand::Interrupt { .. } | AgentCommand::Compact => true,
+        AgentCommand::Codex { op, args, .. } => matches!(op, syntra_core::command::CodexOperation::Review) || !args.is_empty(),
+        _ => false,
+    }
 }
 
 fn safe(s: &Session) -> bool {
@@ -178,7 +188,6 @@ impl Engine {
             | Effect::Queue { session, action: QueueAction::Continue, .. }
             | Effect::EditSession { session, edit: SessionEdit::Archived(true) | SessionEdit::Settings(_) } => *session,
             Effect::Submit(sub) | Effect::ConfirmedSlash { submission: sub, .. } => sub.session,
-            Effect::Agent(cmd) if matches!(cmd.command, AgentCommand::Interrupt { .. } | AgentCommand::Compact | AgentCommand::Codex { .. }) && self.sessions.get(&cmd.session).and_then(Session::connection) == Some(cmd.connection) => cmd.session,
             Effect::DeleteProject { project } | Effect::SaveProject(syntra_core::records::Project { id: project, archived: true, .. }) => {
                 let ids: Vec<_> = self
                     .quota
@@ -196,9 +205,21 @@ impl Engine {
             }
             _ => return,
         };
-        if !self.continuation.attempts.get(&id).is_some_and(|a| a.sent) || self.wait(id).is_some_and(|w| w.phase == Phase::Review) || matches!(effect, Effect::DeleteSession { .. } | Effect::ClearSession { .. }) {
+        if matches!(effect, Effect::DeleteSession { .. } | Effect::ClearSession { .. }) {
+            self.forget_wait(id);
+        } else {
+            self.replace_wait(id);
+        }
+    }
+
+    pub(super) fn replace_wait(&mut self, id: SessionId) {
+        if !self.continuation.attempts.get(&id).is_some_and(|a| a.sent) || self.wait(id).is_some_and(|w| w.phase == Phase::Review) {
             self.forget_wait(id);
         }
+    }
+
+    fn stop_pending(&self, id: SessionId, conn: ConnectionId, turn: &TurnOrigin) -> bool {
+        self.sessions.get(&id).is_some_and(|s| s.stops_turn(conn, turn))
     }
 
     pub(super) fn limit_signal(&mut self, id: SessionId, conn: ConnectionId, limit: UsageLimit) {
@@ -271,10 +292,20 @@ impl Engine {
                     a.turn = None;
                 }
             }
+            AgentEvent::MessageAccepted { key } => {
+                let until = self.now + TURN_WAIT;
+                if let Some(a) = self.sent_attempt(id, conn).filter(|a| !a.confirmed && a.key == *key) {
+                    a.accepted = Some(until);
+                }
+            }
             AgentEvent::MessageUnconfirmed { key } => self.continuation_unconfirmed(id, key),
             AgentEvent::TurnEnded { turn, outcome } if self.sessions.get(&id).is_some_and(|s| s.during(turn)) => {
                 let signal = self.continuation.signals.remove(&id).filter(|(source, l)| *source == conn && &l.turn == turn && matches!(outcome, TurnOutcome::Failed { .. }));
-                let unresolved = self.sent_attempt(id, conn).is_some_and(|a| !a.confirmed);
+                let until = self.now + TURN_WAIT;
+                let unresolved = self.sent_attempt(id, conn).is_some_and(|a| {
+                    a.accepted = a.accepted.map(|_| until);
+                    !a.confirmed
+                });
                 if unresolved && (signal.is_none() || self.sent_attempt(id, conn).is_some_and(|a| a.turn.take().is_none())) {
                     return None;
                 }
@@ -290,7 +321,7 @@ impl Engine {
                 let s = self.sessions.get(&id)?;
                 let status = s.state.status();
                 let ready = status.ready.as_ref()?;
-                if status.turn.as_ref().is_none_or(|t| t.interrupting || matches!(t.origin, TurnOrigin::Worker { .. })) {
+                if status.turn.as_ref().is_none_or(|t| t.interrupting || matches!(t.origin, TurnOrigin::Worker { .. }) || self.stop_pending(id, conn, &t.origin)) {
                     return None;
                 }
                 let scope = s.scope();
@@ -416,7 +447,13 @@ impl Engine {
 
     pub(super) fn continuation_deadline(&self) -> Option<Instant> {
         let looks = self.continuation.attempts.values().filter_map(|a| Some(a.look.as_ref()?.1));
-        self.quota.continuations.iter().filter_map(|w| self.due(w)).chain(looks).min()
+        let accepted = self.unnamed().map(|(_, _, until)| until);
+        self.quota.continuations.iter().filter_map(|w| self.due(w)).chain(looks).chain(accepted).min()
+    }
+
+    fn unnamed(&self) -> impl Iterator<Item = (SessionId, &NativeId, Instant)> {
+        let idle = |id| self.sessions.get(id).is_some_and(|s| s.state.status().turn.is_none()) && self.wait(*id).is_some_and(|w| w.phase == Phase::Dispatching);
+        self.continuation.attempts.iter().filter(move |(id, a)| !a.confirmed && idle(id)).filter_map(|(id, a)| Some((*id, &a.key, a.accepted?)))
     }
 
     pub(super) fn resume_due(&mut self) {
@@ -424,6 +461,10 @@ impl Engine {
             return;
         }
         self.continuation.stagger.retain(|_, until| *until > self.now);
+        let unnamed: Vec<_> = self.unnamed().filter(|(_, _, until)| *until <= self.now).map(|(id, key, _)| (id, key.clone())).collect();
+        for (id, key) in unnamed {
+            self.continuation_unconfirmed(id, &key);
+        }
         let late: Vec<_> = self.continuation.attempts.iter().filter_map(|(id, a)| a.look.as_ref().filter(|(_, until)| *until <= self.now).map(|(token, _)| (*id, token.clone()))).collect();
         for (id, token) in late {
             self.looked(id, &token, import::Look::default());
@@ -737,6 +778,7 @@ impl Engine {
             self.save_limits();
         }
         if stale {
+            self.forget_context(id);
             self.leave_stale(id);
         }
         if self.sessions.get(&id).is_some_and(|s| s.connection().is_none()) {
@@ -745,9 +787,18 @@ impl Engine {
         self.advance_check(id);
     }
 
+    fn forget_context(&mut self, id: SessionId) {
+        self.apply(id, Scope::Foreground, AgentEvent::ContextUnavailable);
+        if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.meta.history.context.is_some()) {
+            Arc::make_mut(&mut s.meta.history).context = None;
+            self.save_history(id);
+        }
+    }
+
     fn take_over(&mut self, id: SessionId, records: Vec<(i64, syntra_core::history::Record)>) {
         self.continuation.checks.remove(&id);
         self.release_attempt(id);
+        self.forget_context(id);
         self.leave_stale(id);
         if records.is_empty() {
             self.continuation.retries.remove(&id);
@@ -795,7 +846,7 @@ impl Engine {
         }
         let key = NativeId::unique();
         let authorization = w.phase;
-        self.continuation.attempts.insert(id, Attempt { connection: conn, key: key.clone(), authorization, look: None, seen: check.seen.unwrap_or_default(), manual: check.manual, sent: false, turn: None, confirmed: false });
+        self.continuation.attempts.insert(id, Attempt { connection: conn, key: key.clone(), authorization, look: None, seen: check.seen.unwrap_or_default(), manual: check.manual, sent: false, turn: None, confirmed: false, accepted: None });
         if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
             w.phase = Phase::Dispatching;
             w.busy = false;

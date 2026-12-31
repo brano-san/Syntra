@@ -1211,3 +1211,134 @@ fn an_unconfirmed_continuation_asks_for_review_and_is_never_sent_again() {
         assert_eq!(sends(&log), 1);
     }
 }
+
+#[test]
+fn a_prompt_before_the_first_read_of_the_session_is_not_missed() {
+    for provider in ProviderKind::ALL {
+        let cases = [
+            (exchanged(provider), Outcome::Shown),
+            (answer(provider, "late", LATER) + &exchanged(provider), Outcome::Shown),
+            (prompt(provider, "From the terminal", LATER), Outcome::Waiting),
+            (exchanged(provider) + &answer(provider, &"long ".repeat(60_000), LATER), Outcome::Paused),
+            (exchanged(provider) + &answer(provider, &"long ".repeat(1000), LATER).repeat(60), Outcome::Paused),
+        ];
+        for (found, expected) in cases {
+            let (mut e, log) = stopped(provider, Policy::Automatic, Some(first(provider) + &found), 0);
+            inspected(&mut e);
+            advance(&mut e, 5000);
+            touch(&e, &log);
+            settled(&mut e, &log);
+            assert_eq!(outcome(&e, &log, None), expected, "{provider:?}");
+        }
+    }
+}
+
+#[test]
+fn a_message_stopped_before_its_confirmation_plans_no_continuation() {
+    for stopped in [true, false] {
+        for confirmed in [true, false] {
+            let (mut e, log) = setup(ProviderKind::Claude, Policy::Automatic);
+            let connection = e.sessions[&A].connection().unwrap();
+            let sub = submit(A);
+            let message = sub.message.clone();
+            e.effect(Effect::Submit(sub));
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+            e.written(connection, Some(message.clone()));
+            unknown(&mut e, "asked");
+            if stopped {
+                e.effect(Effect::StopDeliveryWait { session: A, connection, message: message.clone() });
+            }
+            let mut out = Outbox::default();
+            if confirmed {
+                out.emit(A, Scope::Foreground, AgentEvent::MessageAccepted { key: message.clone() });
+                out.emit(A, Scope::Foreground, AgentEvent::UserTurnConfirmed { turn: "asked".into(), message });
+            } else {
+                out.emit(A, Scope::Foreground, AgentEvent::MessageUnconfirmed { key: message });
+            }
+            let limit = UsageLimit { turn: "asked".into(), account: Some("fixture".into()), limit_id: "five_hour".into(), resets_at_ms: Some(e.ms + 4000), resumable: true, windows: vec![300], blocking_ids: vec![] };
+            out.emit(A, Scope::Foreground, AgentEvent::UsageLimit(limit));
+            out.emit(A, Scope::Foreground, AgentEvent::TurnEnded { turn: "asked".into(), outcome: TurnOutcome::Failed { message: "Usage limit reached".into() } });
+            e.route(connection, out);
+            assert_eq!(phase(&e), (!stopped).then_some(Phase::Automatic), "stopped {stopped} confirmed {confirmed}");
+        }
+    }
+}
+
+#[test]
+fn an_accepted_continuation_without_a_turn_ends_in_review() {
+    for later_turn in [false, true] {
+        let (mut e, log, key) = dispatched(ProviderKind::Claude);
+        unknown(&mut e, "auto");
+        event(&mut e, A, AgentEvent::BackgroundTurn { turn: "auto".into(), id: Some("worker".into()), pending: key.clone() });
+        completed(&mut e, "auto");
+        event(&mut e, A, AgentEvent::MessageAccepted { key: key.clone() });
+        if later_turn {
+            unknown(&mut e, "unnamed");
+            advance(&mut e, 600_000);
+            assert_eq!(phase(&e), Some(Phase::Dispatching));
+            completed(&mut e, "unnamed");
+        }
+        assert!(e.deadline().is_some_and(|at| at <= e.now + Duration::from_secs(120)));
+        advance(&mut e, 119_999);
+        assert_eq!(phase(&e), Some(Phase::Dispatching));
+        advance(&mut e, 1);
+        assert_eq!(phase(&e), Some(Phase::Review));
+        advance(&mut e, 600_000);
+        assert_eq!(sends(&log), 1);
+        event(&mut e, A, AgentEvent::TurnStarted { turn: "late".into(), origin: TurnOrigin::User { message: key } });
+        assert_eq!(phase(&e), Some(Phase::Running));
+        assert_eq!(sends(&log), 1);
+    }
+}
+
+#[test]
+fn only_an_accepted_command_that_changes_the_chat_cancels_the_plan() {
+    use syntra_core::command::CodexOperation as Op;
+    let codex = |op, args: &str| AgentCommand::Codex { request: 1, op, args: args.into() };
+    let cases = [
+        (AgentCommand::Interrupt { turn: "earlier".into() }, false, true),
+        (codex(Op::Hooks, ""), false, true),
+        (codex(Op::Apps, ""), false, true),
+        (codex(Op::Plugins, ""), false, true),
+        (codex(Op::Goal, ""), false, true),
+        (codex(Op::Goal, "resume"), false, false),
+        (codex(Op::Review, ""), false, false),
+        (codex(Op::Review, ""), true, true),
+        (AgentCommand::Compact, false, false),
+        (AgentCommand::Compact, true, true),
+    ];
+    for (command, busy, kept) in cases {
+        let (mut e, _) = setup(ProviderKind::Codex, Policy::Automatic);
+        interrupt(&mut e, A, "one", 100_000);
+        assert_eq!(phase(&e), Some(Phase::Automatic));
+        e.sessions.get_mut(&A).unwrap().waiting = busy.then(|| "earlier".into());
+        let connection = e.sessions[&A].connection().unwrap();
+        let case = format!("{command:?} busy={busy}");
+        e.effect(Effect::Agent(CommandEnvelope { session: A, connection, command }));
+        assert_eq!(phase(&e), kept.then_some(Phase::Automatic), "{case}");
+    }
+}
+
+#[test]
+fn a_session_changed_elsewhere_drops_the_measured_context() {
+    use syntra_core::records::SavedContext;
+    let usage = ContextUsage { used_tokens: 9000, window_tokens: Some(10_000) };
+    for (found, kept) in [(String::new(), true), (compacted(ProviderKind::Codex), false), (exchanged(ProviderKind::Codex), false)] {
+        let (mut e, log) = stopped(ProviderKind::Codex, Policy::Automatic, Some(first(ProviderKind::Codex)), 0);
+        inspected(&mut e);
+        event(&mut e, A, AgentEvent::Context(usage));
+        let model = e.sessions[&A].state.status().applied.as_ref().unwrap().model.clone();
+        let saved = SavedContext { external: THREAD.into(), model, effective_model: None, usage };
+        Arc::make_mut(&mut e.sessions.get_mut(&A).unwrap().meta.history).context = Some(saved);
+        append(&log, &found);
+        advance(&mut e, 5000);
+        touch(&e, &log);
+        settled(&mut e, &log);
+        let s = &e.sessions[&A];
+        assert_eq!((s.meta.history.context.is_some(), s.state.status().context.is_some()), (kept, kept), "{found}");
+        if !kept {
+            let stored = log.store.lock().unwrap().iter().rev().find_map(|(_, w)| if let Write::History { meta, .. } = w { Some(meta.history.context.is_some()) } else { None });
+            assert_eq!(stored, Some(false));
+        }
+    }
+}
