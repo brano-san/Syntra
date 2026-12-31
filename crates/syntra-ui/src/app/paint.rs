@@ -430,7 +430,14 @@ impl App {
             let area = Rect::new(0., bar, w, (h - bar).max(0.));
             ui.gfx.dl.rect(area, chat);
             if !message.is_empty() {
-                center(&mut ui, area.inset(24. * k, 0.), &message, Style::Control, p.secondary);
+                let text = area.inset(24. * k, 0.);
+                let line = ui.line_height(Style::Control).max(20. * k);
+                let mut lines = [""; 16];
+                let count = notice_lines(&mut ui, &message, text.w.min(720. * k).max(1.), Style::Control, &mut lines);
+                let top = text.y + (text.h - line * count as f32).max(0.) / 2.;
+                for (i, row) in lines[..count].iter().enumerate() {
+                    center(&mut ui, Rect::new(text.x, top + i as f32 * line, text.w, line), row, Style::Control, p.secondary);
+                }
                 self.surface.node(3, Some(1), Role::Alert, message.as_ref(), area);
             }
             self.surface.node_names.clear();

@@ -692,15 +692,18 @@ impl Engine {
         }
     }
 
-    fn cleanup(&mut self, cleanup: Cleanup) {
+    fn cleanup(&mut self, cleanup: Cleanup, total: fn(u32, u32) -> u32) {
         match cleanup {
             Cleanup::Unknown => self.report.left_running = None,
-            Cleanup::Left(count) => self.report.left_running = self.report.left_running.map(|n| n.saturating_add(count)),
+            Cleanup::Left(count) => self.report.left_running = self.report.left_running.map(|n| total(n, count)),
             Cleanup::Complete => {}
         }
     }
 
     pub(super) fn host_event(&mut self, event: HostEvent) {
+        if let (Some(_), HostEvent::Exited { cleanup, .. }) = (self.closing, &event) {
+            self.cleanup(*cleanup, u32::saturating_add);
+        }
         if !self.sides.is_empty() && self.side_event(&event) {
             return;
         }
@@ -803,7 +806,7 @@ impl Engine {
             HostEvent::Drained { generation, cleanup } => {
                 if self.hosts.values().any(|h| h.generation == generation) {
                     if self.closing.is_some() {
-                        self.cleanup(cleanup);
+                        self.cleanup(cleanup, u32::max);
                     }
                     self.lost(generation, DisconnectReason::Requested, String::new());
                 }

@@ -1,0 +1,18 @@
+#![allow(clippy::unwrap_used)]
+use super::*;
+
+#[test]
+fn only_a_started_process_without_a_reported_exit_stays_unsettled() {
+    let program = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+    for (program, settled) in [(program, false), ("Z:/syntra-missing/agent.exe".into(), true)] {
+        let (control, reports) = bounded(1);
+        drop(reports);
+        let (bulk, _low) = bounded(0);
+        let (_cancel, abort) = bounded(0);
+        let out = Outbox { usage: Default::default(), control, bulk, abort };
+        let (done, completed) = bounded(1);
+        let launch = Launch { program: Program::Path(program), args: vec!["--list".into()], cwd: std::env::temp_dir().to_string_lossy().into_owned(), env: Vec::new() };
+        let _running = Running::start(ProcessId(1), launch, out, done).unwrap();
+        assert_eq!(completed.recv_timeout(Duration::from_secs(10)).unwrap(), (ProcessId(1), settled));
+    }
+}

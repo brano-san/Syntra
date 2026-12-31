@@ -55,20 +55,17 @@ impl Shared {
 pub(super) struct Running(Arc<Shared>);
 
 impl Running {
-    pub fn start(process: ProcessId, launch: Launch, out: Outbox, done: Sender<(ProcessId, Cleanup)>) -> io::Result<Self> {
+    pub fn start(process: ProcessId, launch: Launch, out: Outbox, done: Sender<(ProcessId, bool)>) -> io::Result<Self> {
         let (wake, rx) = bounded(1);
         let (stop, kill) = bounded(1);
         let shared = Arc::new(Shared { stdout: Window::new(STDOUT_WINDOW), stderr: Window::new(STDERR_WINDOW), input: Mutex::default(), wake, stop });
         let worker = shared.clone();
         thread::Builder::new().name("host-process".into()).spawn(move || {
-            let cleanup = match supervise(process, launch, &out, worker, rx, kill) {
-                Ok(cleanup) => cleanup,
-                Err(error) => {
-                    let _ = out.notify(FromHost::SpawnFailed { process, error });
-                    Cleanup::Complete
-                }
-            };
-            let _ = done.send((process, cleanup));
+            let mut settled = true;
+            if let Err(error) = supervise(process, launch, &out, worker, rx, kill, &mut settled) {
+                let _ = out.notify(FromHost::SpawnFailed { process, error });
+            }
+            let _ = done.send((process, settled));
         })?;
         Ok(Self(shared))
     }
@@ -165,7 +162,7 @@ fn read_pipe(mut stream: impl Read, process: ProcessId, pipe: Pipe, window: &Win
     }
 }
 
-fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<Shared>, wake: Receiver<()>, kill: Receiver<()>) -> Result<Cleanup, HostError> {
+fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<Shared>, wake: Receiver<()>, kill: Receiver<()>, settled: &mut bool) -> Result<(), HostError> {
     let executable = resolve::prepare(&mut launch)?;
     if matches!(&launch.program, Program::Named(name) if name == "claude") && launch.args.iter().any(|arg| arg == "--allow-dangerously-skip-permissions") {
         let restricted = std::env::var_os("CLAUDE_CODE_RESTRICTED").is_some();
@@ -177,6 +174,7 @@ fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<S
         return Err(HostError::cancelled());
     }
     let mut tree = Tree::start(&executable, &launch, false, false)?;
+    *settled = false;
     let _registration = out.usage.register(process, &tree);
     let missing = || io::Error::other("missing child pipe");
     let stdin = tree.child.stdin.take().ok_or_else(missing)?;
@@ -248,6 +246,9 @@ fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<S
         }
     }
     drop(abort);
-    let _ = out.notify(FromHost::Exited { process, code: exit.code, signal: exit.signal, truncated, cleanup: exit.cleanup });
-    Ok(exit.cleanup)
+    *settled = out.notify(FromHost::Exited { process, code: exit.code, signal: exit.signal, truncated, cleanup: exit.cleanup }).is_ok();
+    Ok(())
 }
+
+#[cfg(all(test, windows))]
+mod tests;

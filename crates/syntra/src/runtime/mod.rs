@@ -594,6 +594,7 @@ impl Engine {
             return;
         }
         self.closing = Some(deadline);
+        self.report.truncated = false;
         self.phone = None;
         self.pool.cancel_all();
         let _ = self.ports.host.send(HostCommand::StdoutCredit(true));

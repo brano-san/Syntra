@@ -863,6 +863,60 @@ fn decisions_are_unique_bounded_and_do_not_replay_after_restart() {
 }
 
 #[test]
+fn the_latest_readable_backup_restores_a_profile_upgraded_by_a_newer_version() {
+    let tmp = Temp::new();
+    assert_eq!(compatible_backup(&tmp.path()), None);
+    drop(tmp.setup());
+    let upgrade = |to: i64, copy: &str| {
+        let sql = rusqlite::Connection::open(tmp.path()).unwrap();
+        sql.execute("VACUUM INTO ?", [tmp.0.join(copy).to_str().unwrap()]).unwrap();
+        sql.execute("UPDATE schema_version SET version=?", [to]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    };
+    upgrade(SCHEMA_VERSION, "db.backup.4");
+    upgrade(SCHEMA_VERSION + 1, "db.backup.0");
+    upgrade(SCHEMA_VERSION + 2, "db.backup.1");
+    fs::write(tmp.0.join("db.backup.2"), b"not a database").unwrap();
+    fs::write(tmp.0.join("db.backup.old"), b"unrelated").unwrap();
+    assert!(matches!(Store::open(tmp.path()), Err(Error::NewerSchema(_))));
+    let backup = compatible_backup(&tmp.path()).unwrap();
+    assert_eq!(backup, tmp.0.join("db.backup.0"));
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let broken = tmp.0.join("db.backup.5");
+    fs::copy(&backup, &broken).unwrap();
+    let sql = rusqlite::Connection::open(&broken).unwrap();
+    let page: usize = sql.query_row("SELECT page_size FROM pragma_page_size", [], |r| r.get(0)).unwrap();
+    let root: usize = sql.query_row("SELECT rootpage FROM sqlite_schema WHERE name='sessions'", [], |r| r.get(0)).unwrap();
+    drop(sql);
+    let mut damaged = fs::read(&broken).unwrap();
+    damaged[(root - 1) * page..][..64].fill(0xA5);
+    fs::write(&broken, damaged).unwrap();
+    let sql = rusqlite::Connection::open(&broken).unwrap();
+    assert_eq!(sql.query_row("SELECT version FROM schema_version", [], |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+    drop(sql);
+    assert_eq!(compatible_backup(&tmp.path()), Some(backup.clone()));
+    let names = || {
+        let mut names: Vec<_> = fs::read_dir(&tmp.0).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    assert_eq!(compatible_backup(&tmp.path()), Some(backup.clone()));
+    assert_eq!(names(), before);
+    let aside = tmp.0.join("aside");
+    fs::create_dir(&aside).unwrap();
+    for name in ["db", "db-wal", "db-shm"] {
+        if tmp.0.join(name).exists() {
+            fs::rename(tmp.0.join(name), aside.join(name)).unwrap();
+        }
+    }
+    fs::rename(backup, tmp.path()).unwrap();
+    let db = tmp.open();
+    let restored = run(db.snapshot());
+    assert_eq!((restored.projects.len(), restored.sessions.len()), (1, 1));
+}
+
+#[test]
 fn migrations_backup_newer_and_damage() {
     for version in 0..SCHEMA_VERSION {
         let tmp = Temp::new();
@@ -926,6 +980,8 @@ fn migrations_backup_newer_and_damage() {
         sql.execute("UPDATE schema_version SET version=99", []).unwrap();
         drop(sql);
         assert!(matches!(Store::open(tmp.path()), Err(Error::NewerSchema(99))));
+        let backup = tmp.0.join("db.backup.0");
+        assert_eq!(compatible_backup(&tmp.path()), (version > 0).then_some(backup));
     }
     let tmp = Temp::new();
     fs::write(tmp.path(), b"broken sqlite").unwrap();
