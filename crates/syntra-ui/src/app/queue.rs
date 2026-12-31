@@ -1,8 +1,12 @@
 use super::*;
 mod draw;
 mod preview;
+#[cfg(test)]
+mod tests;
 pub(super) use draw::{Context, draw};
 use syntra_core::records::QueueDraft;
+
+const UNDO: Duration = Duration::from_secs(8);
 
 #[derive(Default)]
 pub(super) struct PanelState {
@@ -88,7 +92,7 @@ impl PanelState {
     }
 
     pub(super) fn save_due(&mut self, session: SessionId, settings: &ProviderSettings, now: Instant, force: bool, effects: &mut Vec<Effect>) -> Option<Duration> {
-        if self.removed.as_ref().is_some_and(|(_, _, until, _)| *until <= now) {
+        if !self.state.busy && self.removed.as_ref().is_some_and(|(_, _, until, _)| *until <= now) {
             self.removed = None;
         }
         let edit = self.editing.as_mut().filter(|e| !e.saving)?;
@@ -109,12 +113,12 @@ impl PanelState {
     }
 
     pub(super) fn removed(&mut self, item: Arc<QueueItem>, index: usize, origin: QueueOrigin) {
-        self.removed = Some((item, index, Instant::now() + Duration::from_secs(8), origin));
+        self.removed = Some((item, index, Instant::now() + UNDO, origin));
     }
 
     pub(super) fn undo(&self, message: &NativeId) -> Option<QueueAction> {
-        let (item, index, until, origin) = self.removed.as_ref()?;
-        (item.message == *message && *until > Instant::now() && !self.state.busy).then(|| QueueAction::Restore(item.clone(), *index, origin.clone()))
+        let (item, index, _, origin) = self.removed.as_ref()?;
+        (item.message == *message && !self.state.busy).then(|| QueueAction::Restore(item.clone(), *index, origin.clone()))
     }
 
     pub(super) fn update(&mut self, state: QueueView) {
@@ -123,6 +127,11 @@ impl PanelState {
         }
         if !state.busy && self.removed.as_ref().is_some_and(|(item, ..)| state.items.iter().any(|i| i.message == item.message)) {
             self.removed = None;
+        }
+        if self.state.busy && !state.busy {
+            if let Some((_, _, until, _)) = self.removed.as_mut() {
+                *until = Instant::now() + UNDO;
+            }
         }
         if state.items != self.state.items {
             self.preview = None;

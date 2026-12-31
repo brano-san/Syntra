@@ -304,6 +304,26 @@ fn a_limit_error_of_a_stopped_turn_never_plans_a_continuation() {
 }
 
 #[test]
+fn undo_is_offered_only_after_the_queue_can_take_the_message_back() {
+    for count in [1, 2] {
+        let (mut e, log) = engine();
+        start(&mut e, &log, A, ProviderKind::Claude);
+        begin(&mut e, A, "turn", "initial");
+        for i in 0..count {
+            committed(&mut e, &log, A, &format!("item-{i}"));
+        }
+        e.queue_action(A, "item-0".into(), QueueAction::Remove);
+        assert!(view(&log, A).busy);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Remove(_)), .. }))));
+        let updates = log.ui.lock().unwrap();
+        let removed = updates.iter().position(|u| matches!(u, Update::QueueRemoved { .. })).unwrap();
+        let shown = updates[..removed].iter().rev().find_map(|u| if let Update::Queue { state, .. } = u { Some(state) } else { None }).unwrap();
+        assert!(!shown.busy);
+        assert_eq!(shown.items.len(), count - 1);
+    }
+}
+
+#[test]
 fn remembered_stops_are_bounded_and_belong_to_one_connection() {
     let mut d = LiveClaude::new();
     for i in 0..syntra_core::transcript::LATE_PROMPT_LIMIT + 3 {

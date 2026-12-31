@@ -588,6 +588,7 @@ impl Engine {
     }
 
     pub(super) fn queue_saved(&mut self, id: SessionId, edit: QueueEdit, success: bool) {
+        let mut removed = None;
         let Some(q) = self.queues.get_mut(&id) else { return };
         if !matches!(edit, QueueEdit::Draft(_)) {
             q.editing = false;
@@ -650,12 +651,15 @@ impl Engine {
                         Gate::Paused(reason) => QueueOrigin::Paused(*reason),
                         _ => QueueOrigin::Paused(QueuePause::ChangedTurn),
                     };
-                    self.emit(Update::QueueRemoved { session: id, item, index, origin });
+                    removed = Some(Update::QueueRemoved { session: id, item, index, origin });
                 }
             }
             _ => {}
         }
         self.show_queue(id);
+        if let Some(update) = removed {
+            self.emit(update);
+        }
         self.drive_queue(id);
     }
 

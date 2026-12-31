@@ -767,3 +767,28 @@ fn an_unconfirmed_prompt_replayed_during_another_turn_stays_known_until_its_own_
         }
     }
 }
+
+#[test]
+fn a_result_shared_by_two_prompts_leaves_no_turn_to_wait_for() {
+    for written in [false, true] {
+        for replayed in [false, true] {
+            let label = format!("written={written} replayed={replayed}");
+            let mut a = initialized();
+            let first = expired_prompt(&mut a, "first");
+            let second = if written { written_prompt(&mut a, "second") } else { expired_prompt(&mut a, "second") };
+            input(&mut a, json!({"type":"assistant","message":{"id":"one","content":[]},"user_message_uuid":first}));
+            if replayed {
+                let echo = json!({"type":"user","uuid":second,"isReplay":true,"session_id":a.external.as_str(),"message":{"role":"user"}});
+                assert_eq!(accepted(&input(&mut a, echo)), ["second"], "{label}");
+            }
+            let result = json!({"type":"result","subtype":"success","result_index":0,"user_message_uuids":[first, second]});
+            assert_eq!(ended(&input(&mut a, result.clone())), ["t1"], "{label}");
+            for late in [json!({"type":"system","subtype":"init"}), json!({"type":"assistant","message":{"id":"two","content":[]},"user_message_uuid":second}), json!({"type":"assistant","message":{"id":"three","content":[]}}), result] {
+                assert!(input(&mut a, late).events.is_empty(), "{label}");
+            }
+            assert!(a.is_idle(), "{label}");
+            let next = written_prompt(&mut a, "next");
+            assert_eq!(accepted(&input(&mut a, json!({"type":"result","subtype":"success","result_index":1,"user_message_uuid":next}))), ["next"], "{label}");
+        }
+    }
+}

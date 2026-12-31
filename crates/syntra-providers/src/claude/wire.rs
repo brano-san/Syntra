@@ -96,7 +96,7 @@ pub(super) struct Parent {
     pub slash: bool,
     saw_text: bool,
     identified: bool,
-    followed: bool,
+    followed: Vec<NativeId>,
     prompt: Option<NativeId>,
     after_write: bool,
     notification: Option<NativeId>,
@@ -581,7 +581,11 @@ impl ClaudeAdapter {
         if replay_only && late.is_some() {
             return;
         }
-        self.parent.followed |= late.is_some() && self.parent.user && f.kind == "user";
+        if f.kind == "result" {
+            self.parent.followed.retain(|uuid| !f.prompt_ids().any(|id| id == uuid.as_str()));
+        } else if let Some((_, uuid)) = late.as_ref().filter(|(_, uuid)| self.parent.user && f.kind == "user" && !self.parent.followed.contains(uuid)) {
+            self.parent.followed.push(uuid.clone());
+        }
         let matched = self.sent.as_ref().is_some_and(|sent| f.prompt_ids().any(|id| id == sent.uuid.as_str()));
         if let Some((key, uuid)) = late.filter(|_| !matched && !self.parent.user && self.live_input.is_none()) {
             self.begin(&Scope::Foreground, out);
@@ -597,14 +601,15 @@ impl ClaudeAdapter {
         }
         if matched && (self.parent.user || f.kind == "user" && matches!(self.delivery_wait, Some(DeliveryWait::NextTurn(_)))) {
             self.delivery_wait = None;
-            if self.parent.user {
-                self.parent.followed |= f.kind == "user";
-            } else {
-                self.user_turn_ended = false;
-            }
+            self.user_turn_ended &= self.parent.user;
             if let Some(sent) = self.sent.take() {
                 self.emit(out, AgentEvent::MessageAccepted { key: sent.key.clone() });
-                self.remember_prompt(sent, true);
+                if self.parent.user && f.kind == "user" {
+                    self.parent.followed.push(sent.uuid.clone());
+                }
+                if f.kind != "result" {
+                    self.remember_prompt(sent, true);
+                }
             }
             return;
         }
@@ -696,7 +701,7 @@ impl ClaudeAdapter {
             if self.live_input.as_ref().is_some_and(|(_, target)| *target == turn) {
                 self.input_deadline = Some(Instant::now() + Duration::from_secs(if outcome == TurnOutcome::Interrupted || self.interrupt.is_some() { 3 } else { 30 }));
             }
-            self.user_turn_ended = (self.user_turn_ended || self.parent.user) && !self.parent.followed;
+            self.user_turn_ended = (self.user_turn_ended || self.parent.user) && self.parent.followed.is_empty();
             self.parent = Parent::default();
             self.workers.end_parent();
         }
