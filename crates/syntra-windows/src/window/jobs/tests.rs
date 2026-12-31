@@ -14,7 +14,7 @@ fn enter(mods: Mods) -> Event {
 }
 
 #[test]
-fn review_timeout_drops_held_send_but_keeps_typing() {
+fn review_timeout_preserves_enter_and_line_breaks_in_order() {
     let jobs = Jobs::new().unwrap();
     let (reader, _requests) = sync_channel(1);
     jobs.reader.replace(Some(reader));
@@ -24,10 +24,42 @@ fn review_timeout_drops_held_send_but_keeps_typing() {
     jobs.reads.borrow_mut()[0].deadline = Instant::now();
     assert_eq!(jobs.next_event(&mut queue), Some(failed_read(17)));
     assert_eq!(jobs.next_event(&mut queue), Some(Event::Text("next".into())));
+    assert!(jobs.held_after_failure.get());
+    assert_eq!(jobs.next_event(&mut queue), Some(enter(Mods::NONE)));
+    assert_eq!(jobs.next_event(&mut queue), Some(enter(Mods::SHIFT)));
+    assert_eq!(jobs.next_event(&mut queue), Some(enter(Mods::CTRL)));
     assert_eq!(jobs.next_event(&mut queue), Some(Event::Text("!".into())));
     assert_eq!(jobs.next_event(&mut queue), None);
     queue.push_back(enter(Mods::NONE));
     assert_eq!(jobs.next_event(&mut queue), Some(enter(Mods::NONE)));
+    assert!(!jobs.held_after_failure.get());
+}
+
+#[test]
+fn failed_paste_guard_ends_at_the_original_queue_boundary() {
+    for failures in [1, 2] {
+        for empty in [true, false] {
+            let jobs = Jobs::new().unwrap();
+            let mut queue: VecDeque<_> = (1..=failures).map(failed_read).collect();
+            if !empty {
+                queue.extend([Event::Text("first".into()), Event::Wake, enter(Mods::NONE)]);
+            }
+            for token in 1..=failures {
+                assert_eq!(jobs.next_event(&mut queue), Some(failed_read(token)));
+            }
+            queue.push_back(enter(Mods::NONE));
+            if !empty {
+                assert_eq!(jobs.next_event(&mut queue), Some(Event::Text("first".into())));
+                assert!(jobs.held_after_failure.get());
+                assert_eq!(jobs.next_event(&mut queue), Some(Event::Wake));
+                assert_eq!(jobs.next_event(&mut queue), Some(enter(Mods::NONE)));
+                assert!(jobs.held_after_failure.get());
+            }
+            assert_eq!(jobs.next_event(&mut queue), Some(enter(Mods::NONE)));
+            assert!(!jobs.held_after_failure.get());
+            assert_eq!(jobs.next_event(&mut queue), None);
+        }
+    }
 }
 
 #[test]
@@ -51,18 +83,29 @@ fn review_queued_pastes_expire_even_if_the_reader_never_returns() {
 }
 
 #[test]
-fn review_failed_read_and_empty_paste_cannot_send_partial_text() {
+fn review_failed_read_preserves_click_focus_and_accessibility_actions() {
     for failed in [true, false] {
         let jobs = Jobs::new().unwrap();
         let (reader, _requests) = sync_channel(1);
         jobs.reader.replace(Some(reader));
         assert!(jobs.queue_read(17));
-        let mut queue = VecDeque::from([Event::Key { key: Key::Space, mods: Mods::NONE, pressed: true, repeat: false }, Event::Text(" ".into()), enter(Mods::CTRL_SHIFT)]);
-        queue.push_back(Event::MouseDown { button: MouseButton::Left, clicks: 1, x: 2., y: 1., mods: Mods::NONE });
-        queue.push_back(Event::A11yInvoke(1));
+        let held = [
+            Event::MouseDown { button: MouseButton::Left, clicks: 1, x: 2., y: 1., mods: Mods::NONE },
+            Event::MouseUp { button: MouseButton::Left, x: 2., y: 1., mods: Mods::NONE },
+            Event::Key { key: Key::Char('a'), mods: Mods::CTRL, pressed: true, repeat: false },
+            Event::Text("other chat".into()),
+            Event::A11yInvoke(1),
+            Event::Key { key: Key::Space, mods: Mods::NONE, pressed: true, repeat: false },
+            Event::Text(" ".into()),
+            enter(Mods::CTRL_SHIFT),
+        ];
+        let mut queue = VecDeque::from(held.clone());
         jobs.complete(17, ClipboardContent { failed, ..Default::default() });
         assert_eq!(jobs.next_event(&mut queue), Some(failed_read(17)));
-        assert_eq!(jobs.next_event(&mut queue), Some(Event::Text(" ".into())));
+        for event in held {
+            assert_eq!(jobs.next_event(&mut queue), Some(event));
+            assert!(jobs.held_after_failure.get());
+        }
         assert_eq!(jobs.next_event(&mut queue), None);
     }
 }
@@ -89,6 +132,7 @@ fn review_deferred_image_preserves_its_deadline_and_drops_late_results() {
     jobs.reads.borrow_mut()[0].deadline = Instant::now();
     jobs.complete(17, ClipboardContent { png: Some(vec![1]), ..Default::default() });
     assert_eq!(jobs.next_event(&mut queue), Some(failed_read(17)));
+    assert_eq!(jobs.next_event(&mut queue), Some(enter(Mods::NONE)));
     assert_eq!(jobs.next_event(&mut queue), None);
     assert_eq!(jobs.deadline(), None);
     assert!(requests.try_recv().is_err());

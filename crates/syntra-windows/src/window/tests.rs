@@ -474,7 +474,7 @@ impl Application for ModalScene {
     fn stop(&mut self) {
         if self.stalled {
             assert!(!self.before_return);
-            assert!((Duration::from_secs(1)..Duration::from_secs(3)).contains(&self.elapsed));
+            assert!((Duration::from_secs(2)..Duration::from_secs(3)).contains(&self.elapsed), "{:?}", self.elapsed);
         } else if self.session_end {
             assert!(self.confirmed && self.before_return);
         } else {

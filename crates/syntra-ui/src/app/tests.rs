@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 mod queue;
+mod paste;
 mod prompt_navigation;
 mod submit_scroll;
 mod prompt_suggestions;
@@ -58,6 +59,7 @@ pub(super) struct Window {
     token: u64,
     copied: String,
     clipboard_failed: bool,
+    held_after_failed_paste: bool,
     announcement: String,
 }
 impl WindowCx for Window {
@@ -86,6 +88,9 @@ impl WindowCx for Window {
     }
     fn request_clipboard(&mut self, t: u64) {
         self.token = t
+    }
+    fn held_after_failed_paste(&self) -> bool {
+        self.held_after_failed_paste
     }
     fn set_clipboard_text(&mut self, text: &str) -> bool {
         if self.clipboard_failed {

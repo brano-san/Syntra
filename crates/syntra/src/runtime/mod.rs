@@ -21,6 +21,7 @@ mod icons;
 mod tests;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
+use syntra_gfx::shell::SHUTDOWN_GRACE as GRACE;
 use syntra_core::command::{AgentCommand, CommandEnvelope, Open, RejectReason, SessionSpec};
 use syntra_core::event::*;
 use syntra_core::ids::{self, ConnectionId, SessionId, ProjectId, NativeId};
@@ -88,7 +89,6 @@ fn create_chat_folder(base: &std::path::Path, workspace: ids::WorkspaceId) -> Op
 const FRAME: Duration = Duration::from_millis(8);
 const BACKGROUND_TEXT_FRAME: Duration = Duration::from_millis(64);
 const FLUSH: Duration = Duration::from_millis(250);
-const GRACE: Duration = Duration::from_secs(2);
 const FLUSH_RESERVE: Duration = Duration::from_millis(100);
 const DRAIN_RESERVE: Duration = Duration::from_millis(50);
 

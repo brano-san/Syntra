@@ -150,6 +150,7 @@ pub struct Response {
     pub pending: Option<u64>,
     pub retry: Option<BlockId>,
     pub(crate) draft_reply: Option<String>,
+    pub(crate) paste_refused: bool,
     pub(crate) approval_mode: bool,
     pub(crate) metrics: Option<(BlockId, Arc<syntra_core::transcript::TurnSummary>)>,
     pub(crate) content: Option<Content>,

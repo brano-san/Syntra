@@ -622,11 +622,11 @@ impl<A: Application> Host<A> {
         if self.ending.replace(true) {
             return;
         }
-        let until = Instant::now() + Duration::from_secs(2);
+        let save_until = Instant::now() + SHUTDOWN_GRACE + Duration::from_millis(100);
         if !self.state.quit.get() {
-            self.save_session(until - Duration::from_millis(200));
+            self.save_session(save_until);
         }
-        syntra_gfx::diagnostics::session_ending(until);
+        syntra_gfx::diagnostics::session_ending(save_until + Duration::from_millis(200));
     }
 
     unsafe fn save_session(&self, until: Instant) {

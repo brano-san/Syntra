@@ -6,6 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
     pub title: String,
@@ -97,6 +99,9 @@ pub trait WindowCx {
     }
     fn stop_dictation(&mut self) {}
     fn request_clipboard(&mut self, token: u64);
+    fn held_after_failed_paste(&self) -> bool {
+        false
+    }
     fn paste_primary(&mut self, _token: u64) -> bool {
         false
     }

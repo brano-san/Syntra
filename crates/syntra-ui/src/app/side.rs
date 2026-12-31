@@ -253,6 +253,9 @@ impl App {
         true
     }
     pub(super) fn side_action(&mut self, id: SessionId, op: Op) {
+        if matches!(op, Op::Send | Op::Snapshot(_)) && self.refuse_paste_commit() {
+            return;
+        }
         if op == Op::Open {
             self.open_side(id, "");
             return;

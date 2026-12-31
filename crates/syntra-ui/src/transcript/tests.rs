@@ -677,6 +677,9 @@ fn questions_mask_secret_and_use_only_offered_option() {
     t.view.accessibility(33, &mut nodes);
     assert!(!format!("{nodes:?}").contains("sample-answer"));
     let send = t.action(|a| matches!(a, Action::Reply(..)));
+    let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: &t.find, images: &[], leaves: &[] };
+    let refused = t.view.event_with_paste(&Event::A11yInvoke(send), t.area, &mut t.doc, &ctx, &mut t.out, true);
+    assert!(refused.paste_refused && t.out.is_empty());
     t.event(Event::A11yInvoke(send));
     let Effect::Agent(cmd) = &t.out[0] else { panic!() };
     let syntra_core::command::AgentCommand::ResolveApproval { answers, option, .. } = &cmd.command else { panic!() };

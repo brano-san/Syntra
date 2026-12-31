@@ -134,6 +134,18 @@ impl App {
         true
     }
 
+    fn paste_blocks_commit(&self) -> bool {
+        self.held_after_failed_paste || self.primary_paste.is_some() || self.requests.values().any(|r| matches!(r, Request::Clipboard(_)))
+    }
+
+    pub(super) fn refuse_paste_commit(&mut self) -> bool {
+        if !self.paste_blocks_commit() {
+            return false;
+        }
+        self.error(self.lang().t(L::ClipboardRead));
+        true
+    }
+
     fn clipboard(&mut self, token: u64, c: ClipboardContent, cx: &mut dyn WindowCx) {
         if self.primary_paste.as_ref().is_some_and(|(request, _)| *request == token) {
             let (Some((_, target)), Some(text)) = (self.primary_paste.take(), c.text) else { return };
@@ -898,6 +910,7 @@ impl App {
         cx.capture_pointer(false)
     }
     pub(super) fn doc_event(&mut self, id: SessionId, e: &Event, cx: &mut dyn WindowCx) -> bool {
+        let block_reply = self.paste_blocks_commit();
         let Some(c) = self.chats.get_mut(&id) else { return false };
         let Some(s) = c.streams.get_mut(&c.scope) else { return false };
         let mut effects = vec![];
@@ -907,7 +920,11 @@ impl App {
             rect.x += s.shift;
             (key, rect)
         });
-        let mut response = s.view.event(local.as_ref().unwrap_or(e), s.bounds, &mut s.document, &context, &mut effects);
+        let mut response = s.view.event_with_paste(local.as_ref().unwrap_or(e), s.bounds, &mut s.document, &context, &mut effects, block_reply);
+        if response.paste_refused {
+            self.error(self.lang().t(L::ClipboardRead));
+            return true;
+        }
         let link = effects.iter().find_map(|effect| {
             if let Effect::ResolveLink { .. } = effect {
                 let anchor = match *e {
@@ -1398,6 +1415,12 @@ impl App {
         cx.capture_pointer(false);
     }
     pub fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        self.held_after_failed_paste = cx.held_after_failed_paste();
+        self.handle_event(e, cx);
+        self.held_after_failed_paste = false;
+    }
+
+    fn handle_event(&mut self, e: Event, cx: &mut dyn WindowCx) {
         if matches!(e, Event::Focus(false) | Event::Visible(false) | Event::CloseRequested | Event::SessionEnding) {
             self.remember_window(cx);
         }
@@ -1428,7 +1451,7 @@ impl App {
             return;
         }
         if matches!(e, Event::MouseDown { .. } | Event::Focus(false) | Event::Visible(false) | Event::Key { pressed: true, .. } | Event::Text(_)) {
-            self.primary_paste = None;
+            self.held_after_failed_paste |= self.primary_paste.take().is_some();
         }
         match &e {
             Event::Key { key: Key::Escape, pressed: true, .. } if matches!(self.capture, Some(Capture::Drag(_))) => {
@@ -1448,7 +1471,7 @@ impl App {
         if self.autoscroll_event(&e, cx) {
             return;
         }
-        if self.gallery.visible() && self.gallery_event(&e, cx) {
+        if !matches!(e, Event::Clipboard { .. }) && self.gallery.visible() && self.gallery_event(&e, cx) {
             cx.request_frame();
             return;
         }

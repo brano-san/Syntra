@@ -306,7 +306,17 @@ impl App {
             }
         }
     }
-    fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>) {
+    fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>, cx: &mut dyn WindowCx) {
+        if self.refuse_paste_commit() {
+            return;
+        }
+        if self.chats.get(&id).is_some_and(|c| c.clear_failed) {
+            self.show(Panel::Clear(id), Rect::default());
+            return;
+        }
+        if self.dispatch_slash(id, cx) {
+            return;
+        }
         let Some(c) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return };
         if !self.settings.enabled(c.meta.provider) {
             self.manage_providers();
@@ -320,7 +330,7 @@ impl App {
             self.error(self.lang().t(L::WaitAttachments));
             return;
         }
-        if self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id)) {
+        if self.requests.values().any(|r| matches!(r, Request::Files(s) if *s == id)) {
             self.error(if self.lang().0 { "Перед отправкой завершите выбор файлов или вставку из буфера обмена." } else { "Finish selecting files or pasting from the clipboard before sending." });
             return;
         }
@@ -594,6 +604,11 @@ impl App {
     }
     pub(super) fn run(&mut self, a: Action, r: Rect, cx: &mut dyn WindowCx) {
         use Action as A;
+        if matches!(a, A::Save | A::AddContext(..) | A::CreateBranch(..) | A::Recover(_, true) | A::RunUtility(_) | A::RunRemote(_) | A::RunSlash(_) | A::RunCodex(..) | A::RunSeparateReview(..) | A::CodexExtra(..) | A::SendShared(_) | A::Answer(..) | A::Resend(..))
+            && self.refuse_paste_commit()
+        {
+            return;
+        }
         if self.stats.open && matches!(a, A::New(_) | A::NewIn(..) | A::Reveal(..) | A::Shortcut(..) | A::Archive | A::NextAttention | A::Back(_) | A::Reopen | A::Split(_) | A::Tab(_) | A::Working(_) | A::InspectWorker(..) | A::OpenBeside(..) | A::Close(_)) {
             self.close_stats();
         }
@@ -1108,13 +1123,7 @@ impl App {
                 }
             }
             A::Side(id, op) => self.side_action(id, op),
-            A::Submit(id, steer) => {
-                if self.chats.get(&id).is_some_and(|c| c.clear_failed) {
-                    self.show(Panel::Clear(id), Rect::default());
-                } else if !self.dispatch_slash(id, cx) {
-                    self.submit(id, steer)
-                }
-            }
+            A::Submit(id, steer) => self.submit(id, steer, cx),
             A::SendShared(review) => self.run(A::Submit(review.session, None), r, cx),
             A::Stop(session, connection, turn) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::Interrupt { turn } })),
             A::StopGroup(session, connection, kind, confirmed) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::StopWorkers { kind, confirmed } })),

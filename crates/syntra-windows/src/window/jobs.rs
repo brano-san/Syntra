@@ -150,6 +150,10 @@ fn may_submit(event: &Event) -> bool {
     send_key(event) || matches!(event, Event::MouseDown { button: MouseButton::Left, .. } | Event::A11yInvoke(_))
 }
 
+fn bypasses_paste(event: &Event) -> bool {
+    matches!(event, Event::Wake | Event::Timer | Event::Resized { .. } | Event::ScaleChanged(_) | Event::Visible(_) | Event::ThemeChanged { .. } | Event::Contrast(_) | Event::ReducedMotion(_) | Event::DeviceLost | Event::Clipboard { .. })
+}
+
 pub(super) struct Jobs {
     replies: Replies,
     results: Receiver<Reply>,
@@ -158,6 +162,8 @@ pub(super) struct Jobs {
     reads: RefCell<VecDeque<PendingRead>>,
     reader: RefCell<Option<SyncSender<u64>>>,
     blocked: Cell<Option<u64>>,
+    held_input: Cell<usize>,
+    held_after_failure: Cell<bool>,
     dictation: RefCell<Option<windows::Media::SpeechRecognition::SpeechRecognizer>>,
 }
 
@@ -165,7 +171,7 @@ impl Jobs {
     pub fn new() -> Result<Self> {
         let (sender, results) = sync_channel(2);
         let replies = Replies { sender, signal: Wake::new()? };
-        Ok(Self { replies, results, dialogs: RefCell::default(), picking: Cell::default(), reads: RefCell::default(), reader: RefCell::default(), blocked: Cell::default(), dictation: RefCell::default() })
+        Ok(Self { replies, results, dialogs: RefCell::default(), picking: Cell::default(), reads: RefCell::default(), reader: RefCell::default(), blocked: Cell::default(), held_input: Cell::default(), held_after_failure: Cell::default(), dictation: RefCell::default() })
     }
 
     pub fn close(&self) {
@@ -275,26 +281,31 @@ impl Jobs {
         if first.deferred && reads.len() == 1 && !queue.front().is_some_and(send_key) {
             return queue.pop_front();
         }
-        let index = queue
-            .iter()
-            .position(|event| matches!(event, Event::Wake | Event::Timer | Event::Resized { .. } | Event::ScaleChanged(_) | Event::Visible(_) | Event::ThemeChanged { .. } | Event::Contrast(_) | Event::ReducedMotion(_) | Event::DeviceLost | Event::Clipboard { .. }));
-        queue.remove(index?)
+        queue.remove(queue.iter().position(bypasses_paste)?)
     }
 
     pub fn next_event(&self, queue: &mut VecDeque<Event>) -> Option<Event> {
+        self.held_after_failure.set(false);
         let mut event = if self.reads.borrow().is_empty() { queue.pop_front()? } else { self.poll_read(queue)? };
         if let Event::Clipboard { content, .. } = &mut event {
             let empty = content.png.is_none() && content.files.is_empty() && content.text.as_deref().is_none_or(str::is_empty);
             if content.failed || empty && queue.iter().any(may_submit) {
                 content.failed = true;
-                queue.retain(|e| !may_submit(e));
+                self.held_input.set(queue.iter().filter(|e| !bypasses_paste(e)).count());
             }
+        } else if self.held_input.get() != 0 && !bypasses_paste(&event) {
+            self.held_input.set(self.held_input.get() - 1);
+            self.held_after_failure.set(true);
         }
         Some(event)
     }
 }
 
 impl Shared {
+    pub(crate) fn held_after_failed_paste(&self) -> bool {
+        self.jobs.held_after_failure.get()
+    }
+
     pub(crate) fn start_dictation(&self, token: u64) -> bool {
         use windows::Media::SpeechRecognition::{SpeechRecognizer, SpeechRecognitionResultStatus};
         if self.jobs.dictation.borrow().is_some() {
