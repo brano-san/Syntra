@@ -602,7 +602,7 @@ pub struct Transcript {
     dirty: BTreeMap<u32, Dirty>,
     spooled: usize,
     closed_through: u32,
-    cut: VecDeque<BlockId>,
+    cut: BTreeMap<u32, Option<(i64, u32)>>,
 }
 
 const EARLY_LIMIT: usize = 64;
@@ -679,21 +679,17 @@ impl Transcript {
         self.early.clear();
     }
 
-    pub fn release(&mut self, unfinished: bool) {
-        self.close();
+    pub fn release(&mut self) {
+        self.early.clear();
         self.turn_plan = None;
-        self.trim(0, 0, unfinished);
+        self.evict(0, 0);
     }
 
     pub fn evict(&mut self, keep: usize, keep_bytes: usize) {
-        self.trim(keep, keep_bytes, false);
-    }
-
-    fn trim(&mut self, keep: usize, keep_bytes: usize, unfinished: bool) {
         let retained = self.activity.agent_group.and_then(|id| self.block(id)).filter(|b| keep > 1 && b.weight() <= keep_bytes / 2);
         let (mut blocks, mut bytes, mut gone) = (usize::from(retained.is_some()), retained.map_or(0, |b| b.weight()), Vec::new());
         for (id, block) in self.live.iter().rev() {
-            let correctable = (unfinished || *id >= self.closed_through) && block.is_correctable() || unfinished && self.cut.contains(&block.id);
+            let correctable = *id >= self.closed_through && block.is_correctable();
             if !block.is_settled() || correctable || self.turn_plan == Some(block.id) || retained.is_some_and(|b| b.id == block.id) || self.dirty.contains_key(id) {
                 continue;
             }
@@ -705,6 +701,9 @@ impl Transcript {
         }
         for id in gone {
             let Some(block) = self.live.remove(&id) else { continue };
+            if let (Some(stored), Body::Assistant { summary: None, .. }) = (self.cut.get_mut(&id), &block.body) {
+                *stored = Some((block.at_ms, block.revision));
+            }
             if id >= self.activity.start && self.activity.evicted_reply.is_none_or(|(last, _)| block.id > last) && matches!(&block.body,Body::Assistant{text,complete:true,..} if !text.trim().is_empty()) {
                 self.activity.evicted_reply = Some((block.id, block.revision));
             }
@@ -878,7 +877,9 @@ impl Transcript {
         let at = slot(Domain::Message, key);
         self.pending_text.remove(&at);
         if let Some(id) = self.known(Domain::Message, key) {
-            self.cut.retain(|cut| *cut != id);
+            if let Some((at_ms, revision)) = self.cut.remove(&id.0).flatten() {
+                self.live.insert(id.0, Arc::new(Block { id, at_ms, revision, body: Body::Assistant { key: key.clone(), text: String::new(), complete: false, summary: None, duration_ms: None } }));
+            }
             self.change(id, |body| match body {
                 Body::Assistant { text, complete, .. } if !*complete || text != full => {
                     *complete = true;
@@ -1192,12 +1193,12 @@ impl Transcript {
         let open: Vec<BlockId> = self.live.values().filter(|block| !block.is_settled()).map(|block| block.id).collect();
         for id in open {
             if self.block(id).is_some_and(|block| matches!(block.body, Body::Assistant { .. })) {
-                self.cut.push_back(id);
+                self.cut.insert(id.0, None);
             }
             self.change(id, |body| settle_body(body, foreground, background));
         }
         while self.cut.len() > CUT_LIMIT {
-            self.cut.pop_front();
+            self.cut.pop_first();
         }
         self.pending_text.clear();
     }

@@ -4,7 +4,7 @@ use crate::failure::FailureKind;
 use crate::git::{AgentEdit, EditDecision, GitStats, MAX_PATCH_BYTES, MAX_PATCHES};
 use crate::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use crate::phrase;
-use crate::transcript::{BlockId, Delivery, Patch, Transcript};
+use crate::transcript::{Block, BlockId, Delivery, Patch, Transcript};
 use crate::workers::Workers;
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
@@ -210,7 +210,7 @@ impl Batch {
 
 const LIVE_BLOCKS: usize = 16;
 const LIVE_BYTES: usize = 512 << 10;
-const UNFINISHED_STREAMS: usize = 64;
+const UNFINISHED_BYTES: usize = 8 << 20;
 
 #[derive(Debug, Default)]
 struct Stream {
@@ -913,15 +913,20 @@ impl SessionState {
         let mut unfinished = Vec::new();
         for (id, stream) in &mut self.streams {
             if stream.turn.is_none() && stream.written <= through && !stream.transcript.is_dirty() && stream.transcript.live().next().is_some() && finished(id) {
-                stream.transcript.release(true);
+                stream.transcript.release();
                 if stream.transcript.live().next().is_some() {
                     unfinished.push((stream.written, stream));
                 }
             }
         }
         unfinished.sort_unstable_by_key(|(written, _)| std::cmp::Reverse(*written));
-        for (_, stream) in unfinished.into_iter().skip(UNFINISHED_STREAMS) {
-            stream.transcript.release(false);
+        let mut bytes = 0;
+        for (_, stream) in unfinished {
+            bytes += stream.transcript.live().map(Block::weight).sum::<usize>();
+            if bytes > UNFINISHED_BYTES {
+                stream.transcript.close();
+                stream.transcript.release();
+            }
         }
     }
 }

@@ -829,36 +829,81 @@ fn every_failed_reply_is_visible_in_the_status() {
     }
 }
 
-#[test]
-fn late_results_reach_released_worker_blocks_within_a_bounded_number_of_streams() {
-    let mut s = state();
-    let scoped = |s: &mut SessionState, id: &str, event| assert!(s.apply(event_on(LINK, Scope::Worker(id.into()), event)));
-    let names: Vec<String> = (0..100).map(|index| format!("agent-{index}")).collect();
-    let operation = Operation { kind: OperationKind::Command, invocation: None, title: "run".into(), input: None, cwd: None, paths: vec![], background: false };
-    for id in &names {
-        feed(&mut s, AgentEvent::WorkerUpserted(Worker { kind: WorkerKind::Agent, ..worker(id, WorkerStatus::Running) }));
-        scoped(&mut s, id, AgentEvent::TurnStarted { turn: "t".into(), origin: TurnOrigin::Unknown });
-        scoped(&mut s, id, AgentEvent::TextFinished { key: "first".into(), text: "done".into() });
-        scoped(&mut s, id, AgentEvent::OperationStarted { key: "op".into(), operation: operation.clone() });
-        scoped(&mut s, id, AgentEvent::TextDelta { key: "answer".into(), text: "par".into() });
-        scoped(&mut s, id, AgentEvent::TurnEnded { turn: "t".into(), outcome: TurnOutcome::Completed });
-        let saved = s.take_batch().unwrap().through;
-        s.release_saved(saved);
+fn unfinished_agent(s: &mut SessionState, id: &str, input: usize) {
+    let scope = || Scope::Worker(id.into());
+    let operation = Operation { kind: OperationKind::Command, invocation: None, title: "run".into(), input: Some("i".repeat(input).into()), cwd: None, paths: vec![], background: false };
+    feed(s, AgentEvent::WorkerUpserted(Worker { kind: WorkerKind::Agent, ..worker(id, WorkerStatus::Running) }));
+    for event in [
+        AgentEvent::TurnStarted { turn: "t".into(), origin: TurnOrigin::Unknown },
+        AgentEvent::TextFinished { key: "first".into(), text: "done".into() },
+        AgentEvent::OperationStarted { key: "op".into(), operation },
+        AgentEvent::TextDelta { key: "answer".into(), text: "par".into() },
+        AgentEvent::TurnEnded { turn: "t".into(), outcome: TurnOutcome::Completed },
+    ] {
+        assert!(s.apply(event_on(LINK, scope(), event)));
     }
-    let live = |s: &SessionState, id: &str| s.stream(&id.into()).unwrap().live().map(|block| block.id.0).collect::<Vec<_>>();
-    assert_eq!(names.iter().filter(|id| !live(&s, id).is_empty()).count(), UNFINISHED_STREAMS);
-    assert_eq!((live(&s, "agent-0"), live(&s, "agent-99")), (vec![], vec![1, 2]));
-    scoped(&mut s, "agent-99", AgentEvent::OperationFinished { key: "op".into(), result: OperationResult { status: OperationStatus::Succeeded, ..OperationResult::running() } });
-    scoped(&mut s, "agent-99", AgentEvent::TextFinished { key: "answer".into(), text: "partial and the rest".into() });
+}
+
+fn save(s: &mut SessionState) -> Vec<Arc<Block>> {
     let batch = s.take_batch().unwrap();
-    let texts: Vec<_> = batch
-        .changes
-        .iter()
-        .filter_map(|change| if let Change::Block { patch: Patch::Put { block, .. }, .. } = change { Some(block) } else { None })
-        .filter_map(|block| if let Body::Assistant { text, complete: true, .. } = &block.body { Some((block.id.0, text.as_str())) } else { None })
-        .collect();
-    assert_eq!(texts, [(2, "partial and the rest")]);
     s.release_saved(batch.through);
-    assert!(live(&s, "agent-99").is_empty());
-    assert_eq!(s.stream(&"agent-99".into()).unwrap().len(), 3);
+    batch.changes.iter().filter_map(|change| if let Change::Block { patch: Patch::Put { block, .. }, .. } = change { Some(block.clone()) } else { None }).collect()
+}
+
+fn held(s: &SessionState, id: &str) -> Vec<u32> {
+    s.stream(&id.into()).unwrap().live().map(|block| block.id.0).collect()
+}
+
+fn finish_late(s: &mut SessionState, id: &str) {
+    let result = OperationResult { status: OperationStatus::Succeeded, ..OperationResult::running() };
+    for event in [AgentEvent::OperationFinished { key: "op".into(), result }, AgentEvent::TextFinished { key: "answer".into(), text: "partial and the rest".into() }] {
+        assert!(s.apply(event_on(LINK, Scope::Worker(id.into()), event)));
+    }
+}
+
+#[test]
+fn late_results_update_saved_worker_blocks_within_one_byte_budget() {
+    let mut s = state();
+    let names: Vec<String> = (0..24).map(|index| format!("agent-{index}")).collect();
+    let mut texts = Vec::new();
+    for id in &names {
+        unfinished_agent(&mut s, id, 600 << 10);
+        texts.push(save(&mut s).into_iter().find(|block| block.id.0 == 2).unwrap());
+    }
+    let bytes: usize = names.iter().flat_map(|id| s.stream(&id.as_str().into()).unwrap().live()).map(Block::weight).sum();
+    assert!(bytes <= UNFINISHED_BYTES && bytes > UNFINISHED_BYTES / 2, "{bytes}");
+    assert_eq!((held(&s, "agent-0"), held(&s, "agent-23")), (vec![], vec![1]));
+    feed(&mut s, AgentEvent::Notice { severity: Severity::Info, text: "next".into(), detail: None });
+    save(&mut s);
+    assert_eq!(held(&s, "agent-23"), [1]);
+    for (id, before, blocks) in [("agent-23", &texts[23], vec![1, 2]), ("agent-0", &texts[0], vec![2])] {
+        finish_late(&mut s, id);
+        let saved = save(&mut s);
+        assert_eq!(saved.iter().map(|block| block.id.0).collect::<Vec<_>>(), blocks);
+        assert!(saved.iter().all(|block| !matches!(&block.body, Body::Work(group) if group.operations.iter().any(|record| record.result.status != OperationStatus::Succeeded))));
+        let answer = saved.last().unwrap();
+        assert!(matches!(&answer.body, Body::Assistant { key, text, complete: true, .. } if key.as_str() == "answer" && text == "partial and the rest"));
+        assert!(answer.revision > before.revision && answer.at_ms == before.at_ms);
+        assert!(held(&s, id).is_empty());
+        finish_late(&mut s, id);
+        assert!(!s.has_changes());
+    }
+}
+
+#[test]
+fn unfinished_worker_blocks_are_released_once_saved_without_a_connection() {
+    for saved_before in [true, false] {
+        let mut s = state();
+        unfinished_agent(&mut s, "agent", 10);
+        if saved_before {
+            save(&mut s);
+            assert!(held(&s, "agent").contains(&1));
+        }
+        feed(&mut s, AgentEvent::Disconnected { reason: DisconnectReason::ProcessExited, detail: "gone".into(), resumable: true });
+        let through = s.take_batch().unwrap().through;
+        s.release_saved(through - 1);
+        assert_eq!(held(&s, "agent").is_empty(), saved_before);
+        s.release_saved(through);
+        assert!(held(&s, "agent").is_empty());
+    }
 }

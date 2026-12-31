@@ -309,7 +309,7 @@ fn finished_agent_history_is_released_after_saving_and_stays_readable() {
         log.store.lock().unwrap().len()
     };
     let written = settle(&mut e, 0);
-    assert_eq!(held(&e), 1);
+    assert_eq!(held(&e), 0);
     let mut out = Outbox::default();
     out.emit(A, scope(), AgentEvent::TextFinished { key: "late".into(), text: "partial and the rest".into() });
     e.route(connection, out);
@@ -325,7 +325,9 @@ fn finished_agent_history_is_released_after_saving_and_stays_readable() {
     let workspaces = vec![syntra_core::records::Workspace { id: meta.workspace, root: meta.root.clone() }];
     store.create_project(syntra_core::records::Project { id: meta.project, name: "p".into(), workspaces, icon_revision: 0, has_icon: false, collapsed: false, archived: false, order: 1 }).unwrap().wait().unwrap();
     store.create_session(meta).unwrap().wait().unwrap();
-    store.commit(batches, |_, _| ()).unwrap().wait().unwrap();
+    for batch in batches {
+        store.commit(vec![batch], |_, _| ()).unwrap().wait().unwrap();
+    }
     let saved = store.blocks(A, scope(), 0..2).unwrap().wait().unwrap();
     assert!(matches!(&saved.blocks[0].body, Body::Assistant { text, .. } if text == "agent result"));
     assert!(matches!(&saved.blocks[1].body, Body::Assistant { text, complete: true, .. } if text == "partial and the rest"));
