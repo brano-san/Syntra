@@ -24,6 +24,7 @@ static STATE: AtomicU8 = AtomicU8::new(0);
 static OPEN: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static FOLDER_FAILED: AtomicBool = AtomicBool::new(false);
 static WAKER: OnceLock<std::sync::Arc<dyn crate::shell::Waker>> = OnceLock::new();
 pub fn wake_with(waker: std::sync::Arc<dyn crate::shell::Waker>) {
     if LOG.get().is_some() {
@@ -101,6 +102,8 @@ enum Kind {
     },
     Warning {
         code: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
     },
     Incident,
 }
@@ -120,7 +123,7 @@ enum Work {
     #[cfg(windows)]
     SessionEnding(SyncSender<()>),
     Entry(Entry),
-    Log(&'static str, u64, u64, u64, usize),
+    Log(journal::Line),
     Control(Command),
     Quit,
 }
@@ -171,10 +174,10 @@ pub fn active() -> bool {
 pub fn dropped() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
+pub fn journal_failed() -> bool {
+    FAILED.load(Ordering::Acquire)
+}
 pub fn status() -> Status {
-    if FAILED.load(Ordering::Acquire) {
-        return Status::Error;
-    }
     match STATE.load(Ordering::Acquire) {
         1 => Status::Saving,
         2 => Status::Saved,
@@ -185,14 +188,18 @@ pub fn status() -> Status {
 pub fn take_folder() -> Option<&'static std::path::Path> {
     OPEN.swap(false, Ordering::AcqRel).then(|| LOG.get().map(|log| log.folder.as_path())).flatten()
 }
-pub fn folder_failed() {
-    STATE.store(3, Ordering::Release)
+pub fn folder_opened(success: bool) {
+    FOLDER_FAILED.store(!success, Ordering::Release)
+}
+pub fn folder_failed() -> bool {
+    FOLDER_FAILED.load(Ordering::Acquire)
 }
 fn push(log: &Log, work: Work) -> bool {
     let writer = log.writer.get_or_init(|| match Writer::start(log.folder.clone()) {
         Ok(writer) => Some(writer),
         Err(error) => {
             eprintln!("Syntra: could not start diagnostics: {error}");
+            FAILED.store(true, Ordering::Release);
             STATE.store(3, Ordering::Release);
             None
         }
@@ -204,6 +211,9 @@ fn push(log: &Log, work: Work) -> bool {
     true
 }
 impl Log {
+    fn identifier(&self, id: u64) -> Option<u64> {
+        (id != 0).then(|| self.hash.hash_one(id))
+    }
     fn emit(&self, event: Kind) {
         push(self, Work::Entry(Entry { us: self.start.elapsed().as_micros() as u64, frame: FRAME.load(Ordering::Relaxed), seq: INPUT.load(Ordering::Relaxed), event }));
     }
@@ -213,11 +223,15 @@ pub fn command(cmd: Command) -> bool {
     if cmd == Command::Incident && !active() {
         return false;
     }
-    if matches!(cmd, Command::Export | Command::Incident | Command::Folder) {
+    if matches!(cmd, Command::Export | Command::Incident) {
         STATE.store(1, Ordering::Release)
     }
     if !push(log, Work::Control(cmd)) {
-        STATE.store(3, Ordering::Release);
+        if cmd == Command::Folder {
+            folder_opened(false);
+        } else {
+            STATE.store(3, Ordering::Release);
+        }
         return false;
     }
     if matches!(cmd, Command::Start | Command::Stop) {
@@ -228,17 +242,23 @@ pub fn command(cmd: Command) -> bool {
 pub fn slow(code: &'static str, id: u64, elapsed: std::time::Duration, threshold: u64, size: usize) {
     let elapsed = elapsed.as_millis() as u64;
     if let Some(log) = LOG.get().filter(|_| elapsed >= threshold) {
-        push(log, Work::Log(code, log.hash.hash_one(id), elapsed, threshold, size));
+        push(log, Work::Log(journal::Line { code, warning: threshold > 0, id: log.identifier(id), elapsed, threshold, size, ..Default::default() }));
     }
 }
 pub fn event(code: &'static str, id: u64) {
+    event_on_host(code, id, 0)
+}
+pub fn event_on_host(code: &'static str, id: u64, host: u64) {
     if let Some(log) = LOG.get() {
-        push(log, Work::Log(code, log.hash.hash_one(id), 0, 0, 0));
+        push(log, Work::Log(journal::Line { code, id: log.identifier(id), host: log.identifier(host), ..Default::default() }));
     }
 }
 pub fn warn(code: &'static str) {
+    warn_about(code, 0)
+}
+pub fn warn_about(code: &'static str, id: u64) {
     if let Some(log) = LOG.get() {
-        log.emit(Kind::Warning { code })
+        log.emit(Kind::Warning { code, id: log.identifier(id) })
     }
 }
 #[cfg(windows)]

@@ -216,11 +216,11 @@ impl Engine {
     }
 
     pub(super) fn connect(&mut self, target: Target) {
-        syntra_gfx::diagnostics::event(if target.is_local() { "host.connect" } else { "wsl.connect" }, 0);
         if self.hosts.contains_key(&target) {
             return;
         }
         let generation = ConnectionId::fresh();
+        syntra_gfx::diagnostics::event(if target.is_local() { "host.connect" } else { "wsl.connect" }, generation.0);
         self.hosts.insert(target.clone(), Host { generation, ready: false, connecting_until: self.now + CONNECT });
         self.emit(Update::Host { target: target.clone(), status: HostStatus::Connecting });
         if let Err(e) = self.ports.host.send(HostCommand::Connect { target, generation }) {
@@ -651,7 +651,7 @@ impl Engine {
         match event {
             HostEvent::Ready { generation, facts } => self.ready(generation, facts),
             HostEvent::Lost { generation, reason } => {
-                syntra_gfx::diagnostics::warn("host.lost");
+                syntra_gfx::diagnostics::warn_about("host.lost", generation.0);
                 if self.hosts.values().any(|h| h.generation == generation) {
                     self.report.left_running = None;
                 }
@@ -663,13 +663,14 @@ impl Engine {
             }
             HostEvent::Spawned { connection, executable } => self.spawned(connection, executable),
             HostEvent::SpawnFailed { connection, error } => {
-                syntra_gfx::diagnostics::warn(match error.kind {
+                let code = match error.kind {
                     HostErrorKind::NotFound => "provider.spawn.missing",
                     HostErrorKind::ForeignExecutable => "provider.spawn.foreign",
                     HostErrorKind::TargetMismatch => "provider.spawn.target",
                     HostErrorKind::PermissionDenied => "provider.spawn.permission",
                     _ => "provider.spawn.failed",
-                });
+                };
+                syntra_gfx::diagnostics::warn_about(code, connection.0);
                 let Some(p) = self.processes.get(&connection) else { return };
                 let (reason, setup) = match error.kind {
                     HostErrorKind::NotFound => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.to_string() }),
@@ -710,6 +711,7 @@ impl Engine {
             }
             HostEvent::Written { connection, tag } => self.written(connection, tag),
             HostEvent::Exited { connection, code, signal, stderr_tail, truncated, cleanup } => {
+                syntra_gfx::diagnostics::event("provider.exited", connection.0);
                 let Some(p) = self.processes.get_mut(&connection) else { return };
                 let probing = p.catalog_owner && p.probe_until.is_some();
                 let scope = p.scope.clone();
@@ -816,7 +818,7 @@ impl Engine {
                 continue;
             }
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && p.probe_until.is_some()) {
-                syntra_gfx::diagnostics::warn("provider.probe.timeout");
+                syntra_gfx::diagnostics::warn_about("provider.probe.timeout", conn.0);
                 let reason = format!("{} {} {}", phrase!("The provider did not respond within", "Провайдер не ответил за"), PROBE.as_secs(), phrase!("s. Check network access and CLI sign-in, then retry.", "с. Проверьте сеть и вход в CLI, затем повторите попытку."));
                 self.emit(Update::Setup { login: p.scope.login, target: p.scope.target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason } });
             }

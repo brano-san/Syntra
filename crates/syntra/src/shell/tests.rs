@@ -6,9 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Counter {
     requests: usize,
     redraws: usize,
+    activations: usize,
 }
 
 impl WindowCx for Counter {
+    fn activate(&mut self) {
+        self.activations += 1;
+    }
     fn attention(&mut self) {
         self.requests += 1;
     }
@@ -87,4 +91,24 @@ fn a_late_opener_failure_reaches_the_window() {
     asks.send(Ask::Failed("The browser did not open")).unwrap();
     shell.event(Event::Wake, &mut cx);
     assert!(cx.redraws > 0 && asks.is_empty());
+}
+
+#[test]
+fn a_notification_click_does_not_restore_the_window_during_shutdown() {
+    use crate::notifications::Response;
+    let mut shell = Shell::new(false);
+    let mut cx = Counter::default();
+    let (requests, _pending) = bounded(4);
+    let (clicks, responses) = bounded(4);
+    shell.desktop = Some(Desktop::connected(requests, responses));
+    assert!(clicks.try_send(Response::Activate(None)).is_ok());
+    shell.settle(&mut cx);
+    assert_eq!(cx.activations, 1);
+    shell.app.event(Event::CloseRequested, &mut cx);
+    assert!(shell.app.should_hide());
+    assert!(clicks.try_send(Response::Activate(None)).is_ok());
+    assert!(clicks.try_send(Response::ActivateWith(None, "token".into())).is_ok());
+    shell.settle(&mut cx);
+    assert!(clicks.is_empty());
+    assert_eq!(cx.activations, 1);
 }

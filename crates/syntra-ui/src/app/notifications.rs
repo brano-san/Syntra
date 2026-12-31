@@ -92,12 +92,12 @@ pub(super) struct Progress {
 }
 
 fn final_reply(before: &SessionStatus, after: &SessionStatus, batch: &Batch) -> Option<(BlockId, u64)> {
-    if after.turn.is_some() || after.finished_turns <= before.finished_turns || after.last_outcome != Some(TurnOutcome::Completed) || before.turn.as_ref().is_some_and(|t| t.interrupting || matches!(t.origin, TurnOrigin::Worker { .. })) {
+    if after.turn.is_some() || after.finished_turns <= before.finished_turns || after.last_outcome != Some(TurnOutcome::Completed) || before.turn.as_ref().is_some_and(|t| t.interrupting) {
         return None;
     }
     let id = after.last_finished_turn.as_ref()?;
     let turn = batch.changes.iter().find_map(|ch| match ch {
-        Change::Turn(t) if &t.turn == id && t.completed && t.user_prompt != Some(false) => Some(t),
+        Change::Turn(t) if &t.turn == id && t.completed => Some(t),
         _ => None,
     })?;
     batch.changes.iter().rev().find_map(|ch| {
@@ -417,8 +417,8 @@ impl App {
                     events.push((Some(a.block), Key::Request(a.request.id), if question { Kind::Question } else { Kind::Permission }));
                 }
             }
-            let ignored = before.turn.as_ref().is_some_and(|t| t.interrupting || matches!(t.origin, TurnOrigin::Worker { .. }));
-            if !ignored && s.finished_turns > before.finished_turns && matches!(s.last_outcome, Some(TurnOutcome::Failed { .. } | TurnOutcome::Unknown)) {
+            let interrupted = before.turn.as_ref().is_some_and(|t| t.interrupting);
+            if !interrupted && s.finished_turns > before.finished_turns && matches!(s.last_outcome, Some(TurnOutcome::Failed { .. } | TurnOutcome::Unknown)) {
                 if let Some(id) = &s.last_finished_turn {
                     let key = Key::Turn(s.connection, id.clone());
                     let turn = b.changes.iter().find_map(|ch| match ch {
@@ -429,10 +429,10 @@ impl App {
                     failure = Some((turn.and_then(|t| t.end.checked_sub(1)).map(BlockId), key, kind));
                 }
             }
-            if ignored || (s.finished_turns > before.finished_turns && s.last_outcome == Some(TurnOutcome::Interrupted)) {
+            if interrupted || (s.finished_turns > before.finished_turns && s.last_outcome == Some(TurnOutcome::Interrupted)) {
                 failure = None;
             } else if let Link::Lost { reason, .. } = &s.link {
-                if *reason != DisconnectReason::Requested && !matches!(before.link, Link::Lost { .. }) && failure.is_none() && before.turn.is_some() && before.failure.is_none() {
+                if *reason != DisconnectReason::Requested && !matches!(before.link, Link::Lost { .. }) && failure.is_none() && (before.turn.is_some() || workers_before().has_running_agents()) && before.failure.is_none() {
                     failure = Some((None, Key::Lost(before.connection), Kind::Lost));
                 }
             }

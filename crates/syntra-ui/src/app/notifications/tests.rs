@@ -402,3 +402,97 @@ fn old_profiles_keep_their_choice_and_title_and_detail_toggles_are_independent()
     assert!(!app.settings.notifications.show_titles());
     assert!(app.settings.notifications.previews);
 }
+
+fn wake_turn(app: &mut App, state: &mut SessionState, id: SessionId, turn: &str) {
+    feed(state, id, AgentEvent::TurnStarted { turn: turn.into(), origin: TurnOrigin::Worker { id: "build".into() } });
+    publish(app, state);
+}
+
+fn end_turn(app: &mut App, state: &mut SessionState, id: SessionId, turn: &str, outcome: TurnOutcome) {
+    feed(state, id, AgentEvent::TextFinished { key: turn.into(), text: "private".into() });
+    feed(state, id, AgentEvent::TurnEnded { turn: turn.into(), outcome });
+    publish(app, state);
+}
+
+#[test]
+fn an_automatic_turn_after_a_background_task_notifies_once() {
+    for (outcome, body) in [(TurnOutcome::Completed, "Работа завершена"), (TurnOutcome::Failed { message: "private".into() }, "Работа остановлена")] {
+        let (mut app, id, mut state) = live();
+        app.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
+        start(&mut state, id);
+        worker_event(&mut state, id, "build", WorkerKind::Task, WorkerStatus::Running);
+        publish(&mut app, &mut state);
+        app.update(Update::Session(finish(&mut state, id, TurnOutcome::Completed)));
+        app.drain_background();
+        assert_eq!(take(&mut app).body, "Работа завершена");
+        worker_event(&mut state, id, "build", WorkerKind::Task, WorkerStatus::Completed);
+        wake_turn(&mut app, &mut state, id, "wake");
+        assert!(app.next_notification().is_none());
+        end_turn(&mut app, &mut state, id, "wake", outcome);
+        assert_eq!(take(&mut app).body, body);
+    }
+}
+
+#[test]
+fn automatic_turns_are_merged_until_the_last_subagent_finishes() {
+    let (mut app, id, mut state) = live();
+    start(&mut state, id);
+    for name in ["build", "two"] {
+        worker_event(&mut state, id, name, WorkerKind::Agent, WorkerStatus::Running);
+    }
+    app.update(Update::Session(finish(&mut state, id, TurnOutcome::Completed)));
+    app.drain_background();
+    worker_event(&mut state, id, "build", WorkerKind::Agent, WorkerStatus::Completed);
+    wake_turn(&mut app, &mut state, id, "wake");
+    end_turn(&mut app, &mut state, id, "wake", TurnOutcome::Completed);
+    assert!(app.next_notification().is_none());
+    worker_event(&mut state, id, "two", WorkerKind::Agent, WorkerStatus::Completed);
+    publish(&mut app, &mut state);
+    assert_eq!(take(&mut app).body, "Работа завершена");
+}
+
+#[test]
+fn an_interrupted_automatic_turn_stays_silent() {
+    let (mut app, id, mut state) = live();
+    wake_turn(&mut app, &mut state, id, "wake");
+    assert!(state.interrupting(&"wake".into()));
+    publish(&mut app, &mut state);
+    end_turn(&mut app, &mut state, id, "wake", TurnOutcome::Failed { message: "aborted".into() });
+    assert!(app.next_notification().is_none());
+}
+
+#[test]
+fn a_lost_connection_notifies_while_a_subagent_runs_and_not_when_idle() {
+    for (kind, expected) in [(Some(WorkerKind::Agent), 1), (Some(WorkerKind::Task), 0), (None, 0)] {
+        let (mut app, id, mut state) = live();
+        start(&mut state, id);
+        if let Some(kind) = kind {
+            worker_event(&mut state, id, "one", kind, WorkerStatus::Running);
+        }
+        app.update(Update::Session(finish(&mut state, id, TurnOutcome::Completed)));
+        app.drain_background();
+        while app.next_notification().is_some() {}
+        feed(&mut state, id, AgentEvent::Disconnected { reason: DisconnectReason::TargetLost, detail: "private".into(), resumable: true });
+        publish(&mut app, &mut state);
+        let alerts: Vec<_> = std::iter::from_fn(|| app.next_notification()).collect();
+        assert_eq!(alerts.len(), expected, "{alerts:?}");
+        assert!(alerts.iter().all(|alert| matches!(alert, Request::Show(alert) if alert.body == "Работа остановлена")));
+    }
+}
+
+#[test]
+fn hidden_titles_keep_a_prompt_derived_name_out_of_the_alert() {
+    for shown in [false, true] {
+        let (mut app, id, mut state) = live();
+        app.settings.notifications.previews = true;
+        app.settings.notifications.titles = Some(shown);
+        let title = titles::local("Fire Ivan Petrov on Friday").unwrap();
+        app.chats.get_mut(&id).unwrap().meta.title = title.clone();
+        start(&mut state, id);
+        app.update(Update::Session(finish(&mut state, id, TurnOutcome::Completed)));
+        app.drain_background();
+        let alert = take(&mut app);
+        assert_eq!(alert.title.contains(&title), shown);
+        assert!(!alert.body.contains(&title));
+    }
+}

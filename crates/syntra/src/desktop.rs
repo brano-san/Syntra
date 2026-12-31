@@ -10,7 +10,7 @@ use syntra_core::target::{Target, TargetPath};
 use syntra_core::transcript::Block;
 use syntra_gfx::shell::Waker;
 use syntra_host::proto::{Reply, Request};
-use syntra_ui::effect::{DecodedImage, Effect, OpenAction, Update};
+use syntra_ui::effect::{DecodedImage, Effect, OpenAction, Update, opens_directly};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::ops::Range;
@@ -24,7 +24,7 @@ use syntra_windows as platform;
 
 const PASTE_FOLDER: &str = ".local/share/syntra/attachments";
 const READ_STEP: u32 = 512 << 10;
-const MEDIA: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "pdf"];
+#[cfg(unix)]
 const TEXTS: &[&str] = &["txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "rs", "c", "cpp", "h", "css"];
 
 pub enum SaveSource {
@@ -89,14 +89,11 @@ fn native_path(source: &TargetPath) -> Result<PathBuf> {
     }
 }
 
-fn listed(path: &Path, extensions: &[&str]) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| extensions.iter().any(|known| known.eq_ignore_ascii_case(e)))
-}
-
 #[cfg(unix)]
 fn executable_text(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    listed(path, TEXTS) && path.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    let text = path.extension().and_then(|e| e.to_str()).is_some_and(|e| TEXTS.iter().any(|known| known.eq_ignore_ascii_case(e)));
+    text && path.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(not(unix))]
@@ -105,7 +102,7 @@ fn executable_text(_: &Path) -> bool {
 }
 
 fn open_document(path: &Path) -> bool {
-    if !(listed(path, MEDIA) || listed(path, TEXTS)) || !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) || executable_text(path) {
+    if !path.to_str().is_some_and(opens_directly) || !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) || executable_text(path) {
         return false;
     }
     let mut magic = [0u8; 4];
@@ -178,12 +175,19 @@ impl Desktop {
         send(&self.asks, self.waker.as_ref(), ask)
     }
 
-    fn launch(&self, target: Launch<'_>, message: &'static str) -> Result<()> {
+    fn start(&self, target: Launch<'_>, message: &'static str) -> bool {
         let (asks, waker) = (self.asks.clone(), self.waker.clone());
-        opened(target.start(move || drop(send(&asks, waker.as_ref(), Ask::Failed(message)))), message)
+        target.start(move || drop(send(&asks, waker.as_ref(), Ask::Failed(message))))
+    }
+
+    fn launch(&self, target: Launch<'_>, message: &'static str) -> Result<()> {
+        opened(self.start(target, message), message)
     }
 }
 
+const NOT_OPENED: &str = phrase!("Check access and the default application for this file type.", "Проверьте права доступа и приложение по умолчанию для этого типа файлов.");
+const NOT_REVEALED: &str = phrase!("The file manager could not show this item. Check that the folder still exists.", "Файловый менеджер не смог показать объект. Проверьте, существует ли папка.");
+const UNCERTAIN_SHOWN: &str = phrase!("It is shown in its folder: Syntra could not rule out that this file is a program or script.", "Файл показан в папке: Syntra не смогла исключить, что это программа или сценарий.");
 const EXECUTABLE_SHOWN: &str = phrase!(
     "The file is marked as executable, so Syntra shows it in the file manager instead of opening it. Clear the executable permission to open it here.",
     "Файл помечен как исполняемый, поэтому Syntra показывает его в файловом менеджере и не открывает. Чтобы открыть файл отсюда, снимите разрешение на выполнение."
@@ -199,6 +203,15 @@ fn opened(success: bool, message: &'static str) -> Result<()> {
     } else {
         Err(Error::Service(message.into()))
     }
+}
+
+fn open_or_reveal(path: &Path, open: impl FnOnce(&Path, &'static str) -> bool, show: impl FnOnce(&Path, &'static str) -> bool) -> Result<()> {
+    if open_document(path) || path.is_dir() {
+        return opened(open(path, NOT_OPENED), NOT_OPENED);
+    }
+    let (hidden, shown) = if executable_text(path) { (EXECUTABLE_HIDDEN, EXECUTABLE_SHOWN) } else { (NOT_REVEALED, UNCERTAIN_SHOWN) };
+    opened(show(path, hidden), hidden)?;
+    Err(Error::Service(shown.into()))
 }
 
 impl WorkPort for Desktop {
@@ -279,9 +292,8 @@ impl WorkPort for Desktop {
     fn resource(&self, source: TargetPath, action: OpenAction, _line: Option<u32>, image: Option<DecodedImage>, _cancel: &Cancellation) -> Result<()> {
         let path = native_path(&source)?;
         match action {
-            OpenAction::Open if open_document(&path) || path.is_dir() => self.launch(Launch::Path(&path), phrase!("Check access and the default application for this file type.", "Проверьте права доступа и приложение по умолчанию для этого типа файлов.")),
-            OpenAction::Open if executable_text(&path) => self.launch(Launch::Reveal(&path), EXECUTABLE_HIDDEN).and(Err(Error::Service(EXECUTABLE_SHOWN.into()))),
-            OpenAction::Open | OpenAction::Reveal => self.launch(Launch::Reveal(&path), phrase!("The file manager could not show this item. Check that the folder still exists.", "Файловый менеджер не смог показать объект. Проверьте, существует ли папка.")),
+            OpenAction::Open => open_or_reveal(&path, |path, late| self.start(Launch::Path(path), late), |path, late| self.start(Launch::Reveal(path), late)),
+            OpenAction::Reveal => self.launch(Launch::Reveal(&path), NOT_REVEALED),
             OpenAction::Preview(_) => Err(Error::Unsupported),
             OpenAction::CopyImage => self.ask(Ask::CopyPng(encode_png(&image.ok_or(Error::InvalidData)?)?)),
             OpenAction::Save => {

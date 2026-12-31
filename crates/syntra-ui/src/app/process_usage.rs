@@ -16,6 +16,14 @@ fn description(resources: Resources, ru: bool) -> String {
     format!("CPU {}   RAM {}", cpu(resources), memory(resources, ru))
 }
 
+fn shared(name: &str, chats: usize, l: Lang) -> String {
+    if chats == 0 {
+        return name.into();
+    }
+    let noun = if l.0 { ["чат", "чата", "чатов"][l.plural(chats)] } else { ["chat", "chats", "chats"][l.plural(chats)] };
+    format!("{name} · {chats} {noun}")
+}
+
 fn status(usage: Option<&ProcessUsage>, ru: bool) -> Option<&'static str> {
     match usage {
         None => Some(if ru { "Собираем данные…" } else { "Measuring…" }),
@@ -79,6 +87,34 @@ impl App {
         width - slot
     }
 
+    fn connected_chats(&self, connection: ConnectionId) -> impl Iterator<Item = &Chat> {
+        self.chats.values().filter(move |c| c.status.connection == Some(connection))
+    }
+
+    fn process_row(&self, provider: ProviderKind, connection: ConnectionId, data: Resources) -> Item {
+        let l = self.lang();
+        let (name, help) = match self.connected_chats(connection).next() {
+            Some(chat) => {
+                let target = &chat.meta.root.target;
+                let title = chat.title(l);
+                let environment = l.target(target);
+                if provider == ProviderKind::Codex {
+                    let name = shared(&environment, self.connected_chats(connection).count(), l);
+                    (name, environment)
+                } else if target.is_local() {
+                    (title.to_string(), format!("{title}\n{environment}"))
+                } else {
+                    (format!("{title} · {environment}"), format!("{title}\n{environment}"))
+                }
+            }
+            None if l.0 => ("Без чата".into(), "Проверка аккаунта, вопрос вне чата или чат, который ещё подключается".into()),
+            None => ("No chat".into(), "Account check, side question or a chat that is still connecting".into()),
+        };
+        let mut row = Item::new(name, Action::Disabled).decor(Decor::Process(data)).value(&description(data, l.0)).tip(help);
+        row.indent = 1;
+        row
+    }
+
     pub(super) fn process_rows(&self) -> Vec<Item> {
         let ru = self.lang().0;
         let usage = self.process_usage.as_ref();
@@ -90,7 +126,14 @@ impl App {
         ];
         if let Some(usage) = usage {
             for &(provider, data) in &usage.agents {
-                rows.push(entry(if provider == ProviderKind::Claude { "Claude Code" } else { provider.label() }, data));
+                let name = if provider == ProviderKind::Claude { "Claude Code" } else { provider.label() };
+                let processes: Vec<_> = usage.processes.iter().filter(|p| p.0 == provider).collect();
+                if let (ProviderKind::Codex, [(_, connection, _)]) = (provider, processes.as_slice()) {
+                    rows.push(entry(&shared(name, self.connected_chats(*connection).count(), self.lang()), data));
+                    continue;
+                }
+                rows.push(entry(name, data));
+                rows.extend(processes.into_iter().map(|&(provider, connection, data)| self.process_row(provider, connection, data)));
             }
         }
         if let Some(text) = status(usage, ru) {
@@ -101,7 +144,7 @@ impl App {
     }
 }
 
-pub(super) fn row<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, name: &str, resources: Resources, header: bool) {
+pub(super) fn row<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, name: &str, resources: Resources, header: bool, indent: usize) {
     let (p, k) = (ui.palette, ui.scale);
     let r = r.inset(10. * k, 0.);
     let color = if header { p.secondary } else { p.text };
@@ -110,8 +153,10 @@ pub(super) fn row<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, name: &str, resou
     let mem_width = (ui.measure("9999 MB", Style::Code).ceil() + 6. * k).min(0.39 * r.w);
     let cpu_width = (ui.measure("100%", Style::Code).ceil() + 6. * k).min(0.24 * r.w);
     let label_width = (r.w - mem_width - cpu_width - 18. * k).max(0.);
+    let inset = indent as f32 * 12. * k;
+    let label_width = (label_width - inset).max(0.);
     let label = rows::middle(ui, name, label_width, label_style);
-    ui.label(Rect { w: label_width, ..r }, &label, label_style, color);
+    ui.label(Rect { x: r.x + inset, w: label_width, ..r }, &label, label_style, if indent > 0 { p.secondary } else { color });
     if header {
         ui.gfx.dl.rect(Rect::new(r.x, r.bottom() - k, r.w, k), p.border);
     }

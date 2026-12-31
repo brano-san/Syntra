@@ -66,7 +66,8 @@ impl Viewer {
         if self.more {
             let labels = [(Step::Copy, l.t(L::CopyPath)), (Step::Open, ui.say("Open externally", "Открыть в системе")), (Step::Reveal, l.t(L::Reveal))];
             let mut x = r.x + 8. * k;
-            for (step, name) in labels {
+            let direct = crate::effect::opens_directly(&self.page.source.path);
+            for (step, name) in labels.into_iter().filter(|(step, _)| direct || *step != Step::Open) {
                 let w = ui.measure(name, Style::Control).ceil() + 18. * k;
                 if x + w > r.right() - 8. * k {
                     bottom += size;

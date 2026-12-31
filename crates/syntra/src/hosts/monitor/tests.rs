@@ -12,7 +12,7 @@ fn process_usage_counts_shared_workers_once_and_resets_reused_pids() {
     let sample = |deltas: &mut Deltas, t: u64, start: u64, ns: u64| {
         let mut data = Reading::default();
         for (host, agent) in [(1, ProviderKind::Codex), (1, ProviderKind::Codex), (2, ProviderKind::Claude), (2, ProviderKind::Claude)] {
-            deltas.record(&mut data, now + Duration::from_secs(t), Some(4), Some(ConnectionId(host)), Some(agent), reading(42, start, ns));
+            deltas.record(&mut data, now + Duration::from_secs(t), Some(4), Some(ConnectionId(host)), Some((agent, ConnectionId(host + 10))), reading(42, start, ns));
         }
         data.finish()
     };
@@ -27,6 +27,24 @@ fn process_usage_counts_shared_workers_once_and_resets_reused_pids() {
     assert_eq!(sample(&mut deltas, 4, 101, 3_000_000_050), cold);
     assert_eq!(sample(&mut deltas, 6, 101, 0), cold);
     assert_eq!(sample(&mut deltas, 20, 101, 100), cold);
+}
+
+#[test]
+fn process_usage_separates_claude_processes_and_keeps_their_sum() {
+    let now = Instant::now();
+    let mut deltas = Deltas::default();
+    let mut data = ProcessUsage::default();
+    for t in [0, 2] {
+        let mut next = Reading::default();
+        for (process, owner, load) in [(1, (ProviderKind::Claude, 21), 1), (2, (ProviderKind::Claude, 22), 3), (3, (ProviderKind::Claude, 22), 1), (4, (ProviderKind::Codex, 23), 2)] {
+            deltas.record(&mut next, now + Duration::from_secs(t), Some(4), Some(ConnectionId(1)), Some((owner.0, ConnectionId(owner.1))), reading(process, 100, t * load * 400_000_000));
+        }
+        data = next.finish();
+    }
+    let row = |cpu, ram| Resources { cpu_percent: Some(cpu), ram_mb: Some(ram) };
+    assert_eq!(data.processes, [(ProviderKind::Claude, ConnectionId(21), row(10, 12)), (ProviderKind::Claude, ConnectionId(22), row(40, 24)), (ProviderKind::Codex, ConnectionId(23), row(20, 12))]);
+    assert_eq!(data.agents, [(ProviderKind::Claude, row(50, 36)), (ProviderKind::Codex, row(20, 12))]);
+    assert_eq!(data.total, row(70, 48));
 }
 
 #[derive(Default)]

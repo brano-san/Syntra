@@ -468,8 +468,9 @@ impl Shell {
     #[cfg(target_os = "linux")]
     fn open_diagnostics(&self, folder: &'static Path, _: &mut dyn WindowCx) {
         let publish = self.runtime.as_ref().map(Runtime::publisher);
+        syntra_gfx::diagnostics::folder_opened(true);
         let failed = move || {
-            syntra_gfx::diagnostics::folder_failed();
+            syntra_gfx::diagnostics::folder_opened(false);
             if let Some(publish) = &publish {
                 let message = phrase!("The log folder did not open. Check your file manager and install xdg-desktop-portal or xdg-utils.", "Папка журналов не открылась. Проверьте файловый менеджер и установите xdg-desktop-portal или xdg-utils.");
                 publish(Update::Failure { session: None, message: message.into() });
@@ -488,9 +489,7 @@ impl Shell {
 
     #[cfg(not(target_os = "linux"))]
     fn open_diagnostics(&self, folder: &'static Path, cx: &mut dyn WindowCx) {
-        if !cx.open_path(folder) {
-            syntra_gfx::diagnostics::folder_failed()
-        }
+        syntra_gfx::diagnostics::folder_opened(cx.open_path(folder));
     }
 
     fn settle(&mut self, cx: &mut dyn WindowCx) {

@@ -1,4 +1,5 @@
 use syntra_core::event::{Capabilities, ModelInfo, ProviderKind};
+use syntra_core::ids::ConnectionId;
 pub use syntra_core::records::*;
 use syntra_core::target::{Target, TargetFacts};
 
@@ -13,6 +14,7 @@ pub struct ProcessUsage {
     pub total: Resources,
     pub syntra: Resources,
     pub agents: Vec<(ProviderKind, Resources)>,
+    pub processes: Vec<(ProviderKind, ConnectionId, Resources)>,
     pub partial: bool,
 }
 
