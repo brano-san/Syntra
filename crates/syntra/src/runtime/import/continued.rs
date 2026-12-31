@@ -26,6 +26,7 @@ enum Task {
 #[derive(Default)]
 pub(crate) struct Look {
     pub checked: bool,
+    pub read: bool,
     pub torn: bool,
     pub prompts: u32,
     pub steps: u32,
@@ -244,7 +245,7 @@ impl Roots {
 
     pub(super) fn look(&self, port: &dyn WorkPort, cancel: &Cancellation, session: &NativeId, mark: Option<&SessionMark>, stopped_ms: i64, generation: &NativeId) -> Result<Look> {
         let (files, complete) = self.session_files(port, cancel, session)?;
-        let mut look = Look { checked: complete && files.len() == 1, ..Look::default() };
+        let mut look = Look { checked: complete && files.len() == 1, read: complete && !files.is_empty(), ..Look::default() };
         let mut stamp = Sha256::new();
         for relative in &files {
             let tail = match self.tail(port, cancel, relative, mark) {
@@ -252,6 +253,7 @@ impl Roots {
                 Err(error) if interrupted(&error) => return Err(error),
                 Err(_) => {
                     look.checked = false;
+                    look.read = false;
                     continue;
                 }
             };
@@ -260,6 +262,7 @@ impl Roots {
             stamp.update(tail.stat.modified_ms.to_le_bytes());
             look.modified_ms = look.modified_ms.max(tail.stat.modified_ms);
             look.checked &= tail.known && !tail.moved;
+            look.read &= !tail.moved;
             look.torn |= tail.moved || !tail.data.is_empty() && !tail.data.ends_with(b"\n");
             let begin = mark.filter(|_| tail.known).map_or(0, |mark| mark.size);
             let cut = tail.start > begin;

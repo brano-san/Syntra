@@ -27,6 +27,7 @@ pub(super) struct Scheduler {
 
 struct Retry {
     count: u8,
+    unchecked: u8,
     after: Instant,
 }
 
@@ -37,11 +38,17 @@ struct Busy {
     after: Instant,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    steps: u32,
+    checked: bool,
+}
+
 struct Check {
     until: Instant,
     asked: Option<(ConnectionId, i64)>,
     look: Option<NativeId>,
-    seen: Option<u32>,
+    seen: Option<Seen>,
     manual: bool,
 }
 
@@ -50,7 +57,7 @@ struct Attempt {
     key: NativeId,
     authorization: Phase,
     look: Option<(NativeId, Instant)>,
-    seen: u32,
+    seen: Seen,
     manual: bool,
     sent: bool,
     turn: Option<NativeId>,
@@ -63,6 +70,12 @@ pub(super) fn replaces_wait(command: &AgentCommand) -> bool {
         AgentCommand::Interrupt { .. } | AgentCommand::Compact => true,
         AgentCommand::Codex { op, args, .. } => matches!(op, syntra_core::command::CodexOperation::Review) || !args.is_empty(),
         _ => false,
+    }
+}
+
+impl Seen {
+    fn confirmed_by(self, look: &import::Look) -> bool {
+        look.checked || look.read && !self.checked
     }
 }
 
@@ -155,13 +168,33 @@ impl Engine {
             self.failure(Some(id), self.local(syntra_core::phrase!("The provider did not respond. Nothing was sent. Try again.", "Провайдер не ответил. Ничего не отправлено. Повторите попытку.")));
             return;
         }
-        let count = self.continuation.retries.get(&id).map_or(0, |retry| retry.count);
+        let (count, unchecked) = self.continuation.retries.get(&id).map_or((0, 0), |retry| (retry.count, retry.unchecked));
         if count >= RETRY_COUNT {
             self.review_wait(id);
             return;
         }
         let delay = (RETRY_FLOOR * (1 << count.min(5))).min(RETRY_CEILING);
-        self.continuation.retries.insert(id, Retry { count: count + 1, after: self.now + delay });
+        self.continuation.retries.insert(id, Retry { count: count + 1, unchecked, after: self.now + delay });
+    }
+
+    fn postpone_unchecked(&mut self, id: SessionId, manual: bool) {
+        self.release_attempt(id);
+        self.forget_context(id);
+        self.leave_stale(id);
+        if manual {
+            let reason = syntra_core::phrase!("Could not check whether this session was used in another program. Nothing was sent. Try again.", "Не удалось проверить, использовалась ли эта сессия в другой программе. Ничего не отправлено. Повторите попытку.");
+            self.failure(Some(id), self.local(reason));
+        } else {
+            let (count, unchecked) = self.continuation.retries.get(&id).map_or((0, 0), |retry| (retry.count, retry.unchecked));
+            if unchecked >= CHANGED_CHECKS {
+                self.review_wait(id);
+                return;
+            }
+            let after = self.now + RETRY_FLOOR * (1 << unchecked);
+            self.continuation.retries.insert(id, Retry { count, unchecked: unchecked + 1, after });
+        }
+        self.save_limits();
+        self.reconcile_limits();
     }
 
     fn review_wait(&mut self, id: SessionId) {
@@ -180,14 +213,7 @@ impl Engine {
             return;
         }
         let id = match effect {
-            Effect::DeleteSession { session }
-            | Effect::ClearSession { session, .. }
-            | Effect::Recover { session, .. }
-            | Effect::RestartClaude { session, .. }
-            | Effect::SandboxClaude { session, .. }
-            | Effect::Queue { session, action: QueueAction::Continue, .. }
-            | Effect::EditSession { session, edit: SessionEdit::Archived(true) | SessionEdit::Settings(_) } => *session,
-            Effect::Submit(sub) | Effect::ConfirmedSlash { submission: sub, .. } => sub.session,
+            Effect::DeleteSession { session } | Effect::ClearSession { session, .. } | Effect::EditSession { session, edit: SessionEdit::Archived(true) | SessionEdit::Settings(_) } => *session,
             Effect::DeleteProject { project } | Effect::SaveProject(syntra_core::records::Project { id: project, archived: true, .. }) => {
                 let ids: Vec<_> = self
                     .quota
@@ -216,10 +242,6 @@ impl Engine {
         if !self.continuation.attempts.get(&id).is_some_and(|a| a.sent) || self.wait(id).is_some_and(|w| w.phase == Phase::Review) {
             self.forget_wait(id);
         }
-    }
-
-    fn stop_pending(&self, id: SessionId, conn: ConnectionId, turn: &TurnOrigin) -> bool {
-        self.sessions.get(&id).is_some_and(|s| s.stops_turn(conn, turn))
     }
 
     pub(super) fn limit_signal(&mut self, id: SessionId, conn: ConnectionId, limit: UsageLimit) {
@@ -321,7 +343,7 @@ impl Engine {
                 let s = self.sessions.get(&id)?;
                 let status = s.state.status();
                 let ready = status.ready.as_ref()?;
-                if status.turn.as_ref().is_none_or(|t| t.interrupting || matches!(t.origin, TurnOrigin::Worker { .. }) || self.stop_pending(id, conn, &t.origin)) {
+                if status.turn.as_ref().is_none_or(|t| matches!(t.origin, TurnOrigin::Worker { .. }) || s.was_stopped(conn, &t.id)) {
                     return None;
                 }
                 let scope = s.scope();
@@ -708,12 +730,14 @@ impl Engine {
             self.wait_for_session(id, manual);
         } else if look.prompts > 0 && !(manual && look.records.is_empty()) {
             self.take_over(id, look.records);
-        } else if seen.is_some_and(|steps| look.checked && look.steps != steps) && self.continuation.busy.get(&id).is_none_or(|busy| busy.count < CHANGED_CHECKS) {
+        } else if seen.is_some_and(|seen| !seen.confirmed_by(&look) && (seen.checked || !manual)) {
+            self.postpone_unchecked(id, manual);
+        } else if seen.is_some_and(|seen| seen.confirmed_by(&look) && look.steps != seen.steps) && self.continuation.busy.get(&id).is_none_or(|busy| busy.count < CHANGED_CHECKS) {
             self.wait_for_session(id, manual);
         } else if seen.is_some() {
             self.send_continuation(id);
         } else {
-            self.join_session(id, look.steps, look.steps > 0 || !look.checked);
+            self.join_session(id, Seen { steps: look.steps, checked: look.checked });
         }
     }
 
@@ -767,17 +791,17 @@ impl Engine {
         self.reconcile_limits();
     }
 
-    fn join_session(&mut self, id: SessionId, steps: u32, stale: bool) {
+    fn join_session(&mut self, id: SessionId, seen: Seen) {
         if let Some(c) = self.continuation.checks.get_mut(&id) {
             c.look = None;
-            c.seen = Some(steps);
+            c.seen = Some(seen);
             c.until = self.now + CHECK_TIMEOUT;
         }
         if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id && w.busy) {
             w.busy = false;
             self.save_limits();
         }
-        if stale {
+        if seen.steps > 0 || !seen.checked {
             self.forget_context(id);
             self.leave_stale(id);
         }

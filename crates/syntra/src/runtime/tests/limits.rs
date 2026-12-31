@@ -694,9 +694,9 @@ pub(super) fn session_file(request: Request, content: &[u8], copies: usize, modi
                 "projects" => (0..=copies).map(|copy| format!("-project{copy}")).collect(),
                 "sessions" => vec!["2026".into()],
                 "2026" => vec!["01".into()],
-                "01" if path.ends_with("2026/01") => vec!["01".into()],
-                "01" => vec![rollout],
-                "archived_sessions" => vec![rollout; copies],
+                "01" if path.ends_with("2026/01") => (1..=copies + 1).map(|day| format!("0{day}")).collect(),
+                "01" | "02" => vec![rollout],
+                "archived_sessions" => Vec::new(),
                 _ => vec![format!("{THREAD}.jsonl")],
             };
             Reply::Entries { entries: names.into_iter().map(|name| DirEntry { directory: !name.ends_with(".jsonl"), name, size }).collect(), truncated: false }
@@ -901,33 +901,30 @@ fn outcome(e: &Engine, log: &Log, old: Option<ConnectionId>) -> Outcome {
 fn a_reset_continues_shows_or_waits_without_a_question() {
     use Outcome::*;
     type Change = fn(ProviderKind, &str) -> Option<String>;
-    let table: [(&str, bool, usize, Change, Outcome); 17] = [
-        ("unchanged", true, 0, |_, old| Some(old.into()), Sent),
-        ("late answer", true, 0, |p, old| Some(old.to_owned() + &answer(p, "late", LATER)), Sent),
-        ("late service records", true, 0, |_, old| Some(old.to_owned() + "{\"type\":\"file-history-snapshot\"}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"}}\n{\"type\":\"future\"}\n"), Sent),
-        ("broken line", true, 0, |_, old| Some(old.to_owned() + "{\"type\":\n"), SentAfterResume),
-        ("compacted elsewhere", true, 0, |p, old| Some(old.to_owned() + &compacted(p)), SentAfterResume),
-        ("never found", false, 0, |_, _| None, SentAfterResume),
-        ("file gone", true, 0, |_, _| None, SentAfterResume),
-        ("unreadable", true, 0, |_, _| Some("denied".repeat(200)), SentAfterResume),
-        ("shortened", true, 0, |_, old| Some(old[..old.len() / 2].to_owned() + "\n"), SentAfterResume),
-        ("replaced", true, 0, |_, old| Some(old.replace("Do it", "Do at")), SentAfterResume),
-        ("two files", true, 1, |_, old| Some(old.into()), SentAfterResume),
-        ("continued", true, 0, |p, old| Some(old.to_owned() + &exchanged(p)), Shown),
-        ("continued after late records", true, 0, |p, old| Some(old.to_owned() + &answer(p, "late", LATER) + &exchanged(p)), Shown),
-        ("replaced and continued", true, 0, |p, old| Some(old.replace("Do it", "Do at") + &exchanged(p)), Shown),
-        ("two files, continued", true, 1, |p, old| Some(old.to_owned() + &exchanged(p)), Shown),
-        ("turn is open", true, 0, |p, old| Some(old.to_owned() + &prompt(p, "From the terminal", LATER)), Waiting),
-        ("too long to show", true, 0, |p, old| Some(old.to_owned() + &exchanged(p) + &answer(p, &"long ".repeat(20_000), LATER)), Paused),
+    let table: [(&str, usize, Change, Outcome); 14] = [
+        ("unchanged", 0, |_, old| Some(old.into()), Sent),
+        ("late answer", 0, |p, old| Some(old.to_owned() + &answer(p, "late", LATER)), Sent),
+        ("late service records", 0, |_, old| Some(old.to_owned() + "{\"type\":\"file-history-snapshot\"}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"}}\n{\"type\":\"future\"}\n"), Sent),
+        ("broken line", 0, |_, old| Some(old.to_owned() + "{\"type\":\n"), SentAfterResume),
+        ("compacted elsewhere", 0, |p, old| Some(old.to_owned() + &compacted(p)), SentAfterResume),
+        ("shortened", 0, |_, old| Some(old[..old.len() / 2].to_owned() + "\n"), SentAfterResume),
+        ("replaced", 0, |_, old| Some(old.replace("Do it", "Do at")), SentAfterResume),
+        ("two files", 1, |_, old| Some(old.into()), SentAfterResume),
+        ("continued", 0, |p, old| Some(old.to_owned() + &exchanged(p)), Shown),
+        ("continued after late records", 0, |p, old| Some(old.to_owned() + &answer(p, "late", LATER) + &exchanged(p)), Shown),
+        ("replaced and continued", 0, |p, old| Some(old.replace("Do it", "Do at") + &exchanged(p)), Shown),
+        ("two files, continued", 1, |p, old| Some(old.to_owned() + &exchanged(p)), Shown),
+        ("turn is open", 0, |p, old| Some(old.to_owned() + &prompt(p, "From the terminal", LATER)), Waiting),
+        ("too long to show", 0, |p, old| Some(old.to_owned() + &exchanged(p) + &answer(p, &"long ".repeat(20_000), LATER)), Paused),
     ];
     for provider in ProviderKind::ALL {
-        for (name, exists, copies, change, expected) in &table {
+        for (name, copies, change, expected) in &table {
             for restart in [false, true] {
                 let case = format!("{provider:?} {name} restart={restart}");
                 let old = first(provider);
-                let (mut e, mut log) = stopped(provider, Policy::Automatic, exists.then(|| old.clone()), 0);
+                let (mut e, mut log) = stopped(provider, Policy::Automatic, Some(old.clone()), 0);
                 inspected(&mut e);
-                assert_eq!(e.quota.continuations[0].mark.is_some(), *exists, "{case}");
+                assert!(e.quota.continuations[0].mark.is_some(), "{case}");
                 let mut connection = e.sessions[&A].connection();
                 if restart {
                     let (next, fresh) = restored(&e, Policy::Automatic);
@@ -1067,8 +1064,13 @@ fn a_check_without_an_answer_continues_once_after_a_fresh_resume() {
         assert_eq!((e.looks().len(), sends(&log)), (1, 0));
         advance(&mut e, 1000);
         e.completed(late);
+        if last {
+            assert_eq!((sends(&log), phase(&e), e.sessions[&A].connection()), (0, Some(Phase::Automatic), None));
+            log.store.lock().unwrap().clear();
+            advance(&mut e, 60_000);
+        }
         settled(&mut e, &log);
-        assert_eq!(outcome(&e, &log, old), if last { Outcome::Sent } else { Outcome::SentAfterResume });
+        assert_eq!(outcome(&e, &log, old), Outcome::SentAfterResume);
     }
 }
 
@@ -1340,5 +1342,123 @@ fn a_session_changed_elsewhere_drops_the_measured_context() {
             let stored = log.store.lock().unwrap().iter().rev().find_map(|(_, w)| if let Write::History { meta, .. } = w { Some(meta.history.context.is_some()) } else { None });
             assert_eq!(stored, Some(false));
         }
+    }
+}
+
+#[test]
+fn a_session_that_cannot_be_checked_is_never_continued_without_the_user() {
+    for provider in ProviderKind::ALL {
+        for (exists, found) in [(false, None), (true, None), (true, Some("denied".repeat(200)))] {
+            let (mut e, log) = stopped(provider, Policy::Automatic, exists.then(|| first(provider)), 0);
+            inspected(&mut e);
+            *log.session_file.lock().unwrap() = found;
+            advance(&mut e, 5000);
+            let mut checks = 0;
+            while phase(&e) == Some(Phase::Automatic) {
+                checks += 1;
+                assert!(checks <= 4, "{provider:?}");
+                log.store.lock().unwrap().clear();
+                settled(&mut e, &log);
+                assert_eq!(sends(&log), 0);
+                advance(&mut e, 600_000);
+            }
+            assert_eq!((phase(&e), checks), (Some(Phase::Review), 4));
+            log.store.lock().unwrap().clear();
+            choose(&mut e, A, Choice::Resume);
+            settled(&mut e, &log);
+            assert_eq!(outcome(&e, &log, None), Outcome::SentAfterResume);
+        }
+    }
+}
+
+#[test]
+fn a_history_that_became_unreadable_before_the_send_postpones_it() {
+    for manual in [false, true] {
+        for provider in ProviderKind::ALL {
+            let policy = if manual { Policy::Ask } else { Policy::Automatic };
+            let (mut e, log) = stopped(provider, policy, Some(first(provider)), 0);
+            inspected(&mut e);
+            let old = e.sessions[&A].connection();
+            event(&mut e, A, AgentEvent::Context(ContextUsage { used_tokens: 9000, window_tokens: Some(10_000) }));
+            if manual {
+                choose(&mut e, A, Choice::Resume);
+            } else {
+                advance(&mut e, 1000);
+            }
+            until_reserved(&mut e, &log);
+            assert_eq!((phase(&e), e.sessions[&A].connection()), (Some(Phase::Dispatching), old));
+            *log.session_file.lock().unwrap() = Some("denied".repeat(200));
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+            inspected(&mut e);
+            let authorized = if manual { Phase::Question } else { Phase::Automatic };
+            assert_eq!((sends(&log), phase(&e), e.sessions[&A].connection()), (0, Some(authorized), None));
+            assert!(e.sessions[&A].state.status().context.is_none());
+            assert_eq!(failures(&log, "Nothing was sent"), usize::from(manual));
+            *log.session_file.lock().unwrap() = Some(first(provider));
+            log.store.lock().unwrap().clear();
+            if manual {
+                choose(&mut e, A, Choice::Resume);
+            } else {
+                advance(&mut e, 60_000);
+            }
+            settled(&mut e, &log);
+            assert_eq!(outcome(&e, &log, old), Outcome::SentAfterResume);
+        }
+    }
+}
+
+#[test]
+fn a_command_the_codex_adapter_refuses_keeps_the_plan() {
+    use syntra_core::command::CodexOperation as Op;
+    for (op, args, kept) in [(Op::Review, "--bad", true), (Op::Hooks, "all", true), (Op::Review, "", false), (Op::Goal, "resume", false)] {
+        let (mut e, _, connection, _) = live(ProviderKind::Codex);
+        assert_eq!(phase(&e), Some(Phase::Automatic));
+        e.effect(Effect::Agent(CommandEnvelope { session: A, connection, command: AgentCommand::Codex { request: 1, op, args: args.into() } }));
+        assert_eq!(phase(&e), kept.then_some(Phase::Automatic), "{op:?} {args}");
+    }
+}
+
+#[test]
+fn a_refused_message_or_queue_keeps_the_plan() {
+    let changed = || ProviderSettings { permissions: syntra_core::command::PermissionMode::Plan, ..Default::default() };
+    for refused in [true, false] {
+        let settings = if refused { changed() } else { Default::default() };
+        let (mut e, log) = setup(ProviderKind::Claude, Policy::Automatic);
+        interrupt(&mut e, A, "one", 100_000);
+        e.effect(Effect::Submit(Submission { settings: settings.clone(), ..submit(A) }));
+        assert_eq!(phase(&e), refused.then_some(Phase::Automatic), "submit refused={refused}");
+
+        let (mut e, log) = {
+            drop(log);
+            setup(ProviderKind::Claude, Policy::Automatic)
+        };
+        event(&mut e, A, AgentEvent::TurnStarted { turn: "zero".into(), origin: TurnOrigin::User { message: "first".into() } });
+        queue::committed(&mut e, &log, A, "queued");
+        event(&mut e, A, AgentEvent::TurnEnded { turn: "zero".into(), outcome: TurnOutcome::Interrupted });
+        interrupt(&mut e, A, "one", 100_000);
+        assert_eq!(phase(&e), Some(Phase::Automatic));
+        e.effect(Effect::Queue { session: A, message: "other".into(), action: QueueAction::Continue, settings: Default::default() });
+        assert_eq!(phase(&e), Some(Phase::Automatic));
+        e.effect(Effect::Queue { session: A, message: "queued".into(), action: QueueAction::Continue, settings });
+        assert_eq!(phase(&e), refused.then_some(Phase::Automatic), "queue refused={refused}");
+
+        e.effect(Effect::RestartClaude { session: A, connection: ConnectionId::fresh() });
+        assert_eq!(phase(&e), refused.then_some(Phase::Automatic));
+    }
+}
+
+#[test]
+fn a_turn_whose_stop_was_refused_plans_no_continuation() {
+    for stopped in [true, false] {
+        let (mut e, _) = setup(ProviderKind::Claude, Policy::Automatic);
+        let connection = e.sessions[&A].connection().unwrap();
+        event(&mut e, A, AgentEvent::TurnStarted { turn: "one".into(), origin: TurnOrigin::User { message: "asked".into() } });
+        if stopped {
+            e.effect(Effect::Agent(CommandEnvelope { session: A, connection, command: AgentCommand::Interrupt { turn: "one".into() } }));
+            event(&mut e, A, AgentEvent::InterruptRejected { turn: "one".into(), detail: "refused".into() });
+            assert!(!e.sessions[&A].state.status().turn.as_ref().unwrap().interrupting);
+        }
+        stop_at_limit(&mut e, A, "one", 4000);
+        assert_eq!(phase(&e), (!stopped).then_some(Phase::Automatic));
     }
 }
