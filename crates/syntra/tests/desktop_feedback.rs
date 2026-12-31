@@ -43,7 +43,8 @@ fn feedback_09_15_16_20_21_28_32_installation_and_retained_work() {
     s.wait_text("streaming");
     s.say(1, "text checked");
     s.answer("checked");
-    s.wait("background completion retained", |t| has(t, Role::Button, "Working  0") && has(t, Role::Button, "Done · 1"));
+    s.wait("background completion retained", |t| has(t, Role::Button, "Working  0") && has(t, Role::Button, "tasks 1 · Finished"));
+    assert!(!has(&s.tree(), Role::Button, "Done · 1"));
     s.shot("completed");
     s.click(Role::Button, "Working section options");
     s.shot("work-overflow");
