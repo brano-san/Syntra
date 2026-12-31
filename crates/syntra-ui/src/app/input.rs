@@ -277,16 +277,16 @@ impl App {
             }
         }
     }
-    fn resume_answer(&mut self, cx: &mut dyn WindowCx) {
+    fn resume_answer(&mut self) {
         if self.popup.is_some() || self.stats.open || self.gallery.visible() || self.focus != Region::Document {
             return;
         }
         let Some(Holder::Control(Action::DocumentItem(id, node))) = self.holder() else { return };
         if self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.answer_node(node) && !s.view.editing_node(node)) {
-            self.focus_session(id);
-            self.focus = Region::Document;
-            self.focused = Some(Action::DocumentItem(id, node));
-            self.doc_event(id, &Event::A11yFocus(node), cx);
+            if let Some(stream) = self.chats.get_mut(&id).and_then(Chat::current_mut) {
+                stream.view.resume_answer();
+                self.refresh_docs = true;
+            }
         }
     }
     fn reveal_node(&mut self, node: u64, cx: &mut dyn WindowCx) {
@@ -517,9 +517,10 @@ impl App {
     fn bring_choice_back(&mut self) -> bool {
         let Some(Holder::Control(held)) = self.holder() else { return false };
         let Some(pop) = &mut self.popup else { return false };
-        let away = !pop.reveal && !pop.drawn.contains(&pop.selected) && pop.entries.get(pop.selected).is_some_and(|i| i.action == held);
-        pop.reveal |= away;
-        away
+        let Some(item) = pop.entries.get(pop.selected).filter(|i| i.action == held && !pop.reveal && pop.selected >= pop.fixed_rows) else { return false };
+        let clipped = matches!(item.decor, Decor::Stop) && pop.drawn.end != usize::MAX && !self.surface.actions.iter().any(|(_, shown, _)| *shown == held);
+        pop.reveal = clipped || !pop.drawn.contains(&pop.selected);
+        pop.reveal
     }
     fn focus_dialog(&mut self, a: Action) {
         let Some(pop) = self.popup.as_mut() else { return };
@@ -1011,8 +1012,17 @@ impl App {
             }
             if let Some(id) = self.current() {
                 let paste = m.ctrl && k == Char('v') || m.shift && k == Insert;
-                if let Some((node, scope)) = self.chats.get(&id).filter(|_| paste).and_then(|c| Some((c.current()?.view.edited_node()?, c.scope.clone()))) {
-                    if let Some(token) = self.request(Request::Answer(id, scope, node)) {
+                let answering = matches!(self.typing(), Some((Typing::Answer(_), _)));
+                if !answering && (paste || k == Backspace) {
+                    return;
+                }
+                if let Some(chat) = self.chats.get_mut(&id).filter(|_| paste) {
+                    let scope = chat.scope.clone();
+                    let Some(stream) = chat.current_mut() else { return };
+                    stream.view.show_answer(stream.bounds);
+                    stream.draw.clear();
+                    let node = stream.view.edited_node();
+                    if let Some(token) = node.and_then(|node| self.request(Request::Answer(id, scope, node))) {
                         cx.request_clipboard(token)
                     }
                     return;
@@ -1583,7 +1593,7 @@ impl App {
             _ => {}
         }
         if matches!(e, Event::Key { pressed: true, .. } | Event::Text(_)) {
-            self.resume_answer(cx);
+            self.resume_answer();
         }
         let printing = match e {
             Event::Key { key: key @ (Key::Space | Key::Char(_)), mods, pressed: true, .. } if mods.ctrl == mods.alt => Some((key, self.typing())),

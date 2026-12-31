@@ -136,6 +136,7 @@ impl App {
             reveal: true,
             shown: None,
             drawn: 0..usize::MAX,
+            fixed_rows: 0,
             follow_check: false,
             workers_changed: false,
             worker_list: Default::default(),
@@ -1139,7 +1140,7 @@ impl App {
         sf.clip(Some(viewport));
         let first = ui.gfx.dl.instances.len();
         let mut y = viewport.y - pop.scroll;
-        let mut drawn = pinned..pinned;
+        let mut drawn = 0..0;
         for (i, item) in pop.entries.iter().enumerate().skip(pinned) {
             if matches!(item.decor, Decor::Stop) {
                 y -= line
@@ -1290,7 +1291,8 @@ impl App {
                 }
             }
         }
-        pop.drawn = if pinned > 0 { 0..drawn.end } else { drawn };
+        pop.drawn = drawn;
+        pop.fixed_rows = pinned;
         ui.gfx.dl.confine(first, viewport);
         sf.clip(None);
         if rows_h > viewport.h {

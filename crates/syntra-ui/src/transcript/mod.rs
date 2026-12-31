@@ -233,6 +233,7 @@ struct Interactions {
     more: HashSet<(BlockId, u32)>,
     pages: HashMap<(BlockId, Leaf), u64>,
     questions: cards::Questions,
+    returning: u8,
     images: HashSet<u64>,
     image_details: Option<(BlockId, usize)>,
     expanded_content: Option<expanded::Layout>,

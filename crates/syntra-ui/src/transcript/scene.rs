@@ -61,7 +61,7 @@ impl Action {
             Self::Reply(block, approval, option) => cache::hash((place, block, approval, option)),
             Self::ApprovalMode(approval) => cache::hash((place, approval)),
             Self::Choice(block, question, option) => cache::hash((place, block, question, option)),
-            Self::Edit(block, question) => cache::hash((place, block, question)),
+            Self::Edit(block, question) => cache::hash((parent, std::mem::discriminant(self), block, question)),
             Self::CopyPath(path) => cache::hash((place, path)),
             Self::Copy(from, _) => cache::hash((place, from.block, from.leaf, from.byte)),
             Self::DraftReply(block) | Self::CopyMessage(block) | Self::Timestamp(block) | Self::TurnDetails(block) | Self::Metrics(block) | Self::Retry(block) => cache::hash((place, block)),

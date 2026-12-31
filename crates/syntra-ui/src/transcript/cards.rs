@@ -13,6 +13,7 @@ pub(super) struct Questions {
     input: HashMap<(BlockId, usize), String>,
     sent: HashMap<BlockId, (ApprovalId, bool)>,
     focus: Option<(BlockId, usize)>,
+    last: Option<(BlockId, usize)>,
     asynchronous: Option<BlockId>,
     drafted: bool,
 }
@@ -22,9 +23,8 @@ impl Questions {
         self.chosen.retain(|(b, _), _| *b != block);
         self.input.retain(|(b, _), _| *b != block);
         self.sent.remove(&block);
-        if self.focus.is_some_and(|(b, _)| b == block) {
-            self.focus = None
-        }
+        self.focus = self.focus.filter(|(b, _)| *b != block);
+        self.last = self.last.filter(|(b, _)| *b != block);
     }
 
     pub fn update(&mut self, status: &SessionStatus) {
@@ -61,14 +61,15 @@ impl Questions {
     pub fn typed(&self) -> String {
         self.input.values().cloned().collect()
     }
-    pub fn is_editing(&self, block: BlockId, index: usize) -> bool {
-        self.focus == Some((block, index))
+    pub fn editing(&self) -> Option<(BlockId, usize)> {
+        self.focus
     }
-    pub fn editing(&self) -> Option<BlockId> {
-        self.focus.map(|(b, _)| b)
+    pub fn last_edited(&self) -> Option<(BlockId, usize)> {
+        self.last
     }
     pub fn focus_edit(&mut self, block: BlockId, q: usize) {
-        self.focus = Some((block, q))
+        self.focus = Some((block, q));
+        self.last = self.focus;
     }
     pub fn blur(&mut self) {
         self.focus = None
@@ -155,7 +156,7 @@ impl Questions {
             if !item.multiple {
                 chosen.clear()
             }
-            self.focus = Some(key);
+            self.focus_edit(key.0, key.1);
         }
     }
 
@@ -711,7 +712,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let block = self.block.id;
         let pad = self.px(10.);
         let gap = self.px(6.);
-        let shortcuts = matches!(request.subject, ApprovalSubject::Questions(_)) && (self.interact.questions.editing() == Some(block) || matches!(self.interact.keyboard,Some(Action::Choice(b,..)|Action::Edit(b,..)|Action::Reply(b,..)) if b==block));
+        let shortcuts = matches!(request.subject, ApprovalSubject::Questions(_)) && (self.interact.questions.editing().is_some_and(|(b, _)| b == block) || matches!(self.interact.keyboard,Some(Action::Choice(b,..)|Action::Edit(b,..)|Action::Reply(b,..)) if b==block));
         let role = TextRole::Control;
         let available = (self.w - 2. * pad).max(1.);
         let labels = request

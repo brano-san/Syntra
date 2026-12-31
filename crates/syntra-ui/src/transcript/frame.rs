@@ -878,6 +878,9 @@ impl TranscriptView {
             }
         }
         self.interact.draw_metrics(ui, doc, area);
+        if self.approach_answer(area) {
+            ui.animate()
+        }
         if stats.pending {
             ui.wake_in(Duration::ZERO)
         }

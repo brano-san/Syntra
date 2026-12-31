@@ -427,6 +427,7 @@ struct Popup {
     reveal: bool,
     shown: Option<usize>,
     drawn: Range<usize>,
+    fixed_rows: usize,
     follow_check: bool,
     workers_changed: bool,
     worker_list: workers::List,
