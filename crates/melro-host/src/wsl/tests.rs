@@ -24,6 +24,7 @@ fn installer_verifies_before_publication() {
     };
     let path = |version: &str| root.join(format!(".local/share/melro/{version}-{hash}/melro-hostd"));
     assert!(deliver(b"abc", "1.0").status.success());
+    assert!(root.join(".local/share/melro/attachments").is_dir());
     assert!(!deliver(b"invalid", "1.0").status.success());
     assert_eq!(std::fs::read(path("1.0")).unwrap(), b"abc");
     assert!(deliver(b"abc", "2.0").status.success());

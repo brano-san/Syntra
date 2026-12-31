@@ -6,6 +6,9 @@ pub fn discover(folder: &Path, mut targets: Vec<Target>, found: impl FnOnce(Vec<
     use melro_core::target::WslTarget;
     use std::collections::HashMap;
 
+    if std::env::var_os("MELRO_DISABLE_WSL_DISCOVERY").is_some_and(|v| v == "1") {
+        return;
+    }
     const SYSTEM_DISTROS: [&str; 2] = ["docker-desktop", "podman-machine"];
     let cache = folder.join("wsl-users.json");
     let mut users: HashMap<String, String> = std::fs::read(&cache).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
@@ -16,7 +19,14 @@ pub fn discover(folder: &Path, mut targets: Vec<Target>, found: impl FnOnce(Vec<
             continue;
         }
         let known = |target: &Target| matches!(target, Target::Wsl(wsl) if wsl.registration.eq_ignore_ascii_case(&distro.registration));
-        if targets.iter().any(known) {
+        let mut existing = false;
+        for target in targets.iter_mut().filter(|target| known(target)) {
+            if let Target::Wsl(wsl) = target {
+                wsl.distro = distro.name.as_str().into();
+                existing = true;
+            }
+        }
+        if existing {
             continue;
         }
         let user = match users.get(&distro.registration) {
@@ -34,7 +44,7 @@ pub fn discover(folder: &Path, mut targets: Vec<Target>, found: impl FnOnce(Vec<
             let _ = std::fs::write(cache, bytes);
         }
     }
-    if targets != before.0 {
+    if targets != before.0 || targets.iter().zip(&before.0).any(|(new, old)| matches!((new,old),(Target::Wsl(a),Target::Wsl(b)) if a.distro!=b.distro)) {
         found(targets);
     }
 }

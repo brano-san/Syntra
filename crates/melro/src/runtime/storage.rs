@@ -139,8 +139,13 @@ impl Engine {
                 }
             }
             Err(e) => {
-                self.storage.broken = true;
-                self.failure(None, e);
+                self.storage.broken |= matches!(receipt, Receipt::Data { .. } | Receipt::Bind(..) | Receipt::Create(_));
+                let session = match &receipt {
+                    Receipt::Data { items, .. } if items.len() == 1 => Some(items[0].0),
+                    Receipt::Create(id) | Receipt::Bind(id, ..) => Some(*id),
+                    _ => None,
+                };
+                self.failure(session, e);
             }
         }
         match receipt {
@@ -221,9 +226,10 @@ impl Engine {
 
     fn store_failed(&mut self, id: SessionId) {
         self.storage.reads.retain(|(session, ..)| *session != id);
+        self.storage.published.remove(&id);
         if let Some(slot) = self.sessions.get_mut(&id) {
             slot.failed = true;
-            self.disconnect(id, DisconnectReason::ProtocolError, self.local("Session write failed", "Не удалось сохранить сессию"));
+            self.disconnect(id, DisconnectReason::ProtocolError, self.local(melro_core::phrase!("Session write failed", "Не удалось сохранить сессию")));
         }
     }
 

@@ -11,7 +11,22 @@ pub(super) struct Refresh {
 }
 
 impl Engine {
-    fn apply(&mut self, id: SessionId, scope: Scope, event: AgentEvent) {
+    fn apply(&mut self, id: SessionId, scope: Scope, mut event: AgentEvent) {
+        let localize = |text: &mut String| {
+            if text.contains('\u{1e}') {
+                *text = self.local(text);
+            }
+        };
+        match &mut event {
+            AgentEvent::Notice { text, detail, .. } => {
+                localize(text);
+                if let Some(detail) = detail {
+                    localize(detail)
+                }
+            }
+            AgentEvent::CommandRejected { detail: Some(detail), .. } => localize(detail),
+            _ => {}
+        }
         let Some(slot) = self.sessions.get_mut(&id) else { return };
         if let Some(connection) = slot.connection() {
             if scope == Scope::Foreground {
@@ -21,6 +36,7 @@ impl Engine {
                 };
                 if key.is_some() && key == slot.waiting.as_ref() {
                     slot.waiting = None;
+                    slot.permitted = None;
                 }
             }
             slot.state.apply(SessionEvent { connection, session: id, scope, event, at_ms: self.ms });
@@ -28,16 +44,16 @@ impl Engine {
     }
 
     pub(super) fn reject(&mut self, id: SessionId, message: Option<NativeId>, reason: RejectReason) {
-        let (en, ru) = match reason {
-            RejectReason::StaleConnection => ("Connection changed", "Соединение изменилось"),
-            RejectReason::StaleTurn => ("Turn is no longer active", "Ход уже завершён"),
-            RejectReason::StaleApproval => ("Approval is no longer pending", "Запрос разрешения уже закрыт"),
-            RejectReason::StaleWorker => ("Worker is no longer running", "Работник уже завершил работу"),
-            RejectReason::Busy => ("Session is busy", "Сессия занята"),
-            RejectReason::Unsupported => ("Action is unsupported", "Действие не поддерживается"),
-            RejectReason::Refused => ("Command refused", "Команда отклонена"),
+        let message_text = match reason {
+            RejectReason::StaleConnection => melro_core::phrase!("Connection changed", "Соединение изменилось"),
+            RejectReason::StaleTurn => melro_core::phrase!("Turn is no longer active", "Ход уже завершён"),
+            RejectReason::StaleApproval => melro_core::phrase!("Approval is no longer pending", "Запрос разрешения уже закрыт"),
+            RejectReason::StaleWorker => melro_core::phrase!("Worker is no longer running", "Работник уже завершил работу"),
+            RejectReason::Busy => melro_core::phrase!("Session is busy", "Сессия занята"),
+            RejectReason::Unsupported => melro_core::phrase!("Action is unsupported", "Действие не поддерживается"),
+            RejectReason::Refused => melro_core::phrase!("Command refused", "Команда отклонена"),
         };
-        let detail = self.local(en, ru);
+        let detail = self.local(message_text);
         if self.sessions.get(&id).and_then(Session::connection).is_some() {
             self.apply(id, Scope::Foreground, AgentEvent::CommandRejected { message, reason, detail: Some(detail) });
         } else {
@@ -123,6 +139,7 @@ impl Engine {
             }
             AgentCommand::Send { message: message.clone(), text, attachments, settings }
         };
+        s.permitted = Some(message.clone());
         s.waiting = Some(message);
         let now = self.ms;
         self.call(conn, |a, out| a.command(now, id, command, out));
@@ -216,13 +233,24 @@ impl Engine {
             self.apply(id, routed.scope, routed.event);
         }
         let Some(p) = self.processes.get_mut(&conn) else { return };
-        for line in out.lines {
+        for mut line in out.lines {
+            if let Some(key) = &line.message {
+                let Some(slot) = line.session.and_then(|id| self.sessions.get_mut(&id)).filter(|s| s.connection() == Some(conn) && s.permitted.as_ref() == Some(key)) else { continue };
+                slot.permitted = None;
+            }
             if line.session.is_some_and(|s| !p.members.contains(&s)) && !p.members.is_empty() {
-                continue;
+                if line.message.is_some() || line.only_during.is_some() || p.scope.provider != ProviderKind::Codex {
+                    continue;
+                }
+                let cleanup = serde_json::from_slice::<serde_json::Value>(&line.bytes).is_ok_and(|rpc| rpc["method"] == "thread/unsubscribe" || rpc.get("id").is_some() && (rpc.get("error").is_some() || rpc.get("result").is_some()));
+                if !cleanup {
+                    continue;
+                }
+                line.session = None;
             }
             p.bytes += line.bytes.len();
             if p.bytes > 64 << 20 || p.normal.len() + p.urgent.len() >= 1024 {
-                self.stop(conn, DisconnectReason::ProtocolError, self.local("Provider queue full", "Очередь провайдера заполнена"));
+                self.stop(conn, DisconnectReason::ProtocolError, self.local(melro_core::phrase!("Provider queue full", "Очередь провайдера заполнена")));
                 return;
             }
             if line.urgent {
@@ -242,7 +270,7 @@ impl Engine {
         let scope = slot.scope();
         let external = ready.external_id.clone();
         if self.duplicate(&scope, id, &external) || slot.meta.external_id.as_ref().or(slot.binding.as_ref()).is_some_and(|k| k != &external) || matches!(&slot.open,Open::Resume(key) if *key!=external) {
-            self.disconnect(id, DisconnectReason::ProtocolError, self.local("External session conflict", "Конфликт внешней сессии"));
+            self.disconnect(id, DisconnectReason::ProtocolError, self.local(melro_core::phrase!("External session conflict", "Конфликт внешней сессии")));
             return;
         }
         self.describe(conn, &ready);
@@ -252,12 +280,17 @@ impl Engine {
 
     fn describe(&mut self, conn: ConnectionId, ready: &SessionReady) {
         let Some(p) = self.processes.get_mut(&conn) else { return };
+        p.initialized = true;
         if let ProviderSetup::Ready { version, capabilities, .. } = &mut p.setup {
             *version = ready.provider_version.clone();
             *capabilities = ready.capabilities;
         }
         let update = Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup: p.setup.clone() };
+        let scope = p.scope.clone();
         self.emit(update);
+        if scope.provider == ProviderKind::Claude {
+            self.refresh_scope(scope);
+        }
     }
 
     fn pump(&mut self, conn: ConnectionId) {
@@ -300,7 +333,7 @@ impl Engine {
         if self.closing.is_some() || self.refresh.get(&scope).is_some_and(|r| r.flight.is_some() || self.now < r.last + FLOOR) {
             return;
         }
-        let Some((&conn, _)) = self.processes.iter().find(|(_, p)| p.scope == scope && p.executable.is_some()) else { return };
+        let Some((&conn, _)) = self.processes.iter().find(|(_, p)| p.scope == scope && p.executable.is_some() && (p.initialized || scope.provider == ProviderKind::Codex)) else { return };
         let now = self.ms;
         self.refresh.insert(scope, Refresh { last: self.now, flight: Some((conn, now)) });
         self.call(conn, |a, out| a.refresh_account(now, out));
@@ -347,6 +380,9 @@ impl Engine {
         let scope = p.scope.clone();
         match event {
             AgentEvent::ModelsListed { models } => {
+                if scope.provider == ProviderKind::Codex {
+                    p.initialized = true;
+                }
                 if let ProviderSetup::Ready { models: known, .. } = &mut p.setup {
                     *known = models;
                 }
@@ -354,11 +390,11 @@ impl Engine {
                 self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup });
             }
             AgentEvent::Quota(seen) => {
+                let complete = p.probe_until.is_some() && matches!(seen.coverage, QuotaCoverage::Full { .. });
                 if let QuotaCoverage::Full { asked_ms } = seen.coverage {
-                    if let Some(state) = self.refresh.get_mut(&scope) {
-                        if state.flight == Some((conn, asked_ms)) {
-                            state.flight = None;
-                        }
+                    let state = self.refresh.entry(scope.clone()).or_insert(Refresh { last: self.now, flight: None });
+                    if state.flight == Some((conn, asked_ms)) || (scope.provider == ProviderKind::Codex && state.flight.is_some_and(|(id, at)| id == conn && at <= asked_ms)) {
+                        state.flight = None;
                     }
                 }
                 self.quota.observe(scope.clone(), self.ms, seen);
@@ -367,6 +403,9 @@ impl Engine {
                 }
                 self.write(Write::Quota(self.quota.clone()));
                 self.emit(Update::Quota(self.quota.clone()));
+                if complete {
+                    self.stop(conn, DisconnectReason::Requested, String::new());
+                }
             }
             AgentEvent::Disconnected { reason, detail, .. } => {
                 if reason == DisconnectReason::SignedOut {

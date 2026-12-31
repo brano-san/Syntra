@@ -1,11 +1,14 @@
 use super::*;
 use melro_host::proto::{Cleanup, HostErrorKind};
 
+const PROBE: Duration = Duration::from_secs(20);
+const CONNECT: Duration = Duration::from_secs(25);
 const IDLE: Duration = Duration::from_secs(600);
 
 pub(super) struct Host {
     pub generation: ConnectionId,
     pub ready: bool,
+    connecting_until: Instant,
 }
 
 pub(super) struct Process {
@@ -20,6 +23,8 @@ pub(super) struct Process {
     pub bytes: usize,
     pub writing: Option<(Option<SessionId>, Option<NativeId>)>,
     idle_since: Option<Instant>,
+    pub probe_until: Option<Instant>,
+    pub initialized: bool,
 }
 
 impl Engine {
@@ -50,7 +55,7 @@ impl Engine {
             _ => None,
         };
         if key.is_some_and(|key| self.duplicate(&scope, id, key)) {
-            self.failure(Some(id), self.local("Session is already open", "Сессия уже открыта"));
+            self.failure(Some(id), self.local(melro_core::phrase!("Session is already open", "Сессия уже открыта")));
             return;
         }
         let create = stored.is_none();
@@ -105,7 +110,7 @@ impl Engine {
             return;
         }
         let generation = ConnectionId::fresh();
-        self.hosts.insert(target.clone(), Host { generation, ready: false });
+        self.hosts.insert(target.clone(), Host { generation, ready: false, connecting_until: self.now + CONNECT });
         self.emit(Update::Host { target: target.clone(), status: HostStatus::Connecting });
         if let Err(e) = self.ports.host.send(HostCommand::Connect { target, generation }) {
             self.lost(generation, DisconnectReason::TargetLost, e.to_string());
@@ -136,11 +141,29 @@ impl Engine {
                     return;
                 }
             };
-            self.processes.insert(conn, Process { scope: scope.clone(), adapter, members: HashSet::new(), launched: false, executable: None, setup: ProviderSetup::Checking, urgent: VecDeque::new(), normal: VecDeque::new(), bytes: 0, writing: None, idle_since: None });
+            self.processes.insert(
+                conn,
+                Process {
+                    scope: scope.clone(),
+                    adapter,
+                    members: HashSet::new(),
+                    launched: false,
+                    executable: None,
+                    setup: ProviderSetup::Checking,
+                    urgent: VecDeque::new(),
+                    normal: VecDeque::new(),
+                    bytes: 0,
+                    writing: None,
+                    idle_since: None,
+                    probe_until: session.is_none().then_some(self.now + PROBE),
+                    initialized: false,
+                },
+            );
             self.emit(Update::Setup { provider: scope.provider, target: scope.target.clone(), setup: ProviderSetup::Checking });
         }
         if let Some(id) = session {
             if let Some(p) = self.processes.get_mut(&conn) {
+                p.probe_until = None;
                 p.members.insert(id);
             }
         }
@@ -163,8 +186,8 @@ impl Engine {
         let Some(s) = self.sessions.get(&id) else { return false };
         let target = &s.meta.root.target;
         let Some(facts) = self.facts.get(target) else { return false };
-        if let Err(error) = target.accepts(s.meta.facts.as_deref(), facts) {
-            self.disconnect(id, DisconnectReason::TargetMismatch, format!("{error:?}"));
+        if target.accepts(s.meta.facts.as_deref(), facts).is_err() {
+            self.disconnect(id, DisconnectReason::TargetMismatch, Error::TargetMismatch.to_string());
             return false;
         }
         true
@@ -197,7 +220,16 @@ impl Engine {
         }
         let Some(p) = self.processes.get_mut(&conn) else { return };
         p.launched = true;
-        let launch = p.adapter.launch();
+        let mut launch = p.adapter.launch();
+        if p.probe_until.is_some() {
+            launch.cwd.clear();
+            if p.scope.provider == ProviderKind::Claude {
+                if let Some(i) = launch.args.iter().position(|arg| arg == "--session-id") {
+                    launch.args.drain(i..(i + 2).min(launch.args.len()));
+                }
+                launch.args.push("--no-session-persistence".into());
+            }
+        }
         if let Err(e) = self.ports.host.send(HostCommand::Spawn { generation, connection: conn, launch }) {
             self.stop(conn, DisconnectReason::ProcessExited, e.to_string());
         }
@@ -238,19 +270,24 @@ impl Engine {
     }
 
     fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool) {
+        let detail = self.local(&detail);
         let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
-        slot.validating = None;
+        let validating = slot.validating.take().is_some();
         slot.pending = None;
         slot.waiting = None;
+        slot.permitted = None;
         if let Some(external) = &slot.meta.external_id {
             slot.open = Open::Resume(external.clone());
         }
         slot.state.apply(SessionEvent { session: id, connection: conn, at_ms: self.ms, scope: Scope::Foreground, event: AgentEvent::Disconnected { reason, detail, resumable } });
+        if validating && reason != DisconnectReason::Requested {
+            self.failure(Some(id), melro_core::phrase!("Message not sent. Could not verify the target.", "Сообщение не отправлено. Не удалось проверить цель."));
+        }
     }
 
     pub(super) fn stop(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
-        if self.processes.get(&conn).is_some_and(|p| p.launched) && self.closing.is_none() {
-            if let Err(e) = self.ports.host.send(HostCommand::Kill { connection: conn, grace: GRACE }) {
+        if let Some(process) = self.processes.get(&conn).filter(|p| p.launched && self.closing.is_none()) {
+            if let Err(e) = self.ports.host.send(HostCommand::Kill { connection: conn, grace: if process.probe_until.is_some() { Duration::ZERO } else { GRACE } }) {
                 self.failure(None, e);
             }
         }
@@ -269,8 +306,12 @@ impl Engine {
     pub(super) fn lost(&mut self, generation: ConnectionId, reason: DisconnectReason, detail: String) {
         let Some(target) = self.hosts.iter().find(|(_, h)| h.generation == generation).map(|(t, _)| t.clone()) else { return };
         self.hosts.remove(&target);
+        self.resume_work(&target, false);
         let ids: Vec<_> = self.processes.iter().filter(|(_, p)| p.scope.target == target).map(|(id, _)| *id).collect();
         for id in ids {
+            if let Some(p) = self.processes.get(&id).filter(|_| reason != DisconnectReason::Requested) {
+                self.emit(Update::Setup { target: target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason: detail.clone() } });
+            }
             self.remove(id, reason, detail.clone());
         }
         self.emit(Update::Host { target, status: if reason == DisconnectReason::Requested { HostStatus::Idle } else { HostStatus::Lost { reason: detail } } });
@@ -282,25 +323,31 @@ impl Engine {
         }
         let ids: Vec<_> = self.hosts.values().map(|h| h.generation).collect();
         for id in ids {
-            self.lost(id, DisconnectReason::TargetLost, self.local("Host disconnected", "Связь с исполнителем потеряна"));
+            self.ports.host.abort(id);
+            self.lost(id, DisconnectReason::TargetLost, self.local(melro_core::phrase!("Host disconnected", "Связь с исполнителем потеряна")));
         }
     }
 
     fn ready(&mut self, generation: ConnectionId, facts: TargetFacts) {
+        if self.closing.is_some() {
+            return;
+        }
         let Some((target, host)) = self.hosts.iter_mut().find(|(_, h)| h.generation == generation && !h.ready) else { return };
-        if let Err(e) = target.accepts(self.facts.get(target), &facts) {
-            self.lost(generation, DisconnectReason::TargetMismatch, format!("{e:?}"));
+        if target.accepts(self.facts.get(target), &facts).is_err() {
+            self.lost(generation, DisconnectReason::TargetMismatch, Error::TargetMismatch.to_string());
             if let Err(e) = self.ports.host.send(HostCommand::Shutdown { generation, deadline: self.now }) {
                 self.failure(None, e);
             }
             return;
         }
         let target = target.clone();
+        self.ports.host.activate(generation);
         host.ready = true;
         if self.facts.insert(target.clone(), facts.clone()).is_none() {
             self.write(Write::Facts { target: target.clone(), facts: facts.clone() });
         }
         self.emit(Update::Host { target: target.clone(), status: HostStatus::Ready(facts) });
+        self.resume_work(&target, true);
         let ids: Vec<_> = self.processes.iter().filter(|(_, p)| p.scope.target == target).map(|(id, _)| *id).collect();
         for id in ids {
             self.launch(id);
@@ -323,7 +370,9 @@ impl Engine {
         for id in sessions {
             self.attach(conn, id);
         }
-        self.refresh_scope(scope);
+        if scope.provider == ProviderKind::Codex {
+            self.refresh_scope(scope);
+        }
     }
 
     fn cleanup(&mut self, cleanup: Cleanup) {
@@ -345,7 +394,7 @@ impl Engine {
             }
             HostEvent::Refused { generation, error } => {
                 let reason = if error.kind == HostErrorKind::TargetMismatch { DisconnectReason::TargetMismatch } else { DisconnectReason::TargetLost };
-                self.lost(generation, reason, error.message);
+                self.lost(generation, reason, error.to_string());
             }
             HostEvent::Spawned { connection, executable } => self.spawned(connection, executable),
             HostEvent::SpawnFailed { connection, error } => {
@@ -353,11 +402,11 @@ impl Engine {
                 let (reason, setup) = match error.kind {
                     HostErrorKind::NotFound => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.message.clone() }),
                     HostErrorKind::ForeignExecutable => (DisconnectReason::ExecutableMissing, ProviderSetup::Foreign { found: error.message.clone() }),
-                    HostErrorKind::TargetMismatch => (DisconnectReason::TargetMismatch, ProviderSetup::Failed { reason: error.message.clone() }),
-                    _ => (DisconnectReason::ProcessExited, ProviderSetup::Failed { reason: error.message.clone() }),
+                    HostErrorKind::TargetMismatch => (DisconnectReason::TargetMismatch, ProviderSetup::Failed { reason: error.to_string() }),
+                    _ => (DisconnectReason::ProcessExited, ProviderSetup::Failed { reason: error.to_string() }),
                 };
                 self.emit(Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup });
-                self.remove(connection, reason, error.message);
+                self.remove(connection, reason, error.to_string());
             }
             HostEvent::Line { connection, bytes } => {
                 let now = self.ms;
@@ -365,10 +414,12 @@ impl Engine {
                     self.call(connection, |a, out| a.line(now, &bytes, out));
                 }
             }
-            HostEvent::LineTooLong { connection } => self.stop(connection, DisconnectReason::ProtocolError, self.local("Provider line too long", "Слишком длинная строка провайдера")),
+            HostEvent::LineTooLong { connection } => self.stop(connection, DisconnectReason::ProtocolError, self.local(melro_core::phrase!("Provider line too long", "Слишком длинная строка провайдера"))),
             HostEvent::Written { connection, tag } => self.written(connection, tag),
             HostEvent::Exited { connection, code, signal, stderr_tail, truncated, cleanup } => {
                 let Some(p) = self.processes.get_mut(&connection) else { return };
+                let uninitialized = p.probe_until.is_some() && !p.initialized;
+                let scope = p.scope.clone();
                 let mut out = Outbox::default();
                 p.adapter.exited(code, &stderr_tail, &mut out);
                 p.launched = false;
@@ -378,8 +429,22 @@ impl Engine {
                 }
                 out.lines.clear();
                 self.route(connection, out);
+                if uninitialized && self.closing.is_none() && self.processes.get(&connection).is_some_and(|p| !matches!(p.setup, ProviderSetup::SignedOut { .. })) {
+                    self.emit(Update::Setup {
+                        target: scope.target, provider: scope.provider, setup: ProviderSetup::Failed { reason: melro_core::phrase!("Provider exited during setup", "Провайдер завершил работу во время проверки").into() }
+                    });
+                }
                 let reason = if self.closing.is_some() { DisconnectReason::Requested } else { DisconnectReason::ProcessExited };
-                self.remove(connection, reason, format!("{code:?} / {signal:?} {stderr_tail}"));
+                self.remove(
+                    connection,
+                    reason,
+                    match (code, signal) {
+                        (Some(code), _) if code != 0 => format!("{} {code}", melro_core::phrase!("Provider failure, exit code", "Ошибка провайдера, код завершения")),
+                        (Some(code), _) => format!("{} {code}", melro_core::phrase!("Provider exit code", "Код завершения провайдера")),
+                        (_, Some(signal)) => format!("{} {signal}", melro_core::phrase!("Provider stopped by signal", "Провайдер остановлен сигналом")),
+                        _ => melro_core::phrase!("Provider stopped", "Провайдер завершил работу").into(),
+                    },
+                );
             }
             HostEvent::Drained { generation, cleanup } => {
                 if self.hosts.values().any(|h| h.generation == generation) {
@@ -391,12 +456,23 @@ impl Engine {
     }
 
     pub(super) fn idle_deadline(&self) -> Option<Instant> {
-        self.processes.values().filter_map(|p| p.idle_since.map(|s| s + IDLE)).min()
+        self.processes.values().filter_map(|p| p.probe_until.or_else(|| p.idle_since.map(|s| s + IDLE))).chain(self.hosts.values().filter(|h| !h.ready).map(|h| h.connecting_until)).min()
     }
 
     pub(super) fn idle(&mut self) {
+        let expired: Vec<_> = self.hosts.values().filter(|h| !h.ready && h.connecting_until <= self.now).map(|h| h.generation).collect();
+        for generation in expired {
+            self.ports.host.abort(generation);
+            self.lost(generation, DisconnectReason::TargetLost, melro_core::phrase!("Host connection timed out", "Истекло время подключения к исполнителю").into());
+        }
         let mut stop = Vec::new();
         for (conn, p) in &mut self.processes {
+            if let Some(end) = p.probe_until {
+                if self.now >= end {
+                    stop.push(*conn);
+                }
+                continue;
+            }
             if p.scope.provider != ProviderKind::Claude || p.executable.is_none() {
                 continue;
             }
@@ -417,6 +493,9 @@ impl Engine {
             }
         }
         for conn in stop {
+            if let Some(p) = self.processes.get(&conn).filter(|p| p.probe_until.is_some() && !p.initialized && !matches!(p.setup, ProviderSetup::SignedOut { .. })) {
+                self.emit(Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason: melro_core::phrase!("Provider check timed out", "Истекло время проверки провайдера").into() } });
+            }
             self.stop(conn, DisconnectReason::Requested, String::new());
         }
     }

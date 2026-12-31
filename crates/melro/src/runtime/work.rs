@@ -39,7 +39,6 @@ struct Job {
     root: Option<TargetPath>,
     targets: Arc<[Target]>,
     cancel: Cancellation,
-    russian: bool,
 }
 
 pub(super) struct Completed {
@@ -61,6 +60,7 @@ impl From<Update> for Output {
 
 pub(super) struct Pool {
     jobs: Sender<Job>,
+    deferred: VecDeque<(Target, Effect, usize)>,
     pub results: Receiver<Completed>,
     pending: HashMap<u64, (Key, Cancellation, usize)>,
     next: u64,
@@ -84,7 +84,7 @@ impl Pool {
                 }
             })?;
         }
-        Ok(Self { jobs, results, pending: HashMap::new(), next: 0 })
+        Ok(Self { jobs, results, deferred: VecDeque::new(), pending: HashMap::new(), next: 0 })
     }
 
     fn cancel(&self, key: Key) {
@@ -110,7 +110,7 @@ impl Pool {
         }
     }
 
-    fn queue(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target], russian: bool) -> Result<()> {
+    fn queue(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target]) -> Result<()> {
         let key = match &effect {
             Effect::CopyRange { .. } => Key::Copy,
             Effect::SearchHistory { .. } => Key::History,
@@ -133,7 +133,7 @@ impl Pool {
         self.next += 1;
         let cancel = Cancellation::default();
         let id = self.next;
-        let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone(), russian };
+        let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone() };
         self.jobs.try_send(job).map_err(|_| Error::Busy)?;
         self.pending.insert(id, (key, cancel, bytes));
         Ok(())
@@ -145,12 +145,57 @@ impl Engine {
         if self.closing.is_some() {
             return;
         }
+        if matches!(&effect,Effect::AttachFiles{paths,..} if paths.len()>64) {
+            self.failure(None, Error::TooLarge);
+            return;
+        }
         let root = match &effect {
             Effect::StorePastedImage { session, .. } | Effect::AttachFiles { session, .. } => self.sessions.get(session).map(|s| s.meta.root.clone()).or_else(|| self.saved.get(session).map(|(m, _)| m.root.clone())),
             _ => None,
         };
-        if let Err(e) = self.pool.queue(effect, root, &self.targets, self.settings.language == Language::Russian) {
+        let needs_host = match &effect {
+            Effect::StorePastedImage { .. } | Effect::AttachFiles { .. } => root.as_ref().map(|root| &root.target),
+            Effect::OpenResource { target, .. } | Effect::ResolveLink { target, .. } => Some(target),
+            Effect::DecodeImage { target, source: ImageSource::Path(_), .. } => Some(target),
+            _ => None,
+        };
+        let offline = |target: &Target| !target.is_local() && !self.hosts.get(target).is_some_and(|h| h.ready);
+        let source = match &effect {
+            Effect::AttachFiles { paths, .. } => paths.iter().filter_map(|path| picked(&self.targets, Target::Local, path.to_str()?).ok()).map(|p| p.target).find(offline),
+            _ => None,
+        };
+        if let Some(target) = needs_host.filter(|t| offline(t)).cloned().or(source) {
+            let size = match &effect {
+                Effect::StorePastedImage { png, .. } => png.len(),
+                _ => 0,
+            };
+            if self.pool.deferred.len() >= 64 || self.pool.deferred.iter().map(|(_, _, bytes)| bytes).sum::<usize>().saturating_add(size) > LIMIT {
+                self.failure(None, Error::Busy);
+                return;
+            }
+            self.pool.deferred.push_back((target.clone(), effect, size));
+            self.connect(target);
+            return;
+        }
+        if let Err(e) = self.pool.queue(effect, root, &self.targets) {
             self.failure(None, e);
+        }
+    }
+
+    pub(super) fn forget_jobs(&mut self, session: SessionId) {
+        self.pool.deferred.retain(|(_, effect, _)| !matches!(effect,Effect::AttachFiles{session:id,..}|Effect::StorePastedImage{session:id,..} if session==*id));
+    }
+
+    pub(super) fn resume_work(&mut self, target: &Target, ready: bool) {
+        for _ in 0..self.pool.deferred.len() {
+            let Some((pending, effect, size)) = self.pool.deferred.pop_front() else { break };
+            if pending != *target {
+                self.pool.deferred.push_back((pending, effect, size));
+            } else if ready {
+                self.job(effect);
+            } else {
+                self.failure(None, Error::Closed);
+            }
         }
     }
 
@@ -165,6 +210,9 @@ impl Engine {
                     self.write(Write::Icon { project, original });
                 }
                 if let Some(update) = update {
+                    if matches!(&update,Update::Attached{session,..} if !self.sessions.contains_key(session)&&!self.saved.contains_key(session)) {
+                        return;
+                    }
                     self.emit(update);
                 }
             }
@@ -205,7 +253,7 @@ pub(super) fn picked(targets: &[Target], target: Target, path: &str) -> Result<T
             return Ok(TargetPath { target: found, path: path.into() });
         }
     }
-    if !target.is_local() && (!path.starts_with('/') || unc.is_some()) {
+    if unc.is_some() || !target.is_local() && !path.starts_with('/') {
         return Err(Error::InvalidData);
     }
     Ok(TargetPath { target, path: path.into() })
@@ -226,6 +274,9 @@ fn read(port: &dyn WorkPort, source: &TargetPath, limit: usize, cancel: &Cancell
         if total > limit as u64 {
             return Err(Error::TooLarge);
         }
+        if total == 0 && data.is_empty() && bytes.0.is_empty() {
+            return Ok(data);
+        }
         if bytes.0.is_empty() || data.len() + bytes.0.len() > total as usize {
             return Err(Error::InvalidData);
         }
@@ -243,30 +294,56 @@ fn read(port: &dyn WorkPort, source: &TargetPath, limit: usize, cancel: &Cancell
 }
 
 fn url(link: &str) -> bool {
-    link.split_once("://").is_some_and(|(scheme, rest)| (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) && !rest.is_empty() && !rest.starts_with('/') && !link.contains(['\\', ' ']) && !link.chars().any(char::is_control))
+    let Some((scheme, rest)) = link.split_once("://") else { return false };
+    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) && !rest.is_empty() && !rest.starts_with(['/', '?', '#']) && !link.contains(['\\', '"']) && !link.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn valid_path(target: &Target, path: &str) -> bool {
+    if path.is_empty() || path.chars().any(char::is_control) || ["\\\\", "//", "/\\", "\\/"].iter().any(|p| path.starts_with(p)) {
+        return false;
+    }
+    if cfg!(windows) && target.is_local() {
+        let bytes = path.as_bytes();
+        let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\');
+        let tail = if drive { &path[3..] } else { path };
+        !tail.contains([':', '"', '*', '?', '<', '>', '|']) && tail.split(['\\', '/']).all(|part| matches!(part, "." | "..") || !part.ends_with(['.', ' ']))
+    } else {
+        !path.contains([':', '\\'])
+    }
 }
 
 fn suffix(path: &str) -> (&str, Option<u32>) {
     if let Some((path, n)) = path.rsplit_once(':') {
-        if let Ok(value) = n.parse::<u32>() {
+        if let Some(value) = n.parse::<u32>().ok().filter(|v| *v > 0) {
             return (path, Some(value));
         }
     }
     (path, None)
 }
 
-fn resolve(port: &dyn WorkPort, target: &Target, base: String, link: String, cancel: &Cancellation, russian: bool) -> Result<ResolvedLink> {
+fn resolve(port: &dyn WorkPort, target: &Target, base: String, link: String, cancel: &Cancellation) -> Result<ResolvedLink> {
     if url(&link) {
         return Ok(ResolvedLink::Url(link));
     }
     let (path, last) = suffix(&link);
     let (path, first) = suffix(path);
     let (line, column) = if first.is_some() { (first, last) } else { (last, None) };
-    if path.chars().any(char::is_control) || path.starts_with("\\\\") || path.starts_with("//") || path.split_once(':').is_some_and(|(prefix, _)| prefix.len() != 1 || !target.is_local()) {
-        return Ok(ResolvedLink::Blocked { reason: if russian { "Недопустимый путь" } else { "Invalid path" }.into() });
+    let unc;
+    let path = if !target.is_local() && (path.starts_with("\\\\") || path.starts_with("//")) {
+        let Ok(found) = picked(std::slice::from_ref(target), target.clone(), path) else { return Ok(ResolvedLink::Blocked { reason: Error::TargetMismatch.to_string() }) };
+        unc = found.path;
+        unc.as_ref()
+    } else {
+        path
+    };
+    if !valid_path(target, path) || !valid_path(target, &base) {
+        return Ok(ResolvedLink::Blocked { reason: melro_core::phrase!("Invalid path", "Недопустимый путь").into() });
     }
     match stat(port, target, path.into(), Some(base.clone()), cancel) {
         Ok(info) => {
+            if !valid_path(target, &info.path) {
+                return Ok(ResolvedLink::Blocked { reason: melro_core::phrase!("Invalid path", "Недопустимый путь").into() });
+            }
             let outside = if cfg!(windows) && target.is_local() {
                 !Path::new(&info.path.to_lowercase()).starts_with(base.to_lowercase())
             } else {
@@ -325,7 +402,7 @@ impl Job {
                 }
                 Update::Copied { request, text: text.into() }
             }
-            Effect::ResolveLink { request, target, base, link } => Update::Link { request, link: resolve(port, &target, base, link, c, self.russian)? },
+            Effect::ResolveLink { request, target, base, link } => Update::Link { request, link: resolve(port, &target, base, link, c)? },
             Effect::OpenUrl { url: link } => {
                 if !url(&link) {
                     return Err(Error::InvalidData);
@@ -338,6 +415,14 @@ impl Job {
                 if source.target != target {
                     return Err(Error::InvalidData);
                 }
+                if !valid_path(&target, &source.path) || (target.is_local() && !Path::new(source.path.as_ref()).is_absolute()) {
+                    return Err(Error::InvalidData);
+                }
+                let info = stat(port, &target, source.path.to_string(), None, c)?;
+                if !valid_path(&target, &info.path) {
+                    return Err(Error::InvalidData);
+                }
+                let source = TargetPath { target, path: info.path.into() };
                 let image = if action == OpenAction::CopyImage { Some(image::decode(&read(port, &source, LIMIT, c)?, u32::MAX)?) } else { None };
                 c.check()?;
                 port.resource(source, action, line, image, c)?;
@@ -348,10 +433,13 @@ impl Job {
                     ImageSource::Encoded { bytes, .. } => image::decode(&bytes, max_side),
                     ImageSource::Remote(_) => Err(Error::Unsupported),
                     ImageSource::Path(path) => {
-                        if path.starts_with("\\\\") || path.starts_with("//") {
+                        if !valid_path(&target, &path) || !valid_path(&target, &base) {
                             return Err(Error::InvalidData);
                         }
                         let info = stat(port, &target, path, Some(base), c)?;
+                        if !valid_path(&target, &info.path) {
+                            return Err(Error::InvalidData);
+                        }
                         let bytes = read(port, &TargetPath { target, path: info.path.into() }, LIMIT, c)?;
                         image::decode(&bytes, max_side)
                     }
@@ -379,7 +467,7 @@ impl Job {
                 }
                 image::decode(&png, 1)?;
                 c.check()?;
-                let source = port.upload(&root, &format!("paste-{}.png", ConnectionId::fresh().0), png, c)?;
+                let source = port.upload(&root, "paste.png", png, c)?;
                 if source.target != root.target {
                     return Err(Error::InvalidData);
                 }
@@ -387,6 +475,9 @@ impl Job {
             }
             Effect::AttachFiles { session, paths } => {
                 let root = self.root.ok_or(Error::InvalidData)?;
+                if paths.len() > 64 {
+                    return Err(Error::TooLarge);
+                }
                 let mut attachments = Vec::new();
                 for path in paths {
                     c.check()?;
@@ -401,8 +492,14 @@ impl Job {
                         if source.target != root.target {
                             return Err(Error::InvalidData);
                         }
-                    } else if stat(port, &source.target, source.path.to_string(), None, c)?.directory {
-                        return Err(Error::InvalidData);
+                    } else {
+                        let info = stat(port, &source.target, source.path.to_string(), None, c)?;
+                        if info.directory {
+                            return Err(Error::InvalidData);
+                        }
+                        if info.size > LIMIT as u64 {
+                            return Err(Error::TooLarge);
+                        }
                     }
                     attachments.push(attachment(source));
                 }
@@ -413,3 +510,6 @@ impl Job {
         Ok(update.into())
     }
 }
+
+#[cfg(test)]
+mod tests;

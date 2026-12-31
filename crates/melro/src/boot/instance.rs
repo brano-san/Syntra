@@ -1,0 +1,70 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+fn marker(path: &Path) -> Vec<u16> {
+    let mut hash = DefaultHasher::new();
+    path.to_string_lossy().replace('/', "\\").to_lowercase().hash(&mut hash);
+    format!("Melro.Database.{:016x}", hash.finish()).encode_utf16().chain([0]).collect()
+}
+
+pub(super) fn current_thread() -> u32 {
+    // SAFETY: This returns the identifier of the calling thread.
+    unsafe { GetCurrentThreadId() }
+}
+
+pub(super) fn register(thread: u32) -> Option<()> {
+    let name = marker(&super::data_folder()?.join("melro.db"));
+    // SAFETY: The platform creates the top-level window on this thread before Application::start. Both strings are terminated.
+    unsafe {
+        let class: Vec<_> = format!("Melro-{thread}").encode_utf16().chain([0]).collect();
+        let hwnd = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()).ok()?;
+        let mut pid = 0;
+        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) != thread || pid != std::process::id() {
+            return None;
+        }
+        SetPropW(hwnd, PCWSTR(name.as_ptr()), Some(HANDLE(hwnd.0))).ok()
+    }
+}
+
+struct Search {
+    name: Vec<u16>,
+    found: bool,
+}
+
+unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+    // SAFETY: EnumWindows runs synchronously on the caller's desktop and data points to the caller's live Search.
+    unsafe {
+        let search = &mut *(data.0 as *mut Search);
+        if GetPropW(hwnd, PCWSTR(search.name.as_ptr())).0 != hwnd.0 {
+            return true.into();
+        }
+        let mut pid = 0;
+        let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut class = [0; 64];
+        let count = GetClassNameW(hwnd, &mut class);
+        if pid == std::process::id() || tid == 0 || !class[..count as usize].iter().copied().eq(format!("Melro-{tid}").encode_utf16()) {
+            return true.into();
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        if !SetForegroundWindow(hwnd).as_bool() {
+            let _ = FlashWindow(hwnd, true);
+        }
+        search.found = true;
+        false.into()
+    }
+}
+
+pub(super) fn activate(path: &Path) -> bool {
+    let mut search = Search { name: marker(path), found: false };
+    // SAFETY: The callback cannot outlive this mutable search state.
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(std::ptr::from_mut(&mut search) as isize));
+    }
+    search.found
+}

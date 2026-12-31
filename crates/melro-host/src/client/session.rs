@@ -78,18 +78,22 @@ fn lost() -> HostError {
     HostError::new(HostErrorKind::Io, "host disconnected")
 }
 
-pub(super) fn run(shared: Arc<Shared>, transport: Transport, commands: Receiver<Action>, stop: Receiver<()>, verify: impl FnOnce(&mut TargetFacts) -> Result<(), HostError>) {
+pub(super) fn run(shared: Arc<Shared>, transport: Transport, commands: Receiver<Action>, stop: Receiver<Option<Instant>>, verify: impl FnOnce(&mut TargetFacts) -> Result<(), HostError>) {
     let mut session = Session { shared: shared.clone(), inputs: HashMap::new(), rotation: VecDeque::new(), lines: Lines::default(), pending: VecDeque::new(), uploads: VecDeque::new(), heartbeat: Heartbeat::new(Instant::now()), closing: false };
     let handshake = crossbeam_channel::select! {
         recv(transport.rx)->msg=>match msg{
-            Ok(FromHost::Welcome{mut facts})=>verify(&mut facts).map(|_|facts),
+            Ok(FromHost::Welcome{mut facts})=>verify(&mut facts).map(|_|Some(facts)),
             _=>Err(transport.errors.try_recv().unwrap_or_else(|_|lost())),
         },
-        recv(stop)->_=>Err(HostError::cancelled()),
+        recv(stop)->signal=>match signal {
+            Ok(Some(_))=>Ok(None),
+            _=>Err(HostError::cancelled()),
+        },
         default(Duration::from_secs(15))=>Err(HostError::new(HostErrorKind::Io,"host handshake timed out")),
     };
     let event = match handshake {
-        Ok(facts) => {
+        Ok(None) => HostEvent::Drained { cleanup: Cleanup::Complete },
+        Ok(Some(facts)) => {
             shared.emit(HostEvent::Ready(facts));
             match session.drive(&transport, commands, stop) {
                 Ok(cleanup) => HostEvent::Drained { cleanup },
@@ -116,10 +120,13 @@ pub(super) fn run(shared: Arc<Shared>, transport: Transport, commands: Receiver<
 }
 
 impl Session {
-    fn drive(&mut self, transport: &Transport, mut commands: Receiver<Action>, mut stop: Receiver<()>) -> Result<Cleanup, HostError> {
+    fn drive(&mut self, transport: &Transport, mut commands: Receiver<Action>, mut stop: Receiver<Option<Instant>>) -> Result<Cleanup, HostError> {
         let mut deadline = None;
         loop {
             if self.shared.generation.load(Ordering::Acquire) == 0 {
+                return Err(lost());
+            }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
                 return Err(lost());
             }
             let active = !self.inputs.is_empty() && !self.closing;
@@ -152,10 +159,17 @@ impl Session {
             };
             let index = op.index();
             if index == cancel {
-                if op.recv(&stop).is_ok() {
-                    return Err(lost());
+                match op.recv(&stop) {
+                    Ok(None) => return Err(lost()),
+                    Ok(Some(end)) => {
+                        let now = Instant::now();
+                        deadline = Some(end.max(now + Duration::from_secs(1)));
+                        self.closing = true;
+                        self.pending.clear();
+                        self.pending.push_front(ToHost::Goodbye { grace_ms: end.saturating_duration_since(now).as_millis() as u32 });
+                    }
+                    Err(_) => stop = never(),
                 }
-                stop = never();
             } else if Some(index) == receive {
                 let msg = op.recv(&transport.rx).map_err(|_| lost())?;
                 if let FromHost::Drained { cleanup } = msg {
@@ -169,10 +183,6 @@ impl Session {
                 }
             } else if Some(index) == sending {
                 let frame = position.and_then(|i| self.pending.remove(i)).ok_or_else(lost)?;
-                if let ToHost::Goodbye { grace_ms } = frame {
-                    self.pending.clear();
-                    deadline = Some(Instant::now() + Duration::from_millis(grace_ms as u64) + Duration::from_secs(4))
-                }
                 op.send(&transport.tx, frame).map_err(|_| lost())?;
             }
         }
@@ -198,9 +208,6 @@ impl Session {
                 }
                 if let ToHost::Cancel { id } = frame {
                     self.remove_upload(id)
-                }
-                if matches!(frame, ToHost::Goodbye { .. }) {
-                    self.closing = true;
                 }
                 self.pending.push_back(frame);
             }
@@ -342,10 +349,15 @@ impl Session {
                 }
             }
             FromHost::StdinClosed { process, .. } => {
-                if let Some(slot) = shared.lock().inputs.get_mut(&process) {
+                let unconfirmed = shared.lock().inputs.get_mut(&process).is_some_and(|slot| {
                     slot.closed = true;
-                }
+                    slot.busy.contains(&true)
+                });
                 if let Some(input) = self.inputs.get_mut(&process) {
+                    if unconfirmed && !input.killed && !self.closing {
+                        input.killed = true;
+                        self.pending.push_front(ToHost::Kill { process, grace_ms: 0 });
+                    }
                     input.lines.clear();
                 }
                 shared.wake();

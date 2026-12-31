@@ -1,4 +1,6 @@
 mod boot;
+#[cfg(windows)]
+pub use boot::activate_running;
 mod desktop;
 #[cfg(windows)]
 mod helper;
@@ -7,4 +9,3 @@ mod library;
 pub mod runtime;
 pub mod shell;
 mod targets;
-

@@ -38,8 +38,14 @@ fn in_word(text: &str) -> bool {
     text.ends_with(|c: char| !c.is_whitespace())
 }
 
-pub fn queued(batch: &Batch) -> bool {
-    batch.changes.iter().any(|change| matches!(change,Change::Block{stream:Scope::Foreground,patch:Patch::Put{block,..}} if matches!(block.body,Body::User{delivery:Delivery::Queued,..})))
+pub fn queued(batch: &Batch) -> Option<&str> {
+    let mut keys = batch.changes.iter().filter_map(|change| {
+        let Change::Block { stream: Scope::Foreground, patch: Patch::Put { block, .. } } = change else { return None };
+        let Body::User { delivery: Delivery::Queued, key, .. } = &block.body else { return None };
+        Some(key.as_str())
+    });
+    let key = keys.next()?;
+    (keys.next().is_none() && !key.is_empty()).then_some(key)
 }
 
 #[derive(Default)]

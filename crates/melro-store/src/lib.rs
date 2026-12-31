@@ -35,6 +35,7 @@ pub enum Error {
     Trashed,
     TargetMismatch(TargetMismatch),
     AlreadyBound,
+    DuplicateMessage,
     TooLarge,
     InvalidPatch,
     Revision { session: SessionId, expected: u64, from: u64 },
@@ -67,7 +68,24 @@ impl From<serde_json::Error> for Error {
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Store: {self:?}")
+        use melro_core::phrase;
+        f.write_str(match self {
+            Self::Busy => phrase!("The history queue is full", "Очередь записи истории заполнена"),
+            Self::Closed => phrase!("History storage is closed", "Хранилище истории закрыто"),
+            Self::Cancelled => phrase!("Request cancelled", "Запрос отменён"),
+            Self::Locked => phrase!("Melro is already running. Switch to its window.", "Melro уже запущен. Переключитесь на его окно."),
+            Self::NewerSchema(_) => phrase!("Open this history with a newer version of Melro", "Откройте эту историю в более новой версии Melro"),
+            Self::Damaged(_) => phrase!("The history database is damaged", "База истории повреждена"),
+            Self::Missing => phrase!("Record not found", "Запись не найдена"),
+            Self::Trashed => phrase!("Session deleted", "Сессия удалена"),
+            Self::AlreadyBound | Self::TargetMismatch(_) => phrase!("The original target or session does not match", "Исходная цель или сессия не совпадает"),
+            Self::TooLarge => phrase!("Record exceeds the size limit", "Превышен размер записи"),
+            Self::DuplicateMessage => phrase!("Message already recorded. It was not sent again.", "Сообщение уже записано. Повторной отправки не было."),
+            Self::Revision { .. } | Self::InvalidPatch => phrase!("History changes are out of sequence", "Нарушена последовательность изменений истории"),
+            Self::Database(error) => return write!(f, "{} ({})", phrase!("History database error", "Ошибка базы истории"), error),
+            Self::Io(error) => return write!(f, "{} ({})", phrase!("History file error", "Ошибка файла истории"), error),
+            _ => phrase!("Invalid history data", "Неверные данные истории"),
+        })
     }
 }
 impl std::error::Error for Error {}

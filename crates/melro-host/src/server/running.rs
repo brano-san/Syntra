@@ -177,11 +177,13 @@ fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<S
     let stderr = tree.child.stderr.take().ok_or_else(missing)?;
     let (abort, stopped) = bounded(0);
     let (done, drain) = bounded(3);
-    let (start, started) = bounded::<()>(0);
+    let (start, started) = bounded::<()>(3);
     for (pipe, reader) in [(Pipe::Stdout, Box::new(stdout) as Box<dyn Read + Send>), (Pipe::Stderr, Box::new(stderr))] {
         let (tx, shared, stopped, done, started) = (out.bulk.clone(), shared.clone(), stopped.clone(), done.clone(), started.clone());
         thread::Builder::new().name("host-output".into()).spawn(move || {
-            let _ = started.recv();
+            if started.recv().is_err() {
+                return;
+            }
             let success = read_pipe(reader, process, pipe, shared.window(pipe), &tx, &stopped);
             let _ = done.send(success);
         })?;
@@ -189,14 +191,18 @@ fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<S
     let control = out.control.clone();
     let writer = shared.clone();
     thread::Builder::new().name("host-input".into()).spawn(move || {
-        let _ = started.recv();
+        if started.recv().is_err() {
+            return;
+        }
         pump(process, stdin, &writer, wake, &control);
         let _ = done.send(true);
     })?;
     if out.control.send(FromHost::Spawned { process, os_pid: tree.pid, executable, cwd: launch.cwd }).is_err() {
         return Err(HostError::cancelled());
     }
-    drop(start);
+    for _ in 0..3 {
+        start.send(()).map_err(|_| HostError::cancelled())?;
+    }
     let mut deadline = None;
     let mut forced = None;
     let exit = loop {

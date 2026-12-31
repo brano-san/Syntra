@@ -107,14 +107,14 @@ impl Shared {
 
 struct Link {
     tx: Sender<Action>,
-    abort: Sender<()>,
+    abort: Sender<Option<Instant>>,
     shared: Arc<Shared>,
 }
 impl Drop for Link {
     fn drop(&mut self) {
         if !self.shared.lock().closing {
             self.shared.generation.store(0, Ordering::Release);
-            let _ = self.abort.try_send(());
+            let _ = self.abort.try_send(None);
         }
     }
 }
@@ -130,9 +130,12 @@ impl HostHandle {
     pub fn generation(&self) -> u64 {
         self.0.shared.generation.load(Ordering::Acquire)
     }
+    pub fn disconnect(&self) {
+        let _ = self.0.abort.try_send(None);
+    }
     pub fn invalidate(&self) {
         self.0.shared.generation.store(0, Ordering::Release);
-        let _ = self.0.abort.try_send(());
+        let _ = self.0.abort.try_send(None);
     }
     pub fn set_waker(&self, wake: Waker) {
         self.0.shared.lock().waker = Some(wake)
@@ -151,7 +154,11 @@ impl HostHandle {
         if request.is_some_and(|id| state.requests.contains(&id) || state.requests.len() >= 64) || spawn.is_some_and(|id| state.spawning.contains(&id) || state.inputs.contains_key(&id) || state.spawning.len() >= 64) {
             return false;
         }
-        let end = matches!(msg, ToHost::Goodbye { .. });
+        if let ToHost::Goodbye { grace_ms } = msg {
+            let end = Instant::now() + Duration::from_millis(u64::from(grace_ms.min(2000)));
+            state.closing = self.0.abort.try_send(Some(end)).is_ok();
+            return state.closing;
+        }
         let close = match &msg {
             ToHost::CloseStdin { process } | ToHost::Kill { process, .. } => Some(*process),
             _ => None,
@@ -168,7 +175,6 @@ impl HostHandle {
         if let Some(slot) = close.and_then(|id| state.inputs.get_mut(&id)) {
             slot.closed = true;
         }
-        state.closing = end;
         true
     }
     pub fn spawn(&self, launch: Launch) -> ProcessId {

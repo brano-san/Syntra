@@ -7,7 +7,11 @@ use std::{
 };
 use melro_core::workers::Workers;
 
-const MIGRATIONS: &[&str] = &[include_str!("schema.sql"), "CREATE TABLE quota_observations(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL); UPDATE schema_version SET version=2;"];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema.sql"),
+    "CREATE TABLE quota_observations(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL); UPDATE schema_version SET version=2;",
+    "CREATE TABLE submissions(session INTEGER REFERENCES sessions ON DELETE CASCADE, message TEXT, PRIMARY KEY(session,message)) WITHOUT ROWID; UPDATE schema_version SET version=3;",
+];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 fn suffix(path: &Path, ext: &str) -> PathBuf {
@@ -26,7 +30,7 @@ pub fn lock(path: &Path) -> Result<File> {
 }
 
 fn configure(db: &Connection) -> Result<()> {
-    db.busy_timeout(Duration::from_secs(2))?;
+    db.busy_timeout(Duration::from_millis(300))?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA cache_size=-4096; PRAGMA mmap_size=0; PRAGMA trusted_schema=OFF;")?;
     db.set_prepared_statement_cache_capacity(64);
     Ok(())
@@ -86,9 +90,19 @@ fn open(path: &Path) -> Result<(Connection, u64)> {
         return Err(Error::InvalidSchema);
     }
     db.execute_batch("PRAGMA synchronous=NORMAL;")?;
-    for migration in MIGRATIONS.iter().skip(version as usize) {
+    for (i, migration) in MIGRATIONS.iter().enumerate().skip(version as usize) {
         let tx = db.transaction()?;
         tx.execute_batch(migration)?;
+        if i == 2 {
+            let mut query = tx.prepare("SELECT session,body FROM blocks WHERE kind=0")?;
+            let mut rows = query.query([])?;
+            let mut insert = tx.prepare("INSERT OR IGNORE INTO submissions VALUES(?,?)")?;
+            while let Some(row) = rows.next()? {
+                if let melro_core::transcript::Body::User { key, .. } = blocks::body(row.get_ref(1)?.as_blob().map_err(|_| Error::InvalidData)?)? {
+                    insert.execute((row.get::<_, i64>(0)?, key.as_str()))?;
+                }
+            }
+        }
         tx.commit()?;
     }
     let tx = db.transaction()?;

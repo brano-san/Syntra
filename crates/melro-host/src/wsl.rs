@@ -47,7 +47,7 @@ const INSTALL: &str = r#"set -eu
 umask 077
 root="$HOME/.local/share/melro"
 dir="$root/$1-$2"
-mkdir -p "$dir"
+mkdir -p "$dir" "$root/attachments"
 tmp=$(mktemp "$dir/.host.XXXXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
 cat > "$tmp"

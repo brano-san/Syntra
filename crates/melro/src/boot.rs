@@ -23,26 +23,39 @@ use std::thread;
 const DATA_VARIABLE: &str = "MELRO_DATA";
 const ICON_SIDE: u32 = 128;
 
+#[cfg(windows)]
+mod instance;
+
 pub enum Boot {
+    #[cfg(windows)]
+    Activated,
     Running(Runtime, Hosts),
     Failed(String),
 }
 
 pub struct Outlets {
+    pub russian_system: bool,
     pub updates: Sender<Update>,
+    pub finished: Sender<Option<u32>>,
     pub asks: Sender<Ask>,
     pub boot: Sender<Boot>,
     pub waker: Arc<dyn Waker>,
 }
 
 struct Window {
+    finished: Sender<Option<u32>>,
     updates: Sender<Update>,
     waker: Arc<dyn Waker>,
 }
 
 impl UiSink for Window {
     fn push(&mut self, update: Update) {
-        let _ = self.updates.send(update);
+        if let Update::ShutdownComplete { left_running } = update {
+            let _ = self.finished.try_send(left_running);
+            self.waker.wake();
+        } else {
+            let _ = self.updates.send(update);
+        }
     }
 
     fn wake(&self) {
@@ -50,7 +63,7 @@ impl UiSink for Window {
     }
 }
 
-struct Adapters;
+pub(crate) struct Adapters;
 
 impl AdapterFactory for Adapters {
     fn create(&self, connection: ConnectionId, scope: &QuotaScope, session: Option<(SessionId, SessionSpec)>) -> Result<Box<dyn Adapter>> {
@@ -84,7 +97,8 @@ fn open_store(path: &Path) -> Result<(Store, Option<String>)> {
             let notice = format!("{} {}", phrase!("The history was damaged and moved to", "История была повреждена и перемещена в"), moved.display());
             Ok((Store::open(path)?, Some(notice)))
         }
-        Err(melro_store::Error::Locked) => Err(Error::Service(phrase!("Melro is already running", "Melro уже запущен").into())),
+        #[cfg(windows)]
+        Err(melro_store::Error::Locked) if instance::activate(path) => Err(Error::Activated),
         other => Ok((other?, None)),
     }
 }
@@ -104,41 +118,31 @@ fn local_snapshot(stored: melro_store::Snapshot) -> Startup {
     startup
 }
 
-fn assemble(outlets: &Outlets) -> Result<(Runtime, Hosts, Option<String>)> {
-    let service = |error: std::io::Error| Error::Service(error.to_string());
+fn assemble(outlets: &Outlets) -> Result<(Runtime, Hosts)> {
+    let service = Error::from;
     let folder = data_folder().ok_or(Error::Unsupported)?;
     std::fs::create_dir_all(&folder).map_err(service)?;
-    let (store, notice) = open_store(&folder.join("melro.db"))?;
+    let database = folder.join("melro.db");
+    let (store, notice) = open_store(&database)?;
     let store = Arc::new(store);
     let shelf = Shelf::new(&store);
     let mut startup = local_snapshot(store.snapshot()?.wait()?);
     startup.highest_id = store.highest_id;
+    startup.russian_system = outlets.russian_system;
     let projects = startup.snapshot.projects.clone();
     let targets = startup.snapshot.targets.clone();
+    let attachments = std::path::absolute(folder.join("attachments"))?;
     let mut hosts = None;
-    let mut failure = None;
-    let runtime = Runtime::spawn(startup, |input| {
+    let runtime = Runtime::try_spawn(startup, |input| {
         let connected = Hosts::new(input.host);
         hosts = Some(connected.clone());
-        let library = Library::new(store.clone(), &projects, input.store);
-        let work = Desktop { hosts: connected.clone(), shelf: shelf.clone(), asks: outlets.asks.clone(), waker: outlets.waker.clone(), attachments: folder.join("attachments") };
-        Ports {
-            host: Box::new(connected),
-            store: match library {
-                Ok(library) => Box::new(library),
-                Err(error) => {
-                    failure = Some(error);
-                    Box::new(NoStore)
-                }
-            },
-            adapters: Box::new(Adapters),
-            work: Arc::new(work),
-            ui: Box::new(Window { updates: outlets.updates.clone(), waker: outlets.waker.clone() }),
-        }
+        let library = Library::new(store.clone(), &projects, input.store)?;
+        let work = Desktop { hosts: connected.clone(), shelf: shelf.clone(), asks: outlets.asks.clone(), waker: outlets.waker.clone(), attachments };
+        Ok(Ports { host: Box::new(connected), store: Box::new(library), adapters: Box::new(Adapters), work: Arc::new(work), ui: Box::new(Window { finished: outlets.finished.clone(), updates: outlets.updates.clone(), waker: outlets.waker.clone() }) })
     })
     .map_err(service)?;
-    if let Some(error) = failure {
-        return Err(service(error));
+    if let Some(message) = notice {
+        runtime.publisher()(Update::Failure { session: None, message });
     }
     let publish = runtime.publisher();
     thread::Builder::new()
@@ -156,26 +160,26 @@ fn assemble(outlets: &Outlets) -> Result<(Runtime, Hosts, Option<String>)> {
             crate::targets::discover(&folder, targets, |found| publish(Update::Targets(found)));
         })
         .map_err(service)?;
-    Ok((runtime, hosts.ok_or(Error::Closed)?, notice))
+    Ok((runtime, hosts.ok_or(Error::Closed)?))
 }
 
-struct NoStore;
-
-impl crate::runtime::ports::StorePort for NoStore {
-    fn send(&mut self, _ticket: u64, _write: crate::runtime::ports::Write) -> Result<()> {
-        Err(Error::Closed)
-    }
+#[cfg(windows)]
+pub fn activate_running() -> bool {
+    data_folder().is_some_and(|folder| instance::activate(&folder.join("melro.db")))
 }
 
 pub fn begin(outlets: Outlets) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let thread = instance::current_thread();
     thread::Builder::new().name("boot".into()).spawn(move || {
         let outcome = match assemble(&outlets) {
-            Ok((runtime, hosts, notice)) => {
-                if let Some(message) = notice {
-                    runtime.publisher()(Update::Failure { session: None, message });
-                }
+            Ok((runtime, hosts)) => {
+                #[cfg(windows)]
+                let _ = instance::register(thread);
                 Boot::Running(runtime, hosts)
             }
+            #[cfg(windows)]
+            Err(Error::Activated) => Boot::Activated,
             Err(error) => Boot::Failed(error.to_string()),
         };
         let _ = outlets.boot.send(outcome);

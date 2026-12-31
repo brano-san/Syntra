@@ -14,6 +14,9 @@ pub enum Error {
     TooLarge,
     InvalidData,
     Unsupported,
+    TargetMismatch,
+    #[cfg(windows)]
+    Activated,
     Host(HostError),
     Service(String),
 }
@@ -21,19 +24,34 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Host(error) => f.write_str(&error.message),
+            Self::Host(error) => write!(f, "{error}"),
             Self::Service(message) => f.write_str(message),
-            other => write!(f, "{other:?}"),
+            Self::Busy => f.write_str(melro_core::phrase!("The queue is full. Try again later.", "Очередь заполнена. Повторите позже.")),
+            Self::Closed => f.write_str(melro_core::phrase!("Connection closed", "Соединение закрыто")),
+            Self::Cancelled => f.write_str(melro_core::phrase!("Operation cancelled", "Операция отменена")),
+            Self::TooLarge => f.write_str(melro_core::phrase!("Size limit exceeded", "Превышено ограничение размера")),
+            Self::InvalidData => f.write_str(melro_core::phrase!("Invalid data or path", "Неверные данные или путь")),
+            Self::Unsupported => f.write_str(melro_core::phrase!("Operation not supported", "Операция не поддерживается")),
+            #[cfg(windows)]
+            Self::Activated => f.write_str(melro_core::phrase!("Switched to Melro", "Открыто окно Melro")),
+            Self::TargetMismatch => f.write_str(melro_core::phrase!("Target, account or home directory changed", "Изменилась цель, учётная запись или домашняя папка")),
         }
     }
 }
 
 impl std::error::Error for Error {}
 
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::Service(format!("{} ({error})", melro_core::phrase!("System operation failed", "Ошибка системной операции")))
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Default)]
 pub struct Startup {
+    pub russian_system: bool,
     pub snapshot: Snapshot,
     pub highest_id: u64,
     pub streams: HashMap<SessionId, Vec<(NativeId, u32)>>,
@@ -58,6 +76,8 @@ pub trait AdapterFactory: Send {
 }
 
 pub trait HostPort: Send {
+    fn activate(&mut self, _generation: ConnectionId) {}
+    fn abort(&mut self, _generation: ConnectionId) {}
     fn send(&mut self, command: HostCommand) -> Result<()>;
 }
 

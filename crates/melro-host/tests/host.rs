@@ -385,3 +385,44 @@ fn git_status_and_diff_in_new_repository() {
     assert!(matches!(reply(&rx,diff),Ok(Reply::Text{text,truncated:false}) if text.is_empty()));
     shutdown(&host, &rx);
 }
+
+#[test]
+fn shared_deadline_reaps_grandchild_while_stdout_paused() {
+    for pipes in [true, false] {
+        let (host, rx) = start(pipes);
+        let (_, conn) = tree(&host, &rx);
+        assert!(host.pause_output(true));
+        spawned(&host, &rx, launch(&["flood"]));
+        let start = std::time::Instant::now();
+        assert!(host.shutdown(Duration::from_millis(1850)));
+        assert!(!host.shutdown(Duration::from_millis(1850)));
+        let mut exited = 0;
+        loop {
+            match rx.recv_deadline(start + Duration::from_secs(2)).unwrap() {
+                HostEvent::Exited { cleanup: Cleanup::Complete, .. } => exited += 1,
+                HostEvent::Drained { cleanup: Cleanup::Complete } => break,
+                _ => panic!("unexpected event during shutdown"),
+            }
+        }
+        assert_eq!(exited, 2);
+        disconnected(conn);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[test]
+fn stat_resolves_parent_before_outside_check() {
+    let temp = Temp::new("paths");
+    let base = temp.0.join("project");
+    fs::create_dir(&base).unwrap();
+    let sibling = temp.0.join("project file.txt");
+    fs::write(&sibling, b"hello").unwrap();
+    let (host, rx) = start(true);
+    let id = host.request(Request::Stat { base: Some(base.to_string_lossy().into()), path: "../project file.txt".into() });
+    let Reply::Stat(stat) = reply(&rx, id).unwrap() else { panic!() };
+    assert_eq!(fs::canonicalize(&stat.path).unwrap(), fs::canonicalize(&sibling).unwrap());
+    assert!(!stat.path.contains(".."));
+    let id = host.request(Request::Write { path: sibling.to_string_lossy().into(), size: (64 << 20) + 1, create_new: true });
+    assert_eq!(reply(&rx, id).unwrap_err().kind, HostErrorKind::TooLarge);
+    shutdown(&host, &rx);
+}

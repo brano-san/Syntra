@@ -18,6 +18,10 @@ fn russian_system() -> bool {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if melro::activate_running() {
+        return ExitCode::SUCCESS;
+    }
     let options = WindowOptions { title: "Melro".into(), width: 1280.0, height: 800.0, min_width: 640.0, min_height: 480.0, placement: None, visible: true };
     let shell = Shell::new(russian_system());
     #[cfg(windows)]
