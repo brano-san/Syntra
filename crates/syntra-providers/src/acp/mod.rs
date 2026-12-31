@@ -309,9 +309,10 @@ impl AcpAdapter {
             return;
         }
         let request = v.get("id").is_some() && v["method"].is_string();
-        let mut source = tools::Source::Update { redacted_input: false };
+        let mut source = tools::Source::Update;
         if !request && crate::hidden_text(&v) {
-            source = tools::Source::Update { redacted_input: crate::hidden_text(&v["params"]["update"]["rawInput"]) };
+            let update = &v["params"]["update"];
+            source = tools::Source::Redacted { original: tools::ToolDigest::raw(update), redacted_input: crate::hidden_text(&update["rawInput"]) };
             if let Some(paths) = v.pointer_mut("/params/update/locations").and_then(Value::as_array_mut) {
                 for path in paths.iter_mut().filter(|p| crate::hidden_text(p)) {
                     *path = Value::Null;

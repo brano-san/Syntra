@@ -3,6 +3,7 @@ use super::*;
 struct Pending {
     rpc: Value,
     scope: Scope,
+    digest: u64,
     params: Value,
     operation: Option<NativeId>,
     form: bool,
@@ -71,40 +72,47 @@ fn approval_paths(current: &tools::Tool) -> impl Iterator<Item = String> + '_ {
     current.operation.paths.iter().chain(&current.additional_paths).cloned().chain(warning)
 }
 
+fn description(current: &tools::Tool) -> impl Iterator<Item = String> + '_ {
+    let warning = current.partial_content.then(|| phrase!("Some content is not shown.", "Часть содержимого не показана.").to_owned());
+    current.description.iter().cloned().chain(warning)
+}
+
 fn names_target(raw: &Value, kind: OperationKind) -> bool {
     let named = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
     if named(raw) {
         return matches!(kind, OperationKind::Command | OperationKind::Read | OperationKind::Edit | OperationKind::Delete | OperationKind::WebFetch);
     }
-    let targets = ["command", "cmd", "path", "paths", "file", "files", "filePath", "file_path", "url", "uri", "target", "targets", "source", "destination", "from", "to"];
+    let targets = ["command", "cmd", "path", "paths", "file", "files", "filePath", "file_path", "url", "uri"];
     targets.iter().any(|key| {
         let value = &raw[*key];
         named(value) || value.as_array().is_some_and(|values| !values.is_empty() && values.iter().all(named))
     })
 }
 
-fn subject(tool: &Value, current: &tools::Tool) -> Option<ApprovalSubject> {
-    let op = &current.operation;
-    let changes = tools::changes(tool);
-    if changes.len() != items(&tool["content"]).iter().filter(|item| item["type"] == "diff").count() {
+fn subject(current: &tools::Tool) -> Option<ApprovalSubject> {
+    if current.invalid_diff || current.incomplete_input {
         return None;
     }
+    let op = &current.operation;
+    let changes = current.approval_changes();
     let input = op.input.as_deref().unwrap_or_default();
     let raw: Value = serde_json::from_str(input).unwrap_or_default();
     if !changes.is_empty() {
         if op.kind == OperationKind::Command || !raw["command"].is_null() {
             return None;
         }
-        return Some(ApprovalSubject::Edit { changes });
+        return Some(ApprovalSubject::Edit { changes: changes.to_vec() });
     }
     let hidden_text = matches!(current.description.as_deref(), Some(tools::HIDDEN_TEXT | tools::LARGE_TEXT));
-    if (current.hidden_paths != 0 || hidden_text) && !names_target(&raw, op.kind) {
+    let only_flags = raw.as_object().is_some_and(|fields| fields.values().all(|value| value.is_boolean() || value.is_null()));
+    let needs_target = !input.is_empty() && op.paths.is_empty() && (only_flags || matches!(op.kind, OperationKind::Read | OperationKind::Edit | OperationKind::Delete | OperationKind::Command | OperationKind::WebFetch));
+    if (current.hidden_paths != 0 || current.hidden_title || hidden_text || needs_target) && !names_target(&raw, op.kind) {
         return None;
     }
     if input.is_empty() && !current.additional_paths.is_empty() {
         return None;
     }
-    let mut extra: Vec<_> = approval_paths(current).chain(current.description.iter().cloned()).collect();
+    let mut extra: Vec<_> = approval_paths(current).chain(description(current)).collect();
     if op.kind == OperationKind::Command {
         let command = raw["command"].as_str().or_else(|| raw.as_str()).unwrap_or(input);
         if !command.trim().is_empty() {
@@ -125,6 +133,15 @@ fn subject(tool: &Value, current: &tools::Tool) -> Option<ApprovalSubject> {
         extra.push(current.source_title.clone()?);
     }
     Some(ApprovalSubject::Tool { name: op.title.clone(), input: extra.join("\n") })
+}
+
+fn reason(current: &tools::Tool, subject: &ApprovalSubject) -> Option<String> {
+    let title = if current.hidden_title { Some(phrase!("Tool title hidden.", "Заголовок инструмента скрыт.").to_owned()) } else { current.source_title.clone() };
+    let ApprovalSubject::Edit { changes } = subject else { return title };
+    let paths = approval_paths(current).filter(|path| !changes.iter().any(|change| change.path == *path));
+    let raw = current.operation.input.as_deref().map(str::to_owned);
+    let details = title.into_iter().chain(raw).chain(paths).chain(description(current)).collect::<Vec<_>>().join("\n");
+    (!details.is_empty()).then_some(details)
 }
 
 fn sensitive(s: &str) -> bool {
@@ -281,7 +298,7 @@ impl AcpAdapter {
         let supported = is_form || method == "session/request_permission";
         let pending = self.approvals.active.values().find(|p| p.rpc == *rpc);
         if self.approvals.seen.keys.contains(rpc) || pending.is_some() {
-            if self.approvals.queued.contains_key(rpc) || pending.is_some_and(|p| !supported || p.params != *params || p.form != is_form) {
+            if self.approvals.queued.contains_key(rpc) || pending.is_some_and(|p| !supported || p.digest != tools::digest(params) || p.form != is_form) {
                 self.withdraw(rpc, out);
             }
             return;
@@ -323,17 +340,14 @@ impl AcpAdapter {
         };
         self.approvals.serial = serial;
         let id = ApprovalId { connection: self.connection, serial };
-        let mut reason = if is_form { params["message"].as_str().map(str::to_owned) } else { identifier(field(tool, "title")).map(str::to_owned) };
-        if let ApprovalSubject::Edit { changes } = &subject {
-            if let Some(current) = self.turn.as_ref().and_then(|turn| turn.tools.get(field(tool, "toolCallId"))) {
-                let paths = approval_paths(current).filter(|path| !changes.iter().any(|change| change.path == *path));
-                let raw = current.operation.input.as_deref().map(str::to_owned);
-                let details = reason.into_iter().chain(raw).chain(paths).chain(current.description.iter().cloned()).collect::<Vec<_>>().join("\n");
-                reason = (!details.is_empty()).then_some(details);
-            }
-        }
+        let reason = if is_form {
+            params["message"].as_str().map(str::to_owned)
+        } else {
+            let raw = field(if tool.is_null() { params } else { tool }, "toolCallId");
+            self.turn.as_ref().and_then(|turn| turn.tools.get(raw)).and_then(|current| reason(current, &subject))
+        };
         let request = ApprovalRequest { id, subject, operation: operation.clone(), blocking: true, options: options.clone(), reason };
-        self.approvals.active.insert(id, Pending { rpc: rpc.clone(), scope: scope.clone(), params: params.clone(), operation, form: is_form, options });
+        self.approvals.active.insert(id, Pending { rpc: rpc.clone(), scope: scope.clone(), digest: tools::digest(params), params: if is_form { params.clone() } else { Value::Null }, operation, form: is_form, options });
         out.emit(self.session, scope, AgentEvent::ApprovalRequested(request))
     }
 
@@ -349,23 +363,16 @@ impl AcpAdapter {
         if bare && (self.agent != AcpAgent::DeepSeek || params.get("toolCall").is_some() || ["rawInput", "kind", "locations", "content"].iter().any(|field| params.get(*field).is_some())) {
             return None;
         }
-        if bare || tool.as_object().is_some_and(|obj| obj.len() == 1 && obj.contains_key("toolCallId")) {
-            let id = tool_id(field(if bare { params } else { tool }, "toolCallId"))?;
-            let previous = self.turn.as_mut()?.tools.get_mut(id)?;
-            if &previous.scope != scope || previous.operation.input.is_none() || previous.denied || previous.invalid_diff || previous.incomplete_input {
-                return None;
-            }
-            let subject = subject(tool, previous)?;
-            previous.reviewed_title |= matches!(subject, ApprovalSubject::Tool { .. });
-            previous.reviewed_text |= previous.description.is_some();
-            return Some((subject, options, Some(previous.key.clone())));
+        let by_id = bare || tool.as_object().is_some_and(|obj| obj.len() == 1 && obj.contains_key("toolCallId"));
+        let id = tool_id(field(if bare { params } else { tool }, "toolCallId"))?;
+        if !by_id {
+            self.tool(scope.clone(), tool, tools::Source::Permission, out)?;
         }
-        let key = self.tool(scope.clone(), tool, tools::Source::Permission, out)?;
-        let current = self.turn.as_mut()?.tools.get_mut(field(tool, "toolCallId"))?;
-        let subject = subject(tool, current)?;
-        current.reviewed_title = matches!(subject, ApprovalSubject::Tool { .. });
-        current.reviewed_text = current.description.is_some();
-        Some((subject, options, Some(key)))
+        let current = self.turn.as_ref()?.tools.get(id)?;
+        if &current.scope != scope || by_id && (current.denied || current.operation.input.is_none() && current.approval_changes().is_empty()) {
+            return None;
+        }
+        Some((subject(current)?, options, Some(current.key.clone())))
     }
 
     pub(super) fn resolve(&mut self, id: ApprovalId, option: &str, answers: Answers, out: &mut Outbox) {

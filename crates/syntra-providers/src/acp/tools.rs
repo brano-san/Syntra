@@ -1,4 +1,6 @@
 use super::*;
+use std::hash::{BuildHasher, Hash, RandomState};
+use std::sync::LazyLock;
 
 const SNAPSHOT_LIMIT: usize = 256 << 10;
 const PATH_PREVIEW: usize = 32;
@@ -6,9 +8,35 @@ pub(super) const HIDDEN_TEXT: &str = phrase!("Tool description hidden because it
 pub(super) const LARGE_TEXT: &str = phrase!("Tool description hidden because it is too large.", "Описание инструмента скрыто из-за большого размера.");
 const TRUNCATED: &str = phrase!("Tool output truncated.", "Вывод инструмента сокращён.");
 
-#[derive(PartialEq)]
+pub(super) fn digest(value: impl Hash) -> u64 {
+    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    HASHER.hash_one(value)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ToolDigest {
+    title: Option<u64>,
+    kind: Option<u64>,
+    input: Option<u64>,
+    locations: Option<u64>,
+    content: Option<u64>,
+    resolved: u64,
+}
+
+impl ToolDigest {
+    pub fn raw(v: &Value) -> Self {
+        let part = |name: &str| v.get(name).filter(|value| !value.is_null()).map(digest);
+        Self { title: part("title"), kind: part("kind"), input: part("rawInput"), locations: part("locations"), content: part("content"), resolved: 0 }
+    }
+
+    fn merge(self, patch: Self, op: &Operation) -> Self {
+        Self { title: patch.title.or(self.title), kind: patch.kind.or(self.kind), input: patch.input.or(self.input), locations: patch.locations.or(self.locations), content: patch.content.or(self.content), resolved: digest((op.kind, &op.cwd)) }
+    }
+}
+
 pub(super) enum Source {
-    Update { redacted_input: bool },
+    Update,
+    Redacted { original: ToolDigest, redacted_input: bool },
     Permission,
 }
 
@@ -22,10 +50,11 @@ pub(super) struct Tool {
     pub hidden_paths: usize,
     pub additional_paths: Vec<String>,
     pub source_title: Option<String>,
-    pub reviewed_title: bool,
+    pub hidden_title: bool,
     pub description: Option<String>,
-    pub reviewed_text: bool,
-    requested_diff: Vec<Value>,
+    pub partial_content: bool,
+    digest: ToolDigest,
+    preview: Option<Vec<FileChange>>,
     snapshot: Option<Arc<str>>,
     output_reset: bool,
     warned_diff: bool,
@@ -178,12 +207,20 @@ fn change(diff: &Value, deleted: bool) -> Option<FileChange> {
     Some(FileChange { path: path.into(), kind, moved_to: None, added: added as u32, removed: removed as u32, diff: Some(patch.into()) })
 }
 
-pub(super) fn changes(v: &Value) -> Vec<FileChange> {
-    items(&v["content"]).iter().filter(|part| part["type"] == "diff").filter_map(|part| change(part, v["kind"] == "delete")).take(128).collect()
+fn changes(v: &Value, kind: OperationKind) -> Vec<FileChange> {
+    items(&v["content"]).iter().filter(|part| part["type"] == "diff").filter_map(|part| change(part, kind == OperationKind::Delete)).take(128).collect()
+}
+
+fn text_part(part: &Value) -> Option<&str> {
+    if part["type"] == "content" && part["content"]["type"] == "text" {
+        part["content"]["text"].as_str()
+    } else {
+        None
+    }
 }
 
 fn content_text(v: &Value) -> impl Iterator<Item = &str> {
-    items(&v["content"]).iter().filter(|p| p["type"] == "content" && p["content"]["type"] == "text").filter_map(|p| p["content"]["text"].as_str())
+    items(&v["content"]).iter().filter_map(text_part)
 }
 
 fn description(v: &Value) -> Option<String> {
@@ -222,6 +259,24 @@ fn output(v: &Value) -> Option<Arc<str>> {
 }
 
 impl Tool {
+    pub fn approval_changes(&self) -> &[FileChange] {
+        self.preview.as_deref().unwrap_or(&self.changes)
+    }
+
+    fn update_content(&mut self, v: &Value, permission: bool) {
+        let parts = items(&v["content"]);
+        self.description = description(v);
+        self.partial_content = !v["content"].is_array() || parts.iter().any(|part| part["type"] != "diff" && text_part(part).is_none());
+        let parsed = changes(v, self.operation.kind);
+        self.invalid_diff = parsed.len() != parts.iter().filter(|part| part["type"] == "diff").count();
+        if permission {
+            self.preview = Some(parsed);
+        } else {
+            self.preview = None;
+            self.changes = parsed;
+        }
+    }
+
     fn output_budget(&self) -> usize {
         let paths = self.changes.iter().map(|change| change.path.len()).sum::<usize>();
         let diffs = self.changes.iter().filter_map(|change| change.diff.as_deref()).map(str::len).sum::<usize>();
@@ -248,6 +303,9 @@ impl Tool {
                 available -= size;
             }
         }
+        if omitted && self.preview.is_none() {
+            self.invalid_diff = true;
+        }
         if omitted && !self.warned_diff {
             self.warned_diff = true;
             out.emit(
@@ -269,7 +327,7 @@ impl Tool {
 
 impl AcpAdapter {
     pub(super) fn tool(&mut self, scope: Scope, v: &Value, source: Source, out: &mut Outbox) -> Option<NativeId> {
-        let permission = source == Source::Permission;
+        let permission = matches!(source, Source::Permission);
         let raw = tool_id(field(v, "toolCallId"))?;
         if self.completed_tools.keys.contains(raw) {
             return None;
@@ -304,10 +362,11 @@ impl AcpAdapter {
                     hidden_paths: 0,
                     additional_paths: vec![],
                     source_title: None,
-                    reviewed_title: false,
+                    hidden_title: false,
                     description: None,
-                    reviewed_text: false,
-                    requested_diff: vec![],
+                    partial_content: false,
+                    digest: ToolDigest::default(),
+                    preview: None,
                     exit_code: None,
                     duration_ms: None,
                     streams: None,
@@ -321,9 +380,14 @@ impl AcpAdapter {
         }
         let key = tool.key.clone();
         let op = operation(self.agent, v, &self.spec.cwd.path, Some(&tool.operation));
-        let mut changed = op.input != tool.operation.input || op.cwd != tool.operation.cwd || op.kind != tool.operation.kind || op.paths != tool.operation.paths;
+        let patch = match source {
+            Source::Redacted { original, .. } => original,
+            _ => ToolDigest::raw(v),
+        };
+        let mut before = tool.digest;
+        tool.digest = before.merge(patch, &op);
         if !v["rawInput"].is_null() {
-            tool.incomplete_input = op.input.is_none() || matches!(source, Source::Update { redacted_input: true });
+            tool.incomplete_input = op.input.is_none() || matches!(source, Source::Redacted { redacted_input: true, .. });
         }
         if !v["locations"].is_null() {
             let mut size = 0;
@@ -336,42 +400,34 @@ impl AcpAdapter {
                 .map(str::to_owned)
                 .collect();
             let hidden = v["locations"].as_array().map_or(1, |paths| paths.len() - op.paths.len() - extra.len());
-            changed |= tool.additional_paths != extra || tool.hidden_paths != hidden;
             tool.additional_paths = extra;
             tool.hidden_paths = hidden;
         }
+        let was_hidden = tool.hidden_title;
         if !v["title"].is_null() {
-            let title = identifier(field(v, "title")).map(str::to_owned);
-            changed |= tool.reviewed_title && title != tool.source_title;
-            tool.source_title = title;
+            tool.source_title = identifier(field(v, "title")).map(str::to_owned);
+            tool.hidden_title = tool.source_title.is_none() && v["title"] != "";
         }
-        changed |= tool.reviewed_title && op.title != tool.operation.title;
-        if !v["content"].is_null() {
-            let text = description(v);
-            changed |= (permission || tool.reviewed_title || tool.reviewed_text) && text != tool.description;
-            tool.description = text;
+        let progress = before.title != tool.digest.title
+            && matches!(source, Source::Update)
+            && v["sessionUpdate"] == "tool_call_update"
+            && v["status"] == "in_progress"
+            && op.kind == OperationKind::Command
+            && !was_hidden
+            && !tool.hidden_title
+            && tool.source_title.is_some()
+            && op.input.as_deref().is_some_and(|s| serde_json::from_str::<Value>(s).is_ok_and(|raw| raw["command"].as_str().or_else(|| raw.as_str()).is_some_and(|s| !s.trim().is_empty())));
+        if progress {
+            before.title = tool.digest.title;
         }
+        let revoke = before != tool.digest || !progress && tool.operation.title != op.title;
         if op != tool.operation {
             tool.operation = op.clone();
             emit(out, AgentEvent::OperationUpdated { key: key.clone(), operation: op });
         }
-        if v["content"].is_array() {
-            let parsed = changes(v);
-            let diffs = items(&v["content"]).iter().filter(|item| item["type"] == "diff");
-            tool.invalid_diff |= parsed.len() != diffs.clone().count();
-            if !parsed.is_empty() || items(&v["content"]).is_empty() {
-                changed |= if tool.requested_diff.is_empty() { tool.changes != parsed } else { tool.requested_diff.iter().ne(diffs.clone()) };
-                if permission && !tool.invalid_diff {
-                    tool.requested_diff = diffs.cloned().collect();
-                } else if changed {
-                    tool.requested_diff.clear();
-                }
-            }
-            if !permission && (!parsed.is_empty() || items(&v["content"]).is_empty() || tool.invalid_diff) {
-                tool.changes = parsed;
-            }
+        if !v["content"].is_null() {
+            tool.update_content(v, permission);
         }
-        let revoke = changed || tool.invalid_diff || tool.incomplete_input;
         if permission {
             let valid = !tool.invalid_diff && !tool.incomplete_input;
             if revoke {

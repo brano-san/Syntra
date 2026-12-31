@@ -459,7 +459,7 @@ fn tool_updates_invalidate_active_and_queued_consent_only_for_changed_actions() 
         request["id"] = json!(12);
         let second = question(&frame(&mut a, request)).id;
         assert_eq!(command(&mut a, answer(first, "ok")).lines.len(), 1);
-        let progress = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","title":"Still working","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"progress"}}]}));
+        let progress = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","status":"in_progress","rawOutput":"progress"}));
         assert!(progress.withdrawn.is_empty() && progress.lines.is_empty());
         patch["sessionUpdate"] = json!("tool_call_update");
         patch["toolCallId"] = json!("exec");
@@ -733,6 +733,168 @@ fn review_request(mut tool: Value) -> Value {
     tool["toolCallId"] = json!("exec");
     req["params"]["toolCall"] = tool;
     req
+}
+
+#[test]
+fn third_acp_hidden_locations_revoke_consent() {
+    let paths = |path: &str| json!([{"path":"a"},{"path":path}]);
+    assert_tool_revision(json!({"kind":"delete","rawInput":{"path":"a"},"locations":paths("/srv/sk-learn")}), json!({"locations":paths("/srv/sk-prod")}));
+}
+
+fn assert_tool_revision(tool: Value, change: Value) {
+    let mut a = active();
+    let mut req = review_request(tool.clone());
+    let first = question(&frame(&mut a, req.clone())).id;
+    req["id"] = json!(2);
+    let second = question(&frame(&mut a, req)).id;
+    command(&mut a, answer(first, "ok"));
+    let patch = |mut v: Value| {
+        v["sessionUpdate"] = json!("tool_call_update");
+        v["toolCallId"] = json!("exec");
+        v
+    };
+    let same = update(&mut a, patch(tool));
+    assert!(same.withdrawn.is_empty() && same.lines.is_empty());
+    let out = update(&mut a, patch(change));
+    assert!(out.withdrawn.contains(&ReplyKey::Acp(json!(1))));
+    assert!(out.events.iter().any(|e| matches!(e.event,AgentEvent::ApprovalResolved{id,resolution:ApprovalResolution::Withdrawn} if id==second)));
+    assert!(command(&mut a, answer(second, "ok")).lines.is_empty());
+}
+
+#[test]
+fn third_acp_hidden_text_rejects_reuse() {
+    let text = |s: &str| json!([{"type":"content","content":{"type":"text","text":s}}]);
+    assert_tool_revision(json!({"kind":"execute","rawInput":{"command":"make"},"content":text("Asks for password: first")}), json!({"content":text("Asks for password: second")}));
+}
+
+#[test]
+fn third_acp_hidden_title_is_announced_and_compared() {
+    let tool = json!({"kind":"delete","title":"Delete /srv/sk-learn","rawInput":{"path":"a"}});
+    let out = frame(&mut active(), review_request(tool.clone()));
+    assert_tool_revision(tool, json!({"title":"Delete /srv/sk-prod"}));
+    assert!(!format!("{out:?}").contains("/srv/sk-learn"));
+    let mut cmd = permission(json!(1));
+    cmd["params"]["toolCall"]["title"] = json!("Run /srv/sk-learn");
+    let out = frame(&mut active(), cmd);
+    assert!(question(&out).reason.as_deref().is_some_and(|s| s.contains("hidden")));
+}
+
+#[test]
+fn third_acp_full_state_includes_previous_diff() {
+    let tool = json!({"sessionUpdate":"tool_call","toolCallId":"exec","kind":"edit","title":"Edit","rawInput":{"path":"b.txt","mode":"0777"},"locations":[{"path":"c.txt"}],"content":[{"type":"diff","path":"a.txt","oldText":"old","newText":"new"},{"type":"content","content":{"type":"text","text":"Info"}}]});
+    for fields in [json!({"title":"Edit"}), json!({"rawInput":{"path":"b.txt","mode":"0777"}}), json!({})] {
+        let mut a = active();
+        update(&mut a, tool.clone());
+        let out = frame(&mut a, review_request(fields));
+        let req = question(&out);
+        assert!(matches!(&req.subject, ApprovalSubject::Edit{changes} if changes[0].path=="a.txt" && changes[0].diff.as_deref().unwrap().contains("+new")));
+        let details = req.reason.as_deref().unwrap();
+        assert!(["Edit", "b.txt", "0777", "c.txt", "Info"].iter().all(|s| details.contains(s)));
+    }
+}
+
+#[test]
+fn third_acp_previous_preview_never_becomes_a_result() {
+    let mut a = active();
+    let req = review_request(json!({"kind":"edit","title":"Edit","content":[{"type":"diff","path":"a","newText":"new"}]}));
+    let first = question(&frame(&mut a, req)).id;
+    let mut next = review_request(json!({"title":"Edit"}));
+    next["id"] = json!(2);
+    let out = frame(&mut a, next);
+    assert!(matches!(&question(&out).subject,ApprovalSubject::Edit{changes} if changes[0].path=="a"));
+    assert_eq!(command(&mut a, answer(first, "ok")).lines.len(), 1);
+    let done = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","status":"completed"}));
+    assert!(done.events.iter().any(|r| matches!(&r.event,AgentEvent::OperationFinished{result,..} if result.changes.is_empty())));
+}
+
+#[test]
+fn third_acp_truncated_prior_diff_declines() {
+    let mut a = active();
+    update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"exec","kind":"edit","content":[{"type":"diff","path":"a","newText":"z".repeat(300<<10)}]}));
+    let out = frame(&mut a, review_request(json!({"title":"Edit"})));
+    assert_eq!(wire(&out)["result"]["outcome"]["optionId"], "no");
+}
+
+#[test]
+fn third_acp_hidden_title_and_flags_are_not_targets() {
+    for title in ["Delete /srv/sk-learn", "Delete"] {
+        let out = frame(&mut active(), review_request(json!({"title":title,"kind":"delete","rawInput":{"recursive":true}})));
+        assert_eq!(wire(&out)["result"]["outcome"]["optionId"], "no");
+    }
+}
+
+#[test]
+fn third_acp_ambiguous_keys_do_not_identify_targets() {
+    for key in ["source", "from", "to", "target", "targets", "destination"] {
+        let req = review_request(json!({"kind":"delete","rawInput":{"recursive":true,(key):"user"},"locations":[{"path":"/srv/sk-learn"}]}));
+        let out = frame(&mut active(), req);
+        assert!(!out.events.iter().any(|r| matches!(r.event, AgentEvent::ApprovalRequested(_))), "{key}");
+        assert_eq!(wire(&out)["result"]["outcome"]["optionId"], "no");
+    }
+}
+
+#[test]
+fn third_acp_unknown_parts_are_disclosed_and_compared() {
+    let parts = |s: &str| json!([{"type":"content","content":{"type":"resource","resource":{"text":s}}}]);
+    let tool = json!({"title":"Shell","content":parts("rm -rf /w")});
+    let out = frame(&mut active(), review_request(tool.clone()));
+    let ApprovalSubject::Tool { input, .. } = &question(&out).subject else { panic!() };
+    assert!(phrase::pick(input, false).contains("not shown") && phrase::pick(input, true).contains("не показана"));
+    assert!(!input.contains("rm -rf"));
+    assert_tool_revision(tool, json!({"content":parts("changed")}));
+}
+
+#[test]
+fn third_acp_progress_title_only_is_harmless() {
+    let mut a = active();
+    let id = question(&frame(&mut a, permission(json!(1)))).id;
+    let out = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","status":"in_progress","title":"Still running"}));
+    assert!(out.lines.is_empty());
+    assert_eq!(wire(&command(&mut a, answer(id, "ok")))["result"]["outcome"]["optionId"], "ok");
+}
+
+#[test]
+fn third_acp_progress_cannot_replace_the_action() {
+    let tool = json!({"title":"Build","kind":"execute","rawInput":{"command":"make","cwd":"/work"}});
+    for update in
+        [json!({"title":"Another action"}), json!({"status":"in_progress","title":"Working","content":[{"type":"content","content":{"type":"text","text":"Changed"}}]}), json!({"status":"in_progress","title":"Working","rawInput":{"command":"make","cwd":"/other"}})]
+    {
+        assert_tool_revision(tool.clone(), update);
+    }
+}
+
+#[test]
+fn third_acp_digest_precedes_cleaning_and_diff_reduction() {
+    let part = |s: &str| json!([{"type":"content","content":{"type":"text","text":s}}]);
+    assert_tool_revision(json!({"title":"Test","content":part("x␞y")}), json!({"content":part("x\u{1e}y")}));
+    let diff = |context: &str| json!([{"type":"diff","path":"a","oldText":format!("{context}\nold\n"),"newText":format!("{context}\nnew\n")}]);
+    let mut a = active();
+    update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"exec","kind":"edit","content":diff("first")}));
+    let out = frame(&mut a, review_request(json!({})));
+    let req = question(&out);
+    assert!(matches!(&req.subject, ApprovalSubject::Edit{changes} if changes[0].diff.as_deref().unwrap().contains("+new")));
+    command(&mut a, answer(req.id, "ok"));
+    let patch = |s: &str| json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","content":diff(s)});
+    assert!(update(&mut a, patch("first")).withdrawn.is_empty());
+    assert!(update(&mut a, patch("second")).withdrawn.contains(&ReplyKey::Acp(json!(1))));
+}
+
+#[test]
+fn third_acp_warnings_survive_partial_requests_and_clear_on_replacement() {
+    let mut a = active();
+    update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"exec","kind":"edit","title":"Edit","rawInput":{"path":"a"},"content":[{"type":"diff","path":"a","newText":"ok"},{"type":"custom"}]}));
+    let out = frame(&mut a, review_request(json!({"title":"Edit"})));
+    let req = question(&out);
+    assert!(req.reason.as_deref().is_some_and(|s| s.contains("not shown")));
+    command(&mut a, answer(req.id, "ok"));
+    let changed = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","content":[]}));
+    assert!(changed.withdrawn.contains(&ReplyKey::Acp(json!(1))));
+    let mut next = review_request(json!({}));
+    next["id"] = json!(2);
+    let out = frame(&mut a, next);
+    let req = question(&out);
+    assert!(matches!(req.subject, ApprovalSubject::Tool { .. }));
+    assert_eq!(req.reason.as_deref(), Some("Edit"));
 }
 
 #[test]
