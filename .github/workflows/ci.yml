@@ -137,12 +137,13 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: stable
+          toolchain: 1.98.1
+          components: clippy, rustfmt
           targets: x86_64-unknown-linux-musl
       - name: Restore update test dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          key: update-dev-test-default-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'tools/*/Cargo.toml', '.cargo/config.toml', 'crates/*/build.rs') }}
+          key: update-dev-test-default
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -160,7 +161,7 @@ jobs:
       - name: Unpack and stage the package as the built-in updater does
         shell: bash
         run: |
-          cargo test --locked -p syntra --lib update::source::tests::verify_workflow_fixture -- --ignored --exact | tee "$RUNNER_TEMP/update.txt"
+          cargo test --locked --no-fail-fast -p syntra --lib update::source::tests::verify_workflow_fixture -- --ignored --exact | tee "$RUNNER_TEMP/update.txt"
           grep -q "1 passed" "$RUNNER_TEMP/update.txt"
 
   release:
