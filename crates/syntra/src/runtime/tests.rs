@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 mod queue;
+mod lifecycle;
 mod claude_slash;
 mod login;
 mod owner;
@@ -39,6 +40,7 @@ struct Log {
     limit_account: AtomicUsize,
     pages: AtomicUsize,
     reads: AtomicUsize,
+    utility: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     git: AtomicUsize,
     history_file: Mutex<Option<Result<Vec<u8>>>>,
     history_blocks: Mutex<Vec<Arc<Block>>>,
@@ -74,6 +76,12 @@ impl WorkPort for Log {
             return history::reply(request, self.history_file.lock().unwrap().as_ref(), self.history_growing.load(Ordering::Relaxed));
         }
         match request {
+            Request::Utility { .. } => {
+                let (started, release) = self.utility.lock().unwrap().clone().ok_or(Error::Unsupported)?;
+                started.send(()).map_err(|_| Error::Closed)?;
+                release.recv_timeout(Duration::from_secs(10)).map_err(|_| Error::Closed)?;
+                Ok(Reply::Text { text: "done".into(), truncated: false })
+            }
             Request::GitChanges { paths, .. } if target.is_local() => {
                 self.git.fetch_add(1, Ordering::Relaxed);
                 if paths.len() == 1 && paths[0].1.is_none() {

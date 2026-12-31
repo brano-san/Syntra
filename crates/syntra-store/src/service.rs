@@ -398,6 +398,21 @@ impl Store {
             catalog::history(db, meta, expected)
         })
     }
+    pub fn settle_disconnected(&self, id: SessionId, now: i64) -> Result<Ticket<()>> {
+        self.transaction(true, move |db| {
+            revision(db, id)?;
+            db.execute("UPDATE sessions SET turn_open=0 WHERE id=?", [id.0])?;
+            db.execute("UPDATE blocks SET pending=2 WHERE session=? AND pending=1", [id.0])?;
+            let data: Option<Vec<u8>> = db.query_row("SELECT data FROM workers WHERE session=? AND running=1", [id.0], |row| row.get(0)).optional()?;
+            if let Some(data) = data {
+                let mut workers: syntra_core::workers::Workers = decode(&data)?;
+                workers.lose(now, |_| true);
+                db.execute("UPDATE workers SET running=0,data=? WHERE session=?", (encode(&workers)?, id.0))?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn bind_external(&self, s: SessionId, id: NativeId, facts: impl Into<Option<TargetFacts>>) -> Result<Ticket<()>> {
         let facts = facts.into();
         self.action(move |db| catalog::bind(db, s, id, facts))

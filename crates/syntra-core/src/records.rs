@@ -46,6 +46,13 @@ pub struct SessionMeta {
 }
 
 impl SessionMeta {
+    pub fn bind_external(&mut self, external: NativeId) {
+        if self.external_id.is_none() && self.provider == ProviderKind::Claude && self.history.source.is_none() && (self.history.forked_from.is_none() || self.history.branch.as_ref().is_some_and(|point| !point.native)) {
+            Arc::make_mut(&mut self.history).claude_unwritten = true;
+        }
+        self.external_id = Some(external);
+    }
+
     pub fn clear_context(&mut self) {
         self.external_id = None;
         self.history = Arc::new(SessionHistory { login: self.history.login, account: self.history.account, ..Default::default() });
@@ -603,6 +610,8 @@ impl Language {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionHistory {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub claude_unwritten: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<u64>,
     pub review: Option<ReviewOrigin>,

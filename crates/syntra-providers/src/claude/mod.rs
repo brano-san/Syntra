@@ -89,7 +89,7 @@ enum Control {
     Mode(PermissionMode),
     LiveMode(PermissionMode, u64),
     Usage(i64),
-    Remote(u64),
+    Remote(u64, bool),
     Interrupt(NativeId),
     Stop(WorkerRun),
 }
@@ -136,6 +136,7 @@ pub struct ClaudeAdapter {
     plan: Option<String>,
     quota_read: bool,
     remote_available: bool,
+    remote_enabled: bool,
     requests: HashMap<String, Control>,
     serial: u64,
     pending: Option<Pending>,
@@ -205,6 +206,7 @@ impl ClaudeAdapter {
             plan: None,
             quota_read: false,
             remote_available: false,
+            remote_enabled: false,
             requests: HashMap::new(),
             serial: 0,
             pending: None,
@@ -549,10 +551,10 @@ impl Adapter for ClaudeAdapter {
                 }
             }
             AgentCommand::ClaudeRemote { request, enabled, .. } => {
-                if !self.initialized || self.asks_only || self.signed_out || !self.remote_available || self.requests.values().any(|r| matches!(r, Control::Remote(_))) || enabled && (self.busy() || !self.approvals.is_empty()) {
+                if !self.initialized || self.asks_only || self.signed_out || !self.remote_available || self.requests.values().any(|r| matches!(r, Control::Remote(..))) || enabled && (self.busy() || !self.approvals.is_empty()) {
                     self.emit(out, AgentEvent::CommandResult { request, rows: None });
                 } else {
-                    self.control(out, Control::Remote(request), json!({"subtype":"remote_control","enabled":enabled}));
+                    self.control(out, Control::Remote(request, enabled), json!({"subtype":"remote_control","enabled":enabled}));
                 }
             }
             AgentCommand::Codex { .. } => self.reject(out, None, RejectReason::Unsupported, None),
@@ -609,6 +611,6 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn is_idle(&self) -> bool {
-        self.closed || (self.initialized && !self.busy() && self.approvals.is_empty() && !self.workers.active() && self.requests.is_empty() && !self.streams.values().any(|s| s.turn.is_some()))
+        self.closed || (self.initialized && !self.remote_enabled && !self.busy() && self.approvals.is_empty() && !self.workers.active() && self.requests.is_empty() && !self.streams.values().any(|s| s.turn.is_some()))
     }
 }

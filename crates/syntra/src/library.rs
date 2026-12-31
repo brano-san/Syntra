@@ -191,13 +191,55 @@ impl Writer {
 }
 
 impl Writer {
+    fn complete_history(&self, ticket: Ticket<()>) -> Result<()> {
+        if let Err(error) = ticket.wait() {
+            return Err(self.store.flush().err().unwrap_or(error).into());
+        }
+        Ok(())
+    }
+
+    fn commit(&self, batches: Vec<syntra_core::session::Batch>) -> Result<Vec<Update>> {
+        let shared = batches.first().is_some_and(|first| batches.iter().any(|b| b.session != first.session));
+        if !shared {
+            self.complete_history(self.store.commit_buffered(batches)?)?;
+            return Ok(Vec::new());
+        }
+        if self.store.commit_buffered(batches.clone()).map_err(Error::from).and_then(|ticket| self.complete_history(ticket)).is_ok() {
+            return Ok(Vec::new());
+        }
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for batch in batches {
+            groups.entry(batch.session).or_default().push(batch);
+        }
+        let mut failures = HashMap::new();
+        for (id, batches) in groups {
+            if let Err(error) = self.store.commit_buffered(batches).map_err(Error::from).and_then(|ticket| self.complete_history(ticket)) {
+                failures.insert(id, error.to_string());
+            }
+        }
+        if failures.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(Error::CommitFailures(failures))
+        }
+    }
+
     fn apply(&mut self, write: Write) -> Result<Vec<Update>> {
         let forgiving = matches!(&write, Write::Save(Effect::SaveDraft { .. } | Effect::SaveView { .. } | Effect::DeleteSession { .. } | Effect::ClearSession { .. }));
         let (written, after) = match write {
             Write::Import { session, batches, .. } => (Some(self.store.import_session(session.meta, batches)?), After::Nothing),
             Write::History { meta, expected, boundary } => (Some(self.store.set_history(*meta, expected, boundary)?), After::Nothing),
-            Write::Commit(batches) => (Some(self.store.commit_buffered(batches)?), After::Nothing),
-            Write::Submit { batch, draft_revision } => (Some(self.store.submit(batch, draft_revision)?), After::Nothing),
+            Write::Commit(batches) => return self.commit(batches),
+            Write::Submit { batch, draft_revision } => {
+                self.complete_history(self.store.submit(batch, draft_revision)?)?;
+                return Ok(Vec::new());
+            }
+            Write::Reload(id) => {
+                self.store.settle_disconnected(id, now_ms())?.wait()?;
+                let s = self.store.load(id)?.wait()?;
+                let stored = Box::new(syntra_ui::effect::StoredSession { meta: s.meta, revision: s.revision, blocks: s.blocks, workers: s.workers, draft: s.draft, view: s.view });
+                return Ok(vec![Update::HistoryReloaded { stored, streams: s.streams, failure: s.failure }]);
+            }
             Write::BindExternal { session, external, facts } => (Some(self.store.bind_external(session, external, facts)?), After::Nothing),
             Write::Facts { target, facts } => (Some(self.store.contact(target, facts)?), After::Nothing),
             Write::Fork { parent, session, .. } => (Some(self.store.fork_session(parent, session.meta, session.blocks, session.draft)?), After::Nothing),

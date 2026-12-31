@@ -46,6 +46,7 @@ impl Chat {
             save_failed: false,
             started: s.blocks > 0 || s.meta.external_id.is_some(),
             opened: false,
+            history_failed: false,
             meta: s.meta,
             revision: s.revision,
             blocks: s.blocks,
@@ -94,6 +95,10 @@ impl Chat {
     pub(super) fn show(&mut self, out: &mut Vec<Effect>) {
         let id = self.meta.id;
         if self.streams.contains_key(&self.scope) {
+            return;
+        }
+        if self.history_failed {
+            out.push(Effect::OpenSession { meta: self.meta.clone(), open: Open::New { wanted: native() } });
             return;
         }
         let load = self.scope != Scope::Foreground || self.blocks != 0;
@@ -274,13 +279,14 @@ impl Chat {
                     } else if self.status.turn_files.is_none() || self.status.connection != st.connection || self.status.turn_id() != st.turn_id() {
                         self.turn_git = git.map(Arc::downgrade);
                     }
+                    let interrupt_rejected = self.status.interrupt_rejections != st.interrupt_rejections;
                     self.status.clone_from(st);
                     if self.changing_mode.is_some_and(|(connection, _, _)| Some(connection) != st.connection || st.link != Link::Ready) {
                         self.changing_mode = None;
                     }
                     self.opened |= self.status.connection.is_some();
                     self.answered.clear();
-                    if self.interrupt != self.live() {
+                    if self.interrupt != self.live() || interrupt_rejected {
                         self.interrupt = None
                     }
                     if self.status.turn.is_some() {
@@ -637,6 +643,35 @@ impl App {
                     }
                 }
             }
+            Update::HistoryFailed(id) => {
+                if let Some(c) = self.chat_for_update(id) {
+                    c.opened = false;
+                    c.history_failed = true;
+                }
+                self.previous = None;
+            }
+            Update::HistoryReloaded { stored, failure, .. } => {
+                let id = stored.meta.id;
+                let visible = self.visible_session_ids().any(|s| s == id);
+                if let Some(c) = self.chats.get_mut(&id) {
+                    let mut reset = Chat::stored(*stored);
+                    reset.status.failure = failure;
+                    reset.opened = true;
+                    std::mem::swap(&mut reset.editor, &mut c.editor);
+                    reset.attaching = c.attaching;
+                    if reset.meta.settings == c.meta.settings {
+                        reset.inherited_model = c.inherited_model;
+                        reset.chosen_model = c.chosen_model;
+                    }
+                    *c = reset;
+                    if visible {
+                        c.show(&mut self.effects);
+                    }
+                    self.sidebar_dirty = true;
+                    self.refresh_docs = true;
+                    self.previous = None;
+                }
+            }
             Update::SessionMeta(meta) => {
                 if let Some(c) = self.chat_for_update(meta.id) {
                     let c = match c.clearing {
@@ -962,7 +997,7 @@ impl App {
             if visible.contains(id) {
                 c.show(&mut self.effects)
             } else if !c.streams.is_empty() {
-                if previous == Some(*id) && c.clearing.is_none() && c.scope == Scope::Foreground && c.waiting.is_empty() && c.persisted {
+                if previous == Some(*id) && !c.history_failed && c.clearing.is_none() && c.scope == Scope::Foreground && c.waiting.is_empty() && c.persisted {
                     if let Some(s) = c.streams.get_mut(&Scope::Foreground).filter(|s| !s.loading && s.document.len() <= 32768 && s.document.loaded_bytes() <= 2 << 20) {
                         self.previous = Some((*id, c.revision, std::mem::take(&mut s.document)));
                     }

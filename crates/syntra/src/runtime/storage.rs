@@ -29,6 +29,9 @@ pub(super) struct Storage {
     pub flushing: bool,
     pub done: bool,
     broken: bool,
+    failed_sessions: HashSet<SessionId>,
+    reloading: HashSet<SessionId>,
+    reconnecting: HashSet<SessionId>,
     failed_drafts: HashSet<SessionId>,
     failed_queue_drafts: HashSet<SessionId>,
     failed_settings: bool,
@@ -37,7 +40,7 @@ pub(super) struct Storage {
 
 impl Storage {
     fn saved(&self) -> bool {
-        !self.broken && !self.failed_layout && !self.failed_settings && self.failed_drafts.is_empty() && self.failed_queue_drafts.is_empty()
+        !self.broken && self.failed_sessions.is_empty() && !self.failed_layout && !self.failed_settings && self.failed_drafts.is_empty() && self.failed_queue_drafts.is_empty()
     }
 
     pub(super) fn cancel_gallery(&mut self, close: bool) {
@@ -91,6 +94,7 @@ enum Receipt {
     Import(u64, Box<syntra_ui::effect::StoredSession>, u32),
     History(Box<SessionMeta>, Vec<Batch>),
     Create(SessionId),
+    Reload(SessionId),
     Clear(SessionId, u64),
     Delete(SessionId),
     Draft(SessionId),
@@ -119,6 +123,7 @@ impl Receipt {
             Self::Data { .. } | Self::History(..) => phrase!("Cannot save chat history.", "Не удалось сохранить историю чата."),
             Self::Bind(..) => phrase!("Cannot save the link to the provider conversation.", "Не удалось сохранить связь с беседой провайдера."),
             Self::Import(..) => phrase!("Cannot save the imported chat.", "Не удалось сохранить импортированный чат."),
+            Self::Reload(_) => phrase!("Cannot reopen saved chat history.", "Не удалось заново открыть сохранённую историю чата."),
             Self::Create(_) => phrase!("Cannot create the chat.", "Не удалось создать чат."),
             Self::Clear(..) => phrase!("Could not clear this conversation. The original history was kept.", "Не удалось очистить чат. Исходная история сохранена."),
             Self::Delete(_) => phrase!("Could not delete the chat.", "Не удалось удалить чат."),
@@ -159,6 +164,7 @@ impl Engine {
         if !eligible
             || self.storage.deleting(id)
             || self.storage.broken
+            || self.storage.failed_sessions.contains(&id)
             || self.storage.submitting.contains_key(&id)
             || self.storage.awaiting_decisions.iter().any(|(s, _)| *s == id)
             || self.storage.settings.get(&id).is_some_and(|s| s.pending != 0)
@@ -178,6 +184,41 @@ impl Engine {
         self.release(id);
         if let Some((_, resume)) = self.saved.get(&id) {
             self.write(Write::Save(Effect::ClearSession { session: id, connection, turn, revision: resume.through }));
+        }
+    }
+
+    pub(super) fn park_hidden(&mut self) {
+        let hidden = self
+            .sessions
+            .iter()
+            .filter_map(|(&id, s)| {
+                (s.connection().is_none()
+                    && s.published != 0
+                    && !self.visible.contains(&id)
+                    && !self.queues.contains_key(&id)
+                    && !s.enforce_sandbox
+                    && super::fork::idle(s)
+                    && s.continuation_key.is_none()
+                    && !self.quota.continuations.iter().any(|w| w.session == id)
+                    && !self.reviews.contains_key(&id)
+                    && !s.state.has_changes()
+                    && s.state.workers().active() == Default::default()
+                    && !self.storage.deleting(id)
+                    && !self.storage.published.contains_key(&id)
+                    && !self.storage.submitting.contains_key(&id)
+                    && !self.storage.settings.contains_key(&id)
+                    && !self.storage.awaiting_decisions.iter().any(|(session, _)| *session == id)
+                    && !self.storage.tickets.values().any(|receipt| match receipt {
+                        Receipt::Create(session) | Receipt::Bind(session, ..) | Receipt::Decision(session, ..) => *session == id,
+                        Receipt::History(meta, _) => meta.id == id,
+                        _ => false,
+                    }))
+                .then_some(id)
+            })
+            .collect::<Vec<_>>();
+        for id in hidden {
+            self.save_resume(id);
+            self.parked.insert(id);
         }
     }
 
@@ -243,7 +284,7 @@ impl Engine {
     }
 
     pub(super) fn save_view(&mut self, session: SessionId, at_revision: u64, view: syntra_ui::model::ViewState) {
-        if self.storage.clearing(session) {
+        if self.storage.clearing(session) || self.storage.failed_sessions.contains(&session) {
             return;
         }
         if self.storage.views.get(&session).is_some_and(|(revision, _)| *revision > at_revision) {
@@ -329,6 +370,7 @@ impl Engine {
             Write::Submit { batch, .. } => Receipt::Data { items: vec![record(batch)], submit: self.sessions.get(&batch.session).and_then(|s| s.pending.as_ref()).map(|p| SubmitReceipt { message: p.submission.message.clone(), updates: vec![batch.clone()] }) },
             Write::BindExternal { session, external, facts } => Receipt::Bind(*session, external.clone(), facts.clone()),
             Write::Create(meta) => Receipt::Create(meta.id),
+            Write::Reload(id) => Receipt::Reload(*id),
             Write::Save(Effect::ClearSession { session, revision, .. }) => {
                 self.storage.clearing.insert(*session);
                 Receipt::Clear(*session, *revision)
@@ -403,6 +445,26 @@ impl Engine {
 
     pub(super) fn ack(&mut self, ack: Ack) {
         let Some(receipt) = self.storage.tickets.remove(&ack.ticket) else { return };
+        if let Receipt::Reload(id) = receipt {
+            self.storage.reloading.remove(&id);
+            let connect = self.storage.reconnecting.remove(&id);
+            match ack.result {
+                Ok(updates) => {
+                    for update in updates {
+                        if let Update::HistoryReloaded { stored, streams, failure } = update {
+                            if stored.meta.id == id && !self.storage.deleting(id) {
+                                self.restore_history(stored, streams, failure, connect);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.storage.reads.retain(|(session, ..)| *session != id);
+                    self.failure(Some(id), receipt.failure(&error));
+                }
+            }
+            return;
+        }
         let success = ack.result.is_ok();
         match &receipt {
             Receipt::Archive(id, archived) if success => self.icons.archive(*id, *archived, self.now),
@@ -458,6 +520,7 @@ impl Engine {
                 }
             }
         }
+        let mut partial = None;
         let reason = ack.result.as_ref().err().map(|error| receipt.failure(error)).unwrap_or_default();
         match ack.result {
             Ok(updates) => {
@@ -472,9 +535,10 @@ impl Engine {
                     self.emit(update);
                 }
             }
+            Err(Error::CommitFailures(failures)) => partial = Some(failures),
             Err(_) if matches!(receipt, Receipt::Import(..)) => {}
             Err(_) => {
-                self.storage.broken |= matches!(receipt, Receipt::History(..) | Receipt::Data { .. } | Receipt::Bind(..) | Receipt::Create(_) | Receipt::Delete(_));
+                self.storage.broken |= matches!(receipt, Receipt::Delete(_));
                 let session = match &receipt {
                     Receipt::Decision(id, _) => Some(*id),
                     Receipt::History(meta, _) => Some(meta.id),
@@ -510,11 +574,12 @@ impl Engine {
                     if self.storage.submitting.get(&id) == Some(&ack.ticket) {
                         self.storage.submitting.remove(&id);
                     }
-                    if !success {
+                    if !success && partial.as_ref().is_none_or(|failed| failed.contains_key(&id)) {
+                        let reason = partial.as_ref().and_then(|failed| failed.get(&id)).unwrap_or(&reason);
                         if let Some(held) = &submit {
                             self.submitted(id, held.message.clone(), false);
                         }
-                        self.store_failed(id, &reason);
+                        self.store_failed(id, reason);
                         if let Some(held) = &submit {
                             self.publish_failed_submission(id, held);
                         }
@@ -594,18 +659,18 @@ impl Engine {
                     return;
                 }
                 if let Some((meta, _)) = self.saved.get_mut(&id) {
-                    meta.external_id = Some(external);
+                    meta.bind_external(external);
                     meta.facts = Some(Arc::new(facts));
                     return;
                 }
                 if let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.binding.as_ref() == Some(&external) || (!s.bound && s.binding.is_none())) {
-                    slot.meta.external_id = Some(external.clone());
+                    slot.meta.bind_external(external.clone());
                     slot.meta.facts = Some(Arc::new(facts));
                     slot.binding = None;
                     slot.bound = true;
                     let conn = slot.connection();
                     if conn.is_none() || slot.meta.provider == ProviderKind::Codex {
-                        slot.open = Open::Resume(external);
+                        slot.open = super::connections::reopen(&slot.meta, &external);
                     }
                     let meta = slot.meta.clone();
                     if meta.history.account.is_some() {
@@ -642,7 +707,9 @@ impl Engine {
             Receipt::Delete(session) => {
                 let pending = self.storage.deleting.remove(&session).flatten();
                 if success {
+                    self.storage.failed_sessions.remove(&session);
                     self.forget_jobs(session);
+                    self.parked.remove(&session);
                     self.saved.remove(&session);
                     self.queues.remove(&session);
                     self.storage.draft_changes.remove(&session);
@@ -676,7 +743,7 @@ impl Engine {
             }
             Receipt::Flush => {
                 self.storage.done = true;
-                self.report.store_flushed = success && !self.storage.broken && self.storage.failed_drafts.is_empty() && self.storage.failed_queue_drafts.is_empty();
+                self.report.store_flushed = success && !self.storage.broken && self.storage.failed_sessions.is_empty() && self.storage.failed_drafts.is_empty() && self.storage.failed_queue_drafts.is_empty();
                 self.report.workspace_saved = success && self.storage.saved();
             }
             _ => {}
@@ -704,17 +771,88 @@ impl Engine {
         self.emit(Update::Session(Batch { session: id, from: first.from, through: last.through, changes: Arc::new(changes) }));
     }
 
+    pub(super) fn reload_failed(&mut self, id: SessionId, reconnect: bool) -> bool {
+        if !self.storage.failed_sessions.contains(&id) {
+            return false;
+        }
+        if reconnect {
+            self.storage.reconnecting.insert(id);
+        }
+        if self.storage.reloading.insert(id) {
+            self.forget_history(id);
+            self.write(Write::Reload(id));
+        }
+        true
+    }
+
+    fn restore_history(&mut self, mut stored: Box<syntra_ui::effect::StoredSession>, streams: Vec<(NativeId, u32)>, failure: Option<syntra_core::failure::FailureKind>, connect: bool) {
+        let id = stored.meta.id;
+        let previous = self.sessions.remove(&id);
+        let enforce_sandbox = previous.as_ref().is_some_and(|s| s.enforce_sandbox);
+        let resume_claude = stored.meta.history.claude_unwritten && previous.is_some_and(|s| s.bound && s.meta.provider == ProviderKind::Claude && s.meta.external_id == stored.meta.external_id && !s.meta.history.claude_unwritten);
+        if resume_claude {
+            Arc::make_mut(&mut stored.meta.history).claude_unwritten = false;
+        }
+        self.storage.failed_sessions.remove(&id);
+        let resume = Resume { failure, last_outcome: None, through: stored.revision, next_block: stored.blocks, workers: stored.workers.clone(), streams };
+        self.saved.insert(id, (stored.meta.clone(), resume));
+        self.open(stored.meta.clone(), Open::New { wanted: NativeId::unique() });
+        if let Some(slot) = self.sessions.get_mut(&id) {
+            slot.enforce_sandbox = enforce_sandbox;
+        }
+        let mut queue = queue::Queue::restored(std::mem::take(&mut stored.draft.queued));
+        queue.hold = stored.draft.queued_edit.as_ref().map(|d| d.message.clone());
+        self.queues.insert(id, queue);
+        self.emit(Update::HistoryReloaded { stored, streams: Vec::new(), failure });
+        if resume_claude {
+            self.save_history(id);
+        }
+        self.show_queue(id);
+        let mut i = 0;
+        while i < self.storage.reads.len() {
+            if self.storage.reads[i].0 == id {
+                if let Some((_, _, effect)) = self.storage.reads.remove(i) {
+                    self.job(effect);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        self.failure(
+            None,
+            phrase!("Reopened the saved chat. Unsaved history changes were discarded. Check the last turn before resending.", "Загружена сохранённая версия чата. Несохранённые изменения истории потеряны. Проверьте последний ход перед повторной отправкой."),
+        );
+        if connect {
+            self.reconnect(id);
+        }
+    }
+
     fn store_failed(&mut self, id: SessionId, reason: &str) {
+        if !self.storage.failed_sessions.insert(id) {
+            return;
+        }
+        self.failure(Some(id), format!("{} {}", reason, phrase!("Reopening will restore the saved version and discard unsaved history changes.", "При повторном открытии восстановится сохранённая версия. Несохранённые изменения истории будут потеряны.")));
+        self.emit(Update::HistoryFailed(id));
+        self.abort_resume(id);
+        self.storage.batches.retain(|b| b.session != id);
+        self.storage.buffered = self.storage.batches.iter().map(Batch::weight).sum();
+        self.storage.views.remove(&id);
         self.storage.reads.retain(|(session, ..)| *session != id);
         self.storage.published.remove(&id);
         if let Some(slot) = self.sessions.get_mut(&id) {
             slot.failed = true;
+            slot.binding = None;
+            slot.restarting = None;
             self.disconnect(id, DisconnectReason::ProtocolError, self.local(reason));
         }
     }
 
     pub(super) fn after_commit(&mut self, id: SessionId, effect: Effect) {
-        if self.sessions.get(&id).is_some_and(|s| s.failed) {
+        if self.storage.reloading.contains(&id) && self.storage.reads.len() < 256 {
+            self.storage.reads.push_back((id, u64::MAX, effect));
+            return;
+        }
+        if self.storage.failed_sessions.contains(&id) {
             self.failure(Some(id), phrase!("History requests are paused after a save failure. Copy your draft and reopen the chat.", "После сбоя записи чтение истории приостановлено. Скопируйте черновик и заново откройте чат."));
             return;
         }

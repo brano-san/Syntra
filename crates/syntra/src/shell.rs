@@ -415,7 +415,7 @@ impl Shell {
         let shown = self.shown && !self.hidden;
         self.next_visible.clear();
         self.next_visible.extend(self.app.visible_session_ids());
-        if (shown != self.visible.0 || self.next_visible != self.visible.1) && runtime.visible(shown, self.next_visible.clone()).is_ok() {
+        if (shown != self.visible.0 || self.next_visible != self.visible.1) && runtime.visible_with_drafts(shown, self.next_visible.clone(), self.app.draft_session_ids()).is_ok() {
             self.visible.0 = shown;
             std::mem::swap(&mut self.visible.1, &mut self.next_visible);
         }

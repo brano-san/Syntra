@@ -1,6 +1,12 @@
 use super::*;
 use std::fmt::Write;
 
+#[derive(Clone, Copy)]
+enum Wakeup {
+    Schedule,
+    Stop,
+}
+
 pub(super) struct Call {
     raw: Arc<str>,
     pub scope: Scope,
@@ -9,6 +15,7 @@ pub(super) struct Call {
     pub denied: bool,
     pub ended: bool,
     task: Option<PlanStep>,
+    wakeup: Option<Wakeup>,
     path: Option<String>,
     pub assignment: Option<Arc<str>>,
 }
@@ -96,7 +103,7 @@ impl ClaudeAdapter {
             if self.calls.len() >= 2 * LIMIT {
                 return None;
             }
-            let call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: false, denied: false, ended: false, task: None, path: None, assignment: None };
+            let call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: false, denied: false, ended: false, task: None, wakeup: None, path: None, assignment: None };
             self.workers.bind(call.raw.clone(), key.clone());
             self.calls.insert(key.clone(), call);
         }
@@ -140,7 +147,14 @@ impl ClaudeAdapter {
         let input = &b["input"];
         let name = string(b, "name");
         let path = ["file_path", "notebook_path", "path"].into_iter().find_map(|k| input[k].as_str().map(str::to_owned));
-        let mut call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: true, denied, ended: false, task: None, path: path.clone(), assignment: None };
+        let wakeup = if name != "ScheduleWakeup" || *scope != Scope::Foreground {
+            None
+        } else if input["stop"] == true {
+            Some(Wakeup::Stop)
+        } else {
+            Some(Wakeup::Schedule)
+        };
+        let mut call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: true, denied, ended: false, task: None, wakeup, path: path.clone(), assignment: None };
         self.workers.bind(call.raw.clone(), key.clone());
         if !is_plan(name) {
             let op = operation(name, input, path);
@@ -258,6 +272,19 @@ impl ClaudeAdapter {
         } else {
             OperationStatus::Succeeded
         };
+        if status == OperationStatus::Succeeded && data["success"] != false && data["error"].is_null() {
+            match call.as_ref().filter(|c| !c.ended).and_then(|c| c.wakeup) {
+                Some(Wakeup::Stop) => self.emit(out, AgentEvent::WakeupCancelled),
+                Some(Wakeup::Schedule) => {
+                    let scheduled = &data["scheduledFor"];
+                    let deadline = scheduled.as_i64().or_else(|| scheduled.as_str().and_then(crate::history::timestamp));
+                    if let Some(at_ms) = deadline.filter(|at| *at > now && *at <= now.saturating_add(3_600_000)) {
+                        self.emit(out, AgentEvent::WakeupScheduled { at_ms });
+                    }
+                }
+                None => {}
+            }
+        }
         let mut text = std::borrow::Cow::Borrowed("");
         let content = &b["content"];
         for (i, part) in items(content).iter().enumerate() {

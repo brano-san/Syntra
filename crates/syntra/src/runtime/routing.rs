@@ -13,7 +13,9 @@ pub(super) const ATTACHMENT: &str = phrase!("An attachment belongs to a differen
 pub(super) const HISTORY: &str = phrase!("Cannot continue without the original chat history. Check access to the history or start a new chat.", "Для продолжения нужна исходная история чата. Проверьте доступ к истории или начните новый чат.");
 const CONFLICT: &str = phrase!("The provider returned an ID linked to another chat or history. Reopen the original chat before sending.", "Провайдер вернул идентификатор другого чата или другой истории. Откройте исходный чат перед отправкой.");
 
-fn rejection(reason: RejectReason) -> &'static str {
+pub(super) const SETTINGS_CANCELLED: &str = phrase!("Message not sent because chat settings changed. Review the settings before resending.", "Сообщение не отправлено из-за изменения настроек чата. Проверьте настройки перед повторной отправкой.");
+
+pub(super) fn rejection(reason: RejectReason) -> &'static str {
     match reason {
         RejectReason::StaleConnection => phrase!("The chat connection changed. Wait for reconnection and retry.", "Подключение чата изменилось. Дождитесь восстановления связи и повторите попытку."),
         RejectReason::StaleTurn => phrase!("This turn has finished or is stopping. Check the latest response before continuing.", "Ход уже завершён или останавливается. Проверьте последний ответ перед продолжением."),
@@ -50,12 +52,22 @@ impl Engine {
                 Some(text) => localize(text),
                 None => *detail = Some(self.local(rejection(*reason))),
             },
+            AgentEvent::InterruptRejected { detail, .. } => localize(detail),
             AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { message }, .. } => localize(message),
             _ => {}
         }
         if scope == Scope::Foreground {
             if let AgentEvent::CommandRejected { message: Some(key), .. } = &event {
                 self.continuation_rejected(id, key);
+            }
+        }
+        if scope == Scope::Foreground && matches!(&event, AgentEvent::MessageSent { .. } | AgentEvent::MessageAccepted { .. } | AgentEvent::TurnStarted { .. }) {
+            if let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection().is_some() && s.meta.history.claude_unwritten) {
+                Arc::make_mut(&mut slot.meta.history).claude_unwritten = false;
+                if let Some(external) = &slot.meta.external_id {
+                    slot.open = Open::Resume(external.clone());
+                    self.save_history(id);
+                }
             }
         }
         self.queue_event(id, &scope, &event);
@@ -94,6 +106,9 @@ impl Engine {
             let capture = scope == Scope::Foreground && matches!(&event, AgentEvent::TurnStarted { turn, .. } if !slot.state.during(&scope, turn));
             metrics::event(&event);
             slot.state.apply(SessionEvent { connection, session: id, scope, event, at_ms: self.ms });
+            if !slot.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
+                slot.interrupt_deadline = None;
+            }
             if capture {
                 slot.edit_preview = None;
                 if let Some(base) = self.pool.git_base(&slot.meta.root) {
@@ -284,6 +299,23 @@ impl Engine {
         self.call(conn, |a, out| a.command(now, id, command, out));
     }
 
+    pub(super) fn force_stop(&mut self, id: SessionId, connection: ConnectionId, turn: NativeId, members: Vec<SessionId>) {
+        let Some(s) = self.sessions.get(&id).filter(|s| s.connection() == Some(connection)) else {
+            self.reject(id, None, RejectReason::StaleConnection);
+            return;
+        };
+        if !s.during(&turn) || !s.state.status().force_stop_available {
+            self.reject(id, None, RejectReason::StaleTurn);
+            return;
+        }
+        if !self.processes.get(&connection).is_some_and(|p| p.members.len() == members.len() && p.members.iter().all(|member| members.contains(member))) {
+            self.reject_with(id, None, RejectReason::Busy, phrase!("The chats sharing this process changed. Review the list again.", "Список чатов этого процесса изменился. Проверьте его ещё раз."));
+            return;
+        }
+        let detail = self.local(phrase!("Process stopped by request. The result is unknown. Check the chat before resending.", "Процесс остановлен по запросу. Результат неизвестен. Проверьте чат перед повторной отправкой."));
+        self.stop(connection, DisconnectReason::ProcessExited, detail);
+    }
+
     pub(super) fn command(&mut self, envelope: CommandEnvelope) {
         let CommandEnvelope { session: id, connection, command } = envelope;
         if let AgentCommand::ChangePermission { turn, mode, request } = &command {
@@ -357,6 +389,9 @@ impl Engine {
             }
             if let Some(turn) = interrupt {
                 s.state.interrupting(&turn);
+                if !s.meta.provider.is_acp() {
+                    s.interrupt_deadline = Some((turn, self.now + Duration::from_secs(15)));
+                }
                 self.pause_queue(id, QueuePause::Stop);
             }
         }
@@ -418,6 +453,24 @@ impl Engine {
             }
             if routed.scope == Scope::Foreground {
                 match routed.event {
+                    AgentEvent::WakeupCancelled => {
+                        if self.wakeups {
+                            if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.meta.provider == ProviderKind::Claude) {
+                                s.wakeup_due = None;
+                                s.state.wakeup(None);
+                            }
+                        }
+                        continue;
+                    }
+                    AgentEvent::WakeupScheduled { at_ms } => {
+                        if self.wakeups && at_ms > self.ms && at_ms <= self.ms.saturating_add(3_600_000) {
+                            if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.meta.provider == ProviderKind::Claude) {
+                                s.wakeup_due = Some(self.now + Duration::from_millis((at_ms - self.ms) as u64));
+                                s.state.wakeup(Some(at_ms));
+                            }
+                        }
+                        continue;
+                    }
                     AgentEvent::Ready(ready) => {
                         self.attached(conn, id, ready);
                         attached.push(id);
@@ -719,6 +772,7 @@ impl Engine {
             let tag = line.message.or_else(|| approval.map(|_| NativeId::unique()));
             p.writing = Some((line.session, tag.clone(), approval));
             if let Err(e) = self.ports.host.send(HostCommand::Write { connection: conn, bytes: line.bytes, urgent: line.urgent, tag }) {
+                p.writing = None;
                 self.stop(conn, DisconnectReason::ProcessExited, e.context(phrase!("Could not pass the request to the provider.", "Не удалось передать запрос провайдеру.")).to_string());
             }
             return;

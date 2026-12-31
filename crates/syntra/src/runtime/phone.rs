@@ -37,16 +37,15 @@ struct SnapshotData {
 }
 
 impl SnapshotData {
-    fn from_sessions(sessions: &HashMap<SessionId, Session>, settings: &Settings, aliases: &std::hash::RandomState) -> Self {
+    fn from_sessions<'a>(sessions: impl Iterator<Item = SessionSummary<'a>>, settings: &Settings, aliases: &std::hash::RandomState) -> Self {
         use std::hash::BuildHasher;
         let mut rows = std::collections::BinaryHeap::new();
-        for session in sessions.values().filter(|s| !s.meta.archived && settings.enabled(s.meta.provider)) {
-            let state = session.state.status();
-            let kind = match state.activity_with(session.state.workers()) {
+        for session in sessions.filter(|s| !s.meta.archived && settings.enabled(s.meta.provider)) {
+            let kind = match session.activity {
                 Activity::NeedsAnswer => 1,
-                _ if state.failure.is_some() => 3,
+                _ if session.failure.is_some() => 3,
                 Activity::Running => 2,
-                Activity::Quiet => match state.last_outcome {
+                Activity::Quiet => match session.last_outcome {
                     Some(TurnOutcome::Failed { .. }) => 3,
                     Some(TurnOutcome::Completed) => 4,
                     _ => continue,
@@ -118,11 +117,13 @@ impl Engine {
     pub(super) fn tick_phone(&mut self) {
         let Some(p) = self.phone.as_mut().filter(|p| self.now >= p.next) else { return };
         p.next = self.now + Duration::from_millis(300);
-        if self.now >= p.refresh {
+        let refresh = self.now >= p.refresh;
+        if refresh {
             p.refresh = self.now + REFRESH;
-            if p.snapshots.is_empty() {
-                let _ = p.snapshots.try_send(SnapshotData::from_sessions(&self.sessions, &self.settings, &p.aliases));
-            }
+        }
+        let Some(p) = &self.phone else { return };
+        if refresh && p.snapshots.is_empty() {
+            let _ = p.snapshots.try_send(SnapshotData::from_sessions(self.session_summaries(), &self.settings, &p.aliases));
         }
         let state = match p.state.try_recv() {
             Ok(s) => s,
