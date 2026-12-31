@@ -351,6 +351,7 @@ fn interruption(meta: &SessionMeta, phase: LimitPhase, resets_at_ms: Option<i64>
         interrupted_ms: 1,
         blocks: 0,
         mark: None,
+        busy: false,
     }
 }
 
@@ -463,16 +464,25 @@ fn the_limit_card_shows_the_message_and_asks_once_the_reset_has_passed() {
     };
     let sent = format!("Syntra will send: “{CONTINUE_INSTRUCTION}”");
     let future = now_ms() + 3_600_000;
-    for (phase, reset) in [(LimitPhase::Question, future), (LimitPhase::Automatic, future), (LimitPhase::Question, 1000)] {
+    for (phase, reset) in [(LimitPhase::Question, future), (LimitPhase::Automatic, future), (LimitPhase::Automatic, 1000)] {
         let (status, _) = show(phase, Some(reset), true);
         assert!(status.contains(&sent), "{status}");
     }
     let (status, choices) = show(LimitPhase::Question, Some(1000), true);
-    assert!(status.starts_with("The reset time has passed. Continue this chat?") && status.contains("already continued this session elsewhere"), "{status}");
-    assert_eq!(choices, [LimitChoice::Schedule, LimitChoice::Cancel]);
+    assert!(!status.contains('?'), "{status}");
+    assert_eq!(choices, [LimitChoice::Refresh, LimitChoice::Resume]);
+    let (status, choices) = show(LimitPhase::Automatic, Some(1000), true);
+    assert!(!status.contains('?') && status.starts_with("Reset at"), "{status}");
+    assert_eq!(choices, [LimitChoice::Cancel]);
     let (_, choices) = show(LimitPhase::Review, Some(1000), true);
     assert_eq!(choices, [LimitChoice::Refresh, LimitChoice::Resume]);
     let (status, choices) = show(LimitPhase::Paused, Some(1000), false);
     assert!(!status.contains("Syntra will send"));
     assert_eq!(choices, [LimitChoice::Refresh]);
+    let mut next = a.quota.clone();
+    next.continuations = vec![Interruption { busy: true, ..interruption(&meta, LimitPhase::Automatic, Some(1000), true) }];
+    a.replace_quota(next);
+    frame(&mut a, 1280.);
+    let card = a.surface.tree.nodes.iter().find(|n| n.role == Role::Status && n.name.starts_with("Waiting for another program")).map(|n| n.name.clone()).unwrap();
+    assert!(card.contains("Reset at") && card.contains("sends nothing until it is free"), "{card}");
 }

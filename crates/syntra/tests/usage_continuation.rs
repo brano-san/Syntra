@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod stage;
 use stage::*;
+use serde_json::{json, Value};
 use syntra_core::quota::{LimitPolicy, LimitPhase};
 use syntra_gfx::a11y::Role;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,7 +34,7 @@ fn policy(shop: &Workshop, policy: LimitPolicy) {
 }
 
 #[test]
-fn same_conversation_is_continued_once_only_after_consent_and_real_refresh() {
+fn same_conversation_is_continued_once_after_a_real_refresh_and_never_over_the_terminal() {
     let shop = Workshop::new();
     histories(&shop);
     let mut s = shop.start(false, 1600, 900, 1.);
@@ -118,14 +119,10 @@ fn same_conversation_is_continued_once_only_after_consent_and_real_refresh() {
     s.close();
     std::thread::sleep(std::time::Duration::from_secs(reset.saturating_sub(now()) + 1));
     let mut s = Stage::open(false, 1600, 900, 1.);
-    s.wait_text("The reset time has passed. Continue this chat?");
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    s.wait("continued without a question", |_| resumed(&shop, "claude").len() == 3);
+    s.wait("continuation finished", |t| !has(t, Role::Button, "Stop") && !has(t, Role::Button, "Cancel"));
     s.settle();
     s.shot("quota-passed-while-closed");
-    assert_eq!(resumed(&shop, "claude").len(), 2);
-    s.click(Role::Button, "Check and continue");
-    s.wait("continued after the answer", |_| resumed(&shop, "claude").len() == 3);
-    s.wait("continuation finished", |t| !has(t, Role::Button, "Stop") && !has(t, Role::Button, "Cancel"));
     let reset = now() + 5;
     s.say(0, &format!("limit {reset}"));
     s.wait_text("Scheduled for");
@@ -134,11 +131,26 @@ fn same_conversation_is_continued_once_only_after_consent_and_real_refresh() {
     let folder = shop.0.join(".claude/projects/-lab");
     let file = std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()).max_by_key(|f| f.metadata().unwrap().modified().unwrap()).unwrap();
     let mut history = std::fs::read_to_string(&file).unwrap();
-    history.push_str("{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"Done in the terminal\"}}\n");
+    let last: Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    for (role, text) in [("user", "Go on in the terminal"), ("assistant", "Done in the terminal")] {
+        let mut row = last.clone();
+        row["type"] = json!(role);
+        row["uuid"] = json!(text);
+        row["message"] = json!({"role":role,"stop_reason":"end_turn","content":[{"type":"text","text":text}]});
+        history.push_str(&format!("{row}\n"));
+    }
     std::fs::write(&file, history).unwrap();
-    s.wait_text("The reset time has passed. Continue this chat?");
+    s.wait_text("Done in the terminal");
+    s.wait_text("continued outside Syntra");
+    s.settle();
+    s.shot("quota-continued-elsewhere");
+    assert!(!has(&s.tree(), Role::Button, "Cancel"));
+    assert_eq!(resumed(&shop, "claude").len(), 3);
+    s.say(0, "text after the terminal");
+    s.answer("after the terminal");
     s.close();
     assert_eq!(resumed(&shop, "claude").len(), 3);
+    assert!(snapshot().quota.continuations.is_empty());
     policy(&shop, LimitPolicy::Nothing);
     let mut s = Stage::open(false, 1600, 900, 1.);
     s.wait_text("task resumed");

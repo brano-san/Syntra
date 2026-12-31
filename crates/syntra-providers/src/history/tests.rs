@@ -314,41 +314,72 @@ fn codex_import_event_only_and_mirrored_messages() {
 }
 
 #[test]
-fn only_known_service_records_are_told_apart_from_activity() {
+fn records_after_a_stop_are_told_apart() {
     use EntryKind::*;
-    for (format, line, kind) in [
-        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":"Go on"}}"#, Prompt),
-        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64"}}]}}"#, Prompt),
-        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":[{"type":"document"},{"type":"tool_result"}]}}"#, Prompt),
-        (Format::Claude, r#"{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"Earlier work"}}"#, Prompt),
-        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result"}]}}"#, Other),
-        (Format::Claude, r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"Continue"}}"#, Other),
-        (Format::Claude, r#"{"type":"assistant","message":{"role":"assistant","content":[]}}"#, Answer),
-        (Format::Claude, r#"{"type":"file-history-snapshot"}"#, Other),
-        (Format::Claude, r#"{"type":"system","subtype":"compact_boundary"}"#, Other),
-        (Format::Claude, r#"{"type":"future"}"#, Other),
-        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"user_message","message":"","images":["data:"]}}"#, Prompt),
-        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"task_started"}}"#, Prompt),
-        (Format::Codex, r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:"}]}}"#, Prompt),
-        (Format::Codex, r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>mock</environment_context>"}]}}"#, Other),
-        (Format::Codex, r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[]}}"#, Answer),
-        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Done"}}"#, Answer),
-        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"token_count"}}"#, Service),
-        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"future"}}"#, Other),
-        (Format::Codex, r#"{"type":"response_item","payload":{"type":"function_call"}}"#, Other),
-        (Format::Codex, r#"{"type":"response_item","payload":{"type":"function_call_output","output":"ok"}}"#, Other),
-        (Format::Codex, r#"{"type":"compacted","payload":{"message":"Earlier work"}}"#, Other),
-        (Format::Codex, r#"{"type":"turn_context","payload":{}}"#, Other),
-        (Format::Codex, r#"{"type":"session_meta","payload":{}}"#, Other),
+    use Turn::*;
+    let claude = |kind: &str, rest: &str| (Format::Claude, format!(r#"{{"type":"{kind}",{rest}}}"#));
+    let user = |content: &str| claude("user", &format!(r#""message":{{"role":"user","content":{content}}}"#));
+    let assistant = |rest: &str| claude("assistant", &format!(r#""message":{{"role":"assistant",{rest}}}"#));
+    let codex = |kind: &str, payload: &str| (Format::Codex, format!(r#"{{"type":"{kind}","payload":{{{payload}}}}}"#));
+    for ((format, line), kind, turn) in [
+        (user(r#""Go on""#), Prompt, Some(Open)),
+        (user(r#"[{"type":"image","source":{"type":"base64"}}]"#), Prompt, Some(Open)),
+        (user(r#"[{"type":"document"},{"type":"tool_result"}]"#), Prompt, Some(Open)),
+        (user(r#"[{"type":"tool_result"}]"#), Other, Some(Open)),
+        (user(r#"[{"type":"text","text":"[Request interrupted by user for tool use]"}]"#), Other, Some(Closed)),
+        (user(r#""<command-name>/model</command-name>""#), Command, Some(Unclear)),
+        (user(r#""<task-notification>done</task-notification>""#), Command, Some(Unclear)),
+        (user(r#""<local-command-stdout>ok</local-command-stdout>""#), Other, Some(Closed)),
+        (claude("user", r#""isCompactSummary":true,"message":{"role":"user","content":"Earlier work"}"#), Other, None),
+        (claude("user", r#""isMeta":true,"message":{"role":"user","content":"Continue"}"#), Other, None),
+        (claude("user", r#""isSidechain":true,"message":{"role":"user","content":"Explore"}"#), Other, None),
+        (assistant(r#""stop_reason":"end_turn","content":[]"#), Answer, Some(Closed)),
+        (assistant(r#""stop_reason":"tool_use","content":[]"#), Answer, Some(Open)),
+        (assistant(r#""stop_reason":null,"content":[{"type":"tool_use"}]"#), Answer, Some(Open)),
+        (assistant(r#""stop_reason":null,"content":[{"type":"text","text":"So"}]"#), Answer, Some(Unclear)),
+        (assistant(r#""model":"<synthetic>","content":[]"#), Other, Some(Closed)),
+        (claude("system", r#""subtype":"turn_duration""#), Other, Some(Closed)),
+        (claude("system", r#""subtype":"compact_boundary""#), Other, None),
+        (claude("file-history-snapshot", r#""messageId":"a""#), Other, None),
+        (codex("event_msg", r#""type":"user_message","message":"","images":["data:"]"#), Prompt, Some(Open)),
+        (codex("event_msg", r#""type":"task_started""#), Started, Some(Open)),
+        (codex("event_msg", r#""type":"agent_message","message":"Done""#), Answer, None),
+        (codex("event_msg", r#""type":"task_complete""#), Other, Some(Closed)),
+        (codex("event_msg", r#""type":"turn_aborted""#), Other, Some(Closed)),
+        (codex("event_msg", r#""type":"token_count""#), Other, None),
+        (codex("event_msg", r#""type":"future""#), Other, None),
+        (codex("response_item", r#""type":"message","role":"user","content":[{"type":"input_image","image_url":"data:"}]"#), Prompt, Some(Open)),
+        (codex("response_item", r#""type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>mock</environment_context>"}]"#), Other, None),
+        (codex("response_item", r#""type":"message","role":"assistant","content":[]"#), Answer, None),
+        (codex("response_item", r#""type":"function_call""#), Other, None),
+        (codex("compacted", r#""message":"Earlier work""#), Other, None),
+        (codex("session_meta", r#""id":"a""#), Other, None),
     ] {
-        assert_eq!(format.entry(line.as_bytes()), Ok(Entry { at_ms: None, kind }), "{line}");
+        assert_eq!(format.entry(line.as_bytes()), Ok(Entry { at_ms: None, kind, turn }), "{line}");
     }
     let dated = r#"{"timestamp":"2026-01-01T10:00:00.123Z","type":"event_msg","payload":{"type":"task_complete"}}"#;
-    assert_eq!(Format::Codex.entry(dated.as_bytes()), Ok(Entry { at_ms: Some(1767261600123), kind: Answer }));
+    assert_eq!(Format::Codex.entry(dated.as_bytes()).map(|entry| entry.at_ms), Ok(Some(1767261600123)));
     for broken in ["{\"type\":\"user\",", "[]", "{}", "null"] {
         assert_eq!(Format::Claude.entry(broken.as_bytes()), Err(Issue::Invalid));
     }
     assert_eq!(Format::Kimi.entry(b"{\"type\":\"user\"}"), Err(Issue::Invalid));
+}
+
+#[test]
+fn only_a_prompt_or_an_answered_command_continues_a_session() {
+    use EntryKind::*;
+    use Turn::*;
+    let seen = |entries: &[(EntryKind, Option<Turn>)]| {
+        let mut activity = Activity::default();
+        entries.iter().for_each(|&(kind, turn)| activity.observe(Entry { at_ms: None, kind, turn }));
+        (activity.prompts, activity.steps, activity.turn)
+    };
+    assert_eq!(seen(&[(Answer, Some(Open)), (Other, Some(Open)), (Other, None)]), (0, 0, None));
+    assert_eq!(seen(&[(Answer, Some(Closed)), (Prompt, Some(Open)), (Other, None)]), (1, 1, Some(Open)));
+    assert_eq!(seen(&[(Prompt, Some(Open)), (Answer, None), (Other, Some(Closed))]), (1, 3, Some(Closed)));
+    assert_eq!(seen(&[(Command, Some(Unclear)), (Other, Some(Closed))]), (0, 2, Some(Closed)));
+    assert_eq!(seen(&[(Command, Some(Unclear)), (Answer, Some(Closed))]), (1, 2, Some(Closed)));
+    assert_eq!(seen(&[(Started, Some(Open)), (Answer, None), (Other, Some(Closed))]), (0, 3, Some(Closed)));
 }
 
 #[test]

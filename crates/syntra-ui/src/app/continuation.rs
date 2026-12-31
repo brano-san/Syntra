@@ -111,11 +111,12 @@ impl App {
         let key = wait.generation.clone();
         let known = wait.limit.resets_at_ms.is_some();
         let mut actions = Vec::new();
-        let ask = phase == LimitPhase::Question && (known || !wait.limit.windows.is_empty());
-        let passed = ask && wait.limit.resets_at_ms.is_some_and(|at| at <= ui.now_ms);
+        let busy = wait.busy && phase.scheduled();
+        let passed = wait.limit.resets_at_ms.is_some_and(|at| at <= ui.now_ms);
+        let ask = phase == LimitPhase::Question && !passed && (known || !wait.limit.windows.is_empty());
         let instruction = (wait.limit.resumable && phase != LimitPhase::Dispatching).then(|| format!("{} “{CONTINUE_INSTRUCTION}”", ui.say("Syntra will send:", "Syntra отправит:")));
         if ask {
-            actions.push((LimitChoice::Schedule, if passed { ui.say("Check and continue", "Проверить и продолжить") } else { ui.say("Continue after reset", "Продолжить после сброса") }));
+            actions.push((LimitChoice::Schedule, ui.say("Continue after reset", "Продолжить после сброса")));
             actions.push((LimitChoice::Cancel, ui.say("Stay paused", "Оставить на паузе")));
         } else if phase.scheduled() {
             actions.push((LimitChoice::Cancel, ui.say("Cancel", "Отменить")));
@@ -137,8 +138,8 @@ impl App {
         };
         let windows = wait.limit.windows.iter().map(|m| quota::duration(l, *m)).collect::<Vec<_>>().join(" + ");
         let scope = if windows.is_empty() { scope.to_string() } else { format!("{scope} · {windows}") };
-        let heading = if passed {
-            ui.say("The reset time has passed. Continue this chat?", "Время сброса прошло. Продолжить этот чат?").to_owned()
+        let heading = if busy {
+            ui.say("Waiting for another program", "Ждём другую программу").to_owned()
         } else if ask {
             ui.say("Continue automatically when the limit resets?", "Продолжить автоматически после сброса лимита?").to_owned()
         } else if phase.scheduled() {
@@ -146,14 +147,14 @@ impl App {
         } else {
             stage(phase, l).to_owned()
         };
-        let detail = if phase.scheduled() && !known {
-            format!("{} · {}", scope, ui.say("Will continue only after availability is confirmed. After reopening, Syntra asks first.", "Продолжим только после подтверждения доступности. После перезапуска Syntra сначала спросит."))
+        let detail = if busy {
+            format!("{} · {}", reset, ui.say("This session is in use outside Syntra. Syntra will check it again and sends nothing until it is free.", "Эта сессия занята вне Syntra. Syntra проверит её ещё раз и ничего не отправит, пока она не освободится."))
+        } else if phase.scheduled() && !known {
+            format!("{} · {}", scope, ui.say("Will continue only after availability is confirmed, including when reopened.", "Продолжим только после подтверждения доступности, в том числе при открытии."))
         } else if phase.scheduled() {
-            format!("{} · {}", scope, ui.say("If Syntra is closed at reset time, it will ask before continuing.", "Если к сбросу Syntra будет закрыта, она спросит перед продолжением."))
+            format!("{} · {}", scope, ui.say("If Syntra is closed, it will check again when reopened.", "Если закрыть Syntra, проверка пройдёт при следующем запуске."))
         } else if phase == LimitPhase::Review {
             format!("{} · {}", reset, ui.say("Check the last action before continuing manually.", "Проверьте последнее действие и продолжите вручную."))
-        } else if passed {
-            format!("{} · {}", scope, ui.say("If you already continued this session elsewhere, stay paused.", "Если вы уже продолжили эту сессию в другом месте, оставьте паузу."))
         } else {
             format!("{scope} · {reset}")
         };

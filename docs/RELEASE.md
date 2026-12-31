@@ -68,7 +68,7 @@ bash scripts/package-deb.sh
 
 ### Обновление Rust
 
-Локальная сборка, master и тег используют одну версию. Чтобы её сменить, измените `channel` в rust-toolchain.toml, `toolchain` в четырёх заданиях [ci.yml](../.github/workflows/ci.yml), `rust-version` в Cargo.toml, `msrv` в clippy.toml и номер в обоих README. Закреплённая версия одновременно служит минимальной, поэтому отдельной проверки старого компилятора нет. Расхождение находит `cargo test -p syntra-lab --test repository`. Исправления новых предупреждений Clippy отправляйте вместе со сменой версии.
+Локальная сборка, master и тег используют одну версию. Чтобы её сменить, измените `channel` в rust-toolchain.toml, `toolchain` во всех установках Rust в [ci.yml](../.github/workflows/ci.yml), `rust-version` в Cargo.toml, `msrv` в clippy.toml и номер в обоих README. Закреплённая версия одновременно служит минимальной, поэтому отдельной проверки старого компилятора нет. Расхождение находит `cargo test -p syntra-lab --test repository`. Исправления новых предупреждений Clippy отправляйте вместе со сменой версии.
 
 ## Публикация
 

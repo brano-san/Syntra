@@ -213,8 +213,8 @@ impl App {
                 menu(
                     say("When a usage limit is reached", "При достижении лимита"),
                     say(
-                        "Automatic mode continues interrupted chats, including background chats, once after a verified reset. If the reset passes while Syntra is closed, it asks first. You can cancel in the chat.",
-                        "После проверки сброса автоматический режим один раз продолжит даже фоновые чаты. Если сброс прошёл, пока Syntra была закрыта, она сначала спросит. Отменить можно в чате.",
+                        "Automatic mode continues interrupted chats, including background chats, once after a verified reset. If you continued a chat outside Syntra, its new messages are shown and nothing is sent. You can cancel in the chat.",
+                        "После проверки сброса автоматический режим один раз продолжит даже фоновые чаты. Если вы продолжили чат вне Syntra, она покажет новые сообщения и ничего не отправит. Отменить можно в чате.",
                     ),
                     Select::LimitPolicy,
                 ),

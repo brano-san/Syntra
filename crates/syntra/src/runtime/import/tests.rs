@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use serde_json::json;
+use syntra_providers::history::Turn;
 
 #[test]
 fn eight_hundred_entries_group_by_native_lineage_only() {
@@ -155,10 +156,10 @@ impl Fixture {
         }
     }
     fn mark(&self) -> Result<syntra_core::quota::SessionMark> {
-        self.roots.mark(&self.port, &Cancellation::default(), &SESSION.into(), STOP, Instant::now())
+        self.roots.mark(&self.port, &Cancellation::default(), &SESSION.into(), Instant::now())
     }
-    fn since(&self, mark: &syntra_core::quota::SessionMark) -> Option<Finding> {
-        self.roots.since(&self.port, &Cancellation::default(), &SESSION.into(), mark).ok()
+    fn look(&self, mark: Option<&syntra_core::quota::SessionMark>) -> Look {
+        self.roots.look(&self.port, &Cancellation::default(), &SESSION.into(), mark, STOP, &"wait".into()).unwrap()
     }
     fn size(&self) -> u64 {
         self.port.files.lock().unwrap()[&self.path(0)].len() as u64
@@ -174,55 +175,83 @@ fn a_session_is_marked_after_the_late_records_of_the_stopped_turn() {
         let before = f.size();
         let mark = f.mark().unwrap();
         assert_eq!(mark.size, before + late.iter().map(String::len).sum::<usize>() as u64);
-        assert_eq!(f.since(&mark), Some(Finding::Unchanged));
         f.append(&f.answer(AFTER));
-        assert_eq!(f.since(&mark), Some(Finding::Uncertain));
-        f.append(&f.prompt(AFTER));
-        assert_eq!(f.since(&mark), Some(Finding::Continued));
+        let look = f.look(Some(&mark));
+        assert!(look.checked && !look.torn);
+        assert_eq!((look.prompts, look.steps, look.turn), (0, 0, None));
+        f.append(&f.prompt(BEFORE));
+        let look = f.look(Some(&mark));
+        assert_eq!((look.checked, look.prompts, look.turn), (true, 1, Some(Turn::Open)));
+        assert!(matches!(look.records.as_slice(), [(_, Record::User { key, .. })] if key.as_str().ends_with("/wait")));
         let restless: Vec<_> = (0..64).map(|_| sample.answer(AFTER)).collect();
         assert!(Fixture::new(provider, &restless).mark().is_err());
     }
 }
 
 #[test]
-fn a_prompt_after_the_stop_prevents_a_mark_even_when_clocks_disagree() {
+fn a_prompt_while_marking_prevents_a_mark_and_is_found_by_its_time() {
     for provider in ProviderKind::ALL {
         let sample = Fixture::new(provider, &[]);
         for at in [BEFORE, AFTER] {
-            assert!(Fixture::new(provider, &[sample.prompt(at)]).mark().is_err());
-            assert!(Fixture::new(provider, &[sample.prompt(at), sample.answer(at)]).mark().is_err());
+            let f = Fixture::new(provider, &[sample.prompt(at), sample.answer(at)]);
+            assert!(f.mark().is_err());
+            let look = f.look(None);
+            assert_eq!((look.checked, look.prompts), (false, u32::from(at == AFTER)));
         }
-        sample.append(&sample.prompt(AFTER));
-        sample.append(&sample.answer(AFTER));
-        assert!(sample.mark().is_err());
     }
 }
 
 #[test]
-fn several_files_of_one_session_are_never_taken_for_an_unchanged_one() {
+fn a_changed_or_doubled_history_is_searched_by_time() {
     for provider in ProviderKind::ALL {
+        let f = Fixture::new(provider, &[]);
+        let mark = f.mark().unwrap();
+        assert!(f.look(Some(&mark)).checked);
         for copy in [1, 2] {
-            for text in [String::new(), Fixture::new(provider, &[]).prompt(BEFORE)] {
-                let f = Fixture::new(provider, &[]);
-                let mark = f.mark().unwrap();
-                f.write(f.path(copy), text);
-                assert_eq!(f.since(&mark), None);
-                assert!(f.mark().is_err());
-                f.port.files.lock().unwrap().remove(&f.path(copy));
-                assert_eq!(f.since(&mark), Some(Finding::Unchanged));
-            }
+            f.write(f.path(copy), f.prompt(BEFORE));
+            let look = f.look(Some(&mark));
+            assert_eq!((look.checked, look.prompts), (false, 0));
+            assert!(f.mark().is_err());
+            f.write(f.path(copy), f.prompt(AFTER));
+            let look = f.look(Some(&mark));
+            assert_eq!((look.checked, look.prompts, look.records.len()), (false, 1, 1));
+            f.port.files.lock().unwrap().remove(&f.path(copy));
         }
+        f.write(f.path(0), f.prompt(BEFORE).replace("Do it", "Do at") + "\n" + &f.answer(AFTER) + &f.prompt(AFTER));
+        let look = f.look(Some(&mark));
+        assert_eq!((look.checked, look.prompts, look.records.len()), (false, 1, 1));
     }
 }
 
 #[test]
-fn only_codex_token_counts_may_follow_the_mark() {
-    let f = Fixture::new(ProviderKind::Codex, &[]);
-    let mark = f.mark().unwrap();
-    f.append("{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"}}\n");
-    assert_eq!(f.since(&mark), Some(Finding::Unchanged));
-    f.append("{\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\"}}\n");
-    assert_eq!(f.since(&mark), Some(Finding::Uncertain));
+fn a_file_that_changes_while_it_is_read_is_not_settled() {
+    for provider in ProviderKind::ALL {
+        let f = Fixture::new(provider, &[]);
+        let mark = f.mark().unwrap();
+        let before = f.look(Some(&mark)).stamp;
+        f.port.late.lock().unwrap().push_back(f.answer(AFTER));
+        assert!(f.look(Some(&mark)).torn);
+        let look = f.look(Some(&mark));
+        assert!(!look.torn && look.stamp != before);
+        f.append("{\"type\":");
+        assert!(f.look(Some(&mark)).torn);
+    }
+}
+
+#[test]
+fn more_than_can_be_read_after_the_stop_counts_as_continued() {
+    for provider in ProviderKind::ALL {
+        for (at, continued) in [(BEFORE, false), (AFTER, true)] {
+            let f = Fixture::new(provider, &[]);
+            let mark = f.mark().unwrap();
+            while f.size() < 100 << 10 {
+                f.append(&f.answer(at));
+            }
+            let look = f.look(None);
+            assert_eq!((look.prompts > 0, look.records.len()), (continued, 0));
+            assert!(f.look(Some(&mark)).prompts > 0);
+        }
+    }
 }
 
 #[test]

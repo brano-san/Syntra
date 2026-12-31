@@ -83,6 +83,19 @@ fn every_build_uses_the_pinned_rust() {
 }
 
 #[test]
+fn documents_match_the_host_protocol_and_the_workflow() {
+    let client = read("crates/syntra-host/src/client/session.rs");
+    let images = client.split("Profile images require host protocol ").nth(1).unwrap().split('"').next().unwrap();
+    assert!(read("docs/architecture/images.md").contains(&format!("протокол {images} предоставляет `ReadProfileImage`")));
+    let npm = client.lines().find(|line| line.contains("request.requires_npm_protection()")).unwrap();
+    let npm = npm.split("Ordering::Acquire) < ").nth(1).unwrap().split(' ').next().unwrap();
+    assert!(read("docs/architecture/provider-maintenance.md").contains(&format!("Установка через npm требует версии {npm} ")));
+    let release = read("docs/RELEASE.md");
+    let pin = release.lines().find(|line| line.contains("`toolchain`") && line.contains("ci.yml")).unwrap();
+    assert!(pin.contains("во всех установках Rust"), "{pin}");
+}
+
+#[test]
 fn a_failed_test_does_not_hide_the_others_and_the_cache_key_ignores_versions() {
     let workflow = read(".github/workflows/ci.yml");
     let runs = workflow.lines().filter(|line| line.contains("cargo test")).collect::<Vec<_>>();

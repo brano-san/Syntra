@@ -43,6 +43,7 @@ pub(super) struct Process {
     pub initialized: bool,
     pub catalog_owner: bool,
     pub probe_authenticated: bool,
+    retired: bool,
 }
 
 #[derive(Default)]
@@ -312,7 +313,7 @@ impl Engine {
             }
             return;
         }
-        if let Some(p) = self.processes.values_mut().find(|p| p.scope == scope) {
+        if let Some(p) = self.processes.values_mut().find(|p| p.scope == scope && !p.retired) {
             if p.members.is_empty() && !p.signed_out && p.probe_until.is_some() {
                 p.prepared_until = Some(self.now + PREPARE);
             }
@@ -371,7 +372,7 @@ impl Engine {
             return;
         }
         let isolated = session.and_then(|id| self.sessions.get(&id)).is_some_and(|s| s.meta.history.issue == Some(DisconnectReason::StopUnconfirmed));
-        let shared = self.processes.iter().find(|(_, p)| !isolated && !fresh && scope.provider == ProviderKind::Codex && p.scope == scope && p.catalog_owner).map(|(c, _)| *c);
+        let shared = self.processes.iter().find(|(_, p)| !isolated && !fresh && scope.provider == ProviderKind::Codex && !p.retired && p.scope == scope && p.catalog_owner).map(|(c, _)| *c);
         let conn = shared.unwrap_or_else(ConnectionId::fresh);
         let spec = session.and_then(|id| {
             self.sessions.get_mut(&id).map(|slot| {
@@ -418,6 +419,7 @@ impl Engine {
                     initialized: false,
                     catalog_owner: true,
                     probe_authenticated: false,
+                    retired: false,
                 },
             );
             if !prepare {
@@ -574,6 +576,13 @@ impl Engine {
     pub(super) fn disconnect(&mut self, id: SessionId, reason: DisconnectReason, detail: String) {
         let resumable = self.sessions.get(&id).is_some_and(|s| s.meta.external_id.is_some());
         self.provider_disconnected(id, reason, detail, resumable);
+    }
+
+    pub(super) fn leave_stale(&mut self, id: SessionId) {
+        if let Some(p) = self.sessions.get(&id).and_then(Session::connection).and_then(|conn| self.processes.get_mut(&conn)) {
+            p.retired = true;
+        }
+        self.disconnect(id, DisconnectReason::Requested, String::new());
     }
 
     pub(super) fn provider_disconnected(&mut self, id: SessionId, reason: DisconnectReason, detail: String, resumable: bool) {

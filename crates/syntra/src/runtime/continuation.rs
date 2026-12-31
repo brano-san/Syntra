@@ -1,11 +1,17 @@
 use super::*;
 use syntra_core::quota::{CONTINUE_INSTRUCTION, Interruption, LimitChoice, LimitPhase as Phase, LimitPolicy, LimitState, MAX_INTERRUPTED};
 use syntra_core::transcript::Body;
+use syntra_providers::history::Turn;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_FLOOR: Duration = Duration::from_secs(60);
 const RETRY_CEILING: Duration = Duration::from_secs(30 * 60);
 const RETRY_COUNT: u8 = 12;
+const BUSY_FLOOR: Duration = Duration::from_secs(30);
+const BUSY_CEILING: Duration = Duration::from_secs(10 * 60);
+const CHANGED_CHECKS: u8 = 3;
+const QUIET_OPEN: Duration = Duration::from_secs(30 * 60);
+const QUIET_UNCLEAR: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Default)]
 pub(super) struct Scheduler {
@@ -15,7 +21,7 @@ pub(super) struct Scheduler {
     attempts: HashMap<SessionId, Attempt>,
     stagger: HashMap<(ProviderKind, u64), Instant>,
     retries: HashMap<SessionId, Retry>,
-    consents: HashMap<SessionId, (NativeId, Instant)>,
+    busy: HashMap<SessionId, Busy>,
 }
 
 struct Retry {
@@ -23,19 +29,31 @@ struct Retry {
     after: Instant,
 }
 
+struct Busy {
+    stamp: u64,
+    since: Instant,
+    count: u8,
+    after: Instant,
+}
+
 struct Check {
     until: Instant,
     asked: Option<(ConnectionId, i64)>,
-    inspecting: Option<NativeId>,
+    look: Option<NativeId>,
+    seen: Option<u32>,
     manual: bool,
-    consented: bool,
 }
 
 struct Attempt {
     connection: ConnectionId,
     key: NativeId,
     authorization: Phase,
+    look: Option<(NativeId, Instant)>,
+    seen: u32,
+    manual: bool,
     sent: bool,
+    turn: Option<NativeId>,
+    confirmed: bool,
 }
 
 fn safe(s: &Session) -> bool {
@@ -62,7 +80,6 @@ impl Engine {
     }
 
     pub(super) fn restore_limits(&mut self) {
-        let now = self.ms;
         let mut ids = HashSet::new();
         self.quota.continuations.retain_mut(|w| {
             let Some((meta, resume)) = self.saved.get(&w.session) else { return false };
@@ -71,8 +88,6 @@ impl Engine {
             }
             if matches!(w.phase, Phase::Dispatching | Phase::Running) || w.blocks != resume.next_block || !w.limit.resumable || w.scope.provider.is_acp() || w.limit.account.is_none() || w.account.is_none() {
                 w.phase = Phase::Review;
-            } else if w.phase.scheduled() && w.limit.resets_at_ms.is_none_or(|at| at <= now) {
-                w.phase = Phase::Question;
             }
             true
         });
@@ -90,6 +105,7 @@ impl Engine {
                 w.phase = if disabled { Phase::Review } else { phase };
                 self.continuation.checks.remove(&w.session);
                 self.continuation.retries.remove(&w.session);
+                self.continuation.busy.remove(&w.session);
                 self.continuation.attempts.remove(&w.session);
                 changed |= old != w.phase;
             }
@@ -104,6 +120,7 @@ impl Engine {
         self.continuation.available.remove(&id);
         self.continuation.checks.remove(&id);
         self.continuation.retries.remove(&id);
+        self.continuation.busy.remove(&id);
         self.continuation.attempts.remove(&id);
         let count = self.quota.continuations.len();
         self.quota.continuations.retain(|w| w.session != id);
@@ -140,6 +157,7 @@ impl Engine {
     fn review_wait(&mut self, id: SessionId) {
         self.continuation.checks.remove(&id);
         self.continuation.retries.remove(&id);
+        self.continuation.busy.remove(&id);
         self.continuation.attempts.remove(&id);
         if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id && w.phase != Phase::Review) {
             w.phase = Phase::Review;
@@ -178,7 +196,7 @@ impl Engine {
             }
             _ => return,
         };
-        if !self.continuation.attempts.get(&id).is_some_and(|a| a.sent) || matches!(effect, Effect::DeleteSession { .. } | Effect::ClearSession { .. }) {
+        if !self.continuation.attempts.get(&id).is_some_and(|a| a.sent) || self.wait(id).is_some_and(|w| w.phase == Phase::Review) || matches!(effect, Effect::DeleteSession { .. } | Effect::ClearSession { .. }) {
             self.forget_wait(id);
         }
     }
@@ -202,36 +220,73 @@ impl Engine {
         matches!(event,AgentEvent::UserMessage{key,text,..} if self.continuation.attempts.get(&id).is_some_and(|a| a.key==*key || text.as_ref()==CONTINUE_INSTRUCTION))
     }
 
+    fn sent_attempt(&mut self, id: SessionId, conn: ConnectionId) -> Option<&mut Attempt> {
+        self.continuation.attempts.get_mut(&id).filter(|a| a.sent && a.connection == conn)
+    }
+
+    fn confirm_continuation(&mut self, id: SessionId, turn: &NativeId) {
+        let Some(a) = self.continuation.attempts.get_mut(&id).filter(|a| !a.confirmed) else { return };
+        a.turn = Some(turn.clone());
+        a.confirmed = true;
+        if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
+            w.phase = Phase::Running;
+            let text = self.local(syntra_core::phrase!("Continued after the usage limit", "Работа продолжена после лимита"));
+            self.apply(id, Scope::Foreground, AgentEvent::Notice { severity: Severity::Info, text, detail: Some(CONTINUE_INSTRUCTION.into()) });
+            self.save_limits();
+        }
+    }
+
+    pub(super) fn continuation_unconfirmed(&mut self, id: SessionId, key: &NativeId) {
+        if !self.continuation.attempts.get(&id).is_some_and(|a| a.sent && !a.confirmed && a.key == *key) {
+            return;
+        }
+        if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id && w.phase == Phase::Dispatching) {
+            w.phase = Phase::Review;
+            self.save_limits();
+        }
+    }
+
+    pub(super) fn continuation_answered(&mut self, id: SessionId, conn: ConnectionId, key: &NativeId, turn: &str) {
+        let running = self.sessions.get(&id).is_some_and(|s| s.during(&turn.into()));
+        if !running && self.sent_attempt(id, conn).is_some_and(|a| !a.confirmed && a.key == *key) && self.wait(id).is_some_and(|w| w.phase == Phase::Dispatching) {
+            self.forget_wait(id);
+        }
+    }
+
     pub(super) fn limit_event(&mut self, id: SessionId, conn: ConnectionId, event: &AgentEvent) -> Option<Interruption> {
         match event {
-            AgentEvent::TurnStarted { turn, origin } if self.sessions.get(&id).is_some_and(|s| !s.during(turn)) => {
-                let attempt = self.continuation.attempts.get(&id);
-                if attempt.is_some_and(|a| {
-                    a.sent
-                        && a.connection == conn
-                        && match origin {
-                            TurnOrigin::User { message } => message == &a.key,
-                            TurnOrigin::Unknown => true,
-                            _ => false,
-                        }
-                }) {
-                    if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
-                        w.phase = Phase::Running;
-                        let text = self.local(syntra_core::phrase!("Continued after the usage limit", "Работа продолжена после лимита"));
-                        self.apply(id, Scope::Foreground, AgentEvent::Notice { severity: Severity::Info, text, detail: Some(CONTINUE_INSTRUCTION.into()) });
-                        self.save_limits();
-                    }
-                } else {
-                    self.forget_wait(id)
+            AgentEvent::TurnStarted { turn, origin } if self.sessions.get(&id).is_some_and(|s| !s.during(turn)) => match (self.sent_attempt(id, conn), origin) {
+                (Some(a), TurnOrigin::User { message }) if *message == a.key => self.confirm_continuation(id, turn),
+                (Some(a), TurnOrigin::Unknown) => a.turn = Some(turn.clone()),
+                (Some(_), TurnOrigin::Worker { .. }) => {}
+                _ => self.forget_wait(id),
+            },
+            AgentEvent::UserTurnConfirmed { turn, message } if self.sessions.get(&id).is_some_and(|s| s.during(turn)) => match self.sent_attempt(id, conn) {
+                Some(a) if a.key == *message => self.confirm_continuation(id, turn),
+                Some(a) if a.turn.as_ref() == Some(turn) => self.forget_wait(id),
+                _ => {}
+            },
+            AgentEvent::BackgroundTurn { turn, .. } => {
+                if let Some(a) = self.sent_attempt(id, conn).filter(|a| a.turn.as_ref() == Some(turn)) {
+                    a.turn = None;
                 }
             }
+            AgentEvent::MessageUnconfirmed { key } => self.continuation_unconfirmed(id, key),
             AgentEvent::TurnEnded { turn, outcome } if self.sessions.get(&id).is_some_and(|s| s.during(turn)) => {
-                let attempted = self.continuation.attempts.remove(&id).is_some();
-                let signal = self.continuation.signals.remove(&id);
+                let signal = self.continuation.signals.remove(&id).filter(|(source, l)| *source == conn && &l.turn == turn && matches!(outcome, TurnOutcome::Failed { .. }));
+                let unresolved = self.sent_attempt(id, conn).is_some_and(|a| !a.confirmed);
+                if unresolved && (signal.is_none() || self.sent_attempt(id, conn).is_some_and(|a| a.turn.take().is_none())) {
+                    return None;
+                }
+                let attempt = self.continuation.attempts.remove(&id);
+                let attempted = attempt.is_some();
                 if attempted {
                     self.forget_wait(id);
                 }
-                let (_, mut limit) = signal.filter(|(source, l)| *source == conn && &l.turn == turn && matches!(outcome, TurnOutcome::Failed { .. }))?;
+                if let Some(a) = attempt.filter(|_| unresolved) {
+                    self.continuation.attempts.insert(id, a);
+                }
+                let (_, mut limit) = signal?;
                 let s = self.sessions.get(&id)?;
                 let status = s.state.status();
                 let ready = status.ready.as_ref()?;
@@ -267,6 +322,7 @@ impl Engine {
                     interrupted_ms: self.ms,
                     blocks: 0,
                     mark: None,
+                    busy: false,
                 });
             }
             _ => {}
@@ -319,17 +375,13 @@ impl Engine {
         match choice {
             LimitChoice::Schedule if w.phase == Phase::Question && self.settings.limit_policy != LimitPolicy::Nothing && w.limit.resumable && (w.limit.resets_at_ms.is_some() || !w.limit.windows.is_empty()) => {
                 w.phase = Phase::Consented;
-                if w.limit.resets_at_ms.is_some_and(|at| at <= self.ms) && w.mark.is_none() {
-                    self.consent(id);
-                    self.mark_session(id);
-                }
             }
             LimitChoice::Cancel if w.phase == Phase::Question || w.phase.scheduled() || w.phase == Phase::Dispatching && self.continuation.attempts.get(&id).is_some_and(|a| !a.sent) => {
                 self.continuation.attempts.remove(&id);
                 w.phase = Phase::Paused;
-                self.continuation.consents.remove(&id);
                 self.continuation.checks.remove(&id);
                 self.continuation.retries.remove(&id);
+                self.continuation.busy.remove(&id);
             }
             LimitChoice::Refresh => {
                 let scope = w.scope.clone();
@@ -353,6 +405,8 @@ impl Engine {
             return None;
         }
         let retry = self.continuation.retries.get(&w.session).map(|retry| retry.after);
+        let busy = self.continuation.busy.get(&w.session).map(|busy| busy.after);
+        let retry = retry.max(busy);
         let at = w.limit.resets_at_ms.or_else(|| (retry.is_some() || self.continuation.available.contains(&w.session)).then_some(self.ms))?;
         let delay = at.saturating_sub(self.ms).clamp(0, 60000);
         let due = self.now + Duration::from_millis(delay as u64);
@@ -361,7 +415,8 @@ impl Engine {
     }
 
     pub(super) fn continuation_deadline(&self) -> Option<Instant> {
-        self.quota.continuations.iter().filter_map(|w| self.due(w)).min()
+        let looks = self.continuation.attempts.values().filter_map(|a| Some(a.look.as_ref()?.1));
+        self.quota.continuations.iter().filter_map(|w| self.due(w)).chain(looks).min()
     }
 
     pub(super) fn resume_due(&mut self) {
@@ -369,7 +424,10 @@ impl Engine {
             return;
         }
         self.continuation.stagger.retain(|_, until| *until > self.now);
-        self.continuation.consents.retain(|_, (_, until)| *until > self.now);
+        let late: Vec<_> = self.continuation.attempts.iter().filter_map(|(id, a)| a.look.as_ref().filter(|(_, until)| *until <= self.now).map(|(token, _)| (*id, token.clone()))).collect();
+        for (id, token) in late {
+            self.looked(id, &token, import::Look::default());
+        }
         let ids: Vec<_> = self.quota.continuations.iter().filter(|w| self.continuation.checks.contains_key(&w.session) || self.due(w).is_some_and(|due| due <= self.now)).map(|w| w.session).collect();
         for id in ids {
             if self.continuation.checks.contains_key(&id) {
@@ -382,15 +440,13 @@ impl Engine {
 
     fn begin_check(&mut self, id: SessionId, manual: bool) {
         self.continuation.available.remove(&id);
-        let consent = self.continuation.consents.remove(&id);
         let Some(w) = self.wait(id) else { return };
-        let consented = !manual && consent.is_some_and(|(generation, until)| generation == w.generation && until > self.now);
         if !w.limit.resumable || !self.settings.enabled(w.scope.provider) || !self.settings.accepts_login(&w.scope) || self.settings.hidden_logins.contains(&w.scope) || self.closing.is_some() || self.storage.clearing(id) || self.storage.deleting(id) {
             self.refuse_check(id, manual);
             return;
         }
         if self.updating(w.scope.provider, &w.scope.target) {
-            self.continuation.checks.insert(id, Check { until: self.now, asked: None, inspecting: None, manual, consented });
+            self.continuation.checks.insert(id, Check { until: self.now, asked: None, look: None, seen: None, manual });
             self.postpone_check(id);
             return;
         }
@@ -402,18 +458,14 @@ impl Engine {
             self.open(meta.clone(), Open::Resume(w.external.clone()));
         }
         let Some(w) = self.wait(id) else { return };
-        let Some(s) = self.sessions.get(&id).filter(|s| w.matches(&s.meta) && safe(s) && s.state.status().turn.is_none()) else {
+        if !self.sessions.get(&id).is_some_and(|s| w.matches(&s.meta) && safe(s) && s.state.status().turn.is_none()) {
             self.refuse_check(id, manual);
             return;
-        };
-        let reconnect = s.connection().is_none();
+        }
         if let Some(tag) = w.account {
             self.continuation.stagger.insert((w.scope.provider, tag), self.now + Duration::from_secs(2));
         }
-        self.continuation.checks.insert(id, Check { until: self.now + CHECK_TIMEOUT, asked: None, inspecting: None, manual, consented });
-        if reconnect {
-            self.reconnect(id);
-        }
+        self.continuation.checks.insert(id, Check { until: self.now + CHECK_TIMEOUT, asked: None, look: None, seen: None, manual });
         self.advance_check(id);
     }
 
@@ -458,10 +510,18 @@ impl Engine {
     fn advance_check(&mut self, id: SessionId) {
         let Some(c) = self.continuation.checks.get(&id) else { return };
         if self.now >= c.until {
-            if c.inspecting.is_some() {
-                self.ask_session(id, false);
-            } else {
-                self.postpone_check(id);
+            match c.look.clone() {
+                Some(token) => self.looked(id, &token, import::Look::default()),
+                None => self.postpone_check(id),
+            }
+            return;
+        }
+        if c.seen.is_none() {
+            if c.look.is_none() {
+                let look = self.look_at(id);
+                if let Some(c) = self.continuation.checks.get_mut(&id) {
+                    c.look = look;
+                }
             }
             return;
         }
@@ -534,16 +594,17 @@ impl Engine {
             match result {
                 LimitState::Waiting(at) if w.phase != Phase::Dispatching => {
                     if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
+                        w.busy = false;
                         w.limit.resets_at_ms = Some(if asked.is_none() { at.max(w.limit.resets_at_ms.unwrap_or(at)) } else { at });
                         w.limit.remember_windows(scope.provider, w.model.as_deref(), observed);
                     }
                     self.continuation.available.remove(&id);
-                    self.continuation.consents.remove(&id);
                     self.continuation.checks.remove(&id);
                     self.continuation.retries.remove(&id);
+                    self.continuation.busy.remove(&id);
                 }
                 LimitState::Available if current && self.unconfirmed(conn) => self.postpone_check(id),
-                LimitState::Available if current && w.phase.scheduled() && w.limit.resets_at_ms.is_none_or(|ms| ms <= self.ms) => self.inspect(id, conn),
+                LimitState::Available if current && w.phase.scheduled() && w.limit.resets_at_ms.is_none_or(|ms| ms <= self.ms) => self.reserve(id, conn),
                 LimitState::Available if w.phase.scheduled() && w.limit.resets_at_ms.is_none() && asked.is_some_and(|ms| ms > w.interrupted_ms) => {
                     self.continuation.available.insert(id);
                 }
@@ -551,12 +612,13 @@ impl Engine {
                 LimitState::Unknown if w.phase != Phase::Dispatching && observed.availability == QuotaAvailability::Reported && observed.buckets.iter().any(|b| w.limit.matches_window(scope.provider, w.model.as_deref(), &b.id) && b.status == BucketStatus::Exhausted) => {
                     if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
                         w.limit.remember_windows(scope.provider, w.model.as_deref(), observed);
+                        w.busy = false;
                         w.limit.resets_at_ms = None;
                     }
                     self.continuation.available.remove(&id);
-                    self.continuation.consents.remove(&id);
                     self.continuation.checks.remove(&id);
                     self.continuation.retries.remove(&id);
+                    self.continuation.busy.remove(&id);
                 }
                 LimitState::Unknown if asked.is_none() && !observed.buckets.iter().any(|b| w.limit.matches_window(scope.provider, w.model.as_deref(), &b.id) && b.status == BucketStatus::Exhausted) => {}
                 LimitState::Unknown if !current && !w.phase.scheduled() && w.phase != Phase::Dispatching => {}
@@ -565,72 +627,159 @@ impl Engine {
         }
     }
 
-    pub(super) fn consent(&mut self, id: SessionId) {
-        let Some(generation) = self.wait(id).map(|w| w.generation.clone()) else { return };
-        self.continuation.consents.insert(id, (generation, self.now + CHECK_TIMEOUT));
-    }
-
     fn mark_session(&mut self, id: SessionId) {
         let Some(w) = self.wait(id) else { return };
-        let Some(probe) = self.facts.get(&w.scope.target).map(|facts| import::Probe::mark(w, &facts.home, self.ms, self.now)) else { return };
+        let Some(probe) = self.facts.get(&w.scope.target).map(|facts| import::Probe::mark(w, &facts.home, self.now)) else { return };
         let _ = self.probe_session(probe);
     }
 
-    fn inspect(&mut self, id: SessionId, conn: ConnectionId) {
-        let Some(check) = self.continuation.checks.get(&id).filter(|check| check.inspecting.is_none()) else { return };
-        let Some(w) = self.wait(id) else { return };
-        if check.consented && w.mark.is_none() {
-            self.reserve(id, conn);
-            return;
+    fn look_at(&mut self, id: SessionId) -> Option<NativeId> {
+        let target = self.wait(id)?.scope.target.clone();
+        if !self.hosts.get(&target).is_some_and(|host| host.ready) {
+            self.connect(target);
+            return None;
         }
         let token = NativeId::unique();
-        let probe = self.facts.get(&w.scope.target).and_then(|facts| import::Probe::compare(w, &facts.home, token.clone(), self.now));
-        if probe.is_none_or(|probe| self.probe_session(probe).is_err()) {
-            self.ask_session(id, false);
-        } else if let Some(check) = self.continuation.checks.get_mut(&id) {
-            check.inspecting = Some(token);
-            check.until = self.now + CHECK_TIMEOUT;
-        }
+        let probe = import::Probe::look(self.wait(id)?, &self.facts.get(&target)?.home, token.clone(), self.now);
+        self.probe_session(probe).is_ok().then_some(token)
     }
 
     pub(super) fn session_checked(&mut self, probe: &import::Probe, finding: import::Finding) {
         let id = probe.session;
         let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id && w.generation == probe.generation) else { return };
-        let Some(token) = probe.token() else {
-            if let (import::Finding::Marked(mark), true) = (finding, self.now.saturating_duration_since(probe.started) <= CHECK_TIMEOUT && w.mark.is_none()) {
+        match (finding, probe.token()) {
+            (import::Finding::Marked(mark), _) if self.now.saturating_duration_since(probe.started) <= CHECK_TIMEOUT && w.mark.is_none() => {
                 w.mark = Some(mark);
                 self.save_limits();
             }
-            return;
-        };
-        let Some(conn) = self.continuation.checks.get(&id).filter(|check| check.inspecting.as_ref() == Some(token)).and_then(|check| check.asked).map(|(conn, _)| conn) else { return };
-        if finding == import::Finding::Unchanged {
-            self.reserve(id, conn);
-        } else {
-            self.ask_session(id, finding == import::Finding::Continued);
+            (import::Finding::Looked(look), Some(token)) => self.looked(id, token, look),
+            _ => {}
         }
     }
 
-    fn ask_session(&mut self, id: SessionId, continued: bool) {
-        self.continuation.checks.remove(&id);
-        self.continuation.retries.remove(&id);
-        let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) else { return };
-        w.phase = Phase::Question;
-        w.mark = None;
-        w.limit.resets_at_ms = w.limit.resets_at_ms.or(Some(self.ms));
-        self.save_limits();
-        let reason = if continued {
-            syntra_core::phrase!(
-                "This session was continued outside Syntra after the usage limit. Nothing was sent. Check the session before continuing.",
-                "После остановки по лимиту эту сессию продолжили вне Syntra. Ничего не отправлено. Проверьте сессию, прежде чем продолжать."
-            )
+    pub(super) fn looked(&mut self, id: SessionId, token: &NativeId, look: import::Look) {
+        let first = self.continuation.checks.get(&id).filter(|c| c.look.as_ref() == Some(token)).map(|c| (c.manual, None));
+        let last = || self.continuation.attempts.get(&id).filter(|a| a.look.as_ref().is_some_and(|(key, _)| key == token)).map(|a| (a.manual, Some(a.seen)));
+        let Some((manual, seen)) = first.or_else(last) else { return };
+        if !self.sessions.get(&id).is_some_and(|s| safe(s) && s.state.status().turn.is_none()) {
+            self.refuse_check(id, manual);
+        } else if self.occupied(id, &look) {
+            self.wait_for_session(id, manual);
+        } else if look.prompts > 0 && !(manual && look.records.is_empty()) {
+            self.take_over(id, look.records);
+        } else if seen.is_some_and(|steps| look.checked && look.steps != steps) && self.continuation.busy.get(&id).is_none_or(|busy| busy.count < CHANGED_CHECKS) {
+            self.wait_for_session(id, manual);
+        } else if seen.is_some() {
+            self.send_continuation(id);
         } else {
-            syntra_core::phrase!(
-                "Syntra could not confirm that this session was not continued elsewhere after the usage limit. Nothing was sent. Check the session before continuing.",
-                "Не удалось убедиться, что после остановки по лимиту эту сессию не продолжили в другом месте. Ничего не отправлено. Проверьте сессию, прежде чем продолжать."
-            )
+            self.join_session(id, look.steps, look.steps > 0 || !look.checked);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn looks(&self) -> Vec<(SessionId, NativeId)> {
+        let first = self.continuation.checks.iter().filter_map(|(id, c)| Some((*id, c.look.clone()?)));
+        let last = self.continuation.attempts.iter().filter_map(|(id, a)| Some((*id, a.look.clone()?.0)));
+        first.chain(last).collect()
+    }
+
+    fn occupied(&mut self, id: SessionId, look: &import::Look) -> bool {
+        let limit = match look.turn {
+            Some(Turn::Open) => QUIET_OPEN,
+            Some(Turn::Unclear) => QUIET_UNCLEAR,
+            _ if look.torn => QUIET_UNCLEAR,
+            _ => return false,
         };
-        self.failure(Some(id), self.local(reason));
+        let local = self.wait(id).is_some_and(|w| w.scope.target.is_local());
+        let idle = if local { self.ms.saturating_sub(look.modified_ms).max(0) } else { 0 };
+        let busy = self.continuation.busy.entry(id).or_insert(Busy { stamp: look.stamp, since: self.now, count: 0, after: self.now });
+        if busy.stamp != look.stamp {
+            busy.stamp = look.stamp;
+            busy.since = self.now;
+        }
+        self.now.saturating_duration_since(busy.since).max(Duration::from_millis(idle as u64)) < limit
+    }
+
+    fn release_attempt(&mut self, id: SessionId) {
+        if let Some(a) = self.continuation.attempts.remove(&id) {
+            if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
+                w.phase = a.authorization;
+            }
+        }
+    }
+
+    fn wait_for_session(&mut self, id: SessionId, manual: bool) {
+        self.continuation.checks.remove(&id);
+        self.release_attempt(id);
+        if manual {
+            let reason = syntra_core::phrase!("This session is in use in another program. Nothing was sent. Wait until it finishes and try again.", "Эта сессия сейчас занята в другой программе. Ничего не отправлено. Дождитесь, пока она закончит, и повторите.");
+            self.failure(Some(id), self.local(reason));
+        } else {
+            let busy = self.continuation.busy.entry(id).or_insert(Busy { stamp: 0, since: self.now, count: 0, after: self.now });
+            busy.after = self.now + (BUSY_FLOOR * (1 << busy.count.min(5))).min(BUSY_CEILING);
+            busy.count = busy.count.saturating_add(1);
+            if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
+                w.busy = true;
+            }
+        }
+        self.save_limits();
+        self.reconcile_limits();
+    }
+
+    fn join_session(&mut self, id: SessionId, steps: u32, stale: bool) {
+        if let Some(c) = self.continuation.checks.get_mut(&id) {
+            c.look = None;
+            c.seen = Some(steps);
+            c.until = self.now + CHECK_TIMEOUT;
+        }
+        if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id && w.busy) {
+            w.busy = false;
+            self.save_limits();
+        }
+        if stale {
+            self.leave_stale(id);
+        }
+        if self.sessions.get(&id).is_some_and(|s| s.connection().is_none()) {
+            self.reconnect(id);
+        }
+        self.advance_check(id);
+    }
+
+    fn take_over(&mut self, id: SessionId, records: Vec<(i64, syntra_core::history::Record)>) {
+        self.continuation.checks.remove(&id);
+        self.release_attempt(id);
+        self.leave_stale(id);
+        if records.is_empty() {
+            self.continuation.retries.remove(&id);
+            self.continuation.busy.remove(&id);
+            if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
+                w.phase = Phase::Paused;
+            }
+            self.save_limits();
+            let reason = syntra_core::phrase!(
+                "This session was continued outside Syntra, so nothing was sent. The new messages could not be shown here. To go on, press “Continue now”.",
+                "Эту сессию продолжили вне Syntra, поэтому ничего не отправлено. Показать новые сообщения здесь не удалось. Чтобы продолжить, нажмите «Продолжить сейчас»."
+            );
+            self.failure(Some(id), self.local(reason));
+            return;
+        }
+        for (index, (at, mut record)) in records.into_iter().enumerate() {
+            self.local_record(&mut record);
+            if let Some(s) = self.sessions.get_mut(&id) {
+                s.state.import_record_in(Scope::Foreground, at, record);
+            }
+            if index % 256 == 255 {
+                self.publish_one(id);
+            }
+        }
+        let note = self.local(syntra_core::phrase!("This session was continued outside Syntra. The new messages are shown above. Syntra sent nothing.", "Эту сессию продолжили вне Syntra. Новые сообщения показаны выше. Syntra ничего не отправила."));
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.state.finish_import();
+            s.state.note(self.ms, &note);
+        }
+        self.publish_one(id);
+        self.commit_session(id);
+        self.forget_wait(id);
     }
 
     fn reserve(&mut self, id: SessionId, conn: ConnectionId) {
@@ -646,9 +795,10 @@ impl Engine {
         }
         let key = NativeId::unique();
         let authorization = w.phase;
-        self.continuation.attempts.insert(id, Attempt { connection: conn, key: key.clone(), authorization, sent: false });
+        self.continuation.attempts.insert(id, Attempt { connection: conn, key: key.clone(), authorization, look: None, seen: check.seen.unwrap_or_default(), manual: check.manual, sent: false, turn: None, confirmed: false });
         if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
             w.phase = Phase::Dispatching;
+            w.busy = false;
         }
         self.write(Write::Reserve(id, key, self.quota.clone()));
         self.emit(Update::Quota(self.quota.clone()));
@@ -675,21 +825,34 @@ impl Engine {
     }
 
     pub(super) fn reserved(&mut self, id: SessionId, key: NativeId, success: bool) {
-        let Some(a) = self.continuation.attempts.get(&id).filter(|a| a.key == key && !a.sent) else { return };
-        let conn = a.connection;
-        let Some(w) = self.wait(id) else { return };
-        if success && a.authorization.scheduled() && w.phase == Phase::Dispatching && self.unconfirmed(conn) {
-            let authorization = a.authorization;
-            self.continuation.attempts.remove(&id);
-            if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
-                w.phase = authorization;
+        let Some(a) = self.continuation.attempts.get(&id).filter(|a| a.key == key && a.look.is_none() && !a.sent) else { return };
+        let manual = a.manual;
+        if !success {
+            self.review_wait(id);
+        } else if let Some(token) = self.look_at(id) {
+            if let Some(a) = self.continuation.attempts.get_mut(&id) {
+                a.look = Some((token, self.now + CHECK_TIMEOUT));
             }
+        } else {
+            self.wait_for_session(id, manual);
+        }
+    }
+
+    fn send_continuation(&mut self, id: SessionId) {
+        let Some(a) = self.continuation.attempts.get_mut(&id).filter(|a| !a.sent) else { return };
+        a.look = None;
+        let conn = a.connection;
+        let key = a.key.clone();
+        let Some(a) = self.continuation.attempts.get(&id) else { return };
+        let Some(w) = self.wait(id) else { return };
+        if a.authorization.scheduled() && w.phase == Phase::Dispatching && self.unconfirmed(conn) {
+            self.release_attempt(id);
             self.postpone_check(id);
             self.save_limits();
             self.reconcile_limits();
             return;
         }
-        if !success || w.phase != Phase::Dispatching || a.authorization.reconcile(self.settings.limit_policy) != a.authorization || !self.verified(w, conn) || a.authorization.scheduled() && w.limit.resets_at_ms.is_some_and(|at| at > self.ms) {
+        if w.phase != Phase::Dispatching || a.authorization.reconcile(self.settings.limit_policy) != a.authorization || !self.verified(w, conn) || a.authorization.scheduled() && w.limit.resets_at_ms.is_some_and(|at| at > self.ms) {
             self.review_wait(id);
             return;
         }

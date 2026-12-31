@@ -1,12 +1,12 @@
 use super::*;
 use syntra_core::quota::{Interruption, SessionMark};
-use syntra_providers::history::EntryKind;
+use syntra_providers::history::{Activity, EntryKind, Turn};
 
 const RECENT: u64 = 256 << 10;
 const READS: usize = 8;
 const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 250 });
-const FIRST_READ: Duration = Duration::from_secs(5);
-const APPENDED_LIMIT: u64 = 16 << 20;
+const FIRST_READ: Duration = Duration::from_secs(2);
+const APPENDED_LIMIT: u64 = if cfg!(test) { 64 << 10 } else { 16 << 20 };
 
 pub(crate) struct Probe {
     pub session: SessionId,
@@ -19,26 +19,43 @@ pub(crate) struct Probe {
 }
 
 enum Task {
-    Mark { stopped_ms: i64 },
-    Compare { token: NativeId, mark: SessionMark },
+    Mark,
+    Look { token: NativeId, mark: Option<SessionMark>, project: TargetPath, stopped_ms: i64 },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Default)]
+pub(crate) struct Look {
+    pub checked: bool,
+    pub torn: bool,
+    pub prompts: u32,
+    pub steps: u32,
+    pub turn: Option<Turn>,
+    pub stamp: u64,
+    pub modified_ms: i64,
+    pub records: Vec<(i64, Record)>,
+}
+
 pub(crate) enum Finding {
     Marked(SessionMark),
-    Unchanged,
-    Continued,
-    Uncertain,
+    Looked(Look),
+    Unmarked,
+}
+
+struct Tail {
+    start: u64,
+    data: Vec<u8>,
+    known: bool,
+    moved: bool,
+    stat: FileStat,
 }
 
 impl Probe {
-    pub(crate) fn mark(wait: &Interruption, home: &str, stopped_ms: i64, started: Instant) -> Self {
-        Self::new(wait, home, started, Task::Mark { stopped_ms })
+    pub(crate) fn mark(wait: &Interruption, home: &str, started: Instant) -> Self {
+        Self::new(wait, home, started, Task::Mark)
     }
 
-    pub(crate) fn compare(wait: &Interruption, home: &str, token: NativeId, started: Instant) -> Option<Self> {
-        let mark = wait.mark.clone()?;
-        Some(Self::new(wait, home, started, Task::Compare { token, mark }))
+    pub(crate) fn look(wait: &Interruption, home: &str, token: NativeId, started: Instant) -> Self {
+        Self::new(wait, home, started, Task::Look { token, mark: wait.mark.clone(), project: wait.root.clone(), stopped_ms: wait.interrupted_ms })
     }
 
     fn new(wait: &Interruption, home: &str, started: Instant, task: Task) -> Self {
@@ -48,20 +65,21 @@ impl Probe {
 
     pub(crate) fn token(&self) -> Option<&NativeId> {
         match &self.task {
-            Task::Mark { .. } => None,
-            Task::Compare { token, .. } => Some(token),
+            Task::Mark => None,
+            Task::Look { token, .. } => Some(token),
         }
     }
 
     pub(crate) fn run(&self, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Finding> {
         let found = Roots::for_login(self.home.clone(), &self.scope, port, cancel).and_then(|roots| match &self.task {
-            Task::Mark { stopped_ms } => roots.mark(port, cancel, &self.external, *stopped_ms, self.started).map(Finding::Marked),
-            Task::Compare { mark, .. } => roots.since(port, cancel, &self.external, mark),
+            Task::Mark => roots.mark(port, cancel, &self.external, self.started).map(Finding::Marked),
+            Task::Look { mark, project, stopped_ms, .. } => roots.for_project(Some(project)).look(port, cancel, &self.external, mark.as_ref(), *stopped_ms, &self.generation).map(Finding::Looked),
         });
-        match found {
-            Err(Error::Cancelled) => Err(Error::Cancelled),
-            Err(_) => Ok(Finding::Uncertain),
-            found => found,
+        match (found, &self.task) {
+            (Err(Error::Cancelled), _) => Err(Error::Cancelled),
+            (Err(_), Task::Mark) => Ok(Finding::Unmarked),
+            (Err(_), Task::Look { .. }) => Ok(Finding::Looked(Look::default())),
+            (found, _) => found,
         }
     }
 }
@@ -97,27 +115,37 @@ impl Roots {
         Ok(data)
     }
 
-    fn only_file(&self, port: &dyn WorkPort, cancel: &Cancellation, session: &NativeId) -> Result<String> {
+    fn session_files(&self, port: &dyn WorkPort, cancel: &Cancellation, session: &NativeId) -> Result<(Vec<String>, bool)> {
         let suffix = self.format.suffix(session.as_str());
         let mut folders: Vec<String> = self.format.location().2.iter().map(|s| s.to_string()).collect();
-        let mut found = None;
+        let mut found = Vec::new();
+        let mut complete = true;
         let mut visited = 0;
         while let Some(folder) = folders.pop() {
             match self.verify(port, cancel, &folder, true) {
                 Err(Error::Host(e)) if e.kind == HostErrorKind::NotFound => continue,
-                checked => checked?,
-            };
+                Err(error) if interrupted(&error) => return Err(error),
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+                Ok(_) => {}
+            }
             let mut after = None;
             loop {
                 cancel.check()?;
                 let request = Request::List { path: self.file(&folder).path.to_string(), after: after.clone(), limit: 256 };
-                let Reply::Entries { entries, truncated } = port.request(&self.root.target, request, cancel)? else { return Err(Error::InvalidData) };
-                if truncated && entries.last().is_none_or(|entry| Some(&entry.name) <= after.as_ref()) {
-                    return Err(Error::InvalidData);
-                }
+                let (entries, truncated) = match port.request(&self.root.target, request, cancel) {
+                    Ok(Reply::Entries { entries, truncated }) => (entries, truncated),
+                    Err(error) if interrupted(&error) => return Err(error),
+                    _ => {
+                        complete = false;
+                        break;
+                    }
+                };
                 visited += entries.len();
-                if visited > MAX_FILES {
-                    return Err(Error::TooLarge);
+                if visited > MAX_FILES || truncated && entries.last().is_none_or(|entry| Some(&entry.name) <= after.as_ref()) {
+                    return Ok((found, false));
                 }
                 after = entries.last().map(|entry| entry.name.clone());
                 for entry in entries {
@@ -127,8 +155,8 @@ impl Roots {
                     }
                     if entry.directory {
                         folders.push(relative);
-                    } else if relative.ends_with(&suffix) && found.replace(relative).is_some() {
-                        return Err(Error::InvalidData);
+                    } else if relative.ends_with(&suffix) {
+                        found.push(relative);
                     }
                 }
                 if !truncated {
@@ -136,11 +164,12 @@ impl Roots {
                 }
             }
         }
-        found.ok_or(Error::InvalidData)
+        Ok((found, complete))
     }
 
-    pub(super) fn mark(&self, port: &dyn WorkPort, cancel: &Cancellation, session: &NativeId, stopped_ms: i64, started: Instant) -> Result<SessionMark> {
-        let relative = self.only_file(port, cancel, session)?;
+    pub(super) fn mark(&self, port: &dyn WorkPort, cancel: &Cancellation, session: &NativeId, started: Instant) -> Result<SessionMark> {
+        let (mut files, complete) = self.session_files(port, cancel, session)?;
+        let relative = files.pop().filter(|_| complete && files.is_empty()).ok_or(Error::InvalidData)?;
         let mut first = None;
         let mut last = None;
         for read in 0..READS {
@@ -162,62 +191,114 @@ impl Roots {
             if !recent.ends_with(b"\n") || last.replace(current) != Some(current) {
                 continue;
             }
-            let stat = self.verify(port, cancel, &relative, false)?;
-            let file = self.parse_file(port, cancel, &relative, stat, ReadMode::Preview)?;
-            let preview = file.parser.finish_preview(file.complete).map_err(parse_error)?;
-            if &preview.source.session != session || !self.settled(&recent, start, first, stopped_ms)? {
+            if first < start {
                 return Err(Error::InvalidData);
+            }
+            let late = &recent[(first.min(size) - start) as usize..];
+            for line in late.split_inclusive(|byte| *byte == b'\n').filter(|line| !line.trim_ascii().is_empty()) {
+                let entry = self.format.entry(line).map_err(parse_error)?;
+                if matches!(entry.kind, EntryKind::Prompt | EntryKind::Command | EntryKind::Started) {
+                    return Err(Error::InvalidData);
+                }
             }
             return Ok(SessionMark { relative, size, tail: current.1 });
         }
         Err(Error::Busy)
     }
 
-    fn settled(&self, recent: &[u8], start: u64, first: u64, stopped_ms: i64) -> Result<bool> {
-        let mut end = start + recent.len() as u64;
-        for line in recent.split_inclusive(|byte| *byte == b'\n').rev() {
-            let begin = end - line.len() as u64;
-            if begin == start && start > 0 {
-                break;
-            }
-            if !line.trim_ascii().is_empty() {
-                let entry = self.format.entry(line).map_err(parse_error)?;
-                let late = end > first;
-                match (entry.kind, entry.at_ms) {
-                    (EntryKind::Prompt, None) => return Ok(false),
-                    (EntryKind::Prompt, _) if late => return Ok(false),
-                    (EntryKind::Prompt | EntryKind::Other, Some(at)) if at > stopped_ms => return Ok(false),
-                    (_, Some(at)) if at <= stopped_ms && !late => return Ok(true),
-                    _ => {}
-                }
-            }
-            end = begin;
-        }
-        Ok(false)
+    fn tail(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, mark: Option<&SessionMark>) -> Result<Tail> {
+        let stat = self.verify(port, cancel, relative, false)?;
+        let size = stat.size;
+        let read = |range| self.slice(port, cancel, relative, range, size);
+        let result = (|| {
+            let known = match mark.filter(|mark| mark.relative == relative && mark.size <= size) {
+                Some(mark) => fingerprint(&read(mark.size.saturating_sub(RECENT)..mark.size)?) == mark.tail,
+                None => false,
+            };
+            let start = size.saturating_sub(APPENDED_LIMIT).max(mark.filter(|_| known).map_or(0, |mark| mark.size));
+            Ok((known, start, read(start..size)?))
+        })();
+        let (known, start, data) = match result {
+            Err(Error::Busy) => return Ok(Tail { start: size, data: Vec::new(), known: false, moved: true, stat }),
+            result => result?,
+        };
+        let moved = self.verify(port, cancel, relative, false)? != stat;
+        Ok(Tail { start, data, known, moved, stat })
     }
 
-    pub(super) fn since(&self, port: &dyn WorkPort, cancel: &Cancellation, session: &NativeId, mark: &SessionMark) -> Result<Finding> {
-        if self.only_file(port, cancel, session)? != mark.relative {
-            return Err(Error::InvalidData);
+    pub(super) fn look(&self, port: &dyn WorkPort, cancel: &Cancellation, session: &NativeId, mark: Option<&SessionMark>, stopped_ms: i64, generation: &NativeId) -> Result<Look> {
+        let (files, complete) = self.session_files(port, cancel, session)?;
+        let mut look = Look { checked: complete && files.len() == 1, ..Look::default() };
+        let mut stamp = Sha256::new();
+        for relative in &files {
+            let tail = match self.tail(port, cancel, relative, mark) {
+                Ok(tail) => tail,
+                Err(error) if interrupted(&error) => return Err(error),
+                Err(_) => {
+                    look.checked = false;
+                    continue;
+                }
+            };
+            stamp.update(relative);
+            stamp.update(tail.stat.size.to_le_bytes());
+            stamp.update(tail.stat.modified_ms.to_le_bytes());
+            look.modified_ms = look.modified_ms.max(tail.stat.modified_ms);
+            look.checked &= tail.known && !tail.moved;
+            look.torn |= tail.moved || !tail.data.is_empty() && !tail.data.ends_with(b"\n");
+            let begin = mark.filter(|_| tail.known).map_or(0, |mark| mark.size);
+            let cut = tail.start > begin;
+            let mut overflow = cut && tail.known;
+            let mut activity = Activity::default();
+            let mut appended = Vec::new();
+            let mut at = None;
+            for line in tail.data.split_inclusive(|byte| *byte == b'\n').skip(usize::from(cut)).filter(|line| !line.trim_ascii().is_empty()) {
+                cancel.check()?;
+                let Ok(entry) = self.format.entry(line) else {
+                    look.checked &= !line.ends_with(b"\n");
+                    continue;
+                };
+                overflow |= cut && at.is_none() && entry.at_ms.is_some_and(|at| at > stopped_ms);
+                at = entry.at_ms.or(at);
+                if tail.known || at.is_some_and(|at| at > stopped_ms) {
+                    activity.observe(entry);
+                    if activity.steps > 0 {
+                        appended.push(line);
+                    }
+                }
+            }
+            if overflow {
+                activity.prompts += 1;
+                activity.steps += 1;
+                look.records.clear();
+            } else if activity.prompts > 0 && activity.steps > look.steps {
+                look.records = self.appended(port, cancel, relative, &tail.stat, &appended, generation)?;
+            }
+            look.prompts += activity.prompts;
+            look.steps += activity.steps;
+            look.turn = look.turn.max(activity.turn);
         }
-        let size = self.verify(port, cancel, &mark.relative, false)?.size;
-        if size < mark.size || size - mark.size > APPENDED_LIMIT {
-            return Err(Error::InvalidData);
-        }
-        let start = mark.size.saturating_sub(RECENT);
-        let data = self.slice(port, cancel, &mark.relative, start..size, size)?;
-        let (known, appended) = data.split_at((mark.size - start) as usize);
-        if fingerprint(known) != mark.tail || !data.ends_with(b"\n") {
-            return Err(Error::InvalidData);
-        }
-        let mut finding = Finding::Unchanged;
-        for line in appended.split_inclusive(|byte| *byte == b'\n').filter(|line| !line.trim_ascii().is_empty()) {
-            match self.format.entry(line).map_err(parse_error)?.kind {
-                EntryKind::Prompt => return Ok(Finding::Continued),
-                EntryKind::Service => {}
-                EntryKind::Answer | EntryKind::Other => finding = Finding::Uncertain,
+        look.stamp = stamp.finalize().iter().take(8).fold(0, |hash, byte| hash << 8 | u64::from(*byte));
+        Ok(look)
+    }
+
+    fn appended(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, stat: &FileStat, lines: &[&[u8]], generation: &NativeId) -> Result<Vec<(i64, Record)>> {
+        let mut parser = self.format.preview(self.file(relative), self.profile, stat.size);
+        let parsed = lines.iter().try_for_each(|line| parser.line(line)).and_then(|()| parser.segment());
+        let Ok(mut archive) = parsed else { return Ok(Vec::new()) };
+        self.filter_attachments(port, cancel, &mut archive, &mut 0)?;
+        let rename = |key: &mut NativeId| *key = format!("{}/{}", key.as_str(), generation.as_str()).into();
+        for (_, record) in &mut archive.records {
+            match record {
+                Record::User { key, .. } | Record::Assistant { key, .. } | Record::Tool { key, .. } | Record::Result { key, .. } => rename(key),
+                Record::Image { key, operation, .. } => {
+                    rename(key);
+                    if let Some(operation) = operation {
+                        rename(operation);
+                    }
+                }
+                Record::Notice(_) => {}
             }
         }
-        Ok(finding)
+        Ok(archive.records)
     }
 }

@@ -437,6 +437,15 @@ impl Engine {
         self.route(connection, out);
     }
 
+    pub(super) fn stop_requested_turn(&mut self, id: SessionId) {
+        let Some(s) = self.sessions.get_mut(&id) else { return };
+        let Some((connection, _)) = s.stop_message.clone().filter(|(connection, message)| s.connection() == Some(*connection) && s.answering(message)) else { return };
+        s.stop_message = None;
+        let Some(turn) = s.state.status().turn.as_ref().filter(|t| !t.interrupting).map(|t| t.id.clone()) else { return };
+        syntra_gfx::diagnostics::event("stop.after_delivery", connection.0);
+        self.command(CommandEnvelope { session: id, connection, command: AgentCommand::Interrupt { turn } });
+    }
+
     pub(super) fn call(&mut self, conn: ConnectionId, f: impl FnOnce(&mut dyn Adapter, &mut Outbox)) {
         let Some(p) = self.processes.get_mut(&conn) else { return };
         let mut out = Outbox::default();
@@ -451,6 +460,7 @@ impl Engine {
     pub(super) fn route(&mut self, conn: ConnectionId, out: Outbox) {
         let mut journal = Vec::new();
         let mut attached = Vec::new();
+        let mut stopping = Vec::new();
         if out.retrying {
             syntra_gfx::diagnostics::event("provider.retry", conn.0);
         }
@@ -550,6 +560,9 @@ impl Engine {
             if matches!(routed.event, AgentEvent::TurnEnded { .. } | AgentEvent::MessageAccepted { .. }) {
                 attached.push(id);
             }
+            if matches!(routed.event, AgentEvent::TurnStarted { .. } | AgentEvent::UserTurnConfirmed { .. }) && self.sessions.get(&id).is_some_and(|s| s.stop_message.is_some()) {
+                stopping.push(id);
+            }
             let interrupted = if routed.scope == Scope::Foreground {
                 if let AgentEvent::UsageLimit(limit) = routed.event {
                     self.limit_signal(id, conn, limit);
@@ -647,6 +660,9 @@ impl Engine {
             self.decision(session, id, step);
         }
         self.pump(conn);
+        for id in stopping {
+            self.stop_requested_turn(id);
+        }
         for id in attached {
             self.dispatch(id);
             self.drive_queue(id);

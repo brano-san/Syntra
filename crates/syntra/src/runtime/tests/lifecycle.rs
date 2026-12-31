@@ -588,3 +588,28 @@ fn persisted_context_is_scoped_to_the_verified_thread_and_cleared_on_compaction(
     assert!(e.sessions[&A].state.status().context.is_none());
     assert!(e.sessions[&A].meta.history.context.is_none());
 }
+
+#[test]
+fn a_failed_reload_ends_every_read_that_waited_for_it() {
+    use syntra_core::transcript::BlockId;
+    use syntra_ui::model::Leaf;
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    e.sessions.get_mut(&A).unwrap().state.note(1, "pending");
+    e.publish(true);
+    e.commit();
+    e.ack(Ack { ticket: log.ticket(|w| matches!(w, Write::Commit(_))), result: Err(Error::Busy) });
+    e.reconnect(A);
+    let reload = log.ticket(|w| matches!(w, Write::Reload(A)));
+    e.effect(Effect::LoadBlocks { session: A, stream: Scope::Foreground, blocks: 0..1 });
+    e.effect(Effect::LoadLeaf { session: A, stream: Scope::Foreground, block: BlockId(3), leaf: Leaf::Text, from: 7, limit: 9 });
+    e.effect(Effect::LoadTurnGit { session: A, block: BlockId(3), request: 42 });
+    let ended = |log: &Log| log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::BlocksFailed { .. } | Update::LeafFailed { .. } | Update::TurnGit { .. })).count();
+    assert_eq!(ended(&log), 0);
+    e.ack(Ack { ticket: reload, result: Err(Error::Busy) });
+    assert_eq!(ended(&log), 3);
+    let ui = log.ui.lock().unwrap();
+    assert!(ui.iter().any(|u| matches!(u, Update::BlocksFailed { session: A, requested, .. } if *requested == (0..1))));
+    assert!(ui.iter().any(|u| matches!(u, Update::LeafFailed { session: A, block: BlockId(3), from: 7, .. })));
+    assert!(ui.iter().any(|u| matches!(u, Update::TurnGit { request: 42, git: None })));
+}

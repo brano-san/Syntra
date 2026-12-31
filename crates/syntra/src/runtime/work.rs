@@ -155,6 +155,7 @@ pub(super) fn read_failure(effect: &Effect) -> Option<Update> {
     match effect {
         Effect::LoadBlocks { session, stream, blocks } => Some(Update::BlocksFailed { session: *session, stream: stream.clone(), requested: blocks.clone() }),
         Effect::LoadLeaf { session, stream, block, leaf, from, .. } => Some(Update::LeafFailed { session: *session, stream: stream.clone(), block: *block, leaf: *leaf, from: *from }),
+        Effect::LoadTurnGit { request, .. } => Some(Update::TurnGit { request: *request, git: None }),
         _ => None,
     }
 }

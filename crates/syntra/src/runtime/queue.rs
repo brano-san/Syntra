@@ -62,6 +62,9 @@ fn missing_reply(session: &Session) -> Option<(&NativeId, &Ended)> {
 
 fn after_submission(session: &Session, connection: ConnectionId) -> Option<Gate> {
     let confirming = |message: &NativeId, turn: &NativeId, completed| Gate::Confirming { connection, message: message.clone(), turn: turn.clone(), completed };
+    if let Some(waiting) = session.pending.as_ref().filter(|p| matches!(p.git, GitPreparation::Reading { .. } | GitPreparation::WaitingForTurn)) {
+        return Some(Gate::Starting(connection, waiting.submission.message.clone()));
+    }
     let unconfirmed = session.unconfirmed.as_ref();
     let Some(turn) = &session.state.status().turn else {
         if let Some(unsent) = session.pending.as_ref().map(|p| &p.submission).or(session.resuming.as_ref()) {
@@ -193,6 +196,8 @@ impl Engine {
                 s.permitted = None;
             }
             s.state.unconfirmed(&message);
+            self.continuation_unconfirmed(id, &message);
+            let Some(s) = self.sessions.get(&id) else { continue };
             if let Some(p) = s.connection().and_then(|conn| self.processes.get_mut(&conn)) {
                 p.adapter.forget_reply(id, &message);
             }
@@ -786,6 +791,7 @@ impl Engine {
             id: String,
         }
         let Ok(reply) = serde_json::from_slice::<Reply>(bytes) else { return };
+        self.continuation_answered(id, conn, message, &reply.result.turn.id);
         if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn) && s.unconfirmed.as_ref().is_some_and(|u| u.message == *message)) {
             s.unconfirmed = None;
         }
