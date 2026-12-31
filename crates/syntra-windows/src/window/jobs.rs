@@ -164,6 +164,7 @@ pub(super) struct Jobs {
     blocked: Cell<Option<u64>>,
     held_input: Cell<usize>,
     held_after_failure: Cell<bool>,
+    woken_at: Cell<Option<usize>>,
     dictation: RefCell<Option<windows::Media::SpeechRecognition::SpeechRecognizer>>,
 }
 
@@ -171,7 +172,19 @@ impl Jobs {
     pub fn new() -> Result<Self> {
         let (sender, results) = sync_channel(2);
         let replies = Replies { sender, signal: Wake::new()? };
-        Ok(Self { replies, results, dialogs: RefCell::default(), picking: Cell::default(), reads: RefCell::default(), reader: RefCell::default(), blocked: Cell::default(), held_input: Cell::default(), held_after_failure: Cell::default(), dictation: RefCell::default() })
+        Ok(Self {
+            replies,
+            results,
+            dialogs: RefCell::default(),
+            picking: Cell::default(),
+            reads: RefCell::default(),
+            reader: RefCell::default(),
+            blocked: Cell::default(),
+            held_input: Cell::default(),
+            held_after_failure: Cell::default(),
+            woken_at: Cell::default(),
+            dictation: RefCell::default(),
+        })
     }
 
     pub fn close(&self) {
@@ -281,20 +294,26 @@ impl Jobs {
         if first.deferred && reads.len() == 1 && !queue.front().is_some_and(send_key) {
             return queue.pop_front();
         }
-        queue.remove(queue.iter().position(bypasses_paste)?)
+        let at = queue.iter().position(bypasses_paste)?;
+        self.woken_at.set(Some(at));
+        queue.remove(at)
     }
 
     pub fn mark_held(&self, queue: &mut VecDeque<Event>) -> bool {
-        let held = queue.iter().any(|event| !bypasses_paste(event));
+        let at = self.woken_at.get().or_else(|| queue.iter().position(|event| *event == Event::Wake)).unwrap_or(queue.len()).min(queue.len());
+        let held = queue.iter().take(at).any(|event| !bypasses_paste(event));
         if held {
-            queue.push_back(Event::InputCaughtUp);
+            queue.insert(at, Event::InputCaughtUp);
+            self.woken_at.set(self.woken_at.get().map(|_| at + 1));
         }
         held
     }
 
     pub fn next_event(&self, queue: &mut VecDeque<Event>) -> Option<Event> {
         self.held_after_failure.set(false);
+        self.woken_at.set(None);
         let mut event = if self.reads.borrow().is_empty() { queue.pop_front()? } else { self.poll_read(queue)? };
+        self.woken_at.set((event == Event::Wake).then(|| self.woken_at.get().unwrap_or(0)));
         if let Event::Clipboard { content, .. } = &mut event {
             let empty = content.png.is_none() && content.files.is_empty() && content.text.as_deref().is_none_or(str::is_empty);
             if content.failed || empty && queue.iter().any(may_submit) {
@@ -361,6 +380,7 @@ impl Shared {
     pub(crate) fn clipboard(&self, token: u64) {
         if !self.jobs.queue_read(token) {
             self.queue.borrow_mut().push_front(failed_read(token));
+            self.jobs.woken_at.set(self.jobs.woken_at.get().map(|at| at + 1));
         }
     }
 

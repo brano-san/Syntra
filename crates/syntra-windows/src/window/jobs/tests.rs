@@ -262,3 +262,29 @@ impl Application for Paste {
 fn delayed_owner_allows_wake_and_frames_before_pasting_in_order() {
     run(Paste::default(), WindowOptions { title: "Test paste".into(), width: 320., height: 200., min_width: 10., min_height: 10., placement: None, visible: false }).unwrap();
 }
+
+#[test]
+fn a_mark_takes_the_place_of_the_wake_that_brought_the_click() {
+    let jobs = Jobs::new().unwrap();
+    let (reader, _requests) = sync_channel(1);
+    jobs.reader.replace(Some(reader));
+    assert!(jobs.queue_read(17));
+    let mut queue = VecDeque::from([Event::Text("a".into()), Event::Wake, Event::Text("b".into()), enter(Mods::NONE)]);
+    assert_eq!(jobs.next_event(&mut queue), Some(Event::Wake));
+    assert!(jobs.mark_held(&mut queue));
+    assert!(jobs.mark_held(&mut queue));
+    assert_eq!(queue, [Event::Text("a".into()), Event::InputCaughtUp, Event::InputCaughtUp, Event::Text("b".into()), enter(Mods::NONE)]);
+}
+
+#[test]
+fn a_click_seen_before_its_wake_waits_for_the_input_ahead_of_that_wake() {
+    let jobs = Jobs::new().unwrap();
+    let mut queue = VecDeque::from([Event::Timer, Event::Text("a".into()), Event::Wake, Event::Text("b".into())]);
+    assert_eq!(jobs.next_event(&mut queue), Some(Event::Timer));
+    assert!(jobs.mark_held(&mut queue));
+    assert_eq!(queue, [Event::Text("a".into()), Event::InputCaughtUp, Event::Wake, Event::Text("b".into())]);
+    let mut queue = VecDeque::from([Event::Wake, Event::Text("b".into())]);
+    assert_eq!(jobs.next_event(&mut queue), Some(Event::Wake));
+    assert!(!jobs.mark_held(&mut queue));
+    assert_eq!(queue, [Event::Text("b".into())]);
+}
