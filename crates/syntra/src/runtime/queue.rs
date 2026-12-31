@@ -60,6 +60,9 @@ fn missing_reply(session: &Session) -> Option<(&NativeId, &Ended)> {
 
 fn after_submission(session: &Session, connection: ConnectionId) -> Option<Gate> {
     let confirming = |message: &NativeId, turn: &NativeId, completed| Gate::Confirming { connection, message: message.clone(), turn: turn.clone(), completed };
+    if let Some(waiting) = session.pending.as_ref().filter(|p| matches!(p.git, GitPreparation::Reading { .. } | GitPreparation::WaitingForTurn)) {
+        return Some(Gate::Starting(connection, waiting.submission.message.clone()));
+    }
     let unconfirmed = session.unconfirmed.as_ref();
     let Some(turn) = &session.state.status().turn else {
         if let Some(unsent) = session.pending.as_ref().map(|p| &p.submission).or(session.resuming.as_ref()) {

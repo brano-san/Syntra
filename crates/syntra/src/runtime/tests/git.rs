@@ -344,3 +344,27 @@ fn file_review_requires_the_exact_preview_and_consumes_it_once() {
     e.effect(decide(5, evidence));
     assert_eq!(e.pool.depths(), [0; 4]);
 }
+
+#[test]
+fn a_message_queued_in_a_background_turn_waits_for_the_one_being_prepared() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    let (requests, replies) = hold_git(&log);
+    submit_with_turn_git(&mut e, &log);
+    assert_eq!(requests.recv_timeout(GRACE).unwrap(), GitQuery::TurnStart);
+    let submits = |log: &Log| log.store.lock().unwrap().iter().filter(|(_, w)| matches!(w, Write::Submit { .. })).count();
+    let before = submits(&log);
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "worker".into(), origin: TurnOrigin::Worker { id: "worker".into() } });
+    queue::committed(&mut e, &log, A, "later");
+    event(&mut e, A, AgentEvent::TurnEnded { turn: "worker".into(), outcome: TurnOutcome::Completed });
+    assert_eq!(submits(&log), before);
+    assert_ne!(sent(&e, A), Delivery::Rejected);
+    replies.send(GitStats { baseline: Some("b".repeat(40)), ..Default::default() }).unwrap();
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert_eq!(log.lines(), vec![(connection, b"send".to_vec())]);
+    assert_eq!(submits(&log), before);
+    let message = submit(A).message;
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "first".into(), origin: TurnOrigin::User { message } });
+    event(&mut e, A, AgentEvent::TurnEnded { turn: "first".into(), outcome: TurnOutcome::Completed });
+    assert_eq!(submits(&log), before + 1);
+}
