@@ -50,7 +50,6 @@ impl SearchPaths {
 pub(crate) struct Installation {
     pub launch: Launch,
     pub dirs: Vec<PathBuf>,
-    pub default_search: bool,
     pub inventory: syntra_core::maintenance::Inventory,
 }
 
@@ -62,7 +61,7 @@ impl Installation {
         let path = own.unwrap_or_else(|| default_path(&PATHS.get(refresh, search_path).0.value, &places));
         let search = Search::new(name, &places.home, &path, default_search, &places)?;
         let launch = Launch { program: Program::Named(name.into()), args: Vec::new(), cwd: facts().home, env: vec![("PATH".into(), Some(search.path.clone()))] };
-        Ok(Self { launch, dirs: search.dirs.clone(), default_search, inventory: discovery::inventory(search) })
+        Ok(Self { launch, dirs: search.dirs.clone(), inventory: discovery::inventory(search) })
     }
 }
 

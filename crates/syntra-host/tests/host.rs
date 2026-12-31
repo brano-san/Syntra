@@ -507,7 +507,8 @@ fn missing_cli_reports_only_tools_on_the_filtered_path_without_running_them() {
     plan.program = Program::Named("claude".into());
     plan.env.push(("Path".into(), Some(temp.0.to_str().unwrap().into())));
     let (host, rx) = start(true);
-    for (name, npm, winget) in [("npm.cmd", false, false), ("node.exe", true, false), ("winget.exe", true, false)] {
+    let winget = std::env::var_os("LOCALAPPDATA").is_some_and(|local| PathBuf::from(local).join("Microsoft/WindowsApps/winget.exe").is_file());
+    for (name, npm) in [("npm.cmd", false), ("node.exe", true), ("winget.exe", true)] {
         fs::write(temp.0.join(name), []).unwrap();
         host.spawn(plan.clone());
         let HostEvent::SpawnFailed { error, .. } = rx.recv_timeout(WAIT).unwrap() else { panic!() };
