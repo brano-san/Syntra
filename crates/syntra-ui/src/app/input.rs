@@ -312,7 +312,7 @@ impl App {
                 }
                 None
             }
-            Event::Commit(text) | Event::Text(text) => {
+            Event::Commit(text) => {
                 self.composing = None;
                 Some(Event::Text(text))
             }
@@ -1608,6 +1608,9 @@ impl App {
             }
         }
         self.settle_composition(cx);
+        if matches!(e, Event::Text(_)) {
+            self.cancel_composition(cx);
+        }
         let Some(e) = self.composition_event(e) else {
             cx.request_frame();
             return;

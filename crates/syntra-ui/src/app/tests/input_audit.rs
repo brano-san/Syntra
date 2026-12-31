@@ -1831,12 +1831,12 @@ fn a_composition_without_an_end_event_never_blocks_sending_for_good() {
                 }
                 if escape && (visible || !queue) {
                     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
-                    assert_eq!(cx.compositions_cancelled, 1, "{case:?}");
                     assert!(interrupts(&mut a).is_empty(), "{case:?}");
                 } else {
                     a.event(Event::Text("!".into()), &mut cx);
                 }
                 assert!(a.composing.is_none(), "{case:?}");
+                assert_eq!(cx.compositions_cancelled, 1, "{case:?}");
                 let expected = if escape && (visible || !queue) { "queued" } else { "queued!" };
                 key(&mut a, &mut cx, Key::Enter, Mods::NONE);
                 if queue {
