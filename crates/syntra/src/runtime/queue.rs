@@ -157,7 +157,10 @@ impl Engine {
         let mut changed = Vec::new();
         for &id in &p.members {
             let Some(s) = self.sessions.get_mut(&id).filter(|s| s.state.status().turn.is_none()) else { continue };
-            let Some(unconfirmed) = s.unconfirmed.as_mut().filter(|u| u.ended.as_ref().is_none_or(|ended| ended.inferred)) else { continue };
+            let Some(unconfirmed) = s.unconfirmed.as_mut() else { continue };
+            if unconfirmed.ended.as_ref().is_some_and(|ended| !ended.inferred && !p.adapter.answered_elsewhere(id, &unconfirmed.message, &ended.turn)) {
+                continue;
+            }
             let found = p.adapter.unanswered_end(id, &unconfirmed.message);
             if found.as_ref().map(|(turn, _)| turn) == unconfirmed.ended.as_ref().map(|ended| &ended.turn) {
                 continue;

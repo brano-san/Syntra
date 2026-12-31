@@ -1992,3 +1992,44 @@ fn a_claude_follow_up_waits_for_the_direct_message_across_a_background_turn() {
         assert_eq!(messages[1], json!("beta"));
     }
 }
+
+#[test]
+fn a_late_reply_for_a_whole_earlier_turn_cancels_the_wait() {
+    for reconnected in [false, true] {
+        let (mut e, log, connection, request) = codex_head();
+        open(&mut e, B, ProviderKind::Codex);
+        e.effect(Effect::Reconnect { session: B });
+        if reconnected {
+            e.disconnect(A, DisconnectReason::Requested, String::new());
+            e.effect(Effect::Reconnect { session: A });
+            finish_other_writes(&mut e, connection);
+            let resume = codex_requests(&log, "thread/resume");
+            codex_line(&mut e, connection, serde_json::json!({"id":resume[0]["id"],"result":{"thread":{"id":"thread-1"}}}));
+        } else {
+            codex_turn(&mut e, connection, "one", "completed");
+            advance(&mut e, 10_100);
+        }
+        e.effect(Effect::Submit(Submission { message: "second".into(), ..submit(A) }));
+        ack(&mut e, last_submit(&log));
+        finish_other_writes(&mut e, connection);
+        e.written(connection, Some("second".into()));
+        assert_eq!(codex_starts(&log), ["head", "second"], "{reconnected}");
+        follow_up(&mut e, &log);
+        codex_turn(&mut e, connection, "old", "inProgress");
+        codex_turn(&mut e, connection, "old", "completed");
+        assert!(view(&log, A).waiting, "{reconnected}");
+        codex_line(&mut e, connection, serde_json::json!({"id":request,"result":{"turn":{"id":"old","status":"completed"}}}));
+        assert!(!view(&log, A).waiting, "{reconnected}");
+        let before = last_submit(&log);
+        advance(&mut e, 60_000);
+        assert_eq!(view(&log, A).pause, None, "{reconnected}");
+        queue_request(&mut e, QueueAction::Continue);
+        assert_eq!(last_submit(&log), before, "{reconnected}");
+        let start = codex_requests(&log, "turn/start")[1]["id"].clone();
+        codex_line(&mut e, connection, serde_json::json!({"id":start,"result":{"turn":{"id":"two","status":"inProgress"}}}));
+        codex_turn(&mut e, connection, "two", "completed");
+        ack(&mut e, last_submit(&log));
+        finish_other_writes(&mut e, connection);
+        assert_eq!(codex_starts(&log), ["head", "second", "beta"], "{reconnected}");
+    }
+}

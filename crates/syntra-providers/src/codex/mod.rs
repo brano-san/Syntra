@@ -273,6 +273,11 @@ impl Adapter for CodexAdapter {
         }
     }
 
+    fn answered_elsewhere(&self, session: SessionId, message: &NativeId, turn: &NativeId) -> bool {
+        let Some(thread) = self.sessions.get(&session).and_then(|s| s.thread.as_ref()) else { return false };
+        self.streams.get(&thread.0).and_then(|stream| stream.starting.as_ref()).is_some_and(|start| start.message == *message && start.answered.contains(turn))
+    }
+
     fn unanswered_end(&self, session: SessionId, message: &NativeId) -> Option<(NativeId, TurnOutcome)> {
         let thread = self.sessions.get(&session)?.thread.as_ref()?;
         let stream = self.streams.get(&thread.0)?;

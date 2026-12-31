@@ -32,9 +32,18 @@ pub(super) struct Earlier {
 pub(super) struct Starting {
     pub message: NativeId,
     pub completions: HashMap<Arc<str>, (TurnOutcome, Option<UsageLimit>)>,
+    pub answered: VecDeque<NativeId>,
 }
 
 impl Starting {
+    fn answered_elsewhere(&mut self, turn: &str) {
+        self.completions.remove(turn);
+        if self.answered.len() >= MAX_EARLIER {
+            self.answered.pop_front();
+        }
+        self.answered.push_back(turn.into());
+    }
+
     fn enrich(&mut self, id: &str, outcome: &TurnOutcome) -> bool {
         let Some((previous, _)) = self.completions.get_mut(id) else { return false };
         if let (TurnOutcome::Failed { message: old }, TurnOutcome::Failed { message }) = (previous, outcome) {
@@ -235,7 +244,7 @@ impl CodexAdapter {
             return;
         };
         if let Some(start) = stream.starting.as_mut() {
-            start.completions.remove(turn);
+            start.answered_elsewhere(turn);
         }
         if stream.active.as_ref().map(NativeId::as_str) != Some(turn) && !stream.closed.iter().any(|id| id.as_str() == turn) {
             stream.remember_earlier(turn.into(), !running(result));
@@ -248,7 +257,7 @@ impl CodexAdapter {
         let Some(thread) = self.sessions.get(&session).and_then(|s| s.thread.clone()) else { return };
         let Some(stream) = self.streams.get_mut(&thread.0) else { return };
         if let Some(start) = stream.starting.as_mut() {
-            start.completions.remove(turn);
+            start.answered_elsewhere(turn);
         }
         if stream.active.as_ref().map(NativeId::as_str) == Some(turn) {
             out.emit(session, Scope::Foreground, AgentEvent::UserTurnConfirmed { turn: turn.into(), message });
@@ -514,7 +523,7 @@ impl CodexAdapter {
             stream.failed = None;
             stream.reported = None;
             stream.superseded = true;
-            stream.starting = Some(Starting { message: message.clone(), completions: HashMap::new() });
+            stream.starting = Some(Starting { message: message.clone(), completions: HashMap::new(), answered: VecDeque::new() });
         }
         if stream.messages.len() >= 256 {
             stream.messages.pop_front();

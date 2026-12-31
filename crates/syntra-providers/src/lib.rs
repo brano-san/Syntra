@@ -183,6 +183,9 @@ pub trait Adapter: Send {
     fn refresh_account(&mut self, now_ms: i64, out: &mut Outbox);
     fn line(&mut self, now_ms: i64, line: &[u8], out: &mut Outbox);
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox);
+    fn answered_elsewhere(&self, _session: SessionId, _message: &NativeId, _turn: &NativeId) -> bool {
+        false
+    }
     fn unanswered_end(&self, _session: SessionId, _message: &NativeId) -> Option<(NativeId, TurnOutcome)> {
         None
     }
