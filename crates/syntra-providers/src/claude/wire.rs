@@ -1000,7 +1000,7 @@ impl ClaudeAdapter {
             }
             if !self.parent.pending.is_empty() || self.workers.running_agents() {
                 self.close_segment(&scope, out);
-                self.result_deadline = Some(Instant::now() + Duration::from_secs(3));
+                self.result_deadline = Some(Instant::now() + AGENT_WAIT);
                 self.parent.paused = true;
                 self.parent.resumed = false;
                 return;

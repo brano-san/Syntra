@@ -19,6 +19,7 @@ mod tests;
 
 const LIMIT: usize = 4096;
 const DELIVERY_WAIT: Duration = Duration::from_secs(120);
+const AGENT_WAIT: Duration = Duration::from_secs(3);
 const SLASH_EXPIRED: &str = phrase!("Command unavailable in this Claude session", "Команда недоступна в этой сессии Claude");
 const UNEXPECTED_FULL: &str = phrase!("Claude Code enabled full access without approval", "Claude Code включил полный доступ без подтверждения");
 const FIELD_BYTES: usize = 256 << 10;

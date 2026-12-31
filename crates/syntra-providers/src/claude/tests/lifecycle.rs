@@ -55,6 +55,33 @@ fn terminal_result_with_orphaned_notifications_does_not_leave_a_live_turn() {
 }
 
 #[test]
+fn an_agent_that_finishes_during_the_wait_restarts_it_and_keeps_its_answer_in_the_parent_turn() {
+    let (mut a, mut s) = live();
+    for index in 1..=2 {
+        feed(&mut a, &mut s, 12, agent(index));
+    }
+    feed(&mut a, &mut s, 13, assistant("started", json!([{"type":"text","text":"Started"}])));
+    feed(&mut a, &mut s, 14, completed(0));
+    let first = a.response_deadline().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    feed(&mut a, &mut s, 2990, done(1));
+    let mut out = Outbox::default();
+    a.expire_response(first, &mut out);
+    assert!(out.events.is_empty());
+    for index in 1..=2 {
+        feed(&mut a, &mut s, 3010, done(index));
+        feed(&mut a, &mut s, 3020, json!({"type":"system","subtype":"init"}));
+        feed(&mut a, &mut s, 3030, assistant(&format!("after{index}"), json!([{"type":"text","text":format!("Agent {index} finished")}])));
+        let mut result = completed(index);
+        result["origin"] = json!({"kind":"task-notification","runId":format!("r{index}")});
+        feed(&mut a, &mut s, 3040, result);
+        assert_eq!(s.status().finished_turns, u32::from(index == 2));
+    }
+    assert!(s.transcript().live().any(|b| matches!(&b.body, Body::Assistant { text, .. } if text == "Agent 1 finished")));
+    assert!(a.is_idle() && a.response_deadline().is_none());
+}
+
+#[test]
 fn read_only_context_coalesces_retries_once_and_drops_stale_responses() {
     let mut a = initialized();
     let mut out = Outbox::default();

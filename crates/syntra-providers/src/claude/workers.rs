@@ -388,6 +388,9 @@ impl ClaudeAdapter {
             if w.kind == WorkerKind::Agent && self.turn(&Scope::Foreground).is_some() {
                 if self.workers.children.get(&id) == Some(&w.run) {
                     self.parent.notify(self.workers.run_id(&id));
+                    if self.parent.paused {
+                        self.result_deadline = Some(Instant::now() + AGENT_WAIT);
+                    }
                 }
             } else {
                 self.workers.announce(&id);
