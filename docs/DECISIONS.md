@@ -164,3 +164,7 @@
 Подход из Aster (MIT, Copyright (c) 2026 Andrey, см. LICENSE) адаптирован для нескольких прямоугольников в нижнем слое Windows Composition. Верхний слой DirectComposition по-прежнему содержит текст и элементы управления. Для Windows добавлены прямые зависимости windows-collections, windows-future и windows-numerics 0.101 (MIT OR Apache-2.0). Все три уже входили в Cargo.lock через windows. Они нужны для свойств эффекта, корректного завершения очереди композитора и координат слоёв.
 
 У существующих профилей сохранён запрос системного размытия всего окна. Первое изменение ползунка переключает профиль на три независимых значения от 0 до 100. На композиторах без раздельного размытия доступен общий эффект, если его поддерживает система. Ограничения прозрачности и повышенной контрастности имеют приоритет. Значения профиля при этом сохраняются.
+
+## Windows UI Automation text ranges
+
+The Windows text provider uses the same unicode-segmentation package (MIT OR Apache-2.0) as the editor so character movement respects grapheme clusters. This moves the existing syntra-windows test dependency into the Windows build. No new package is needed.

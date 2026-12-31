@@ -22,6 +22,8 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 static INPUT: AtomicU64 = AtomicU64::new(0);
 static STATE: AtomicU8 = AtomicU8::new(0);
 static OPEN: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static WAKER: OnceLock<std::sync::Arc<dyn crate::shell::Waker>> = OnceLock::new();
 pub fn wake_with(waker: std::sync::Arc<dyn crate::shell::Waker>) {
     if LOG.get().is_some() {
@@ -113,6 +115,10 @@ struct Entry {
 }
 
 enum Work {
+    #[cfg(windows)]
+    WindowFailed(i32),
+    #[cfg(windows)]
+    SessionEnding(SyncSender<()>),
     Entry(Entry),
     Log(&'static str, u64, u64, u64, usize),
     Control(Command),
@@ -234,6 +240,36 @@ pub fn warn(code: &'static str) {
     if let Some(log) = LOG.get() {
         log.emit(Kind::Warning { code })
     }
+}
+#[cfg(windows)]
+pub fn session_ending(until: Instant) {
+    use std::sync::mpsc::TrySendError;
+    let Some(writer) = LOG.get().and_then(|log| log.writer.get()).and_then(Option::as_ref) else { return };
+    let (tx, rx) = sync_channel(1);
+    let mut work = Work::SessionEnding(tx);
+    loop {
+        match writer.tx.try_send(work) {
+            Ok(()) => {
+                let _ = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+                return;
+            }
+            Err(TrySendError::Full(pending)) if Instant::now() < until => {
+                work = pending;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return,
+        }
+    }
+}
+#[cfg(windows)]
+pub fn window_failed(hresult: i32) {
+    if let Some(writer) = LOG.get().and_then(|log| log.writer.get()).and_then(Option::as_ref) {
+        let _ = writer.tx.send(Work::WindowFailed(hresult));
+    }
+}
+#[cfg(windows)]
+pub fn take_interrupted() -> bool {
+    INTERRUPTED.swap(false, Ordering::AcqRel)
 }
 fn record(event: Kind) {
     if let Some(log) = LOG.get() {

@@ -8,6 +8,7 @@ mod import;
 mod queue;
 mod side;
 mod phone;
+mod power;
 mod connections;
 mod files;
 mod routing;
@@ -20,6 +21,7 @@ mod icons;
 mod tests;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
+use syntra_gfx::shell::SHUTDOWN_GRACE as GRACE;
 use syntra_core::command::{AgentCommand, CommandEnvelope, Open, RejectReason, SessionSpec};
 use syntra_core::event::*;
 use syntra_core::ids::{self, ConnectionId, SessionId, ProjectId, NativeId};
@@ -87,7 +89,6 @@ fn create_chat_folder(base: &std::path::Path, workspace: ids::WorkspaceId) -> Op
 const FRAME: Duration = Duration::from_millis(8);
 const BACKGROUND_TEXT_FRAME: Duration = Duration::from_millis(64);
 const FLUSH: Duration = Duration::from_millis(250);
-const GRACE: Duration = Duration::from_secs(2);
 const FLUSH_RESERVE: Duration = Duration::from_millis(100);
 const DRAIN_RESERVE: Duration = Duration::from_millis(50);
 
@@ -397,10 +398,12 @@ impl Engine {
 
     fn run(mut self, mut ui: Receiver<Action>, mut host: Receiver<HostEvent>, mut store: Receiver<Ack>, mut closing: Receiver<(Instant, VecDeque<Effect>)>) -> ShutdownReport {
         let mut jobs = self.pool.results.clone();
+        let mut power = power::Inhibitor::default();
         let mut stopping = false;
         loop {
             self.clock();
             self.tick();
+            power.update(self.keep_awake(), self.settings.language.russian(self.russian_system));
             if metrics::enabled() {
                 metrics::observe([ui.len(), host.len(), store.len(), jobs.len()], &self.storage, &self.pool);
             }

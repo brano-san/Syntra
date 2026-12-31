@@ -240,6 +240,20 @@ fn process_usage_keeps_caption_hits_and_details_at_all_scales() {
 }
 
 #[test]
+fn keep_awake_is_opt_in_and_survives_reload() {
+    let mut a = scene(0);
+    a.settings = serde_json::from_str("{}").unwrap();
+    assert!(!a.settings.keep_awake);
+    a.show(Panel::Settings, Rect::default());
+    for enabled in [true, false] {
+        a.setting(Setting::KeepAwake);
+        let saved = a.take_effects().into_iter().find_map(|e| if let Effect::SaveSettings(s) = e { Some(s) } else { None }).unwrap();
+        a.settings = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(a.settings.keep_awake, enabled);
+    }
+}
+
+#[test]
 fn process_usage_appearance_setting_survives_reload_independently_of_quota() {
     let mut a = scene(0);
     a.settings = serde_json::from_str("{}").unwrap();

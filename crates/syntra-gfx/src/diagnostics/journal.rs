@@ -38,6 +38,30 @@ fn files(folder: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 impl Journal {
+    #[cfg(windows)]
+    pub(super) fn interrupted(folder: &Path) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        let Some(path) = files(folder).ok().and_then(|mut paths| paths.pop()) else { return false };
+        let Ok(lease) = File::options().read(true).write(true).open(path.with_extension("lease")) else { return false };
+        if lease.try_lock().is_err() {
+            return false;
+        }
+        let Ok(mut file) = File::open(path) else { return false };
+        let Ok(size) = file.metadata().map(|m| m.len()) else { return false };
+        let mut tail = [0; 512];
+        let len = size.min(tail.len() as u64) as usize;
+        if file.seek(SeekFrom::Start(size - len as u64)).is_err() || file.read_exact(&mut tail[..len]).is_err() {
+            return false;
+        }
+        let last = tail[..len].split(|b| *b == b'\n').rfind(|row| !row.is_empty()).unwrap_or_default();
+        !last.windows(b" app.shutdown ".len()).any(|part| part == b" app.shutdown ")
+    }
+
+    #[cfg(windows)]
+    pub(super) fn window_failed(&mut self, hresult: i32) -> io::Result<()> {
+        self.append(&format!("{} WARN window window_failed hresult=0x{:08X}\n", now(), hresult as u32))
+    }
+
     pub(super) fn open(folder: &Path) -> io::Result<Self> {
         fs::create_dir_all(folder)?;
         let lock = guard(&folder.join(".rotation"))?;

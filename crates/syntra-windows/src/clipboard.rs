@@ -7,6 +7,8 @@ use windows::Win32::System::{
 };
 use syntra_gfx::input::ClipboardContent;
 use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 use crate::Rgba;
 const INFO_HEADER: u32 = 40;
 const BI_RGB: u32 = 0;
@@ -71,14 +73,57 @@ pub(crate) fn from_dib(b: &[u8]) -> Option<Rgba> {
     Some(Rgba { width: w as u32, height: h as u32, rgba })
 }
 
-struct Open;
+struct Access {
+    busy: bool,
+    writers: usize,
+}
+
+static ACCESS: Mutex<Access> = Mutex::new(Access { busy: false, writers: 0 });
+static AVAILABLE: Condvar = Condvar::new();
+
+struct Claim;
+
+impl Claim {
+    fn acquire(write: bool) -> Option<Self> {
+        let mut access = ACCESS.lock().ok()?;
+        if write && access.busy {
+            access.writers += 1;
+            (access, _) = AVAILABLE.wait_timeout_while(access, Duration::from_millis(16), |a| a.busy).ok()?;
+            access.writers -= 1;
+        }
+        if access.busy || !write && access.writers != 0 {
+            return None;
+        }
+        access.busy = true;
+        Some(Self)
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Ok(mut access) = ACCESS.lock() {
+            access.busy = false;
+            AVAILABLE.notify_one();
+        }
+    }
+}
+
+struct Open(Claim);
 impl Open {
-    fn new(hwnd: HWND) -> Option<Self> {
+    fn read(hwnd: HWND) -> Option<Self> {
+        retry_open(|| Self::new(hwnd, Claim::acquire(false)?))
+    }
+
+    fn write(hwnd: HWND) -> Option<Self> {
+        Self::new(hwnd, Claim::acquire(true)?)
+    }
+
+    fn new(hwnd: HWND, claim: Claim) -> Option<Self> {
         // SAFETY: The owner is a live window on this thread.
         unsafe {
             OpenClipboard(Some(hwnd)).ok()?;
         }
-        Some(Self)
+        Some(Self(claim))
     }
     fn dib_format(&self) -> u32 {
         let mut format = 0;
@@ -138,31 +183,54 @@ enum Part {
 #[derive(Default)]
 pub(crate) struct Snapshot {
     sequence: Option<u32>,
+    offered: bool,
     part: Part,
     text: Vec<u8>,
     files: Vec<u8>,
     image: Vec<u8>,
 }
 
+fn retry_open<T>(mut open: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + Duration::from_millis(160);
+    loop {
+        if let Some(guard) = open() {
+            return Some(guard);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
 impl Snapshot {
-    pub fn short_text(hwnd: HWND) -> Option<String> {
-        const LIMIT: usize = 64 * 1024;
-        let guard = Open::new(hwnd)?;
-        let mut bytes = Vec::new();
-        if !guard.copy(CF_UNICODETEXT.0 as u32, &mut bytes, LIMIT)? {
-            return None;
+    pub fn read(hwnd: HWND, deferred: impl FnOnce()) -> Option<ClipboardContent> {
+        let mut snapshot = Self::default();
+        {
+            let guard = Open::read(hwnd)?;
+            let png = png_format();
+            // SAFETY: Only format availability is queried while holding the clipboard.
+            let mixed = png == 0 || [png, CF_HDROP.0 as u32, CF_DIB.0 as u32, CF_DIBV5.0 as u32].into_iter().any(|format| unsafe { IsClipboardFormatAvailable(format).is_ok() });
+            // SAFETY: The guard still owns the clipboard while checking for text.
+            snapshot.offered = mixed || unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() };
+            if mixed {
+                // SAFETY: The guard holds the clipboard open until the initial sequence is captured.
+                snapshot.sequence = Some(unsafe { GetClipboardSequenceNumber() });
+            } else {
+                snapshot.step(&guard)?;
+                if snapshot.text.len() <= 64 * 1024 {
+                    drop(guard);
+                    return Some(snapshot.convert());
+                }
+            }
         }
-        let png = png_format();
-        let other_formats = [png, CF_HDROP.0 as u32, CF_DIB.0 as u32, CF_DIBV5.0 as u32];
-        // SAFETY: The guard holds the clipboard open after any delayed rendering of the text.
-        if png == 0 || other_formats.into_iter().any(|format| unsafe { IsClipboardFormatAvailable(format).is_ok() }) {
-            return None;
-        }
-        decode_text(&bytes, TEXT_LIMIT).filter(|s| !s.is_empty())
+        deferred();
+        while !snapshot.step(&Open::read(hwnd)?)? {}
+        Some(snapshot.convert())
     }
 
-    pub fn step(&mut self, hwnd: HWND) -> Option<bool> {
-        let guard = Open::new(hwnd)?;
+    fn step(&mut self, guard: &Open) -> Option<bool> {
         // SAFETY: The sequence is queried while holding the clipboard open.
         let sequence = unsafe { GetClipboardSequenceNumber() };
         if self.sequence.is_some_and(|s| s != sequence) {
@@ -199,7 +267,8 @@ impl Snapshot {
         let text = decode_text(&self.text, TEXT_LIMIT);
         let files = paths(&self.files).unwrap_or_default();
         let png = if matches!(self.part, Part::Png) { Some(self.image) } else { encode_dib(&self.image) };
-        ClipboardContent { text, files, png, failed: false }
+        let failed = self.offered && text.is_none() && files.is_empty() && png.is_none();
+        ClipboardContent { text, files, png, failed }
     }
 }
 
@@ -260,7 +329,7 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 
 pub fn set_text(hwnd: HWND, s: &str) -> bool {
     let bytes = s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>();
-    let Some(_guard) = Open::new(hwnd) else {
+    let Some(_guard) = Open::write(hwnd) else {
         return false;
     };
     // SAFETY: The guard owns the clipboard and the encoded bytes remain live until copied.
@@ -321,7 +390,7 @@ pub fn set_png(hwnd: HWND, png: &[u8]) -> bool {
     let Some(bytes) = dib(png) else {
         return false;
     };
-    let Some(_guard) = Open::new(hwnd) else {
+    let Some(_guard) = Open::write(hwnd) else {
         return false;
     };
     let format = png_format();

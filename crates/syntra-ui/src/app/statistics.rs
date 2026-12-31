@@ -6,6 +6,8 @@ mod draw;
 mod chart;
 mod labels;
 mod tables;
+#[cfg(test)]
+mod tests;
 use labels::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -353,6 +355,7 @@ impl App {
                     return true;
                 }
                 let op = match key {
+                    Key::Char(_) if mods.ctrl && mods.alt => return true,
                     Key::Escape => {
                         if d.menu.is_some() {
                             Op::Dismiss

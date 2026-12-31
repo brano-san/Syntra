@@ -306,6 +306,9 @@ impl WindowCx for Context<'_> {
     fn request_clipboard(&mut self, token: u64) {
         self.0.clipboard(token);
     }
+    fn held_after_failed_paste(&self) -> bool {
+        self.0.held_after_failed_paste()
+    }
     fn set_clipboard_text(&mut self, s: &str) -> bool {
         clipboard::set_text(self.0.hwnd, s)
     }

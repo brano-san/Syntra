@@ -134,7 +134,17 @@ impl App {
         started
     }
 
+    fn held_recipients(&self) -> Vec<Recipient> {
+        if !self.held_after_failed_paste {
+            return Vec::new();
+        }
+        self.failed_pastes.iter().cloned().chain(self.typing_recipient()).collect()
+    }
+
     fn unfinished(&mut self, concerns: impl Fn(&Recipient) -> bool) -> Option<L> {
+        if self.held_recipients().iter().any(&concerns) {
+            return Some(L::ClipboardRead);
+        }
         let pasting: Vec<_> = self.requests.values().filter_map(|r| if let Request::Clipboard(to) = r { Some(to) } else { None }).filter(|to| concerns(to)).cloned().collect();
         if pasting.iter().any(|to| self.receives(to)) {
             return Some(L::PastePending);
@@ -159,12 +169,16 @@ impl App {
             Recipient::Answer(session, stream, (block, _)) if *session == id && stream == scope => Some(*block),
             _ => None,
         };
-        pasting.chain(self.composing.iter().flatten()).filter_map(answer).collect()
+        let held = self.held_recipients();
+        pasting.chain(self.composing.iter().flatten()).chain(&held).filter_map(answer).collect()
     }
 
     fn clipboard(&mut self, token: u64, c: ClipboardContent) {
         let Some(Request::Clipboard(to)) = self.requests.remove(&token) else { return };
         if c.failed {
+            if !self.failed_pastes.contains(&to) {
+                self.failed_pastes.push(to);
+            }
             self.error(self.lang().t(L::ClipboardRead));
             return;
         }
@@ -507,6 +521,9 @@ impl App {
         }
     }
     pub(super) fn edit_key(&mut self, f: Field, k: Key, m: Mods, cx: &mut dyn WindowCx) {
+        if m.ctrl && m.alt && matches!(k, Key::Char(_)) {
+            return;
+        }
         if m.ctrl && k == Key::Char('v') || m.shift && k == Key::Insert {
             let Some(to) = self.recipient(f) else { return };
             if let Some(t) = self.request(Request::Clipboard(to)) {
@@ -666,7 +683,7 @@ impl App {
                 return;
             }
             if k != Tab {
-                if m.ctrl && k == Char('c') && self.sides[&id].editor.selection().is_empty() {
+                if m.ctrl && !m.alt && k == Char('c') && self.sides[&id].editor.selection().is_empty() {
                     self.side_event(id, &Event::Key { key: k, mods: m, pressed: true, repeat }, cx)
                 } else {
                     self.edit_key(Field::Side(id), k, m, cx)
@@ -1583,6 +1600,15 @@ impl App {
         cx.capture_pointer(false);
     }
     pub fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        self.held_after_failed_paste = cx.held_after_failed_paste();
+        if !self.held_after_failed_paste && matches!(e, Event::Key { pressed: true, .. } | Event::MouseDown { .. } | Event::Text(_) | Event::Commit(_) | Event::A11yInvoke(_)) {
+            self.failed_pastes.clear();
+        }
+        self.handle_event(e, cx);
+        self.held_after_failed_paste = false;
+    }
+
+    fn handle_event(&mut self, e: Event, cx: &mut dyn WindowCx) {
         if matches!(e, Event::Focus(false) | Event::Visible(false) | Event::CloseRequested | Event::SessionEnding) {
             self.remember_window(cx);
         }
@@ -1870,7 +1896,7 @@ impl App {
                     self.requests.remove(&token);
                 }
             }
-            Event::A11yFocus(id) | Event::A11yInvoke(id) | Event::A11yReveal(id) | Event::A11ySetValue { id, .. } => {
+            Event::A11yFocus(id) | Event::A11yInvoke(id) | Event::A11yReveal(id) | Event::A11ySetValue { id, .. } | Event::A11ySelect { id, .. } | Event::A11yScrollText { id, .. } => {
                 if let Some((_, a, r)) = self.surface.actions.iter().find(|v| v.0 == id && !matches!(v.1, Action::DocumentItem(..))).cloned() {
                     if self.popup.is_some() && r != Region::Menu && !matches!(a, Action::Window(_)) {
                         return;
@@ -1890,6 +1916,24 @@ impl App {
                             }
                             let anchor = self.surface.tree.nodes.iter().find(|n| n.id == id).map_or(Rect::default(), |n| n.bounds);
                             self.run(a, anchor, cx)
+                        }
+                        Event::A11yScrollText { at, top, .. } => {
+                            if let Action::Field(f) = a {
+                                if let Some(ed) = self.editor(f) {
+                                    ed.scroll_to(at, top);
+                                    cx.request_frame();
+                                }
+                            }
+                        }
+                        Event::A11ySelect { start, end, .. } => {
+                            if let Action::Field(f) = a {
+                                if let Some(ed) = self.editor(f).filter(|e| start <= end && end <= e.draft.text.len()) {
+                                    ed.select(start, false);
+                                    ed.select(end, true);
+                                    self.focus_field(f);
+                                    cx.request_frame();
+                                }
+                            }
                         }
                         Event::A11ySetValue { value, .. } => {
                             if let Action::Field(f) = a {

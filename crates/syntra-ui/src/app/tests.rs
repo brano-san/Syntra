@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 mod queue;
+mod paste;
 mod prompt_navigation;
 mod submit_scroll;
 mod prompt_suggestions;
@@ -51,7 +52,7 @@ use syntra_gfx::text::FontStyle;
 use syntra_gfx::shell::Placement;
 use std::path::Path;
 #[derive(Default)]
-struct Window {
+pub(super) struct Window {
     placement: Option<Placement>,
     frames: usize,
     quit: usize,
@@ -61,6 +62,7 @@ struct Window {
     token: u64,
     copied: String,
     clipboard_failed: bool,
+    held_after_failed_paste: bool,
     announcement: String,
     compositions_cancelled: usize,
 }
@@ -97,6 +99,9 @@ impl WindowCx for Window {
     }
     fn request_clipboard(&mut self, t: u64) {
         self.token = t
+    }
+    fn held_after_failed_paste(&self) -> bool {
+        self.held_after_failed_paste
     }
     fn set_clipboard_text(&mut self, text: &str) -> bool {
         if self.clipboard_failed {
@@ -185,7 +190,7 @@ fn quotas() -> QuotaCache {
 fn worker(id: &str, title: &str, kind: WorkerKind, parent: Option<&str>) -> Worker {
     Worker { id: id.into(), run: 1, kind, parent: parent.map(Into::into), operation: None, title: title.into(), role: None, status: WorkerStatus::Running, started_ms: None, ended_ms: None, summary: None, output_path: None, can_stop: true, can_message: false }
 }
-fn scene(index: usize) -> App {
+pub(super) fn scene(index: usize) -> App {
     let mut app = App::new(index != 0);
     let mut layout = Layout::new();
     let projects = vec![project(1, "Syntra"), project(2, "Atlas"), project(3, "Studio")];
