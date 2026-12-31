@@ -52,6 +52,7 @@ struct Log {
     history_growing: AtomicBool,
     session_file: Mutex<Option<String>>,
     session_copies: AtomicUsize,
+    session_modified: AtomicUsize,
 }
 
 impl HostPort for Arc<Log> {
@@ -93,8 +94,8 @@ impl WorkPort for Log {
             }
             return Ok(reply);
         }
-        if let Some(text) = self.session_file.lock().unwrap().as_ref().filter(|_| matches!(&request, Request::List { .. }) || matches!(&request, Request::Stat { path, .. } | Request::Read { path, .. } if path.contains("/projects"))) {
-            return Ok(limits::session_file(request, text.as_bytes(), self.session_copies.load(Ordering::Acquire)));
+        if let Some(text) = self.session_file.lock().unwrap().as_ref().filter(|_| matches!(&request, Request::List { .. }) || matches!(&request, Request::Stat { path, .. } | Request::Read { path, .. } if path.contains("/projects") || path.contains("/sessions/"))) {
+            return Ok(limits::session_file(request, text.as_bytes(), self.session_copies.load(Ordering::Acquire), self.session_modified.load(Ordering::Acquire) as i64));
         }
         match request {
             Request::ReadGit { query, .. } => {
@@ -309,6 +310,7 @@ fn facts() -> TargetFacts {
 
 fn ack(e: &mut Engine, ticket: u64) {
     e.ack(Ack { ticket, result: Ok(Vec::new()) });
+    limits::renew(e);
 }
 
 impl Log {
@@ -393,8 +395,8 @@ fn event(e: &mut Engine, id: SessionId, event: AgentEvent) {
 fn advance(e: &mut Engine, ms: u64) {
     e.now += Duration::from_millis(ms);
     e.ms += ms as i64;
-    limits::renew(e);
     e.tick();
+    limits::renew(e);
 }
 
 fn sent(e: &Engine, id: SessionId) -> Delivery {

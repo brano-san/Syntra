@@ -8,7 +8,7 @@ mod lineage;
 #[cfg(test)]
 mod tests;
 pub(super) use comparison::Check;
-pub(super) use continued::{Finding, Probe};
+pub(super) use continued::{Finding, Look, Probe};
 use std::hash::{Hash, Hasher};
 use syntra_core::{
     history::{Archive, Listing, Preview, Record},
@@ -394,6 +394,16 @@ impl Roots {
 }
 
 impl Engine {
+    pub(super) fn local_record(&self, record: &mut Record) {
+        match record {
+            Record::User { text, .. } if text.contains('\u{1e}') => *text = self.local(text).into(),
+            Record::Assistant { text, .. } if text.contains('\u{1e}') => *text = self.local(text),
+            Record::Tool { operation, .. } if operation.input.as_ref().is_some_and(|s| s.contains('\u{1e}')) => operation.input = operation.input.take().map(|s| self.local(&s).into()),
+            Record::Result { result, .. } if result.output.as_ref().is_some_and(|s| s.contains('\u{1e}')) => result.output = result.output.take().map(|s| self.local(&s).into()),
+            _ => {}
+        }
+    }
+
     pub(super) fn import_archive(&mut self, imported: Imported) {
         let Imported { request, project, mut workspace, mut stamp, archive: Archive { preview, records, warnings, agents } } = imported;
         let target = &preview.file.target;
@@ -493,13 +503,7 @@ impl Engine {
                     }
                 }
                 meta.active_ms = meta.active_ms.max(at);
-                match &mut record {
-                    Record::User { text, .. } if text.contains('\u{1e}') => *text = self.local(text).into(),
-                    Record::Assistant { text, .. } if text.contains('\u{1e}') => *text = self.local(text),
-                    Record::Tool { operation, .. } if operation.input.as_ref().is_some_and(|s| s.contains('\u{1e}')) => operation.input = operation.input.take().map(|s| self.local(&s).into()),
-                    Record::Result { result, .. } if result.output.as_ref().is_some_and(|s| s.contains('\u{1e}')) => result.output = result.output.take().map(|s| self.local(&s).into()),
-                    _ => {}
-                }
+                self.local_record(&mut record);
                 state.import_record_in(scope.clone(), at, record);
                 count += 1;
                 if count.is_multiple_of(256) {
