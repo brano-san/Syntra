@@ -78,8 +78,9 @@ impl WindowCx for Window {
     fn set_cursor(&mut self, cursor: CursorIcon) {
         self.cursor = cursor
     }
-    fn paste_primary(&mut self, _token: u64) -> bool {
+    fn paste_primary(&mut self, token: u64) -> bool {
         self.primary += 1;
+        self.token = token;
         true
     }
     fn capture_pointer(&mut self, v: bool) {

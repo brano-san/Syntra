@@ -1,5 +1,5 @@
 use crate::doc::{self, TranscriptView};
-use crate::editor::Editor;
+use crate::editor::{Editor, EditorId};
 use crate::effect::*;
 use crate::hit::HitMap;
 use crate::model::*;
@@ -128,11 +128,20 @@ enum PasteTarget {
     Chat(SessionId),
     Dialog(u64),
 }
-impl Field {
-    fn paste_target(self) -> PasteTarget {
-        match self {
-            Self::Composer(id) | Self::Queue(id, _) | Self::Side(id) => PasteTarget::Chat(id),
-            Self::Dialog(field) => PasteTarget::Dialog(field),
+#[derive(Clone, PartialEq, Debug)]
+enum Recipient {
+    Composer(SessionId),
+    Queue(SessionId, u64),
+    Side(SessionId, EditorId),
+    Dialog(u64, EditorId),
+    Answer(SessionId, Scope, (BlockId, usize)),
+}
+impl Recipient {
+    fn paste_target(&self) -> Option<PasteTarget> {
+        match *self {
+            Self::Composer(id) | Self::Queue(id, _) | Self::Side(id, _) => Some(PasteTarget::Chat(id)),
+            Self::Dialog(field, _) => Some(PasteTarget::Dialog(field)),
+            Self::Answer(..) => None,
         }
     }
 }
@@ -442,15 +451,10 @@ impl Popup {
             || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
     }
 }
-enum PrimaryTarget {
-    Editor(Field),
-    Question(SessionId, Scope, (BlockId, usize)),
-}
-
 enum Request {
     Stats(syntra_core::statistics::Dataset),
     Export(ExportChat),
-    Clipboard(Field),
+    Clipboard(Recipient),
     Files(SessionId),
     LocateImage(SessionId, NativeId),
     Folder(Option<ProjectId>, Option<SessionId>),
@@ -538,7 +542,6 @@ impl Stream {
         Self { latest: Default::default(), draw: Vec::new(), leaves: vec![], view: TranscriptView::new(id, state), document: Document::default(), through: 0, history_request: None, visible: 0..0, bounds: Rect::default(), shift: 0., loading }
     }
 }
-type Origin = (Option<Field>, Option<SessionId>);
 struct Chat {
     clearing: Option<Box<Chat>>,
     clear_failed: bool,
@@ -712,8 +715,8 @@ pub struct App {
     utilities: utility::State,
     sides: HashMap<SessionId, side::Thread>,
     suggestions: Option<suggestions::Suggestions>,
-    composing: Option<Origin>,
-    composition_home: Option<Origin>,
+    composing: Option<Option<Recipient>>,
+    composition_home: Option<Option<Recipient>>,
     edit_menu: Option<edit_menu::EditMenu>,
     prepare_composer: bool,
     prepared_codex: Option<(Target, Instant)>,
@@ -722,7 +725,6 @@ pub struct App {
     autoscroll: Option<autoscroll::AutoScroll>,
     reset_scroll_cursor: bool,
     menu_space: bool,
-    primary_paste: Option<(u64, PrimaryTarget)>,
     effort_motion: tuning::EffortMotion,
     hover: Option<Action>,
     hover_id: Option<u64>,
@@ -845,7 +847,6 @@ impl App {
             autoscroll: None,
             reset_scroll_cursor: false,
             menu_space: false,
-            primary_paste: None,
             effort_motion: Default::default(),
             hover: None,
             hover_id: None,

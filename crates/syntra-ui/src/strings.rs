@@ -401,6 +401,8 @@ Clipboard:"Could not write to the clipboard. Try copying again.","Не удал�
 ClipboardRead:"Could not read the clipboard. Try pasting again.","Не удалось прочитать буфер обмена. Повторите вставку.";
 ClipboardNull:"Cannot copy text containing a null character. Select a different passage.","В тексте есть нулевой символ. Выберите другой фрагмент для копирования.";
 FolderBusy:"64 folder requests pending. Wait for a folder to open.","Уже открываются 64 папки. Дождитесь открытия одной из них.";
+PasteLost:"The field you pasted into was closed. Nothing was pasted.","Поле, в которое вы вставляли данные, закрыто. Ничего не вставлено.";
+Composing:"Finish composing the text first.","Сначала завершите ввод текста.";
 PastePending:"Finish selecting files or pasting from the clipboard before sending.","Перед отправкой завершите выбор файлов или вставку из буфера обмена.";
 ChatLocked:"After the first message, start a new chat to change the project, environment or provider.","После первого сообщения сменить проект, среду или провайдера можно в новом чате.";
 WaitAttachments:"Wait for the attachments to finish loading.","Дождитесь подготовки вложений.";

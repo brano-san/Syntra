@@ -39,10 +39,6 @@ fn queue_text(a: &mut App, id: SessionId) -> String {
 fn saves(a: &mut App) -> Vec<String> {
     a.take_effects().into_iter().filter_map(|e| if let Effect::Queue { action: QueueAction::Finish(Some((text, _))), .. } = e { Some(text.to_string()) } else { None }).collect()
 }
-fn selected(a: &mut App, cx: &mut Window, text: &str) {
-    let token = a.primary_paste.as_ref().unwrap().0;
-    a.event(Event::Clipboard { token, content: ClipboardContent { text: Some(text.into()), ..Default::default() } }, cx);
-}
 fn refused(a: &mut App) -> bool {
     let notice = a.lang().t(L::PastePending);
     a.toast.take().is_some_and(|t| t.0 == notice)
@@ -1016,16 +1012,15 @@ fn a_failed_paste_is_reported_and_keeps_the_text() {
         let id = a.current().unwrap();
         write(&mut a, &mut cx, "see");
         frame(&mut a, 1280.);
-        let token = if primary {
+        if primary {
             let area = button(&a, &Action::Field(Field::Composer(id)));
             press(&mut a, &mut cx, (area.right() - 2., area.y + 5.), MouseButton::Middle, 1);
-            a.primary_paste.as_ref().unwrap().0
         } else {
             key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
-            cx.token
-        };
+        }
         key(&mut a, &mut cx, Key::Enter, Mods::NONE);
         assert!(refused(&mut a));
+        let token = cx.token;
         a.event(Event::Clipboard { token, content: ClipboardContent { failed: true, ..Default::default() } }, &mut cx);
         assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
         assert!(sent(&mut a).is_empty());
@@ -1327,7 +1322,7 @@ fn an_answer_waits_for_a_middle_click_paste_into_its_own_field() {
     let fields = answer_fields(&a, id);
     assert_eq!(fields.len(), 2);
     press(&mut a, &mut cx, fields[0], MouseButton::Middle, 1);
-    assert!(a.primary_paste.is_some());
+    assert_eq!(a.requests.len(), 1);
     write(&mut a, &mut cx, "one ");
     press(&mut a, &mut cx, fields[1], MouseButton::Left, 1);
     release(&mut a, &mut cx, fields[1], MouseButton::Left);
@@ -1339,7 +1334,7 @@ fn an_answer_waits_for_a_middle_click_paste_into_its_own_field() {
     assert!(answers(&mut a).is_empty());
     a.run(Action::Submit(id, None), Rect::default(), &mut cx);
     assert!(!refused(&mut a));
-    selected(&mut a, &mut cx, "picked");
+    pasted(&mut a, &mut cx, Some("picked"));
     assert!(answers(&mut a).is_empty());
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
     assert_eq!(answers(&mut a), [["one picked", "two"]]);
@@ -1370,7 +1365,7 @@ fn a_message_waits_for_a_middle_click_paste() {
         frame(&mut a, 1280.);
         let area = button(&a, &Action::Field(Field::Composer(id)));
         press(&mut a, &mut cx, (area.right() - 2., area.y + 5.), MouseButton::Middle, 1);
-        assert!(a.primary_paste.is_some());
+        assert_eq!(a.requests.len(), 1);
         let send = middle(button(&a, &Action::Submit(id, None)));
         a.take_effects();
         if click {
@@ -1380,7 +1375,7 @@ fn a_message_waits_for_a_middle_click_paste() {
             key(&mut a, &mut cx, Key::Enter, Mods::NONE);
         }
         assert!(refused(&mut a));
-        selected(&mut a, &mut cx, "link");
+        pasted(&mut a, &mut cx, Some("link"));
         assert!(sent(&mut a).is_empty());
         assert_eq!(text(&a, id), "see link");
         key(&mut a, &mut cx, Key::Enter, Mods::NONE);
@@ -1389,7 +1384,7 @@ fn a_message_waits_for_a_middle_click_paste() {
 }
 
 #[test]
-fn a_middle_click_paste_ends_when_the_window_loses_focus() {
+fn a_middle_click_paste_arrives_after_the_window_loses_focus() {
     let mut a = scene(0);
     let mut cx = Window::default();
     let id = a.current().unwrap();
@@ -1398,8 +1393,419 @@ fn a_middle_click_paste_ends_when_the_window_loses_focus() {
     let area = button(&a, &Action::Field(Field::Composer(id)));
     press(&mut a, &mut cx, (area.right() - 2., area.y + 5.), MouseButton::Middle, 1);
     a.event(Event::Focus(false), &mut cx);
+    pasted(&mut a, &mut cx, Some(" it"));
     a.event(Event::Focus(true), &mut cx);
     a.take_effects();
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
-    assert_eq!(sent(&mut a), [(id, "see".into())]);
+    assert_eq!(sent(&mut a), [(id, "see it".into())]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Main,
+    Queue,
+    Side,
+    WorkerSide,
+    Rename,
+    Settings,
+    Answer(usize),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    Keys,
+    MiddleClick,
+    Composition,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Before {
+    Nothing,
+    Tab,
+    OtherField,
+    OtherScope,
+    OtherTab,
+    Dialog,
+    Closed,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    Editor(EditorId),
+    Answer(BlockId, usize),
+}
+
+fn places(a: &mut App) -> Vec<(Place, String)> {
+    let mut found = vec![];
+    let mut editor = |e: &Editor| found.push((Place::Editor(e.id), e.draft.text.clone()));
+    for side in a.sides.values().chain(a.parked.values()) {
+        editor(&side.editor);
+    }
+    let mut popups: Vec<_> = a.popup.iter().chain(a.preferences.suspended.as_deref()).collect();
+    while let Some(popup) = popups.pop() {
+        editor(&popup.editor);
+        popups.extend(popup.worker_list.parent.as_deref().into_iter().chain(popup.link_parent.as_deref()));
+    }
+    if a.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
+        a.preferences.covered().for_each(&mut editor);
+    }
+    for chat in a.chats.values_mut() {
+        editor(&chat.editor);
+        if let Some(edit) = chat.outbox.edited() {
+            editor(edit);
+        }
+    }
+    for stream in a.chats.values().flat_map(|c| c.streams.values()) {
+        found.extend(stream.view.typed_answers().map(|((block, index), text)| (Place::Answer(block, index), text.to_owned())));
+    }
+    found
+}
+
+fn prepared(kind: Kind) -> (App, Window, SessionId) {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    side_ready(&mut a, id);
+    a.chats.get_mut(&id).unwrap().workers.upsert(worker("agent", "Agent", WorkerKind::Agent, None));
+    match kind {
+        Kind::Main => {}
+        Kind::Queue => {
+            queued(&mut a, id);
+        }
+        Kind::Side => assert!(a.open_side(id, "")),
+        Kind::WorkerSide => {
+            a.run(Action::Stream(id, Some("agent".into())), Rect::default(), &mut cx);
+            assert!(a.open_side(id, ""));
+        }
+        Kind::Rename => a.show(Panel::Rename(id), Rect::default()),
+        Kind::Settings => a.show(Panel::Settings, Rect::default()),
+        Kind::Answer(index) => {
+            ask(&mut a, id, &["First", "Second"]);
+            for field in [1 - index, index] {
+                let at = answer_fields(&a, id)[field];
+                press(&mut a, &mut cx, at, MouseButton::Left, 1);
+                release(&mut a, &mut cx, at, MouseButton::Left);
+                write(&mut a, &mut cx, "ab");
+                frame(&mut a, 1280.);
+            }
+            return (a, cx, id);
+        }
+    }
+    write(&mut a, &mut cx, "ab");
+    for _ in 0..3 {
+        frame(&mut a, 1280.);
+    }
+    (a, cx, id)
+}
+
+fn request(a: &mut App, cx: &mut Window, id: SessionId, kind: Kind, way: Way) -> Place {
+    match (way, kind) {
+        (Way::Keys, _) => key(a, cx, Key::Char('v'), Mods::CTRL),
+        (Way::Composition, _) => compose(a, cx, "ni"),
+        (Way::MiddleClick, Kind::Answer(index)) => {
+            let at = answer_fields(a, id)[index];
+            press(a, cx, at, MouseButton::Middle, 1);
+        }
+        (Way::MiddleClick, _) => {
+            let at = middle(button(a, &Action::Field(a.field().unwrap())));
+            press(a, cx, at, MouseButton::Middle, 1);
+        }
+    }
+    if let Kind::Answer(index) = kind {
+        let block = a.chats[&id].status.approvals.last().unwrap().block;
+        return Place::Answer(block, index);
+    }
+    let editor = match kind {
+        Kind::Main => &a.chats[&id].editor,
+        Kind::Queue => a.chats[&id].outbox.edited().unwrap(),
+        Kind::Side | Kind::WorkerSide => &a.sides[&id].editor,
+        _ => &a.popup.as_ref().unwrap().editor,
+    };
+    Place::Editor(editor.id)
+}
+
+fn interrupted(a: &mut App, cx: &mut Window, id: SessionId, kind: Kind, before: Before) {
+    match before {
+        Before::Nothing => {}
+        Before::Tab => key(a, cx, Key::Tab, Mods::NONE),
+        Before::OtherField => match kind {
+            Kind::Main => assert!(a.open_side(id, "")),
+            Kind::Queue | Kind::Side => a.focus_field(Field::Composer(id)),
+            Kind::Answer(index) => {
+                let at = answer_fields(a, id)[1 - index];
+                press(a, cx, at, MouseButton::Left, 1);
+                release(a, cx, at, MouseButton::Left);
+            }
+            Kind::Settings => a.run(Action::Open(Panel::Accounts(None)), Rect::default(), cx),
+            Kind::WorkerSide | Kind::Rename => {}
+        },
+        Before::OtherScope => {
+            let worker = (kind != Kind::WorkerSide).then(|| "agent".into());
+            a.run(Action::Stream(id, worker), Rect::default(), cx);
+            assert!(a.open_side(id, ""));
+        }
+        Before::OtherTab => a.run(Action::New(a.layout.focused()), Rect::default(), cx),
+        Before::Dialog => a.show(Panel::Palette, Rect::default()),
+        Before::Closed => match kind {
+            Kind::Main => a.run(Action::Close(a.active().unwrap()), Rect::default(), cx),
+            Kind::Queue => {
+                a.run(Action::QueueFinish(id, false), Rect::default(), cx);
+                a.chats.get_mut(&id).unwrap().outbox.finish(&"one".into(), true);
+            }
+            Kind::Side | Kind::WorkerSide => a.run(Action::Side(id, side::Op::Clear), Rect::default(), cx),
+            Kind::Rename | Kind::Settings => a.popup = None,
+            Kind::Answer(_) => key(a, cx, Key::Char('d'), Mods { alt: true, ..Mods::NONE }),
+        },
+    }
+    a.event(Event::Timer, cx);
+}
+
+fn try_to_send(a: &mut App, cx: &mut Window, id: SessionId, kind: Kind) -> Vec<Effect> {
+    a.take_effects();
+    match kind {
+        Kind::Main | Kind::Queue | Kind::Side | Kind::WorkerSide => {
+            for action in [Action::Submit(id, None), Action::QueueFinish(id, true), Action::Side(id, side::Op::Send)] {
+                a.run(action, Rect::default(), cx);
+            }
+        }
+        Kind::Rename | Kind::Settings => a.run(Action::Save, Rect::default(), cx),
+        Kind::Answer(_) => {
+            frame(a, 1280.);
+            key(a, cx, Key::Enter, Mods::NONE);
+            key(a, cx, Key::Char('a'), Mods { alt: true, ..Mods::NONE });
+        }
+    }
+    let leaves = |e: &Effect| match e {
+        Effect::Submit(_) | Effect::Enqueue { .. } | Effect::SideAsk { .. } | Effect::EditSession { .. } => true,
+        Effect::Queue { action, .. } => matches!(action, QueueAction::Finish(Some(_))),
+        Effect::Agent(c) => matches!(c.command, AgentCommand::ResolveApproval { .. }),
+        _ => false,
+    };
+    a.take_effects().into_iter().filter(leaves).collect()
+}
+
+fn gone(kind: Kind, before: Before) -> bool {
+    match kind {
+        Kind::Main => false,
+        Kind::Queue | Kind::Side | Kind::WorkerSide => before == Before::Closed,
+        Kind::Rename | Kind::Settings => !matches!(before, Before::Nothing | Before::Tab | Before::OtherField),
+        Kind::Answer(_) => matches!(before, Before::Closed | Before::OtherTab),
+    }
+}
+
+#[test]
+fn late_text_lands_only_in_the_editor_it_was_requested_for() {
+    let mut failures = vec![];
+    for kind in [Kind::Main, Kind::Queue, Kind::Side, Kind::WorkerSide, Kind::Rename, Kind::Settings, Kind::Answer(0), Kind::Answer(1)] {
+        for way in [Way::Keys, Way::MiddleClick, Way::Composition] {
+            if way == Way::Keys && matches!(kind, Kind::Answer(_)) {
+                continue;
+            }
+            let all = [Before::Nothing, Before::Tab, Before::OtherField, Before::OtherScope, Before::OtherTab, Before::Dialog, Before::Closed];
+            for (before, sending) in all.into_iter().flat_map(|before| [(before, false), (before, true)]) {
+                let (mut a, mut cx, id) = prepared(kind);
+                let own = request(&mut a, &mut cx, id, kind, way);
+                if way != Way::Composition {
+                    assert_eq!(a.requests.len(), 1, "{kind:?} {way:?}");
+                }
+                interrupted(&mut a, &mut cx, id, kind, before);
+                let mut problems = vec![];
+                let covered = matches!(kind, Kind::Answer(_)) && before == Before::Dialog;
+                if sending && (way != Way::Composition || before == Before::Nothing) && !gone(kind, before) && !covered {
+                    let left = try_to_send(&mut a, &mut cx, id, kind);
+                    if !left.is_empty() {
+                        problems.push(format!("sent without the text: {left:?}"));
+                    }
+                }
+                let old = places(&mut a);
+                if old.iter().any(|(place, _)| *place == own) == gone(kind, before) && !matches!(kind, Kind::Answer(_)) {
+                    problems.push("unexpected editor state".into());
+                }
+                a.toast = None;
+                match way {
+                    Way::Composition => commit(&mut a, &mut cx, "late"),
+                    _ => pasted(&mut a, &mut cx, Some("late")),
+                }
+                let new = places(&mut a);
+                let changed: Vec<_> = new.iter().filter(|v| !old.contains(v)).collect();
+                let lost = a.toast.take().is_some_and(|t| t.0 == a.lang().t(L::PasteLost));
+                if gone(kind, before) {
+                    if !changed.is_empty() || lost != (way != Way::Composition) {
+                        problems.push(format!("closed editor: {changed:?}, notice {lost}"));
+                    }
+                } else if lost || changed.len() != 1 || changed[0].0 != own || !changed[0].1.contains("late") {
+                    problems.push(format!("open editor {own:?}: {changed:?}, notice {lost}"));
+                }
+                if !a.requests.is_empty() {
+                    problems.push("request left".into());
+                }
+                failures.extend(problems.into_iter().map(|p| format!("{kind:?} {way:?} {before:?} {sending}: {p}")));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn two_middle_click_pastes_reach_their_own_answers() {
+    for reversed in [false, true] {
+        let mut a = scene(1);
+        let mut cx = Window::default();
+        let id = a.current().unwrap();
+        ask(&mut a, id, &["First", "Second"]);
+        let fields = answer_fields(&a, id);
+        let mut tokens = vec![];
+        for (at, typed) in fields.into_iter().zip(["1 ", "2 "]) {
+            press(&mut a, &mut cx, at, MouseButton::Middle, 1);
+            tokens.push((cx.token, if typed == "1 " { "one" } else { "two" }));
+            write(&mut a, &mut cx, typed);
+        }
+        if reversed {
+            tokens.reverse();
+        }
+        frame(&mut a, 1280.);
+        a.take_effects();
+        for (token, text) in tokens {
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+            assert!(refused(&mut a));
+            assert!(answers(&mut a).is_empty());
+            a.event(Event::Clipboard { token, content: ClipboardContent { text: Some(text.into()), ..Default::default() } }, &mut cx);
+        }
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        assert_eq!(answers(&mut a), [["1 one", "2 two"]]);
+    }
+}
+
+#[test]
+fn a_middle_click_paste_reaches_the_queue_edit_after_tab_moves_to_save() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    queued(&mut a, id);
+    frame(&mut a, 1280.);
+    let at = middle(button(&a, &Action::Field(a.field().unwrap())));
+    press(&mut a, &mut cx, at, MouseButton::Middle, 1);
+    while a.focused != Some(Action::QueueFinish(id, true)) {
+        key(&mut a, &mut cx, Key::Tab, Mods::NONE);
+    }
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(refused(&mut a));
+    assert!(saves(&mut a).is_empty());
+    pasted(&mut a, &mut cx, Some("picked"));
+    assert_eq!(a.focused, Some(Action::QueueFinish(id, true)));
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    let saved = saves(&mut a);
+    assert!(saved.len() == 1 && saved[0].contains("picked"), "{saved:?}");
+    assert_eq!(text(&a, id), "");
+}
+
+#[test]
+fn a_typed_stop_works_while_attachments_are_prepared_or_ready() {
+    for (ready, listed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut a = scene(1);
+        let mut cx = Window::default();
+        let id = a.current().unwrap();
+        a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
+        let (connection, turn) = a.chats[&id].live().unwrap();
+        key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+        let token = cx.token;
+        a.event(Event::Clipboard { token, content: ClipboardContent { png: Some(vec![1]), ..Default::default() } }, &mut cx);
+        assert_eq!(a.chats[&id].attaching, 1);
+        if ready {
+            let target = a.chats[&id].meta.root.target.clone();
+            let file = Attachment { media_type: "image/png".into(), source: TargetPath { target, path: "D:/a.png".into() }, image: true };
+            a.update(Update::Attached { session: id, attachments: vec![file] });
+            a.drain();
+        }
+        write(&mut a, &mut cx, "/stop");
+        a.take_effects();
+        if listed {
+            assert!(a.suggestions.is_some());
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        } else {
+            a.suggestions = None;
+            a.run(Action::Submit(id, None), Rect::default(), &mut cx);
+        }
+        assert_eq!(interrupts(&mut a), [CommandEnvelope { session: id, connection, command: AgentCommand::Interrupt { turn } }]);
+        assert_eq!(a.chats[&id].editor.draft.attachments.len(), usize::from(ready));
+    }
+}
+
+#[test]
+fn an_unfinished_composition_blocks_sending_from_its_own_editor() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    write(&mut a, &mut cx, "see ");
+    frame(&mut a, 1280.);
+    compose(&mut a, &mut cx, "ni");
+    let send = middle(button(&a, &Action::Submit(id, None)));
+    press(&mut a, &mut cx, send, MouseButton::Left, 1);
+    release(&mut a, &mut cx, send, MouseButton::Left);
+    assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::Composing));
+    assert!(sent(&mut a).is_empty());
+    assert_eq!(cx.compositions_cancelled, 0);
+    commit(&mut a, &mut cx, "你");
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(sent(&mut a), [(id, "see 你".into())]);
+}
+
+#[test]
+fn clicking_reply_during_a_composition_keeps_the_answer_open() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    ask(&mut a, id, &["Name"]);
+    let field = answer_fields(&a, id)[0];
+    press(&mut a, &mut cx, field, MouseButton::Left, 1);
+    release(&mut a, &mut cx, field, MouseButton::Left);
+    write(&mut a, &mut cx, "Ada ");
+    frame(&mut a, 1280.);
+    let mut nodes = vec![];
+    a.chats[&id].current().unwrap().view.accessibility(33, &mut nodes);
+    let reply = nodes.iter().find(|n| n.name == "Ответить").map(|n| middle(n.bounds)).unwrap();
+    a.take_effects();
+    compose(&mut a, &mut cx, "ni");
+    press(&mut a, &mut cx, reply, MouseButton::Left, 1);
+    release(&mut a, &mut cx, reply, MouseButton::Left);
+    assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::Composing));
+    assert!(answers(&mut a).is_empty());
+    assert_eq!(cx.compositions_cancelled, 0);
+    commit(&mut a, &mut cx, "你");
+    press(&mut a, &mut cx, reply, MouseButton::Left, 1);
+    release(&mut a, &mut cx, reply, MouseButton::Left);
+    assert_eq!(answers(&mut a), [["Ada 你"]]);
+}
+
+#[test]
+fn a_pasted_image_reaches_its_chat_while_a_worker_is_shown() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    side_ready(&mut a, id);
+    a.chats.get_mut(&id).unwrap().workers.upsert(worker("agent", "Agent", WorkerKind::Agent, None));
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    a.run(Action::Stream(id, Some("agent".into())), Rect::default(), &mut cx);
+    a.take_effects();
+    let token = cx.token;
+    a.event(Event::Clipboard { token, content: ClipboardContent { png: Some(vec![1]), ..Default::default() } }, &mut cx);
+    assert_eq!(a.chats[&id].attaching, 1);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::StorePastedImage { session, .. } if *session == id)));
+}
+
+#[test]
+fn a_paste_follows_the_draft_when_a_provider_change_opens_a_new_chat() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let old = a.current().unwrap();
+    write(&mut a, &mut cx, "draft ");
+    a.chats.get_mut(&old).unwrap().meta.provider = ProviderKind::Claude;
+    a.persist(old);
+    assert!(a.chats[&old].persisted && !a.chats[&old].started);
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    a.choose(old, Choice::Model(ProviderKind::Codex, None));
+    let new = a.current().unwrap();
+    assert_ne!(new, old);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(refused(&mut a));
+    pasted(&mut a, &mut cx, Some("link"));
+    assert_eq!((text(&a, old), text(&a, new)), ("", "draft link"));
 }

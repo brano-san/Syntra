@@ -31,8 +31,16 @@ pub(crate) struct Metrics {
     style: FontStyle,
     line: f32,
 }
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct EditorId(u64);
+impl Default for EditorId {
+    fn default() -> Self {
+        Self(syntra_core::ids::WindowId::fresh().0)
+    }
+}
 #[derive(Default)]
 pub(crate) struct Editor {
+    pub id: EditorId,
     pub draft: Draft,
     pub expanded: bool,
     original_position: Option<(u64, usize, f32, Option<usize>)>,

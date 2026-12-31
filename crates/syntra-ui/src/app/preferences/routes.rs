@@ -22,6 +22,22 @@ pub(super) struct Parent {
     query: bool,
 }
 
+impl State {
+    pub(in crate::app) fn covered_editor(&mut self, editor: EditorId) -> Option<&mut Editor> {
+        self.parents.iter_mut().map(|p| &mut p.editor).find(|e| e.id == editor)
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn covered(&self) -> impl Iterator<Item = &Editor> {
+        self.parents.iter().map(|p| &p.editor)
+    }
+
+    pub(in crate::app) fn search_covered(&mut self, editor: EditorId) -> bool {
+        let parent = self.parents.iter_mut().find(|p| p.editor.id == editor);
+        parent.map(|p| p.query = true).is_some()
+    }
+}
+
 impl App {
     pub(super) fn settings_route(&mut self, page: Page, route: Route) {
         if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {

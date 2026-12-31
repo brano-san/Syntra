@@ -115,7 +115,7 @@ impl App {
             self.error(self.lang().t(status));
             return;
         }
-        if let Some(chat) = self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground) {
+        if let Some(chat) = self.chats.get_mut(&id) {
             if chat.attaching >= 64 {
                 self.error(if self.lang().0 { "Уже обрабатываются 64 вложения. Дождитесь окончания подготовки." } else { "Already processing 64 attachments. Wait for them to finish loading." });
                 return;
@@ -125,59 +125,58 @@ impl App {
             self.effects.push(effect);
         }
     }
-    fn primary_selection(&mut self, target: PrimaryTarget, cx: &mut dyn WindowCx) -> bool {
-        let request = token();
-        self.primary_paste = cx.paste_primary(request).then_some((request, target));
-        self.primary_paste.is_some()
+    fn primary_selection(&mut self, to: Recipient, cx: &mut dyn WindowCx) -> bool {
+        let Some(request) = self.request(Request::Clipboard(to)) else { return false };
+        let started = cx.paste_primary(request);
+        if !started {
+            self.requests.remove(&request);
+        }
+        started
     }
 
-    fn paste_blocks_commit(&self, target: PasteTarget) -> bool {
-        let primary = matches!(&self.primary_paste, Some((_, PrimaryTarget::Editor(f))) if f.paste_target() == target);
-        primary || self.requests.values().any(|r| matches!(r, Request::Clipboard(f) if f.paste_target() == target))
+    fn unfinished(&mut self, concerns: impl Fn(&Recipient) -> bool) -> Option<L> {
+        let pasting: Vec<_> = self.requests.values().filter_map(|r| if let Request::Clipboard(to) = r { Some(to) } else { None }).filter(|to| concerns(to)).cloned().collect();
+        if pasting.iter().any(|to| self.receives(to)) {
+            return Some(L::PastePending);
+        }
+        self.composing.iter().flatten().any(concerns).then_some(L::Composing)
+    }
+
+    pub(super) fn paste_blocks_commit(&mut self, target: PasteTarget) -> Option<L> {
+        self.unfinished(|to| to.paste_target() == Some(target))
     }
 
     pub(super) fn refuse_paste_commit(&mut self, target: PasteTarget) -> bool {
-        if !self.paste_blocks_commit(target) {
-            return false;
-        }
-        self.error(self.lang().t(L::PastePending));
+        let Some(reason) = self.paste_blocks_commit(target) else { return false };
+        self.error(self.lang().t(reason));
         true
     }
 
-    fn pasting_answer(&self, id: SessionId) -> Option<BlockId> {
-        match &self.primary_paste {
-            Some((_, PrimaryTarget::Question(session, scope, (block, _)))) if *session == id && self.chats.get(&id).is_some_and(|c| c.scope == *scope) => Some(*block),
+    fn unfinished_answers(&self, id: SessionId) -> Vec<BlockId> {
+        let Some(scope) = self.chats.get(&id).map(|c| &c.scope) else { return Vec::new() };
+        let pasting = self.requests.values().filter_map(|r| if let Request::Clipboard(to) = r { Some(to) } else { None });
+        let answer = |to: &Recipient| match to {
+            Recipient::Answer(session, stream, (block, _)) if *session == id && stream == scope => Some(*block),
             _ => None,
-        }
+        };
+        pasting.chain(self.composing.iter().flatten()).filter_map(answer).collect()
     }
 
     fn clipboard(&mut self, token: u64, c: ClipboardContent) {
-        if self.primary_paste.as_ref().is_some_and(|(request, _)| *request == token) {
-            let Some((_, target)) = self.primary_paste.take() else { return };
-            if c.failed {
-                self.error(self.lang().t(L::ClipboardRead));
-                return;
-            }
-            let Some(text) = c.text.filter(|text| !text.is_empty()) else { return };
-            match target {
-                PrimaryTarget::Editor(f) if self.field() == Some(f) => self.insert(f, &text, false),
-                PrimaryTarget::Question(id, scope, answer) if self.current() == Some(id) && self.popup.is_none() && self.focus == Region::Document => {
-                    let Some(chat) = self.chats.get_mut(&id).filter(|chat| chat.scope == scope) else { return };
-                    if let Some(s) = chat.streams.get_mut(&scope) {
-                        s.view.paste_answer(answer, text, &s.document, &chat.status);
-                        s.draw.clear();
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        let Some(Request::Clipboard(f)) = self.requests.remove(&token) else { return };
+        let Some(Request::Clipboard(to)) = self.requests.remove(&token) else { return };
         if c.failed {
             self.error(self.lang().t(L::ClipboardRead));
             return;
         }
-        if let Field::Composer(id) = f {
+        let text = c.text.filter(|text| !text.is_empty());
+        if c.png.is_none() && c.files.is_empty() && text.is_none() {
+            return;
+        }
+        if !self.receives(&to) {
+            self.error(self.lang().t(L::PasteLost));
+            return;
+        }
+        if let Recipient::Composer(id) = to {
             if let Some(png) = c.png {
                 if self.can_attach(id, true) && self.persist(id) {
                     self.attach(id, Effect::StorePastedImage { session: id, png })
@@ -191,12 +190,9 @@ impl App {
                 return;
             }
         }
-        if let Some(text) = c.text.filter(|text| !text.is_empty()) {
-            self.insert(f, &text, false)
+        if let Some(text) = text {
+            self.deliver(&to, &text, false)
         }
-    }
-    pub(super) fn forget_pastes(&mut self, field: Field) {
-        self.requests.retain(|_, r| !matches!(r, Request::Clipboard(f) if *f == field));
     }
     pub(super) fn field(&self) -> Option<Field> {
         if let Some(p) = &self.popup {
@@ -226,59 +222,97 @@ impl App {
             Field::Dialog(id) => self.popup.as_mut().filter(|p| p.field == id).map(|p| &mut p.editor),
         }
     }
-    fn typing_origin(&self) -> Origin {
-        let field = self.field();
-        (field, self.current().filter(|_| field.is_none()))
+    fn recipient(&self, f: Field) -> Option<Recipient> {
+        match f {
+            Field::Composer(id) => Some(Recipient::Composer(id)),
+            Field::Queue(id, generation) => Some(Recipient::Queue(id, generation)),
+            Field::Side(id) => self.sides.get(&id).map(|t| Recipient::Side(id, t.editor.id)),
+            Field::Dialog(field) => self.popup.as_ref().filter(|p| p.field == field).map(|p| Recipient::Dialog(field, p.editor.id)),
+        }
     }
-    fn composing_editor(&mut self, field: Field) -> Option<&mut Editor> {
-        fn within(popup: &mut Popup, field: u64) -> Option<&mut Editor> {
+    fn typing_recipient(&self) -> Option<Recipient> {
+        if self.gallery.visible() {
+            return None;
+        }
+        if let Some(f) = self.field() {
+            return self.recipient(f);
+        }
+        if self.stats.open || self.popup.is_some() || self.focus != Region::Document {
+            return None;
+        }
+        let id = self.current()?;
+        let chat = self.chats.get(&id)?;
+        match chat.current().and_then(|s| s.view.answering()) {
+            Some(answer) => Some(Recipient::Answer(id, chat.scope.clone(), answer)),
+            None => (chat.scope == Scope::Foreground).then_some(Recipient::Composer(id)),
+        }
+    }
+    fn dialog(&mut self, field: u64) -> Option<&mut Popup> {
+        fn within(popup: &mut Popup, field: u64) -> Option<&mut Popup> {
             if popup.field == field {
-                return Some(&mut popup.editor);
+                return Some(popup);
             }
             popup.worker_list.parent.iter_mut().chain(popup.link_parent.iter_mut()).find_map(|parent| within(parent, field))
         }
-        match field {
-            Field::Composer(id) => self.chats.get_mut(&id).map(|c| &mut c.editor),
-            Field::Side(id) => self.sides.get_mut(&id).map(|s| &mut s.editor),
-            Field::Queue(id, generation) => self.chats.get_mut(&id).and_then(|c| c.outbox.editor(generation)),
-            Field::Dialog(id) => self.popup.iter_mut().chain(self.preferences.suspended.as_deref_mut()).find_map(|popup| within(popup, id)),
+        self.popup.iter_mut().chain(self.preferences.suspended.as_deref_mut()).find_map(|popup| within(popup, field))
+    }
+    fn destination(&mut self, to: &Recipient) -> Option<&mut Editor> {
+        match *to {
+            Recipient::Composer(id) => self.chats.get_mut(&id).map(|c| &mut c.editor),
+            Recipient::Queue(id, generation) => self.chats.get_mut(&id).and_then(|c| c.outbox.editor(generation)),
+            Recipient::Side(id, editor) => {
+                let parked = self.parked.iter_mut().filter(|((session, _), _)| *session == id).map(|(_, t)| t);
+                self.sides.get_mut(&id).into_iter().chain(parked).map(|t| &mut t.editor).find(|e| e.id == editor)
+            }
+            Recipient::Dialog(field, editor) => {
+                if self.dialog(field)?.editor.id != editor {
+                    return self.preferences.covered_editor(editor);
+                }
+                self.dialog(field).map(|p| &mut p.editor)
+            }
+            Recipient::Answer(..) => None,
+        }
+    }
+    pub(super) fn follow_composer(&mut self, from: SessionId, to: SessionId) {
+        let pasting = self.requests.values_mut().filter_map(|r| if let Request::Clipboard(to) = r { Some(to) } else { None });
+        for recipient in pasting.chain(self.composition_home.iter_mut().flatten()).filter(|r| **r == Recipient::Composer(from)) {
+            *recipient = Recipient::Composer(to);
+        }
+    }
+    fn receives(&mut self, to: &Recipient) -> bool {
+        match to {
+            Recipient::Answer(id, scope, answer) => self.chats.get(id).is_some_and(|c| c.streams.get(scope).is_some_and(|s| s.view.accepts_answer(*answer, &c.status))),
+            _ => self.destination(to).is_some(),
         }
     }
     fn settle_composition(&mut self, cx: &mut dyn WindowCx) {
-        let Some(origin) = self.composing.filter(|origin| self.typing_origin() != *origin) else { return };
-        self.composing = None;
-        if let Some(editor) = origin.0.and_then(|field| self.composing_editor(field)) {
+        if self.composing.as_ref().is_none_or(|to| *to == self.typing_recipient()) {
+            return;
+        }
+        let origin = self.composing.take().flatten();
+        if let Some(editor) = origin.and_then(|to| self.destination(&to)) {
             editor.preedit = Preedit::default();
         }
         cx.cancel_composition();
     }
     fn composition_event(&mut self, e: Event) -> Option<Event> {
+        let moved = matches!(e, Event::Preedit(_) | Event::Commit(_)) && self.composition_home.as_ref().is_some_and(|home| *home != self.typing_recipient());
         match e {
             Event::CompositionStart => {
-                self.composing = Some(self.typing_origin());
-                self.composition_home = self.composing;
+                self.composing = Some(self.typing_recipient());
+                self.composition_home.clone_from(&self.composing);
                 None
             }
-            Event::Preedit(_) if self.composition_home.is_some_and(|home| home != self.typing_origin()) => None,
-            Event::Commit(text) => {
-                let Some((field, _)) = self.composition_home.filter(|home| *home != self.typing_origin()) else {
-                    self.composing = None;
-                    return Some(Event::Text(text));
-                };
-                if text.chars().all(char::is_control) {
-                    return None;
-                }
-                match field {
-                    Some(field @ (Field::Composer(_) | Field::Side(_))) => {
-                        if let Some(editor) = self.composing_editor(field) {
-                            editor.insert(&text, true);
-                            self.edited(field, text.len());
-                        }
-                    }
-                    Some(field) => self.insert(field, &text, true),
-                    None => {}
+            Event::Preedit(_) if moved => None,
+            Event::Commit(text) if moved => {
+                if let Some(to) = self.composition_home.clone().flatten().filter(|_| !text.chars().all(char::is_control)) {
+                    self.deliver(&to, &text, true);
                 }
                 None
+            }
+            Event::Commit(text) => {
+                self.composing = None;
+                Some(Event::Text(text))
             }
             e => Some(e),
         }
@@ -317,26 +351,53 @@ impl App {
         }
     }
     pub(super) fn insert(&mut self, f: Field, text: &str, typing: bool) {
-        let summary = matches!(f,Field::Dialog(token) if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_)) && p.field==token));
-        if let Some(e) = self.editor(f) {
-            if summary {
-                let limit = recovery::CONTEXT_LIMIT.saturating_sub(e.draft.text.len() - e.selection().len());
-                if text.len() <= limit {
-                    e.insert(text, typing);
-                } else {
+        if self.editor(f).is_none() {
+            return;
+        }
+        if let Some(to) = self.recipient(f) {
+            self.deliver(&to, text, typing);
+        }
+    }
+    fn deliver(&mut self, to: &Recipient, text: &str, typing: bool) {
+        if let Recipient::Answer(id, scope, answer) = to {
+            let Some(chat) = self.chats.get_mut(id) else { return };
+            let Some(s) = chat.streams.get_mut(scope) else { return };
+            if s.view.answer(*answer, text, &chat.status) == Some(false) {
+                self.error(if self.lang().0 { "Максимальный размер ответа — 16 КиБ." } else { "An answer can contain up to 16 KiB of text." });
+                return;
+            }
+            s.draw.clear();
+            return;
+        }
+        let summary = matches!(*to, Recipient::Dialog(field, _) if self.dialog(field).is_some_and(|p| matches!(p.kind, Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_))));
+        let Some(e) = self.destination(to) else { return };
+        let kept = e.draft.text.len() - e.selection().len();
+        match *to {
+            Recipient::Dialog(..) if summary => {
+                if text.len() > recovery::CONTEXT_LIMIT.saturating_sub(kept) {
                     self.error(self.lang().t(L::ContextLimit));
                     return;
                 }
-            } else if matches!(f, Field::Dialog(_)) {
-                let limit = 4096usize.saturating_sub(e.draft.text.len() - e.selection().len());
+                e.insert(text, typing);
+            }
+            Recipient::Dialog(..) => {
+                let limit = 4096usize.saturating_sub(kept);
                 e.insert(&text[..text.floor_char_boundary(limit.min(text.len()))].replace(['\n', '\r'], " "), typing)
-            } else if matches!(f, Field::Queue(..)) && e.draft.text.len() - e.selection().len() + text.len() > syntra_core::records::MAX_QUEUE_TEXT {
+            }
+            Recipient::Queue(..) if kept + text.len() > syntra_core::records::MAX_QUEUE_TEXT => {
                 self.error(if self.lang().0 { "Максимальный размер сообщения в очереди — 1 МиБ." } else { "A queued message can contain up to 1 MiB of text." });
                 return;
-            } else {
-                e.insert(text, typing)
             }
-            self.edited(f, text.len())
+            _ => e.insert(text, typing),
+        }
+        match *to {
+            Recipient::Composer(id) => self.edited(Field::Composer(id), text.len()),
+            Recipient::Dialog(field, editor) => {
+                if !self.preferences.search_covered(editor) {
+                    self.edited(Field::Dialog(field), text.len())
+                }
+            }
+            _ => {}
         }
     }
     pub(super) fn prepare_current_composer(&mut self) {
@@ -400,6 +461,10 @@ impl App {
             self.suggest(id, inserted);
         }
         if let Field::Dialog(id) = f {
+            if self.preferences.suspended.as_ref().is_some_and(|p| p.field == id && p.kind == Panel::Settings) {
+                self.settings_search();
+                return;
+            }
             if let Some(p) = self.popup.as_mut().filter(|p| p.field == id) {
                 if p.viewer.is_some() {
                     return;
@@ -444,7 +509,8 @@ impl App {
     }
     pub(super) fn edit_key(&mut self, f: Field, k: Key, m: Mods, cx: &mut dyn WindowCx) {
         if m.ctrl && k == Key::Char('v') || m.shift && k == Key::Insert {
-            if let Some(t) = self.request(Request::Clipboard(f)) {
+            let Some(to) = self.recipient(f) else { return };
+            if let Some(t) = self.request(Request::Clipboard(to)) {
                 if let Field::Composer(id) = f {
                     self.prepare_codex(id);
                 }
@@ -1005,7 +1071,7 @@ impl App {
         cx.capture_pointer(false)
     }
     pub(super) fn doc_event(&mut self, id: SessionId, e: &Event, cx: &mut dyn WindowCx) -> bool {
-        let pasting = self.pasting_answer(id);
+        let unfinished = self.unfinished_answers(id);
         let Some(c) = self.chats.get_mut(&id) else { return false };
         let Some(s) = c.streams.get_mut(&c.scope) else { return false };
         let mut effects = vec![];
@@ -1015,9 +1081,10 @@ impl App {
             rect.x += s.shift;
             (key, rect)
         });
-        let mut response = s.view.event_with_paste(local.as_ref().unwrap_or(e), s.bounds, &mut s.document, &context, &mut effects, pasting);
-        if response.paste_refused {
-            self.error(self.lang().t(L::PastePending));
+        let mut response = s.view.event_with_paste(local.as_ref().unwrap_or(e), s.bounds, &mut s.document, &context, &mut effects, &unfinished);
+        if let Some(block) = response.refused {
+            let reason = self.unfinished(|to| matches!(to, Recipient::Answer(session, _, (card, _)) if *session == id && *card == block));
+            self.error(self.lang().t(reason.unwrap_or(L::PastePending)));
             return true;
         }
         let link = effects.iter().find_map(|effect| {
@@ -1236,7 +1303,7 @@ impl App {
         if button == MouseButton::Middle {
             match a {
                 Action::Tab(t) => self.run(Action::Close(t), r, cx),
-                Action::Field(f) if self.primary_selection(PrimaryTarget::Editor(f), cx) => {
+                Action::Field(f) if self.recipient(f).is_some_and(|to| self.primary_selection(to, cx)) => {
                     self.focus_field(f);
                     if let Some(editor) = self.editor(f) {
                         editor.pointer(x, y, false, 1);
@@ -1244,7 +1311,7 @@ impl App {
                 }
                 Action::Doc(id) if self.popup.is_none() && self.capture.is_none() => {
                     if let Some((node, answer)) = self.chats.get(&id).and_then(Chat::current).and_then(|s| s.view.edit_at(x - s.shift, y)) {
-                        if self.primary_selection(PrimaryTarget::Question(id, self.chats[&id].scope.clone(), answer), cx) {
+                        if self.primary_selection(Recipient::Answer(id, self.chats[&id].scope.clone(), answer), cx) {
                             self.focus_session(id);
                             self.focus = Region::Document;
                             self.focused = None;
@@ -1551,9 +1618,6 @@ impl App {
         if self.closing {
             return;
         }
-        if matches!(e, Event::Focus(false) | Event::Visible(false)) {
-            self.primary_paste = None;
-        }
         match &e {
             Event::Key { key: Key::Escape, pressed: true, .. } if matches!(self.capture, Some(Capture::Drag(_))) => {
                 self.cancel(cx);
@@ -1747,8 +1811,10 @@ impl App {
                 }
             }
             Event::Preedit(p) => {
-                self.composing = (!p.text.is_empty()).then(|| self.typing_origin());
-                self.composition_home = self.composing.or(self.composition_home);
+                self.composing = (!p.text.is_empty()).then(|| self.typing_recipient());
+                if self.composing.is_some() {
+                    self.composition_home.clone_from(&self.composing);
+                }
                 if let Some(f) = self.field() {
                     if let Field::Composer(id) = f {
                         if let Some(chat) = self.chats.get_mut(&id).filter(|_| !p.text.is_empty()) {

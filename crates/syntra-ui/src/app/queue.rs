@@ -73,6 +73,11 @@ impl PanelState {
         self.editing.as_ref().is_some_and(|e| e.generation == generation && !e.saving && e.editor.can_edit(key))
     }
 
+    #[cfg(test)]
+    pub(super) fn edited(&self) -> Option<&Editor> {
+        self.editing.as_ref().map(|e| &e.editor)
+    }
+
     pub(super) fn editor(&mut self, generation: u64) -> Option<&mut Editor> {
         self.editing.as_mut().filter(|e| e.generation == generation && !e.saving).map(|e| &mut e.editor)
     }

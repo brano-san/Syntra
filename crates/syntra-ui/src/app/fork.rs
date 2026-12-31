@@ -141,9 +141,9 @@ impl App {
         let say = |en, ru| if l.0 { ru } else { en };
         let reason = if self.closing || self.current() != Some(session) || c.scope != Scope::Foreground || !self.settings.enabled(c.meta.provider) || !claude && name != "fork" {
             Some(l.t(L::SlashDenied))
-        } else if let Some(reason) = utility::input_error(c, args) {
+        } else if let Some(reason) = utility::input_error(c, args).filter(|_| name != "stop") {
             Some(l.t(reason))
-        } else if name != "stop" && self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == session)) {
+        } else if name != "stop" && self.requests.values().any(|r| matches!(r, Request::Clipboard(Recipient::Composer(s)) | Request::Files(s) if *s == session)) {
             Some(say("Finish selecting files or pasting before running this command.", "Перед запуском команды завершите выбор файлов или вставку текста."))
         } else if c.fork_revision.is_some() {
             Some(say("Wait for the current fork to finish.", "Дождитесь создания предыдущей ветки чата."))

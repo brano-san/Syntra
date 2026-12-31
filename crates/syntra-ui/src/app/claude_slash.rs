@@ -117,7 +117,7 @@ impl App {
         if c.outbox.adding.is_some() || c.outbox.taking.is_some() || c.outbox.state.busy || !c.outbox.state.items.is_empty() {
             return Err(phrase!("Wait for the message queue to clear before running an agent command.", "Перед запуском команды агента дождитесь, пока очередь сообщений опустеет."));
         }
-        if c.attaching > 0 || self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id)) {
+        if c.attaching > 0 || self.requests.values().any(|r| matches!(r, Request::Clipboard(Recipient::Composer(s)) | Request::Files(s) if *s == id)) {
             return Err(phrase!("Finish selecting or pasting files before running the command.", "Сначала завершите выбор или вставку файлов."));
         }
         let draft = &c.editor.draft;

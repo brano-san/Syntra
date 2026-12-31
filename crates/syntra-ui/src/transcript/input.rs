@@ -137,8 +137,12 @@ fn answers(action: &Action, block: BlockId, doc: &Document) -> bool {
 }
 
 impl TranscriptView {
-    pub(crate) fn paste_answer(&mut self, answer: (BlockId, usize), text: String, doc: &Document, status: &SessionStatus) {
-        self.interact.questions.paste(answer, text, doc, status)
+    pub(crate) fn accepts_answer(&self, answer: (BlockId, usize), status: &SessionStatus) -> bool {
+        self.state.stream.is_none() && self.interact.questions.pending(answer, status).is_some()
+    }
+
+    pub(crate) fn answer(&mut self, answer: (BlockId, usize), text: &str, status: &SessionStatus) -> Option<bool> {
+        self.interact.questions.write(answer, text, status)
     }
 
     pub(crate) fn edit_at(&self, x: f32, y: f32) -> Option<(u64, (BlockId, usize))> {
@@ -292,9 +296,9 @@ impl TranscriptView {
         }
     }
 
-    fn activate(&mut self, a: Action, doc: &Document, ctx: &DocContext, out: &mut Vec<Effect>, r: &mut Response, pasting: Option<BlockId>) {
-        if pasting.is_some_and(|block| answers(&a, block, doc)) {
-            r.paste_refused = true;
+    fn activate(&mut self, a: Action, doc: &Document, ctx: &DocContext, out: &mut Vec<Effect>, r: &mut Response, unfinished: &[BlockId]) {
+        r.refused = unfinished.iter().copied().find(|&block| answers(&a, block, doc));
+        if r.refused.is_some() {
             return;
         }
         match a {
@@ -444,10 +448,10 @@ impl TranscriptView {
     }
 
     pub fn event(&mut self, event: &Event, area: Rect, doc: &mut Document, ctx: &DocContext, out: &mut Vec<Effect>) -> Response {
-        self.event_with_paste(event, area, doc, ctx, out, None)
+        self.event_with_paste(event, area, doc, ctx, out, &[])
     }
 
-    pub(crate) fn event_with_paste(&mut self, event: &Event, area: Rect, doc: &mut Document, ctx: &DocContext, out: &mut Vec<Effect>, pasting: Option<BlockId>) -> Response {
+    pub(crate) fn event_with_paste(&mut self, event: &Event, area: Rect, doc: &mut Document, ctx: &DocContext, out: &mut Vec<Effect>, unfinished: &[BlockId]) -> Response {
         self.idle = None;
         self.scroll.sequence = self.scroll.sequence.wrapping_add(1);
         let mut r = Response::default();
@@ -477,7 +481,7 @@ impl TranscriptView {
                     _ => None,
                 };
                 if let Some(action) = shortcut.filter(|a| self.interact.hits.iter().any(|h| &h.action == a && h.rect.h > 0.)) {
-                    self.activate(action, doc, ctx, out, &mut r, pasting);
+                    self.activate(action, doc, ctx, out, &mut r, unfinished);
                     return Response { handled: true, redraw: true, ..r };
                 }
             }
@@ -513,7 +517,7 @@ impl TranscriptView {
                     None => self.interact.keyboard.clone().filter(|a| self.interact.hits.iter().any(|h| &h.action == a && h.rect.h > 0.)),
                 };
                 if let Some(action) = action {
-                    self.activate(action, doc, ctx, out, &mut r, pasting);
+                    self.activate(action, doc, ctx, out, &mut r, unfinished);
                     return Response { handled: true, redraw: true, ..r };
                 }
             }
@@ -545,9 +549,13 @@ impl TranscriptView {
                     },
                     _ => return r,
                 };
-                self.activate(action, doc, ctx, out, &mut r, pasting);
+                self.activate(action, doc, ctx, out, &mut r, unfinished);
             }
             Event::MouseDown { x, y, button: MouseButton::Left, clicks, mods } if area.contains(x, y) => {
+                r.refused = self.interact.hit(x, y).and_then(|h| unfinished.iter().copied().find(|&block| answers(&h.action, block, doc)));
+                if r.refused.is_some() {
+                    return r;
+                }
                 self.scroll.horizontal = None;
                 self.scroll.motion = 0.;
                 self.interact.hint = None;
@@ -602,7 +610,7 @@ impl TranscriptView {
                 }
                 if let Some((a, sx, sy)) = self.interact.pressed.take() {
                     if (x - sx).hypot(y - sy) <= 4. * self.metrics[1] && self.interact.hit(x, y).is_some_and(|hit| hit.action == a) {
-                        self.activate(a, doc, ctx, out, &mut r, pasting)
+                        self.activate(a, doc, ctx, out, &mut r, unfinished)
                     }
                 }
             }
@@ -654,7 +662,7 @@ impl TranscriptView {
             }
             Event::A11yInvoke(id) => {
                 let Some(a) = self.interact.hits.iter().find(|h| h.id == id).map(|h| h.action.clone()) else { return r };
-                self.activate(a, doc, ctx, out, &mut r, pasting);
+                self.activate(a, doc, ctx, out, &mut r, unfinished);
             }
             Event::A11yReveal(id) | Event::A11yFocus(id) => {
                 let Some(node) = self.interact.nodes.iter().find(|n| n.id == id) else { return r };

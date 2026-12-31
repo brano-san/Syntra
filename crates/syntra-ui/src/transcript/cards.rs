@@ -57,10 +57,35 @@ impl Questions {
             self.input.insert((block, index), value.to_owned());
         }
     }
-    pub fn paste(&mut self, answer: (BlockId, usize), text: String, doc: &Document, status: &SessionStatus) {
-        let focus = self.focus.replace(answer);
-        self.handle(&Event::Text(text), doc, status);
-        self.focus = focus;
+    pub fn pending<'a>(&self, (block, q): (BlockId, usize), status: &'a SessionStatus) -> Option<&'a Question> {
+        let request = status.approvals.iter().find(|a| a.block == block && !a.answered && status.connection == Some(a.request.id.connection) && !self.sent.contains_key(&block)).map(|a| &a.request.subject);
+        let items = match request {
+            Some(ApprovalSubject::Questions(items)) => items.as_slice(),
+            _ => status.async_questions.as_ref().filter(|(id, _)| *id == block && status.connection.is_some() && !(self.drafted && self.asynchronous == Some(block))).map(|(_, items)| &**items)?,
+        };
+        items.get(q).filter(|q| q.free_text)
+    }
+    pub fn write(&mut self, answer: (BlockId, usize), text: &str, status: &SessionStatus) -> Option<bool> {
+        let multiple = self.pending(answer, status)?.multiple;
+        Some(self.append(answer, multiple, text))
+    }
+    fn append(&mut self, answer: (BlockId, usize), multiple: bool, text: &str) -> bool {
+        if !multiple {
+            self.chosen.remove(&answer);
+        }
+        let input = self.input.entry(answer).or_default();
+        let fits = input.len() + text.len() <= 16384;
+        if fits {
+            input.push_str(text);
+        }
+        fits
+    }
+    #[cfg(test)]
+    pub fn typed(&self) -> impl Iterator<Item = ((BlockId, usize), &str)> {
+        self.input.iter().map(|(key, text)| (*key, text.as_str()))
+    }
+    pub fn focused(&self) -> Option<(BlockId, usize)> {
+        self.focus
     }
     pub fn editing(&self) -> Option<BlockId> {
         self.focus.map(|(b, _)| b)
@@ -113,13 +138,8 @@ impl Questions {
         };
         match e {
             Event::Text(s) => {
-                if !item.multiple {
-                    self.chosen.remove(&key);
-                }
-                let text = self.input.entry(key).or_default();
-                if text.len() + s.len() <= 16384 {
-                    text.push_str(s)
-                }
+                let multiple = item.multiple;
+                self.append(key, multiple, s);
             }
             Event::Key { key: Key::Backspace, pressed: true, .. } => {
                 if let Some(text) = self.input.get_mut(&key) {

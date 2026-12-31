@@ -139,7 +139,7 @@ impl App {
             self.error(l.t(L::SlashExpired));
             return;
         }
-        if let Some(reason) = input_error(c, args) {
+        if let Some(reason) = input_error(c, args).filter(|_| name != "stop") {
             self.error(l.t(reason));
             return;
         }

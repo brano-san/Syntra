@@ -220,9 +220,6 @@ impl App {
                 self.parked.insert((id, t.source.clone()), t);
             }
         }
-        if !self.sides.contains_key(&id) {
-            self.forget_pastes(Field::Side(id));
-        }
         let Some(c) = self.chats.get(&id) else { return false };
         if let Some(mut t) = self.parked.remove(&(id, c.scope.clone())) {
             t.parent = c.status.connection;
@@ -263,9 +260,6 @@ impl App {
         if op == Op::Open {
             self.open_side(id, "");
             return;
-        }
-        if op == Op::Clear {
-            self.forget_pastes(Field::Side(id));
         }
         let Some(t) = self.sides.get_mut(&id) else { return };
         let Some(c) = self.chats.get_mut(&id) else { return };
@@ -371,7 +365,9 @@ impl App {
                 t.pending = Some(request);
                 t.failure = None;
                 t.watermark = source.document.len();
+                let editor = t.editor.id;
                 t.editor = Editor::default();
+                t.editor.id = editor;
                 t.rebuild("");
                 self.effects.push(Effect::SideAsk { codex: active, session: id, parent, request, prompt: prompt.into(), profile: t.profile });
                 self.focus_field(Field::Side(id));

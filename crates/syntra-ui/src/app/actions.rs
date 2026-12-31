@@ -287,6 +287,7 @@ impl App {
                 next.editor = editor;
                 next.editor.due = Some(Instant::now());
                 self.chats.insert(new, next);
+                self.follow_composer(id, new);
                 let _ = self.layout.set_session(tab, None);
                 self.fresh.insert(tab, new);
                 self.ensure_tabs();
