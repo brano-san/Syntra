@@ -276,7 +276,13 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         } else {
             view.requests.remove(&id.0);
         }
-        if missing && failed {
+        if !missing && failed && refresh.is_some() {
+            let h = self.ui.px(26.).min(bounds.h);
+            let w = bounds.w.min(self.ui.px(220.));
+            let bottom = (self.area.bottom() - y).min(bounds.h);
+            let label = self.ui.say("Retry loading", "Повторить загрузку");
+            b.scene.items.push(Item { rect: Rect::new(bounds.w - w, (bottom - h).max(0.), w, h), draw: Draw::Button(label.into(), p.text), action: Some(Action::RetryLoad(id)), clip: None });
+        } else if missing && failed {
             if !self.stats.visible.contains(&id.0) || id.0 > self.stats.visible.start && view.failed_blocks.contains(&(id.0 - 1)) {
                 return;
             }

@@ -603,3 +603,36 @@ fn wrapped_cell_aligns_ink_hits_and_selection_per_line() {
         }
     }
 }
+
+#[test]
+fn a_failed_refresh_keeps_the_preview_and_offers_a_retry() {
+    let id = BlockId(0);
+    let work = group(1);
+    let previous = block(0, Body::Work(work.clone()));
+    let mut t = Test::new(vec![previous.clone()]);
+    t.doc.shed(0, 0..0);
+    let at = work.operations[0].output.end();
+    let change = t.doc.apply(syntra_core::transcript::Patch::Output { block: id, operation: "0".into(), index: 0, generation: 0, at, text: "more".into() });
+    t.view.sync(change, &t.doc);
+    for _ in 0..3 {
+        t.frame();
+        t.view.loaded(0..1);
+        assert!(!t.doc.supply([previous.clone()]));
+        t.view.sync(Applied::Changed(id), &t.doc);
+    }
+    t.out.clear();
+    let refresh = t.doc.output_refresh(id).unwrap();
+    t.frame_at(refresh);
+    assert!(matches!(t.out.as_slice(), [Effect::LoadBlocks { .. }]));
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::RetryLoad(_))));
+    t.out.clear();
+    t.view.blocks_failed(0..1);
+    t.frame_at(refresh + Duration::from_secs(1));
+    assert!(t.out.is_empty());
+    assert!(t.doc.block(id).is_some());
+    let button = t.action(|a| matches!(a, Action::RetryLoad(BlockId(0))));
+    t.event(Event::A11yInvoke(button));
+    t.frame_at(refresh + Duration::from_secs(2));
+    assert!(matches!(t.out.as_slice(), [Effect::LoadBlocks { blocks, .. }] if blocks == &(0..1)));
+    assert!(t.doc.block(id).is_some());
+}
