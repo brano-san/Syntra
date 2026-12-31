@@ -12,6 +12,9 @@ name = "Syntra"
 identifier = "io.github.brano-san.syntra"
 icon = ["../../assets/icon/syntra.icns"]
 
+[features]
+experimental-claude-steer = []
+
 [dependencies]
 syntra-core.workspace = true
 syntra-gfx.workspace = true

@@ -54,6 +54,324 @@ pub(super) fn committed(e: &mut Engine, log: &Log, id: SessionId, name: &str) {
 }
 
 #[test]
+fn third_review_stop_ends_only_the_targeted_wait_and_prevents_automatic_continuation() {
+    use serde_json::{json, Value};
+    for after_background in [false, true] {
+        let (mut e, log, connection) = claude_slash::start_claude();
+        let frame = |e: &mut Engine, v: Value| e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&v).unwrap() });
+        let stop = |connection, message: &str| Effect::StopDeliveryWait { session: A, connection, message: message.into() };
+        begin(&mut e, A, "first", "initial");
+        committed(&mut e, &log, A, "question");
+        committed(&mut e, &log, A, "next");
+        finish(&mut e, A, "first", TurnOutcome::Completed);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        e.effect(stop(connection, "question"));
+        e.written(connection, Some("question".into()));
+        let uuid = log.requests()[0]["uuid"].clone();
+        if after_background {
+            frame(&mut e, json!({"type":"system","subtype":"init"}));
+            e.effect(stop(connection, "question"));
+            assert!(e.sessions[&A].state.status().turn.is_some());
+            frame(&mut e, json!({"type":"result","subtype":"success","origin":{"kind":"peer"}}));
+        }
+        e.effect(stop(ConnectionId::fresh(), "question"));
+        e.effect(stop(connection, "other"));
+        assert_eq!(sent(&e, A), Delivery::Sent);
+        assert!(view(&log, A).pause.is_none());
+        e.effect(stop(connection, "question"));
+        e.effect(stop(connection, "question"));
+        assert_eq!(sent(&e, A), Delivery::Unconfirmed);
+        assert!(e.sessions[&A].waiting.is_none());
+        assert!(e.processes[&connection].adapter.response_deadline().is_none());
+        assert_eq!(view(&log, A).pause, Some(QueuePause::Stop));
+        frame(&mut e, json!({"type":"result","subtype":"success","user_message_uuid":uuid}));
+        assert_eq!(sent(&e, A), Delivery::Accepted);
+        assert!(e.sessions[&A].pending.is_none());
+        assert_eq!(view(&log, A).pause, Some(QueuePause::Stop));
+        assert_eq!(log.lines().len(), 1);
+        e.queue_action(A, "next".into(), QueueAction::Continue);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        e.written(connection, Some("next".into()));
+        e.effect(stop(connection, "question"));
+        assert_eq!(e.sessions[&A].waiting, Some("next".into()));
+        assert_eq!(log.requests()[1]["message"]["content"], "next");
+    }
+}
+
+#[test]
+fn third_review_unrelated_turn_cannot_release_queue_and_stale_notification_cannot_hold_chat() {
+    use serde_json::{json, Value};
+    for stale in [false, true] {
+        let (mut e, log, connection) = claude_slash::start_claude();
+        let frame = |e: &mut Engine, v: Value| e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&v).unwrap() });
+        begin(&mut e, A, "first", "initial");
+        committed(&mut e, &log, A, "question");
+        committed(&mut e, &log, A, "next");
+        finish(&mut e, A, "first", TurnOutcome::Completed);
+        if stale {
+            frame(&mut e, json!({"type":"system","subtype":"task_notification","task_id":"task","status":"completed"}));
+        }
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        e.written(connection, Some("question".into()));
+        let uuid = log.requests()[0]["uuid"].clone();
+        frame(&mut e, json!({"type":"assistant","message":{"id":"answer","content":[{"type":"text","text":"Reply"}]}}));
+        let mut result = json!({"type":"result","subtype":"success","result_index":0});
+        if !stale {
+            result["origin"] = json!({"kind":"auto-continuation"});
+        }
+        frame(&mut e, result);
+        assert_eq!(sent(&e, A), if stale { Delivery::Unconfirmed } else { Delivery::Sent });
+        assert!(e.sessions[&A].pending.is_none());
+        assert_eq!(e.sessions[&A].waiting.is_none(), stale);
+        assert_eq!(view(&log, A).pause.is_some(), stale);
+        if stale {
+            assert!(matches!(e.sessions[&A].state.transcript().live().next().unwrap().body, Body::User { .. }));
+        }
+        frame(&mut e, json!({"type":"result","subtype":"success","result_index":1,"num_turns":0,"result":"Blocked by hook","user_message_uuid":uuid}));
+        assert_eq!(sent(&e, A), Delivery::Accepted);
+        assert!(e.sessions[&A].state.transcript().live().any(|b| matches!(&b.body, Body::Notice { text, .. } if text == "Blocked by hook")));
+        assert!(e.sessions[&A].pending.is_some());
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        let messages: Vec<_> = log.requests().into_iter().filter(|v| v["type"] == "user").map(|v| v["message"]["content"].clone()).collect();
+        assert_eq!(messages, [json!("question"), json!("next")]);
+    }
+}
+
+#[test]
+fn followup_claude_queue_waits_for_the_right_prompt_and_recovers_after_a_late_uuid() {
+    use serde_json::{json, Value};
+    for (background, wait, echo) in [(false, 0, false), (true, 3000, true), (true, 121000, true)] {
+        let (mut e, log, connection) = claude_slash::start_claude();
+        let frame = |e: &mut Engine, v: Value| e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&v).unwrap() });
+        begin(&mut e, A, "first", "initial");
+        committed(&mut e, &log, A, "question");
+        committed(&mut e, &log, A, "next");
+        finish(&mut e, A, "first", TurnOutcome::Completed);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        e.written(connection, Some("question".into()));
+        let request = log.requests().remove(0);
+        if background {
+            frame(&mut e, json!({"type":"system","subtype":"task_notification","task_id":"task","status":"completed"}));
+            frame(&mut e, json!({"type":"assistant","message":{"id":"bg","content":[{"type":"text","text":"Background"}]}}));
+            frame(&mut e, json!({"type":"result","subtype":"success","result_index":0,"origin":{"kind":"task-notification","runId":"task"}}));
+            advance(&mut e, wait);
+            assert_eq!(sent(&e, A), if wait > 120000 { Delivery::Unconfirmed } else { Delivery::Sent });
+            assert_eq!(view(&log, A).pause.is_some(), wait > 120000);
+        }
+        let row = |e: &Engine| e.sessions[&A].state.transcript().live().find(|b| matches!(&b.body, Body::User { key, .. } if key.as_str() == "question")).unwrap().id;
+        let before = row(&e);
+        frame(&mut e, json!({"type":"system","subtype":"init"}));
+        frame(&mut e, json!({"type":"assistant","message":{"id":"reply","content":[{"type":"text","text":"Answer"}]}}));
+        assert!(e.sessions[&A].pending.is_none());
+        let mut result = json!({"type":"result","subtype":"success","result_index":1});
+        if echo {
+            result["user_message_uuid"] = request["uuid"].clone();
+        }
+        frame(&mut e, result.clone());
+        assert_eq!(sent(&e, A), Delivery::Accepted);
+        assert_eq!(row(&e), before);
+        assert!(view(&log, A).pause.is_none());
+        assert!(e.sessions[&A].pending.is_some());
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        e.written(connection, Some("next".into()));
+        frame(&mut e, result);
+        assert_eq!(e.sessions[&A].waiting, Some("next".into()));
+        let messages: Vec<_> = log.requests().into_iter().filter(|v| v["type"] == "user").map(|v| v["message"]["content"].clone()).collect();
+        assert_eq!(messages, [json!("question"), json!("next")]);
+    }
+}
+
+#[test]
+fn followup_late_replay_waits_for_completion_and_respects_stop_and_failure() {
+    use serde_json::{json, Value};
+    for (wait, pause) in [(3000, None), (121000, None), (121000, Some(QueuePause::Stop)), (121000, Some(QueuePause::Error))] {
+        let (mut e, log, connection) = claude_slash::start_claude();
+        let frame = |e: &mut Engine, v: Value| e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&v).unwrap() });
+        let session = match e.sessions[&A].spec().open {
+            Open::New { wanted } | Open::Resume(wanted) => wanted,
+            _ => panic!(),
+        };
+        begin(&mut e, A, "first", "initial");
+        committed(&mut e, &log, A, "question");
+        committed(&mut e, &log, A, "next");
+        finish(&mut e, A, "first", TurnOutcome::Completed);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        e.written(connection, Some("question".into()));
+        let request = log.requests().remove(0);
+        frame(&mut e, json!({"type":"result","subtype":"success","result_index":0,"origin":{"kind":"task-notification"}}));
+        advance(&mut e, wait);
+        if pause == Some(QueuePause::Stop) {
+            e.pause_queue(A, QueuePause::Stop);
+        }
+        let replay = json!({"type":"user","uuid":request["uuid"],"isReplay":true,"session_id":session.as_str(),"message":request["message"]});
+        frame(&mut e, replay.clone());
+        frame(&mut e, replay);
+        assert_eq!(sent(&e, A), Delivery::Accepted);
+        assert!(e.sessions[&A].state.status().turn.is_none() && e.sessions[&A].pending.is_none());
+        frame(&mut e, json!({"type":"result","subtype":"success","result_index":1,"origin":{"kind":"task-notification"}}));
+        assert!(e.sessions[&A].pending.is_none());
+        frame(&mut e, json!({"type":"result","subtype":"success","is_error":pause == Some(QueuePause::Error),"result_index":2,"user_message_uuid":request["uuid"]}));
+        assert_eq!(view(&log, A).pause, pause);
+        assert_eq!(e.sessions[&A].pending.is_some(), pause.is_none());
+        assert_eq!(log.requests().iter().filter(|v| v["type"] == "user").count(), 1);
+    }
+}
+
+#[test]
+fn claude_review_background_queue_recovers_after_hook_or_interrupt_with_and_without_echo() {
+    use serde_json::{json, Value};
+    for (echo, stop, hook) in [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true), (true, false, true)] {
+        let (mut e, log, connection) = claude_slash::start_claude();
+        let frame = |e: &mut Engine, v: Value| e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&v).unwrap() });
+        begin(&mut e, A, "first", "initial");
+        committed(&mut e, &log, A, "question");
+        committed(&mut e, &log, A, "next");
+        finish(&mut e, A, "first", TurnOutcome::Completed);
+        frame(&mut e, json!({"type":"system","subtype":"task_notification","task_id":"task","status":"completed"}));
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        e.written(connection, Some("question".into()));
+        let first = serde_json::from_slice::<Value>(&log.lines()[0].1).unwrap();
+        assert_eq!(first["message"]["content"], "question");
+        frame(&mut e, json!({"type":"system","subtype":"init"}));
+        if hook {
+            frame(&mut e, json!({"type":"system","subtype":"hook_response","hook_event":"UserPromptSubmit","exit_code":2}));
+        }
+        let mut result = json!({"type":"result","subtype":"success","result_index":0,"origin":{"kind":"task-notification","runId":"task"}});
+        if echo {
+            result["user_message_uuids"] = json!([first["uuid"]]);
+        }
+        if stop {
+            e.command(CommandEnvelope { session: A, connection, command: AgentCommand::Interrupt { turn: "t1".into() } });
+            e.written(connection, None);
+            result["terminal_reason"] = json!("aborted_streaming");
+            result["is_error"] = json!(true);
+        }
+        frame(&mut e, result);
+        advance(&mut e, 121000);
+        assert!(e.sessions[&A].waiting.is_none());
+        assert_eq!(sent(&e, A), if echo { Delivery::Accepted } else { Delivery::Unconfirmed });
+        if stop || !echo {
+            assert!(view(&log, A).pause.is_some());
+            assert_eq!(view(&log, A).items.len(), 1);
+            e.queue_action(A, "next".into(), QueueAction::Continue);
+        }
+        assert!(e.sessions[&A].pending.is_some());
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        let messages: Vec<_> = log.lines().iter().map(|(_, line)| serde_json::from_slice::<Value>(line).unwrap()).filter(|v| v["type"] == "user").collect();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1]["message"]["content"], "next");
+        assert_ne!(messages[1]["uuid"], first["uuid"]);
+        e.written(connection, Some("next".into()));
+        frame(&mut e, json!({"type":"result","subtype":"success","result_index":1,"user_message_uuid":messages[1]["uuid"]}));
+        assert!(e.sessions[&A].waiting.is_none() && e.sessions[&A].state.status().turn.is_none());
+    }
+}
+
+#[test]
+fn claude_review_late_replay_after_background_result_does_not_invent_an_active_turn() {
+    use serde_json::{json, Value};
+    let (mut e, log, connection) = claude_slash::start_claude();
+    let frame = |e: &mut Engine, v: Value| e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&v).unwrap() });
+    let session = match e.sessions[&A].spec().open {
+        Open::New { wanted } | Open::Resume(wanted) => wanted,
+        _ => panic!(),
+    };
+    begin(&mut e, A, "first", "initial");
+    committed(&mut e, &log, A, "question");
+    committed(&mut e, &log, A, "next");
+    finish(&mut e, A, "first", TurnOutcome::Completed);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.written(connection, Some("question".into()));
+    let request = log.requests().remove(0);
+    frame(&mut e, json!({"type":"system","subtype":"task_notification","task_id":"task","status":"completed"}));
+    frame(&mut e, json!({"type":"result","subtype":"success","origin":{"kind":"task-notification"}}));
+    frame(&mut e, json!({"type":"user","uuid":request["uuid"],"isReplay":true,"session_id":session.as_str(),"message":request["message"]}));
+    advance(&mut e, 5000);
+    assert_eq!(sent(&e, A), Delivery::Accepted);
+    assert!(e.sessions[&A].state.status().turn.is_none());
+    assert!(e.sessions[&A].waiting.is_none());
+    assert_eq!(log.lines().len(), 1);
+    assert_eq!(view(&log, A).pause, Some(QueuePause::ChangedTurn));
+    e.queue_action(A, "next".into(), QueueAction::Continue);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(log.requests()[1]["message"]["content"], "next");
+}
+
+#[test]
+fn claude_review_hook_stop_and_enqueue_in_any_order_leave_the_next_prompt_sendable() {
+    use serde_json::{json, Value};
+    use Step::*;
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Hook,
+        Stop,
+        Enqueue,
+    }
+    for order in [[Hook, Stop, Enqueue], [Hook, Enqueue, Stop], [Stop, Enqueue, Hook], [Stop, Hook, Enqueue], [Enqueue, Hook, Stop], [Enqueue, Stop, Hook]] {
+        for echo in [false, true] {
+            let (mut e, log, connection) = claude_slash::start_claude();
+            let frame = |e: &mut Engine, v: Value| e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&v).unwrap() });
+            e.effect(Effect::Submit(submit(A)));
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+            e.written(connection, Some("msg".into()));
+            let first = serde_json::from_slice::<Value>(&log.lines()[0].1).unwrap();
+            frame(&mut e, json!({"type":"system","subtype":"task_notification","task_id":"task","status":"completed"}));
+            frame(&mut e, json!({"type":"system","subtype":"init"}));
+            for step in order {
+                match step {
+                    Hook => frame(&mut e, json!({"type":"system","subtype":"hook_response","hook_event":"UserPromptSubmit","exit_code":2})),
+                    Stop => {
+                        e.command(CommandEnvelope { session: A, connection, command: AgentCommand::Interrupt { turn: "t1".into() } });
+                        e.written(connection, None);
+                    }
+                    Enqueue => committed(&mut e, &log, A, "next"),
+                }
+            }
+            let mut end = json!({"type":"result","terminal_reason":"aborted_tools","is_error":true,"origin":{"kind":"task-notification"}});
+            if echo {
+                end["user_message_uuid"] = first["uuid"].clone();
+            }
+            frame(&mut e, end);
+            advance(&mut e, 121000);
+            assert!(e.sessions[&A].waiting.is_none(), "{order:?} {echo}");
+            assert_eq!(sent(&e, A), if echo { Delivery::Accepted } else { Delivery::Unconfirmed });
+            assert_eq!(view(&log, A).pause, Some(QueuePause::Stop));
+            e.queue_action(A, "next".into(), QueueAction::Continue);
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+            let lines = log.lines();
+            assert_eq!(lines.len(), 3);
+            assert_eq!(serde_json::from_slice::<Value>(&lines[2].1).unwrap()["message"]["content"], "next");
+        }
+    }
+}
+
+#[test]
+fn claude_background_result_cannot_release_the_next_queued_message() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    begin(&mut e, A, "first", "initial");
+    committed(&mut e, &log, A, "question");
+    committed(&mut e, &log, A, "next");
+    finish(&mut e, A, "first", TurnOutcome::Completed);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.written(conn, Some("question".into()));
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "auto".into(), origin: TurnOrigin::Unknown });
+    event(&mut e, A, AgentEvent::BackgroundTurn { turn: "auto".into(), id: Some("worker".into()), pending: "question".into() });
+    finish(&mut e, A, "auto", TurnOutcome::Completed);
+    e.drive_queue(A);
+    assert_eq!(sent(&e, A), Delivery::Sent);
+    assert_eq!(log.lines().len(), 1);
+    assert!(!view(&log, A).busy);
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "user".into(), origin: TurnOrigin::Unknown });
+    event(&mut e, A, AgentEvent::MessageAccepted { key: "question".into() });
+    event(&mut e, A, AgentEvent::UserTurnConfirmed { turn: "user".into(), message: "question".into() });
+    finish(&mut e, A, "user", TurnOutcome::Completed);
+    assert_eq!(sent(&e, A), Delivery::Accepted);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(log.lines().len(), 2);
+}
+
+#[test]
 fn steer_from_queue_is_targeted_and_committed_before_dispatch() {
     for kind in [ProviderKind::Codex, ProviderKind::Claude] {
         let (mut e, log) = engine();
@@ -796,6 +1114,25 @@ fn earlier_settings_failure_cannot_undo_newer_saved_effort() {
     e.ack(Ack { ticket: failed, result: Err(Error::Busy) });
     assert_eq!(e.sessions[&A].meta.settings.effort.as_deref(), Some("high"));
     assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u,Update::SettingsSaved{session:A,settled:Some(s),success:false} if s.effort.as_deref()==Some("high"))));
+}
+
+#[test]
+fn active_clear_waits_for_claude_write_but_does_not_require_a_result_uuid() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    e.effect(Effect::Submit(submit(A)));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "live".into(), origin: TurnOrigin::Unknown });
+    e.publish(true);
+    let revision = e.sessions[&A].published;
+    let clear = || Effect::ClearSession { session: A, connection: Some(conn), turn: Some("live".into()), revision };
+    e.effect(clear());
+    assert!(e.sessions.contains_key(&A));
+    e.written(conn, Some("msg".into()));
+    assert_eq!(sent(&e, A), Delivery::Sent);
+    e.effect(clear());
+    assert!(!e.sessions.contains_key(&A));
+    assert!(e.storage.clearing(A));
 }
 
 #[test]
@@ -1620,4 +1957,38 @@ fn a_reply_that_explains_an_earlier_end_cancels_the_wait() {
     ack(&mut e, last_submit(&log));
     finish_other_writes(&mut e, connection);
     assert_eq!(codex_starts(&log), ["head", "second", "beta"]);
+}
+
+#[test]
+fn a_claude_follow_up_waits_for_the_direct_message_across_a_background_turn() {
+    use serde_json::{json, Value};
+    for stage in 0..3 {
+        let (mut e, log, connection) = claude_slash::start_claude();
+        let frame = |e: &mut Engine, v: Value| e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&v).unwrap() });
+        e.effect(Effect::Submit(Submission { message: "question".into(), ..submit(A) }));
+        ack(&mut e, last_submit(&log));
+        e.written(connection, Some("question".into()));
+        let uuid = log.requests()[0]["uuid"].clone();
+        if stage == 0 {
+            follow_up(&mut e, &log);
+        }
+        frame(&mut e, json!({"type":"system","subtype":"init"}));
+        if stage == 1 {
+            follow_up(&mut e, &log);
+        }
+        frame(&mut e, json!({"type":"result","subtype":"success","origin":{"kind":"peer"}}));
+        if stage == 2 {
+            follow_up(&mut e, &log);
+        }
+        assert_eq!(sent(&e, A), Delivery::Sent, "{stage}");
+        assert!(e.sessions[&A].pending.is_none(), "{stage}");
+        assert_eq!((view(&log, A).pause, view(&log, A).items.len()), (None, 1), "{stage}");
+        frame(&mut e, json!({"type":"result","subtype":"success","user_message_uuid":uuid}));
+        assert_eq!(sent(&e, A), Delivery::Accepted, "{stage}");
+        ack(&mut e, last_submit(&log));
+        e.written(connection, Some("beta".into()));
+        let messages: Vec<_> = log.requests().into_iter().filter(|v| v["type"] == "user").map(|v| v["message"]["content"].clone()).collect();
+        assert_eq!(messages.len(), 2, "{stage}");
+        assert_eq!(messages[1], json!("beta"));
+    }
 }

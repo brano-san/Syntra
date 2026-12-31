@@ -33,6 +33,7 @@ pub struct Claude {
     workers: Vec<Worker>,
     wake: Vec<Value>,
     origin: Option<Value>,
+    prompt_uuid: Option<String>,
     slow: Option<Slow>,
     ask: Option<Ask>,
     check_next_tool: bool,
@@ -85,6 +86,7 @@ impl Claude {
             workers: vec![],
             wake: vec![],
             origin: None,
+            prompt_uuid: None,
             slow: None,
             ask: None,
             check_next_tool: false,
@@ -215,6 +217,8 @@ impl Claude {
         result["session_id"] = json!(self.session);
         if let Some(run) = self.origin.take() {
             result["origin"] = json!({"kind":"task-notification","producer":"session-task","runId":run});
+        } else if let Some(uuid) = self.prompt_uuid.take() {
+            result["user_message_uuid"] = json!(uuid);
         }
         result["uuid"] = json!(id());
         result["written_at"] = json!(now());
@@ -224,6 +228,7 @@ impl Claude {
         result["permission_denials"] = std::mem::take(&mut self.denials).into();
         let mut stats = self.templates["stats"].clone();
         stats["canonicalModel"] = json!(self.model);
+        stats["inputTokens"] = json!(2);
         stats["outputTokens"] = json!(1);
         result["model_usage_since_last_result"] = json!({(&self.model):stats});
         self.index += 1;
@@ -536,6 +541,12 @@ impl Claude {
     }
     fn prompt(&mut self, v: &Value) -> io::Result<()> {
         let input = &v["message"]["content"];
+        if input == "hold before turn" {
+            return Ok(());
+        }
+        if self.replay && v["priority"] == "next" && self.slow.is_some() && input == "hold until stop" {
+            return Ok(());
+        }
         if self.replay || self.slow.is_some() || self.ask.is_some() || self.burst.len() != 0 {
             let mut echo = self.user(input.clone());
             echo["isReplay"] = json!(true);
@@ -556,6 +567,7 @@ impl Claude {
             return Ok(());
         }
         let arrived = super::receipt(input);
+        self.prompt_uuid = v["uuid"].as_str().map(str::to_owned);
         self.begin()?;
         if let Some(reply) = arrived {
             return self.answer(&reply);

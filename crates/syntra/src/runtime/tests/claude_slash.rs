@@ -1,7 +1,7 @@
 use super::*;
 use syntra_providers::claude::ClaudeAdapter;
 
-fn start_claude() -> (Engine, Arc<Log>, ConnectionId) {
+pub(super) fn start_claude() -> (Engine, Arc<Log>, ConnectionId) {
     let (mut e, log) = engine();
     let conn = start(&mut e, &log, A, ProviderKind::Claude);
     let mut adapter = ClaudeAdapter::new(conn, A, e.sessions[&A].spec());

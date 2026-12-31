@@ -1,4 +1,4 @@
-use crate::transcript::{Block, BlockId, BlockKind, Body, Patch};
+use crate::transcript::{Block, BlockId, BlockKind, Body, Delivery, Patch};
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -184,6 +184,24 @@ impl Document {
                 } else {
                     Applied::Changed(id)
                 }
+            }
+            Patch::ConfirmDelivery { block: id, revision, key } => {
+                if self.known_revision(id).is_some_and(|known| known >= revision) {
+                    return Applied::Nothing;
+                }
+                if let Some(loaded) = self.loaded.get_mut(&id.0) {
+                    let block = Arc::make_mut(&mut loaded.block);
+                    if let Body::User { key: k, delivery, .. } = &mut block.body {
+                        if *k == key && *delivery == Delivery::Unconfirmed {
+                            *delivery = Delivery::Accepted;
+                            block.revision = revision;
+                            return Applied::Changed(id);
+                        }
+                    }
+                    self.forget(id);
+                }
+                self.required.insert(id.0, revision);
+                Applied::Missing(id)
             }
             Patch::FinishReply { block: id, revision, duration, summary } => {
                 if self.known_revision(id).is_some_and(|known| known >= revision) {

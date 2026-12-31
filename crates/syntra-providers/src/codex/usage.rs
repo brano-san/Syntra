@@ -51,6 +51,6 @@ impl Meter {
         let total = total.filter(|n| input.zip(output).is_none_or(|(i, o)| i.checked_add(o) == Some(*n)));
         let cached_input = cached_input.filter(fits);
         let cache_write = cache_write.filter(fits).filter(|n| cached_input.is_none_or(|cached| cached.checked_add(*n).is_some_and(|sum| fits(&sum))));
-        Some(TurnUsage { input, output, cached_input, cache_write, reasoning, total, partial: self.partial || input.is_none() || output.is_none(), api_list_usd_micros: None })
+        Some(TurnUsage { input, output, cached_input, cache_write, reasoning, total, partial: self.partial || input.is_none() || output.is_none(), ..Default::default() })
     }
 }

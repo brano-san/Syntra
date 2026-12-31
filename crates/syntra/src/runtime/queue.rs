@@ -18,6 +18,7 @@ fn settings_applied(session: &Session) -> bool {
 
 enum Gate {
     Paused(QueuePause),
+    Unconfirmed(ConnectionId, NativeId),
     Turn(ConnectionId, NativeId),
     Validating(ConnectionId),
     Ready(ConnectionId),
@@ -74,7 +75,7 @@ fn after_submission(session: &Session, connection: ConnectionId) -> Option<Gate>
     }
     match &turn.origin {
         TurnOrigin::User { message } if session.messages.back() == Some(message) => Some(Gate::Turn(connection, turn.id.clone())),
-        TurnOrigin::Unknown if session.meta.provider == ProviderKind::Codex => unconfirmed.map(|u| confirming(&u.message, &turn.id, false)),
+        TurnOrigin::Unknown if matches!(session.meta.provider, ProviderKind::Codex | ProviderKind::Claude) => unconfirmed.map(|u| confirming(&u.message, &turn.id, false)),
         _ => None,
     }
 }
@@ -119,7 +120,11 @@ impl Engine {
         let waiting = self.waits(id);
         let Some(q) = self.queues.get_mut(&id) else { return };
         q.waiting = waiting;
-        let pause = if let Gate::Paused(reason) = q.gate { Some(reason) } else { None };
+        let pause = match q.gate {
+            Gate::Paused(reason) => Some(reason),
+            Gate::Unconfirmed(..) => Some(QueuePause::ChangedTurn),
+            _ => None,
+        };
         let state = QueueView { items: q.items.clone(), pause, waiting, busy: q.busy() };
         if state.items.is_empty() && !state.busy {
             self.queues.remove(&id);
@@ -357,7 +362,7 @@ impl Engine {
 
     fn change_queue(&mut self, id: SessionId, edit: QueueEdit) {
         let Some(q) = self.queues.get_mut(&id) else { return };
-        if !matches!(edit, QueueEdit::Add(_) | QueueEdit::Finish { .. }) && matches!(q.gate, Gate::Validating(_) | Gate::Ready(_)) {
+        if !matches!(edit, QueueEdit::Add(_) | QueueEdit::Finish { .. }) && matches!(q.gate, Gate::Validating(_) | Gate::Ready(_) | Gate::Unconfirmed(..)) {
             q.gate = Gate::Paused(QueuePause::ChangedTurn);
         }
         q.editing = true;
@@ -484,7 +489,7 @@ impl Engine {
             QueueAction::Continue => {
                 let blocked = match self.sessions.get(&id) {
                     None => Some(routing::MISSING_SESSION),
-                    Some(_) if index != 0 || !matches!(q.gate, Gate::Paused(_)) => Some(phrase!("Only the first message in a paused queue can resume sending.", "Продолжить отправку можно только с первого сообщения приостановленной очереди.")),
+                    Some(_) if index != 0 || !matches!(q.gate, Gate::Paused(_) | Gate::Unconfirmed(..)) => Some(phrase!("Only the first message in a paused queue can resume sending.", "Продолжить отправку можно только с первого сообщения приостановленной очереди.")),
                     Some(s) if s.failed => Some(routing::SAVE_FAILED),
                     Some(s) if s.meta.archived => Some(ARCHIVED),
                     Some(s) if !self.settings.enabled(s.meta.provider) => Some(routing::DISABLED),
@@ -632,9 +637,10 @@ impl Engine {
         }
         let status = s.state.status();
         let reason = match event {
+            AgentEvent::TurnStarted { .. } if matches!(q.gate, Gate::Unconfirmed(..)) => return,
             AgentEvent::TurnStarted { turn, origin } if !s.during(turn) => {
                 if let (Gate::Starting(c, key), TurnOrigin::Unknown) = (&q.gate, origin) {
-                    if *c == conn && s.meta.provider == ProviderKind::Codex && q.sending.is_none() {
+                    if *c == conn && matches!(s.meta.provider, ProviderKind::Codex | ProviderKind::Claude) && q.sending.is_none() {
                         q.gate = Gate::Confirming { connection: conn, message: key.clone(), turn: turn.clone(), completed: false };
                         return;
                     }
@@ -647,8 +653,31 @@ impl Engine {
                 }
                 QueuePause::ChangedTurn
             }
+            AgentEvent::UserTurnConfirmed { turn, message } if s.meta.provider == ProviderKind::Claude && s.during(turn) => {
+                if matches!(&q.gate, Gate::Unconfirmed(c, key) if *c == conn && key == message) {
+                    q.gate = Gate::Turn(conn, turn.clone());
+                    self.show_queue(id);
+                } else if matches!(&q.gate, Gate::Confirming { connection, message: key, turn: current, .. } if *connection == conn && key == message && current == turn) {
+                    q.gate = Gate::Turn(conn, turn.clone());
+                }
+                return;
+            }
+            AgentEvent::MessageAccepted { key } if s.meta.provider == ProviderKind::Claude && status.turn.is_none() && matches!(&q.gate, Gate::Starting(c, message) if *c == conn && message == key) => {
+                q.gate = Gate::Unconfirmed(conn, key.clone());
+                self.show_queue(id);
+                return;
+            }
+            AgentEvent::MessageUnconfirmed { key } if s.waiting.as_ref() == Some(key) => {
+                if s.meta.provider == ProviderKind::Claude {
+                    q.gate = Gate::Unconfirmed(conn, key.clone());
+                    self.show_queue(id);
+                    return;
+                }
+                QueuePause::ChangedTurn
+            }
             AgentEvent::TurnEnded { turn, outcome } if s.during(turn) => {
-                if !matches!(&q.gate, Gate::Turn(c,t) | Gate::Confirming { connection: c, turn: t, .. } if *c==conn && t==turn) {
+                let unconfirmed = matches!(q.gate, Gate::Unconfirmed(c, _) if c == conn);
+                if !unconfirmed && !matches!(&q.gate, Gate::Turn(c,t) | Gate::Confirming { connection: c, turn: t, .. } if *c==conn && t==turn) {
                     QueuePause::ChangedTurn
                 } else if status.turn.as_ref().is_some_and(|t| t.interrupting) || *outcome == TurnOutcome::Interrupted {
                     QueuePause::Stop
@@ -658,6 +687,11 @@ impl Engine {
                     QueuePause::Settings
                 } else if status.approvals.iter().any(|a| !a.answered || a.worker.is_some()) {
                     QueuePause::Approval
+                } else if unconfirmed {
+                    return;
+                } else if let Some(message) = s.waiting.as_ref().filter(|key| s.meta.provider == ProviderKind::Claude && (matches!(q.gate, Gate::Confirming { .. }) || s.state.transcript().is_sent_prompt(key))) {
+                    q.gate = Gate::Starting(conn, message.clone());
+                    return;
                 } else if let Gate::Confirming { completed, .. } = &mut q.gate {
                     *completed = true;
                     return;
@@ -680,6 +714,9 @@ impl Engine {
     }
 
     pub(super) fn confirm_turn(&mut self, id: SessionId, conn: ConnectionId, message: &NativeId, bytes: &[u8]) {
+        if self.sessions.get(&id).is_some_and(|s| s.meta.provider == ProviderKind::Claude) {
+            return;
+        }
         #[derive(serde::Deserialize)]
         struct Reply {
             result: Started,

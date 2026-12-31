@@ -1133,6 +1133,11 @@ impl App {
             A::CancelWakeupWait(session, connection, at_ms) => self.effects.push(Effect::CancelWakeupWait { session, connection, at_ms }),
             A::ForceStop(session, connection, turn, members) => self.effects.push(Effect::ForceStop { session, connection, turn, members }),
             A::Stop(session, connection, turn) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::Interrupt { turn } })),
+            A::StopDeliveryWait(session, connection, message) => {
+                if self.chats.get(&session).and_then(Chat::delivery_wait).is_some_and(|(conn, key)| conn == connection && key == message) {
+                    self.effects.push(Effect::StopDeliveryWait { session, connection, message });
+                }
+            }
             A::StopGroup(session, connection, kind, confirmed) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::StopWorkers { kind, confirmed } })),
             A::Answer(session, id, option) => self.route(Effect::Agent(CommandEnvelope { session, connection: id.connection, command: AgentCommand::ResolveApproval { id, option, answers: Answers::default(), note: None } })),
             A::Stream(id, w) => self.stream(id, w),

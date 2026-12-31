@@ -4,6 +4,7 @@ mod slash;
 mod suggestions;
 mod lifecycle;
 mod limits;
+mod audit;
 use syntra_core::session::SessionState;
 use syntra_core::target::{Target, TargetPath};
 use syntra_core::transcript::{Body, Delivery, Transcript};
@@ -122,8 +123,11 @@ fn replay(fixture: &str, size: usize, repeat: usize) -> Replay {
                     let text: Arc<str> = string(&v["message"], "content").into();
                     state.queue_message(t, message.clone(), text.clone(), vec![], false);
                     a.command(t, SESSION, AgentCommand::Send { message: message.clone(), text, attachments: vec![], settings: Default::default() }, &mut out);
-                    assert_eq!(parsed(&out.lines[0]), v);
+                    let mut request = parsed(&out.lines[0]);
+                    assert_eq!(request.as_object_mut().unwrap().remove("uuid").unwrap().as_str().unwrap().len(), 36);
+                    assert_eq!(request, v);
                     assert_eq!(out.lines[0].message, Some(message.clone()));
+                    a.written(&message, &mut out);
                     state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: t, scope: Scope::Foreground, event: AgentEvent::MessageSent { key: message } });
                 }
                 "control_request" => {
@@ -169,6 +173,9 @@ fn replay(fixture: &str, size: usize, repeat: usize) -> Replay {
             assert!(!matches!(routed.event, AgentEvent::Notice { .. } | AgentEvent::CommandRejected { .. }), "{:?}", routed.event);
             if let (Scope::Foreground, AgentEvent::TurnStarted { origin, .. }) = (&routed.scope, &routed.event) {
                 origins.push(origin.clone())
+            }
+            if let (Scope::Foreground, AgentEvent::UserTurnConfirmed { message, .. }) = (&routed.scope, &routed.event) {
+                *origins.last_mut().unwrap() = TurnOrigin::User { message: message.clone() };
             }
             events.push((routed.scope.clone(), routed.event.clone()));
             state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: t, scope: routed.scope, event: routed.event });
@@ -253,7 +260,7 @@ fn run1_transcript_worker_history_and_quota() {
             _ => panic!(),
         })
         .collect::<Vec<_>>();
-    assert_eq!(comments, [None, Some(342 + 95), Some(48)]);
+    assert_eq!(comments, [None, Some(346 + 95), Some(48)]);
     assert_eq!(r.active.iter().map(|a| (a.agents, a.tasks)).collect::<Vec<_>>(), [(0, 0), (1, 0), (1, 1), (0, 1), (0, 0)]);
     assert_eq!(r.active.iter().map(|a| a.indicator()).collect::<Vec<_>>(), [None, Some(Indicator::Agents(1)), Some(Indicator::Agents(1)), Some(Indicator::Tasks(1)), None]);
     assert_eq!(state.status().context.unwrap().window_tokens, Some(1000000));
@@ -436,9 +443,12 @@ fn settings_are_confirmed_one_by_one_and_refusal_never_sends() {
     let out = reply(&mut a, &parsed(&out.lines[0])["request_id"], json!({}));
     assert_eq!(out.lines.len(), 1);
     assert_eq!(out.lines[0].message, Some("p".into()));
+    a.written(&"p".into(), &mut Outbox::default());
     let started = input(&mut a, json!({"type":"system","subtype":"init"}));
-    assert!(matches!(&started.events[0].event,AgentEvent::MessageAccepted{key} if key.as_str()=="p"));
+    assert!(matches!(&started.events[0].event, AgentEvent::TurnStarted { origin: TurnOrigin::Unknown, .. }));
     rejected(&cmd(&mut a, send("q", Default::default())), RejectReason::Busy);
+    let reply = input(&mut a, json!({"type":"result","subtype":"success"}));
+    assert!(matches!(&reply.events[0].event,AgentEvent::MessageAccepted{key} if key.as_str()=="p"));
 }
 
 #[test]
@@ -1304,7 +1314,7 @@ fn effort_rejection_reports_last_accepted_and_does_not_send_text() {
 fn turn_usage_uses_result_not_session_or_context_and_only_prices_metered_api() {
     for (provider, subscription, source, basis, input_count, price) in [
         ("firstParty", None, "ANTHROPIC_API_KEY", "list", 10, Some(1234)),
-        ("firstParty", None, "ANTHROPIC_API_KEY", "list", 19, None),
+        ("firstParty", None, "ANTHROPIC_API_KEY", "list", 19, Some(1234)),
         ("firstParty", Some("pro"), "ANTHROPIC_API_KEY", "list", 10, None),
         ("firstParty", None, "unknown", "list", 10, None),
         ("firstParty", None, "ANTHROPIC_API_KEY", "unknown", 10, None),
@@ -1319,7 +1329,7 @@ fn turn_usage_uses_result_not_session_or_context_and_only_prices_metered_api() {
         "model_usage_since_last_result":{"m":{"provider":"firstParty","costBasis":basis,"costUSD":0.001234,"inputTokens":input_count,"cacheReadInputTokens":3,"cacheCreationInputTokens":5,"outputTokens":4}}});
         let out = input(&mut a, result.clone());
         let Some(AgentEvent::TurnUsage { usage, turn }) = out.events.iter().map(|e| &e.event).find(|e| matches!(e, AgentEvent::TurnUsage { .. })) else { panic!() };
-        assert_eq!(*usage, TurnUsage { input: Some(18), output: Some(4), cached_input: Some(3), cache_write: Some(5), api_list_usd_micros: price, partial: false, ..Default::default() });
+        assert_eq!(*usage, TurnUsage { input: Some(input_count + 8), output: Some(4), cached_input: Some(3), cache_write: Some(5), api_list_usd_micros: price, main_agent_tokens: Some(22), usage_source: Some(UsageSource::ModelTotals), ..Default::default() });
         assert!(out.events.iter().any(|e| matches!(&e.event,AgentEvent::TurnEnded{turn:id,..} if id==turn)));
         assert!(input(&mut a, result).events.is_empty());
     }

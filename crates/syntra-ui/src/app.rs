@@ -320,6 +320,7 @@ enum Action {
     Side(SessionId, side::Op),
     Submit(SessionId, Option<(ConnectionId, NativeId)>),
     Stop(SessionId, ConnectionId, NativeId),
+    StopDeliveryWait(SessionId, ConnectionId, NativeId),
     Stream(SessionId, Option<NativeId>),
     StopVisible(SessionId, ConnectionId, WorkerKind, WorkerRun),
     ReadVisible(SessionId, ConnectionId, WorkerRun),
@@ -575,6 +576,7 @@ struct Chat {
     attaching: usize,
     strip: composer::Strip,
     queued: Option<(NativeId, u64)>,
+    sent_prompt: Option<NativeId>,
 }
 impl Chat {
     fn current(&self) -> Option<&Stream> {
@@ -593,13 +595,19 @@ impl Chat {
     fn live(&self) -> Option<(ConnectionId, NativeId)> {
         Some((self.status.connection?, self.status.turn.as_ref()?.id.clone()))
     }
+    fn delivery_wait(&self) -> Option<(ConnectionId, NativeId)> {
+        if self.meta.provider != ProviderKind::Claude || self.scope != Scope::Foreground || self.clearing.is_some() || self.status.link != Link::Ready || self.status.turn.is_some() {
+            return None;
+        }
+        Some((self.status.connection?, self.sent_prompt.clone()?))
+    }
     fn can_steer(&self) -> bool {
-        self.meta.provider == ProviderKind::Codex
-            && self.status.link == Link::Ready
-            && self.status.ready.as_ref().is_some_and(|r| r.capabilities.steer)
-            && self.status.approvals.is_empty()
-            && self.interrupt.is_none()
-            && self.status.turn.as_ref().is_some_and(|t| !t.interrupting)
+        let supported = match self.meta.provider {
+            ProviderKind::Codex => true,
+            ProviderKind::Claude => self.queued.is_none() && self.editor.draft.attachments.is_empty() && claude_slash_name(&self.editor.draft.text).is_none() && self.status.turn.as_ref().is_some_and(|t| matches!(t.origin, TurnOrigin::User { .. })),
+            ProviderKind::Acp(_) => false,
+        };
+        supported && self.status.link == Link::Ready && self.status.ready.as_ref().is_some_and(|r| r.capabilities.steer) && self.status.approvals.is_empty() && self.interrupt.is_none() && self.status.turn.as_ref().is_some_and(|t| !t.interrupting)
     }
 }
 struct PendingFolder {

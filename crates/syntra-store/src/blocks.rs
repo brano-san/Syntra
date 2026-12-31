@@ -13,7 +13,7 @@ use OperationField::{Diff, Input, Output};
 mod tests;
 pub(super) mod turns;
 
-const BODY_VERSION: u8 = 5;
+const BODY_VERSION: u8 = 6;
 const BASE: i64 = -1;
 const KINDS: [BlockKind; 8] = [BlockKind::User, BlockKind::Assistant, BlockKind::Work, BlockKind::Plan, BlockKind::Approval, BlockKind::Image, BlockKind::Notice, BlockKind::Boundary];
 
@@ -75,7 +75,7 @@ struct LegacySummary {
     agents: Option<u32>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 struct LegacyUsage {
     input: Option<u64>,
     output: Option<u64>,
@@ -83,6 +83,26 @@ struct LegacyUsage {
     cache_write: Option<u64>,
     api_list_usd_micros: Option<u64>,
     partial: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct UsageV5(LegacyUsage, Option<u64>, Option<u64>);
+
+pub(crate) fn upgrade_summary(old: syntra_core::transcript::TurnSummary<UsageV5>) -> syntra_core::transcript::TurnSummary {
+    use syntra_core::transcript::TurnSummary;
+    let TurnSummary { started_ms, ended_ms, model, effort, usage, commands, succeeded, failed, files, added, removed, agents, fast, tools, images, tool_ms, wait_ms, reads, completed_agents, first_text_ms } = old;
+    let usage = usage.map(|UsageV5(LegacyUsage { input, output, cached_input, cache_write, api_list_usd_micros, partial }, reasoning, total)| syntra_core::event::TurnUsage {
+        input,
+        output,
+        cached_input,
+        cache_write,
+        api_list_usd_micros,
+        partial,
+        reasoning,
+        total,
+        ..Default::default()
+    });
+    TurnSummary { started_ms, ended_ms, model, effort, usage, commands, succeeded, failed, files, added, removed, agents, fast, tools, images, tool_ms, wait_ms, reads, completed_agents, first_text_ms }
 }
 
 impl LegacySummary {
@@ -109,6 +129,14 @@ pub fn historical_summary(db: &Connection, session: SessionId, turn: &syntra_cor
 
 pub fn body(bytes: &[u8]) -> Result<Body> {
     let (&version, data) = bytes.split_first().ok_or(Error::InvalidData)?;
+    if version == 5 {
+        let (kind, fields) = postcard::take_from_bytes::<u32>(data)?;
+        if matches!(KINDS.get(kind as usize), Some(BlockKind::Assistant)) {
+            let (key, text, complete, duration_ms, summary): (_, String, bool, Option<u64>, Option<syntra_core::transcript::TurnSummary<UsageV5>>) = decode(fields)?;
+            return Ok(Body::Assistant { key, text, complete, duration_ms, summary: summary.map(upgrade_summary).map(Arc::new) });
+        }
+        return decode(data);
+    }
     if version == 4 {
         let (kind, fields) = postcard::take_from_bytes::<u32>(data)?;
         if matches!(KINDS.get(kind as usize), Some(BlockKind::Assistant)) {
@@ -170,6 +198,7 @@ struct Updates<'a> {
     put: Option<(&'a Block, BlockMeta)>,
     text: Vec<&'a Patch>,
     reply: Option<&'a Patch>,
+    delivery: Option<&'a Patch>,
     output: Vec<&'a Patch>,
 }
 pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> Result<()> {
@@ -214,6 +243,7 @@ pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> R
                             }
                         }
                         Patch::FinishReply { .. } => updates.reply = Some(patch),
+                        Patch::ConfirmDelivery { .. } => updates.delivery = Some(patch),
                         Patch::AppendText { .. } => updates.text.push(patch),
                         Patch::Output { .. } => updates.output.push(patch),
                     }
@@ -259,6 +289,18 @@ pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> R
                 *duration_ms = Some(*duration);
                 *slot = Some(summary.clone());
                 db.prepare_cached("UPDATE blocks SET revision=?,body=? WHERE id=?")?.execute((*revision, encode(&(BODY_VERSION, reply))?, owner))?;
+            }
+        }
+        if let Some(Patch::ConfirmDelivery { revision, key, .. }) = updates.delivery {
+            let (old, bytes): (u32, Vec<u8>) = db.prepare_cached("SELECT revision,body FROM blocks WHERE id=? AND kind=0")?.query_row([owner], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if *revision > old {
+                let mut prompt = body(&bytes)?;
+                let Body::User { key: k, delivery, .. } = &mut prompt else { return Err(Error::InvalidPatch) };
+                if k != key || *delivery != Delivery::Unconfirmed {
+                    return Err(Error::InvalidPatch);
+                }
+                *delivery = Delivery::Accepted;
+                db.prepare_cached("UPDATE blocks SET revision=?,body=? WHERE id=?")?.execute((*revision, encode(&(BODY_VERSION, prompt))?, owner))?;
             }
         }
         for patch in updates.output {

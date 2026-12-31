@@ -690,6 +690,15 @@ impl Engine {
                 self.failure(Some(session), syntra_core::phrase!("The message queue cannot be changed here. Open the chat and use its queue controls.", "Очередь сообщений нельзя изменить здесь. Откройте очередь в самом чате."))
             }
             Effect::Agent(cmd) => self.command(cmd),
+            Effect::StopDeliveryWait { session, connection, message } => {
+                let Some(s) = self.sessions.get(&session) else { return };
+                if s.connection() != Some(connection) || s.meta.provider != ProviderKind::Claude || s.state.status().turn.is_some() || s.waiting.as_ref() != Some(&message) || !s.state.transcript().is_sent_prompt(&message) {
+                    return;
+                }
+                let Some(deadline) = self.processes.get(&connection).and_then(|p| p.adapter.response_deadline()) else { return };
+                self.pause_queue(session, QueuePause::Stop);
+                self.call(connection, |a, out| a.expire_response(deadline, out));
+            }
             Effect::Maintain { .. } | Effect::Utility { .. } | Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } | Effect::ListFonts(_) => self.job(effect),
             Effect::CancelGallery { key, close } => {
                 self.pool.cancel_gallery(key, close);

@@ -20,6 +20,17 @@ fn version_four_summaries_with_nested_usage_are_preserved() {
 }
 
 #[test]
+fn version_five_usage_keeps_all_counters_without_claiming_model_totals() {
+    let usage = (Some(120u64), Some(8u64), Some(30u64), Some(14u64), None::<u64>, false, Some(4u64), Some(128u64));
+    let old = syntra_core::transcript::TurnSummary { usage: Some(usage), tools: Some(8), first_text_ms: Some(143), ..Default::default() };
+    let bytes = encode(&(5u8, 1u32, "answer", "text", true, Some(4000u64), Some(old))).unwrap();
+    let Body::Assistant { summary: Some(s), .. } = body(&bytes).unwrap() else { panic!() };
+    let usage = s.usage.unwrap();
+    assert_eq!((usage.reasoning, usage.total, usage.main_agent_tokens, usage.usage_source), (Some(4), Some(128), None, None));
+    assert_eq!((s.tools, s.first_text_ms), (Some(8), Some(143)));
+}
+
+#[test]
 fn legacy_activity_and_interleaved_events_round_trip() {
     use syntra_core::transcript::{WorkGroup, WorkItem};
     let mut group = WorkGroup::default();

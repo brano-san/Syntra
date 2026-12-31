@@ -77,7 +77,7 @@ impl Engine {
         if let Some(connection) = slot.connection() {
             if scope == Scope::Foreground {
                 let key = match &event {
-                    AgentEvent::MessageAccepted { key } | AgentEvent::CommandRejected { message: Some(key), .. } | AgentEvent::TurnStarted { origin: TurnOrigin::User { message: key }, .. } => Some(key),
+                    AgentEvent::MessageAccepted { key } | AgentEvent::MessageUnconfirmed { key } | AgentEvent::CommandRejected { message: Some(key), .. } | AgentEvent::TurnStarted { origin: TurnOrigin::User { message: key }, .. } => Some(key),
                     _ => None,
                 };
                 if key.is_some() && key == slot.waiting.as_ref() {
@@ -94,7 +94,8 @@ impl Engine {
                             }
                             false
                         }
-                        active => active.is_some(),
+                        Some(_) => slot.meta.provider != ProviderKind::Claude || slot.waiting.as_ref() != slot.unconfirmed.as_ref().map(|u| &u.message),
+                        None => false,
                     },
                     _ => key.is_some_and(|key| slot.unconfirmed.as_ref().is_some_and(|u| u.message == *key)),
                 };

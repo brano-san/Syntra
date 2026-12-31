@@ -202,7 +202,9 @@ impl App {
         }
         let send = Rect::new(input.right() - 38. * k, bottom, 30. * k, 30. * k);
         let interrupting = c.interrupt.is_some() || c.status.turn.as_ref().is_some_and(|t| t.interrupting);
-        let generating = live.is_some();
+        let delivery = c.delivery_wait();
+        let waiting = delivery.is_some();
+        let generating = live.is_some() || waiting;
         let (a, hint) = if let Some((conn, turn)) = live {
             if steer && !interrupting {
                 let b = Rect::new(send.x - 36. * k, bottom, 30. * k, 30. * k);
@@ -214,7 +216,12 @@ impl App {
                 ui.gfx.dl.polyline(&[(11., 9.), (21., 9.), (21., 19.)].map(pt), 1.7 * k, p.text);
                 if let Some(node) = self.surface.put(b, Action::Submit(id, Some((conn, turn.clone()))), Role::Button, l.t(L::Steer)) {
                     node.show_help = true;
-                    node.help = Some(ui.say("Steer the active turn without stopping it", "Уточнить текущий ход без остановки").into());
+                    let help = if c.meta.provider == ProviderKind::Claude {
+                        ui.say("Claude may read this after a tool call or in the next turn", "Claude может прочитать уточнение после вызова инструмента или в следующем ходе")
+                    } else {
+                        ui.say("Steer the active turn without stopping it", "Уточнить текущий ход без остановки")
+                    };
+                    node.help = Some(help.into());
                 }
             }
             if c.status.force_stop_available {
@@ -226,6 +233,8 @@ impl App {
             } else {
                 (Action::Disabled, L::UnsupportedStop)
             }
+        } else if let Some((conn, key)) = delivery {
+            (Action::StopDeliveryWait(id, conn, key), L::Stop)
         } else {
             let hint = if let Some(status) = folder {
                 status
@@ -275,6 +284,9 @@ impl App {
                 node.show_help = true;
                 node.name = ui.say("Stop chat process", "Остановить процесс чата").into();
                 node.help = Some(node.name.clone());
+            } else if waiting {
+                node.show_help = true;
+                node.help = Some(ui.say("Stop waiting for delivery confirmation · The message may still be processed", "Перестать ждать подтверждения доставки · Сообщение ещё может быть обработано").into());
             } else if interrupting {
                 node.help = Some(ui.say("Stopping…", "Остановка…").into());
             } else if generating && enabled {

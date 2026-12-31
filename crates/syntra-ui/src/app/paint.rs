@@ -116,7 +116,7 @@ impl Surface {
             Action::Submit(id, steer) => (id, steer).hash(&mut hasher),
             Action::Phone(request) => request.hash(&mut hasher),
             Action::SendShared(review) => review.hash(&mut hasher),
-            Action::Stop(id, conn, turn) => (id, conn, turn).hash(&mut hasher),
+            Action::Stop(id, conn, turn) | Action::StopDeliveryWait(id, conn, turn) => (id, conn, turn).hash(&mut hasher),
             Action::Remove(id, i, revision) | Action::Inspect(id, i, revision) => (id, i, revision).hash(&mut hasher),
             Action::Answer(id, approval, option) => (id, approval, option).hash(&mut hasher),
             Action::New(_) | Action::ManageProviders | Action::Open(Panel::Palette | Panel::Settings) | Action::Add(None) | Action::Archive | Action::Resize if self.region == Some(Region::Sidebar) => name.hash(&mut hasher),

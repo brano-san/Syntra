@@ -90,6 +90,7 @@ impl Chat {
             attaching: 0,
             strip: Default::default(),
             queued: None,
+            sent_prompt: None,
         }
     }
     pub(super) fn show(&mut self, out: &mut Vec<Effect>) {
@@ -195,7 +196,12 @@ impl Chat {
                                 timed = Some(block.id.0);
                             }
                             self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
-                            if let Body::User { key, delivery, text, attachments, .. } = &block.body {
+                            if let Body::User { key, delivery, text, attachments, steering } = &block.body {
+                                if self.meta.provider == ProviderKind::Claude && !steering && *delivery == Delivery::Sent {
+                                    self.sent_prompt = Some(key.clone());
+                                } else if self.sent_prompt.as_ref() == Some(key) {
+                                    self.sent_prompt = None;
+                                }
                                 if self.outbox.awaiting_slash && *delivery != Delivery::Queued && self.pending.as_ref().is_some_and(|p| p.message == *key) {
                                     self.outbox.awaiting_slash = false;
                                     let sent = matches!(delivery, Delivery::Sent | Delivery::Accepted);
@@ -213,7 +219,8 @@ impl Chat {
                                     let d = &mut self.editor.draft;
                                     let setup_failed =
                                         *delivery == Delivery::Unconfirmed && b.changes.iter().any(|change| matches!(change,Change::Status(status) if matches!(status.link,Link::Lost{reason:DisconnectReason::SignedOut | DisconnectReason::ExecutableMissing,..})));
-                                    if (*delivery == Delivery::Rejected || setup_failed) && self.queued.as_ref().is_some_and(|(_, r)| *r != 0 && *r == d.revision) && d.text.is_empty() && d.attachments.is_empty() {
+                                    let unread = *steering && self.meta.provider == ProviderKind::Claude && *delivery == Delivery::Unconfirmed;
+                                    if (*delivery == Delivery::Rejected || setup_failed || unread) && self.queued.as_ref().is_some_and(|(_, r)| *r != 0 && *r == d.revision) && d.text.is_empty() && d.attachments.is_empty() {
                                         d.text.push_str(text);
                                         d.cursor = d.text.len();
                                         d.attachments.clone_from(attachments);
@@ -281,6 +288,9 @@ impl Chat {
                     }
                     let interrupt_rejected = self.status.interrupt_rejections != st.interrupt_rejections;
                     self.status.clone_from(st);
+                    if st.connection.is_none() {
+                        self.sent_prompt = None;
+                    }
                     if self.changing_mode.is_some_and(|(connection, _, _)| Some(connection) != st.connection || st.link != Link::Ready) {
                         self.changing_mode = None;
                     }

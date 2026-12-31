@@ -180,7 +180,7 @@ pub struct Group {
     pub dominant: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Entry {
+pub struct Entry<U = crate::event::TurnUsage> {
     #[serde(default)]
     pub prompt: Option<bool>,
     pub session: u64,
@@ -192,7 +192,7 @@ pub struct Entry {
     pub status: String,
     pub date: String,
     pub at: i64,
-    pub summary: TurnSummary,
+    pub summary: TurnSummary<U>,
     pub activity_known: bool,
 }
 impl Entry {
