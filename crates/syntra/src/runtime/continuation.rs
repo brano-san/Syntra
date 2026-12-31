@@ -10,6 +10,7 @@ const RETRY_COUNT: u8 = 12;
 const BUSY_FLOOR: Duration = Duration::from_secs(30);
 const BUSY_CEILING: Duration = Duration::from_secs(10 * 60);
 const CHANGED_CHECKS: u8 = 3;
+const UNREAD_PAUSE: Duration = Duration::from_secs(10);
 const TURN_WAIT: Duration = Duration::from_secs(120);
 const QUIET_OPEN: Duration = Duration::from_secs(30 * 60);
 const QUIET_UNCLEAR: Duration = Duration::from_secs(2 * 60);
@@ -177,7 +178,7 @@ impl Engine {
         self.continuation.retries.insert(id, Retry { count: count + 1, unchecked, after: self.now + delay });
     }
 
-    fn postpone_unchecked(&mut self, id: SessionId, manual: bool) {
+    fn postpone_unchecked(&mut self, id: SessionId, manual: bool, missing: bool) {
         self.release_attempt(id);
         self.forget_context(id);
         self.leave_stale(id);
@@ -186,12 +187,8 @@ impl Engine {
             self.failure(Some(id), self.local(reason));
         } else {
             let (count, unchecked) = self.continuation.retries.get(&id).map_or((0, 0), |retry| (retry.count, retry.unchecked));
-            if unchecked >= CHANGED_CHECKS {
-                self.review_wait(id);
-                return;
-            }
-            let after = self.now + RETRY_FLOOR * (1 << unchecked);
-            self.continuation.retries.insert(id, Retry { count, unchecked: unchecked + 1, after });
+            let pause = if missing { Duration::ZERO } else { UNREAD_PAUSE * (1 << unchecked.min(2)) };
+            self.continuation.retries.insert(id, Retry { count, unchecked: unchecked.saturating_add(1), after: self.now + pause });
         }
         self.save_limits();
         self.reconcile_limits();
@@ -724,20 +721,21 @@ impl Engine {
         let first = self.continuation.checks.get(&id).filter(|c| c.look.as_ref() == Some(token)).map(|c| (c.manual, None));
         let last = || self.continuation.attempts.get(&id).filter(|a| a.look.as_ref().is_some_and(|(key, _)| key == token)).map(|a| (a.manual, Some(a.seen)));
         let Some((manual, seen)) = first.or_else(last) else { return };
+        let unreadable = self.continuation.retries.get(&id).is_some_and(|retry| retry.unchecked >= CHANGED_CHECKS);
         if !self.sessions.get(&id).is_some_and(|s| safe(s) && s.state.status().turn.is_none()) {
             self.refuse_check(id, manual);
         } else if self.occupied(id, &look) {
             self.wait_for_session(id, manual);
         } else if look.prompts > 0 && !(manual && look.records.is_empty()) {
             self.take_over(id, look.records);
-        } else if seen.is_some_and(|seen| !seen.confirmed_by(&look) && (seen.checked || !manual)) {
-            self.postpone_unchecked(id, manual);
+        } else if seen.is_some_and(|seen| !seen.confirmed_by(&look) && (seen.checked || !manual && !look.missing && !unreadable)) {
+            self.postpone_unchecked(id, manual, look.missing);
         } else if seen.is_some_and(|seen| seen.confirmed_by(&look) && look.steps != seen.steps) && self.continuation.busy.get(&id).is_none_or(|busy| busy.count < CHANGED_CHECKS) {
             self.wait_for_session(id, manual);
         } else if seen.is_some() {
             self.send_continuation(id);
         } else {
-            self.join_session(id, Seen { steps: look.steps, checked: look.checked });
+            self.join_session(id, Seen { steps: look.steps, checked: look.checked && !unreadable });
         }
     }
 

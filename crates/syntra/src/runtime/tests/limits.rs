@@ -695,8 +695,9 @@ pub(super) fn session_file(request: Request, content: &[u8], copies: usize, modi
                 "sessions" => vec!["2026".into()],
                 "2026" => vec!["01".into()],
                 "01" if path.ends_with("2026/01") => (1..=copies + 1).map(|day| format!("0{day}")).collect(),
-                "01" | "02" => vec![rollout],
+                "01" | "02" if content != b"missing" => vec![rollout],
                 "archived_sessions" => Vec::new(),
+                _ if content == b"missing" => Vec::new(),
                 _ => vec![format!("{THREAD}.jsonl")],
             };
             Reply::Entries { entries: names.into_iter().map(|name| DirEntry { directory: !name.ends_with(".jsonl"), name, size }).collect(), truncated: false }
@@ -1346,27 +1347,58 @@ fn a_session_changed_elsewhere_drops_the_measured_context() {
 }
 
 #[test]
-fn a_session_that_cannot_be_checked_is_never_continued_without_the_user() {
+fn a_session_that_cannot_be_checked_continues_once_over_a_fresh_connection() {
     for provider in ProviderKind::ALL {
-        for (exists, found) in [(false, None), (true, None), (true, Some("denied".repeat(200)))] {
-            let (mut e, log) = stopped(provider, Policy::Automatic, exists.then(|| first(provider)), 0);
+        let missing = || Some("missing".to_owned());
+        for (before, found, expected) in [(missing(), missing(), 1), (Some(first(provider)), missing(), 1), (None, None, 4), (Some(first(provider)), Some("denied".repeat(200)), 4)] {
+            let (mut e, log) = stopped(provider, Policy::Automatic, before, 0);
             inspected(&mut e);
+            let old = e.sessions[&A].connection();
             *log.session_file.lock().unwrap() = found;
             advance(&mut e, 5000);
             let mut checks = 0;
-            while phase(&e) == Some(Phase::Automatic) {
+            while sends(&log) == 0 {
                 checks += 1;
-                assert!(checks <= 4, "{provider:?}");
+                assert!(checks <= expected, "{provider:?}");
                 log.store.lock().unwrap().clear();
                 settled(&mut e, &log);
-                assert_eq!(sends(&log), 0);
-                advance(&mut e, 600_000);
+                assert!(sends(&log) == 1 || phase(&e) == Some(Phase::Automatic) && e.sessions[&A].connection().is_none());
+                if sends(&log) == 0 {
+                    advance(&mut e, 40_000);
+                }
             }
-            assert_eq!((phase(&e), checks), (Some(Phase::Review), 4));
-            log.store.lock().unwrap().clear();
-            choose(&mut e, A, Choice::Resume);
-            settled(&mut e, &log);
-            assert_eq!(outcome(&e, &log, None), Outcome::SentAfterResume);
+            assert_eq!((checks, outcome(&e, &log, old)), (expected, Outcome::SentAfterResume));
+            advance(&mut e, 600_000);
+            assert_eq!(sends(&log), 1);
+        }
+    }
+}
+
+#[test]
+fn a_history_that_disappears_before_every_send_still_continues_once() {
+    for provider in ProviderKind::ALL {
+        for (found, pause) in [(Some("missing".to_owned()), 0), (Some("denied".repeat(200)), 40_000)] {
+            let (mut e, log) = stopped(provider, Policy::Automatic, Some(first(provider)), 0);
+            inspected(&mut e);
+            let mut old = e.sessions[&A].connection();
+            advance(&mut e, 1000);
+            for check in 0..4 {
+                log.store.lock().unwrap().clear();
+                until_reserved(&mut e, &log);
+                let current = e.sessions[&A].connection();
+                *log.session_file.lock().unwrap() = found.clone();
+                ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+                inspected(&mut e);
+                assert_eq!(sends(&log), usize::from(check == 3), "{provider:?} {check}");
+                if check < 3 {
+                    old = current;
+                    assert_eq!((phase(&e), e.sessions[&A].connection()), (Some(Phase::Automatic), None));
+                    *log.session_file.lock().unwrap() = Some(first(provider));
+                    e.now += Duration::from_secs(2);
+                    advance(&mut e, pause);
+                }
+            }
+            assert_eq!(outcome(&e, &log, old), Outcome::SentAfterResume);
         }
     }
 }

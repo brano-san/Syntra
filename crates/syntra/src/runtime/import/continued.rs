@@ -27,6 +27,7 @@ enum Task {
 pub(crate) struct Look {
     pub checked: bool,
     pub read: bool,
+    pub missing: bool,
     pub torn: bool,
     pub prompts: u32,
     pub steps: u32,
@@ -245,7 +246,7 @@ impl Roots {
 
     pub(super) fn look(&self, port: &dyn WorkPort, cancel: &Cancellation, session: &NativeId, mark: Option<&SessionMark>, stopped_ms: i64, generation: &NativeId) -> Result<Look> {
         let (files, complete) = self.session_files(port, cancel, session)?;
-        let mut look = Look { checked: complete && files.len() == 1, read: complete && !files.is_empty(), ..Look::default() };
+        let mut look = Look { checked: complete && files.len() == 1, read: complete && !files.is_empty(), missing: complete && files.is_empty(), ..Look::default() };
         let mut stamp = Sha256::new();
         for relative in &files {
             let tail = match self.tail(port, cancel, relative, mark) {
