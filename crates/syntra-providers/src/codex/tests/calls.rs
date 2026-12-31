@@ -185,6 +185,7 @@ fn typed_review_branch_is_sent_only_without_a_credential_marker() {
         ("--base fix/password-reset", Some("fix/password-reset")),
         ("--base password=synthetic-marker", None),
         ("--base sk-synthetic-marker", None),
+        ("--base ghp_synthetic-marker", None),
         ("--base authorization:synthetic-marker", None),
         ("--base Bearer synthetic-marker", None),
     ] {
