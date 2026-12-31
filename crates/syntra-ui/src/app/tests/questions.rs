@@ -61,10 +61,38 @@ fn an_answer_to_a_withdrawn_question_is_shown_before_it_becomes_a_message() {
 }
 
 #[test]
+fn enter_before_the_first_frame_never_sends_an_answer_to_a_question_withdrawn_in_the_background() {
+    for pages in [1, 2] {
+        let (mut a, id) = quiet();
+        let request = ask(&mut a, id, 1, (0..pages).map(|i| question(&format!("q{i}"), &format!("Question {i}?"))).collect(), true);
+        for i in 0..pages {
+            a.chats.get_mut(&id).unwrap().questions.editor(BlockId(1), i).unwrap().insert("alpha", false);
+        }
+        if pages == 2 {
+            a.question_action(id, BlockId(1), Op::Next(0));
+        }
+        frame(&mut a, 1200.);
+        a.take_effects();
+        let c = a.chats.get_mut(&id).unwrap();
+        c.status.approvals.clear();
+        c.questions.receive(&QuestionChange::Failed(request));
+        for _ in 0..2 {
+            a.submit_question(id, BlockId(1));
+            assert!(a.take_effects().is_empty());
+        }
+        frame(&mut a, 1200.);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Heading && n.name.starts_with("Запрос закрыт")));
+        a.submit_question(id, BlockId(1));
+        assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Enqueue { .. } | Effect::Submit(_))).count(), 1);
+    }
+}
+
+#[test]
 fn a_secret_answer_never_reaches_the_composer_draft() {
     let (mut a, id) = quiet();
     ask(&mut a, id, 1, vec![question("one", "Which value?")], false);
     answer(&mut a, id, 1, "password: correct-horse-battery");
+    frame(&mut a, 1200.);
     let before = a.chats[&id].editor.draft.text.clone();
     a.question_action(id, BlockId(1), Op::Insert);
     assert_eq!(a.chats[&id].editor.draft.text, before);

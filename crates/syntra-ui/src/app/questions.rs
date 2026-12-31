@@ -245,7 +245,11 @@ impl Panel {
     }
 
     fn unnoticed_closure(&self, status: &SessionStatus) -> Option<usize> {
-        self.pages().position(|(i, _)| i != self.current && self.cards[i].data.structured && !self.cards[i].closure_shown && self.cards[i].live(status).is_none())
+        let unnoticed = |card: &Card| card.data.structured && !card.closure_shown && card.live(status).is_none();
+        if self.cards.get(self.current).is_some_and(unnoticed) {
+            return Some(self.page());
+        }
+        self.pages().position(|(i, _)| unnoticed(&self.cards[i]))
     }
 
     fn remove(&mut self, index: usize) {
@@ -446,9 +450,8 @@ impl App {
             return;
         }
         if let Some(closed) = panel.unnoticed_closure(&chat.status) {
-            if panel.navigate(closed) {
-                let card = &mut panel.cards[panel.current];
-                card.closure_shown = true;
+            if closed != page && panel.navigate(closed) {
+                let card = &panel.cards[panel.current];
                 self.focused = Some(Action::Question(id, card.data.block, Op::Next(closed)));
                 self.focus = Region::Composer;
             }
