@@ -6,6 +6,8 @@ use syntra_core::records::QueueDraft;
 
 #[derive(Default)]
 pub(super) struct PanelState {
+    pub claude: Option<Box<claude_panel::Card>>,
+    pub saving_window: Option<(u64, Option<Arc<ResumeWindow>>)>,
     pub awaiting_slash: bool,
     pub restore_expanded: bool,
     pub state: QueueView,
@@ -32,14 +34,15 @@ struct Editing {
 
 impl PanelState {
     pub(super) fn composer_clearance(&self, k: f32) -> f32 {
+        let extra = self.claude.as_ref().map_or(0., |card| card.height(k));
         if self.editing.is_some() {
-            return 132. * k;
+            return 132. * k + extra;
         }
         if self.state.items.is_empty() && self.removed.is_none() {
-            return 0.;
+            return extra;
         }
         let count = if self.collapsed { 0 } else { self.state.items.len().min(3) };
-        (52. + 34. * count as f32) * k
+        (52. + 34. * count as f32) * k + extra
     }
 
     pub(super) fn restored(draft: Option<QueueDraft>) -> Self {
@@ -345,6 +348,19 @@ impl App {
         use Key::*;
         if self.capture.is_some() {
             return false;
+        }
+        if let Some(f @ Field::AutoCompact(id, generation)) = self.field() {
+            match k {
+                Tab | F(6) => return false,
+                Enter | Escape => {
+                    if !repeat {
+                        let op = if k == Enter { claude_panel::Op::Review } else { claude_panel::Op::Cancel };
+                        self.claude_action(id, generation, op, cx);
+                    }
+                }
+                _ => self.edit_key(f, k, m, cx),
+            }
+            return true;
         }
         if let Some(f @ Field::Queue(id, _)) = self.field() {
             match k {

@@ -8,7 +8,7 @@ fn ready_host(app: &mut App, target: &Target, distro: &str) {
 
 fn signed_out(app: &mut App, target: &Target, provider: ProviderKind, executable: &str) {
     let command = if provider == ProviderKind::Claude { "claude auth login" } else { "codex login" };
-    app.update(Update::Setup { login: None, provider, target: target.clone(), setup: ProviderSetup::SignedOut { executable: executable.into(), command: command.into() } });
+    app.update(Update::Setup { login: None, provider, target: target.clone(), setup: ProviderSetup::SignedOut { version: None, executable: executable.into(), command: command.into() } });
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn settings_follow_the_active_wsl_check_until_the_user_scrolls() {
     assert!(row.bounds.h >= 32.);
     assert!(a.popup.as_ref().unwrap().scroll > 0.);
     a.event(Event::Wheel { x: 600., y: 680., dx: 0., dy: 20., precise: false, mods: Mods::NONE }, &mut cx);
-    for setup in [ProviderSetup::Checking, ProviderSetup::SignedOut { executable: "/bin/codex".into(), command: "codex login".into() }] {
+    for setup in [ProviderSetup::Checking, ProviderSetup::SignedOut { version: None, executable: "/bin/codex".into(), command: "codex login".into() }] {
         a.update(Update::Setup { login: None, provider: ProviderKind::Codex, target: target.clone(), setup });
         draw(&mut a, &mut gfx);
         assert_eq!(a.popup.as_ref().unwrap().scroll, 0.);
@@ -127,5 +127,32 @@ fn wsl_sign_in_rejects_stale_destinations_and_unsafe_powershell_fragments() {
         a.update(Update::Targets(vec![renamed.clone()]));
         ready_host(&mut a, &renamed, name);
         assert!(show(&mut a, &renamed, "/bin/claude").is_none());
+    }
+}
+
+#[test]
+fn providers_and_accounts_share_one_pending_sign_in_across_navigation() {
+    for (provider, method) in [(ProviderKind::Claude, AuthMethod::Terminal), (ProviderKind::Codex, AuthMethod::Browser), (ProviderKind::Codex, AuthMethod::Device)] {
+        let mut a = scene(0);
+        let scope = QuotaScope { provider, login: None, target: Target::Local };
+        signed_out(&mut a, &Target::Local, provider, "fixture");
+        a.drain();
+        a.show(Panel::Settings, Rect::default());
+        a.setting(Setting::Inspect(provider));
+        a.take_effects();
+        a.authenticate(scope.clone(), method.clone());
+        a.authenticate(scope.clone(), method.clone());
+        let effects = a.take_effects();
+        let [Effect::Authenticate { request, scope: actual, executable, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        assert_eq!(actual, &scope);
+        assert_eq!(executable, "fixture");
+        assert!(a.update_busy());
+        assert!(a.login_rows(&scope).iter().any(|i| i.action == Action::CancelAuthentication(*request)));
+        a.cancel_authentication(*request);
+        assert_eq!(a.take_effects(), [Effect::CancelAuthentication { request: *request }]);
+        a.authenticate(scope.clone(), method);
+        a.update(Update::Authentication { request: *request, result: AuthResult::Recheck });
+        a.drain();
+        assert!(a.sign_in.running(&scope));
     }
 }

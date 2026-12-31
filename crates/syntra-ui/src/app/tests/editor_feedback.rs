@@ -191,3 +191,32 @@ fn blur_is_opt_in_and_only_requested_with_transparent_native_support() {
     a.frame(&mut gfx, info(1140., 960.));
     assert!(!gfx.request_blur);
 }
+
+#[test]
+fn toolbar_is_separate_for_wrap_newline_and_paste_then_collapses() {
+    for scale in [1., 1.25, 1.5] {
+        let mut a = scene(1);
+        a.settings.reduce_motion = true;
+        let id = a.current().unwrap();
+        let mut cx = Window::default();
+        let mut g = Gfx::new(TestText, 1024);
+        a.frame(&mut g, FrameInfo { scale, ..info(990. * scale, 264. * scale) });
+        let short = button(&a, &Action::Field(Field::Composer(id))).h;
+        a.event(Event::Text("a".into()), &mut cx);
+        a.frame(&mut g, FrameInfo { scale, ..info(990. * scale, 264. * scale) });
+        assert_eq!(button(&a, &Action::Field(Field::Composer(id))).h, short);
+        for (text, width) in [("абв\n".to_owned(), 1260.), ("long word ".repeat(20), 860.), ("слово\n".repeat(90), 1050.)] {
+            a.event(Event::Text(text), &mut cx);
+            a.frame(&mut g, FrameInfo { scale, ..info(width * scale, 840. * scale) });
+            let outer = button(&a, &Action::Field(Field::Composer(id)));
+            let edit = a.chats[&id].editor.viewport;
+            assert_eq!(edit.x, outer.x + 12. * scale);
+            assert_eq!(edit.y, outer.y + 10. * scale);
+            assert!((edit.bottom() - outer.bottom() + 48. * scale).abs() < 0.01);
+            key(&mut a, &mut cx, Key::Char('a'), Mods::CTRL);
+            key(&mut a, &mut cx, Key::Backspace, Mods::NONE);
+            a.frame(&mut g, FrameInfo { scale, ..info(width * scale, 840. * scale) });
+            assert!(button(&a, &Action::Field(Field::Composer(id))).h < outer.h);
+        }
+    }
+}

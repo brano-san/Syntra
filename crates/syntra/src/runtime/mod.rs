@@ -8,6 +8,7 @@ mod fork;
 mod import;
 mod queue;
 mod side;
+mod authentication;
 mod phone;
 mod connections;
 mod files;
@@ -18,7 +19,7 @@ mod work;
 mod image;
 mod icons;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use syntra_core::command::{AgentCommand, CommandEnvelope, Open, RejectReason, SessionSpec};
@@ -300,6 +301,7 @@ struct Engine {
     targets: Vec<Target>,
     facts: HashMap<Target, TargetFacts>,
     hosts: HashMap<Target, Host>,
+    auth: HashMap<ConnectionId, authentication::Login>,
     sides: HashMap<ConnectionId, side::Call>,
     reviews: HashMap<SessionId, review::Review>,
     phone: Option<phone::Panel>,
@@ -356,6 +358,7 @@ impl Engine {
             targets: snapshot.targets.clone(),
             facts: startup.facts,
             hosts: HashMap::new(),
+            auth: HashMap::new(),
             sides: HashMap::new(),
             reviews: HashMap::new(),
             phone: None,
@@ -499,6 +502,7 @@ impl Engine {
             .chain(self.phone.as_ref().map(|p| p.next))
             .chain(self.reviews.values().filter_map(|r| r.deadline))
             .chain(self.sides.values().map(|s| s.deadline))
+            .chain(self.auth.values().map(|a| a.deadline))
             .chain(self.storage.due)
             .chain(self.lifecycle_deadline())
             .chain(self.idle_deadline())
@@ -510,6 +514,7 @@ impl Engine {
     }
 
     fn tick(&mut self) {
+        self.expire_authentication();
         self.expire_sides();
         self.expire_reviews();
         if let Some(end) = self.closing {
@@ -623,6 +628,8 @@ impl Engine {
             Effect::ReleasePreparedCodex { target } => self.release_prepared_codex(&target),
             Effect::RefreshSetup { target } => self.setup(target),
             Effect::RecheckProvider { provider, target } => self.recheck_provider(QuotaScope { provider, target, login: None }),
+            Effect::Authenticate { request, scope, method, executable } => self.authenticate(request, scope, method, executable),
+            Effect::CancelAuthentication { request } => self.cancel_authentication(request),
             Effect::CheckProfile(scope) => self.check_profile(scope),
             Effect::RefreshQuota { login, target, provider, profile, request } => self.check_usage(QuotaScope { login, provider, target }, profile, request),
             Effect::Submit(sub) => self.direct_submit(sub, None),

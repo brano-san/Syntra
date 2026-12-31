@@ -182,8 +182,9 @@ impl App {
         s.order.push(A::Field(f));
         ui.gfx.dl.round_rect(r, p.input, 7. * k);
         ui.gfx.dl.outline(r, if active { p.focus } else { p.outline }, 7. * k, k);
+        let page = (id == s.jump.id).then(|| (s.page + 1).to_string());
         let e = s.editor(id);
-        let caret = e.draw(ui, r.inset(8. * k, 5. * k), active, hint);
+        let caret = e.draw(ui, r.inset(8. * k, 5. * k), active, page.as_deref().unwrap_or(hint));
         if active {
             *ime = caret;
         }
@@ -208,7 +209,7 @@ impl App {
         } else {
             ButtonTone::Secondary
         };
-        let icon = matches!(c, C::Refresh | C::Import | C::Retry | C::Clear | C::ClearSearch | C::SelectAll | C::Details);
+        let icon = matches!(c, C::Refresh | C::RetryListing | C::Import | C::Retry | C::Clear | C::ClearSearch | C::SelectAll | C::Details);
         dialog_button(ui, r, if icon { "" } else { label }, tone, focused);
         if icon {
             let paint = if enabled && c == C::Import && !pressed {
@@ -220,9 +221,12 @@ impl App {
             };
             let icon = Rect::new(r.x + if label.is_empty() { (r.w - 16. * k) / 2. } else { 12. * k }, r.y + (r.h - 16. * k) / 2., 16. * k, 16. * k);
             match c {
-                C::Refresh | C::Retry => rows::refresh(ui, icon, self.importing.request.zip(self.importing.since).map(|(r, t)| quota::Check::Pending(r, t))),
+                C::Refresh | C::RetryListing | C::Retry => rows::refresh(ui, icon, self.importing.request.zip(self.importing.since).map(|(r, t)| quota::Check::Pending(r, t))),
                 C::Clear | C::ClearSearch => crate::ui::symbols::Symbol::Close.draw(&mut ui.gfx.dl, icon, 16. * k, paint),
-                C::Details => crate::ui::symbols::disclosure(&mut ui.gfx.dl, icon.x + 8. * k, icon.y + 8. * k, k, if self.importing.details { 270. } else { 90. }, paint),
+                C::Details => {
+                    let angle = self.surface.disclosures.angle(ui, &a, if self.importing.details { 90. } else { 0. });
+                    crate::ui::symbols::disclosure(&mut ui.gfx.dl, icon.x + 8. * k, icon.y + 8. * k, k, angle, paint);
+                }
                 C::Import => {
                     let x = icon.x;
                     let y = icon.y;
@@ -255,8 +259,29 @@ impl App {
         if enabled {
             self.importing.order.push(action.clone());
         }
-        self.dropdown_icon_button(ui, r, action, name, open, leading);
-        ui.gfx.dl.outline(r, ui.palette.outline, 6. * k, k);
+        if let Menu::Destination(Some(i)) = m {
+            let p = ui.palette;
+            let focus = self.importing.focus.as_ref() == Some(&action) && self.tabbed;
+            if open || ui.hovered(r) || focus {
+                ui.gfx.dl.round_rect(r, p.hover, 6. * k);
+            }
+            if focus {
+                ui.gfx.dl.outline(r, p.focus, 6. * k, k);
+            }
+            ui.label(Rect::new(r.x + 31. * k, r.y, (r.w - 54. * k).max(k), r.h), name, Style::Control, p.text);
+            let arrow = disclosure::Arrow { center: (r.right() - 11. * k, r.y + r.h * 0.5), size: 8., stroke: 1.4, color: p.secondary };
+            self.surface.disclosures.menu(ui, &action, open, arrow);
+            let mode = if self.importing.manual.get(&i).copied().unwrap_or(self.importing.batch) == D::Automatic { ui.say("Automatic", "Автоматически") } else { ui.say("Manual", "Вручную") };
+            let label = format!("{name} · {mode}");
+            if let Some(node) = self.surface.put(r, action, Role::Button, &label) {
+                node.help = Some(label);
+                node.show_help = true;
+                node.expanded = Some(open);
+            }
+        } else {
+            self.dropdown_icon_button(ui, r, action, name, open, leading);
+            ui.gfx.dl.outline(r, ui.palette.outline, 6. * k, k);
+        }
         if let Some(dest) = icon {
             self.icon(ui, if let D::Folder(id, _) = dest { id } else { ProjectId(0) }, Rect::new(r.x + 9. * k, r.y + r.h / 2. - 8. * k, 16. * k, 16. * k));
         } else if m == Menu::Provider {
@@ -273,10 +298,11 @@ impl App {
         let head = if search { 42. * k } else { 0. };
         let step = if matches!(m, Menu::Destination(_) | Menu::Source) { 48. } else { 34. } * k * ui.text_scale.max(1.);
         let above = a.y - view.y > view.bottom() - a.bottom();
+        self.surface.disclosures.place(ui, above);
         let space = if above { a.y - view.y } else { view.bottom() - a.bottom() };
         let n = (((space - head - 18. * k) / step) as usize).max(1).min(options.len().max(1)).min(9);
         let h = step * n as f32 + head + 12. * k;
-        let w = a.w.max(if search { 440. * k } else { 230. * k }).min(view.w);
+        let w = if search { options.iter().map(|OptionRow(name, ..)| ui.measure(name, Style::Control) + 60. * k).fold(a.w.max(210. * k), f32::max).min(360. * k) } else { a.w.max(230. * k) }.min(view.w);
         let r = Rect::new(a.x.min(view.right() - w).max(view.x), if above { a.y - h - 4. * k } else { a.bottom() + 4. * k }, w, h);
         let s = &mut self.importing;
         s.cursor = s.cursor.min(options.len().saturating_sub(1));
@@ -364,7 +390,7 @@ impl App {
         let offline = !self.targets.contains(s.target()) || !s.target().is_local() && !matches!(self.hosts.get(s.target()), Some(HostStatus::Ready(_)));
         let warning = s.listing.unreadable > 0 || s.listing.truncated;
         let details = s.details && warning;
-        let mut summary = if loading {
+        let summary = if loading {
             say("Scanning…", "Поиск…").into()
         } else if s.provider.is_none() {
             say("Enable a provider", "Включите провайдера").into()
@@ -375,28 +401,57 @@ impl App {
         } else {
             format!("{} {}", s.listing.rows.len(), say("available", "доступно"))
         };
-        if warning {
-            summary.push_str(&format!(" · {} {}", s.listing.unreadable, say("unreadable", "не прочитано")));
-        }
+        let unreadable = format!("{} {}", s.listing.unreadable, say("unreadable", "не прочитано"));
+        let wrap_warning = warning && w < 520. * k;
         let stack = narrow && !short;
         let source_h = if short {
             82.
         } else if stack {
-            158.
+            120.
         } else {
-            124.
+            100.
         } * k
-            + if details { 24. * k } else { 0. };
+            + if details { 34. * k } else { 0. }
+            + if wrap_warning { 28. * k } else { 0. };
         let panel = Rect::new(x, r.y, w, source_h);
         ui.gfx.dl.round_rect(panel, p.raised, 10. * k);
         ui.gfx.dl.outline(panel, p.border, 10. * k, k);
         let mut y = panel.y + 4. * k;
         let head = say("Source", "Источник");
         ui.label(Rect::new(x + 12. * k, y, 82. * k, 28. * k), head, Style::Strong, p.text);
-        let detail_width = if warning { 122. * k } else { 0. };
-        self.import_text(ui, Rect::new(x + 98. * k, y, w - 110. * k - detail_width, 28. * k), &summary, if warning || offline { p.amber } else { p.secondary });
+        let info = if self.importing.provider.is_some_and(ProviderKind::is_acp) {
+            say("Only local CLI messages are available, without tools or attachments.", "Только локальные реплики CLI, без инструментов и вложений.")
+        } else {
+            say("Cloud chats without local CLI history are unavailable.", "Облачные чаты без локальной истории CLI недоступны.")
+        };
+        let icon = Rect::new(x + 16. * k + ui.measure(head, Style::Strong), y + 6. * k, 16. * k, 16. * k);
+        ui.gfx.dl.outline(icon, p.secondary, 8. * k, k);
+        center(ui, icon, "i", Style::Caption, p.secondary);
+        if let Some(n) = self.surface.put(icon, A::Disabled, Role::Text, head) {
+            n.help = Some(info.to_string());
+            n.show_help = true;
+        }
+        let start = icon.right() + 14. * k;
+        let summary_w = (ui.measure(&summary, Style::Caption) + 8. * k).min((r.right() - start - 8. * k).max(k));
+        let bounds = Rect::new(start, y, summary_w, 28. * k);
+        ui.label(bounds, &summary, Style::Caption, if offline { p.amber } else { p.secondary });
+        let status = if warning { format!("{summary} · {unreadable}") } else { summary };
+        self.surface.put(bounds, A::Disabled, Role::Text, &status);
         if warning {
-            self.import_button(ui, Rect::new(panel.right() - detail_width, y, detail_width - 8. * k, b), C::Details, say("Details", "Подробнее"), true);
+            let x = if wrap_warning {
+                y += 28. * k;
+                x + 12. * k
+            } else {
+                bounds.right() + 6. * k
+            };
+            let cy = y + 14. * k;
+            ui.gfx.dl.polyline(&[(x, cy + 6. * k), (x + 7. * k, cy - 7. * k), (x + 14. * k, cy + 6. * k), (x, cy + 6. * k)], 1.35 * k, p.amber);
+            center(ui, Rect::new(x, cy - 5. * k, 14. * k, 12. * k), "!", Style::Caption, p.amber);
+            let width = ui.measure(&unreadable, Style::Caption) + 10. * k;
+            ui.label(Rect::new(x + 20. * k, y, width, 28. * k), &unreadable, Style::Caption, p.amber);
+            let label = if details { say("Hide", "Скрыть") } else { say("Details", "Подробнее") };
+            let dx = x + 20. * k + width;
+            self.import_button(ui, Rect::new(dx, y, (r.right() - dx - 8. * k).clamp(k, 126. * k), 28. * k), C::Details, label, true);
         }
         y += if short { 30. } else { 34. } * k;
         if details {
@@ -411,8 +466,11 @@ impl App {
                 z.unreadable.saturating_sub(z.unavailable + z.oversized),
                 say("invalid or incomplete", "повреждено")
             );
-            self.import_text(ui, Rect::new(x + 12. * k, y, w - 24. * k, 22. * k), &info, p.amber);
-            y += 24. * k;
+            let retry = say("Retry", "Повторить");
+            let width = ui.measure(retry, Style::Control) + 46. * k;
+            self.import_text(ui, Rect::new(x + 12. * k, y, w - 32. * k - width, 28. * k), &info, p.secondary);
+            self.import_button(ui, Rect::new(r.right() - 12. * k - width, y, width, 28. * k), C::RetryListing, retry, !loading && !running);
+            y += 34. * k;
         }
         let refresh = if offline {
             say("Connect", "Подключить")
@@ -442,41 +500,39 @@ impl App {
         self.import_dropdown(ui, first, Menu::Source, &environment, None);
         self.import_dropdown(ui, second, Menu::Provider, self.importing.provider.map_or("—", |p| p.display_name()), None);
         self.import_button(ui, Rect::new(panel.right() - 12. * k - rw, second.y, rw, b), C::Refresh, if rw == b { "" } else { refresh }, !running && !loading && self.importing.provider.is_some());
-        if !short {
-            let info = if self.importing.provider.is_some_and(ProviderKind::is_acp) {
-                say("Only local CLI messages are available, without tools or attachments.", "Только локальные реплики CLI, без инструментов и вложений.")
-            } else {
-                say("Cloud chats without local CLI history are unavailable.", "Облачные чаты без локальной истории CLI недоступны.")
-            };
-            self.import_text(ui, Rect::new(x + 12. * k, second.bottom() + 3. * k, w - 24. * k, 24. * k), info, p.secondary);
-        }
         y = panel.bottom() + gap;
         let count = self.importing.matches.len();
         let n = self.importing.selected.len();
         let sort = if self.importing.oldest { say("Oldest first", "Сначала старые") } else { say("Latest first", "Сначала новые") };
         let sw = (ui.measure(sort, Style::Control) + 48. * k).min(w * 0.36);
-        let results = count.to_string();
-        let total_width = ui.measure(&results, Style::Control) + 20. * k;
         let active = !self.importing.search.text().is_empty();
         let clear = if active { b + 4. * k } else { 0. };
-        let field = Rect::new(x, y, (w - sw - total_width - clear - 8. * k).max(k), b);
+        let field = Rect::new(x, y, (w - sw - clear - 8. * k).max(k), b);
         self.import_field(ui, field, self.importing.search.id, say("Search by title, project or date", "Поиск по названию, проекту или дате"), ime);
         if active {
             self.import_button(ui, Rect::new(field.right() + 4. * k, y, b, b), C::ClearSearch, "", true);
         }
-        center(ui, Rect::new(field.right() + clear, y, total_width, b), &results, Style::Control, p.secondary);
         self.import_dropdown(ui, Rect::new(r.right() - sw, y, sw, b), Menu::Sort, sort, None);
         y += b + 8. * k;
         let all = format!("{} ({count})", say("Select all matching", "Выбрать все совпадения"));
         let clear = say("Clear selection", "Снять выделение");
         let aw = (ui.measure(&all, Style::Control) + 46. * k).min(w * 0.54);
-        let cw = (ui.measure(clear, Style::Control) + 46. * k).min(w - aw - 8. * k);
         self.import_button(ui, Rect::new(x, y, aw, b), C::SelectAll, &all, count > 0 && !running);
-        self.import_button(ui, Rect::new(x + aw + 8. * k, y, cw, b), C::Clear, clear, n > 0 && !running);
-        if self.importing.hidden > 0 {
-            let msg = format!("{} {}", self.importing.hidden, say("hidden by filters", "скрыто фильтром"));
-            let start = x + aw + cw + 16. * k;
-            self.import_text(ui, Rect::new(start, y, r.right() - start, b), &msg, p.amber);
+        if n > 0 {
+            let cw = (ui.measure(clear, Style::Control) + 46. * k).min(w * 0.46);
+            let hidden = self.importing.hidden;
+            let mut msg = format!("{} {n}", say("Selected", "Выбрано"));
+            if hidden > 0 {
+                msg.push_str(&format!(" · {hidden} {}", say("hidden by filters", "скрыто фильтром")));
+            }
+            let start = if w - aw - cw - 20. * k < ui.measure(&msg, Style::Caption) {
+                y += b + 4. * k;
+                x
+            } else {
+                x + aw + 12. * k
+            };
+            self.import_text(ui, Rect::new(start, y, (r.right() - cw - start - 6. * k).max(k), b), &msg, if hidden > 0 { p.amber } else { p.secondary });
+            self.import_button(ui, Rect::new(r.right() - cw, y, cw, b), C::Clear, clear, !running);
         }
         y += b + 6. * k;
         let footer = self.import_footer(ui, r, n, running, offline, short);
@@ -489,7 +545,7 @@ impl App {
         if area.h > 0. {
             if count == 0 {
                 let empty = if loading || offline || self.importing.failed.is_some() {
-                    summary.as_str()
+                    status.as_str()
                 } else if active {
                     say("No conversations match your search", "Нет чатов по вашему запросу")
                 } else {
@@ -511,26 +567,48 @@ impl App {
         let range = format!("{}–{} / {count}", page * PAGE + 1, ((page + 1) * PAGE).min(count));
         let rw = ui.measure(&range, Style::Caption) + 10. * k;
         ui.label(Rect { w: rw, ..r }, &range, Style::Caption, p.secondary);
+        let total = format!("/ {}", last + 1);
+        let suffix = ui.measure(&total, Style::Caption).ceil() + 12. * k;
         let mut pages = statistics::page_numbers(page, last);
-        if r.w - rw - 58. * k < (pages.len() + 4) as f32 * 32. * k {
+        let free = (r.w - rw - suffix - 60. * k).max(k);
+        if free < (pages.len() + 2) as f32 * 30. * k {
             pages = vec![Some(page)];
         }
         let mut x = r.x + rw;
-        let cell = ((r.w - rw - 56. * k) / (pages.len() + 4) as f32).min(36. * k);
-        for (text, idx) in [("«".to_owned(), Some(0)), ("‹".to_owned(), Some(page.saturating_sub(1)))]
-            .into_iter()
-            .chain(pages.into_iter().map(|n| (n.map_or_else(|| "…".into(), |v| (v + 1).to_string()), n)))
-            .chain([("›".to_owned(), Some((page + 1).min(last))), ("»".to_owned(), Some(last))])
-        {
-            let b = Rect::new(x, r.y, cell - 3. * k, r.h);
-            if let Some(i) = idx.filter(|i| *i != page) {
-                self.import_button(ui, b, C::Page(i), &text, true);
+        let cell = (free / (pages.len() + 2) as f32).min(36. * k);
+        let length = pages.len();
+        for (index, number) in std::iter::once(page.checked_sub(1)).chain(pages).chain(std::iter::once((page < last).then_some(page + 1))).enumerate() {
+            let b = Rect::new(x, r.y, (cell - 3. * k).max(k), r.h);
+            if index == 0 || index == length + 1 {
+                let name = if index == 0 { ui.say("Previous page", "Предыдущая страница") } else { ui.say("Next page", "Следующая страница") };
+                let action = number.map_or(A::Disabled, |i| A::Import(C::AdjacentPage(i)));
+                if number.is_some() {
+                    self.importing.order.push(action.clone());
+                    if ui.hovered(b) || self.importing.focus.as_ref() == Some(&action) {
+                        ui.gfx.dl.round_rect(b, p.hover, 6. * k);
+                    }
+                }
+                crate::ui::symbols::disclosure(&mut ui.gfx.dl, b.x + b.w * 0.5, b.y + b.h * 0.5, k, if index == 0 { 180. } else { 0. }, if number.is_some() { p.text } else { p.decoration });
+                self.surface.put(b, action, Role::Button, name);
+            } else if let Some(i) = number {
+                let name = (i + 1).to_string();
+                if i == page {
+                    ui.gfx.dl.round_rect(b, p.accent, 6. * k);
+                    center(ui, b, &name, Style::Control, p.on_accent);
+                    if let Some(node) = self.surface.put(b, A::Disabled, Role::Button, &name) {
+                        node.selected = Some(true);
+                    }
+                } else {
+                    self.import_button(ui, b, C::Page(i), &name, true);
+                }
             } else {
-                center(ui, b, &text, Style::Control, if text.starts_with(|c: char| c.is_ascii_digit()) { p.accent } else { p.secondary });
+                center(ui, b, "…", Style::Control, p.secondary);
             }
             x += cell;
         }
-        self.import_field(ui, Rect::new(r.right() - 54. * k, r.y, 54. * k, r.h), self.importing.jump.id, ui.say("Page", "Стр."), ime);
+        let jump = self.importing.jump.id;
+        self.import_field(ui, Rect::new(x + 6. * k, r.y, 48. * k, r.h), jump, ui.say("Page", "Стр."), ime);
+        ui.label(Rect::new(x + 60. * k, r.y, suffix, r.h), &total, Style::Caption, p.secondary);
     }
     fn import_footer<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, n: usize, running: bool, offline: bool, short: bool) -> f32 {
         let (p, k, l) = (ui.palette, ui.scale, self.lang());
@@ -538,7 +616,6 @@ impl App {
         let s = &self.importing;
         let done = s.total > 0 && !running;
         let counts = self.destination_counts();
-        let hidden = s.hidden;
         let manual = s.batch != D::Automatic || s.selected.iter().any(|i| s.manual.get(i).is_some_and(|d| *d != D::Automatic));
         let single = if counts.len() == 1 { counts.keys().copied().next().unwrap_or_default() } else { s.batch };
         let name = if counts.len() > 1 {
@@ -618,15 +695,13 @@ impl App {
         let primary =
             if running { format!("{} {}/{}", say("Importing", "Импорт"), self.importing.total - self.importing.remaining.len() - 1, self.importing.total) } else { format!("{} ({n})", say("Import selected", "Импортировать выбранные")) };
         let primary_w = (ui.measure(&primary, Style::Control) + 48. * k).min(r.w * if compact { 0.66 } else { 0.48 });
-        let selected = if compact && hidden > 0 { format!("{n} · {} {hidden}", say("hidden", "скрыто")) } else { format!("{} {n}", say("Selected", "Выбрано")) };
-        let selected_w = ui.measure(&selected, Style::Caption) + 14. * k;
-        let left = if compact && !short { r.w } else { r.w - primary_w - if compact { 8. * k } else { selected_w + 18. * k } };
+        let left = if compact && !short { r.w } else { r.w - primary_w - 18. * k };
         let label = if !manual && single != D::Automatic { format!("{title} · {}", say("Auto", "Авто")) } else { title.to_string() };
         ui.label(Rect::new(r.x, y + 2. * k, left, 20. * k), &label, Style::Caption, p.secondary);
         let mut area = Rect::new(r.x, y + 23. * k, left, b);
-        if counts.len() > 1 {
-            let w = (left * 0.34).min(134. * k);
-            area.w -= w + 8. * k;
+        let breakdown = (counts.len() > 1).then(|| (left * 0.34).min(134. * k));
+        area.w = (left - breakdown.map_or(0., |w| w + 8. * k)).min((ui.measure(&name, Style::Control) + 76. * k).clamp(190. * k, 360. * k));
+        if let Some(w) = breakdown {
             self.import_dropdown(ui, Rect::new(area.right() + 8. * k, area.y, w, b), Menu::Breakdown, say("Details", "Состав"), None);
         }
         self.import_dropdown(ui, area, Menu::Destination(None), &name, (counts.len() <= 1 && single != D::Automatic).then_some(single));
@@ -635,9 +710,6 @@ impl App {
             self.import_text(ui, Rect { w: right.w * 0.56, ..right }, &primary, p.text);
             self.import_button(ui, Rect::new(right.x + right.w * 0.56, right.y, right.w * 0.44, b), C::Cancel, l.t(L::Cancel), true);
         } else {
-            if !compact || !short {
-                self.import_text(ui, Rect::new(right.x - selected_w, right.y, selected_w, b), &selected, p.secondary);
-            }
             self.import_button(ui, right, C::Import, &primary, valid && n > 0);
         }
         if !short {
@@ -658,9 +730,13 @@ impl App {
         let rows = self.importing.visible().to_vec();
         let all = rows.iter().all(|i| self.importing.selected.contains(i));
         self.import_check(ui, Rect { w: check, ..bar }, C::SelectPage, say("Select page", "Выбрать страницу"), all);
-        for (x, w, label) in [(r.x + check, tw, say("Conversation", "Чат")), (px, project, say("Project", "Проект")), (px + project, date, say("Last activity", "Активность")), (r.right() - size, size, say("Size", "Размер"))] {
+        let counts = format!("{} {} {} {}", self.importing.matches.len(), say("of", "из"), self.importing.listing.rows.len(), say("conversations", "чатов"));
+        for (x, w, label) in [(r.x + check, tw, counts.as_str()), (px, project, say("Project", "Проект")), (px + project, date, say("Last activity", "Активность")), (r.right() - size, size, say("Size", "Размер"))] {
             if w > 0. {
-                ui.label(Rect::new(x, bar.y, w, bar.h), label, Style::Caption, p.secondary);
+                let pad = if x > px { (w - ui.measure(label, Style::Caption) - 6. * k).max(0.) } else { 0. };
+                let bounds = Rect::new(x + pad, bar.y, w - pad, bar.h);
+                ui.label(bounds, label, Style::Caption, p.secondary);
+                self.surface.put(bounds, A::Disabled, Role::Heading, label);
             }
         }
         ui.gfx.dl.rect(Rect::new(r.x, bar.bottom() - k, r.w, k), p.border);
@@ -702,6 +778,14 @@ impl App {
             } else {
                 None
             };
+            let hint = if s.duplicates.contains(&i) {
+                let folder = e.source.directory.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
+                let id = e.source.session.as_str();
+                let short = &id[id.floor_char_boundary(id.len().saturating_sub(8))..];
+                Some(format!("{short} · {folder}{}", hint.map_or_else(String::new, |s| format!(" · {s}"))))
+            } else {
+                hint
+            };
             let row = Rect::new(r.x, y, r.w, height);
             if selected || ui.hovered(row) {
                 ui.gfx.dl.round_rect(row, if selected { p.accent.alpha(32) } else { p.hover }, 6. * k);
@@ -724,8 +808,10 @@ impl App {
             let name = self.destination_label(d);
             self.import_dropdown(ui, Rect::new(px, y + height / 2. - 16. * k, project - 8. * k, 32. * k), Menu::Destination(Some(i)), &name, Some(d));
             if !narrow {
-                ui.label(Rect::new(px + project, y, date, height), stamp, Style::Caption, p.secondary);
-                ui.label(Rect::new(r.right() - size, y, size, height), &amount, Style::Caption, p.secondary);
+                for (right, width, label) in [(r.right() - size, date, stamp), (r.right(), size, amount.as_str())] {
+                    let width = (ui.measure(label, Style::Caption) + k).min(width - 6. * k);
+                    ui.label(Rect::new(right - width - 6. * k, y, width, height), label, Style::Caption, p.secondary);
+                }
             }
             y += height;
             if let Some(details) = details.as_ref().filter(|_| expanded) {

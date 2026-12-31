@@ -59,6 +59,8 @@ pub(super) struct Navigation {
     pub cards: HashMap<SessionId, Card>,
     pub badges: HashMap<TabId, Badge>,
     pub sections: [Option<Tween>; 3],
+    pub unassigned: Option<Tween>,
+    pub groups: [Option<Tween>; WorkGroup::ALL.len()],
     pub hidden: bool,
     pub working: Vec<SessionId>,
     order: Vec<SessionId>,

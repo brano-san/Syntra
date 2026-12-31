@@ -52,6 +52,7 @@ mod autoscroll;
 mod suggestions;
 mod utility;
 mod claude_slash;
+mod claude_panel;
 mod claude_extra;
 mod codex_extra;
 mod side;
@@ -73,6 +74,7 @@ mod quota;
 mod continuation;
 mod process_usage;
 mod accounts;
+mod sign_in;
 mod models;
 mod availability;
 mod tuning;
@@ -122,6 +124,7 @@ enum Field {
     Composer(SessionId),
     Question(SessionId, BlockId, usize),
     Queue(SessionId, u64),
+    AutoCompact(SessionId, u64),
     Side(SessionId),
     Dialog(u64),
 }
@@ -212,6 +215,7 @@ enum Panel {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
+    About(preferences::Destination, bool),
     ConfigureProvider(ProviderKind, bool),
     ProcessInfo,
     QuitAll,
@@ -228,6 +232,7 @@ enum Action {
     RunUtility(u64),
     SelectPrompt(u64, String),
     RunSlash(u64),
+    ClaudePanel(SessionId, u64, claude_panel::Op),
     RunRemote(u64),
     Window(HitArea),
     Sidebar,
@@ -298,6 +303,9 @@ enum Action {
     CopyCommand(String),
     Account(accounts::Edit),
     LoginRefresh(QuotaScope),
+    Authenticate(Box<QuotaScope>, AuthMethod),
+    CancelAuthentication(u64),
+    AuthGuide(&'static str),
     ProfileQuota(QuotaScope),
     PinQuota(Option<QuotaPin>),
     Refresh(ProviderKind, Target),
@@ -353,7 +361,6 @@ enum Decor {
     #[default]
     Plain,
     Header(String),
-    Fold(WorkerKind, bool),
     Usage(ProviderKind, String),
     Meter {
         window: String,
@@ -363,6 +370,7 @@ enum Decor {
     InstallRadio,
     ProviderStatus(bool),
     InstallCommand,
+    InstallLog,
     Footnote,
     Worker {
         state: WorkerStatus,
@@ -683,6 +691,7 @@ pub struct App {
     hosts: HashMap<Target, HostStatus>,
     targets: Vec<Target>,
     maintenance: preferences::Applications,
+    sign_in: sign_in::State,
     installation: HashMap<(ProviderKind, Target), Option<Instant>>,
     setup: HashMap<(ProviderKind, Target, Option<u64>), ProviderSetup>,
     availability: availability::State,
@@ -804,6 +813,7 @@ impl App {
             hosts: HashMap::new(),
             targets: vec![Target::Local],
             maintenance: preferences::Applications::default(),
+            sign_in: sign_in::State::default(),
             installation: Default::default(),
             setup: HashMap::new(),
             availability: availability::State::default(),

@@ -13,7 +13,8 @@ impl Engine {
     }
 
     fn installation_busy(&self, scope: &QuotaScope) -> bool {
-        self.processes.values().any(|p| p.scope.provider == scope.provider && p.scope.target == scope.target)
+        self.auth.values().any(|a| a.scope.provider == scope.provider && a.scope.target == scope.target)
+            || self.processes.values().any(|p| p.scope.provider == scope.provider && p.scope.target == scope.target)
             || self.pool.utilities.values().any(|(p, t)| *p == scope.provider && *t == scope.target)
             || self
                 .sessions

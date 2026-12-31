@@ -1926,3 +1926,72 @@ fn manual_icon_supersedes_a_completed_background_result_and_archive_stops_checks
     std::fs::remove_file(dir.join("icon.gif")).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
+
+pub(crate) fn checkpoint_watcher(source: &std::path::Path, stage: impl FnOnce()) {
+    use syntra_core::session::Change;
+    use syntra_core::update::{Request as UpdateRequest, Failure};
+    let (mut e, log) = engine();
+    let owner = start(&mut e, &log, A, ProviderKind::Claude);
+    let watch = |e: &mut Engine| {
+        let state = std::fs::read_to_string(source).unwrap();
+        let status = match state.as_str() {
+            "running" => WorkerStatus::Running,
+            "completed" => WorkerStatus::Completed,
+            _ => unreachable!(),
+        };
+        event(
+            e,
+            A,
+            AgentEvent::WorkerUpserted(Worker {
+                id: "ci-123".into(),
+                run: 1,
+                kind: WorkerKind::Task,
+                parent: None,
+                operation: None,
+                title: "Pipeline #123".into(),
+                role: None,
+                status,
+                started_ms: Some(1),
+                ended_ms: (status == WorkerStatus::Completed).then_some(2),
+                summary: None,
+                output_path: None,
+                can_stop: false,
+                can_message: false,
+            }),
+        );
+        e.publish(true);
+    };
+    let check = |e: &mut Engine, expected| {
+        e.effect(Effect::Update(UpdateRequest::Restart));
+        ack(e, log.ticket(|w| matches!(w, Write::Checkpoint)));
+        assert!(matches!(log.ui.lock().unwrap().last(),Some(Update::RestartChecked(actual)) if *actual==expected));
+        assert_eq!(e.sessions[&A].connection(), Some(owner));
+        assert_eq!(e.processes.len(), 1);
+    };
+    std::fs::write(source, "running").unwrap();
+    watch(&mut e);
+    stage();
+    check(&mut e, Err(Failure::Busy));
+    watch(&mut e);
+    check(&mut e, Err(Failure::Busy));
+    std::fs::write(source, "completed").unwrap();
+    watch(&mut e);
+    check(&mut e, Ok(()));
+    let events: Vec<_> = log
+        .ui
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|u| {
+            let Update::Session(batch) = u else { return None };
+            batch.changes.iter().find_map(|c| {
+                let Change::Workers(workers) = c else { return None };
+                workers.get(&"ci-123".into()).map(|worker| worker.status)
+            })
+        })
+        .collect();
+    assert_eq!(events.iter().filter(|s| **s == WorkerStatus::Completed).count(), 1);
+    assert_eq!(events.first(), Some(&WorkerStatus::Running));
+    assert_eq!(events.last(), Some(&WorkerStatus::Completed));
+    assert!(log.commands.lock().unwrap().is_empty());
+}

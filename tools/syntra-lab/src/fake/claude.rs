@@ -598,6 +598,13 @@ impl Claude {
         }
         let (op, arg) = script(input);
         match op {
+            "claude-warnings" => {
+                for _ in 0..2 {
+                    self.system(json!({"subtype":"informational","level":"warning","tag":"settings_not_in_effect","content":"Invalid JSON in settings.json. File: /example/.claude/settings.json"}))?;
+                }
+                self.system(json!({"subtype":"api_retry","attempt":2,"error_status":529,"retry_delay_ms":3000,"error_category":"overloaded_error"}))?;
+                self.answer("Request completed.")
+            }
             "text" => self.answer(arg),
             "mixed" => self.mixed(),
             "late" => {

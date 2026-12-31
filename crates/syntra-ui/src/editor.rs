@@ -320,7 +320,7 @@ impl Editor {
         if self.draft.text.is_empty() && self.preedit.text.is_empty() {
             return (line, None);
         }
-        if self.draft.text.len() > 8192 || self.draft.text.lines().take(32).count() as f32 * line >= limit {
+        if self.draft.text.len() > 8192 || self.draft.text.lines().take(32).count() as f32 * line > limit {
             return (limit, None);
         }
         let mut text = Cow::Borrowed(self.draft.text.as_str());
@@ -329,14 +329,14 @@ impl Editor {
         }
         let spans = [Span::new(0..text.len(), ui.style(TextRole::Prose), ui.palette.text)];
         let layout = Self::layout(ui, &text, &spans, width, line, spare.take());
-        (layout.height().min(limit), self.preedit.text.is_empty().then_some(layout))
+        (layout.height().min(limit), Some(layout))
     }
 
     pub fn draw<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str) -> Option<Rect> {
-        self.draw_measured(ui, area, focus, hint, None, 0.)
+        self.draw_measured(ui, area, focus, hint, None)
     }
 
-    pub fn draw_measured<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str, measured: Option<&TextLayout>, tail: f32) -> Option<Rect> {
+    pub fn draw_measured<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str, measured: Option<&TextLayout>) -> Option<Rect> {
         self.glyphs = 0..0;
         let role = TextRole::Prose;
         let composing = focus && !self.preedit.text.is_empty();
@@ -388,7 +388,7 @@ impl Editor {
             return focus.then_some(caret);
         }
         let layout;
-        let p = if let Some(measured) = measured {
+        let p = if let Some(measured) = measured.filter(|_| self.preedit.text.is_empty()) {
             measured
         } else {
             layout = if let Some(corner) = self.corner {
@@ -430,8 +430,7 @@ impl Editor {
         self.viewport = area;
         self.scroll = self.scroll.clamp(0., self.maximum);
         let y = area.y - self.scroll;
-        let last = p.lines().len().saturating_sub(1);
-        let absolute = |r: Rect| Rect::new(area.x + r.x + if r.y >= last as f32 * h { tail } else { 0. }, y + r.y, r.w, r.h);
+        let absolute = |r: Rect| Rect::new(area.x + r.x, y + r.y, r.w, r.h);
         let first = ui.gfx.dl.instances.len();
         if focus && !composing {
             for r in p.selection(sel) {
@@ -442,12 +441,7 @@ impl Editor {
         let bottom = ((area.bottom() - y) / h).ceil() as usize;
         let start = ui.gfx.dl.instances.len();
         let rows = top..bottom.min(p.lines().len());
-        if tail > 0. && rows.contains(&last) {
-            p.draw(ui.gfx, &text, &spans, area.x, y, top..last);
-            p.draw(ui.gfx, &text, &spans, area.x + tail, y, last..last + 1);
-        } else {
-            p.draw(ui.gfx, &text, &spans, area.x, y, rows);
-        }
+        p.draw(ui.gfx, &text, &spans, area.x, y, rows);
         self.glyphs = start..ui.gfx.dl.instances.len();
         self.stops.clear();
         for row in top..(top + (area.h / h).ceil() as usize + 2).min(p.lines().len()) {

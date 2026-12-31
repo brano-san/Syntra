@@ -12,7 +12,6 @@ pub(super) enum Listing {
     Skills,
     Native(native::Report),
     Codex(u64),
-    External(external::External),
     Path,
     Status,
 }
@@ -23,9 +22,6 @@ impl App {
         let l = self.lang();
         if let Listing::Native(report) = kind {
             return native::entries(self, c, l, report);
-        }
-        if let Listing::External(entry) = kind {
-            return entry.entries(c, l);
         }
         if let Listing::Codex(key) = kind {
             return codex::entries(self, c, key);
@@ -135,7 +131,7 @@ impl App {
     pub(super) fn dispatch_slash(&mut self, id: SessionId, cx: &mut dyn WindowCx) -> bool {
         let Some(chat) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return true };
         let draft = &chat.editor.draft.text;
-        if !draft.starts_with('/') && (draft.split_whitespace().next().is_some_and(|s| s.eq_ignore_ascii_case("/compact")) || chat.meta.provider.is_acp() && claude_slash_name(draft.trim_start()).is_some()) {
+        if !draft.starts_with('/') && (draft.split_whitespace().next().is_some_and(|s| s.eq_ignore_ascii_case("/compact")) || chat.meta.provider != ProviderKind::Codex && claude_slash_name(draft.trim_start()).is_some()) {
             self.error(if self.lang().0 {
                 "Уберите пробел перед командой. Для обычного текста добавьте обратную косую черту перед /."
             } else {
@@ -153,9 +149,7 @@ impl App {
         }
         let l = self.lang();
         let lower = word.to_lowercase();
-        let command = slash::choices(chat, self.layout.focused(), l, &lower)
-            .into_iter()
-            .find(|c| c.name().eq_ignore_ascii_case(word) || (c.name() == "prompts:<name>" && word.starts_with("prompts:")) || matches!(c,slash::Command::Local(_,_,Action::Open(Panel::Commands(_,Listing::External(e)))) if e.matches(word)));
+        let command = slash::choices(chat, self.layout.focused(), l, &lower).into_iter().find(|c| c.name().eq_ignore_ascii_case(word) || (c.name() == "prompts:<name>" && word.starts_with("prompts:")));
         if !self.settings.enabled(chat.meta.provider) {
             self.manage_providers();
             return true;
@@ -163,6 +157,19 @@ impl App {
         if chat.meta.provider == ProviderKind::Codex && lower == "setup-default-sandbox" && (!cfg!(windows) || !chat.meta.root.target.is_local()) {
             self.error(if l.0 { "Проверка песочницы доступна только для локального Codex в Windows." } else { "The sandbox check requires local Codex on Windows." });
             return true;
+        }
+        if chat.meta.provider == ProviderKind::Claude {
+            let native = matches!(&command, Some(slash::Command::Provider(_, name)) if name == word);
+            if !matches!(command, Some(slash::Command::Local(..))) && (!native || lower == "autocompact") {
+                self.claude_command(id, command.is_some() || lower == "compact", native, cx);
+                return true;
+            }
+            if native && lower == "compact" && chat.status.turn.is_some() {
+                if let Some(connection) = chat.status.connection {
+                    self.confirm_slash(id, connection, "compact", cx);
+                }
+                return true;
+            }
         }
         if lower == "compact" {
             if chat.meta.provider == ProviderKind::Codex && !args.trim().is_empty() {
@@ -212,10 +219,6 @@ impl App {
             self.error(l.t(L::SlashDenied));
             return true;
         };
-        if let Action::Open(Panel::Commands(_, Listing::External(_))) = action {
-            self.run(action, Rect::default(), cx);
-            return true;
-        }
         if chat.meta.provider == ProviderKind::Codex && registered == "feedback" && args.trim_start().starts_with("--send") {
             let args = args.to_owned();
             self.open_codex(id, registered, &args);
@@ -349,7 +352,7 @@ impl App {
                         command.trigger(),
                         command.detail(l, chat.meta.provider),
                         match command {
-                            slash::Command::Local(_, L::ExternalCommand, _) => "",
+                            slash::Command::Claude(..) => " · Claude",
                             slash::Command::Local(name, ..) if chat.meta.provider == ProviderKind::Codex && codex::lookup(name).is_some() => " · Codex",
                             slash::Command::Local(..) => " · Syntra",
                             slash::Command::Provider(_, name) if !chat.meta.provider.is_acp() && name == "compact" =>

@@ -413,7 +413,7 @@ fn provider_recommended_effort_is_used_when_listed_and_fast_is_codex_only() {
 #[test]
 fn settings_are_confirmed_one_by_one_and_refusal_never_sends() {
     let mut a = initialized();
-    let mut settings = ProviderSettings { awaiting_catalog: false, model: Some("opus".into()), permissions: PermissionMode::Plan, effort: None, fast: false };
+    let mut settings = ProviderSettings { resume_window: None, awaiting_catalog: false, model: Some("opus".into()), permissions: PermissionMode::Plan, effort: None, fast: false };
     let out = cmd(&mut a, send("m", settings.clone()));
     let model = parsed(&out.lines[0]);
     assert_eq!(model["request"], json!({"subtype":"set_model","model":"opus"}));
@@ -1455,4 +1455,37 @@ fn foreground_agent_and_named_task_represent_one_execution() {
     }
     assert_eq!(state.workers().all().len(), 1, "{:?}", state.workers());
     assert_eq!(state.workers().get(&"real-task".into()).unwrap().status, WorkerStatus::Completed);
+}
+
+#[test]
+fn informational_warnings_are_filtered_scoped_and_do_not_acknowledge_messages() {
+    let mut a = initialized();
+    let mut banner = json!({"type":"system","subtype":"informational","session_id":"other","level":"warning","content":"MCP server failed to start. File: /fixture/start"});
+    assert!(input(&mut a, banner.clone()).events.is_empty());
+    banner["session_id"] = json!(a.external.as_str());
+    let o = input(&mut a, banner.clone());
+    assert_eq!(o.events.len(), 1);
+    assert!(matches!(&o.events[0].event, AgentEvent::Notice{severity:Severity::Warning,text,detail:Some(detail)} if text.contains("MCP") && text.contains("проверьте") && detail.contains("failed to start")));
+    assert!(!format!("{o:?}").contains("fixture"));
+    assert!(input(&mut a, banner.clone()).events.is_empty());
+    banner["level"] = json!("info");
+    assert!(input(&mut a, banner.clone()).events.is_empty());
+    banner["prevent_continuation"] = json!(true);
+    let o = input(&mut a, banner.clone());
+    assert!(matches!(&o.events[0].event, AgentEvent::Notice{text,..} if text.contains("остановлен")));
+    a.secret_sent = true;
+    banner["content"] = json!("Sensitive words are here");
+    let o = input(&mut a, banner);
+    assert!(!format!("{o:?}").contains("Sensitive words"));
+    assert!(a.turn(&Scope::Foreground).is_none());
+}
+
+#[test]
+fn api_retry_reports_status_attempt_and_delay_but_not_raw_diagnostic_fields() {
+    let mut a = initialized();
+    let session = a.external.as_str().to_owned();
+    input(&mut a, json!({"type":"system","subtype":"init","session_id":session}));
+    let o = input(&mut a, json!({"type":"system","subtype":"api_retry","session_id":session,"attempt":3,"error_status":529,"retry_delay_ms":4200,"error":{"message":"Authorization: Bearer synthetic-value"}}));
+    assert!(matches!(&o.events[0].event, AgentEvent::Notice{severity:Severity::Warning,text,detail:Some(detail)} if text.contains("HTTP 529") && text.contains("перегружен") && detail.contains("4200") && detail.contains('3')));
+    assert!(!format!("{o:?}").contains("synthetic-value"));
 }

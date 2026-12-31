@@ -113,3 +113,168 @@ fn acp_slash_with_leading_whitespace_never_reaches_submission() {
     assert_eq!(app.chats[&id].editor.draft.text, "  /review");
     assert!(app.toast.is_some() && app.chats[&id].pending.is_none());
 }
+
+fn claude_app(text: &str, busy: bool) -> (App, SessionId) {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.provider = ProviderKind::Claude;
+    let ready = c.status.ready.as_mut().unwrap();
+    ready.external_id = c.meta.external_id.clone().unwrap();
+    ready.provider_version = Some("2.1.358".into());
+    ready.capabilities.resume = true;
+    if !busy {
+        c.status.turn = None;
+    }
+    c.commands = Some((c.status.connection.unwrap(), vec!["autocompact".into(), "compact".into()]));
+    c.editor.insert(text, false);
+    a.take_effects();
+    (a, id)
+}
+
+fn finish(a: &mut App, id: SessionId, outcome: TurnOutcome) {
+    let c = &a.chats[&id];
+    let mut status = c.status.clone();
+    status.last_finished_turn = Some(status.turn.take().unwrap().id);
+    status.last_outcome = Some(outcome);
+    status.finished_turns += 1;
+    let from = c.revision;
+    a.update(Update::Session(Batch { session: id, from, through: from + 1, changes: Arc::new(vec![Change::Status(Box::new(status))]) }));
+    while !a.queue.is_empty() {
+        a.drain();
+    }
+}
+
+#[test]
+fn claude_autocompact_editor_and_native_scope_confirmation() {
+    let (mut a, id) = claude_app("/autocompact", false);
+    let mut cx = Window::default();
+    a.chats.get_mut(&id).unwrap().status.auto_compact = Some((400000, Some(367000)));
+    assert!(a.dispatch_slash(id, &mut cx));
+    frame(&mut a, 1100.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains("367000")));
+    assert!(matches!(a.field(), Some(Field::AutoCompact(..))));
+    a.event(Event::Text("99k".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(a.chats[&id].editor.draft.text, "/autocompact");
+    key(&mut a, &mut cx, Key::Char('a'), Mods::CTRL);
+    a.event(Event::Text("0.4M".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    let popup = a.popup.as_ref().unwrap();
+    assert!(popup.entries.iter().any(|row| row.name.contains("других чатов")));
+    let confirm = popup.entries.last().unwrap().action.clone();
+    a.run(confirm, Rect::default(), &mut cx);
+    assert!(a.take_effects().iter().any(|e| matches!(e,Effect::ConfirmedSlash{submission,..} if submission.text.as_ref()=="/autocompact 400000")));
+}
+
+#[test]
+fn claude_commands_queue_once_cancel_or_pause_on_failed_stop_and_identity_change() {
+    for text in ["/autocompact 400000", "/compact"] {
+        for case in 0..7 {
+            let (mut a, id) = claude_app(text, true);
+            let mut cx = Window::default();
+            assert!(a.dispatch_slash(id, &mut cx));
+            let confirm = a.popup.as_ref().unwrap().entries.last().unwrap();
+            assert!(confirm.name.contains("после текущего хода"));
+            a.run(confirm.action.clone(), Rect::default(), &mut cx);
+            let generation = a.chats[&id].outbox.claude.as_ref().unwrap().generation;
+            assert!(a.take_effects().is_empty());
+            match case {
+                1 => a.run(Action::ClaudePanel(id, generation, claude_panel::Op::Cancel), Rect::default(), &mut cx),
+                2 => a.chats.get_mut(&id).unwrap().meta.settings.model = Some("new".into()),
+                3 => a.chats.get_mut(&id).unwrap().status.connection = Some(ConnectionId::fresh()),
+                4 => a.chats.get_mut(&id).unwrap().command_revision += 1,
+                _ => {}
+            }
+            finish(
+                &mut a,
+                id,
+                match case {
+                    5 => TurnOutcome::Interrupted,
+                    6 => TurnOutcome::Failed { message: "failed".into() },
+                    _ => TurnOutcome::Completed,
+                },
+            );
+            a.advance_claude_queue(id);
+            let effects = a.take_effects();
+            assert_eq!(effects.iter().filter(|e| matches!(e, Effect::ConfirmedSlash { .. } | Effect::Agent(CommandEnvelope { command: AgentCommand::Compact, .. }))).count(), usize::from(case == 0), "{text} {case}");
+            assert!(!effects.iter().any(|e| matches!(e, Effect::Submit(_) | Effect::Enqueue { .. })));
+            if case >= 2 {
+                assert!(a.chats[&id].outbox.claude.as_ref().unwrap().paused);
+            }
+        }
+    }
+}
+
+#[test]
+fn claude_idle_resumes_existing_chat_once_and_only_after_review() {
+    for external in [true, false] {
+        let (mut a, id) = claude_app("/autocompact 400000", false);
+        let c = a.chats.get_mut(&id).unwrap();
+        c.status.connection = None;
+        c.status.link = Link::Idle;
+        c.opened = false;
+        if !external {
+            c.meta.external_id = None;
+        }
+        let mut cx = Window::default();
+        for _ in 0..2 {
+            assert!(a.dispatch_slash(id, &mut cx));
+        }
+        let effects = a.take_effects();
+        assert_eq!(effects.iter().filter(|e| matches!(e,Effect::OpenSession{open:Open::Resume(key),..} if Some(key)==a.chats[&id].meta.external_id.as_ref())).count(), usize::from(external));
+        assert_eq!(effects.iter().filter(|e| matches!(e, Effect::Reconnect { .. })).count(), usize::from(external));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Submit(_) | Effect::ConfirmedSlash { .. } | Effect::OpenSession { open: Open::New { .. }, .. })));
+        if external {
+            let c = a.chats.get_mut(&id).unwrap();
+            let conn = ConnectionId::fresh();
+            c.status.connection = Some(conn);
+            c.status.link = Link::Ready;
+            c.commands = Some((conn, vec!["autocompact".into()]));
+            let generation = c.outbox.claude.as_ref().unwrap().generation;
+            a.run(Action::ClaudePanel(id, generation, claude_panel::Op::Resume), Rect::default(), &mut cx);
+            assert!(matches!(a.popup.as_ref().unwrap().kind, Panel::ConfirmedSlash(_)));
+        }
+    }
+}
+
+#[test]
+fn claude_override_is_an_explicit_chat_edit_and_auto_removes_it() {
+    let (mut a, id) = claude_app("/autocompact 400000", false);
+    a.chats.get_mut(&id).unwrap().commands = None;
+    let mut cx = Window::default();
+    for value in [AutoCompact::Tokens(400000), AutoCompact::Auto] {
+        let c = a.chats.get_mut(&id).unwrap();
+        c.editor.select_all();
+        c.editor.insert(&format!("/autocompact {}", value.argument()), false);
+        assert!(a.dispatch_slash(id, &mut cx));
+        let p = a.chats[&id].outbox.claude.as_ref().unwrap();
+        assert_eq!(p.action, Some(claude_panel::Op::Apply(value)));
+        a.run(Action::ClaudePanel(id, p.generation, p.action.unwrap()), Rect::default(), &mut cx);
+        let effects = a.take_effects();
+        assert!(matches!(effects.as_slice(), [Effect::EditSession { edit: SessionEdit::Settings(_), .. }]));
+        let settings = a.chats[&id].meta.settings.clone();
+        assert_eq!(settings.resume_window.is_some(), value != AutoCompact::Auto);
+        a.update(Update::SettingsSaved { session: id, success: true, settled: Some(settings) });
+        a.drain();
+    }
+}
+
+#[test]
+fn terminal_and_unknown_commands_stay_inline_and_local_help_runs_while_busy() {
+    for text in ["/terminal-setup", "/mispelled", "/help"] {
+        let (mut a, id) = claude_app(text, true);
+        a.chats.get_mut(&id).unwrap().status.terminal_commands = vec!["terminal-setup".into()].into();
+        assert!(a.dispatch_slash(id, &mut Window::default()));
+        if text == "/help" {
+            assert!(matches!(a.popup.as_ref().unwrap().kind, Panel::Commands(_, suggestions::Listing::Help)));
+        } else {
+            frame(&mut a, 1200.);
+            let reason = if text.contains("terminal") { "терминале" } else { "Неизвестная" };
+            assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains(reason)));
+            assert_eq!(a.chats[&id].editor.draft.text, text);
+            assert!(a.popup.is_none());
+        }
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_) | Effect::Submit(_) | Effect::ConfirmedSlash { .. } | Effect::Enqueue { .. })));
+    }
+}

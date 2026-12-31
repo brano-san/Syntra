@@ -379,6 +379,7 @@ impl App {
                 _ => None,
             }),
         );
+        surface.disclosures.begin();
         surface.feedback.begin();
         surface.hits.clear();
         surface.worker_space.clear();
@@ -521,9 +522,6 @@ impl App {
                 self.surface.parent = id.0;
                 if let Some(s) = session {
                     let body = self.split_side(s, Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), k * ui.text_scale.max(1.));
-                    if body.w != r.w {
-                        self.splits.column = None;
-                    }
                     if body.h > 0. {
                         self.surface.clip(Some(body));
                         self.body(&mut ui, s, body, focused && id == self.layout.focused() && self.field() != Some(Field::Side(s)), &mut ime);
@@ -896,7 +894,7 @@ impl App {
         self.surface.clip(Some(viewport));
         let first = ui.gfx.dl.instances.len();
         let dragging = matches!(&self.capture, Some(Capture::Drag(d)) if d.moving && !matches!(d.origin, Action::Expand(_)));
-        let (selection, end) = rail.animate(ui, pane, viewport, tw, dragging || self.splits.column.is_some(), &mut self.surface);
+        let (selection, end) = rail.animate(ui, pane, viewport, tw, dragging || self.splits.resizing_column, &mut self.surface);
         if let Some(tile) = selection.map(|r| r.inset(2. * k, 3. * k)) {
             ui.gfx.dl.round_rect(tile, p.selected, 6. * k);
             if self.layout.focused() == id && self.solved.panes.len() > 1 {
@@ -1148,7 +1146,7 @@ pub(super) fn wrap_line<'a, B: TextBackend>(ui: &mut Ui<'_, B>, s: &'a str, widt
     (&line[..end], s[end..].trim_start())
 }
 
-fn sidebar_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: L, x: f32, y: f32) {
+pub(super) fn sidebar_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: L, x: f32, y: f32) {
     let k = ui.scale;
     let color = if icon == L::New { ui.palette.accent } else { ui.palette.secondary };
     let stroke = 1.35 * k;

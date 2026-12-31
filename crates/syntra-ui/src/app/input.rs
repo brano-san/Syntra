@@ -181,6 +181,9 @@ impl App {
             if let Some(Action::Field(f @ Field::Question(id, block, i))) = self.focused {
                 return (self.current() == Some(id) && self.chats[&id].scope == Scope::Foreground && self.chats[&id].questions.input(block, i).is_some()).then_some(f);
             }
+            if let Some(Action::Field(f @ Field::AutoCompact(id, generation))) = self.focused {
+                return (self.current() == Some(id) && self.chats[&id].claude_field(generation).is_some()).then_some(f);
+            }
             if let Some(Action::Field(f @ Field::Queue(id, generation))) = self.focused {
                 return (self.current() == Some(id) && self.chats[&id].outbox.active(generation)).then_some(f);
             }
@@ -196,6 +199,7 @@ impl App {
     fn editor(&mut self, f: Field) -> Option<&mut Editor> {
         match f {
             Field::Question(id, block, i) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).and_then(|c| c.questions.editor(block, i)),
+            Field::AutoCompact(id, generation) => self.chats.get_mut(&id)?.claude_field_mut(generation),
             Field::Queue(id, generation) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).and_then(|c| c.outbox.editor(generation)),
             Field::Side(id) => self.sides.get_mut(&id).filter(|s| s.visible).map(|s| &mut s.editor),
             Field::Composer(id) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).map(|c| &mut c.editor),
@@ -218,7 +222,7 @@ impl App {
                 chat.questions.focus_editor(block, i);
             }
         }
-        if let Field::Side(id) | Field::Queue(id, _) | Field::Question(id, ..) = f {
+        if let Field::Side(id) | Field::Queue(id, _) | Field::AutoCompact(id, _) | Field::Question(id, ..) = f {
             self.focus_session(id);
             self.focus = Region::Composer;
             self.focused = Some(Action::Field(f));
@@ -251,6 +255,10 @@ impl App {
                 } else {
                     self.error(self.lang().t(L::ContextLimit));
                     return;
+                }
+            } else if matches!(f, Field::AutoCompact(..)) {
+                if e.draft.text.len() - e.selection().len() + text.len() <= 32 && !text.contains(['\n', '\r']) {
+                    e.insert(text, typing);
                 }
             } else if matches!(f, Field::Dialog(_)) {
                 let limit = 4096usize.saturating_sub(e.draft.text.len() - e.selection().len());
@@ -1560,7 +1568,12 @@ impl App {
         cx.capture_pointer(false);
     }
     pub fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        if matches!(e, Event::Key { key: Key::Escape, pressed: true, .. }) && self.cancel_update_timer() {
+            cx.request_frame();
+            return;
+        }
         if matches!(e, Event::Focus(false) | Event::Visible(false) | Event::CloseRequested | Event::SessionEnding) {
+            self.pause_update_timer();
             self.remember_window(cx);
         }
         if matches!(e, Event::Focus(true)) {
@@ -1696,7 +1709,7 @@ impl App {
                 let by = -(if dy != 0. { dy } else { dx }) * if precise { 1. } else { 34. * self.scale };
                 if let Some((Action::Side(id, side::Op::Body), ..)) = self.surface.at(x, y) {
                     self.side_event(id, &e, cx);
-                } else if self.import_wheel(by) || self.settings_wheel(by) || self.suggestion_wheel(x, y, by) {
+                } else if self.import_wheel(by) || self.settings_wheel(x, y, by) || self.suggestion_wheel(x, y, by) {
                     cx.request_frame();
                 } else if let Some(p) = &mut self.popup {
                     if p.worker_list.menu.is_some() {
@@ -1737,7 +1750,7 @@ impl App {
                     } else if let Some(id) = self.layout.pane(p).ok().and_then(|p| p.active).and_then(|t| self.session(t)) {
                         if self.chats.get_mut(&id).is_some_and(|c| c.scope == Scope::Foreground && c.questions.wheel(x, y, by)) {
                             cx.request_frame();
-                        } else if let Some((Action::Field(f @ Field::Queue(..)), ..)) = self.surface.at(x, y) {
+                        } else if let Some((Action::Field(f @ (Field::Queue(..) | Field::AutoCompact(..))), ..)) = self.surface.at(x, y) {
                             if let Some(editor) = self.editor(f) {
                                 editor.scroll(by);
                             }
@@ -1885,7 +1898,11 @@ impl App {
                                 cx.request_frame();
                                 return;
                             }
-                            if let Some(pop) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort) | Panel::Workers(..) | Panel::AllWorkers { .. } | Panel::WorkLimit | Panel::WorkOptions | Panel::Working(_))) {
+                            if let Some(pop) = self
+                                .popup
+                                .as_mut()
+                                .filter(|p| matches!(p.kind, Panel::Stats(statistics::Menu::Trends) | Panel::Select(_, Selector::Model | Selector::Effort) | Panel::Workers(..) | Panel::AllWorkers { .. } | Panel::WorkLimit | Panel::WorkOptions | Panel::Working(_)))
+                            {
                                 if let Some(index) = pop.entries.iter().position(|i| i.action == a && a != Action::Disabled) {
                                     pop.selected = index;
                                     pop.reveal = true;

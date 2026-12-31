@@ -28,6 +28,8 @@ pub struct SessionStatus {
     pub compacting: bool,
     pub stop_unconfirmed: bool,
     pub context: Option<ContextUsage>,
+    pub auto_compact: Option<(u64, Option<u64>)>,
+    pub terminal_commands: Arc<[String]>,
     pub measured_model: Option<String>,
     pub turn_files: Option<Arc<TurnFiles>>,
     pub finished_turns: u32,
@@ -396,6 +398,8 @@ impl SessionState {
         self.status.compacting = false;
         self.status.reply_question = None;
         self.status.link = Link::Connecting;
+        self.status.auto_compact = None;
+        self.status.terminal_commands = Default::default();
         self.status.worker_history.clear();
         self.status.connection = Some(connection);
         self.status.last_finished_turn = None;
@@ -485,6 +489,7 @@ impl SessionState {
                 }
             }
             AgentEvent::Ready(ready) if foreground => {
+                self.status.auto_compact = None;
                 if self.status.ready.as_ref().is_none_or(|prior| prior.external_id != ready.external_id) || self.status.applied.as_ref().is_none_or(|s| s.model != ready.settings.model) {
                     self.status.effective_model = None;
                     self.status.context = None;
@@ -504,19 +509,34 @@ impl SessionState {
                         self.status.context = None;
                     }
                     self.status.effective_model = Some(id);
+                    self.status.auto_compact = None;
                     self.status_dirty = true;
                 }
             }
             AgentEvent::SettingsApplied(settings) if foreground => {
                 if self.status.applied.as_ref().is_none_or(|current| current.model != settings.model) {
+                    self.status.auto_compact = None;
                     self.status.effective_model = None;
                     self.status.context = None;
                 }
                 self.status_dirty |= self.status.applied.as_ref() != Some(&settings);
                 self.status.applied = Some(settings);
             }
+            AgentEvent::AutoCompactWindow { window, threshold } => {
+                if foreground && window > 0 {
+                    self.status.auto_compact = Some((window, threshold));
+                    self.status_dirty = true;
+                }
+            }
+            AgentEvent::TerminalCommands(names) => {
+                if foreground {
+                    self.status.terminal_commands = names.into();
+                    self.status_dirty = true;
+                }
+            }
             AgentEvent::ContextUnavailable => {
                 if foreground {
+                    self.status_dirty |= self.status.auto_compact.take().is_some();
                     self.status_dirty |= self.status.context.take().is_some();
                 }
             }

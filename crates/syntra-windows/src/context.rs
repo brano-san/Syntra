@@ -166,6 +166,7 @@ impl WindowCx for Context<'_> {
     }
 
     fn activate(&mut self) {
+        self.0.hide_requested.set(false);
         // SAFETY: the live top-level HWND belongs to this UI thread.
         unsafe {
             if IsIconic(self.0.hwnd).as_bool() {
@@ -178,8 +179,13 @@ impl WindowCx for Context<'_> {
         }
     }
 
-    fn background_indicator(&mut self, tooltip: Option<&str>) {
-        crate::window::tray::set(self.0.hwnd, tooltip);
+    fn background_indicator(&mut self, tooltip: Option<&str>) -> bool {
+        crate::window::tray::set(self.0.hwnd, tooltip)
+    }
+
+    fn request_close(&mut self) -> bool {
+        self.0.send(syntra_gfx::input::Event::CloseRequested);
+        true
     }
 
     fn attention(&mut self) {
@@ -224,6 +230,7 @@ impl WindowCx for Context<'_> {
         }
     }
     fn hide(&mut self) {
+        self.0.hide_requested.set(true);
         // SAFETY: The window belongs to this thread and stays alive through the call.
         unsafe {
             let _ = ShowWindow(self.0.hwnd, SW_HIDE);
@@ -314,6 +321,17 @@ impl WindowCx for Context<'_> {
     fn set_clipboard_png(&mut self, png: &[u8]) -> bool {
         clipboard::set_png(self.0.hwnd, png)
     }
+    fn os_version(&self) -> String {
+        use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+        let mut info = OSVERSIONINFOW { dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
+        // SAFETY: The writable version structure has the size required by RtlGetVersion.
+        if unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut info) }.is_ok() {
+            format!("{}.{}.{}", info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber)
+        } else {
+            String::new()
+        }
+    }
+
     fn open_url(&mut self, url: &str) -> bool {
         valid_url(url) && execute(self.0.hwnd, &wide(url))
     }

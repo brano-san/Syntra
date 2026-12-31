@@ -12,7 +12,7 @@ claude	2.1.347	cli	artifact-capabilities	artifact-capabilities	/artifact-capabil
 claude	2.1.347	cli	artifact-diagramming	artifact-diagramming	/artifact-diagramming	Optional catalog / artifact-diagramming	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	artifacts	artifacts	/artifacts	Optional catalog / artifacts	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	auto-mode-setup	auto-mode-setup	/auto-mode-setup [options]	Access and extensions / auto-mode-setup	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
-claude	2.1.347	cli	autocompact	autocompact	/autocompact	Context / autocompact	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
+claude	2.1.358	cli	autocompact	autocompact	/autocompact [auto|tokens]	Context / autocompact	claude-config	advertised builtin or guarded --resume	confirm after turn	scope confirmation	claude_slash + registry	isolated stream-json
 claude	2.1.347	cli	autofix-pr	autofix-pr	/autofix-pr	Development / autofix-pr	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	background	background	/background [prompt]	Session control / background	syntra-command	connected source	action dependent	confirm consequential actions	registry	not-run
 claude	2.1.347	cli	batch	batch	/batch	Parallel work / batch	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run

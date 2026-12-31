@@ -36,11 +36,15 @@ impl App {
         if self.updates.release != status.release {
             self.preferences.notes = 0;
         }
+        if status.phase != self.updates.phase {
+            self.pause_update_timer();
+            self.preferences.restart_stops = None;
+        }
         self.updates = status;
     }
 
     pub(in crate::app) fn update_available(&self) -> bool {
-        matches!(self.updates.phase, Phase::Available | Phase::Ready | Phase::Deferred | Phase::Failed(Failure::Save))
+        matches!(self.updates.phase, Phase::Available | Phase::Ready | Phase::RolledBack | Phase::Deferred | Phase::Scheduled | Phase::Retry(..) | Phase::Failed(Failure::Save))
     }
 
     pub fn auto_updates(&self) -> bool {
@@ -60,6 +64,7 @@ impl App {
         if self.closing
             || self.done
             || self.maintenance.installing()
+            || self.sign_in.busy()
             || self.dictation.is_some()
             || !self.deleting.is_empty()
             || !self.requests.is_empty()
@@ -82,21 +87,198 @@ impl App {
         None
     }
 
-    pub(super) fn request_update(&mut self, request: UpdateRequest) {
-        if self.closing || self.done || !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) || self.effects.iter().any(|e| matches!(e, Effect::Update(_))) || !self.update_rows().iter().any(|i| i.action == A::Setting(Setting::Update(request))) {
-            return;
-        }
-        if request == UpdateRequest::Restart {
-            if self.updates.phase == Phase::Failed(Failure::Save) {
-                for c in self.chats.values_mut().filter(|c| c.persisted && c.editor.draft.revision > 0 && c.pending.is_none()) {
-                    c.editor.due = Some(Instant::now());
+    pub(in crate::app) fn update_primary(&self) -> Item {
+        use syntra_core::update::Step;
+        let l = self.lang();
+        let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
+        let request = |r| A::Setting(Setting::Update(r));
+        let status = &self.updates;
+        match status.phase {
+            Phase::Checking => Item::new(say("Checking…", "Проверка…"), A::Disabled),
+            Phase::Downloading { .. } => Item::new(say("Downloading…", "Загрузка…"), A::Disabled),
+            Phase::Verifying => Item::new(say("Verifying…", "Проверка подписи…"), A::Disabled),
+            Phase::Preparing => Item::new(say("Preparing…", "Подготовка…"), A::Disabled),
+            Phase::Scheduled => Item::new(say("Cancel restart", "Отменить перезапуск"), request(UpdateRequest::CancelPlan)),
+            Phase::Available if !status.managed => Item::new(say("Download update", "Скачать обновление"), request(UpdateRequest::Download)),
+            Phase::Retry(step, _) if !status.managed => {
+                let name = match step {
+                    Step::Download => say("Retry download", "Повторить загрузку"),
+                    Step::Verify => say("Retry verification", "Повторить проверку"),
+                    Step::Prepare | Step::Ready => say("Retry preparation", "Повторить подготовку"),
+                };
+                Item::new(name, request(UpdateRequest::Download))
+            }
+            Phase::Ready | Phase::RolledBack | Phase::Deferred | Phase::Failed(Failure::Save) if !status.managed => {
+                if self.update_busy() {
+                    Item::new(say("Update when safe", "Обновить после завершения задач"), request(UpdateRequest::WhenSafe))
+                } else {
+                    Item::new(say("Restart to update", "Перезапустить и обновить"), request(UpdateRequest::Restart))
                 }
             }
-            self.save_due(Instant::now(), true);
-            self.save_layout();
-            self.save_settings();
+            Phase::Failed(_) => Item::new(say("Retry check", "Повторить проверку"), request(UpdateRequest::Check)),
+            _ => Item::new(say("Check for updates", "Проверить обновления"), request(UpdateRequest::Check)),
         }
-        self.effects.push(Effect::Update(request));
+    }
+
+    fn stoppable_work(&self) -> Vec<CommandEnvelope> {
+        let mut commands = Vec::new();
+        for (&session, chat) in &self.chats {
+            let (Some(connection), Some(ready)) = (chat.status.connection, &chat.status.ready) else { continue };
+            let mut include = |command| {
+                if self.settings.allows_command(chat.meta.provider, &command) {
+                    commands.push(CommandEnvelope { session, connection, command });
+                }
+            };
+            for kind in [WorkerKind::Task, WorkerKind::Agent] {
+                let confirmed: Vec<_> = chat.workers.running(kind).filter(|w| w.can_stop).map(|w| WorkerRun { id: w.id.clone(), run: w.run }).collect();
+                if ready.capabilities.stop_worker && !confirmed.is_empty() {
+                    include(AgentCommand::StopWorkers { kind, confirmed });
+                }
+            }
+            if let Some(turn) = chat.status.turn.as_ref().filter(|t| ready.capabilities.interrupt && !t.interrupting && chat.interrupt.is_none() && chat.scope == Scope::Foreground) {
+                include(AgentCommand::Interrupt { turn: turn.id.clone() });
+            }
+        }
+        commands.sort_by_key(|cmd| cmd.session.0);
+        commands
+    }
+
+    fn restart_effects(&mut self) {
+        if self.updates.phase == Phase::Failed(Failure::Save) {
+            for c in self.chats.values_mut().filter(|c| c.persisted && c.editor.draft.revision > 0 && c.pending.is_none()) {
+                c.editor.due = Some(Instant::now());
+            }
+        }
+        self.save_due(Instant::now(), true);
+        self.save_layout();
+        self.save_settings();
+        self.effects.push(Effect::Update(UpdateRequest::Restart));
+    }
+
+    pub(in crate::app) fn pause_update_timer(&mut self) {
+        if let Some(deadline) = self.preferences.restart_deadline.take() {
+            if self.toast.as_ref().is_some_and(|(_, expiration)| *expiration == deadline) {
+                self.toast = None;
+            }
+        }
+    }
+
+    pub fn update_countdown(&mut self, now: Instant, visible: bool) -> Option<Duration> {
+        if self.updates.phase != Phase::Scheduled || !visible || self.update_busy() || self.effects.iter().any(|e| matches!(e, Effect::Update(_))) {
+            self.pause_update_timer();
+            return None;
+        }
+        let deadline = *self.preferences.restart_deadline.get_or_insert(now + Duration::from_secs(10));
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            self.preferences.restart_deadline = None;
+            self.toast = None;
+            self.updates.phase = Phase::Deferred;
+            self.restart_effects();
+            return None;
+        }
+        let seconds = remaining.as_millis().div_ceil(1000);
+        let text = if self.lang().0 { format!("Перезапуск для обновления через {seconds} с · Esc — отменить") } else { format!("Restarting to update in {seconds}s · Esc to cancel") };
+        self.toast = Some((text, deadline));
+        Some(remaining.min(Duration::from_secs(1)))
+    }
+
+    pub(in crate::app) fn cancel_update_timer(&mut self) -> bool {
+        if self.preferences.restart_deadline.take().is_none() {
+            return false;
+        }
+        self.toast = None;
+        self.updates.phase = Phase::Deferred;
+        self.effects.push(Effect::Update(UpdateRequest::CancelPlan));
+        true
+    }
+
+    pub(super) fn request_update(&mut self, request: UpdateRequest) {
+        if self.closing
+            || self.done
+            || !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings)
+            || self.effects.iter().any(|e| matches!(e, Effect::Update(_)))
+            || !std::iter::once(self.update_primary()).chain(self.update_rows()).any(|i| i.action == A::Setting(Setting::Update(request)))
+        {
+            return;
+        }
+        match request {
+            UpdateRequest::Restart => self.restart_effects(),
+            UpdateRequest::StopAndUpdate => self.preferences.restart_stops = Some(self.stoppable_work()),
+            UpdateRequest::ConfirmStop => {
+                let Some(stops) = self.preferences.restart_stops.take() else { return };
+                if stops != self.stoppable_work() {
+                    self.error(if self.lang().0 { "Список задач изменился. Проверьте его ещё раз." } else { "The task list changed. Review it again." });
+                    return;
+                }
+                for stop in stops {
+                    self.route(Effect::Agent(stop));
+                }
+                self.effects.push(Effect::Update(UpdateRequest::WhenSafe));
+            }
+            UpdateRequest::KeepRunning => self.preferences.restart_stops = None,
+            UpdateRequest::CancelPlan if self.cancel_update_timer() => {}
+            _ => self.effects.push(Effect::Update(request)),
+        }
+    }
+
+    fn blocker_rows(&self, rows: &mut Vec<Item>) {
+        let l = self.lang();
+        let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
+        let request = |r| A::Setting(Setting::Update(r));
+        let stops = self.stoppable_work();
+        let scheduled = self.updates.phase == Phase::Scheduled;
+        let confirming = self.preferences.restart_stops.is_some() && !scheduled;
+        let stop = say("Will stop", "Будет остановлено");
+        let waiting = say("Waiting for completion", "Ожидаем завершения");
+        let reason = say("Provider process cannot be transferred to a new instance.", "Процесс провайдера нельзя передать новому экземпляру.");
+        for (&id, chat) in self.chats.iter().filter(|(_, chat)| chat.running() || chat.unsaved()) {
+            let name = chat.title(l);
+            let targeted = |test: &dyn Fn(&AgentCommand) -> bool| if confirming && stops.iter().any(|cmd| cmd.session == id && test(&cmd.command)) { stop } else { waiting };
+            if let Some(turn) = &chat.status.turn {
+                let state = targeted(&|cmd| matches!(cmd, AgentCommand::Interrupt { .. }));
+                rows.push(Item::new(format!("{name} · {} · {}", say("Turn", "Ход"), turn.id.as_str()), A::Disabled).help(format!("{state} · {reason}")));
+            }
+            for worker in chat.workers.all().iter().filter(|w| w.status == WorkerStatus::Running) {
+                let state = targeted(&|cmd| matches!(cmd, AgentCommand::StopWorkers { confirmed, .. } if confirmed.iter().any(|run| run.id == worker.id && run.run == worker.run)));
+                rows.push(Item::new(format!("{name} · {} · {} #{}", worker.title, worker.id.as_str(), worker.run), A::Disabled).help(format!("{state} · {reason}")));
+            }
+            if chat.unsaved() || chat.status.turn.is_none() && chat.workers.active() == Default::default() {
+                let detail = if chat.unsaved() {
+                    say("Save the draft or finish typing.", "Сохраните черновик или завершите ввод.")
+                } else if chat.status.link == Link::Connecting {
+                    say("Connecting to the provider.", "Подключение к провайдеру.")
+                } else if !chat.status.approvals.is_empty() {
+                    say("A response is pending.", "Требуется ответ.")
+                } else {
+                    say("Pending command, queue, or unsaved changes.", "Есть команда, очередь или несохранённые изменения.")
+                };
+                rows.push(Item::new(name, A::Disabled).help(detail));
+            }
+        }
+        let sides = self.sides.iter().chain(self.parked.iter().map(|((id, _), thread)| (id, thread)));
+        for (id, side) in sides.filter(|(_, thread)| thread.blocks_restart()) {
+            let name = self.chats.get(id).map_or_else(|| format!("#{}", id.0), |chat| chat.title(l).into_owned());
+            let detail = if side.pending() {
+                say("Waiting for the side chat request to finish.", "Ожидаем завершения запроса бокового чата.")
+            } else {
+                say("Save or clear the side chat draft.", "Сохраните или очистите черновик бокового чата.")
+            };
+            rows.push(Item::new(format!("{name} · {}", say("Side chat", "Боковой чат")), A::Disabled).help(detail));
+        }
+        if confirming {
+            rows.push(Item::new(say("Keep running", "Не останавливать"), request(UpdateRequest::KeepRunning)));
+            if self.preferences.restart_stops.as_ref() == Some(&stops) {
+                rows.push(
+                    Item::new(say("Confirm stop and update", "Подтвердить остановку и обновить"), request(UpdateRequest::ConfirmStop))
+                        .help(say("Only the marked work will be interrupted. Other tasks must finish first.", "Будут прерваны только отмеченные задачи. Остальные должны завершиться самостоятельно.")),
+                );
+            } else {
+                rows.push(Item::new(say("The task list changed. Review it again.", "Список задач изменился. Проверьте его ещё раз."), A::Disabled));
+            }
+        } else if !scheduled && !stops.is_empty() {
+            rows.push(Item::new(say("Stop and update…", "Остановить и обновить…"), request(UpdateRequest::StopAndUpdate)).value(say("Review", "Проверить")));
+        }
     }
 
     pub(super) fn update_rows(&self) -> Vec<Item> {
@@ -123,50 +305,39 @@ impl App {
                 format!("{} · {date}", say("Last checked", "Последняя проверка"))
             },
         );
-        let check = request(UpdateRequest::Check);
-        let button = say("Check now", "Проверить");
-        let row = match status.phase {
-            Phase::Checking => Item::new(say("Checking for updates…", "Поиск обновлений…"), A::Disabled),
-            Phase::Current => Item::new(say("Syntra is up to date", "Установлена последняя версия"), check).value(button),
-            Phase::Failed(err) if err != Failure::Save => Item::new(failure(err, l), check).value(say("Retry", "Повторить")),
-            Phase::Idle | Phase::Available => Item::new(say("Check for updates", "Проверка обновлений"), check).value(button),
-            _ => Item::new(say("Update check", "Проверка обновлений"), A::Disabled),
+        let title = match status.phase {
+            Phase::Checking => say("Checking for updates…", "Поиск обновлений…"),
+            Phase::Current => say("Syntra is up to date", "Установлена последняя версия"),
+            Phase::Retry(_, Failure::Busy) => say("Update files are in use", "Файлы обновления заняты"),
+            Phase::Failed(err) | Phase::Retry(_, err) => failure(err, l),
+            Phase::Available => say("Update available", "Доступно обновление"),
+            Phase::Downloading { .. } => say("Downloading", "Загрузка"),
+            Phase::Verifying => say("Verifying signature", "Проверка подписи"),
+            Phase::Preparing => say("Preparing update", "Подготовка обновления"),
+            Phase::Ready if !self.update_busy() => say("Ready to install", "Готово к установке"),
+            Phase::RolledBack => say("Installation failed. Previous version restored.", "Установка не удалась. Восстановлена предыдущая версия."),
+            Phase::Scheduled => say("Update scheduled", "Обновление запланировано"),
+            Phase::Ready | Phase::Deferred => say("Restart deferred", "Перезапуск отложен"),
+            Phase::Idle => say("Update status", "Состояние обновлений"),
         };
         let detail = match status.phase {
-            Phase::Failed(err) if err != Failure::Save => format!("{} · {last}", recovery(err, l)),
+            Phase::Retry(_, Failure::Busy) => format!("{} · {last}", say("Release the file lock and retry. Verified files will be reused.", "Снимите блокировку файлов и повторите попытку. Проверенные файлы будут использованы повторно.")),
+            Phase::Failed(err) | Phase::Retry(_, err) => format!("{} · {last}", recovery(err, l)),
+            Phase::Scheduled => format!("{} · {last}", say("Once work finishes, a 10-second countdown starts in the active window. Esc cancels.", "После завершения работы в активном окне начнётся отсчёт 10 секунд. Esc отменяет перезапуск.")),
             _ => last,
         };
-        rows.push(row.help(detail));
-
+        let title = status.release.as_ref().map_or_else(|| title.to_owned(), |release| format!("{title} · Syntra {}", release.version));
+        rows.push(Item::new(title, A::Disabled).help(detail));
+        if let Phase::Downloading { received, total } = status.phase {
+            rows.push(Item::new(say("Download progress", "Ход загрузки"), request(UpdateRequest::Cancel)).help(progress(received, total, l)).value(say("Cancel", "Отменить")));
+        }
+        if matches!(status.phase, Phase::Ready | Phase::RolledBack | Phase::Scheduled | Phase::Deferred | Phase::Failed(Failure::Save)) {
+            if let Some(reason) = self.restart_blocker() {
+                rows.push(Item::new(reason, A::Disabled));
+                self.blocker_rows(&mut rows);
+            }
+        }
         if let Some(release) = &status.release {
-            let name = format!("Syntra {}", release.version);
-            let row = match status.phase {
-                Phase::Available if status.managed => Item::new(format!("{} · {name}", say("Available", "Доступно")), A::Disabled),
-                Phase::Available => Item::new(format!("{} · {name}", say("Available", "Доступно")), request(UpdateRequest::Download)).value(say("Download", "Скачать")),
-                Phase::Downloading { received, total } if !status.managed => Item::new(format!("{} · {name}", say("Downloading", "Загрузка")), request(UpdateRequest::Cancel)).help(progress(received, total, l)).value(say("Cancel", "Отменить")),
-                Phase::Verifying if !status.managed => Item::new(format!("{} · {name}", say("Verifying signature", "Проверка подписи")), A::Disabled),
-                Phase::Ready | Phase::Deferred | Phase::Failed(Failure::Save) if !status.managed => {
-                    let busy = self.restart_blocker();
-                    let retry = status.phase == Phase::Failed(Failure::Save);
-                    let title = if retry {
-                        failure(Failure::Save, l)
-                    } else if busy.is_some() || status.phase == Phase::Deferred {
-                        say("Restart deferred", "Перезапуск отложен")
-                    } else {
-                        say("Ready to install", "Готово к установке")
-                    };
-                    let action = if busy.is_some() { A::Disabled } else { request(UpdateRequest::Restart) };
-                    Item::new(format!("{title} · {name}"), action).value(if retry { say("Retry restart", "Повторить перезапуск") } else { say("Restart and install", "Перезапустить") }).help(busy.unwrap_or_else(|| {
-                        if retry {
-                            recovery(Failure::Save, l)
-                        } else {
-                            say("Syntra will save drafts and reopen your workspace.", "Syntra сохранит черновики и откроет рабочее пространство после перезапуска.")
-                        }
-                    }))
-                }
-                _ => return rows,
-            };
-            rows.push(row);
             let text = release.notes.trim();
             if !text.is_empty() {
                 let start = self.preferences.notes;

@@ -57,14 +57,14 @@ fn main() -> ExitCode {
     if trace {
         diagnostics::command(diagnostics::Command::Export);
     }
-    if let Some(recorder) = recorder {
-        recorder.finish()
-    }
     if let Some(updater) = updater {
         if let Err(error) = updater.finish(outcome.is_ok()) {
             eprintln!("Syntra: update failed ({error:?})");
             return ExitCode::FAILURE;
         }
+    }
+    if let Some(recorder) = recorder {
+        recorder.finish()
     }
     match outcome {
         Ok(()) => ExitCode::SUCCESS,

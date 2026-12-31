@@ -129,3 +129,68 @@ fn tracked_december_toggles_preserve_gaps_filters_export_and_totals() {
         assert_eq!(chart::viewport(&r, true).len(), 5);
     }
 }
+
+#[test]
+fn coverage_depends_on_tracking_even_when_there_are_no_turns() {
+    use syntra_core::statistics::Bucket;
+    let mut r = Report { from: "2026-12-27".into(), to: "2026-12-31".into(), chart: (27..=31).map(|d| Bucket { label: format!("2026-12-{d}"), tracked: true, ..Default::default() }).collect(), ..Default::default() };
+    assert_eq!(chart::coverage(&r, false, false), Some("All selected dates are already tracked."));
+    assert_eq!(chart::coverage(&r, true, false), Some("Loading coverage…"));
+    r.chart[0].tracked = false;
+    assert!(chart::narrower(&r));
+    assert_eq!(chart::coverage(&r, false, false), None);
+    for b in &mut r.chart {
+        b.tracked = false;
+    }
+    assert_eq!(chart::coverage(&r, false, false), Some("No tracking data for this period."));
+    r.indexing = true;
+    assert_eq!(chart::coverage(&r, false, false), Some("Loading coverage…"));
+}
+
+#[test]
+fn trends_preferences_apply_in_one_menu_and_reset_only_the_chart() {
+    let mut app = App::new(false);
+    let mut cx = crate::app::tests::Window::default();
+    let anchor = Rect::new(652., 90., 30., 30.);
+    app.stats_action(Op::Toggle, anchor, &mut cx);
+    let gear = Action::Stats(Op::Menu(Menu::Trends));
+    app.run(gear.clone(), anchor, &mut cx);
+    for op in [Op::TrendList(Menu::Metric), Op::Metric(Metric::Output), Op::TrendList(Menu::Group), Op::Group(Dim::Model), Op::TrendList(Menu::Interval), Op::Interval(Interval::Week), Op::Straight(true), Op::TrendList(Menu::Chart), Op::Chart(3)] {
+        assert!(app.trend_action(&Action::Stats(op), &mut cx));
+        let p = app.popup.as_ref().unwrap();
+        assert_eq!(p.kind, Panel::Stats(Menu::Trends));
+        assert_eq!(p.anchor, anchor);
+    }
+    assert!(app.trend_entries().iter().any(|e| e.action == Action::Disabled && e.value.is_some()));
+    app.run(Action::Dismiss, anchor, &mut cx);
+    assert_eq!(app.focused, Some(gear.clone()));
+    app.stats_action(Op::Close, anchor, &mut cx);
+    app.stats_action(Op::Toggle, anchor, &mut cx);
+    assert_eq!(app.stats.metric, Metric::Output);
+    assert_eq!(app.stats.query.group, Dim::Model);
+    assert_eq!(app.stats.query.interval, Interval::Week);
+    assert_eq!(app.stats.chart_type, 3);
+    assert!(app.settings.statistics_straight);
+    app.stats.query.search = "needle".into();
+    app.run(gear, anchor, &mut cx);
+    app.run(Action::Stats(Op::ResetTrends), anchor, &mut cx);
+    assert_eq!(app.stats.query.search, "needle");
+    assert_eq!(app.stats.metric, Metric::Tokens);
+    assert_eq!(app.stats.query.group, Dim::Provider);
+    assert_eq!(app.stats.query.interval, Interval::Auto);
+    assert_eq!(app.stats.chart_type, 1);
+    assert!(!app.settings.statistics_straight);
+}
+
+#[test]
+fn grouped_cache_counts_leave_unknown_input_missing_and_exclude_overlap() {
+    use syntra_core::statistics::Totals;
+    let mut t = Totals { turns: 2, input: Some(1000), cached: Some(90), cache_base: Some(100), written: Some(8), reasoning: Some(3), output: Some(9), ..Default::default() };
+    assert_eq!(chart::volumes(&t), [Some(90), Some(10), Some(9)]);
+    assert_eq!(t.value(Metric::Hit), Some(90.));
+    t.cache_base = None;
+    assert_eq!(chart::volumes(&t), [Some(90), None, Some(9)]);
+    assert_eq!(t.value(Metric::Hit), None);
+    t.cached = None;
+    assert_eq!(chart::volumes(&t), [None, None, Some(9)]);
+}

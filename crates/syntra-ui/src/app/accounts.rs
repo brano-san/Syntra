@@ -115,6 +115,22 @@ impl App {
                 }
             }
         }
+        if chat.is_none() {
+            for provider in self.settings.enabled_providers().filter(|p| p.is_acp()) {
+                for target in &targets {
+                    let scope = QuotaScope { provider, target: target.clone(), login: None };
+                    let name = format!("{} · {}", provider.label(), l.target(target));
+                    let status = self.sign_in.status(&scope, l).unwrap_or_else(|| match self.setup.get(&(provider, target.clone(), None)) {
+                        Some(ProviderSetup::SignedOut { .. }) => l.t(L::LoginRequired),
+                        Some(ProviderSetup::Ready { .. }) => say("ACP connected", "ACP подключён"),
+                        _ => l.t(L::Setup),
+                    });
+                    if let Some(index) = self.targets.iter().position(|t| t == target) {
+                        rows.push(Item::new(name, Action::Setting(Setting::InspectHost(provider, index))).value(status));
+                    }
+                }
+            }
+        }
         if chat.is_some() {
             rows.push(self.account_link())
         } else {
@@ -136,6 +152,7 @@ impl App {
             rows.push(Item::new(say("Restore profile", "Вернуть профиль"), Action::Account(Edit::Restore(scope.clone()))));
         } else if self.settings.accepts_login(scope) {
             let busy = self.chats.values().any(|c| c.meta.quota_scope() == *scope && c.using_resources());
+            rows.extend(self.sign_in_rows(scope));
             let ps = cfg!(windows) && scope.target.is_local();
             let command = scope.sign_in_command(ps);
             rows.push(Item::new(
@@ -144,7 +161,7 @@ impl App {
                 } else {
                     say("Copy sign-in command for this environment", "Скопировать команду входа для этой среды")
                 },
-                if busy { Action::Disabled } else { Action::CopyCommand(command) },
+                if busy || self.sign_in.running(scope) { Action::Disabled } else { Action::CopyCommand(command) },
             ));
             let hint = if busy {
                 say("Finish active turns, subagents and background tasks before signing in again.", "Перед повторным входом завершите активные ходы, работу подагентов и фоновые задачи.")
@@ -167,6 +184,7 @@ impl App {
     }
 
     pub(super) fn edit_account(&mut self, change: Edit) {
+        let added = matches!(change, Edit::Add(_));
         let scope = match change {
             Edit::Add(mut scope) => {
                 if self.settings.logins.len() >= LOGIN_LIMIT || !self.settings.enabled(scope.provider) || !self.targets.contains(&scope.target) {
@@ -220,6 +238,9 @@ impl App {
         };
         self.limits_bar = None;
         self.save_settings();
+        if added {
+            self.check_login(scope.clone());
+        }
         self.account_detail(scope);
     }
 

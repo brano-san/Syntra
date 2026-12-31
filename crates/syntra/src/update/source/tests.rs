@@ -114,7 +114,7 @@ fn cancellation_and_existing_destinations_never_delete_user_files() {
     let dest = target("existing");
     write_new(&dest, b"existing", false).unwrap();
     let cancel = AtomicBool::new(true);
-    assert_eq!(download(&offer(), &dest, &cancel, &mut |_| {}), Err(Failure::Network));
+    assert_eq!(stage_binary(b"new", &dest, "1.0.0", &cancel), Err(Failure::Network));
     assert!(check("0.9.9", &cancel).is_err());
     cancel.store(false, Ordering::Release);
     assert_eq!(stage_binary(b"new", &dest, "1.0.0", &cancel), Err(Failure::Io));

@@ -93,6 +93,7 @@ pub enum Event {
     Clipboard { token: u64, content: ClipboardContent },
     Picked { token: u64, paths: Vec<PathBuf> },
     DeviceLost,
+    TrayOpen,
     CloseRequested,
     SessionEnding,
     Timer,

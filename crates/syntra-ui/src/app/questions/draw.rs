@@ -95,12 +95,15 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
     let line = ui.line_height(Style::Prose);
     for row in rows.iter_mut().filter(|row| row.text.is_empty()) {
         let ed = &card.fields[row.index].editor;
-        let (height, _) = ed.measure(ui, (w - 20. * k).max(1.), 3. * line, &mut None);
+        let (height, _) = ed.measure(ui, (w - 40. * k).max(1.), 3. * line, &mut None);
         row.h = row.h.max(height + 14. * k).min((max - head - foot - 4. * k).max(row.h));
     }
     let content = rows.iter().map(|r| r.h).sum::<f32>();
     let missing = panel.incomplete == Some((block, card.data.page));
-    let title = if missing {
+    let empty_other = card.fields.get(card.data.page).is_some_and(|f| f.other && f.editor.draft.text.trim().is_empty());
+    let title = if empty_other {
+        ui.say("Type an answer or choose an option", "Введите ответ или выберите вариант")
+    } else if missing {
         ui.say("Answer required", "Заполните ответ")
     } else if sending {
         ui.say("Sending…", "Отправка…")
@@ -206,30 +209,8 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
             let choice = action(Op::Choose(row.index, j));
             let hover = ui.hovered(rect) && ui.hovered(body) && !sending;
             let focused = focus == Some(&choice);
-            let ink = if selected { p.blue } else { p.secondary };
-            ui.gfx.dl.round_rect(
-                rect,
-                if selected {
-                    p.selection
-                } else if hover {
-                    p.hover
-                } else {
-                    p.input
-                },
-                7. * k,
-            );
-            ui.gfx.dl.outline(
-                rect,
-                if focused {
-                    p.focus
-                } else if selected {
-                    p.blue
-                } else {
-                    p.outline
-                },
-                7. * k,
-                k,
-            );
+            let ink = if selected { p.accent } else { p.secondary };
+            answer_row(ui, rect, selected, focused, hover);
             let mark = Rect::new(rect.x + 7. * k, rect.y + rect.h / 2. - 8. * k, 16. * k, 16. * k);
             crate::transcript::icons::Glyph::Choice { multiple: card.data.items[row.index].multiple, selected }.draw(ui, mark, ink, false);
             if let Some(n) = sf.put(rect, if sending { Action::Disabled } else { choice }, Role::ToggleButton, row.text) {
@@ -245,21 +226,23 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
             let bounds = r.inset(k, 2. * k);
             let f = Field::Question(id, block, row.index);
             let active = focus == Some(&Action::Field(f)) && !sending;
-            ui.gfx.dl.round_rect(bounds, p.input, 7. * k);
-            ui.gfx.dl.outline(
-                bounds,
-                if active {
-                    p.focus
-                } else if field.choice.is_none() && !field.editor.draft.text.trim().is_empty() {
-                    p.blue
-                } else {
-                    p.outline
-                },
-                7. * k,
-                k,
-            );
-            if let Some(n) = sf.put(bounds, if sending { Action::Disabled } else { Action::Field(f) }, Role::Edit, ui.say("Your answer · Other", "Ваш ответ · Другое")) {
+            let multiple = card.data.items[row.index].multiple;
+            let toggle = action(Op::ToggleOther(row.index));
+            answer_row(ui, bounds, field.other, active || focus == Some(&toggle), ui.hovered(bounds) && ui.hovered(body) && !sending);
+            let mark = Rect::new(bounds.x + 7. * k, bounds.y + bounds.h / 2. - 8. * k, 16. * k, 16. * k);
+            crate::transcript::icons::Glyph::Choice { multiple: card.data.items[row.index].multiple, selected: field.other }.draw(ui, mark, if field.other { p.accent } else { p.secondary }, false);
+            let mut input = bounds;
+            if multiple {
+                let w = 29. * k;
+                if let Some(n) = sf.put(Rect { w, ..bounds }, if sending { Action::Disabled } else { toggle }, Role::ToggleButton, ui.say("Include custom answer", "Включить свой ответ")) {
+                    n.selected = Some(field.other);
+                }
+                input.x += w;
+                input.w = (input.w - w).max(k);
+            }
+            if let Some(n) = sf.put(input, if sending { Action::Disabled } else { Action::Field(f) }, Role::Edit, ui.say("Your answer · Other", "Ваш ответ · Другое")) {
                 field.editor.describe(n, 4096);
+                n.selected = Some(field.other);
                 n.help = Some(
                     if last {
                         ui.say("Enter to submit · Shift+Enter for a new line", "Enter — отправить · Shift+Enter — новая строка")
@@ -270,7 +253,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
                 );
             }
             let hint = ui.say("Other", "Другое");
-            if let Some(caret) = field.editor.draw(ui, bounds.inset(9. * k, 5. * k), active, hint) {
+            if let Some(caret) = field.editor.draw(ui, Rect::new(bounds.x + 29. * k, bounds.y + 5. * k, (bounds.w - 38. * k).max(1.), bounds.h - 10. * k), active, hint) {
                 *ime = Some(caret);
             }
             continue;
@@ -314,7 +297,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
         let width = (ui.measure(text, Style::Control) + 20. * k).min(cap);
         right -= width;
         let r = Rect::new(right, area.bottom() - foot, (width - 2. * k).max(1.), foot - 6. * k);
-        let enabled = matches!(op, Op::Next(_)) || !busy && (!expired || matches!(op, Op::Skip(_)));
+        let enabled = (!empty_other || matches!(op, Op::Skip(_))) && (matches!(op, Op::Next(_)) || !busy && (!expired || matches!(op, Op::Skip(_))));
         let a = if enabled { action(op) } else { Action::Disabled };
         if op == primary && enabled {
             ui.gfx.dl.round_rect(r, if ui.hovered(r) { p.focus } else { p.accent }, 7. * k);
@@ -325,4 +308,20 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
         }
     }
     area.y - 3. * k
+}
+
+fn answer_row<B: TextBackend>(ui: &mut Ui<'_, B>, area: Rect, selected: bool, focused: bool, hover: bool) {
+    let (p, k) = (ui.palette, ui.scale);
+    let fill = if selected {
+        navigation::mix(p.input, p.accent, 0.12)
+    } else if hover {
+        p.hover
+    } else {
+        p.input
+    };
+    ui.gfx.dl.round_rect(area, fill, 7. * k);
+    ui.gfx.dl.outline(area, if selected { p.accent } else { p.outline }, 7. * k, k);
+    if focused {
+        ui.gfx.dl.outline(area.inset(2. * k, 2. * k), p.focus, 5. * k, k);
+    }
 }

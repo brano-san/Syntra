@@ -1,4 +1,5 @@
 use super::*;
+use crate::diagnostic::warnings;
 use syntra_core::phrase;
 
 #[derive(Clone)]
@@ -52,7 +53,7 @@ pub(super) struct Stream {
     pub active: Option<NativeId>,
     pub failed: Option<NativeId>,
     pub(super) reported: Option<String>,
-    warned: Option<AgentEvent>,
+    warned: warnings::Recent,
     pub(super) review_answer: Option<u64>,
     usage: usage::Meter,
     routed_model: Option<String>,
@@ -95,7 +96,7 @@ impl Stream {
             active: None,
             failed: None,
             reported: None,
-            warned: None,
+            warned: warnings::Recent::default(),
             review_answer: None,
             usage: Default::default(),
             routed_model: None,
@@ -179,10 +180,21 @@ fn applied(value: &Value, wanted: &ProviderSettings) -> Option<ProviderSettings>
     }
     let effort = if value.get("reasoningEffort").is_some() || value.get("effort").is_some() { field(value, "reasoningEffort").or_else(|| field(value, "effort")) } else { wanted.effort.clone() };
     let fast = string(value, "serviceTier").is_some_and(account::fast_tier);
-    Some(ProviderSettings { awaiting_catalog: false, model: field(value, "model").or_else(|| field(&value["thread"], "model")).or_else(|| wanted.model.clone()), effort, permissions, fast })
+    Some(ProviderSettings { resume_window: None, awaiting_catalog: false, model: field(value, "model").or_else(|| field(&value["thread"], "model")).or_else(|| wanted.model.clone()), effort, permissions, fast })
 }
 
 impl CodexAdapter {
+    fn broadcast_warning(&mut self, event: AgentEvent, out: &mut Outbox) {
+        for (&session, state) in &self.sessions {
+            if let Some(stream) = state.thread.as_ref().and_then(|id| self.streams.get_mut(id.as_str())) {
+                if stream.warned.repeated(&event) {
+                    continue;
+                }
+            }
+            out.emit(session, Scope::Foreground, event.clone());
+        }
+    }
+
     pub(super) fn open(&mut self, session: SessionId, out: &mut Outbox) {
         let Some(state) = self.sessions.get(&session) else { return };
         let spec = &state.spec;
@@ -448,7 +460,7 @@ impl CodexAdapter {
         stream.last_context_turn = None;
         stream.failed = None;
         stream.reported = None;
-        stream.warned = None;
+        stream.warned.clear();
         stream.review_answer = None;
         stream.usage = usage::Meter::default();
         stream.routed_model = None;
@@ -591,6 +603,21 @@ impl CodexAdapter {
     }
 
     pub(super) fn notification(&mut self, now: i64, method: &str, params: Value, size: usize, out: &mut Outbox) {
+        if method == "windows/worldWritableWarning" {
+            let text = if params["failedScan"] == true {
+                phrase!("Codex could not finish checking Windows folder permissions. Review write access before running tools.", "Codex не завершил проверку прав на папки Windows. Проверьте права на запись перед запуском инструментов.").into()
+            } else {
+                let count = (array(&params, "samplePaths").len() as u64).saturating_add(params["extraCount"].as_u64().unwrap_or_default());
+                let message = phrase!("Other users can write to folders used by Codex. Review Windows folder permissions.", "Другие пользователи могут изменять папки, которые использует Codex. Проверьте права на запись в Windows.");
+                if count > 0 {
+                    format!("{message} {} {count}", phrase!("Folders affected", "Затронуто папок"))
+                } else {
+                    message.into()
+                }
+            };
+            self.broadcast_warning(notice(Severity::Warning, text), out);
+            return;
+        }
         if !matches!(
             method,
             "thread/started"
@@ -629,9 +656,21 @@ impl CodexAdapter {
             out.account.push(warning(&params, method, self.approvals.secret_sent));
             return;
         }
+        if method == "warning" && self.supports_177 && interactive_questions_notice(&params) {
+            return;
+        }
+        if method == "deprecationNotice" && params["turnId"].is_null() {
+            if let AgentEvent::Notice { text, detail, .. } = warning(&params, method, self.approvals.secret_sent) {
+                if text != syntra_core::failure::CYBER_WARNING && !self.approvals.secret_sent {
+                    self.diagnostics.deprecated += 1;
+                    out.codex_deprecations.push((text, detail));
+                    return;
+                }
+            }
+        }
         if target.is_none() && matches!(method, "warning" | "configWarning" | "deprecationNotice" | "guardianWarning") {
             self.diagnostics.deprecated += u64::from(method == "deprecationNotice");
-            self.broadcast(warning(&params, method, self.approvals.secret_sent), out);
+            self.broadcast_warning(warning(&params, method, self.approvals.secret_sent), out);
             return;
         }
         let Some(thread) = target else {
@@ -778,9 +817,15 @@ impl CodexAdapter {
                 if stream.retried.as_ref() != Some(&turn) {
                     stream.retried = Some(turn);
                     out.retrying = true;
-                    let mut retry = notice(Severity::Warning, phrase!("Codex lost its connection and is trying again", "Codex потерял связь и повторяет попытку"));
+                    let error = &params["error"];
+                    let status = error["codexErrorInfo"].as_object().and_then(|info| info.values().find_map(|value| value["httpStatusCode"].as_u64()));
+                    let info = &error["codexErrorInfo"];
+                    let reason = string(error, "message").or_else(|| string(error, "additionalDetails")).or(info.as_str()).or_else(|| info.as_object()?.keys().next().map(String::as_str));
+                    let mut retry = warnings::retry("Codex", status, reason, None, None);
                     if let AgentEvent::Notice { detail, .. } = &mut retry {
-                        *detail = rpc::cause(&params["error"], false).map(String::from);
+                        if let Some(reason) = rpc::cause(error, false).filter(|s| s.starts_with(syntra_core::failure::CYBER_BLOCKED)) {
+                            *detail = Some(reason.into());
+                        }
                     }
                     route.emit(out, retry);
                 }
@@ -793,10 +838,9 @@ impl CodexAdapter {
                         self.diagnostics.dropped += 1;
                         return;
                     }
-                    if stream.warned.as_ref() == Some(&event) {
+                    if stream.warned.repeated(&event) {
                         return;
                     }
-                    stream.warned = Some(event.clone());
                 }
                 if let AgentEvent::Notice { severity: Severity::Error, text, .. } = &event {
                     if stream.reported.as_ref() == Some(text) {
@@ -829,24 +873,61 @@ const ATTACHMENT: &str = phrase!("An attachment is on another host. Choose files
 const DUPLICATE: &str = phrase!("Codex is already processing this message. Check the chat before resending.", "Codex уже обрабатывает это сообщение. Проверьте чат перед повторной отправкой.");
 pub(super) const TURN_FAILED: &str = phrase!("Codex could not finish the turn. Check the last action before retrying.", "Codex не смог завершить ход. Проверьте последнее действие перед повторной попыткой.");
 
+fn interactive_questions_notice(params: &Value) -> bool {
+    const MESSAGE: &str = "Under-development features enabled: default_mode_request_user_input. Under-development features are incomplete and may behave unpredictably.";
+    const HINT: &str = " To suppress this warning, set `suppress_unstable_features_warning = true` in ";
+    let Some(fields) = params.as_object() else { return false };
+    if fields.iter().any(|(key, value)| !matches!(key.as_str(), "message" | "threadId") && !value.is_null()) {
+        return false;
+    }
+    let Some(rest) = string(params, "message").and_then(|s| s.strip_prefix(MESSAGE)) else { return false };
+    rest.is_empty() || rest.strip_prefix(HINT).is_some_and(|path| !path.contains(['\n', '\r']) && (path.ends_with("/config.toml.") || path.ends_with("\\config.toml.")))
+}
+
 fn warning(v: &Value, method: &str, redacted: bool) -> AgentEvent {
     let severity = if method == "error" && v["willRetry"] != true { Severity::Error } else { Severity::Warning };
     if redacted {
         return notice(severity, phrase!("Codex diagnostic hidden after confidential input", "Диагностика Codex скрыта после ввода секретных данных"));
     }
     let text = match method {
-        "configWarning" => phrase!("Codex reported a configuration issue. Check the CLI settings and project overrides.", "Codex сообщил о проблеме с конфигурацией. Проверьте настройки CLI и проекта."),
+        "configWarning" => phrase!("Diagnostic text hidden to protect sensitive data. Check the reported configuration entry.", "Текст диагностики скрыт для защиты данных. Проверьте указанную настройку."),
         "guardianWarning" => phrase!("Codex raised a safety warning. Review the requested action and permissions before continuing.", "Codex предупредил о риске. Проверьте запрошенное действие и разрешения перед продолжением."),
         "deprecationNotice" => phrase!("Codex detected a deprecated feature. Update the CLI and review its settings.", "Codex обнаружил устаревшую функцию. Обновите CLI и проверьте настройки."),
         "error" => phrase!("Codex reported a request error. Check the last action before retrying.", "Codex сообщил об ошибке запроса. Проверьте последнее действие перед повторной попыткой."),
-        _ => phrase!("Codex reported a warning. Check the current chat and CLI settings.", "Codex выдал предупреждение. Проверьте текущий чат и настройки CLI."),
+        "warning" if string(v, "message").is_some_and(|s| s.starts_with("Under-development features enabled: ")) => {
+            phrase!("Experimental Codex features are enabled. Their behavior may change.", "Включены экспериментальные функции Codex. Их поведение может измениться.")
+        }
+        _ if v["message"].is_null() && v["summary"].is_null() => phrase!("Codex sent a warning without a description.", "Codex прислал предупреждение без описания."),
+        _ => phrase!("Codex sent a warning. Its contents were hidden to protect sensitive data.", "Codex прислал предупреждение. Его текст скрыт для защиты конфиденциальных данных."),
     };
     let parts = [string(v, "message"), string(v, "summary"), string(v, "details"), string(&v["error"], "message"), string(&v["error"], "additionalDetails")];
     if let Some(warning) = parts.into_iter().flatten().find_map(rpc::cyber_warning) {
         let text = if severity == Severity::Error { rpc::cause(&v["error"], false).filter(|s| s.starts_with(syntra_core::failure::CYBER_BLOCKED)).map(String::from).unwrap_or_else(|| syntra_core::failure::CYBER_BLOCKED.to_owned()) } else { warning.to_owned() };
         return AgentEvent::Notice { severity, text, detail: rpc::cyber_details(parts) };
     }
-    let summary = rpc::cause(&v["error"], false).map(String::from).or_else(|| parts.into_iter().flatten().find_map(crate::diagnostic::cause).map(String::from)).or_else(|| parts.into_iter().flatten().find_map(rpc::safe_message)).unwrap_or_else(|| text.into());
-    let detail = [parts[2], parts[4], parts[0], parts[1], parts[3]].into_iter().flatten().filter_map(rpc::safe_message).find(|message| message != &summary);
+    let cause = rpc::cause(&v["error"], false).map(String::from).or_else(|| parts.into_iter().flatten().find_map(warnings::explanation).map(String::from));
+    let safe = if method == "error" { rpc::safe_message } else { warnings::readable };
+    let mut summary = cause.or_else(|| parts.into_iter().flatten().find_map(safe)).unwrap_or_else(|| text.into());
+    let mut detail = [parts[2], parts[4], parts[0], parts[1], parts[3]].into_iter().flatten().filter_map(safe).find(|message| message != &summary);
+    if method == "configWarning" {
+        let start = &v["range"]["start"];
+        let mut label = phrase!("Codex configuration", "Настройки Codex").to_owned();
+        if string(v, "path").is_some_and(|p| p.rsplit(['/', '\\']).next() == Some("config.toml")) {
+            label.push_str(" · config.toml");
+        }
+        if let Some(line) = start["line"].as_u64().filter(|n| (1..=1_000_000).contains(n)) {
+            label.push_str(&format!(" · {} {line}", phrase!("line", "строка")));
+            if let Some(col) = start["column"].as_u64().filter(|n| (1..=1_000_000).contains(n)) {
+                label.push_str(&format!(", {} {col}", phrase!("column", "столбец")));
+            }
+        }
+        if let Some(original) = parts[1].and_then(safe).filter(|s| *s != summary && detail.as_ref() != Some(s)) {
+            detail = Some(match detail {
+                Some(d) => format!("{original}\n{d}"),
+                None => original,
+            });
+        }
+        summary = format!("{label} · {summary}");
+    }
     AgentEvent::Notice { severity, text: summary, detail }
 }

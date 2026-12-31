@@ -167,7 +167,7 @@ impl App {
         if popup.confirmation() || matches!(popup.kind, Panel::SharedFolder(_)) {
             popup.selected = popup.entries.iter().position(|i| i.action == A::Dismiss).unwrap_or_default();
         }
-        if popup.kind == Panel::Shortcuts {
+        if matches!(popup.kind, Panel::Shortcuts | Panel::Stats(statistics::Menu::Trends)) {
             popup.selected = 0;
         }
         if matches!(popup.kind, Panel::TurnUsage(_, _, turn_usage::Report::Detailed(..))) {
@@ -660,6 +660,7 @@ impl App {
                         Field::Composer(id) => self.chats.get(&id).is_some_and(|c| c.editor.can_edit(key)),
                         Field::Question(id, block, i) => self.chats.get(&id).and_then(|c| c.questions.input(block, i)).is_some_and(|e| e.can_edit(key)),
                         Field::Queue(id, generation) => self.chats.get(&id).is_some_and(|c| c.outbox.can_edit(generation, key)),
+                        Field::AutoCompact(id, generation) => self.chats.get(&id).and_then(|c| c.claude_field(generation)).is_some_and(|e| e.can_edit(key)),
                         _ => false,
                     };
                     rows.push(row(k, if enabled { A::Edit(f, Key::Char(key)) } else { A::Disabled }))
@@ -814,8 +815,8 @@ impl App {
                         rows.push(Item::new(reason, A::Disabled))
                     }
                     if !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. }) {
-                        for option in &a.request.options {
-                            if matches!(option.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAndStop) && option.detail.is_none() {
+                        for kind in [ApprovalChoice::AllowOnce, ApprovalChoice::Deny, ApprovalChoice::DenyAndStop] {
+                            for option in a.request.options.iter().filter(|o| o.kind == kind && o.detail.is_none()) {
                                 rows.push(Item::new(l.approval_button(option), A::Answer(id, approval, option.id.clone())));
                                 if option.kind == ApprovalChoice::AllowOnce {
                                     if let Some(turn) = self.chats.get(&id).and_then(|chat| {
@@ -953,6 +954,11 @@ impl App {
             pop.entries = next;
             pop.selected = pop.selected.min(pop.entries.len().saturating_sub(1));
         }
+        if matches!(pop.kind, Panel::Stats(statistics::Menu::Trends)) {
+            self.draw_trend_menu(ui, &mut pop);
+            self.popup = Some(pop);
+            return;
+        }
         if let Panel::Workers(id, _) | Panel::Confirm(id, ..) = pop.kind {
             if !self.surface.worker_space.contains_key(&id) {
                 return;
@@ -1024,7 +1030,6 @@ impl App {
             Panel::Commands(..) if context_pane.is_some() => (L::ChatContext, 320., false),
             Panel::Commands(_, kind) => (
                 match kind {
-                    suggestions::Listing::External(_) => L::ExternalCommand,
                     suggestions::Listing::Codex(_) => L::CodexCommand,
                     suggestions::Listing::Native(report) => report.label(),
                     suggestions::Listing::Path => L::SlashPath,
@@ -1186,6 +1191,7 @@ impl App {
             (x, y)
         };
         let r = Rect::new(x.clamp(6. * k, (self.size.w - width - 6. * k).max(6. * k)), y.clamp(6. * k, (self.size.h - h - 6. * k).max(6. * k)), width, h);
+        self.surface.disclosures.place(ui, r.y < pop.anchor.y);
         let direct_model = providers.is_some_and(|c| self.direct_model(c));
         let sf = &mut self.surface;
         sf.hits.set_layer(3);
@@ -1219,7 +1225,7 @@ impl App {
                 }
                 super::paint::center(ui, b, name, Style::Control, p.text);
                 if !c.started {
-                    ui.gfx.dl.chevron((b.right() - 14. * k, b.y + 15. * k), 9. * k, 90., 1.5 * k, p.secondary);
+                    ui.gfx.dl.chevron((b.right() - 14. * k, b.y + 15. * k), 9. * k, 0., 1.5 * k, p.secondary);
                 }
                 sf.put(b, if c.started { A::Disabled } else { A::Open(Panel::ProviderList(Some(c.meta.id))) }, Role::Button, &format!("{} · {name}", l.t(L::Providers)));
             } else {

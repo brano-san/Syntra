@@ -33,7 +33,7 @@ pub(super) fn identity(file: &File) -> Result<Identity, Failure> {
     }
 }
 
-pub(super) fn nonce() -> Result<u128, Failure> {
+pub(in crate::update) fn nonce() -> Result<u128, Failure> {
     let mut bytes = [0u8; 16];
     #[cfg(windows)]
     {
@@ -127,20 +127,20 @@ fn verify(file: &File, single: bool) -> Result<(), Failure> {
     Ok(())
 }
 
-pub(super) fn lock_file(path: &Path) -> Result<File, Failure> {
+pub(in crate::update) fn lock_file(path: &Path) -> Result<File, Failure> {
     let file = options(true).write(true).create(true).truncate(false).open(path).map_err(io)?;
     verify(&file, true)?;
     Ok(file)
 }
 
-pub(super) fn regular(path: &Path) -> Result<File, Failure> {
+pub(in crate::update) fn regular(path: &Path) -> Result<File, Failure> {
     let file = options(false).open(path).map_err(io)?;
     verify(&file, false)?;
     Ok(file)
 }
 
 pub(super) fn stage(path: &Path, expected: Hash) -> Result<Identity, Failure> {
-    let file = options(false).write(true).open(path).map_err(io)?;
+    let file = options(false).write(cfg!(unix)).open(path).map_err(io)?;
     verify(&file, true)?;
     if digest(&file)? != expected {
         return Err(Failure::Invalid);
@@ -149,8 +149,8 @@ pub(super) fn stage(path: &Path, expected: Hash) -> Result<Identity, Failure> {
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o700)).map_err(io)?;
+        file.sync_all().map_err(io)?;
     }
-    file.sync_all().map_err(io)?;
     identity(&file)
 }
 
@@ -183,7 +183,7 @@ pub(super) fn matches_file(path: &Path, expected: Hash) -> Result<File, Failure>
     Ok(file)
 }
 
-pub(super) fn exists(path: &Path) -> Result<bool, Failure> {
+pub(in crate::update) fn exists(path: &Path) -> Result<bool, Failure> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
@@ -191,7 +191,7 @@ pub(super) fn exists(path: &Path) -> Result<bool, Failure> {
     }
 }
 
-pub(super) fn sync_dir(_root: &Path) -> Result<(), Failure> {
+pub(in crate::update) fn sync_dir(_root: &Path) -> Result<(), Failure> {
     #[cfg(unix)]
     File::open(_root).and_then(|dir| dir.sync_all()).map_err(io)?;
     Ok(())

@@ -17,6 +17,7 @@ impl Interactions {
             + self.bars.capacity() * size_of::<Bar>()
             + self.nodes.capacity() * size_of::<Node>()
             + self.nodes.iter().map(|n| n.name.capacity()).sum::<usize>()
+            + self.arrows.capacity() * size_of::<(u64, Instant, crate::app::Tween)>()
             + self.pan.capacity() * size_of::<(Region, (f32, f32))>()
             + self.code_options.capacity() * size_of::<(Region, code::OptionKind)>()
             + self.folded_files.capacity() * size_of::<(BlockId, Leaf)>()
@@ -175,6 +176,10 @@ impl TranscriptView {
             _ => None,
         }?;
         Some((hit.id, hit.rect))
+    }
+
+    pub(crate) fn approval_mode_button(&self, key: u64) -> bool {
+        self.interact.hits.iter().any(|h| h.id == key && matches!(h.action, Action::ApprovalMode(_)))
     }
 
     pub(crate) fn control_bounds(&self, key: u64) -> Option<Rect> {
@@ -400,7 +405,11 @@ impl TranscriptView {
             Action::EditPrompt(id) => r.edit_prompt = Some(id),
             Action::Choice(id, q, i) => {
                 if let Some(block) = doc.block(id) {
-                    self.interact.questions.choose(block, q, Some(i), ctx.status)
+                    if let Some(i) = i {
+                        self.interact.questions.choose(block, q, Some(i), ctx.status)
+                    } else {
+                        self.interact.questions.toggle_other(block, q, ctx.status)
+                    }
                 }
             }
             Action::Edit(id, q) => {
@@ -422,11 +431,13 @@ impl TranscriptView {
                 let result = self.copy_range(doc, from, to, None);
                 self.complete(result, r, out);
             }
-            Action::BackToOptions(..) => {
+            Action::BackToOptions(id, _) => {
+                self.interact.pan.remove(&(id, Leaf::Text, usize::MAX));
                 self.interact.questions.cancel_review();
                 self.interact.keyboard = None;
             }
             Action::Reply(id, approval, i) | Action::ConfirmRule(id, approval, i) => {
+                self.interact.pan.remove(&(id, Leaf::Text, usize::MAX));
                 let confirm = matches!(a, Action::ConfirmRule(..));
                 if let Some(e) = doc.block(id).and_then(|b| self.interact.questions.reply(b, approval, i, ctx.status, self.session, confirm)) {
                     out.push(e)
@@ -514,9 +525,10 @@ impl TranscriptView {
             }
             let navigation = matches!(key, Key::Up | Key::Down | Key::Tab | Key::Left | Key::Right);
             if navigation && !mods.ctrl && !mods.alt {
-                let answering = self.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..) | Action::ConfirmRule(..) | Action::BackToOptions(..)) && h.rect.h > 0.);
+                let reachable = |h: &Hit| h.rect.h > 0. || self.interact.approval_reveal.iter().any(|r| r.0 == h.id);
+                let answering = self.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..) | Action::ConfirmRule(..) | Action::BackToOptions(..)) && reachable(h));
                 let targets = self.interact.hits.iter().filter(|h| {
-                    h.rect.h > 0.
+                    reachable(h)
                         && if answering {
                             matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..) | Action::ConfirmRule(..) | Action::BackToOptions(..) | Action::Grant(_) | Action::ApprovalMode(_) | Action::CopyPreview(..))
                         } else {
@@ -531,10 +543,17 @@ impl TranscriptView {
                     let current = targets.clone().position(|h| Some(&h.action) == self.interact.keyboard.as_ref());
                     let reverse = matches!(key, Key::Up | Key::Left) || key == Key::Tab && mods.shift;
                     let index = if reverse { (current.unwrap_or(0) + count - 1) % count } else { current.map_or(0, |i| (i + 1) % count) };
-                    self.interact.keyboard = targets.clone().nth(index).map(|h| h.action.clone());
+                    if let Some(hit) = targets.clone().nth(index) {
+                        if let Some((_, region, position)) = self.interact.approval_reveal.iter().find(|r| r.0 == hit.id) {
+                            self.interact.pan.insert(*region, (0., *position));
+                        }
+                        self.interact.keyboard = Some(hit.action.clone());
+                    }
                     self.interact.questions.blur();
                     if let Some(Action::Edit(id, q)) = self.interact.keyboard {
-                        self.interact.questions.focus_edit(id, q);
+                        if let Some(block) = doc.block(id) {
+                            self.interact.questions.choose(block, q, None, ctx.status);
+                        }
                     }
                     return Response { handled: true, redraw: true, ..r };
                 }

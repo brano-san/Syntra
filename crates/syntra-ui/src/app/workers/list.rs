@@ -90,6 +90,7 @@ impl State {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::app) enum Op {
+    Fold { kind: WorkerKind, active: bool },
     Search,
     Clear,
     Filter,
@@ -107,7 +108,8 @@ pub(in crate::app) struct List {
     pub(super) terms: Vec<String>,
     pub(super) kind: Option<WorkerKind>,
     pub(super) states: HashSet<State>,
-    pub(super) open: ByKind<bool>,
+    pub(super) open: BySection<Option<bool>>,
+    pub(super) filtered_closed: BySection<bool>,
     pub(super) explicit: bool,
     pub(super) show: bool,
 
@@ -120,8 +122,8 @@ pub(in crate::app) struct List {
     pub(super) layout: overlay::Layout,
     pub(super) anchor: Option<(WorkerRun, bool, f32)>,
     pub(super) bounds: Rect,
-    pub(super) closing: ByKind<Vec<Item>>,
-    pub(super) sections: ByKind<motion::Tween>,
+    pub(super) closing: BySection<Vec<Item>>,
+    pub(super) sections: BySection<motion::Tween>,
     pub(super) initialized: bool,
     operations: HashMap<Scope, HashMap<NativeId, Option<Operation>>>,
     pub(super) has_copy: bool,
@@ -368,6 +370,14 @@ impl List {
     pub(in crate::app) fn editing(&self) -> bool {
         self.focus == Some(Op::Search) && self.menu.is_none()
     }
+    pub(super) fn expanded(&self, slot: usize) -> bool {
+        if self.active() {
+            !self.filtered_closed[slot]
+        } else {
+            self.open[slot].unwrap_or(slot >= KINDS.len())
+        }
+    }
+
     pub(super) fn active(&self) -> bool {
         self.kind.is_some() || !self.states.is_empty() || !self.terms.is_empty()
     }
@@ -428,24 +438,15 @@ impl List {
                     (false, false, false) => "Finished tasks",
                 };
                 let header = if self.active() { format!("{name} · {n} {} {total}", if l.0 { "из" } else { "of" }) } else { format!("{name} · {n}") };
-                if active {
-                    let stop = self.stopping.filter(|_| filtered().all(|e| e.stop));
-                    let action = stop.map_or(A::Disabled, |conn| A::Open(Panel::Confirm(id, conn, kind, filtered().map(|e| e.run.clone()).collect())));
-                    let label = if stop.is_none() {
-                        String::new()
-                    } else if self.active() {
-                        format!("{} ({n})", if l.0 { "Остановить найденные" } else { "Stop matching" })
-                    } else {
-                        l.t(if agents { L::StopAgents } else { L::StopTasks }).into()
-                    };
-                    rows.push(Item::new(label, action).decor(Decor::Header(header)));
-                } else {
-                    let open = self.active() || self.open[kind as usize];
-                    let action = if self.active() { A::Disabled } else { A::Open(Panel::Workers(id, Some(kind))) };
-                    rows.push(Item::new(header, action).decor(Decor::Fold(kind, open)));
-                    if !open {
-                        continue;
-                    }
+                let slot = section_index(kind, active);
+                rows.push(Item::new(header, A::WorkerControl(Op::Fold { kind, active })));
+                if let Some(conn) = self.stopping.filter(|_| active && filtered().all(|e| e.stop)) {
+                    let action = A::Open(Panel::Confirm(id, conn, kind, filtered().map(|e| e.run.clone()).collect()));
+                    let label = if self.active() { format!("{} ({n})", if l.0 { "Остановить найденные" } else { "Stop matching" }) } else { l.t(if agents { L::StopAgents } else { L::StopTasks }).into() };
+                    rows.push(Item::new(label, action).decor(Decor::Stop));
+                }
+                if !self.expanded(slot) {
+                    continue;
                 }
                 for e in filtered() {
                     let stop = self.stopping.filter(|_| active && e.stop);
@@ -472,7 +473,7 @@ impl App {
         let list = &mut p.worker_list;
         if !list.explicit {
             if let Some(kind) = expanded {
-                list.open[kind as usize] = true
+                list.open[section_index(kind, false)] = Some(true)
             }
         }
         list.load(c, self.lang());
@@ -486,7 +487,7 @@ impl App {
             list.load(c, self.lang());
         }
         if let Some(k) = expanded {
-            list.open[k as usize] = true;
+            list.open[section_index(k, false)] = Some(true);
         }
         list.rows(id, self.lang())
     }

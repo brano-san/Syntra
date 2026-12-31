@@ -210,7 +210,13 @@ impl Control<'_> {
             Action::Open(Panel::Workers(id, _)) => Some(id),
             _ => None,
         };
-        let open = if let Some(id) = worker { popup.is_some_and(|pop| matches!(pop.kind, Panel::Workers(s,_)|Panel::Confirm(s,..) if s==id)) } else { matches!(&self.action,Action::Open(panel) if popup.is_some_and(|pop| &pop.kind==panel)) };
+        let open = popup.is_some_and(|pop| match (&self.action, &pop.kind) {
+            (Action::Open(Panel::Workers(id, _)), Panel::Workers(s, _) | Panel::Confirm(s, ..)) => s == id,
+            (Action::Open(Panel::Select(id, Selector::Effort)), Panel::Select(s, Selector::Model)) => s == id,
+            (Action::Open(Panel::Select(id, Selector::Permission)), Panel::Select(s, Selector::Permission)) => s == id && (pop.anchor == Rect::default() || r.contains(pop.anchor.x + pop.anchor.w / 2., pop.anchor.y + pop.anchor.h / 2.)),
+            (Action::Open(panel), kind) => panel == kind,
+            _ => false,
+        });
         let hovered = !locked && ui.hovered(r);
         if work {
             surface.disclosure_fill(ui, r.inset(0., 2. * k), open, pressed, hovered, keyboard);
@@ -239,21 +245,22 @@ impl Control<'_> {
             let dot = WORK_DOT * k;
             let size = 7. * k;
             let stroke = 1.25 * k;
-            let chevron = size + stroke;
+            let chevron = size * 0.5 + stroke;
             let left = r.x + inset;
             let right = r.right() - inset;
             draw_icon(ui, icon, left + dot / 2., center, ink);
-            disclosure::arrow(ui, right - chevron / 2., center, surface.worker_motion.angle(id));
-            let start = (left + dot).round();
-            let end = (right - chevron).round();
+            let angle = surface.worker_motion.angle(id);
+            let half_width = chevron * 0.5 + size * 0.25 * (angle.abs() / 90.);
+            disclosure::arrow(ui, right - half_width, center, angle);
+            let start = left + dot;
+            let end = right - chevron;
             work_label(ui, Rect::new(start, center - r.h / 2., end - start, r.h), &self.label, color);
         } else {
             let compact_context = matches!(self.icon, Some(Icon::Context(Some(_)))) && !self.label.is_empty() && r.w < ui.measure(&self.label, Style::Control) + 31. * k;
             let mut text = r.inset(if compact_context { 2. * k } else { 5. * k }, 0.);
             if self.chevron() {
-                if open || hovered || keyboard {
-                    ui.gfx.dl.chevron((r.right() - 9. * k, center + k), 7. * k, 90., 1.25 * k, p.decoration);
-                }
+                let arrow = disclosure::Arrow { center: (r.right() - 9. * k, center), size: 7., stroke: 1.25, color: p.decoration };
+                surface.disclosures.menu(ui, &self.action, open, arrow);
                 text.w -= 13. * k;
             }
             if let Some(icon) = self.icon {
@@ -266,8 +273,9 @@ impl Control<'_> {
                 ui.label(text, &self.label, if compact_context { Style::Caption } else { Style::Control }, color);
             }
         }
+        let expandable = self.chevron() || work;
         if let Some(node) = surface.put(r, self.action, Role::Button, &self.name) {
-            node.expanded = work.then_some(open);
+            node.expanded = expandable.then_some(open);
             let abbreviated = self.label.is_empty() || work && self.label != self.name || matches!(self.icon, Some(Icon::Model(_)) | None) && !self.name.ends_with(self.label.as_ref());
             node.show_help = abbreviated || self.help.as_deref().is_some_and(|text| text != self.name);
             node.help = self.help.or_else(|| abbreviated.then_some(self.name));

@@ -1,4 +1,5 @@
 use super::*;
+use crate::diagnostic::warnings;
 
 pub(super) struct Turn {
     pub id: NativeId,
@@ -17,6 +18,7 @@ pub(super) struct Turn {
 pub(super) struct Stream {
     text: Option<NativeId>,
     thought: String,
+    notices: warnings::Recent,
 }
 
 impl Stream {
@@ -53,10 +55,30 @@ fn parent_update(v: &Value) -> bool {
 }
 
 impl AcpAdapter {
+    fn session_notice(&self, v: &Value) -> AgentEvent {
+        let severity = field(v, "severity");
+        let title = field(v, "title");
+        let mut event = warnings::notice(self.agent.label(), None, title, v["description"].as_str(), false);
+        if let AgentEvent::Notice { text, severity: level, .. } = &mut event {
+            if severity == "error" {
+                *text = format!("{} · {text}", phrase!("Agent error", "Ошибка агента"));
+            } else if severity != "warning" {
+                *level = Severity::Info;
+            }
+        }
+        event
+    }
+
     pub(super) fn opening_update(&mut self, params: &Value) {
         let v = &params["update"];
         let Some(id) = identifier(field(params, "sessionId")).filter(|_| parent_update(v)) else { return };
         match field(v, "sessionUpdate") {
+            "notice" if self.opening_notices.len() < 8 => {
+                let event = self.session_notice(v);
+                if !self.opening_notices.iter().any(|(old, notice)| old.as_str() == id && notice == &event) {
+                    self.opening_notices.push((id.into(), event));
+                }
+            }
             "available_commands_update" => self.opening_commands = Some((id.into(), command_names(v))),
             "usage_update" => {
                 if let Some(usage) = context(v) {
@@ -78,6 +100,7 @@ impl AcpAdapter {
     pub(super) fn begin(&mut self, out: &mut Outbox) {
         if let Some(turn) = self.turn.as_mut().filter(|t| !t.started) {
             turn.started = true;
+            self.notices.clear();
             out.emit(self.session, Scope::Foreground, AgentEvent::MessageAccepted { key: turn.message.clone() });
             out.emit(self.session, Scope::Foreground, AgentEvent::TurnStarted { turn: turn.id.clone(), origin: TurnOrigin::User { message: turn.message.clone() } });
             if let Some(model) = &self.config.settings.model {
@@ -113,6 +136,23 @@ impl AcpAdapter {
     pub(super) fn update(&mut self, v: &Value, out: &mut Outbox) {
         let kind = field(v, "sessionUpdate");
         let meta = &v["_meta"];
+        if kind == "notice" {
+            let event = self.session_notice(v);
+            if parent_update(v) {
+                if !self.notices.repeated(&event) {
+                    self.emit(out, event);
+                }
+            } else if self.turn.is_some() {
+                if let Some(scope @ Scope::Worker(_)) = self.scope(v, out) {
+                    if let Some(turn) = self.turn.as_mut() {
+                        if !turn.streams.entry(scope.clone()).or_default().notices.repeated(&event) {
+                            out.emit(self.session, scope, event);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if parent_update(v) {
             match kind {
                 "session_info_update" => {
@@ -212,8 +252,11 @@ impl AcpAdapter {
                     }
                 } else if scope == Scope::Foreground && !turn.cancelling && !turn.retrying && meta["opencode/retry"].is_object() {
                     turn.retrying = true;
-                    let status = meta["opencode/retry"]["error"]["status"].as_u64().and_then(crate::diagnostic::http).unwrap_or(phrase!("OpenCode is retrying the request.", "OpenCode повторяет запрос."));
-                    out.emit(self.session, scope, AgentEvent::Notice { severity: Severity::Warning, text: status.into(), detail: Some(phrase!("OpenCode scheduled a retry.", "OpenCode запланировал повторную попытку.").into()) });
+                    let retry = &meta["opencode/retry"];
+                    let error = &retry["error"];
+                    let reason = error["message"].as_str().or(error["type"].as_str()).or(retry["message"].as_str());
+                    let event = warnings::retry(self.agent.label(), error["status"].as_u64(), reason, retry["attempt"].as_u64(), retry["retryDelayMs"].as_u64());
+                    out.emit(self.session, scope, event);
                 }
             }
             _ => {}

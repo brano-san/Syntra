@@ -379,3 +379,198 @@ fn wide_table_and_four_offers() {
     capture(&mut screen, "four-suggestions", 1600, 920);
     assert_eq!(scene.accessibility().unwrap().nodes.iter().filter(|n| n.role == Role::Edit && n.help.is_some()).count(), 4);
 }
+
+#[test]
+fn december_trends_and_cache_views() {
+    for (w, h, dpi, lang) in [(1440, 940, 1., Language::English), (950, 840, 1.25, Language::Russian)] {
+        let ru = lang == Language::Russian;
+        let (mut scene, updates) = fixture::workspace_at(Case::One, lang, 5000);
+        let mut desk = stage::Desk::default();
+        let mut screen = Offscreen::new(w, h, dpi, false).unwrap();
+        frame(&mut scene, &mut screen);
+        for u in updates {
+            scene.0.update(u);
+        }
+        frame(&mut scene, &mut screen);
+        let action = |s: &mut Scene, role: Role, en: &str, rus: &str| {
+            let name = if ru { rus } else { en };
+            s.accessibility().unwrap().nodes.iter().find(|n| n.role == role && n.name == name).map(|n| n.id)
+        };
+        let open = action(&mut scene, Role::Button, "Statistics", "Статистика").unwrap();
+        scene.event(Event::A11yInvoke(open), &mut desk);
+        frame(&mut scene, &mut screen);
+        let request = scene.0.take_effects().into_iter().find_map(|e| if let Effect::Statistics { request, .. } = e { Some(request) } else { None }).unwrap();
+        let mut r = Report { from: "2026-12-27".into(), to: "2026-12-31".into(), first: "2026-12-27".into(), today: "2026-12-31".into(), interval: Interval::Day, zone: "UTC".into(), midnight_ms: 100000, ..Default::default() };
+        let mut total = Totals::default();
+        for day in 27..=31 {
+            let label = format!("2026-12-{day}");
+            let n = day - 26;
+            let input = 75000 * n;
+            let cached = 10000 * n * n;
+            let output = 1900 * n;
+            let mut b = Bucket { tracked: true, label: label.clone(), timestamp: label, ..Default::default() };
+            if day != 29 {
+                b.totals = Totals { turns: 1, measured: 1, input: Some(input), cache_base: Some(input), cached: Some(cached), output: Some(output), tokens: Some(input + output), ..Default::default() };
+                b.series.insert("Claude".into(), b.totals.clone());
+                total.turns += 1;
+                total.measured += 1;
+                *total.input.get_or_insert(0) += input;
+                *total.cache_base.get_or_insert(0) += input;
+                *total.cached.get_or_insert(0) += cached;
+                *total.output.get_or_insert(0) += output;
+                *total.tokens.get_or_insert(0) += input + output;
+            }
+            r.chart.push(b);
+        }
+        r.total = total;
+        scene.0.update(Update::Statistics { request, report: Some(Arc::new(r.clone())) });
+        let start = Instant::now();
+        let mut step = 0;
+        let mut render = |s: &mut Scene, screen: &mut Offscreen| {
+            for _ in 0..2 {
+                step += 1;
+                s.1 = Some(start + Duration::from_millis(300 * step));
+                frame(s, screen);
+            }
+        };
+        render(&mut scene, &mut screen);
+        let scroll = |s: &mut Scene, dy: f32, desk: &mut stage::Desk| {
+            s.event(Event::Wheel { x: w as f32 * 0.75, y: 400., dx: 0., dy, precise: true, mods: Mods::NONE }, desk);
+        };
+        let mut zoom = None;
+        for _ in 0..15 {
+            zoom = action(&mut scene, Role::Button, "Tracked dates", "Дни наблюдения");
+            if let Some(key) = zoom {
+                let top = scene.accessibility().unwrap().nodes.iter().find(|n| n.id == key).unwrap().bounds.y;
+                scroll(&mut scene, top.min(245. * dpi) - top, &mut desk);
+                render(&mut scene, &mut screen);
+                zoom = action(&mut scene, Role::Button, "Tracked dates", "Дни наблюдения");
+                break;
+            }
+            scroll(&mut scene, -140., &mut desk);
+            render(&mut scene, &mut screen);
+        }
+        let zoom = zoom.unwrap();
+        let tree = scene.accessibility().unwrap();
+        let disabled = tree.nodes.iter().find(|n| n.id == zoom).unwrap();
+        assert!(disabled.focusable && !disabled.enabled && disabled.help.is_some());
+        scene.event(Event::A11yFocus(zoom), &mut desk);
+        render(&mut scene, &mut screen);
+        capture(&mut screen, &format!("december-{w}-exact"), w, h);
+        r.from = "2026-12-02".into();
+        r.chart.splice(0..0, (2..27).map(|i| Bucket { label: format!("2026-12-{i:02}"), ..Default::default() }));
+        scene.0.update(Update::Statistics { request, report: Some(Arc::new(r)) });
+        render(&mut scene, &mut screen);
+        let zoom = action(&mut scene, Role::Button, "Tracked dates", "Дни наблюдения").unwrap();
+        assert!(scene.accessibility().unwrap().nodes.iter().any(|n| n.id == zoom && n.enabled));
+        scene.event(Event::A11yInvoke(zoom), &mut desk);
+        render(&mut scene, &mut screen);
+        capture(&mut screen, &format!("december-{w}-tracked"), w, h);
+        for (role, en, rus, suffix) in [(Role::Button, "Trend settings", "Настройки динамики", "settings"), (Role::MenuItem, "Metric", "Показатель", "metrics")] {
+            let key = action(&mut scene, role, en, rus).unwrap();
+            scene.event(Event::A11yInvoke(key), &mut desk);
+            render(&mut scene, &mut screen);
+            capture(&mut screen, &format!("december-{w}-{suffix}"), w, h);
+        }
+        scene.event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true, repeat: false }, &mut desk);
+        render(&mut scene, &mut screen);
+        assert!(action(&mut scene, Role::MenuItem, "Metric", "Показатель").is_none());
+        for _ in 0..30 {
+            if let Some(key) = action(&mut scene, Role::Button, "Cache hit rate", "Доля попаданий") {
+                let top = scene.accessibility().unwrap().nodes.iter().find(|n| n.id == key).unwrap().bounds.y;
+                scroll(&mut scene, top.min(310. * dpi) - top, &mut desk);
+                break;
+            }
+            scroll(&mut scene, -155., &mut desk);
+            render(&mut scene, &mut screen);
+        }
+        render(&mut scene, &mut screen);
+        capture(&mut screen, &format!("december-{w}-volume"), w, h);
+        for (en, rus) in [("Reads", "Чтение"), ("Misses", "Промахи"), ("Cache hit rate", "Доля попаданий")] {
+            let key = action(&mut scene, Role::Button, en, rus).unwrap();
+            scene.event(Event::A11yInvoke(key), &mut desk);
+            render(&mut scene, &mut screen);
+            if en == "Misses" {
+                assert!(scene.accessibility().unwrap().nodes.iter().any(|n| n.name == if ru { "Промахи" } else { "Misses" } && n.selected == Some(false)));
+                capture(&mut screen, &format!("december-{w}-output"), w, h);
+            }
+        }
+        capture(&mut screen, &format!("december-{w}-rate"), w, h);
+        let info = action(&mut scene, Role::Button, "Cache coverage", "Охват данных о кеше").unwrap();
+        scene.event(Event::A11yFocus(info), &mut desk);
+        render(&mut scene, &mut screen);
+        capture(&mut screen, &format!("december-{w}-coverage"), w, h);
+        assert!(action(&mut scene, Role::Button, "Misses", "Промахи").is_none());
+    }
+}
+
+#[test]
+#[ignore = "native import fixtures with Local Claude and WSL Codex"]
+fn import_coverage_examples() {
+    use syntra_ui::{effect::Snapshot, model::HostStatus};
+    use syntra_core::{
+        history::{Preview, Listing},
+        target::TargetFacts,
+    };
+    for (provider, target, total, unreadable, name) in [(ProviderKind::Claude, Target::Local, 99, 2, "local-claude"), (ProviderKind::Codex, Target::wsl("test", "Ubuntu", "demo"), 3, 1, "wsl-codex")] {
+        let wsl = Target::wsl("test", "Ubuntu", "demo");
+        let (w, h) = (1440, 1000);
+        let mut scene = Scene(App::new(false), None, None);
+        let mut desk = stage::Desk::default();
+        let mut screen = Offscreen::new(w, h, 1., false).unwrap();
+        frame(&mut scene, &mut screen);
+        let settings = Settings { last_import_provider: Some(provider), language: Language::English, theme: ThemeChoice::Dark, reduce_motion: true, ..Default::default() };
+        scene.0.update(Update::Loaded(Box::new(Snapshot { settings, targets: vec![Target::Local, wsl.clone()], ..Default::default() })));
+        scene.0.update(Update::Host {
+            target: wsl,
+            status: HostStatus::Ready(TargetFacts { registration: Some("test".into()), os: "linux".into(), distro: Some("Ubuntu".into()), user: "demo".into(), home: "/home/demo".into(), uid: Some(1000), helper_version: "test".into() }),
+        });
+        let mut click = |role, label: &str| {
+            frame(&mut scene, &mut screen);
+            let tree = scene.accessibility().unwrap();
+            let id = tree.nodes.iter().find(|n| n.role == role && n.name.contains(label)).unwrap_or_else(|| panic!("missing {label} {:?}", tree.nodes.iter().filter(|n| n.role == role).map(|n| &n.name).collect::<Vec<_>>())).id;
+            scene.event(Event::A11yInvoke(id), &mut desk);
+        };
+        click(Role::Button, "Settings");
+        click(Role::Tab, "Import");
+        if !target.is_local() {
+            click(Role::Button, "Local ·");
+            click(Role::MenuItem, "Ubuntu");
+        }
+        frame(&mut scene, &mut screen);
+        let request = scene
+            .0
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::BrowseImport { request, provider: p, target: t } if p == provider && t == target => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        let mut listing = Listing { unreadable, ..Default::default() };
+        for i in 0..total {
+            let directory = if i == 1 { "/demo/Studio" } else { "/demo/Orchard" };
+            listing.rows.push(Arc::new(Preview {
+                lineage: Default::default(),
+                provider,
+                file: TargetPath { target: target.clone(), path: format!("{directory}/{i}.jsonl").into() },
+                source: HistorySource { session: format!("sample-{:08}", total - i).into(), profile: 8, directory: directory.into(), agent: None },
+                title: if i < 2 { "Review the release notes".into() } else { format!("Workspace tests · {}", total - i) },
+                at_ms: 0,
+                last_activity_ms: 0,
+                date: Some("2026-12-29 11:15".into()),
+                count: None,
+                size: 10500 + i * 134,
+                model: None,
+                damaged: false,
+            }));
+        }
+        scene.0.update(Update::ImportListing { request, listing });
+        for _ in 0..3 {
+            frame(&mut scene, &mut screen);
+        }
+        let tree = scene.accessibility().unwrap();
+        assert_eq!(tree.nodes.iter().filter(|n| n.role == Role::ListItem && n.name == "Review the release notes").count(), 2);
+        capture(&mut screen, &format!("import-{name}"), w, h);
+    }
+}

@@ -252,6 +252,15 @@ impl Driver for Codex {
                     return chat.answer(&reply);
                 }
                 let (op, arg) = script(&p["input"]);
+                if op == "codex-warnings" {
+                    notify("warning", json!({"threadId":chat.key, "message":"Under-development features enabled: default_mode_request_user_input. Under-development features are incomplete and may behave unpredictably."}))?;
+                    for _ in 0..2 {
+                        notify("deprecationNotice", json!({"summary":"The old display option is deprecated.", "details":"Use the new display option."}))?;
+                        notify("warning", json!({"threadId":chat.key, "turnId":chat.turn, "message":"Some project instructions were skipped.", "details":"Review the instruction size limit. File: /example/project/AGENTS.md"}))?;
+                    }
+                    notify("configWarning", json!({"summary":"Invalid value for `model_reasoning_effort`.", "details":"Choose a supported effort level.","path":"/example/config.toml","range":{"start":{"line":18,"column":3}}}))?;
+                    return chat.answer("Request completed.");
+                }
                 if op == "cyber" {
                     let message = "This request was flagged for possible cybersecurity risk.";
                     notify("warning", json!({"threadId":chat.key, "turnId":chat.turn, "message":message, "details":"Contact support at https://help.openai.com/"}))?;

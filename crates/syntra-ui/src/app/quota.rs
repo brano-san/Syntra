@@ -35,6 +35,9 @@ pub(super) fn public_label(s: &str) -> bool {
 
 pub(super) fn usage_status(app: &App, scope: &QuotaScope, q: Option<&QuotaEntry>, l: Lang) -> &'static str {
     let say = |en, ru| if l.0 { ru } else { en };
+    if let Some(status) = app.sign_in.status(scope, l) {
+        return status;
+    }
     let setup = app.setup.get(&(scope.provider, scope.target.clone(), scope.login));
     let availability = q.map(|e| &e.availability);
     if matches!(app.hosts.get(&scope.target), Some(HostStatus::Lost { .. } | HostStatus::Idle)) || (matches!(scope.target, Target::Wsl(_)) && !app.hosts.contains_key(&scope.target)) {

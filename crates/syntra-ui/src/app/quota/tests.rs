@@ -132,7 +132,7 @@ fn feedback31_ambiguous_names_do_not_bind_across_targets_or_reuse_pins() {
     app.replace_quota(cache);
     assert_eq!(app.usage_groups(provider).len(), 2);
     app.toggle_quota_pin(app.quota.entries()[0].pin());
-    app.setup.insert((provider, Target::Local, None), ProviderSetup::SignedOut { executable: "codex".into(), command: "login".into() });
+    app.setup.insert((provider, Target::Local, None), ProviderSetup::SignedOut { version: None, executable: "codex".into(), command: "login".into() });
     let signed_out = Toolbar::new(&app, Lang(false), 100);
     assert!(signed_out.groups[0].gauges.is_empty());
     assert!(!signed_out.help.contains("example.test"));

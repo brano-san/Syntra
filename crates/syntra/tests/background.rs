@@ -25,7 +25,11 @@ fn hidden(s: &mut Stage, done: impl Fn(&Stage) -> bool) {
 
 fn close_and_restore(s: &mut Stage) {
     s.event(Event::CloseRequested);
-    assert!(s.desk.hidden && !s.desk.quit);
+    assert!(s.desk.hidden && !s.desk.quit && s.desk.tray);
+    if cfg!(windows) {
+        s.event(Event::Visible(true));
+        assert!(s.desk.hidden && !s.desk.quit);
+    }
     assert!(Owner::claim().unwrap().is_none());
     hidden(s, |s| !s.desk.hidden);
     s.settle();
@@ -46,6 +50,10 @@ fn detached_work_keeps_its_original_approval_turn_and_queue() {
     s.wait_text("streaming");
     s.say(1, "text preserved follow-up");
     s.wait_text("Edit queued message");
+    s.desk.tray_failure = true;
+    s.event(Event::CloseRequested);
+    assert!(!s.desk.hidden && !s.desk.tray && !s.desk.quit);
+    s.desk.tray_failure = false;
     close_and_restore(&mut s);
     s.wait_text("Allow once");
     s.wait_text("Edit queued message");
@@ -62,11 +70,23 @@ fn detached_work_keeps_its_original_approval_turn_and_queue() {
     s.say(0, "slow 1");
     s.wait("working again", |t| has(t, Role::Button, "Stop"));
     s.event(Event::CloseRequested);
+    if cfg!(windows) {
+        let start = Instant::now();
+        hidden(&mut s, |_| start.elapsed() >= Duration::from_secs(2));
+        assert!(s.desk.tray && s.desk.hidden && !s.desk.quit);
+        s.event(Event::TrayOpen);
+        assert!(!s.desk.hidden && !s.desk.tray);
+        s.event(Event::SessionEnding);
+    }
     hidden(&mut s, |s| s.desk.quit);
     drop(s);
     let mut s = open();
     s.wait_text("denied");
     s.wait("one durable reply", |t| count(t, Role::Text, "preserved follow-up") == 1);
+    if cfg!(windows) {
+        s.event(Event::SessionEnding);
+        hidden(&mut s, |s| s.desk.quit);
+    }
     s.close();
     let db = syntra::data_folder().unwrap().join("syntra.db");
     {

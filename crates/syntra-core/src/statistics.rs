@@ -31,7 +31,7 @@ pub struct Query {
     pub calendar_shift: i32,
     pub split_models: bool,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Interval {
     #[default]
     Auto,
@@ -40,7 +40,7 @@ pub enum Interval {
     Week,
     Month,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum Dimension {
     Origin,
     #[default]
@@ -57,7 +57,7 @@ pub enum Dimension {
 impl Dimension {
     pub const ALL: [Self; 10] = [Self::Origin, Self::Provider, Self::Model, Self::Project, Self::Conversation, Self::Environment, Self::Effort, Self::Fast, Self::Status, Self::Account];
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Metric {
     #[default]
     Tokens,

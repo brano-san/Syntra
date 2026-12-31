@@ -35,8 +35,14 @@ fn configured_acp_runs_in_the_chosen_workspace_and_preserves_settings() {
     s.click(Role::MenuItem, "OpenCode");
     s.shot("agents-model");
     s.click(Role::MenuItem, "Ollama · test");
-    s.say(0, "first");
+    s.say(0, "agent-warning");
     s.answer("Verified turn 1");
+    assert_eq!(count(&s.tree(), Role::Text, "OpenCode · Some project instructions were skipped. Check which rules the agent loaded."), 1);
+    s.click(Role::ToggleButton, "Details");
+    assert!(!has(&s.wait_text("instructions exceed the size limit"), Role::Text, "/example"));
+    s.shot("agents-notice");
+    let editor = s.node(Role::Edit, "Write").bounds;
+    s.hit(editor);
     s.text("/rev");
     s.node(Role::ListItem, "/review");
     s.key(Key::Tab, Mods::NONE);

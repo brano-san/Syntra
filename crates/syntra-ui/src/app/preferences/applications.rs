@@ -7,6 +7,7 @@ pub(in crate::app) struct Applications(HashMap<(ProviderKind, Target), Entry>);
 
 #[derive(Default)]
 struct Entry {
+    deprecations: Vec<(Option<u64>, String, Option<String>)>,
     pending: Option<(u64, bool)>,
     inventory: Option<Inventory>,
     expanded: bool,
@@ -18,6 +19,7 @@ struct Entry {
     logs: bool,
     inspecting: bool,
     events: Vec<InstallProgress>,
+    timestamps: Vec<Duration>,
     verifying: bool,
     began: Option<Instant>,
     elapsed: Duration,
@@ -74,6 +76,7 @@ impl Applications {
         if let Some(entry) = self.0.values_mut().find(|e| e.pending == Some((request, true)) && e.installer.is_some()) {
             if entry.events.len() < InstallProgress::LIMIT && !entry.events.contains(&event) {
                 entry.events.push(event);
+                entry.timestamps.push(entry.began.map(|start| start.elapsed()).unwrap_or_default());
             }
         }
     }
@@ -92,6 +95,18 @@ impl Applications {
         entry.inventory = Some(inventory);
     }
 
+    pub(in crate::app) fn deprecation(&mut self, scope: QuotaScope, summary: String, detail: Option<String>) {
+        let entry = self.0.entry((scope.provider, scope.target)).or_default();
+        entry.checked = Some(Instant::now());
+        let notice = (scope.login, summary, detail);
+        if !entry.deprecations.contains(&notice) {
+            if entry.deprecations.len() == 8 {
+                entry.deprecations.remove(0);
+            }
+            entry.deprecations.push(notice);
+        }
+    }
+
     pub(in crate::app) fn observed(&mut self, provider: ProviderKind, target: &Target, setup: &ProviderSetup) {
         if matches!(setup, ProviderSetup::Checking | ProviderSetup::Unknown) {
             return;
@@ -99,13 +114,16 @@ impl Applications {
         let entry = self.0.entry((provider, target.clone())).or_default();
         entry.last = Some((now_ms(), setup.clone()));
         entry.checked = Some(Instant::now());
-        if entry.verifying || (entry.installer.is_some() && entry.failure == Some(MaintenanceFailure::Verification) && matches!(setup, ProviderSetup::Ready { .. })) {
+        let installed = matches!(setup, ProviderSetup::Ready { .. } | ProviderSetup::SignedOut { .. });
+        if entry.verifying || (entry.installer.is_some() && entry.failure == Some(MaintenanceFailure::Verification) && installed) {
             entry.verifying = false;
-            entry.updated = matches!(setup, ProviderSetup::Ready { .. });
+            entry.updated = installed;
             entry.failure = (!entry.updated).then_some(MaintenanceFailure::Verification);
             entry.elapsed = entry.began.map(|start| start.elapsed()).unwrap_or_default();
         }
-        if matches!(setup, ProviderSetup::Ready { .. } | ProviderSetup::SignedOut { .. }) {
+        if installed {
+            entry.expanded = false;
+            entry.website = false;
             entry.waiting = false;
         } else {
             entry.updated = false;
@@ -142,6 +160,10 @@ impl Applications {
                 entry.failure = Some(failure);
             }
         }
+    }
+
+    pub(in crate::app) fn installing_at(&self, provider: ProviderKind, target: Target) -> bool {
+        self.0.get(&(provider, target)).is_some_and(|entry| entry.verifying || entry.pending.is_some_and(|(_, install)| install))
     }
 
     pub(super) fn provider_busy(&self, provider: ProviderKind) -> bool {
@@ -183,7 +205,7 @@ impl App {
 
     pub(super) fn inspect_installers(&mut self) {
         if let Route::Provider(provider) = self.preferences.route {
-            if self.settings.enabled(provider) {
+            if self.settings.enabled(provider) && !provider.is_acp() {
                 self.maintain_provider(provider, Some(Operation::Inspect));
             }
         }
@@ -217,7 +239,7 @@ impl App {
             return;
         }
         let target = self.settings_target();
-        if !target.is_local() || !self.settings.enabled(provider) || self.maintenance.provider_busy(provider) {
+        if !target.is_local() || !self.settings.enabled(provider) || self.maintenance.provider_busy(provider) || self.sign_in.provider_busy(provider) {
             return;
         }
         if website {
@@ -235,7 +257,13 @@ impl App {
     }
 
     pub(in crate::app) fn provider_path(&mut self, provider: ProviderKind, target: Target, path: Option<&std::path::Path>) {
-        if !matches!(self.preferences.route,Route::Provider(p) if p==provider) || !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) || self.settings_target() != target || !target.is_local() || self.maintenance.provider_busy(provider) {
+        if !matches!(self.preferences.route,Route::Provider(p) if p==provider)
+            || !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings)
+            || self.settings_target() != target
+            || !target.is_local()
+            || self.maintenance.provider_busy(provider)
+            || self.sign_in.provider_busy(provider)
+        {
             return;
         }
         if path.is_some_and(|p| !p.is_absolute() || p.to_str().is_none_or(|s| s.len() > 8192 || s.chars().any(char::is_control))) {
@@ -249,6 +277,7 @@ impl App {
         self.save_settings();
         self.installation.remove(&(provider, target.clone()));
         self.maintenance.0.remove(&(provider, target.clone()));
+        self.maintenance.0.entry((provider, target.clone())).or_default().details = true;
         self.recheck_provider(provider, target);
     }
 
@@ -325,6 +354,7 @@ impl App {
         }
         entry.began = Some(Instant::now());
         entry.events.clear();
+        entry.timestamps.clear();
         entry.verifying = false;
         entry.failure = None;
         entry.installer = if let Some(Operation::Install(installer, _)) = install { Some(installer) } else { None };
@@ -352,9 +382,14 @@ impl App {
             })
             .unwrap_or_else(|| "—".into());
         let (mut title, mut reason) = match result {
+            Some(ProviderSetup::Ready { .. }) if self.sign_in.not_required(&QuotaScope { provider, target: target.clone(), login: None }) => (l.t(L::Ready), say("No sign-in required", "Вход не требуется").into()),
             Some(ProviderSetup::Ready { .. }) if provider.is_acp() => (l.t(L::Ready), say("Protocol ready", "Протокол готов").into()),
-            Some(ProviderSetup::Ready { version, .. }) => (l.t(L::Ready), format!("{} · {}", say("Protocol ready · Signed in", "Протокол готов · Вход выполнен"), version.as_deref().unwrap_or("—"))),
-            Some(ProviderSetup::SignedOut { .. }) => (l.t(L::SignedOut), say("CLI found. Sign in, then check again.", "CLI найден. Войдите в аккаунт и проверьте снова.").into()),
+            Some(ProviderSetup::Ready { .. }) => (l.t(L::Ready), say("Protocol ready · Signed in", "Протокол готов · Вход выполнен").to_owned()),
+            Some(ProviderSetup::SignedOut { executable, version, .. }) => {
+                let note = say("CLI installed. Sign in to continue.", "CLI установлен. Войдите, чтобы продолжить.");
+                let version = version.as_deref().or_else(|| entry.report.as_ref().filter(|r| &r.executable == executable).and_then(|r| r.installed.as_deref())).unwrap_or_default();
+                (l.t(L::LoginRequired), format!("{version} {note}").trim().to_owned())
+            }
             Some(ProviderSetup::Incompatible { reason }) => (l.t(L::IncompatibleCli), l.pick(reason).into_owned()),
             Some(ProviderSetup::Desktop { reason }) => (l.t(L::DesktopDetected), l.pick(reason).into_owned()),
             Some(ProviderSetup::Foreign { found }) => (l.t(L::Foreign), l.pick(found).into_owned()),
@@ -363,6 +398,10 @@ impl App {
             Some(ProviderSetup::Checking) => (l.t(L::Checking), String::new()),
             _ => (l.t(L::NoData), String::new()),
         };
+        if let Some(ProviderSetup::Ready { version, executable, .. }) = result.filter(|_| entry.updated && entry.installer.is_some() && !busy) {
+            let installed = entry.report.as_ref().filter(|r| &r.executable == executable).and_then(|r| r.installed.as_deref()).or(version.as_deref()).unwrap_or_default();
+            reason = format!("{} · {installed} · {reason}", say("Installed and verified", "Установлено и проверено"));
+        }
         if !busy && (self.installation.contains_key(&key) || matches!(self.hosts.get(target), Some(HostStatus::Lost { .. } | HostStatus::Idle))) {
             title = l.t(L::CheckFailed);
             reason = self.provider_summary(target, provider).0;
@@ -374,34 +413,69 @@ impl App {
                 reason = say("Checks CLI and models. May create an empty session.", "Проверка CLI и моделей может создать пустую сессию.").into();
                 format!("{} · {}", l.t(L::Setup), agent.program())
             }
-            _ => format!("{title} · {time}"),
+            _ => {
+                let desktop = if entry.inventory.as_ref().is_some_and(|i| i.desktop) && !matches!(result, Some(ProviderSetup::Desktop { .. })) { format!(" · {}", l.t(L::DesktopDetected)) } else { String::new() };
+                format!("{title} · {} · {time}{desktop}", l.target(target))
+            }
         };
         let mut rows = vec![Item::new(heading, action).value(if busy { l.t(L::Checking) } else { recheck }).help(reason).decor(Decor::ProviderStatus(matches!(result, Some(ProviderSetup::Ready { .. })) && title == l.t(L::Ready)))];
+        if provider == ProviderKind::Codex {
+            if matches!(result, Some(ProviderSetup::Ready { version: Some(version), .. }) if syntra_core::maintenance::codex_supports_177(version)) {
+                rows.push(
+                    Item::new(say("Interactive questions", "Интерактивные вопросы"), A::Disabled)
+                        .help(say("Syntra uses an experimental Codex CLI feature to ask questions outside plan mode.", "Для вопросов вне режима планирования Syntra использует экспериментальную функцию Codex CLI."))
+                        .decor(Decor::Footnote),
+                );
+            }
+            for (login, summary, detail) in &entry.deprecations {
+                let scope = QuotaScope { provider, target: target.clone(), login: *login };
+                if login.is_some() && !self.settings.logins.iter().any(|p| p.scope == scope) {
+                    continue;
+                }
+                let mut title = say("Deprecated Codex setting or feature", "Устаревшая настройка или функция Codex").to_owned();
+                if login.is_some() {
+                    title.push_str(" · ");
+                    title.push_str(&self.login_name(&scope));
+                }
+                let mut hint = l.pick(summary).into_owned();
+                if let Some(detail) = detail {
+                    hint.push('\n');
+                    hint.push_str(&l.pick(detail));
+                }
+                rows.push(Item::new(title, A::Disabled).help(hint).decor(Decor::Footnote));
+            }
+        }
         let exe = match result {
             Some(ProviderSetup::Ready { executable, .. } | ProviderSetup::SignedOut { executable, .. }) => Some(executable.as_str()),
             _ => None,
         };
         let explicit = self.settings.provider_path(provider, target);
-        if let Some(path) = explicit.or(exe) {
-            let label = if explicit.is_some() { say("Selected executable", "Выбранный файл") } else { say("Executable", "Исполняемый файл") };
-            let mut item = Item::new(label, A::Disabled).help(path);
-            if explicit.is_some() && self.settings.enabled(provider) {
-                item.action = A::Setting(Setting::ClearProgram);
-                item = item.value(say("Use automatic detection", "Искать автоматически"));
-            }
-            rows.push(item);
+        if entry.pending.is_some_and(|(_, install)| install) || entry.verifying || self.sign_in.provider_busy(provider) {
+            return rows;
         }
-        if let Some(info) = entry.inventory.as_ref() {
-            let present = if info.desktop { say("Detected", "Найдено") } else { say("Not found", "Не найдено") };
-            let name = match provider {
-                ProviderKind::Claude => format!("Claude Desktop · {present}"),
-                ProviderKind::Codex => format!("Codex · ChatGPT Desktop · {present}"),
-                ProviderKind::Acp(agent) => format!("ACP · {}", agent.program()),
-            };
-            rows.push(Item::new(name, A::Setting(Setting::ProviderDiagnostics)).value(if entry.details { say("Hide details", "Скрыть сведения") } else { say("Checked locations", "Где искали") }));
-            if entry.details {
+        let installed = exe.is_some();
+        let label = if installed { say("Change installation", "Изменить установку") } else { say("Advanced", "Дополнительно") };
+        rows.push(Item::new(label, A::Setting(Setting::ProviderDiagnostics)).value(if entry.details { say("Hide details", "Скрыть сведения") } else { say("Details", "Сведения") }));
+        if entry.details {
+            if let Some(path) = explicit.or(exe) {
+                let label = if explicit.is_some() { say("Selected executable", "Выбранный файл") } else { say("Executable", "Исполняемый файл") };
+                let mut item = Item::new(label, A::CopyCommand(path.to_owned())).help(path).value(l.t(L::Copy)).decor(Decor::Footnote);
+                if explicit.is_some() {
+                    item.action = A::Setting(Setting::ClearProgram);
+                    item = item.value(say("Use automatic detection", "Искать автоматически"));
+                }
+                rows.push(item);
+            }
+            if target.is_local() {
+                rows.push(Item::new(say("Choose executable…", "Выбрать исполняемый файл…"), A::ConfigureProvider(provider, false)).value(say("Browse…", "Обзор…")));
+            }
+            if let Some(ProviderSetup::SignedOut { executable, command, .. }) = result {
+                rows.push(self.login_item(target, provider, executable, command));
+            }
+            if let Some(info) = entry.inventory.as_ref() {
                 let paths = info.locations.iter().map(|(path, found)| format!("{}  {path}", if *found { "✓" } else { "—" })).collect::<Vec<_>>().join("\n");
-                rows.push(Item::new(say("Candidates · ✓ file found", "Кандидаты · ✓ найден файл"), A::Disabled).help(paths).decor(Decor::Footnote));
+                let report = format!("{title} · {time}\n{}\n{paths}", exe.unwrap_or_default());
+                rows.push(Item::new(say("Checked locations", "Где искали"), A::CopyCommand(report)).help(paths).value(l.t(L::Copy)).decor(Decor::Footnote));
             }
         }
         rows
@@ -414,53 +488,53 @@ impl App {
         let entry = self.maintenance.0.get(&(provider, target.clone())).unwrap_or(&empty);
         let mut rows = Vec::new();
         let busy = entry.pending.is_some_and(|(_, install)| install) || entry.verifying;
-        if !entry.expanded {
+        let current = self.setup.get(&(provider, target.clone(), None));
+        if !entry.expanded && entry.installer.is_none() {
             if self.can_install(provider, target) {
                 rows.push(Item::new(format!("{} {}", say("Install", "Установить"), provider.display_name()), A::Setting(Setting::ExpandInstall)).value(say("Install", "Установить")));
-            } else if !entry.inspecting {
+            } else if !entry.inspecting && !matches!(current, Some(ProviderSetup::SignedOut { .. })) {
                 rows.push(self.application_row(provider, target));
-            }
-            if target.is_local() && !busy {
-                rows.push(Item::new(say("Choose executable…", "Выбрать исполняемый файл…"), A::ConfigureProvider(provider, false)).value(say("Browse…", "Обзор…")));
             }
             return rows;
         }
         let windows = cfg!(windows) && target.is_local();
         let mut selected = None;
-        for method in Installer::ALL {
-            if method.command(provider, windows).is_none() {
-                continue;
+        if !busy && entry.expanded {
+            for method in Installer::ALL {
+                if method.command(provider, windows).is_none() {
+                    continue;
+                }
+                let (name, requirement) = match method {
+                    Installer::Official if windows => (say("Official installer", "Официальный установщик"), say("PowerShell · Download and run the vendor’s CLI installer", "PowerShell · Загрузить и запустить установщик CLI разработчика")),
+                    Installer::Official => (say("Official installer", "Официальный установщик"), say("bash + curl · Install the vendor’s CLI for this user", "bash и curl · Установить CLI разработчика для текущего пользователя")),
+                    Installer::WinGet => ("WinGet", say("App Installer · Install the CLI package from WinGet", "Установщик приложений · Получить пакет CLI из WinGet")),
+                    Installer::Npm => ("npm", say("Node.js 18+, npm < 12 · Install in the user prefix with the public registry", "Node.js 18+, npm < 12 · Установить для пользователя из публичного реестра")),
+                };
+                let preview = entry.inventory.as_ref().and_then(|i| i.commands.iter().find(|(k, _)| *k == method));
+                let checked = !entry.website && entry.choice == Some(method);
+                if checked {
+                    selected = preview;
+                }
+                let action = if preview.is_some() && !busy && !entry.inspecting { A::Setting(Setting::SelectInstaller(Some(method))) } else { A::Disabled };
+                let description = if preview.is_none() { format!("{} · {requirement}", say("Unavailable", "Недоступно")) } else { requirement.to_owned() };
+                let mut row = Item::new(name, action).help(description).decor(Decor::InstallRadio);
+                row.checked = Some(checked);
+                rows.push(row);
             }
-            let (name, requirement) = match method {
-                Installer::Official if windows => (say("Official installer", "Официальный установщик"), say("PowerShell · Download and run the vendor’s CLI installer", "PowerShell · Загрузить и запустить установщик CLI разработчика")),
-                Installer::Official => (say("Official installer", "Официальный установщик"), say("bash + curl · Install the vendor’s CLI for this user", "bash и curl · Установить CLI разработчика для текущего пользователя")),
-                Installer::WinGet => ("WinGet", say("App Installer · Install the CLI package from WinGet", "Установщик приложений · Получить пакет CLI из WinGet")),
-                Installer::Npm => ("npm", say("Node.js 18+, npm < 12 · Install in the user prefix with the public registry", "Node.js 18+, npm < 12 · Установить для пользователя из публичного реестра")),
-            };
-            let preview = entry.inventory.as_ref().and_then(|i| i.commands.iter().find(|(k, _)| *k == method));
-            let checked = !entry.website && entry.choice == Some(method);
-            if checked {
-                selected = preview;
-            }
-            let action = if preview.is_some() && !busy && !entry.inspecting { A::Setting(Setting::SelectInstaller(Some(method))) } else { A::Disabled };
-            let description = if preview.is_none() { format!("{} · {requirement}", say("Unavailable", "Недоступно")) } else { requirement.to_owned() };
-            let mut row = Item::new(name, action).help(description).decor(Decor::InstallRadio);
-            row.checked = Some(checked);
+            let website = desktop_url(provider).filter(|_| target.is_local());
+            let mut row = Item::new(say("Desktop app · Official website", "Приложение · Официальный сайт"), if website.is_some() && !busy { A::Setting(Setting::SelectInstaller(None)) } else { A::Disabled })
+                .help(if target.is_local() {
+                    say("Opens the vendor’s website. CLI availability is checked separately.", "Откроется сайт разработчика. Доступность CLI проверяется отдельно.")
+                } else {
+                    say("Host only · Switch to Local", "Только на основном компьютере · Выберите локальную среду")
+                })
+                .decor(Decor::InstallRadio);
+            row.checked = Some(entry.website);
             rows.push(row);
         }
-        let website = desktop_url(provider).filter(|_| target.is_local());
-        let mut row = Item::new(say("Desktop app · Official website", "Приложение · Официальный сайт"), if website.is_some() && !busy { A::Setting(Setting::SelectInstaller(None)) } else { A::Disabled })
-            .help(if target.is_local() {
-                say("Opens the vendor’s website. CLI availability is checked separately.", "Откроется сайт разработчика. Доступность CLI проверяется отдельно.")
-            } else {
-                say("Host only · Switch to Local", "Только на основном компьютере · Выберите локальную среду")
-            })
-            .decor(Decor::InstallRadio);
-        row.checked = Some(entry.website);
-        rows.push(row);
-        if busy || entry.installer.is_some() {
+        if busy || entry.installer.is_some() && (!entry.updated || entry.details) {
             let elapsed = if busy { entry.began.map(|start| start.elapsed()).unwrap_or_default() } else { entry.elapsed };
-            let needs_login = entry.failure == Some(MaintenanceFailure::Verification) && matches!(entry.last.as_ref(), Some((_, ProviderSetup::SignedOut { .. })));
+            let needs_login = matches!(current, Some(ProviderSetup::SignedOut { .. }));
             let last = entry.events.last().copied();
             let success = matches!(last, Some(InstallProgress::Exit(Some(0))));
             let stage = if entry.cancelling {
@@ -469,6 +543,8 @@ impl App {
                 say("Verifying protocol…", "Проверка протокола…")
             } else if busy && success {
                 say("Verifying CLI…", "Проверка CLI…")
+            } else if busy && matches!(last, Some(InstallProgress::Downloading)) {
+                say("Downloading…", "Загрузка…")
             } else if busy && last.is_some() {
                 say("Installing…", "Установка…")
             } else if busy {
@@ -507,23 +583,37 @@ impl App {
             } else {
                 self.install_target(target)
             };
-            let heading = format!("{stage} · {:.1} {}", elapsed.as_secs_f32(), say("s", "с"));
-            rows.push(Item::new(heading, A::Setting(Setting::InstallLog)).help(&detail).value(if entry.logs { say("Hide log", "Скрыть журнал") } else { say("Show log", "Показать журнал") }));
+            let installer = match entry.installer {
+                Some(Installer::WinGet) => "WinGet",
+                Some(Installer::Npm) => "npm",
+                _ => say("Official installer", "Официальный установщик"),
+            };
+            let complete = entry.updated && !busy;
+            let name = if complete { say("Installation log", "Журнал установки") } else { stage };
+            let heading = format!("{name} · {installer} · {:.1} {}", elapsed.as_secs_f32(), say("s", "с"));
+            rows.push(Item::new(heading, A::Setting(Setting::InstallLog)).help(if complete { "" } else { detail.as_str() }).value(if entry.logs { say("Hide log", "Скрыть журнал") } else { say("Show log", "Показать журнал") }));
             if entry.logs {
                 let mut log = vec![say("Preparing", "Подготовка").to_owned()];
-                log.extend(entry.events.iter().map(|event| progress_text(*event, l.0)));
+                log.extend(entry.events.iter().zip(&entry.timestamps).map(|(event, stamp)| format!("+{:.1}s  {}", stamp.as_secs_f32(), progress_text(*event, l.0))));
                 if success {
                     log.push(say("Verifying", "Проверка").into());
                 }
                 if !busy {
                     log.push(format!("{stage} · {detail}"));
                 }
-                rows.push(Item::new(self.install_target(target), A::Disabled).help(log.join("\n")).decor(Decor::Footnote));
+                let details = log.join("\n");
+                rows.push(Item::new(say("Installation log", "Журнал установки"), A::CopyCommand(details.clone())).help(details).value(l.t(L::Copy)).decor(Decor::InstallLog));
             }
         }
         if busy {
             if let Some((request, true)) = entry.pending {
-                rows.push(Item::new(l.t(L::Cancel), if entry.cancelling { A::Disabled } else { A::Setting(Setting::CancelInstall(provider, request)) }).value(l.t(L::Cancel)));
+                rows.push(Item::new(say("Cancel installation", "Отменить установку"), if entry.cancelling { A::Disabled } else { A::Setting(Setting::CancelInstall(provider, request)) }).value(l.t(L::Cancel)));
+            }
+            return rows;
+        }
+        if !entry.expanded {
+            if matches!(current, Some(ProviderSetup::Ready { .. })) && (!entry.updated || entry.details) {
+                rows.push(self.application_row(provider, target));
             }
             return rows;
         }
@@ -531,7 +621,7 @@ impl App {
             rows.push(Item::new(say("Waiting for installation", "Ожидание установки"), A::Disabled).help(say("Return here after installation to check the CLI.", "После установки вернитесь для проверки CLI.")));
         }
         if entry.website {
-            if let Some(url) = website {
+            if let Some(url) = desktop_url(provider).filter(|_| target.is_local()) {
                 let title = say("Open official website ↗", "Открыть официальный сайт ↗");
                 rows.push(Item::new(title, A::ConfigureProvider(provider, true)).value(title).help(url));
             }
@@ -540,13 +630,8 @@ impl App {
             rows.push(Item::new(format!("{} · {role}", self.install_target(target)), A::CopyCommand(preview.clone())).help(preview).value(l.t(L::Copy)).decor(Decor::InstallCommand));
             let title = if entry.failure.is_some() { say("Retry and verify", "Повторить и проверить") } else { say("Install and verify", "Установить и проверить") };
             rows.push(Item::new(title, A::Setting(Setting::ConfirmInstall)).value(title));
-        } else if entry.updated {
-            rows.push(self.application_row(provider, target));
         }
         rows.push(Item::new(if entry.updated { say("Done", "Готово") } else { l.t(L::Cancel) }, A::Setting(Setting::DismissInstall)).value(if entry.updated { say("Done", "Готово") } else { l.t(L::Cancel) }));
-        if target.is_local() {
-            rows.push(Item::new(say("Choose executable…", "Выбрать исполняемый файл…"), A::ConfigureProvider(provider, false)).value(say("Browse…", "Обзор…")));
-        }
         rows
     }
 

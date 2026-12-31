@@ -9,6 +9,12 @@ mod export;
 #[cfg(test)]
 mod tests;
 
+pub(crate) fn begin_coverage(db: &Connection, now: i64) -> Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS statistics_coverage(id INTEGER PRIMARY KEY CHECK(id=1),started INTEGER NOT NULL)")?;
+    db.execute("INSERT INTO statistics_coverage(id,started) VALUES(1,min(?,coalesce((SELECT min(stamp) FROM statistics),?))) ON CONFLICT(id) DO UPDATE SET started=min(started,excluded.started) WHERE started>excluded.started", (now, now))?;
+    Ok(())
+}
+
 pub(crate) fn index(db: &Connection, session: SessionId, turn: &TurnRecord, history: bool) -> Result<()> {
     let meta = catalog::metadata(db, session)?;
     let copied = match &meta.history.branch {
@@ -47,6 +53,7 @@ pub(crate) fn index(db: &Connection, session: SessionId, turn: &TurnRecord, hist
     }
     .to_owned();
     let entry = Entry { prompt: turn.user_prompt, session: session.0, project: meta.project.0, block: turn.end.saturating_sub(1), provider: meta.provider, account, environment, status, at, date: String::new(), summary, activity_known: known };
+    db.prepare_cached("UPDATE statistics_coverage SET started=?1 WHERE id=1 AND started>?1")?.execute([at])?;
     db.prepare_cached("INSERT OR IGNORE INTO statistics(session,block,stamp,data) VALUES(?,?,?,?)")?.execute((session.0, entry.block, at, encode(&entry)?))?;
     Ok(())
 }
@@ -81,13 +88,14 @@ pub(crate) fn validate_range(q: &Query) -> Result<()> {
     Ok(())
 }
 pub(crate) fn clear(db: &Connection) -> Result<()> {
-    db.execute_batch("DELETE FROM statistics_cursor;DELETE FROM statistics;")?;
+    db.execute_batch("DELETE FROM statistics_cursor;DELETE FROM statistics;DELETE FROM statistics_coverage;")?;
+    begin_coverage(db, Timestamp::now().as_millisecond())?;
     Ok(())
 }
 
 pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn() -> bool) -> Result<Report> {
     let now = Zoned::now();
-    let first: Option<i64> = db.query_row("SELECT stamp FROM statistics a JOIN sessions s ON a.session=s.id WHERE s.deleted_ms IS NULL ORDER BY stamp LIMIT 1", [], |row| row.get(0)).optional()?;
+    let first: Option<i64> = db.query_row("SELECT started FROM statistics_coverage WHERE id=1", [], |row| row.get(0)).optional()?;
     let window = dates::window(q, now.clone(), first.unwrap_or(dates::day(&now)))?;
     let zone = &window.zone;
     let (mut cursor, until) = dates::year(&now, q.calendar_shift)?;
@@ -105,7 +113,18 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
         first: first.and_then(|t| Timestamp::from_millisecond(t).ok()).map(|t| t.to_zoned(zone.clone()).date().to_string()).unwrap_or_default(),
         ..Report::default()
     };
-    let buckets = window.buckets()?;
+    let mut buckets = window.buckets()?;
+    if let Some(first) = first.filter(|_| matches!(window.interval, Interval::Week | Interval::Month)) {
+        let start = Timestamp::from_millisecond(first).map_err(|_| Error::InvalidData)?.to_zoned(zone.clone()).date();
+        for date in [start, tomorrow] {
+            let at = dates::midnight(date, zone)?;
+            if at > window.start && at < window.end {
+                if let Err(i) = buckets.binary_search_by_key(&at, |b| b.0) {
+                    buckets.insert(i, (at, date.to_string()));
+                }
+            }
+        }
+    }
     for (i, (start, label)) in buckets.iter().enumerate() {
         let end = buckets.get(i + 1).map_or(window.end, |v| v.0);
         let tracked = first.is_some_and(|earliest| earliest < end && *start <= dates::day(&now));

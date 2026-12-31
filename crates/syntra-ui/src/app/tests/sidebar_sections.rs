@@ -1,8 +1,40 @@
 use super::*;
+
 use super::super::diff::Step;
 use sidebar::{Entry, Row, Section};
 use syntra_core::git::{DiffLine, DiffSnapshot, GitData, GitFile, GitQuery, GitStats};
 use syntra_core::session::PendingApproval;
+
+#[test]
+fn no_project_turns_right_to_down_and_reverses_without_jumping() {
+    let mut app = scene(1);
+    let id = app.current().unwrap();
+    app.chats.get_mut(&id).unwrap().meta.project = ProjectId(0);
+    app.projects.truncate(1);
+    app.settings.sidebar.unassigned_open = false;
+    app.sidebar_dirty = true;
+    app.motion = true;
+    app.settings.reduce_motion = false;
+    let mut cx = Window::default();
+    let mut gfx = Gfx::new(TestText, 1024);
+    let start = Instant::now();
+    let mut draw = |app: &mut App, ms| {
+        app.frame(&mut gfx, FrameInfo { now: start + Duration::from_millis(ms), ..info(1280., 800.) });
+        app.navigation.unassigned.as_ref().unwrap().value()
+    };
+    assert_eq!(draw(&mut app, 0), 0.);
+    app.run(Action::Unassigned, Rect::default(), &mut cx);
+    assert_eq!(draw(&mut app, 10), 0.);
+    let mid = draw(&mut app, 55);
+    assert!(mid > 0. && mid < 90.);
+    app.run(Action::Unassigned, Rect::default(), &mut cx);
+    assert_eq!(draw(&mut app, 55), mid);
+    assert!(draw(&mut app, 90) < mid);
+    assert_eq!(draw(&mut app, 210), 0.);
+    app.settings.reduce_motion = true;
+    app.run(Action::Unassigned, Rect::default(), &mut cx);
+    assert_eq!(draw(&mut app, 211), 90.);
+}
 
 fn focus(a: &mut App, cx: &mut Window, target: Action) {
     let node = a.surface.actions.iter().find(|(_, action, region)| action == &target && *region == Region::Sidebar).unwrap().0;

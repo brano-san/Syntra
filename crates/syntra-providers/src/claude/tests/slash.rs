@@ -134,3 +134,59 @@ fn remote_control_uses_sdk_frames_only_and_drops_private_urls() {
     let response = input(&mut a, json!({"type":"control_response","response":{"request_id":frame["request_id"],"subtype":"error","error":"private"}}));
     assert!(matches!(response.events[0].event, AgentEvent::CommandResult { request: 12, rows: None }));
 }
+
+#[test]
+fn autocompact_handles_units_and_rejects_malformed_or_below_minimum_values() {
+    for s in ["400000", "400k", "400K", "400", "0.4M", "0.400000m"] {
+        assert_eq!(AutoCompact::parse(s), Some(AutoCompact::Tokens(400000)));
+    }
+    assert_eq!(AutoCompact::parse("auto"), Some(AutoCompact::Auto));
+    assert_eq!(AutoCompact::parse("400.5k"), Some(AutoCompact::Tokens(400500)));
+    for s in ["", "0", "99", "99999", "-400000", "4e5", "+400k", "auto 400000", "4294967296", "200\n/exit", "400000M", "0.01M", "400k tokens"] {
+        assert_eq!(AutoCompact::parse(s), None, "{s}");
+        assert_eq!(claude_slash_invocation(&format!("/autocompact {s}")), None);
+    }
+}
+
+#[test]
+fn autocompact_requires_native_capabilities_and_reports_effective_window_and_threshold() {
+    let mut a = initialized();
+    catalogue(&mut a, json!(["__remote-workflow", "workflow-launch-exec", "color", "focus", "reload-plugins", "terminal-setup"]));
+    assert!(a.commands.is_empty());
+    let command = || slash("key", "/autocompact 400000");
+    rejected(&cmd(&mut a, command()), RejectReason::Unsupported);
+    catalogue(&mut a, json!([{"name":"autocompact","builtin":false}]));
+    rejected(&cmd(&mut a, command()), RejectReason::Unsupported);
+    catalogue(&mut a, json!([{"name":"autocompact","builtin":true,"hostLineRunsOwn":true}]));
+    let rev = a.slash_revision();
+    rejected(&cmd(&mut a, slash("bad", "/autocompact 99k")), RejectReason::Unsupported);
+    let send = cmd(&mut a, command());
+    assert_eq!(parsed(&send.lines[0])["message"]["content"], "/autocompact 400000");
+    let result = input(&mut a, json!({"type":"result","subtype":"success","num_turns":0,"local_command":true,"result":"Auto-compact window set to 400k tokens"}));
+    assert!(result.events.iter().any(|e| matches!(&e.event,AgentEvent::TextFinished{text,..} if text.contains("400k"))));
+    let mut out = Outbox::default();
+    assert!(a.refresh_context(SESSION, &mut out));
+    let out = reply(&mut a, &parsed(&out.lines[0])["request_id"], json!({"model":"opus","maxTokens":400000,"autoCompactThreshold":367000,"totalTokens":0}));
+    assert!(out.events.iter().any(|e| matches!(e.event, AgentEvent::AutoCompactWindow { window: 400000, threshold: Some(367000) })));
+    catalogue(&mut a, json!([]));
+    catalogue(&mut a, json!(["autocompact"]));
+    assert!(a.slash_revision() > rev);
+}
+
+#[test]
+fn autocompact_overrides_only_the_same_resumed_external_session() {
+    let mut s = spec();
+    s.settings.resume_window = Some(Arc::new(ResumeWindow { external: "same".into(), tokens: 400000 }));
+    let restored: ProviderSettings = serde_json::from_slice(&serde_json::to_vec(&s.settings).unwrap()).unwrap();
+    assert_eq!(restored, s.settings);
+    for open in [s.open.clone(), Open::Resume("other".into()), Open::Resume("same".into())] {
+        s.open = open.clone();
+        let launch = ClaudeAdapter::new(CONNECTION, SESSION, s.clone()).launch();
+        assert_eq!(launch.args.iter().any(|arg| arg == "--autocompact"), open == Open::Resume("same".into()));
+        if open == Open::Resume("same".into()) {
+            assert!(launch.args.windows(4).any(|args| args == ["--autocompact", "400000", "--resume", "same"]));
+        }
+    }
+    s.settings.resume_window = None;
+    assert!(!ClaudeAdapter::new(CONNECTION, SESSION, s).launch().args.iter().any(|arg| arg == "--autocompact"));
+}

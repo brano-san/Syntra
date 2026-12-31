@@ -57,6 +57,7 @@ fn show(alert: Alert, sink: Sink) -> windows::core::Result<ToastNotification> {
     let toast = prepare(&alert)?;
     let failed = sink.clone();
     toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
+        syntra_gfx::diagnostics::event("window.toast_click", 0);
         sink.activate(alert.destination);
         Ok(())
     }))?;
@@ -64,6 +65,7 @@ fn show(alert: Alert, sink: Sink) -> windows::core::Result<ToastNotification> {
         failed.access(Access::Unavailable);
         Ok(())
     }))?;
+    syntra_gfx::diagnostics::event("window.toast_dispatch", 0);
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(ID))?.Show(&toast)?;
     Ok(toast)
 }

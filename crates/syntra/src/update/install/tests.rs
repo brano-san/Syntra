@@ -103,8 +103,7 @@ fn detects_managed_and_competing_instances() {
     let f = Fixture::new();
     let first = f.open();
     let second = f.open();
-    assert_eq!(first.candidate(), Err(Failure::Busy));
-    assert_eq!(second.candidate(), Err(Failure::Busy));
+    assert_ne!(first.candidate().unwrap(), second.candidate().unwrap());
     drop(second);
     let path = staged(&first);
     let _concurrent = f.open();
@@ -274,13 +273,33 @@ fn replacement_process() {
         return;
     }
     let path = install.candidate().unwrap();
-    fs::copy(exe, &path).unwrap();
-    private(&path);
-    {
-        let mut output = File::options().append(true).open(&path).unwrap();
-        output.write_all(b"new").unwrap();
-    }
-    let hash = digest(&regular(&path).unwrap()).unwrap();
-    install.seal(&path, hash).unwrap();
+    let pipeline = path.with_extension("pipeline");
+    crate::runtime::tests::checkpoint_watcher(&pipeline, || {
+        fs::copy(exe, &path).unwrap();
+        private(&path);
+        {
+            let mut output = File::options().append(true).open(&path).unwrap();
+            output.write_all(b"new").unwrap();
+        }
+        let hash = digest(&regular(&path).unwrap()).unwrap();
+        install.seal(&path, hash).unwrap();
+    });
     install.0.as_ref().unwrap().install(&path, run_fixture).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn seal_does_not_need_a_second_write_lease_after_the_version_probe() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = Fixture::new();
+    let install = f.open();
+    let path = install.candidate().unwrap();
+    let mut output = File::create_new(&path).unwrap();
+    output.write_all(NEW).unwrap();
+    output.sync_all().unwrap();
+    drop(output);
+    let held = File::options().read(true).share_mode(1).open(&path).unwrap();
+    assert_eq!(File::options().write(true).open(&path).unwrap_err().raw_os_error(), Some(32));
+    assert_eq!(install.seal(&path, Sha256::digest(NEW).into()), Ok(()));
+    drop(held);
 }

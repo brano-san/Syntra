@@ -26,7 +26,7 @@ if ($Launch -and !('SyntraSetup.TestWindow' -as [type])) {
         IntPtr handle = FindWindow("Syntra-" + thread, null);
         uint pid;
         if (handle == IntPtr.Zero || GetWindowThreadProcessId(handle, out pid) != thread || pid != process) return false;
-        return !close || PostMessage(handle, 16, IntPtr.Zero, IntPtr.Zero);
+        return !close || PostMessage(handle, 22, new IntPtr(1), IntPtr.Zero);
     }
 "@
 }

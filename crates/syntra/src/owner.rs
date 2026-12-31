@@ -42,17 +42,19 @@ impl Owner {
             match received {
                 Ok(false) => continue,
                 Ok(true) => {
+                    syntra_gfx::diagnostics::event("window.ipc_received", 0);
                     activation.store(true, Ordering::Release);
                     waker.wake();
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
-                    activation.store(true, Ordering::Release);
+                    syntra_gfx::diagnostics::warn("owner_listener_failed");
                     waker.wake();
                     break;
                 }
             }
         })?);
+        syntra_gfx::diagnostics::event("window.owner_ready", std::process::id().into());
         Ok(())
     }
 

@@ -109,6 +109,11 @@ pub enum AgentEvent {
         accepted: ProviderSettings,
     },
     Context(ContextUsage),
+    AutoCompactWindow {
+        window: u64,
+        threshold: Option<u64>,
+    },
+    TerminalCommands(Vec<String>),
     ModelsListed {
         models: Vec<ModelInfo>,
     },

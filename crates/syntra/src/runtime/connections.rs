@@ -52,11 +52,16 @@ impl Process {
     pub(super) fn setup_status(&self) -> ProviderSetup {
         if self.signed_out {
             let command = match self.scope.provider {
-                ProviderKind::Acp(a) => return ProviderSetup::SignedOut { executable: self.executable.clone().unwrap_or_default(), command: a.login_command() },
-                ProviderKind::Claude => "claude auth login",
-                ProviderKind::Codex => "codex login",
+                ProviderKind::Acp(a) => a.login_command(),
+                ProviderKind::Claude => "claude auth login".into(),
+                ProviderKind::Codex => "codex login".into(),
             };
-            ProviderSetup::SignedOut { executable: self.executable.clone().unwrap_or_default(), command: command.into() }
+            let executable = self.executable.clone().unwrap_or_default();
+            let version = match &self.setup {
+                ProviderSetup::Ready { executable: source, version, .. } if source == &executable => version.clone(),
+                _ => None,
+            };
+            ProviderSetup::SignedOut { executable, command, version }
         } else if self.probe_until.is_some() || !self.initialized {
             ProviderSetup::Checking
         } else {
@@ -287,6 +292,10 @@ impl Engine {
             if let Some(id) = session {
                 self.reject_with(id, None, RejectReason::Busy, maintenance_message());
             }
+            return;
+        }
+        if let Some(id) = session.filter(|_| self.signing_in(&scope)) {
+            self.reject_with(id, None, RejectReason::Busy, authentication::LOGIN_PENDING);
             return;
         }
         if !self.settings.accepts_login(&scope) {
@@ -668,6 +677,9 @@ impl Engine {
     }
 
     pub(super) fn host_event(&mut self, event: HostEvent) {
+        if !self.auth.is_empty() && self.authentication_event(&event) {
+            return;
+        }
         if !self.sides.is_empty() && self.side_event(&event) {
             return;
         }

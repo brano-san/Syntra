@@ -315,6 +315,7 @@ fn shell_file_drop_reports_all_phases() -> Result<()> {
         let _apartment = Apartment;
         let hwnd = CreateWindowExW(Default::default(), windows::core::w!("STATIC"), None, WS_CHILD, 0, 0, 100, 100, Some(HWND_MESSAGE), None, None, None)?;
         let shared = Rc::new(Shared {
+            hide_requested: Cell::default(),
             start_maximized: Cell::default(),
             jobs: jobs::Jobs::new()?,
             preferences: Cell::default(),

@@ -24,6 +24,49 @@ pub fn facts() -> TargetFacts {
     TargetFacts { os: env::consts::OS.into(), registration: None, distro, user, uid, home, helper_version: env!("CARGO_PKG_VERSION").into() }
 }
 
+pub(crate) fn prepare_profile(launch: &Launch) -> Result<(), HostError> {
+    let Program::Named(name) = &launch.program else { return Ok(()) };
+    let variable = match name.as_str() {
+        "codex" => "CODEX_HOME",
+        "claude" => "CLAUDE_CONFIG_DIR",
+        _ => return Ok(()),
+    };
+    let Some((_, Some(folder))) = launch.env.iter().rev().find(|(k, _)| k == variable) else { return Ok(()) };
+    let home = PathBuf::from(facts().home);
+    let root = home.join(".syntra/profiles");
+    let Some(id) = Path::new(folder).file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix(name)).and_then(|s| s.strip_prefix('-')) else { return Ok(()) };
+    if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) || Path::new(folder).parent() != Some(root.as_path()) {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    #[cfg(windows)]
+    builder.recursive(false);
+    for path in [home.join(".syntra"), root, PathBuf::from(folder)] {
+        if let Err(error) = builder.create(&path) {
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error.into());
+            }
+        }
+        let info = path.symlink_metadata()?;
+        #[cfg(windows)]
+        let link = {
+            use std::os::windows::fs::MetadataExt;
+            info.file_attributes() & 0x400 != 0
+        };
+        #[cfg(unix)]
+        let link = info.is_symlink();
+        if link || !info.is_dir() {
+            return Err(HostError::new(HostErrorKind::PermissionDenied, "profile directory unavailable"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare(launch: &mut Launch) -> Result<String, HostError> {
     let cwd = std::path::absolute(&launch.cwd)?;
     if !cwd.is_dir() {

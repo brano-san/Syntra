@@ -1,5 +1,7 @@
 use syntra_core::{failure::FailureKind, phrase};
 
+pub(crate) mod warnings;
+
 const AUTH: &str = phrase!("The provider rejected your credentials. Sign in again.", "Провайдер отклонил данные входа. Войдите заново.");
 const ACCESS: &str = phrase!("Access denied. Check the permissions for this account.", "Доступ запрещён. Проверьте права этой учётной записи.");
 const TIMEOUT: &str = phrase!("The provider did not respond in time. Check your connection and retry.", "Провайдер не ответил вовремя. Проверьте соединение и повторите попытку.");
@@ -67,5 +69,5 @@ pub(crate) fn exit(name: &str, code: Option<i32>, cause: Option<&str>) -> String
 }
 
 pub(crate) fn recovered() -> syntra_core::event::AgentEvent {
-    syntra_core::event::AgentEvent::Notice { severity: syntra_core::event::Severity::Recovered, text: phrase!("Connection restored", "Соединение восстановлено").into(), detail: None }
+    syntra_core::event::AgentEvent::Notice { severity: syntra_core::event::Severity::Recovered, text: phrase!("The provider is responding again", "Провайдер снова отвечает").into(), detail: None }
 }

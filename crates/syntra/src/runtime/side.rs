@@ -130,6 +130,7 @@ impl Engine {
             || s.connection() != Some(parent)
             || s.state.status().link != Link::Ready
             || p.signed_out
+            || self.signing_in(&p.scope)
             || p.scope != s.scope()
             || self.quota.profile(&p.scope) != profile
             || self.quota.entry(&p.scope).is_some_and(|entry| entry.availability == QuotaAvailability::SignedOut)

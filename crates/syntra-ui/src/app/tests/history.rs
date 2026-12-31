@@ -338,7 +338,7 @@ fn comparison_rejects_late_reports_and_hides_text_when_the_account_changes() {
     assert!(!body.contains(['\u{1e}', '\u{1f}']));
     a.event(Event::Text("Не в черновик".into()), &mut cx);
     let account = (a.chats[&id].meta.provider, a.chats[&id].meta.root.target.clone(), None);
-    let setup = a.setup.insert(account.clone(), ProviderSetup::SignedOut { executable: "mock".into(), command: "login".into() });
+    let setup = a.setup.insert(account.clone(), ProviderSetup::SignedOut { version: None, executable: "mock".into(), command: "login".into() });
     frame(&mut a, 380.);
     assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains("Перед сверкой войдите")));
     assert!(!a.surface.tree.nodes.iter().any(|n| n.name.contains("Отдельный результат")));
@@ -654,4 +654,41 @@ fn import_sorts_by_last_activity_and_filters_by_display_date() {
     app.event(Event::Text("03.01.2026".into()), &mut cx);
     frame(&mut app, 1200.);
     assert_eq!(top(&app), "activity-0");
+}
+
+#[test]
+fn import_disambiguates_identical_titles_and_tracks_wsl_and_local_sources() {
+    for (provider, target, count, unreadable) in [(ProviderKind::Claude, Target::Local, 99, 2), (ProviderKind::Codex, Target::wsl("guid", "Ubuntu", "dev"), 3, 1)] {
+        let mut a = scene(0);
+        a.open_import(None);
+        a.choose_import(Pick::Source(target.clone()));
+        a.choose_import(Pick::Provider(provider));
+        let request = a.take_effects().iter().rev().find_map(|e| if let Effect::BrowseImport { request, .. } = e { Some(*request) } else { None }).unwrap();
+        let mut listing = import_listing_rows(&vec!["/work"; count]);
+        listing.unreadable = unreadable;
+        for row in &mut listing.rows {
+            let item = Arc::make_mut(row);
+            item.file.target = target.clone();
+            item.title = "Two conversations".into();
+            item.provider = provider;
+        }
+        a.import_listing(request, listing);
+        frame(&mut a, 1280.);
+        let has = |a: &App, s: &str| a.surface.tree.nodes.iter().any(|n| n.name.contains(s));
+        assert!(has(&a, &format!("{count} of {count} conversations")));
+        assert!(has(&a, "key-0 · work") && has(&a, "key-1 · work"));
+        assert!(!has(&a, "Clear selection"));
+        assert_eq!(has(&a, "Next page"), count > 20);
+        for pick in [Pick::Details, Pick::Page(1)] {
+            a.choose_import(pick);
+            frame(&mut a, 1280.);
+            for (i, action) in a.importing.order.iter().enumerate() {
+                assert!(!a.importing.order[..i].contains(action), "{action:?}");
+            }
+        }
+        a.choose_import(Pick::Page(0));
+        a.choose_import(Pick::Select(1));
+        frame(&mut a, 1280.);
+        assert!(has(&a, "Clear selection"));
+    }
 }

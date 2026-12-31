@@ -47,6 +47,7 @@ enum Key {
     TurnUsage(u64),
     Utility(u64),
     Maintenance(u64),
+    Authentication(ConnectionId),
     Fonts(u64),
     FileSuggestions(u64),
     Find(SessionId),
@@ -165,7 +166,7 @@ pub(super) struct Pool {
 
 impl Pool {
     pub(super) fn blocks_restart(&self) -> bool {
-        self.pending.values().any(|(key, _, _)| matches!(key, Key::Capture(_) | Key::Import(..) | Key::Export(_) | Key::Edit(..) | Key::Utility(_) | Key::Maintenance(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other(_)))
+        self.pending.values().any(|(key, _, _)| matches!(key, Key::Capture(_) | Key::Import(..) | Key::Export(_) | Key::Edit(..) | Key::Utility(_) | Key::Maintenance(_) | Key::Authentication(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other(_)))
             || !self.deferred.is_empty()
     }
 
@@ -200,6 +201,24 @@ impl Pool {
             })?;
         }
         Ok(Self { sender: tx, maintenance: HashMap::new(), utilities: HashMap::new(), git: git::Monitor::default(), jobs, captures, capture_keys: HashMap::new(), image_requests: VecDeque::new(), results, deferred: VecDeque::new(), pending: HashMap::new(), next: 0 })
+    }
+
+    pub(super) fn cancel_login(&self, connection: ConnectionId) {
+        self.cancel(Key::Authentication(connection));
+    }
+
+    pub(super) fn login_worker(&mut self, connection: ConnectionId, work: impl FnOnce(&Cancellation) -> Result<()> + Send + 'static) -> Result<()> {
+        self.next += 1;
+        let id = self.next;
+        let sender = self.sender.clone();
+        let cancel = Cancellation::default();
+        let guard = cancel.clone();
+        thread::Builder::new().name("provider-login".into()).spawn(move || {
+            let result = work(&guard).map(|_| Output::default());
+            let _ = sender.send(Completed { id, result });
+        })?;
+        self.pending.insert(id, (Key::Authentication(connection), cancel, 0));
+        Ok(())
     }
 
     fn cancel(&self, key: Key) {
@@ -670,6 +689,10 @@ impl Engine {
             return;
         }
         let Some((key, cancel, _)) = self.pool.pending.remove(&job.id) else { return };
+        if let Key::Authentication(connection) = key {
+            self.auth_worker_finished(connection, job.result.is_ok() && cancel.check().is_ok());
+            return;
+        }
         self.pool.utilities.remove(&job.id);
         if let Some((scope, install)) = self.pool.maintenance.remove(&job.id) {
             self.finish_maintenance(key, scope, install, job.result);

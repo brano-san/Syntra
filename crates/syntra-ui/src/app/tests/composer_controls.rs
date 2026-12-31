@@ -389,7 +389,7 @@ fn workers_keep_results_separate_and_hide_unsupported_stops() {
     }
     c.status.ready.as_mut().unwrap().capabilities.stop_worker = false;
     let closed = a.workers(id, None);
-    assert_eq!(closed.iter().filter(|row| matches!(row.action, Action::Open(Panel::Workers(_, Some(_))))).count(), 2);
+    assert_eq!(closed.iter().filter(|row| matches!(row.action, Action::WorkerControl(workers::Op::Fold { active: false, .. }))).count(), 2);
     assert!(closed.iter().all(|row| !matches!(row.action, Action::StopGroup(..) | Action::Open(Panel::Confirm(..)))));
     let agents = a.workers(id, Some(WorkerKind::Agent));
     assert!(agents.iter().any(|row| row.name == "builder" && row.detail.contains("Failed test")));
@@ -757,8 +757,8 @@ fn wrapped_and_scrolled_cyrillic_paste_keeps_symmetric_insets() {
             frame(&mut a, width);
             let area = button(&a, &Action::Field(Field::Composer(id)));
             let view = a.chats[&id].editor.viewport;
-            assert_eq!(view.x - area.x, 14.);
-            assert_eq!(area.right() - view.right(), 14.);
+            assert_eq!(view.x - area.x, 12.);
+            assert_eq!(area.right() - view.right(), 12.);
             assert!(view.bottom() <= button(&a, &Action::Attach(id)).y);
             assert!(a.chats[&id].editor.can_scroll(72.) || a.chats[&id].editor.can_scroll(-72.));
         }

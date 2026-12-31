@@ -76,8 +76,33 @@ impl PartialEq for DetachedHistory {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthMethod {
+    Browser,
+    Device,
+    Terminal,
+    Agent(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthResult {
+    Recheck,
+    Cancelled,
+    Offline,
+    Denied,
+    Expired,
+    Unsupported,
+    BrowserFailed,
+    TimedOut,
+    Busy,
+    Changed,
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    Authenticate { request: u64, scope: syntra_core::quota::QuotaScope, method: AuthMethod, executable: String },
+    CancelAuthentication { request: u64 },
     PrepareChat { session: SessionId, workspace: WorkspaceId },
     Statistics { request: u64, query: Box<syntra_core::statistics::Query>, task: syntra_core::statistics::Task },
     ExportChat { request: u64, chat: ExportChat, path: PathBuf },
@@ -225,6 +250,10 @@ pub enum MaintenanceFailure {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    Authentication { request: u64, result: AuthResult },
+    AccountRequired { scope: syntra_core::quota::QuotaScope, required: bool },
+    CodexDeprecation { scope: syntra_core::quota::QuotaScope, summary: String, detail: Option<String> },
+    AuthMethods { scope: syntra_core::quota::QuotaScope, executable: String, methods: Vec<(String, String)> },
     Inventory { request: u64, inventory: syntra_core::maintenance::Inventory },
     Installing { request: u64, event: syntra_core::maintenance::InstallProgress },
     ChatRoot { session: SessionId, workspace: WorkspaceId, root: Option<TargetPath> },

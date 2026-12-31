@@ -57,6 +57,7 @@ pub struct Shared {
     overflow: Cell<bool>,
     pub(crate) minimum: (f32, f32),
     pub(crate) start_maximized: Cell<bool>,
+    pub(crate) hide_requested: Cell<bool>,
     surrogate: Cell<Option<u16>>,
     caption_press: Cell<Option<HitArea>>,
     double_press: Cell<Option<(u32, f32, f32)>>,
@@ -280,10 +281,12 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
             s.settings();
         }
         tray::MESSAGE if matches!(lp.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU) => {
-            s.send(Event::Visible(true));
+            syntra_gfx::diagnostics::event("window.tray_open", hwnd.0 as u64);
+            s.send(Event::TrayOpen);
             return LRESULT(0);
         }
         WM_CLOSE => {
+            syntra_gfx::diagnostics::event("window.close_intent", hwnd.0 as u64);
             s.send(Event::CloseRequested);
             return LRESULT(0);
         }
@@ -467,6 +470,7 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
                 queue: RefCell::default(),
                 overflow: Cell::new(false),
                 minimum: (options.min_width, options.min_height),
+                hide_requested: Cell::default(),
                 start_maximized: Cell::new(p.is_some_and(|p| p.maximized)),
             }),
         };
@@ -701,7 +705,9 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             if !shown && options.visible {
                 syntra_gfx::diagnostics::event("window.presented", hwnd.0 as u64);
                 shown = true;
-                let _ = ShowWindow(hwnd, if state.start_maximized.get() { SW_MAXIMIZE } else { SW_SHOW });
+                if !state.hide_requested.get() {
+                    let _ = ShowWindow(hwnd, if state.start_maximized.get() { SW_MAXIMIZE } else { SW_SHOW });
+                }
                 syntra_gfx::diagnostics::event(if IsWindowVisible(hwnd).as_bool() { "window.visible" } else { "window.hidden" }, hwnd.0 as u64);
             }
             continue;

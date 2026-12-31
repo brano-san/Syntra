@@ -93,6 +93,7 @@ impl Engine {
         let id = sub.session;
         let blocked = match self.sessions.get(&id) {
             None => Some(routing::MISSING_SESSION),
+            Some(s) if self.signing_in(&s.scope()) => Some(authentication::LOGIN_PENDING),
             Some(s) if !self.settings.enabled(s.meta.provider) => Some(routing::DISABLED),
             Some(s) if s.meta.settings.awaiting_catalog || sub.settings.awaiting_catalog => Some(routing::CATALOG),
             Some(s) if s.meta.archived => Some(ARCHIVED),
@@ -178,6 +179,7 @@ impl Engine {
         let d = &item.draft;
         let error = match self.sessions.get(&id) {
             None => Some(routing::MISSING_SESSION),
+            Some(s) if self.signing_in(&s.scope()) => Some(authentication::LOGIN_PENDING),
             Some(s) if !self.settings.enabled(s.meta.provider) => Some(routing::DISABLED),
             Some(s) if s.meta.settings.awaiting_catalog => Some(routing::CATALOG),
             Some(s) if s.failed => Some(routing::SAVE_FAILED),
@@ -366,6 +368,7 @@ impl Engine {
             QueueAction::Continue => {
                 let blocked = match self.sessions.get(&id) {
                     None => Some(routing::MISSING_SESSION),
+                    Some(s) if self.signing_in(&s.scope()) => Some(authentication::LOGIN_PENDING),
                     Some(_) if index != 0 || !matches!(q.gate, Gate::Paused(_)) => Some(phrase!("Only the first message in a paused queue can resume sending.", "Продолжить отправку можно только с первого сообщения приостановленной очереди.")),
                     Some(s) if s.failed => Some(routing::SAVE_FAILED),
                     Some(s) if s.meta.archived => Some(ARCHIVED),
@@ -596,7 +599,7 @@ impl Engine {
             self.pause_queue(id, QueuePause::Archive);
             return;
         }
-        if !self.settings.enabled(s.meta.provider) {
+        if !self.settings.enabled(s.meta.provider) || self.auth.values().any(|a| a.scope == s.scope()) {
             self.pause_queue(id, QueuePause::Settings);
             return;
         }

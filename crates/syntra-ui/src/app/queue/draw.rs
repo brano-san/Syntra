@@ -326,6 +326,7 @@ fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data:
 }
 
 pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Chat, ctx: Context<'_>, r: Rect) -> f32 {
+    let r = claude_panel::draw(ui, surface, c, ctx.focus, ctx.ime, r);
     let (p, k, l) = (ui.palette, ui.scale, Lang(ui.russian));
     let id = c.meta.id;
     let q = &mut c.outbox;

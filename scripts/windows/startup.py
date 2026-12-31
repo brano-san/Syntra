@@ -125,7 +125,7 @@ def launch(desktop, name, exe, env, icons=False):
     finally:
         try:
             if kernel.WaitForSingleObject(proc.handle, 0) == 258:
-                if not hwnd or not user.PostMessageW(hwnd, 0x0010, 0, 0) or kernel.WaitForSingleObject(proc.handle, 8000):
+                if not hwnd or not user.PostMessageW(hwnd, 0x0016, 1, 0) or kernel.WaitForSingleObject(proc.handle, 8000):
                     checked(kernel.TerminateProcess(proc.handle, 1))
                     kernel.WaitForSingleObject(proc.handle, 8000)
                     raise RuntimeError(f"Could not close the test window for PID {proc.pid}")

@@ -711,3 +711,59 @@ fn no_acp_agent_treats_a_live_message_as_another_prompt() {
         assert!(out.events.iter().any(|e| matches!(&e.event, AgentEvent::CommandRejected { reason: RejectReason::Unsupported, .. })));
     }
 }
+
+#[test]
+fn advertised_authentication_uses_only_agent_methods_and_probes_status_before_session() {
+    for &agent in AcpAgent::ALL {
+        let mut a = AcpAdapter::probe(agent, LINK, SID, spec());
+        let mut start = Outbox::default();
+        a.started(0, &mut start);
+        let out = result(&mut a, json!({"protocolVersion":1,"agentCapabilities":{"auth":{"status":{}}},"authMethods":[{"id":"interactive","name":"Login"},{"id":"terminal","name":"Shell","type":"terminal"},{"id":"link","name":"https://example.invalid/"}]}));
+        assert_eq!(wire(&out)["method"], "auth/status");
+        assert_eq!(out.auth_methods.unwrap(), [("interactive".to_string(), "Login".to_string())]);
+        let out = result(&mut a, json!({"state":"unauthenticated"}));
+        assert!(out.lines.is_empty());
+        assert!(matches!(out.account.as_slice(), [AgentEvent::Disconnected { reason: DisconnectReason::SignedOut, .. }]));
+        let mut local = AcpAdapter::probe(agent, LINK, SID, spec());
+        initialize(&mut local, json!({"auth":{"status":{}}}));
+        let out = result(&mut local, json!({"state":"not_required"}));
+        assert_eq!(out.account_required, Some(false));
+        assert_eq!(wire(&out)["method"], "session/new");
+    }
+}
+
+#[test]
+fn session_notices_advertise_support_and_survive_open_only_for_the_selected_session() {
+    let mut a = AcpAdapter::new(AcpAgent::OpenCode, LINK, SID, spec());
+    let mut start = Outbox::default();
+    a.started(0, &mut start);
+    assert!(wire(&start)["params"]["clientCapabilities"]["session"]["notices"].is_object());
+    result(&mut a, json!({"protocolVersion":1,"agentCapabilities":{}}));
+    let n = json!({"sessionUpdate":"notice","severity":"warning","title":"Some instructions were skipped.","description":"Review the instruction size limit. File: /fixture/rules"});
+    assert!(update(&mut a, n.clone()).events.is_empty());
+    frame(&mut a, json!({"method":"session/update","params":{"sessionId":"foreign","update":{"sessionUpdate":"notice","severity":"warning","title":"Do not show this."}}}));
+    let o = result(&mut a, json!({"sessionId":"chat"}));
+    assert!(matches!(&o.events.last().unwrap().event,AgentEvent::Notice{severity:Severity::Warning,text,detail:Some(d)} if text.contains("OpenCode") && text.contains("instructions") && d.contains("limit")));
+    assert!(!format!("{o:?}").contains("Do not show") && !format!("{o:?}").contains("fixture"));
+    assert!(update(&mut a, n).events.is_empty());
+    assert!(a.turn.is_none());
+}
+
+#[test]
+fn each_acp_agent_can_explain_warnings_and_refusals_without_exposing_inputs() {
+    for &agent in AcpAgent::ALL {
+        let (mut a, _) = ready(agent, config("ollama/qwen:14b"));
+        let sent = command(&mut a, send(Some("ollama/qwen:14b")));
+        a.written(sent.lines[0].message.as_ref().unwrap(), &mut Outbox::default());
+        let n = json!({"sessionUpdate":"notice","severity":"warning","title":"The context window is nearly full.","description":"Authorization: Bearer synthetic-value"});
+        let o = update(&mut a, n.clone());
+        assert!(o.events.iter().any(|e| matches!(&e.event,AgentEvent::Notice{severity:Severity::Warning,text,..} if text.contains(agent.label()) && text.contains("почти заполнено"))));
+        assert!(!format!("{o:?}").contains("synthetic-value"));
+        assert!(update(&mut a, n).events.is_empty());
+        let mut v = permission(json!(19));
+        v["params"]["options"] = json!([]);
+        let o = frame(&mut a, v);
+        assert!(o.events.iter().any(|e| matches!(&e.event,AgentEvent::Notice{severity:Severity::Warning,text,..} if text.contains(agent.label()) && text.contains("разовым отказом"))));
+        assert_eq!(wire(&o)["result"]["outcome"]["outcome"], "cancelled");
+    }
+}

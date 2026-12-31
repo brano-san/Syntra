@@ -214,6 +214,7 @@ impl Settings {
 
     fn initial_settings(&self, provider: ProviderKind, profile: ProviderDefaults, models: &[ModelInfo]) -> ProviderSettings {
         let mut settings = ProviderSettings {
+            resume_window: None,
             awaiting_catalog: !matches!(profile.model, DefaultModel::Provider),
             model: match profile.model {
                 DefaultModel::Id(id) => Some(id),

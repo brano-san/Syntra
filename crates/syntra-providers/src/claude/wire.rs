@@ -1,4 +1,5 @@
 use super::*;
+use crate::diagnostic::warnings;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -46,6 +47,7 @@ pub(super) struct Frame<'a> {
     mode: Option<&'a str>,
     compact_metadata: Value,
     slash_commands: Value,
+    terminal_slash_commands: Value,
     commands: Value,
     usage: Value,
     model_usage_since_last_result: Value,
@@ -58,6 +60,13 @@ pub(super) struct Frame<'a> {
     result_index: Option<u64>,
     origin: Value,
     api_error_status: Option<u16>,
+    error_status: Option<u16>,
+    retry_delay_ms: Option<u64>,
+    error_category: Value,
+    level: Value,
+    tag: Value,
+    content: Value,
+    prevent_continuation: Value,
     attempt: Option<u64>,
     error: Value,
 }
@@ -295,7 +304,10 @@ impl ClaudeAdapter {
             return;
         }
         let scope = self.workers.scope(self.connection, f.parent_tool_use_id, f.agent_id);
-        if scope == Scope::Foreground && matches!((f.kind, f.subtype), ("stream_event" | "assistant" | "result", _) | ("system", "api_retry")) && f.session_id.is_some_and(|id| !id.is_empty() && id != self.external.as_str()) {
+        if scope == Scope::Foreground
+            && matches!((f.kind, f.subtype), ("stream_event" | "assistant" | "result", _) | ("system", "api_retry" | "informational" | "warning" | "plugin_install") | ("warning", _))
+            && f.session_id.is_some_and(|id| !id.is_empty() && id != self.external.as_str())
+        {
             return;
         }
         if scope == Scope::Foreground && self.awaiting_input() && matches!(f.kind, "assistant" | "stream_event") {
@@ -324,6 +336,26 @@ impl ClaudeAdapter {
                 self.streams.entry(scope.clone()).or_default().model = Some(id.to_owned());
                 self.emit(out, AgentEvent::EffectiveModel(id.to_owned()));
             }
+        }
+        let blocked = f.prevent_continuation == true;
+        let settings = f.tag == "settings_not_in_effect";
+        let plugin = f.kind == "system" && f.subtype == "plugin_install" && f.status == "failed";
+        if plugin || f.kind == "warning" || f.kind == "system" && (f.subtype == "warning" || f.subtype == "informational" && (f.level == "warning" || blocked)) {
+            let raw = f.content.as_str().or(f.message.as_str()).or(f.error.as_str()).or(f.summary.as_deref()).unwrap_or_default();
+            let text = if blocked {
+                Some(phrase!("The request was blocked. Review the hook or policy before trying again.", "Запрос остановлен. Перед повтором проверьте блокирующий хук или правило."))
+            } else if settings {
+                Some(phrase!("Some settings were skipped. Check the syntax and permissions of settings.json.", "Не удалось применить часть настроек. Проверьте синтаксис и права доступа к settings.json."))
+            } else if plugin {
+                Some(phrase!("Plugin installation failed. Check the plugin source and connection.", "Не удалось установить плагин. Проверьте источник плагина и подключение."))
+            } else {
+                None
+            };
+            let event = warnings::notice("Claude Code", text, raw, None, self.secret_sent);
+            if !self.streams.entry(scope.clone()).or_default().warnings.repeated(&event) {
+                out.emit(self.session, scope, event);
+            }
+            return;
         }
         match f.kind {
             "control_response" => self.response(&f.response, out),
@@ -354,7 +386,9 @@ impl ClaudeAdapter {
                         }
                         if let Some(stream) = self.streams.get_mut(&scope).filter(|s| s.turn.is_some() && !s.retrying) {
                             stream.retrying = true;
-                            out.emit(self.session, scope, AgentEvent::Notice { severity: Severity::Warning, text: phrase!("Claude Code is retrying the request.", "Claude Code повторяет запрос.").into(), detail: None });
+                            let reason = if self.secret_sent { None } else { f.error_category.as_str().or(f.error["message"].as_str()).or(f.error.as_str()) };
+                            let retry = warnings::retry("Claude Code", f.error_status.or(f.api_error_status).map(u64::from), reason, f.attempt, f.retry_delay_ms);
+                            out.emit(self.session, scope, retry);
                         }
                     }
                 }
@@ -387,6 +421,10 @@ impl ClaudeAdapter {
                     }
                     if scope == Scope::Foreground && !f.slash_commands.is_null() {
                         self.commands(&f.slash_commands, out);
+                    }
+                    if scope == Scope::Foreground && f.terminal_slash_commands.is_array() {
+                        let names = items(&f.terminal_slash_commands).iter().filter_map(Value::as_str).filter(|s| valid_claude_name(s)).take(256).map(String::from).collect();
+                        self.emit(out, AgentEvent::TerminalCommands(names));
                     }
                 }
                 "task_started" | "task_updated" | "task_progress" | "task_notification" | "background_tasks_changed" => self.task(now, f.subtype, &f, out),
@@ -531,6 +569,7 @@ impl ClaudeAdapter {
                 out.emit(self.session, scope.clone(), AgentEvent::TextClosed { key: block.key.clone() })
             }
         }
+        stream.warnings.clear();
         stream.retrying = false;
         stream.assistant_error = None;
         stream.exhausted = false;

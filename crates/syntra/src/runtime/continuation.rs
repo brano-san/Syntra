@@ -327,6 +327,7 @@ impl Engine {
             || !self.settings.enabled(w.scope.provider)
             || !self.settings.accepts_login(&w.scope)
             || self.settings.hidden_logins.contains(&w.scope)
+            || self.signing_in(&w.scope)
             || self.updating(w.scope.provider, &w.scope.target)
             || self.closing.is_some()
             || self.storage.clearing(id)
@@ -373,6 +374,7 @@ impl Engine {
             && self.settings.enabled(w.scope.provider)
             && self.settings.accepts_login(&w.scope)
             && !self.settings.hidden_logins.contains(&w.scope)
+            && !self.signing_in(&w.scope)
             && !self.updating(w.scope.provider, &w.scope.target)
             && s.connection() == Some(conn)
             && status.link == Link::Ready

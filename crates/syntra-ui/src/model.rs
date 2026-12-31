@@ -29,7 +29,7 @@ pub enum ProviderSetup {
     Unknown,
     Checking,
     Ready { executable: String, version: Option<String>, models: Vec<ModelInfo>, capabilities: Capabilities },
-    SignedOut { executable: String, command: String },
+    SignedOut { executable: String, command: String, version: Option<String> },
     Missing { searched: String },
     Desktop { reason: String },
     Incompatible { reason: String },

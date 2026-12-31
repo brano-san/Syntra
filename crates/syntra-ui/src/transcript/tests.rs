@@ -907,7 +907,7 @@ fn options_wrap_preserve_order_and_decisions_reopen() {
     t.frame();
     let actions = t.view.interact.hits.iter().filter_map(|h| if let Action::Reply(_, _, i) = h.action { Some((i, h.rect)) } else { None }).collect::<Vec<_>>();
     assert_eq!(actions.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2, 3]);
-    assert!(actions[0].1.w < 150. && actions[0].1.y == actions[1].1.y && actions[2].1.y > actions[0].1.y);
+    assert!(actions.windows(2).all(|pair| pair[0].1.w == pair[1].1.w && pair[0].1.bottom() < pair[1].1.y));
     assert!(t.contains("Allow rule"));
     assert!(!t.contains("Allow rule git --version"));
     let review = t.action(|a| matches!(a, Action::Reply(.., 2)));
@@ -924,6 +924,23 @@ fn options_wrap_preserve_order_and_decisions_reopen() {
     t.frame();
     assert!(t.contains("/work/syntra"));
     assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(..))));
+}
+
+#[test]
+fn codex_warning_details_are_copied_only_when_visible() {
+    let mut t = Test::new(vec![block(0, Body::Notice { severity: Severity::Warning, text: "Review settings".into(), detail: Some("Additional information".into()) })]);
+    t.view.set_provider(ProviderKind::Codex);
+    t.frame();
+    for open in [false, true, false] {
+        assert_eq!(t.contains("Additional information"), open);
+        t.event(key(Key::Char('A')));
+        let copied = t.event(key(Key::Char('C'))).clipboard.unwrap();
+        assert!(copied.contains("Review settings"));
+        assert_eq!(copied.contains("Additional information"), open);
+        let id = t.action(|a| matches!(a, Action::Expand(_)));
+        t.event(Event::A11yInvoke(id));
+        t.frame();
+    }
 }
 
 #[test]
@@ -952,7 +969,7 @@ fn keyboard_focus_only_and_question_choice_includes_description() {
     t.event(Event::Text("Italian".into()));
     t.frame();
     let buttons = t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::Reply(..))).collect::<Vec<_>>();
-    assert_eq!(buttons[0].rect.y, buttons[1].rect.y);
+    assert!(buttons[0].rect.bottom() < buttons[1].rect.y);
     t.event(press(Key::Enter));
     let Effect::Agent(cmd) = &t.out[0] else { panic!() };
     let syntra_core::command::AgentCommand::ResolveApproval { answers, .. } = &cmd.command else { panic!() };
@@ -1306,7 +1323,7 @@ fn approval_scrollbar_aligns_with_inset_and_accounts_for_tabs() {
     t.area.w = 440.;
     t.frame();
     let area = t.area;
-    let inset = t.ui().reading_column(area).x + 10.;
+    let inset = t.ui().reading_column(area).x + 12.;
     let bar = t.view.interact.bars.iter().find(|b| b.horizontal).unwrap();
     assert_eq!(bar.area.x, inset);
     assert_eq!(bar.thumb.x, inset);
@@ -2213,4 +2230,34 @@ fn answered_question_preserves_context_selection_and_unrelated_legacy_bubbles() 
     copy.clear();
     copy::copy_text(&[regular], copy::first(BlockId(2)), copy::last(BlockId(2)), &mut copy, true, "", None);
     assert_eq!(copy, text.as_ref());
+}
+
+#[test]
+fn six_permission_rows_scroll_into_view_without_activating_grants() {
+    let mut request = pending();
+    request.options.extend([
+        ApprovalOption { id: "reject-stop".into(), kind: ApprovalChoice::DenyAndStop, detail: None },
+        ApprovalOption { id: "session".into(), kind: ApprovalChoice::AllowSession, detail: None },
+        ApprovalOption { id: "rule".into(), kind: ApprovalChoice::AllowRule { rule: "git status".into() }, detail: None },
+        ApprovalOption { id: "mode".into(), kind: ApprovalChoice::AllowMode { mode: "acceptEdits".into(), destination: "session".into() }, detail: None },
+    ]);
+    let mut t = interactive(request);
+    t.ru = true;
+    t.area = Rect::new(0., 0., 300., 310.);
+    t.frame();
+    let mut reached = Vec::new();
+    for _ in 0..10 {
+        t.event(press(Key::Tab));
+        t.frame();
+        if let Some(Action::Reply(_, _, choice)) = t.view.interact.keyboard {
+            let hit = t.view.interact.hits.iter().find(|h| Some(&h.action) == t.view.interact.keyboard.as_ref()).unwrap();
+            assert!(hit.rect.h >= 33.9, "{:?}", hit.rect);
+            reached.push(choice);
+            if reached.len() == 6 {
+                break;
+            }
+        }
+    }
+    assert_eq!(reached, [0, 3, 4, 5, 1, 2]);
+    assert!(t.out.is_empty());
 }

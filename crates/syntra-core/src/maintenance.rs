@@ -48,6 +48,10 @@ impl Report {
     }
 }
 
+pub fn codex_supports_177(version: &str) -> bool {
+    version.strip_prefix("0.177.").and_then(|patch| patch.parse::<u32>().ok()).is_some_and(|patch| patch >= 4)
+}
+
 pub fn version(text: &str) -> Option<[u32; 3]> {
     let mut fields = text.split('.');
     let mut numbers = [0; 3];
