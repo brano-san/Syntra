@@ -52,7 +52,7 @@ fn progress_and_dates_render_in_both_languages_and_at_multiple_scales() {
         let mut a = App::new(ru);
         a.settings.language = Language::System;
         about(&mut a, Phase::Downloading { received: 3_000_000, total: 8_000_000 });
-        a.set_utc_offset(Duration::from_secs(3 * 60 * 60), false);
+        a.set_zone(crate::zone::Zone::fixed(3 * 60 * 60 * 1000));
         let mut gfx = Gfx::new(TestText, 1024);
         a.frame(&mut gfx, FrameInfo { scale: k, ..info(w * k, 850. * k) });
         let progress = a.surface.tree.nodes.iter().find(|n| n.role == Role::ProgressBar).unwrap();

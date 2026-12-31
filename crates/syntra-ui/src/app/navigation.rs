@@ -10,13 +10,14 @@ pub(super) enum WorkGroup {
     Permission,
     Answer,
     Limit,
+    Interrupted,
     Failed,
     Running,
     Finished,
 }
 
 impl WorkGroup {
-    const ALL: [Self; 6] = [Self::Permission, Self::Answer, Self::Limit, Self::Failed, Self::Running, Self::Finished];
+    const ALL: [Self; 7] = [Self::Permission, Self::Answer, Self::Limit, Self::Interrupted, Self::Failed, Self::Running, Self::Finished];
 
     pub(super) fn label(self, lang: Lang, count: usize) -> String {
         let title = match (self, lang.0) {
@@ -24,6 +25,8 @@ impl WorkGroup {
             (Self::Answer, _) => lang.t(L::NeedsReply),
             (Self::Limit, true) => "Лимиты",
             (Self::Limit, false) => "Usage limits",
+            (Self::Interrupted, true) => "Прерваны",
+            (Self::Interrupted, false) => "Interrupted",
             (Self::Failed, true) => "Ошибки",
             (Self::Failed, false) => "Errors",
             (Self::Finished, true) => "Готово",
@@ -87,6 +90,7 @@ impl Chat {
             Some(attention::Mark::Answer) if self.work_request().is_some_and(|(l, _)| l == L::NeedsPermission) => WorkGroup::Permission,
             Some(attention::Mark::Answer) => WorkGroup::Answer,
             _ if self.limit_phase.is_some() => WorkGroup::Limit,
+            _ if self.interrupted && self.status.failure.is_none() && self.work_activity() == Activity::Quiet => WorkGroup::Interrupted,
             Some(attention::Mark::Failed) => WorkGroup::Failed,
             _ if self.work_activity() == Activity::Running => WorkGroup::Running,
             _ if self.work_result == Some(syntra_core::records::WorkResult::Failed) => WorkGroup::Failed,
@@ -113,6 +117,7 @@ impl Chat {
             WorkGroup::Permission => L::NeedsPermission,
             WorkGroup::Answer => L::NeedsReply,
             WorkGroup::Limit => L::UsageStopped,
+            WorkGroup::Interrupted => L::ChatInterrupted,
             WorkGroup::Failed => L::ChatFailed,
             WorkGroup::Running => L::Running,
             WorkGroup::Finished => L::ChatFinished,
@@ -170,6 +175,8 @@ impl Navigation {
         for c in chats.values().filter(|c| c.persisted) {
             if c.work_activity() != Activity::Quiet || c.limit_phase.is_some() && !c.meta.archived {
                 *self.counts.entry(c.meta.project).or_default() += 1;
+            } else if c.interrupted && !c.meta.archived {
+                self.retained = true;
             } else if let Some(result) = c.work_result {
                 if result == syntra_core::records::WorkResult::Dismissed {
                     continue;
@@ -210,7 +217,8 @@ impl Navigation {
         let expanded = self.work_groups().filter(|(group, _)| !self.folded(*group)).count();
         let folded = groups - expanded;
         let limit = maximum.unwrap_or(total).min(total);
-        if self.retained && total > 1 && folded == 0 {
+        let interrupted = self.work_counts[WorkGroup::Interrupted as usize] > 0;
+        if self.retained && total > 1 && folded == 0 && !interrupted {
             let more = total > limit || total as f32 * card > height;
             let visible = limit.min(((height - if more { heading } else { 0. }) / card) as usize);
             rows.extend(self.order.iter().copied().take(visible).map(WorkRow::Chat));
@@ -219,7 +227,7 @@ impl Navigation {
             }
             return rows;
         }
-        let show_groups = folded > 0 || (total > 4 || total == 1) && self.work_counts[WorkGroup::Running as usize] != total;
+        let show_groups = folded > 0 || interrupted || (total > 4 || total == 1) && self.work_counts[WorkGroup::Running as usize] != total;
         let representatives = expanded.min(limit);
         let headings = (folded + representatives) as f32 * heading;
         let grouped_min = headings + representatives as f32 * card + if representatives < total { heading } else { 0. };

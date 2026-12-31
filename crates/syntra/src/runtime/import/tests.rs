@@ -30,3 +30,178 @@ fn windows_paths_do_not_fold_linux_profiles() {
     assert_eq!(path_eq(&Target::Local, path, "c:/actual/sessions"), cfg!(windows));
     assert!(!path_eq(&Target::wsl("other", "Example", "dev"), "/work/Repo", "/work/repo"));
 }
+
+const SESSION: &str = "12345678-1000-4000-8000-000000000001";
+const STOP: i64 = 1_767_261_600_000;
+const BEFORE: &str = "2026-01-01T09:59:59Z";
+const AFTER: &str = "2026-01-01T10:00:01Z";
+
+#[derive(Default)]
+struct Files {
+    files: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    late: std::sync::Mutex<std::collections::VecDeque<String>>,
+}
+
+impl WorkPort for Files {
+    fn request(&self, _: &Target, request: Request, _: &Cancellation) -> Result<Reply> {
+        use syntra_host::proto::{DirEntry, Payload};
+        let mut files = self.files.lock().unwrap();
+        match request {
+            Request::Stat { path, .. } => {
+                let folder = format!("{path}/");
+                if !files.contains_key(&path) && !files.keys().any(|name| name.starts_with(&folder)) {
+                    return Err(Error::Host(syntra_host::proto::HostError { kind: HostErrorKind::NotFound, message: String::new() }));
+                }
+                let size = files.get(&path).map_or(0, |text| text.len() as u64);
+                Ok(Reply::Stat(FileStat { directory: !files.contains_key(&path), path, size, modified_ms: 0 }))
+            }
+            Request::List { path, .. } => {
+                let folder = format!("{path}/");
+                let mut entries: Vec<_> = files.keys().filter_map(|name| name.strip_prefix(&folder)).map(|rest| rest.split_once('/').map_or((rest, false), |(name, _)| (name, true))).collect();
+                entries.dedup();
+                Ok(Reply::Entries { entries: entries.into_iter().map(|(name, directory)| DirEntry { name: name.into(), directory, size: 0 }).collect(), truncated: false })
+            }
+            Request::Read { path, offset, .. } => {
+                let text = files.get_mut(&path).unwrap();
+                let reply = Reply::Bytes { bytes: Payload(text.as_bytes()[offset as usize..].to_vec()), total: text.len() as u64 };
+                if let Some(line) = self.late.lock().unwrap().pop_front() {
+                    text.push_str(&line);
+                }
+                Ok(reply)
+            }
+            _ => Err(Error::Unsupported),
+        }
+    }
+    fn upload(&self, _: &TargetPath, _: &str, _: Vec<u8>, _: &Cancellation) -> Result<TargetPath> {
+        Err(Error::Unsupported)
+    }
+    fn read(&self, _: Effect, _: &Cancellation) -> Result<Update> {
+        Err(Error::Unsupported)
+    }
+    fn page(&self, _: SessionId, _: &Scope, _: std::ops::Range<u32>, _: &Cancellation) -> Result<Vec<Arc<syntra_core::transcript::Block>>> {
+        Err(Error::Unsupported)
+    }
+    fn copy_text(&self) -> ports::CopyText {
+        |_, _, _, _, _, _, _| {}
+    }
+    fn resource(&self, _: TargetPath, _: syntra_ui::effect::OpenAction, _: Option<u32>, _: Option<syntra_ui::effect::DecodedImage>, _: &Cancellation) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+    fn open_url(&self, _: &str, _: &Cancellation) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+}
+
+struct Fixture {
+    roots: Roots,
+    port: Files,
+    provider: ProviderKind,
+}
+
+impl Fixture {
+    fn new(provider: ProviderKind, late: &[String]) -> Self {
+        let home = TargetPath { target: Target::wsl("isolated", "Example", "dev"), path: "/home/dev".into() };
+        let fixture = Self { roots: Roots::new(home, provider).unwrap(), port: Files::default(), provider };
+        let start = match provider {
+            ProviderKind::Claude => String::new(),
+            _ => format!("{}\n", json!({"type":"session_meta","timestamp":BEFORE,"payload":{"id":SESSION,"cwd":"/work"}})),
+        };
+        fixture.write(fixture.path(0), start + &fixture.prompt(BEFORE));
+        fixture.port.late.lock().unwrap().extend(late.iter().cloned());
+        fixture
+    }
+    fn path(&self, copy: usize) -> String {
+        match (self.provider, copy) {
+            (ProviderKind::Claude, _) => format!("/home/dev/.claude/projects/-work{copy}/{SESSION}.jsonl"),
+            (_, 2) => format!("/home/dev/.codex/archived_sessions/rollout-2026-01-01T09-00-00-{SESSION}.jsonl"),
+            _ => format!("/home/dev/.codex/sessions/2026/01/0{}/rollout-2026-01-01T09-00-00-{SESSION}.jsonl", copy + 1),
+        }
+    }
+    fn write(&self, path: String, text: String) {
+        self.port.files.lock().unwrap().insert(path, text);
+    }
+    fn append(&self, line: &str) {
+        self.port.files.lock().unwrap().get_mut(&self.path(0)).unwrap().push_str(line);
+    }
+    fn prompt(&self, at: &str) -> String {
+        match self.provider {
+            ProviderKind::Claude => format!("{}\n", json!({"type":"user","timestamp":at,"sessionId":SESSION,"cwd":"/work","message":{"role":"user","content":"Do it"}})),
+            _ => format!("{}\n", json!({"type":"event_msg","timestamp":at,"payload":{"type":"user_message","message":"Do it"}})),
+        }
+    }
+    fn answer(&self, at: &str) -> String {
+        match self.provider {
+            ProviderKind::Claude => format!("{}\n", json!({"type":"assistant","timestamp":at,"sessionId":SESSION,"message":{"role":"assistant","content":[{"type":"text","text":"Limit reached"}]}})),
+            _ => format!("{}\n", json!({"type":"event_msg","timestamp":at,"payload":{"type":"task_complete"}})),
+        }
+    }
+    fn mark(&self) -> Result<syntra_core::quota::SessionMark> {
+        self.roots.mark(&self.port, &Cancellation::default(), &SESSION.into(), STOP, Instant::now())
+    }
+    fn since(&self, mark: &syntra_core::quota::SessionMark) -> Option<Finding> {
+        self.roots.since(&self.port, &Cancellation::default(), &SESSION.into(), mark).ok()
+    }
+    fn size(&self) -> u64 {
+        self.port.files.lock().unwrap()[&self.path(0)].len() as u64
+    }
+}
+
+#[test]
+fn a_session_is_marked_after_the_late_records_of_the_stopped_turn() {
+    for provider in ProviderKind::ALL {
+        let sample = Fixture::new(provider, &[]);
+        let late = [sample.answer(BEFORE), sample.answer(AFTER)];
+        let f = Fixture::new(provider, &late);
+        let before = f.size();
+        let mark = f.mark().unwrap();
+        assert_eq!(mark.size, before + late.iter().map(String::len).sum::<usize>() as u64);
+        assert_eq!(f.since(&mark), Some(Finding::Unchanged));
+        f.append(&f.answer(AFTER));
+        assert_eq!(f.since(&mark), Some(Finding::Uncertain));
+        f.append(&f.prompt(AFTER));
+        assert_eq!(f.since(&mark), Some(Finding::Continued));
+        let restless: Vec<_> = (0..64).map(|_| sample.answer(AFTER)).collect();
+        assert!(Fixture::new(provider, &restless).mark().is_err());
+    }
+}
+
+#[test]
+fn a_prompt_after_the_stop_prevents_a_mark_even_when_clocks_disagree() {
+    for provider in ProviderKind::ALL {
+        let sample = Fixture::new(provider, &[]);
+        for at in [BEFORE, AFTER] {
+            assert!(Fixture::new(provider, &[sample.prompt(at)]).mark().is_err());
+            assert!(Fixture::new(provider, &[sample.prompt(at), sample.answer(at)]).mark().is_err());
+        }
+        sample.append(&sample.prompt(AFTER));
+        sample.append(&sample.answer(AFTER));
+        assert!(sample.mark().is_err());
+    }
+}
+
+#[test]
+fn several_files_of_one_session_are_never_taken_for_an_unchanged_one() {
+    for provider in ProviderKind::ALL {
+        for copy in [1, 2] {
+            for text in [String::new(), Fixture::new(provider, &[]).prompt(BEFORE)] {
+                let f = Fixture::new(provider, &[]);
+                let mark = f.mark().unwrap();
+                f.write(f.path(copy), text);
+                assert_eq!(f.since(&mark), None);
+                assert!(f.mark().is_err());
+                f.port.files.lock().unwrap().remove(&f.path(copy));
+                assert_eq!(f.since(&mark), Some(Finding::Unchanged));
+            }
+        }
+    }
+}
+
+#[test]
+fn only_codex_token_counts_may_follow_the_mark() {
+    let f = Fixture::new(ProviderKind::Codex, &[]);
+    let mark = f.mark().unwrap();
+    f.append("{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"}}\n");
+    assert_eq!(f.since(&mark), Some(Finding::Unchanged));
+    f.append("{\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\"}}\n");
+    assert_eq!(f.since(&mark), Some(Finding::Uncertain));
+}

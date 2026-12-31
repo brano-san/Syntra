@@ -116,7 +116,7 @@ pub(super) struct Builder<'a, 'd, 'g, B: TextBackend> {
     pub state: &'a ViewState,
     pub session: SessionId,
     pub interact: &'a Interactions,
-    pub utc_offset_ms: i64,
+    pub zone: &'a crate::zone::Zone,
     pub cache: &'a mut cache::Cache,
     pub stats: &'a mut FrameStats,
     pub scene: Scene,

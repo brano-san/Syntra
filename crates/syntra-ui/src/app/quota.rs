@@ -1,4 +1,5 @@
 use super::*;
+use crate::zone::Zone;
 mod reminders;
 #[cfg(test)]
 mod tests;
@@ -104,7 +105,7 @@ fn reason(l: Lang, q: Option<&QuotaEntry>) -> &str {
         _ => l.t(L::NoData),
     }
 }
-fn details(l: Lang, q: &QuotaEntry, m: &Measured, now: i64, offset: i64) -> String {
+fn details(l: Lang, q: &QuotaEntry, m: &Measured, now: i64, zone: &Zone) -> String {
     let value = match q.reading(m, now) {
         Reading::Percent { used, .. } => format!("{} {used:.0}%, {} {:.0}%", l.t(L::Used), l.t(L::Left), 100. - used),
         Reading::Unavailable => l.pick(reason(l, Some(q))).into_owned(),
@@ -114,7 +115,7 @@ fn details(l: Lang, q: &QuotaEntry, m: &Measured, now: i64, offset: i64) -> Stri
         .bucket
         .resets_at_ms
         .map(|t| {
-            let exact = l.clock(t.saturating_add(offset), now.saturating_add(offset));
+            let exact = l.clock(zone.local(t), zone.local(now));
             if t > now {
                 format!(" · {} {} · {exact}", l.t(L::ResetsIn), countdown(l, t, now))
             } else {
@@ -138,6 +139,18 @@ fn updated(l: Lang, at: i64, now: i64) -> String {
         _ => format!("{} {}", duration(l, minutes.min(i64::from(u32::MAX)) as u32), l.t(L::Ago)),
     };
     format!("{} {ago}", l.t(L::Updated))
+}
+
+pub(super) fn still_blocked(q: &QuotaEntry, now: i64) -> bool {
+    q.blocked == Some(true) && !q.block_lapsed(now)
+}
+
+fn leading(q: &QuotaEntry, shown: impl Fn(&Measured) -> bool) -> Vec<&Measured> {
+    let mut windows: Vec<_> = q.ordered().into_iter().filter(|m| shown(m)).enumerate().collect();
+    windows.sort_by_key(|(_, m)| !m.exhausted());
+    windows.truncate(2);
+    windows.sort_by_key(|(place, _)| *place);
+    windows.into_iter().map(|(_, m)| m).collect()
 }
 
 fn effective_reading(reading: Reading, unavailable: bool) -> Reading {
@@ -184,7 +197,7 @@ fn countdown(l: Lang, reset: i64, now: i64) -> String {
 pub(super) struct Toolbar {
     pins: Vec<QuotaPin>,
     russian: bool,
-    offset: i64,
+    zone: Zone,
     at: i64,
     groups: Vec<Group>,
     help: String,
@@ -201,10 +214,10 @@ impl Toolbar {
     }
 
     fn current(&self, app: &App, l: Lang, now: i64) -> bool {
-        if self.russian != l.0 || self.offset != app.utc_offset_ms || self.pins != app.settings.quota_pins {
+        if self.russian != l.0 || self.zone != app.zone || self.pins != app.settings.quota_pins {
             return false;
         }
-        let day = |t: i64| t.saturating_add(self.offset).div_euclid(86_400_000);
+        let day = |t: i64| self.zone.local(t).div_euclid(86_400_000);
         let follow = !self.pins.iter().take(QUOTA_PIN_LIMIT).any(|p| app.settings.enabled(p.scope.provider));
         let unchanged = if follow { self.groups.iter().map(|g| g.provider).eq(app.settings.quota_providers()) } else { self.groups.iter().filter_map(|g| g.pin.as_ref()).eq(self.pins.iter().take(QUOTA_PIN_LIMIT).filter(|p| app.settings.enabled(p.scope.provider))) };
         if day(self.at) != day(now) || !unchanged {
@@ -257,17 +270,22 @@ impl Toolbar {
             let mut gauges = vec![];
             if !available {
                 help.push_str(if l.0 { "Аккаунт недоступен" } else { "Account unavailable" });
-            } else if q.is_some_and(|e| e.blocked == Some(true)) {
+            } else if let Some(q) = q.filter(|e| still_blocked(e, now)) {
                 help.push_str(&format!("{} · {}", provider.label(), l.t(L::Blocked)));
+                for m in leading(q, |m| m.bucket.resets_at_ms.map_or(m.exhausted(), |at| at > now)) {
+                    ticking |= m.bucket.resets_at_ms.is_some();
+                    help.push('\n');
+                    help.push_str(&details(l, q, m, now, &app.zone));
+                }
                 gauges.push(Gauge { window: String::new(), reading: Reading::Threshold(BucketStatus::Exhausted), value: "!".into(), reset: String::new() });
             } else if let Some(q) = q.filter(|q| !q.buckets.is_empty()) {
-                for m in q.ordered().into_iter().take(2) {
+                for m in leading(q, |_| true) {
                     let reading = effective_reading(q.reading(m, now), offline || failed);
                     let reset = m.bucket.resets_at_ms.filter(|t| *t > now).map(|t| countdown(l, t, now)).unwrap_or_default();
                     if !reset.is_empty() || matches!(reading, Reading::Percent { stale: false, .. }) {
                         ticking = true;
                     }
-                    let detail = details(l, q, m, now, app.utc_offset_ms);
+                    let detail = details(l, q, m, now, &app.zone);
                     if !gauges.is_empty() {
                         help.push('\n')
                     }
@@ -285,7 +303,7 @@ impl Toolbar {
             }
             groups.push(Group { scope, provider, gauges, setup, pin: pin.cloned(), available, offline, failed, alias })
         }
-        Self { pins: pins.clone(), at: now, offset: app.utc_offset_ms, russian: l.0, groups, help, ticking }
+        Self { pins: pins.clone(), at: now, zone: app.zone.clone(), russian: l.0, groups, help, ticking }
     }
 }
 
@@ -795,14 +813,14 @@ impl App {
                     Action::Refresh(provider, target.clone())
                 };
                 rows.push(Item::new(l.t(L::Refresh), action.clone()).tip(format!("{label} · {title}")).decor(Decor::Usage(provider, title)));
-                if q.is_some_and(|e| e.blocked == Some(true)) {
+                if q.is_some_and(|e| still_blocked(e, now)) {
                     rows.push(Item::new(l.t(L::Blocked), Action::Disabled));
                 }
                 if let Some(e) = q.filter(|q| !q.buckets.is_empty()) {
                     for m in e.ordered() {
                         let read = effective_reading(e.reading(m, now), failed || self.quota_offline(&scope));
-                        let reset = m.bucket.resets_at_ms.map(|t| format!("{} {}", l.t(L::Resets), l.clock(t.saturating_add(self.utc_offset_ms), now.saturating_add(self.utc_offset_ms)))).unwrap_or_else(|| "—".into());
-                        let detail = details(l, e, m, now, self.utc_offset_ms);
+                        let reset = m.bucket.resets_at_ms.map(|t| format!("{} {}", l.t(L::Resets), l.clock(self.zone.local(t), self.zone.local(now)))).unwrap_or_else(|| "—".into());
+                        let detail = details(l, e, m, now, &self.zone);
                         let mut item = self.reminder_row(e, m, detail, now, failed);
                         if only.is_some() {
                             item.detail = item.detail.lines().last().unwrap_or_default().into();

@@ -376,10 +376,11 @@ impl App {
             L::NeedsPermission => ui.say("Needs approval", "Разрешение"),
             L::NeedsReply => ui.say("Needs input", "Нужен ответ"),
             L::ChatFailed => ui.say("Error", "Ошибка"),
+            L::ChatInterrupted => ui.say("Interrupted", "Прервано"),
             _ if stopped => ui.say("Stopped", "Остановлено"),
             _ => ui.say("Done", "Готово"),
         };
-        let ink = if state == L::UsageStopped {
+        let ink = if matches!(state, L::UsageStopped | L::ChatInterrupted) {
             p.amber
         } else if stopped {
             p.secondary

@@ -145,6 +145,8 @@ pub struct ViewState {
     pub work_duration: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread_result: Option<UnreadResult>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     pub stream: Option<NativeId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<Box<ViewState>>,

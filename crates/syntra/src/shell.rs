@@ -7,9 +7,9 @@ use crate::notifications::Desktop;
 use syntra_ui::app::notifications::Request as NotificationRequest;
 use crate::locale;
 use crate::runtime::Runtime;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use crate::runtime::ports::Error;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use syntra_core::ids::SessionId;
 use syntra_core::phrase;
 use syntra_core::target::Target;
@@ -21,6 +21,7 @@ use syntra_gfx::text::{Gfx, TextBackend};
 use syntra_ui::app::App;
 use syntra_ui::effect::{Effect, Update};
 use syntra_ui::model::HostStatus;
+use syntra_ui::zone::Zone;
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
@@ -31,6 +32,34 @@ const SAVE_TOKEN: u64 = u64::MAX;
 const RETRY: Duration = Duration::from_millis(4);
 const SHOW_WITHIN: Duration = Duration::from_millis(500);
 const ASK_PROVIDERS_AFTER: Duration = Duration::from_millis(1200);
+const ZONE_LIFETIME_MS: u64 = 86_400_000;
+const ALARM_STEP_MS: i64 = 60_000;
+
+fn wall_clock() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+struct Alarm {
+    deadline: i64,
+    _cancel: Sender<()>,
+}
+
+impl Alarm {
+    fn set(deadline: i64, waker: Arc<dyn Waker>) -> std::io::Result<Self> {
+        let (cancel, cancelled) = bounded(0);
+        thread::Builder::new().name("reset-reminder".into()).spawn(move || loop {
+            let left = deadline.saturating_sub(wall_clock());
+            if left <= 0 {
+                waker.wake();
+                return;
+            }
+            if cancelled.recv_timeout(Duration::from_millis(left.min(ALARM_STEP_MS) as u64)) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+        })?;
+        Ok(Self { deadline, _cancel: cancel })
+    }
+}
 
 pub struct Shell {
     app: App,
@@ -49,6 +78,8 @@ pub struct Shell {
     began: Instant,
     asked: HashSet<Target>,
     local_due: Option<Instant>,
+    zone: Option<(i64, Zone)>,
+    alarm: Option<Alarm>,
     initialized: bool,
     russian_system: bool,
     russian: bool,
@@ -84,6 +115,8 @@ impl Shell {
             began: Instant::now(),
             asked: HashSet::new(),
             local_due: None,
+            zone: None,
+            alarm: None,
             initialized: false,
             russian_system,
             russian: false,
@@ -189,8 +222,20 @@ impl Shell {
     }
 
     fn follow_clock(&mut self) {
-        let seconds = locale::utc_offset_seconds();
-        self.app.set_utc_offset(Duration::from_secs(seconds.unsigned_abs()), seconds < 0);
+        let now = wall_clock();
+        let current = self.zone.as_ref().is_some_and(|(at, zone)| now.abs_diff(*at) < ZONE_LIFETIME_MS && zone.offset(now) == locale::utc_offset_ms(now));
+        if !current {
+            let zone = Zone::around(now, locale::utc_offset_ms);
+            self.app.set_zone(zone.clone());
+            self.zone = Some((now, zone));
+        }
+    }
+
+    fn follow_reminders(&mut self) {
+        let deadline = self.app.remind_resets(wall_clock());
+        if self.alarm.as_ref().map(|alarm| alarm.deadline) != deadline {
+            self.alarm = deadline.zip(self.waker.clone()).and_then(|(deadline, waker)| Alarm::set(deadline, waker).ok());
+        }
     }
 
     fn receive(&mut self, cx: &mut dyn WindowCx) {
@@ -460,6 +505,7 @@ impl Shell {
             cx.hide();
         }
         self.sync_monitor();
+        self.follow_reminders();
         if let Some(desktop) = &mut self.desktop {
             desktop.post(&mut self.app, self.waker.as_ref());
             desktop.receive(&mut self.app, cx);

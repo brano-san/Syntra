@@ -49,7 +49,8 @@ impl App {
         let pet = self.settings.footer.pet && !clearing && !c.clear_failed && c.meta.provider == ProviderKind::Codex && c.scope == Scope::Foreground && matches!(self.settings.codex_ui.pet.as_str(), "cat" | "dog" | "owl");
         let status_height = if status.is_empty() && !pet { 0. } else { ui.line_height(Style::Caption).max(24. * k) };
         let startup = self.before_send(c);
-        let startup_height = if startup.is_some() { (ui.line_height(Style::Caption) + 4. * k).max(22. * k) } else { 0. };
+        let account = self.account_line(c);
+        let startup_height = if startup.is_some() || account.is_some() { (ui.line_height(Style::Caption) + 4. * k).max(22. * k) } else { 0. };
         let show_prompt = self.prompt_suggestion_visible(id);
         let shared = self.shared_folder(c);
         let queue_steer = self.queue_steer(c);
@@ -61,7 +62,7 @@ impl App {
             let input = Rect::new(x, r.bottom() - toolbar.height(k) - 36. * k, w, 36. * k);
             self.surface.worker_space.insert(id, Rect::new(r.x, r.y, r.w, (input.y - r.y).max(0.)));
             workers::read_history(c, self.settings.enabled(c.meta.provider), &mut self.effects);
-            let start = workers::inspector(ui, &mut self.surface, c, column, input, self.utc_offset_ms);
+            let start = workers::inspector(ui, &mut self.surface, c, column, input, &self.zone);
             toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref().filter(|_| self.tabbed));
             let document = Rect::new(r.x, start, r.w, (input.y - start).max(0.));
             self.transcript_area(ui, id, document, input.y);
@@ -270,8 +271,19 @@ impl App {
             }
         }
         toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref().filter(|_| self.tabbed));
+        let mut startup_row = Rect::new(x, input.bottom() + footer - status_height - startup_height, w, startup_height);
+        if let Some(account) = &account {
+            let limit = if startup.is_some() { w * 0.5 } else { w };
+            let row = Rect { w: (ui.measure(account, Style::Caption).ceil() + 12. * k).min(limit), ..startup_row };
+            ui.label(row.inset(6. * k, 0.), account, Style::Caption, p.secondary);
+            if let Some(node) = self.surface.put(row, Action::Open(Panel::Accounts(Some(id))), Role::Button, account) {
+                node.show_help = ui.measure(account, Style::Caption) > row.w - 12. * k;
+            }
+            startup_row.x += row.w;
+            startup_row.w -= row.w;
+        }
         if let Some(startup) = startup {
-            availability::draw(ui, &mut self.surface, startup, Rect::new(x, input.bottom() + footer - status_height - startup_height, w, startup_height));
+            availability::draw(ui, &mut self.surface, startup, startup_row);
         }
         if status_height > 0. {
             let mut row = Rect::new(x, input.bottom() + footer - status_height, w, status_height);
@@ -453,7 +465,7 @@ impl App {
                 let previous = ui.next_frame.take();
                 let pointer = ui.pointer;
                 ui.pointer = pointer.filter(|&(x, y)| viewport.contains(x, y)).map(|(x, y)| (x - shift, y));
-                s.view.utc_offset_ms = self.utc_offset_ms;
+                s.view.zone.clone_from(&self.zone);
                 let stats = s.view.content_frame(ui, doc, &mut s.document, &context, &mut effects);
                 if self.navigation.hidden {
                     ui.next_frame = None;

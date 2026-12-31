@@ -41,6 +41,7 @@ enum Key {
     History,
     Import(u64, ProviderKind),
     Compare(u64),
+    Session(SessionId),
     Export(u64),
     InspectTurn(u64),
     Statistics(u64),
@@ -114,6 +115,7 @@ impl Key {
 enum Check {
     Icon(icons::Task),
     History(Box<import::Check>),
+    Session(Box<import::Probe>),
     Edit(Box<AgentEdit>),
 }
 
@@ -137,6 +139,7 @@ struct Output {
     edit: Option<(SessionId, ConnectionId, NativeId, String)>,
     archive: Option<Box<import::Imported>>,
     comparison: Option<(Box<import::Check>, syntra_core::history::ComparisonResult)>,
+    session: Option<(Box<import::Probe>, import::Finding)>,
     git: Option<Box<Reply>>,
     update: Option<Update>,
     icon: Option<(ProjectId, Box<icons::Outcome>)>,
@@ -259,6 +262,7 @@ impl Pool {
     fn queue_with_check(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target], check: Option<Check>) -> Result<()> {
         let key = match (&effect, &check) {
             (Effect::RefreshIcon(project), Some(Check::Icon(task))) if task.automatic => Key::AutoIcon(*project),
+            (_, Some(Check::Session(probe))) => Key::Session(probe.session),
             _ => Key::of(&effect),
         };
         if !matches!(key, Key::Other(_) | Key::Attach(_) | Key::Transcript(_)) {
@@ -633,6 +637,11 @@ impl Engine {
         }
     }
 
+    pub(super) fn probe_session(&mut self, probe: import::Probe) -> Result<()> {
+        let effect = Effect::CompareHistory { request: 0, session: probe.session, profile: Default::default() };
+        self.pool.queue_with_check(effect, None, &[], Some(Check::Session(Box::new(probe))))
+    }
+
     pub(super) fn forget_history(&mut self, session: SessionId) {
         self.pool.cancel(Key::Transcript(session));
         self.pool.cancel(Key::Find(session));
@@ -685,7 +694,7 @@ impl Engine {
             return;
         }
         match job.result {
-            Ok(Output { update, icon, archive, comparison, edit, .. }) => {
+            Ok(Output { update, icon, archive, comparison, session, edit, .. }) => {
                 if let (Some((id, connection, turn, path)), Some(Update::GitData { data: Ok(GitData::Edit(result)), .. })) = (edit, &update) {
                     if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(connection) && s.state.status().last_finished_turn.as_ref() == Some(&turn)) {
                         match &**result {
@@ -700,6 +709,9 @@ impl Engine {
                 }
                 if let Some((check, result)) = comparison {
                     self.finish_comparison(*check, result);
+                }
+                if let Some((probe, finding)) = session {
+                    self.session_checked(&probe, finding);
                 }
                 if let Some(archive) = archive {
                     self.import_archive(*archive);
@@ -1078,6 +1090,10 @@ impl Job {
         };
         let update = match effect {
             Effect::CompareHistory { .. } => {
+                if let Some(Check::Session(probe)) = self.check {
+                    let finding = probe.run(port, c)?;
+                    return Ok(Output { session: Some((probe, finding)), ..Output::default() });
+                }
                 let Some(Check::History(check)) = self.check else { return Err(Error::InvalidData) };
                 let result = check.compare(port, c);
                 return Ok(Output { comparison: Some((check, result)), ..Output::default() });

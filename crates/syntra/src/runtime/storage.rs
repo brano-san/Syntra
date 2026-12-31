@@ -363,7 +363,7 @@ impl Engine {
             Write::Save(Effect::DeleteProject { .. }) => Receipt::Other(phrase!("Cannot remove the project.", "Не удалось удалить проект.")),
             Write::Save(Effect::SaveView { .. }) => Receipt::Other(phrase!("Cannot save the reading position.", "Не удалось сохранить позицию чтения.")),
             Write::Reserve(id, key, _) => Receipt::Reserve(*id, key.clone()),
-            Write::Quota(_) => Receipt::Other(phrase!("Cannot save the provider limits.", "Не удалось сохранить лимиты провайдера.")),
+            Write::Quota(_) | Write::Limits(_) => Receipt::Other(phrase!("Cannot save the provider limits.", "Не удалось сохранить лимиты провайдера.")),
             Write::Facts { .. } => Receipt::Other(phrase!("Cannot save the environment details.", "Не удалось сохранить сведения о среде.")),
             _ => Receipt::Other(phrase!("Cannot save changes to history.", "Не удалось сохранить изменения в истории.")),
         };

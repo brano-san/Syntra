@@ -580,6 +580,10 @@ impl Adapter for ClaudeAdapter {
         self.control(out, Control::Usage(now), json!({"subtype":"get_usage","skip_behaviors":true}))
     }
 
+    fn abandon_refresh(&mut self) {
+        self.requests.retain(|_, r| !matches!(r, Control::Usage(_)));
+    }
+
     fn line(&mut self, now: i64, line: &[u8], out: &mut Outbox) {
         if self.closed || line.iter().all(u8::is_ascii_whitespace) {
             return;

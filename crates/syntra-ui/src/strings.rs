@@ -44,6 +44,7 @@ Import:"Import conversations","Импортировать чаты";
 ImportMessages:"Local copy · Add messages to draft…","Локальная копия · Добавить реплики в черновик…";
 ImportContext:"Review context for the new thread","Проверьте контекст новой ветки";
 TransferContext:"Review text for another provider","Проверьте текст для другого провайдера";
+TransferAccount:"Review text for another account","Проверьте текст для другого аккаунта";
 CompareHistory:"Compare with CLI history","Сверить с историей CLI";
 ContextChanged:"The draft or recipient changed. Reopen the message picker.","Черновик или адресат изменились. Откройте выбор сообщений заново.";
 ContextLimit:"Context exceeds 64 KiB. Select fewer messages.","Контекст превышает 64 КиБ. Выберите меньше сообщений.";
@@ -313,6 +314,7 @@ NextAttention:"Next chat needing attention","Следующий чат, треб
 WindowAttention:"Highlight the window for chat updates","Подсвечивать окно при событиях в чатах";
 ChatFinished:"Finished","Завершено";
 ChatFailed:"Failed","Ошибка";
+ChatInterrupted:"Stopped when Syntra closed","Остановлено при закрытии Syntra";
 Attention:"Needs a decision","Нужно решение";
 NeedsReply:"Needs an answer","Нужен ответ";
 NeedsPermission:"Needs approval","Нужно разрешение";

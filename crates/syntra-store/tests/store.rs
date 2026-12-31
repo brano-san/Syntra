@@ -1087,12 +1087,56 @@ fn review_restart_notice_is_a_committable_batch() {
     assert!(stored.interrupted);
     let mut resumed = SessionState::new(S, stored.resume());
     resumed.note(21, "Interrupted");
-    run(db.commit_buffered(vec![resumed.take_batch().unwrap()]));
-    assert_eq!(run(db.load(S)).revision, stored.revision + 1);
+    run(db.save_interrupted(vec![(S, stored.revision, ViewState::default())], vec![resumed.take_batch().unwrap()]));
+    let marked = run(db.load(S));
+    assert!(marked.interrupted);
+    assert_eq!(marked.revision, stored.revision + 1);
     drop(db);
     let db = tmp.open();
     assert!(!run(db.load(S)).interrupted);
     assert_eq!(run(db.load(S)).blocks, 1);
+}
+
+#[test]
+fn interrupted_marks_and_notes_are_saved_together_or_not_at_all() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let other = SessionId(4);
+    run(db.create_session(SessionMeta { id: other, external_id: Some("other".into()), ..meta() }));
+    for id in [S, other] {
+        let mut chat = SessionState::new(id, Default::default());
+        chat.connecting(C);
+        chat.apply(SessionEvent { session: id, connection: C, scope: MAIN, event: AgentEvent::TurnStarted { turn: "open".into(), origin: TurnOrigin::Unknown }, at_ms: 2 });
+        run(db.commit_buffered(chat.take_batch().into_iter().collect()));
+    }
+    drop(db);
+    let trigger = |sql: &str| rusqlite::Connection::open(tmp.path()).unwrap().execute_batch(sql).unwrap();
+    trigger("CREATE TRIGGER refused BEFORE INSERT ON views WHEN NEW.session=3 BEGIN SELECT RAISE(ABORT,'full'); END");
+    let mark = |db: &Store| {
+        let mut views = Vec::new();
+        let mut notes = Vec::new();
+        for id in [S, other] {
+            let stored = run(db.load(id));
+            views.push((id, stored.revision, ViewState { interrupted: true, ..Default::default() }));
+            let mut state = SessionState::new(id, stored.resume());
+            state.note(5, "Interrupted");
+            notes.extend(state.take_batch());
+        }
+        db.save_interrupted(views, notes).unwrap().wait()
+    };
+    let saved = |db: &Store| [S, other].map(|id| run(db.load(id))).map(|s| (s.interrupted, s.view.interrupted, s.blocks));
+    let db = tmp.open();
+    assert!(mark(&db).is_err());
+    assert_eq!(saved(&db), [(true, false, 0); 2]);
+    drop(db);
+    let db = tmp.open();
+    assert_eq!(saved(&db), [(true, false, 0); 2]);
+    drop(db);
+    trigger("DROP TRIGGER refused");
+    let db = tmp.open();
+    mark(&db).unwrap();
+    drop(db);
+    assert_eq!(saved(&tmp.open()), [(false, true, 1); 2]);
 }
 
 #[test]
@@ -1190,6 +1234,9 @@ fn randomized_session_store_roundtrip() {
             db = tmp.open();
             let stored = run(db.load(S));
             assert_eq!(stored.interrupted, crash, "seed {seed} epoch {epoch}");
+            if crash {
+                run(db.save_interrupted(vec![(S, stored.revision, stored.view.clone())], Vec::new()));
+            }
             assert_eq!(stored.revision, through);
             for (i, scope) in [MAIN, worker.clone()].into_iter().enumerate() {
                 let page = run(db.blocks(S, scope, 0..u32::MAX));

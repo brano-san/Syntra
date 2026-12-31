@@ -215,6 +215,56 @@ fn append_refs(attachments: &mut Vec<Attachment>, refs: Vec<Attachment>) -> Resu
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryKind {
+    Prompt,
+    Answer,
+    Service,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Entry {
+    pub at_ms: Option<i64>,
+    pub kind: EntryKind,
+}
+
+impl Format {
+    pub fn entry(self, line: &[u8]) -> Result<Entry, Issue> {
+        let raw: Value = serde_json::from_slice(line).map_err(|_| Issue::Invalid)?;
+        let record = field(&raw, "type").ok_or(Issue::Invalid)?;
+        let kind = match self {
+            Self::Claude => {
+                let message = &raw["message"];
+                let answers = message["content"].as_array().is_some_and(|parts| !parts.is_empty() && parts.iter().all(|part| part["type"] == "tool_result"));
+                if (record == "user" || message["role"] == "user") && raw["isMeta"] != true && !answers {
+                    EntryKind::Prompt
+                } else if record == "assistant" && message["role"] == "assistant" {
+                    EntryKind::Answer
+                } else {
+                    EntryKind::Other
+                }
+            }
+            Self::Codex => {
+                let payload = &raw["payload"];
+                let item = field(payload, "type").unwrap_or_default();
+                let injected = || payload["content"].as_array().is_some_and(|parts| !parts.is_empty() && parts.iter().all(|part| field(part, "text").is_some_and(|text| injected_context(text.trim()))));
+                match (record, item) {
+                    ("event_msg", "user_message" | "task_started" | "turn_started") => EntryKind::Prompt,
+                    ("event_msg", "agent_message" | "task_complete" | "turn_complete") => EntryKind::Answer,
+                    ("event_msg", "token_count") => EntryKind::Service,
+                    ("response_item", _) if payload["role"] == "user" && !injected() => EntryKind::Prompt,
+                    ("response_item", "message") if payload["role"] == "assistant" => EntryKind::Answer,
+                    _ => EntryKind::Other,
+                }
+            }
+            _ => return Err(Issue::Invalid),
+        };
+        let at_ms = field(&raw, "timestamp").or_else(|| field(&raw["payload"], "timestamp")).and_then(timestamp);
+        Ok(Entry { at_ms, kind })
+    }
+}
+
 pub struct Parser {
     wire: agents::Wire,
     format: Format,

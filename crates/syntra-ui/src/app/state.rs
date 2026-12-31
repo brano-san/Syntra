@@ -56,6 +56,7 @@ impl Chat {
             last_duration: s.view.work_duration,
             limit_phase: None,
             work_result: s.view.work_result,
+            interrupted: s.view.interrupted,
             turn_git: None,
             notice: attention::Notice::restore(s.view.unread_result),
             alerts: Default::default(),
@@ -85,6 +86,7 @@ impl Chat {
             fork_revision: None,
             pending: None,
             outbox,
+            limit_text: Default::default(),
             attaching: 0,
             strip: Default::default(),
             queued: None,
@@ -130,7 +132,7 @@ impl Chat {
         self.weight = 0;
     }
     fn view_metadata_changed(&self) -> bool {
-        self.saved.work_result != self.work_result || self.saved.work_duration != self.last_duration || self.saved.unread_result != self.notice.unread()
+        self.saved.work_result != self.work_result || self.saved.work_duration != self.last_duration || self.saved.unread_result != self.notice.unread() || self.saved.interrupted != self.interrupted
     }
     pub(super) fn save_view(&mut self, out: &mut Vec<Effect>) {
         if self.clearing.is_some() {
@@ -142,6 +144,7 @@ impl Chat {
                 self.saved.work_result = self.work_result;
                 self.saved.work_duration = self.last_duration;
                 self.saved.unread_result = unread;
+                self.saved.interrupted = self.interrupted;
                 if self.persisted {
                     out.push(Effect::SaveView { session: self.meta.id, at_revision: self.revision, view: self.saved.clone() });
                 }
@@ -152,6 +155,7 @@ impl Chat {
         state.work_result = self.work_result;
         state.work_duration = self.last_duration;
         state.unread_result = unread;
+        state.interrupted = self.interrupted;
         if self.scope == Scope::Foreground && s.view.following() {
             state.read_until = self.blocks.checked_sub(1).map(BlockId)
         } else if self.scope != Scope::Foreground {
@@ -238,6 +242,7 @@ impl Chat {
                     }
                     if st.turn.is_some() {
                         self.work_result = None;
+                        self.interrupted = false;
                     } else if st.failure.is_some() && self.status.failure != st.failure {
                         self.work_result = Some(WorkResult::Failed);
                     } else if st.finished_turns > self.status.finished_turns || self.status.turn.is_some() {

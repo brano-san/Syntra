@@ -248,7 +248,7 @@ impl App {
 
     pub(super) fn mute(&mut self, id: ScopeId, period: Period) {
         let now = now_ms();
-        let end = period.deadline(now, self.utc_offset_ms);
+        let end = period.deadline(now, self.zone.offset(now));
         let v = &mut self.settings;
         match id {
             ScopeId::Project(id) => {
@@ -340,7 +340,7 @@ impl App {
             if let Some(q) = self.quota.entry(&scope).filter(|q| q.availability == QuotaAvailability::Reported && q.blocked == Some(true)) {
                 let mut resets = q.buckets.iter().filter(|m| m.bucket.status == BucketStatus::Exhausted && now.saturating_sub(m.at_ms) < STALE_AFTER_MS);
                 if let Some(reset) = resets.next().and_then(|m| m.bucket.resets_at_ms).filter(|&t| t > now && resets.next().is_none()) {
-                    let at = l.clock(reset.saturating_add(self.utc_offset_ms), now.saturating_add(self.utc_offset_ms));
+                    let at = l.clock(self.zone.local(reset), self.zone.local(now));
                     body.push_str(&format!(" · {} {at}", l.t(L::Resets)));
                 }
             }

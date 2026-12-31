@@ -114,15 +114,18 @@ fn open_store(path: &Path) -> Result<(Store, Option<String>)> {
 fn mark_interrupted(store: &Store, stored: &mut syntra_store::Snapshot) -> Result<()> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64);
     let mut batches = Vec::new();
+    let mut views = Vec::new();
     for session in stored.sessions.iter_mut().filter(|session| session.interrupted) {
+        session.view.interrupted = true;
+        views.push((session.meta.id, session.revision, session.view.clone()));
         let mut state = SessionState::new(session.meta.id, session.resume());
         state.note(now, phrase!("Interrupted when Syntra closed. Nothing was sent again.", "Прервано закрытием Syntra. Повторной отправки не было."));
         session.revision = state.revision();
         session.blocks += 1;
         batches.extend(state.take_batch());
     }
-    if !batches.is_empty() {
-        store.commit(batches, |_, _| {})?.wait()?;
+    if !views.is_empty() {
+        store.save_interrupted(views, batches)?.wait()?;
     }
     Ok(())
 }

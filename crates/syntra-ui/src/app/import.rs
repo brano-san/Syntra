@@ -246,7 +246,7 @@ impl App {
                     s.existing.insert(index, recovered);
                 }
                 if row.at_ms != 0 {
-                    let local = row.at_ms.saturating_add(self.utc_offset_ms);
+                    let local = self.zone.local(row.at_ms);
                     let mut date = String::new();
                     l.date(local, true, &mut date);
                     date.push(' ');
