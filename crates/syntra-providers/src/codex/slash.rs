@@ -20,7 +20,7 @@ impl CodexAdapter {
             || self.account.signed_out
             || self.account.stale
             || args.len() > 4096
-            || crate::credential(&args)
+            || (crate::credential(&args) || op == Op::Review && args.starts_with("--base ")) && !(op == Op::Review && syntra_core::command::review_target(&args))
             || self.pending.values().any(|p| matches!(p,Pending::Slash(old) if old.session==session))
             || (busy && (op == Op::Review || !args.is_empty()))
             || (!args.is_empty() && !matches!(op, Op::Review | Op::Goal | Op::Feedback) && !(op == Op::Daybreak && matches!(args.as_str(), "on" | "off")))

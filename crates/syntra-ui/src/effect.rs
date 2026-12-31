@@ -89,7 +89,7 @@ pub enum Effect {
     LoadTurnUsage { session: SessionId, block: BlockId, request: u64 },
     InspectTurn { session: SessionId, block: BlockId, request: u64, native: bool, russian: bool },
     ForkSession(Box<ForkRequest>),
-    ReviewSession { parent: SessionId, connection: ConnectionId, request: u64, source: NativeId, profile: syntra_core::quota::QuotaProfile },
+    ReviewSession { parent: SessionId, connection: ConnectionId, request: u64, source: NativeId, profile: syntra_core::quota::QuotaProfile, args: String },
     SandboxClaude { session: SessionId, connection: ConnectionId, enforce: bool },
     RestartClaude { session: SessionId, connection: ConnectionId },
     SideAsk { codex: Option<NativeId>, session: SessionId, parent: ConnectionId, request: u64, prompt: Arc<str>, profile: syntra_core::quota::QuotaProfile },

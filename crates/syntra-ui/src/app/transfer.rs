@@ -1,4 +1,5 @@
 use super::*;
+use syntra_core::git::{GitData, GitQuery, ReviewBase};
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Recipient {
@@ -17,6 +18,19 @@ fn other(provider: ProviderKind) -> Option<ProviderKind> {
         ProviderKind::Claude => ProviderKind::Codex,
         ProviderKind::Codex => ProviderKind::Claude,
     })
+}
+
+fn review_request(l: Lang, author: &str, base: &ReviewBase) -> String {
+    let ReviewBase { commit, against } = base;
+    if l.0 {
+        format!(
+            "Проверь изменения в этой рабочей папке. Их сделал другой агент ({author}). Нужен только отчёт: не изменяй файлы, не добавляй их в индекс и не создавай коммиты.\n\nБазовый коммит: {commit} (общий с {against})\nИзменения: git diff {commit}\nНовые файлы: git status --short\n\nПроверь правильность, регрессии, безопасность и недостающие тесты. Для каждого замечания укажи файл, строку, причину и важность. Если замечаний нет, так и напиши."
+        )
+    } else {
+        format!(
+            "Review the changes in this working folder. Another agent ({author}) made them. Report only: do not edit, stage or commit files.\n\nBase commit: {commit} (shared with {against})\nChanges: git diff {commit}\nNew files: git status --short\n\nCheck correctness, regressions, security and missing tests. For each finding give the file, line, reason and severity. If there are no findings, say so."
+        )
+    }
 }
 
 impl App {
@@ -56,6 +70,44 @@ impl App {
             name = format!("⚠ {name}");
         }
         Some(Recipient { provider, name, project: c.meta.project, workspace: c.meta.workspace, root: c.meta.root.clone(), settings, profile: self.quota.profile(&scope) })
+    }
+
+    pub(super) fn peer_review_item(&self, id: SessionId) -> Option<Item> {
+        let item = self.transfer_item(id)?;
+        let dest = other(self.chats.get(&id)?.meta.provider)?.label();
+        let name = if self.lang().0 { format!("Проверить другим агентом: {dest}…") } else { format!("Check with another agent: {dest}…") };
+        Some(Item::new(name, if item.action == Action::Disabled { Action::Disabled } else { Action::PeerReview(id) }))
+    }
+
+    pub(super) fn start_peer_review(&mut self, id: SessionId) {
+        let Some(recipient) = self.transfer_recipient(id) else { return };
+        let request = token();
+        self.peer_review = Some((id, request));
+        self.popup = None;
+        self.effects.push(Effect::ReadGit { request, root: recipient.root, query: GitQuery::ReviewBase });
+    }
+
+    pub(super) fn peer_review_base(&mut self, request: u64, data: Result<GitData, String>) -> Option<Result<GitData, String>> {
+        let Some((id, _)) = self.peer_review.take_if(|(_, waiting)| *waiting == request) else { return Some(data) };
+        if self.popup.is_some() || self.current() != Some(id) {
+            return None;
+        }
+        let l = self.lang();
+        match data {
+            Ok(GitData::ReviewBase(base)) if self.transfer_recipient(id).is_some() => {
+                let author = self.chats.get(&id).map(|c| c.meta.provider.label())?;
+                let text = review_request(l, author, &base);
+                self.show(Panel::Transfer(id), Rect::default());
+                if let Some(popup) = self.popup.as_mut().filter(|p| p.kind == Panel::Transfer(id)) {
+                    popup.editor.select_all();
+                    popup.editor.insert(&text, false);
+                }
+                self.refresh_choices();
+            }
+            Err(reason) => self.error(l.pick(&reason).into_owned()),
+            Ok(_) => self.error(l.t(L::ContextChanged)),
+        }
+        None
     }
 
     pub(super) fn selected_transfer(&self, id: SessionId) -> Option<String> {

@@ -20,21 +20,21 @@ fn image_authority_is_limited_to_the_exact_project_file_or_live_temporary_file()
     let project = project.to_str().unwrap();
     let live = Some((ProviderKind::Codex, None));
     let path = file.to_str().unwrap();
-    assert!(matches!(read(project, "inside.png", None, i64::MAX, 0, None), Ok(Reply::ImageBytes { bytes, .. }) if bytes.0 == b"inside"));
-    assert!(matches!(read(project, path, live.clone(), i64::MAX, 0, None), Ok(Reply::ImageBytes { bytes, .. }) if bytes.0 == b"outside"));
-    assert!(matches!(read(path, path, None, i64::MAX, 0, None), Ok(Reply::ImageBytes { bytes, .. }) if bytes.0 == b"outside"));
-    assert!(read(path, other.to_str().unwrap(), None, i64::MAX, 0, None).is_err());
-    assert!(read(project, path, None, i64::MAX, 0, None).is_err());
-    assert!(read(project, path, live.clone(), 1, 0, None).is_err());
+    assert!(matches!(read(project, "inside.png", None, None, i64::MAX, 0, None), Ok(Reply::ImageBytes { bytes, .. }) if bytes.0 == b"inside"));
+    assert!(matches!(read(project, path, live.clone(), None, i64::MAX, 0, None), Ok(Reply::ImageBytes { bytes, .. }) if bytes.0 == b"outside"));
+    assert!(matches!(read(path, path, None, None, i64::MAX, 0, None), Ok(Reply::ImageBytes { bytes, .. }) if bytes.0 == b"outside"));
+    assert!(read(path, other.to_str().unwrap(), None, None, i64::MAX, 0, None).is_err());
+    assert!(read(project, path, None, None, i64::MAX, 0, None).is_err());
+    assert!(read(project, path, live.clone(), None, 1, 0, None).is_err());
     for name in ["../one.png", "hidden/../../one.png", "asset.png:ads", ".ssh/key.png", ".env.png", "credential.png", "auth.json", "https://example.org/a.png", "//server/image.png"] {
-        assert!(authorized(project, name, live.clone()).is_err(), "{name}");
+        assert!(authorized(project, name, live.clone(), None).is_err(), "{name}");
     }
     fs::hard_link(&file, dir.join("linked.png")).unwrap();
-    assert!(read(project, path, live.clone(), i64::MAX, 0, None).is_err());
+    assert!(read(project, path, live.clone(), None, i64::MAX, 0, None).is_err());
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&other, dir.join("work/alias.png")).unwrap();
-        assert!(read(project, "alias.png", live, i64::MAX, 0, None).is_err());
+        assert!(read(project, "alias.png", live, None, i64::MAX, 0, None).is_err());
     }
     fs::remove_dir_all(dir).unwrap();
 }
@@ -46,15 +46,15 @@ fn image_reads_never_mix_two_versions_or_follow_replaced_files() {
     fs::write(&path, vec![1; 600_000]).unwrap();
     let root = dir.to_str().unwrap();
     let reader = File::open(&path).unwrap();
-    let initial = read(root, "versions.png", None, i64::MAX, 0, None).unwrap();
+    let initial = read(root, "versions.png", None, None, i64::MAX, 0, None).unwrap();
     drop(reader);
     let Reply::ImageBytes { bytes, stamp } = initial else { unreachable!() };
     assert_eq!(bytes.0.len(), 512 << 10);
     fs::rename(&path, dir.join("first.png")).unwrap();
     fs::write(&path, vec![2; 600_000]).unwrap();
-    assert!(read(root, "versions.png", None, i64::MAX, 512 << 10, Some(stamp)).is_err());
+    assert!(read(root, "versions.png", None, None, i64::MAX, 512 << 10, Some(stamp)).is_err());
     File::create(&path).unwrap().set_len((64 << 20) + 1).unwrap();
-    assert!(matches!(read(root, "versions.png", None, i64::MAX, 0, None), Err(HostError { kind: HostErrorKind::TooLarge, .. })));
+    assert!(matches!(read(root, "versions.png", None, None, i64::MAX, 0, None), Err(HostError { kind: HostErrorKind::TooLarge, .. })));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -64,10 +64,28 @@ fn selected_vector_is_limited_to_the_exact_explicit_file() {
     let xml = dir.join("icon.xml");
     fs::write(&xml, "<vector/>").unwrap();
     let path = xml.to_str().unwrap();
-    assert!(read(path, path, None, i64::MAX, 0, None).is_ok());
-    assert!(read(dir.to_str().unwrap(), path, None, i64::MAX, 0, None).is_err());
-    assert!(read(path, path, Some((ProviderKind::Codex, None)), i64::MAX, 0, None).is_err());
+    assert!(read(path, path, None, None, i64::MAX, 0, None).is_ok());
+    assert!(read(dir.to_str().unwrap(), path, None, None, i64::MAX, 0, None).is_err());
+    assert!(read(path, path, Some((ProviderKind::Codex, None)), None, i64::MAX, 0, None).is_err());
     File::create(&xml).unwrap().set_len((512 << 10) + 1).unwrap();
-    assert!(read(path, path, None, i64::MAX, 0, None).is_err());
+    assert!(read(path, path, None, None, i64::MAX, 0, None).is_err());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn separate_profile_images_are_readable_only_by_that_profile_and_chat() {
+    let home = resolve::facts().home;
+    let project = std::env::temp_dir().join("project");
+    let project = project.to_str().unwrap();
+    for (provider, name, folder) in [(ProviderKind::Codex, "codex", "generated_images"), (ProviderKind::Claude, "claude", "image-cache")] {
+        let profile = Path::new(&home).join(format!(".syntra/profiles/{name}-{:016x}", 42));
+        let image = profile.join(folder).join("chat-1/result.png");
+        let allowed = |session: &str, login, path: &Path| authorized(project, path.to_str().unwrap(), Some((provider, Some(session.into()))), login).is_ok();
+        assert!(allowed("chat-1", Some(42), &image));
+        assert!(!allowed("chat-1", Some(43), &image));
+        assert!(!allowed("chat-1", None, &image));
+        assert!(!allowed("chat-2", Some(42), &image));
+        assert!(!allowed("chat-1", Some(42), &profile.join("result.png")));
+        assert!(!allowed("chat-1", Some(42), &profile.join(folder).join("chat-1/credential.png")));
+    }
 }

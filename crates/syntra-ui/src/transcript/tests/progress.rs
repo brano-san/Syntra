@@ -68,7 +68,7 @@ fn pulse_tracks_elapsed_time_and_activity_survives_output_and_approval() {
     }
     let row = status(&t).bounds;
     t.view.sync(Applied::Output { block: BlockId(0), index: 0 }, &t.doc);
-    t.status.approvals.push(syntra_core::session::PendingApproval { request: pending(), block: BlockId(1), answered: false, worker: None });
+    t.status.approvals.push(syntra_core::session::PendingApproval { request: pending(), block: BlockId(1), answered: false, failures: 0, worker: None });
     t.ru = true;
     let (_, next) = t.render_at(1., true, 65_200, false, &[]);
     assert_eq!(status(&t).name, "Ход · 1 мин 5 с · Жду разрешения");

@@ -913,6 +913,7 @@ impl App {
                 }
                 self.changed_layout(old)
             }
+            A::PeerReview(id) => self.start_peer_review(id),
             A::ProjectFolder(root) => {
                 if self.projects.iter().any(|p| p.workspaces.iter().any(|w| w.root == root)) {
                     self.effects.push(Effect::OpenResource { target: root.target, path: root.path.to_string(), line: None, action: OpenAction::Open })

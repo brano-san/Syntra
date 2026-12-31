@@ -5,6 +5,8 @@ use syntra_core::transcript::Body;
 use syntra_core::target::TargetPath;
 
 mod questions;
+mod calls;
+mod retired;
 mod limits;
 
 const SID: SessionId = SessionId(1);
@@ -2120,5 +2122,138 @@ fn feedback02_only_matching_structured_automation_results_expose_safe_fields() {
         let result = o.events.iter().find_map(|e| if let AgentEvent::OperationFinished { result, .. } = &e.event { Some(result) } else { None }).unwrap();
         assert!(result.output.is_none());
         assert_eq!(result.status == OperationStatus::Failed, matches!(case, 1 | 6));
+    }
+}
+
+#[test]
+fn repeated_counters_in_a_new_turn_are_not_charged_again() {
+    let usage = |id: &str, input: u64, output: u64, last: (u64, u64)| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":input,"outputTokens":output},"last":{"inputTokens":last.0,"outputTokens":last.1,"totalTokens":last.0+last.1}}}});
+    let spent = |o: &Outbox| o.events.iter().filter_map(|e| if let AgentEvent::TurnUsage { turn, usage } = &e.event { Some((turn.as_str().to_owned(), usage.input, usage.output)) } else { None }).collect::<Vec<_>>();
+    for resumed in [false, true] {
+        for grows in [false, true] {
+            let (mut a, mut o) = ready();
+            if resumed {
+                feed(&mut a, &mut o, usage("t1", 201_000, 900, (101_000, 400)));
+            } else {
+                feed(&mut a, &mut o, turn("main", "t1", "inProgress"));
+                feed(&mut a, &mut o, usage("t1", 100_000, 500, (100_000, 500)));
+                feed(&mut a, &mut o, usage("t1", 201_000, 900, (101_000, 400)));
+                feed(&mut a, &mut o, turn("main", "t1", "completed"));
+                assert_eq!(spent(&o), [("t1".into(), Some(201_000), Some(900))]);
+            }
+            o.events.clear();
+            feed(&mut a, &mut o, turn("main", "t2", "inProgress"));
+            feed(&mut a, &mut o, usage("t2", 201_000, 900, (101_000, 400)));
+            assert!(o.events.iter().any(|e| matches!(&e.event, AgentEvent::Context(c) if c.used_tokens == 101_400)));
+            if grows {
+                feed(&mut a, &mut o, usage("t2", 303_000, 1_300, (102_000, 400)));
+            }
+            feed(&mut a, &mut o, turn("main", "t2", if grows { "completed" } else { "interrupted" }));
+            let expected = if grows { vec![("t2".into(), Some(102_000), Some(400))] } else { vec![] };
+            assert_eq!(spent(&o), expected, "resumed {resumed}");
+        }
+    }
+}
+
+#[test]
+fn requested_compaction_is_manual_even_inside_its_own_turn() {
+    let boundary = |o: &Outbox| o.events.iter().filter_map(|e| if let AgentEvent::HistoryBoundary { automatic, .. } = e.event { Some(automatic) } else { None }).collect::<Vec<_>>();
+    let compacted = |id: &str| item("main", id, true, json!({"type":"contextCompaction","id":"c"}));
+    let (mut a, mut o) = ready();
+    a.command(1, SID, AgentCommand::Compact, &mut o);
+    let id = parse(o.lines.last().unwrap())["id"].clone();
+    feed(&mut a, &mut o, json!({"id":id,"result":{}}));
+    feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+    feed(&mut a, &mut o, compacted("t"));
+    feed(&mut a, &mut o, turn("main", "t", "completed"));
+    assert_eq!(boundary(&o), [false]);
+    feed(&mut a, &mut o, turn("main", "u", "inProgress"));
+    feed(&mut a, &mut o, compacted("u"));
+    feed(&mut a, &mut o, turn("main", "u", "completed"));
+    assert_eq!(boundary(&o), [false, true]);
+    a.command(1, SID, AgentCommand::Compact, &mut o);
+    let id = parse(o.lines.last().unwrap())["id"].clone();
+    feed(&mut a, &mut o, json!({"id":id,"error":{"code":-32000,"message":"no"}}));
+    feed(&mut a, &mut o, turn("main", "v", "inProgress"));
+    feed(&mut a, &mut o, compacted("v"));
+    assert_eq!(boundary(&o), [false, true, true]);
+}
+
+#[test]
+fn counters_reset_by_compaction_are_charged_even_when_they_repeat_old_values() {
+    let usage = |id: &str, input: u64, last: u64| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":input,"outputTokens":input / 100},"last":{"inputTokens":last,"outputTokens":last / 100,"totalTokens":last + last / 100}}}});
+    let spent = |o: &Outbox| o.events.iter().filter_map(|e| if let AgentEvent::TurnUsage { usage, .. } = &e.event { Some((usage.input, usage.output, usage.partial)) } else { None }).collect::<Vec<_>>();
+    let compacted = |id: &str| item("main", id, true, json!({"type":"contextCompaction","id":"c"}));
+    for inside in [false, true] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, turn("main", "t1", "inProgress"));
+        feed(&mut a, &mut o, usage("t1", 10_000, 10_000));
+        feed(&mut a, &mut o, usage("t1", 30_000, 20_000));
+        feed(&mut a, &mut o, compacted("t1"));
+        feed(&mut a, &mut o, usage("t1", 30_000, 20_000));
+        if !inside {
+            feed(&mut a, &mut o, turn("main", "t1", "completed"));
+            assert_eq!(spent(&o), [(Some(30_000), Some(300), false)]);
+            o.events.clear();
+            feed(&mut a, &mut o, turn("main", "t2", "inProgress"));
+        }
+        let id = if inside { "t1" } else { "t2" };
+        feed(&mut a, &mut o, usage(id, 10_000, 10_000));
+        feed(&mut a, &mut o, usage(id, 15_000, 5_000));
+        feed(&mut a, &mut o, turn("main", id, "completed"));
+        assert_eq!(spent(&o), [if inside { (Some(45_000), Some(450), false) } else { (Some(15_000), Some(150), false) }]);
+    }
+}
+
+#[test]
+fn counters_returning_to_the_last_total_after_a_reset_are_charged() {
+    let usage = |id: &str, input: u64, last: u64| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":input,"outputTokens":input / 100},"last":{"inputTokens":last,"outputTokens":last / 100}}}});
+    let spent = |o: &Outbox| o.events.iter().filter_map(|e| if let AgentEvent::TurnUsage { usage, .. } = &e.event { Some((usage.input, usage.output, usage.partial)) } else { None }).collect::<Vec<_>>();
+    for (split_before_reset, split_after_reset) in [(false, false), (true, false), (false, true)] {
+        let (mut a, mut o) = ready();
+        let mut current = "t1";
+        feed(&mut a, &mut o, turn("main", current, "inProgress"));
+        feed(&mut a, &mut o, usage(current, 10_000, 10_000));
+        feed(&mut a, &mut o, item("main", current, true, json!({"type":"contextCompaction","id":"c"})));
+        feed(&mut a, &mut o, usage(current, 10_000, 10_000));
+        let next = |a: &mut CodexAdapter, o: &mut Outbox| {
+            feed(a, o, turn("main", "t1", "completed"));
+            feed(a, o, turn("main", "t2", "inProgress"));
+            "t2"
+        };
+        if split_before_reset {
+            current = next(&mut a, &mut o);
+        }
+        feed(&mut a, &mut o, usage(current, 0, 0));
+        if split_after_reset {
+            current = next(&mut a, &mut o);
+        }
+        feed(&mut a, &mut o, usage(current, 10_000, 10_000));
+        feed(&mut a, &mut o, usage(current, 10_000, 10_000));
+        feed(&mut a, &mut o, turn("main", current, "completed"));
+        let whole = (Some(20_000), Some(200), false);
+        let half = (Some(10_000), Some(100), false);
+        assert_eq!(spent(&o), if split_before_reset || split_after_reset { vec![half, half] } else { vec![whole] });
+    }
+}
+
+#[test]
+fn late_counters_of_an_old_turn_are_not_a_reset() {
+    let usage = |id: &str, input: u64, last: u64| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":input,"outputTokens":input / 100},"last":{"inputTokens":last,"outputTokens":last / 100}}}});
+    for (after, last, spent) in [(35_000, 5_000, 5_000), (5_000, 5_000, 5_000)] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, turn("main", "t1", "inProgress"));
+        feed(&mut a, &mut o, usage("t1", 10_000, 10_000));
+        feed(&mut a, &mut o, usage("t1", 30_000, 20_000));
+        feed(&mut a, &mut o, item("main", "t1", true, json!({"type":"contextCompaction","id":"c"})));
+        feed(&mut a, &mut o, turn("main", "t1", "completed"));
+        feed(&mut a, &mut o, turn("main", "t2", "inProgress"));
+        o.events.clear();
+        for (id, input, last) in [("t1", 10_000, 10_000), ("t2", 30_000, 20_000), ("t2", after, last), ("t1", 10_000, 10_000), ("t2", after, last)] {
+            feed(&mut a, &mut o, usage(id, input, last));
+        }
+        feed(&mut a, &mut o, turn("main", "t2", "completed"));
+        let charged: Vec<_> = o.events.iter().filter_map(|e| if let AgentEvent::TurnUsage { usage, .. } = &e.event { Some((usage.input, usage.output, usage.partial)) } else { None }).collect();
+        assert_eq!(charged, [(Some(spent), Some(spent / 100), false)], "{after}");
     }
 }

@@ -486,7 +486,7 @@ fn approval_once_and_stale() {
     let req = pending();
     let mut t = Test::new(vec![block(0, Body::Approval { request: req.clone(), worker: None, resolution: None })]);
     t.status.connection = Some(req.id.connection);
-    t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false });
+    t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false, failures: 0 });
     t.frame();
     let id = t.action(|a| matches!(a, Action::Reply(..)));
     t.status.connection = Some(ConnectionId(12));
@@ -515,7 +515,7 @@ fn rendered() {
         t.area = Rect::new(0., 0., w as f32, 920.);
         t.ru = ru;
         t.status.connection = Some(req.id.connection);
-        t.status.approvals.push(syntra_core::session::PendingApproval { request: req.clone(), worker: None, block: BlockId(3), answered: false });
+        t.status.approvals.push(syntra_core::session::PendingApproval { request: req.clone(), worker: None, block: BlockId(3), answered: false, failures: 0 });
         t.view.state.expanded = vec![Expanded::new(BlockId(2), None), Expanded::new(BlockId(2), Some(1))];
         t.frame();
         let mut canvas = Canvas::new(w, 920);
@@ -617,14 +617,14 @@ fn keyboard_questions_require_explicit_submission_and_reject_stale_actions() {
     let press = |key| Event::Key { key, mods: Mods::NONE, pressed: true, repeat: false };
     let mut request = pending();
     let choices = ["Yes", "No"].map(|label| QuestionChoice { label: label.to_owned(), description: String::new() }).to_vec();
-    request.subject = ApprovalSubject::Questions(vec![Question { id: "pick".into(), header: String::new(), text: "Continue?".into(), choices, multiple: false, free_text: false, secret: false }]);
+    request.subject = ApprovalSubject::Questions(vec![Question { id: "pick".into(), header: String::new(), text: "Continue?".into(), choices, multiple: false, free_text: false, secret: false, optional: false }]);
     request.options = vec![ApprovalOption { id: "submit".into(), kind: ApprovalChoice::Answer, detail: None }];
     for reconnect in [false, true] {
         let mut t = Test::new(vec![block(0, Body::Approval { request: request.clone(), worker: None, resolution: None })]);
         t.frame();
         assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Reply(..))));
         t.status.connection = Some(request.id.connection);
-        t.status.approvals.push(syntra_core::session::PendingApproval { request: request.clone(), worker: None, block: BlockId(0), answered: false });
+        t.status.approvals.push(syntra_core::session::PendingApproval { request: request.clone(), worker: None, block: BlockId(0), answered: false, failures: 0 });
         t.frame();
         for key in [Key::Tab, Key::Down, Key::Space] {
             t.event(press(key));
@@ -659,12 +659,12 @@ fn keyboard_questions_require_explicit_submission_and_reject_stale_actions() {
 #[test]
 fn questions_mask_secret_and_use_only_offered_option() {
     let mut req = pending();
-    let question = Question { id: "a".into(), header: "Pick".into(), text: "Select one".into(), choices: vec![QuestionChoice { label: "First".into(), description: String::new() }], multiple: true, free_text: true, secret: true };
+    let question = Question { id: "a".into(), header: "Pick".into(), text: "Select one".into(), choices: vec![QuestionChoice { label: "First".into(), description: String::new() }], multiple: true, free_text: true, secret: true, optional: false };
     req.subject = ApprovalSubject::Questions(vec![question]);
     req.options = vec![ApprovalOption { id: "submit-42".into(), kind: ApprovalChoice::Answer, detail: None }];
     let mut t = Test::new(vec![block(0, Body::Approval { request: req.clone(), worker: None, resolution: None })]);
     t.status.connection = Some(req.id.connection);
-    t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false });
+    t.status.approvals.push(syntra_core::session::PendingApproval { request: req, worker: None, block: BlockId(0), answered: false, failures: 0 });
     t.frame();
     assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(..))));
     let pick = t.action(|a| matches!(a, Action::Choice(..)));
@@ -840,7 +840,7 @@ fn million_word_scroll_cost() {
 fn interactive(request: ApprovalRequest) -> Test {
     let mut t = Test::new(vec![block(0, Body::Approval { request: request.clone(), worker: None, resolution: None })]);
     t.status.connection = Some(request.id.connection);
-    t.status.approvals.push(syntra_core::session::PendingApproval { request, block: BlockId(0), answered: false, worker: None });
+    t.status.approvals.push(syntra_core::session::PendingApproval { request, block: BlockId(0), answered: false, failures: 0, worker: None });
     t
 }
 
@@ -923,8 +923,16 @@ fn options_wrap_preserve_order_and_decisions_reopen() {
 #[test]
 fn keyboard_focus_only_and_question_choice_includes_description() {
     let mut req = pending();
-    req.subject =
-        ApprovalSubject::Questions(vec![Question { id: "choice".into(), header: "Language".into(), text: "Choose".into(), multiple: false, free_text: true, secret: false, choices: vec![QuestionChoice { label: "English".into(), description: "Use English".into() }] }]);
+    req.subject = ApprovalSubject::Questions(vec![Question {
+        id: "choice".into(),
+        header: "Language".into(),
+        text: "Choose".into(),
+        multiple: false,
+        free_text: true,
+        secret: false,
+        optional: false,
+        choices: vec![QuestionChoice { label: "English".into(), description: "Use English".into() }],
+    }]);
     req.options[0].kind = ApprovalChoice::Answer;
     let mut t = interactive(req);
     t.frame();
@@ -2086,4 +2094,96 @@ fn nested_horizontal_wheel_reverses_and_precision_deltas_are_direct() {
     assert!((t.view.interact.pan[&key].0 - initial - 14.25).abs() < 0.1);
     assert!(t.view.scroll.horizontal.is_none());
     assert_eq!(t.view.scroll.motion, 0.);
+}
+
+fn form(questions: Vec<Question>) -> Test {
+    let mut request = pending();
+    request.subject = ApprovalSubject::Questions(questions);
+    let cancel = ApprovalOption { id: "cancel".into(), kind: ApprovalChoice::Deny, detail: Some(syntra_core::phrase!("cancel the request", "отменить запрос").into()) };
+    request.options = vec![ApprovalOption { id: "answer".into(), kind: ApprovalChoice::Answer, detail: None }, ApprovalOption { id: "decline".into(), kind: ApprovalChoice::Deny, detail: None }, cancel];
+    let mut reloaded = request.clone();
+    if let ApprovalSubject::Questions(questions) = &mut reloaded.subject {
+        questions.iter_mut().for_each(|question| question.optional = false);
+    }
+    let mut t = Test::new(vec![block(0, Body::Approval { request: reloaded, worker: None, resolution: None })]);
+    t.status.connection = Some(request.id.connection);
+    t.status.approvals.push(syntra_core::session::PendingApproval { request, block: BlockId(0), answered: false, failures: 0, worker: None });
+    t.area.h = 900.;
+    t.frame();
+    t
+}
+
+fn field(id: &str, secret: bool, optional: bool) -> Question {
+    Question { id: id.into(), header: id.into(), text: format!("Value of {id}"), choices: Vec::new(), multiple: false, free_text: true, secret, optional }
+}
+
+fn type_into(t: &mut Test, index: usize, text: &str) {
+    let edit = t.action(|a| matches!(a, Action::Edit(_, i) if *i == index));
+    t.event(Event::A11yInvoke(edit));
+    t.event(Event::Text(text.into()));
+    t.frame();
+}
+
+fn submitted(t: &mut Test) -> syntra_core::command::Answers {
+    let reply = t.action(|a| matches!(a, Action::Reply(_, _, 0)));
+    t.event(Event::A11yInvoke(reply));
+    t.frame();
+    let Some(Effect::Agent(command)) = t.out.pop() else { panic!() };
+    let syntra_core::command::AgentCommand::ResolveApproval { answers, .. } = command.command else { panic!() };
+    answers
+}
+
+#[test]
+fn rejected_form_keeps_plain_answers_and_clears_secrets() {
+    let mut t = form(vec![field("copies", false, false), field("pin", true, false)]);
+    type_into(&mut t, 0, "three");
+    type_into(&mut t, 1, "2468");
+    assert_eq!(submitted(&mut t).0["copies"], ["three"]);
+    t.status.approvals[0].answered = true;
+    t.frame();
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(..))));
+    t.status.approvals[0].answered = false;
+    t.frame();
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(_, _, 0))));
+    type_into(&mut t, 1, "1357");
+    let answers = submitted(&mut t);
+    assert_eq!((&answers.0["copies"], &answers.0["pin"]), (&vec!["three".to_owned()], &vec!["1357".to_owned()]));
+    let request = t.status.approvals.pop().unwrap();
+    t.frame();
+    t.status.approvals.push(request);
+    t.frame();
+    type_into(&mut t, 1, "1357");
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(_, _, 0))));
+}
+
+#[test]
+fn optional_form_field_can_be_left_empty() {
+    let mut t = form(vec![field("title", false, false), field("note", false, true)]);
+    assert!(t.contains("note · optional"));
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(_, _, 0))));
+    type_into(&mut t, 0, "Report");
+    let answers = submitted(&mut t);
+    assert_eq!(answers.0.into_iter().collect::<Vec<_>>(), [("title".to_owned(), vec!["Report".to_owned()])]);
+}
+
+#[test]
+fn form_buttons_name_different_actions() {
+    let t = form(vec![field("title", false, false)]);
+    assert!(t.contains("Skip") && t.contains("Deny · cancel the request"));
+}
+
+#[test]
+fn rejection_before_the_next_frame_unlocks_the_form() {
+    let mut t = form(vec![field("copies", false, false)]);
+    type_into(&mut t, 0, "three");
+    let reply = t.action(|a| matches!(a, Action::Reply(_, _, 0)));
+    t.event(Event::A11yInvoke(reply));
+    t.event(Event::A11yInvoke(reply));
+    assert_eq!(t.out.len(), 1);
+    t.frame();
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(..))));
+    t.status.approvals[0].failures += 1;
+    t.frame();
+    t.out.clear();
+    assert_eq!(submitted(&mut t).0["copies"], ["three"]);
 }

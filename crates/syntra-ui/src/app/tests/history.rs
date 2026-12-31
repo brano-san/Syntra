@@ -468,3 +468,60 @@ fn feedback35_source_scoped_listing_mapping_and_projectless_retry() {
     frame(&mut a, 1100.);
     assert!(!has(&a, Pick::Import));
 }
+
+#[test]
+fn peer_review_opens_an_editable_request_and_never_sends_it() {
+    use syntra_core::git::{GitData, GitQuery, ReviewBase};
+    let commit = "c".repeat(40);
+    for case in 0..4 {
+        let (mut a, id) = imported();
+        a.settings.language = Language::English;
+        let mut cx = Window::default();
+        let c = a.chats.get_mut(&id).unwrap();
+        c.meta.provider = ProviderKind::Codex;
+        c.meta.settings.permissions = PermissionMode::Full;
+        let root = c.meta.root.clone();
+        a.setup.insert((ProviderKind::Claude, root.target.clone(), None), model_setup("Recipient"));
+        a.show(Panel::Chat(id), Rect::default());
+        let item = a.popup.as_ref().unwrap().entries.iter().find(|entry| entry.action == Action::PeerReview(id)).unwrap();
+        assert!(item.name.contains("Check with another agent: Claude"));
+        a.take_effects();
+        a.run(Action::PeerReview(id), Rect::default(), &mut cx);
+        let effects = a.take_effects();
+        let [Effect::ReadGit { request, root: asked, query: GitQuery::ReviewBase }] = effects.as_slice() else { panic!("{effects:?}") };
+        assert_eq!(asked, &root);
+        let base = || Ok(GitData::ReviewBase(ReviewBase { commit: commit.clone(), against: "origin/main".into() }));
+        match case {
+            0 => a.update(Update::GitData { request: *request, data: base() }),
+            1 => a.update(Update::GitData { request: *request, data: Err("No base".into()) }),
+            2 => {
+                a.settings.claude = false;
+                a.update(Update::GitData { request: *request, data: base() });
+            }
+            _ => {
+                a.show(Panel::Settings, Rect::default());
+                a.update(Update::GitData { request: *request, data: base() });
+            }
+        }
+        a.drain();
+        if case != 0 {
+            assert!(!a.popup.as_ref().is_some_and(|p| p.kind == Panel::Transfer(id)));
+            assert_eq!(a.toast.is_some(), case != 3);
+            continue;
+        }
+        let popup = a.popup.as_ref().unwrap();
+        assert_eq!(popup.kind, Panel::Transfer(id));
+        let text = popup.editor.draft.text.clone();
+        assert!(text.contains(&format!("Base commit: {commit} (shared with origin/main)")) && text.contains(&format!("git diff {commit}")) && text.contains("do not edit"));
+        assert!(popup.entries.iter().any(|entry| entry.name.contains("no read-only guarantee")));
+        let confirm = popup.entries.iter().find(|entry| matches!(entry.action, Action::AddContext(..))).unwrap();
+        assert!(confirm.name.contains("Ask for approval"));
+        let confirm = confirm.action.clone();
+        a.run(confirm, Rect::default(), &mut cx);
+        let new = a.current().unwrap();
+        assert_ne!(new, id);
+        assert_eq!((a.chats[&new].meta.provider, a.chats[&new].meta.settings.permissions), (ProviderKind::Claude, PermissionMode::Ask));
+        assert_eq!(a.chats[&new].editor.draft.text, text);
+        assert!(a.take_effects().iter().all(|effect| !matches!(effect, Effect::Agent(_) | Effect::Submit(_) | Effect::Enqueue { .. } | Effect::OpenSession { .. })));
+    }
+}

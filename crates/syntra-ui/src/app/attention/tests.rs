@@ -72,6 +72,7 @@ fn new_questions_take_priority_and_withdrawal_preserves_the_unseen_result() {
         block: BlockId(serial),
         worker: None,
         answered: false,
+        failures: 0,
     };
     let before = SessionStatus { approvals: vec![question(1)], ..Default::default() };
     let mut notice = Notice::default();

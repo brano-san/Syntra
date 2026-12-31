@@ -18,6 +18,7 @@ use windows::Watch;
 mod scan;
 mod worktrees;
 mod diff;
+mod targets;
 mod edit;
 pub(super) use edit::review;
 #[cfg(test)]
@@ -114,6 +115,8 @@ pub(super) fn inspect(cwd: &str, query: GitQuery, stop: &AtomicBool) -> Result<G
             worktrees::verify(&scan::Git::new(&root, stop)?, &tree, stop)?;
             Ok(GitData::Verified(tree))
         }
+        GitQuery::ReviewTargets => Ok(GitData::ReviewTargets(Box::new(targets::list(&scan::Git::new(&root, stop)?)?))),
+        GitQuery::ReviewBase => Ok(GitData::ReviewBase(targets::base(&scan::Git::new(&root, stop)?)?)),
         GitQuery::Files { include_untracked } => Ok(GitData::Files(Box::new(scan::read(&root, include_untracked, stop)?))),
         GitQuery::Diff { worktree, path } => {
             if root != Path::new(&worktree) {

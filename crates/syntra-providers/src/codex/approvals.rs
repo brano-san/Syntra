@@ -4,6 +4,9 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use rpc::{encode, rpc_error};
 
+const MAX_ARGUMENTS: usize = 32 << 10;
+const HIDDEN: &str = "•••";
+
 pub(super) fn supported(method: &str) -> bool {
     matches!(method, "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/permissions/requestApproval" | "item/tool/requestUserInput" | "mcpServer/elicitation/request")
 }
@@ -36,7 +39,7 @@ struct Request {
     rpc: RpcId,
     route: Route,
     identity: Identity,
-    secret: bool,
+    secrets: Vec<String>,
     choices: HashMap<String, Reply>,
 }
 
@@ -103,7 +106,7 @@ impl Options {
         }
     }
 
-    fn subject(&mut self, stream: &Stream, method: &str, v: &Value) -> Option<ApprovalSubject> {
+    fn subject(&mut self, stream: &Stream, method: &str, v: &Value, redacted: bool) -> Option<ApprovalSubject> {
         Some(match method {
             "item/commandExecution/requestApproval" => {
                 let kind = match string(v, "kind") {
@@ -181,7 +184,7 @@ impl Options {
                         }
                     }
                     let text = field(q, "question").filter(|text| !text.trim().is_empty())?;
-                    questions.push(Question { id, header: field(q, "header").unwrap_or_default(), text, free_text: choices.is_empty() || q["isOther"] == true, choices, multiple: false, secret: q["isSecret"] == true });
+                    questions.push(Question { id, header: field(q, "header").unwrap_or_default(), text, free_text: choices.is_empty() || q["isOther"] == true, choices, multiple: false, secret: q["isSecret"] == true, optional: false });
                 }
                 if questions.is_empty() {
                     return None;
@@ -196,6 +199,13 @@ impl Options {
                         self.add("accept", ApprovalChoice::AllowOnce, elicitation("accept", ApprovalResolution::Allowed));
                         ApprovalSubject::Tool { name: field(v, "serverName")?, input: format!("{}\n{}", string(v, "message")?, string(v, "url")?) }
                     }
+                    "form" | "openai/form" | "openaiForm" if tool_call(v) => {
+                        let accept = json!({"action":"accept","content":{},"_meta":null});
+                        self.add("accept", ApprovalChoice::AllowOnce, Reply::Static(accept, ApprovalResolution::Allowed));
+                        let server = field(v, "serverName").filter(|name| !name.is_empty())?;
+                        let tool = ["tool_name", "tool_title"].into_iter().filter_map(|key| field(&v["_meta"], key)).find(|name| !name.trim().is_empty() && !credential_marker(name));
+                        ApprovalSubject::Tool { name: tool.map_or_else(|| server.clone(), |tool| format!("{server}/{tool}")), input: arguments(&v["_meta"]["tool_params"], redacted) }
+                    }
                     "form" | "openai/form" | "openaiForm" => {
                         let schema = &v["requestedSchema"];
                         let questions = form_questions(schema)?;
@@ -206,11 +216,77 @@ impl Options {
                 };
                 self.add("decline", ApprovalChoice::Deny, elicitation("decline", ApprovalResolution::Denied));
                 self.add("cancel", ApprovalChoice::Deny, elicitation("cancel", ApprovalResolution::Denied));
+                if let Some(cancel) = self.options.last_mut() {
+                    cancel.detail = Some(phrase!("cancel the request", "отменить запрос").into());
+                }
                 subject
             }
             _ => return None,
         })
     }
+}
+
+fn tool_call(v: &Value) -> bool {
+    v["_meta"]["codex_approval_kind"] == "mcp_tool_call" && v["requestedSchema"]["properties"].as_object().is_none_or(serde_json::Map::is_empty)
+}
+
+fn sensitive(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    crate::credential(&key) || ["token", "secret", "api_key", "apikey", "api-key", "passwd"].iter().any(|word| key.ends_with(word))
+}
+
+fn names_secret(text: &str) -> bool {
+    let name = text.split([':', '=']).next().unwrap_or_default().trim();
+    credential_marker(text) || !name.contains(char::is_whitespace) && sensitive(name)
+}
+
+fn redact(value: &mut Value) -> bool {
+    let secret = |value: &Value| value.as_str().is_some_and(names_secret);
+    let whole = match &*value {
+        Value::Array(values) => values.iter().any(secret),
+        Value::Object(fields) => fields.values().any(secret) || fields.keys().any(|key| credential_marker(key)),
+        value => secret(value),
+    };
+    if whole {
+        *value = HIDDEN.into();
+        return true;
+    }
+    match value {
+        Value::Array(values) => values.iter_mut().fold(false, |hidden, value| redact(value) | hidden),
+        Value::Object(fields) => fields.iter_mut().fold(false, |hidden, (key, value)| {
+            if sensitive(key) && !value.is_null() {
+                *value = HIDDEN.into();
+                return true;
+            }
+            redact(value) | hidden
+        }),
+        _ => false,
+    }
+}
+
+fn arguments(params: &Value, redacted: bool) -> String {
+    if redacted && !params.is_null() {
+        return phrase!("The arguments are hidden because this chat received confidential input.", "Аргументы скрыты: в этом чате вводились секретные данные.").into();
+    }
+    if params.is_null() {
+        return phrase!("Codex did not send the arguments of this call.", "Codex не передал аргументы этого вызова.").into();
+    }
+    if crate::credential(&params.to_string()) {
+        return phrase!("The arguments are hidden because they contain data that looks like credentials.", "Аргументы скрыты: в них есть данные, похожие на секретные.").into();
+    }
+    let mut shown = params.clone();
+    let hidden = redact(&mut shown);
+    let text = serde_json::to_string_pretty(&shown).unwrap_or_default();
+    let mut input = text[..text.floor_char_boundary(MAX_ARGUMENTS.min(text.len()))].to_owned();
+    if input.len() < text.len() {
+        input.push('\n');
+        input.push_str(phrase!("The arguments are too long and are shown only in part.", "Аргументы слишком длинные и показаны не полностью."));
+    }
+    if hidden {
+        input.push('\n');
+        input.push_str(phrase!("Values that look like credentials are hidden.", "Значения, похожие на секретные данные, скрыты."));
+    }
+    input
 }
 
 fn permissions(v: &Value) -> Option<Vec<String>> {
@@ -268,6 +344,7 @@ fn elicitation(action: &str, resolution: ApprovalResolution) -> Reply {
 
 fn form_questions(schema: &Value) -> Option<Vec<Question>> {
     let mut questions = Vec::new();
+    let required = array(schema, "required");
     for (id, spec) in schema["properties"].as_object()? {
         if !matches!(string(spec, "type")?, "array" | "integer" | "number" | "boolean" | "string") {
             return None;
@@ -292,6 +369,7 @@ fn form_questions(schema: &Value) -> Option<Vec<Question>> {
             free_text: choices.is_empty(),
             choices,
             secret: spec["format"] == "password" || spec["writeOnly"] == true,
+            optional: !required.iter().any(|key| key == id),
         });
     }
     Some(questions)
@@ -390,7 +468,7 @@ impl CodexAdapter {
             return;
         }
         let mut options = Options::default();
-        let Some(subject) = options.subject(stream, method, &v).filter(|_| !options.options.is_empty()) else {
+        let Some(subject) = options.subject(stream, method, &v, table.secret_sent).filter(|_| !options.options.is_empty()) else {
             table.reject(out, owner, rpc, -32602);
             return;
         };
@@ -410,8 +488,11 @@ impl CodexAdapter {
         if let Some(root) = string(&v, "grantRoot") {
             reason = Some(format!("{}\n{}: {root}", reason.unwrap_or_default(), phrase!("Allow writes for this session", "Разрешить запись на время сеанса")));
         }
-        let secret = matches!(&subject,ApprovalSubject::Questions(q) if q.iter().any(|q|q.secret));
-        table.open.insert(id, Request { secret, rpc, route: stream.route.clone(), identity, choices: options.replies });
+        let secrets = match &subject {
+            ApprovalSubject::Questions(questions) => questions.iter().filter(|question| question.secret).map(|question| question.id.clone()).collect(),
+            _ => Vec::new(),
+        };
+        table.open.insert(id, Request { secrets, rpc, route: stream.route.clone(), identity, choices: options.replies });
         stream.route.emit(out, AgentEvent::ApprovalRequested(ApprovalRequest { id, operation, blocking: v["isBlocking"] != false, subject, reason, options: options.options }));
     }
 }
@@ -432,11 +513,16 @@ impl Approvals {
             reject(out, session, None, RejectReason::StaleApproval, None);
             return;
         };
-        let Some((result, resolution)) = req.choices.get(option).and_then(|r| r.build(answers)) else {
+        let choice = req.choices.get(option);
+        let secret = req.secrets.iter().filter_map(|id| answers.0.get(id)).flatten().any(|value| !value.is_empty());
+        let Some((result, resolution)) = choice.and_then(|r| r.build(answers)) else {
+            if choice.is_some() {
+                out.emit(session, Scope::Foreground, notice(Severity::Warning, phrase!("Check the answers. Fill in the required fields and use digits in number fields.", "Проверьте ответы. Заполните обязательные поля, а в числовых полях используйте цифры.")));
+            }
             req.route.emit(out, AgentEvent::ApprovalReplyFailed { id, retryable: true });
             return;
         };
-        self.secret_sent |= req.secret && resolution == ApprovalResolution::Answered;
+        self.secret_sent |= secret && resolution == ApprovalResolution::Answered;
         let mut reply = json!({"id":req.rpc});
         reply["result"] = result;
         let bytes = encode(&reply);

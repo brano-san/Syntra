@@ -470,6 +470,7 @@ impl App {
                         rows.push(row(L::SaveChat, A::Open(Panel::Export(id))));
                     }
                     rows.extend(self.transfer_item(id));
+                    rows.extend(self.peer_review_item(id));
                     if let Some(point) = c.meta.history.branch.as_ref() {
                         if let Some(parent) = self.chats.get(&point.parent).filter(|p| p.meta.root == c.meta.root && p.meta.provider == c.meta.provider && p.blocks >= point.through) {
                             rows.push(Item::new(if l.0 { "К месту ветвления" } else { "Show fork point" }, A::Reveal(point.parent, point.through.checked_sub(1).map(BlockId))).value(&parent.title(l)));
@@ -976,7 +977,14 @@ impl App {
         };
         let available = ((max - header - 6. * k) / line).floor().max(1.) * line;
         let body = if providers.is_some() { 360. * k } else { rows_h };
-        let h = body.min(available).min(if center || metrics || pop.kind == Panel::Quota { rows_h } else { 360. * k }) + header + 6. * k;
+        let h = body.min(available).min(if center || metrics || pop.kind == Panel::Quota {
+            rows_h
+        } else if matches!(pop.kind, Panel::Chat(_)) {
+            420. * k
+        } else {
+            360. * k
+        }) + header
+            + 6. * k;
         let (x, y) = if matches!(pop.kind, Panel::Link(..)) && (anchor != Rect::default() || pop.link_text.is_some()) {
             let gap = 8. * k;
             let x = if anchor == Rect::default() {

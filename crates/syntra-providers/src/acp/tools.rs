@@ -1,4 +1,5 @@
 use super::*;
+pub(super) use syntra_core::command::credential_marker as credentials;
 
 pub(super) struct Tool {
     pub key: NativeId,
@@ -14,16 +15,6 @@ pub(super) struct Tool {
     duration_ms: Option<u64>,
     streams: Option<CommandStreams>,
     hidden: bool,
-}
-
-pub(super) fn credentials(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    let prefixed = ["bearer ", "bearer\t", "sk-", "ghp_", "github_pat_", "-----begin private key", "-----begin rsa private key", "-----begin openssh private key"];
-    if prefixed.iter().any(|&prefix| text.match_indices(prefix).any(|(i, _)| i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric())) {
-        return true;
-    }
-    let fields = ["authorization", "cookie", "password", "access_token", "refresh_token", "client_secret", "api_key", "api-key", "apikey"];
-    fields.iter().any(|&field| text.match_indices(field).any(|(at, name)| text[at + name.len()..].trim_start_matches(['"', '\'', ' ', '\t']).starts_with([':', '='])))
 }
 
 fn operation_kind(kind: &str) -> OperationKind {

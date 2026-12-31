@@ -99,6 +99,27 @@ pub enum GitQuery {
     VerifyWorktree(Worktree),
     Files { include_untracked: bool },
     Diff { worktree: String, path: String },
+    ReviewTargets,
+    ReviewBase,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewTargets {
+    pub branches: Vec<String>,
+    pub commits: Vec<ReviewCommit>,
+    pub partial: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCommit {
+    pub sha: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewBase {
+    pub commit: String,
+    pub against: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +129,8 @@ pub enum GitData {
     Files(Box<GitStats>),
     Diff(Box<DiffSnapshot>),
     Edit(Box<EditResult>),
+    ReviewTargets(Box<ReviewTargets>),
+    ReviewBase(ReviewBase),
 }
 
 impl GitData {
@@ -116,6 +139,8 @@ impl GitData {
         match self {
             Self::Worktrees(trees) => trees.iter().map(size).sum(),
             Self::Verified(tree) => size(tree),
+            Self::ReviewTargets(targets) => targets.branches.iter().map(|name| name.capacity() + size_of::<String>()).sum::<usize>() + targets.commits.iter().map(|commit| commit.sha.capacity() + commit.title.capacity() + size_of::<ReviewCommit>()).sum::<usize>(),
+            Self::ReviewBase(base) => base.commit.capacity() + base.against.capacity() + size_of::<ReviewBase>(),
             Self::Edit(edit) => match &**edit {
                 EditResult::Preview { version, lines } => lines.iter().map(|line| line.capacity() + size_of::<String>()).sum::<usize>() + version.path.capacity() + 256,
                 _ => size_of::<EditResult>(),

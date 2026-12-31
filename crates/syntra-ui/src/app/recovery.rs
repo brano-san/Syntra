@@ -85,6 +85,13 @@ impl App {
         let mut rows = vec![Item::new(format!("{provider} · {model}"), Action::Disabled).value(&format!("{} · {project}", l.target(&chat.meta.root.target))).help(if chat.meta.isolated_root() { l.t(L::Projectless) } else { chat.meta.root.path.as_ref() })];
         let (label, action) = if recipient.is_some() {
             rows.push(Item::new(say("Check for secrets. Only this text goes into the new draft.", "Проверьте текст на секреты. В новый черновик попадёт только этот текст."), Action::Disabled).decor(Decor::Footnote));
+            rows.push(
+                Item::new(
+                    say("The new chat uses the same folder. There is no read-only guarantee: check each request before allowing it.", "Новый чат откроется в той же папке. Режим «Только чтение» не включён: проверяйте каждый запрос перед разрешением."),
+                    Action::Disabled,
+                )
+                .decor(Decor::Footnote),
+            );
             (say("Create draft · Ask for approval", "Создать черновик · Запрашивать разрешения"), Action::AddContext(popup.field, popup.editor.draft.revision))
         } else if review.imported() {
             rows.push(Item::new(say("Check the account before sending. The local copy cannot verify it.", "Перед отправкой проверьте аккаунт. Локальная копия его не подтверждает."), Action::Disabled).decor(Decor::Footnote));

@@ -3,6 +3,7 @@ mod slash;
 mod external;
 mod native;
 mod codex;
+mod targets;
 pub(super) use codex::CodexResult;
 pub(super) use native::Report;
 
@@ -91,6 +92,7 @@ pub(super) struct Suggestions {
     status: Option<L>,
     bounds: Rect,
     commands: Vec<slash::Command>,
+    review: Option<targets::Review>,
     navigated: bool,
 }
 
@@ -111,6 +113,7 @@ impl Suggestions {
             status: None,
             bounds: Rect::default(),
             commands: Vec::new(),
+            review: None,
             navigated: false,
         }
     }
@@ -125,7 +128,14 @@ impl Suggestions {
         let draft = &chat.editor.draft;
         chat.meta.root == self.root && draft.revision == self.revision && draft.cursor == self.end && chat.editor.selection().is_empty()
     }
+    fn highlighted(&self) -> bool {
+        self.review.is_none() || self.navigated || self.query.is_empty()
+    }
     fn step(&mut self, by: isize) {
+        if !self.highlighted() {
+            self.navigated = true;
+            return;
+        }
         self.navigated = true;
         self.selected = self.selected.saturating_add_signed(by).min(self.rows.len().saturating_sub(1));
     }
@@ -323,6 +333,13 @@ impl App {
         if !self.settings.enabled(chat.meta.provider) || !chat.editor.selection().is_empty() {
             return;
         }
+        if self.suggest_review(session, inserted, &mut previous) {
+            return;
+        }
+        previous = previous.filter(|p| p.review.is_none());
+        let Some(chat) = self.chats.get(&session) else { return };
+        let draft = &chat.editor.draft;
+        let root = &chat.meta.root;
         let prefix = &draft.text[..end];
         let skill = prefix.starts_with('$') && chat.meta.provider == ProviderKind::Codex;
         if end == draft.text.len() && end <= 97 && (skill || prefix.starts_with('/')) && !prefix.contains(char::is_whitespace) && (inserted >= end || previous.as_ref().is_some_and(|p| !p.commands.is_empty())) {
@@ -453,8 +470,29 @@ impl App {
                             }
                         }
                     }
+                    let (session, review) = (p.session, cmd.name() == "review");
                     self.suggestions = None;
+                    if review {
+                        self.suggest_review(session, usize::MAX, &mut None);
+                    }
                     return true;
+                }
+                if p.review.is_some() {
+                    if key == Key::Enter && !p.navigated {
+                        self.suggestions = None;
+                        return false;
+                    }
+                    if key == Key::Tab && (repeat || !p.highlighted()) {
+                        p.navigated = true;
+                        return true;
+                    }
+                    let (session, row) = (p.session, p.selected);
+                    if key == Key::Tab {
+                        if let Some(review) = self.suggestions.take().and_then(|p| p.review) {
+                            self.complete_review(session, &review, row);
+                        }
+                        return true;
+                    }
                 }
                 if key == Key::Enter && !p.navigated && p.commands.get(p.selected).is_some_and(|c| !c.name().eq_ignore_ascii_case(&p.query)) {
                     self.suggestions = None;
@@ -509,6 +547,12 @@ impl App {
             }
             return;
         }
+        if let Some(review) = &p.review {
+            if self.complete_review(p.session, review, row) {
+                self.dispatch_slash(p.session, cx);
+            }
+            return;
+        }
         let path = &p.rows[row];
         let mut text = String::new();
         if chat.meta.provider == ProviderKind::Claude {
@@ -545,13 +589,16 @@ impl App {
         ui.gfx.dl.round_rect(rect, p.input, 10. * k);
         ui.gfx.dl.outline(rect, p.border, 10. * k, k);
         let (label, help) = if s.commands.is_empty() { (L::MentionFiles, L::MentionHelp) } else { (L::SlashCommands, L::SlashHelp) };
-        let status = l.t(s.status.unwrap_or(help));
-        self.surface.group(Role::List, l.t(label), rect, Region::Composer, s.request);
+        let review = s.review.as_ref().map(|review| (review.status(l), review.failed()));
+        let status = review.as_ref().map_or_else(|| l.t(s.status.unwrap_or(help)), |(status, _)| status.as_str());
+        let failed = s.status == Some(L::MentionFailed) || review.as_ref().is_some_and(|(_, failed)| *failed);
+        let title = if review.is_none() { l.t(label) } else { ui.say("Review target", "Что проверить") };
+        self.surface.group(Role::List, title, rect, Region::Composer, s.request);
         self.surface.put(rect, Action::Disabled, Role::Status, status);
         s.first = s.first.min(s.selected).max((s.selected + 1).saturating_sub(count)).min(s.rows.len().saturating_sub(count));
         for (i, path) in s.rows.iter().enumerate().skip(s.first).take(count) {
             let r = Rect::new(rect.x + 4. * k, rect.y + 4. * k + row * (i - s.first) as f32, rect.w - 8. * k, row);
-            let selected = i == s.selected;
+            let selected = i == s.selected && s.highlighted();
             if selected || ui.hovered(r) {
                 ui.gfx.dl.round_rect(r, if selected { p.selection } else { p.hover }, 6. * k)
             }
@@ -561,7 +608,7 @@ impl App {
                 let (name, detail) = path.split_once(" · ").unwrap_or((command.name(), ""));
                 ui.label(Rect::new(text.x, text.y, column - 6. * k, text.h), name, Style::Control, p.text);
                 ui.label(Rect::new(text.x + column, text.y, text.w - column, text.h), detail, Style::Control, if selected { p.text } else { p.secondary });
-            } else if let Some((dir, name)) = path.rsplit_once('/') {
+            } else if let Some((dir, name)) = path.rsplit_once('/').filter(|_| s.review.is_none()) {
                 let file_width = ui.measure(name, Style::Control).min(text.w);
                 let folder_width = ui.measure(&path[..dir.len() + 1], Style::Control).min((text.w - file_width - 2. * k).max(0.));
                 let dir_color = if selected { p.text } else { p.secondary };
@@ -584,7 +631,7 @@ impl App {
                 width = (width - w - 8. * k).max(0.);
                 ui.label(Rect::new(r.right() - w, r.y, w, r.h), &position, Style::Caption, p.secondary);
             }
-            ui.label(Rect::new(r.x, r.y, width, r.h), status, Style::Caption, if s.status == Some(L::MentionFailed) { p.red } else { p.secondary });
+            ui.label(Rect::new(r.x, r.y, width, r.h), status, Style::Caption, if failed { p.red } else { p.secondary });
         }
     }
 }

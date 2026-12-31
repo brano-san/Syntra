@@ -115,6 +115,7 @@ fn chat(index: usize, meta: &SessionMeta, now: i64, with_question: bool) -> (Bat
                         multiple: false,
                         free_text: true,
                         secret: false,
+                        optional: false,
                     }]),
                     reason: None,
                     blocking: true,

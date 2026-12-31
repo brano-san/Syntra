@@ -354,6 +354,7 @@ impl App {
                 self.navigation.update(root, stats);
             }
             Update::GitData { request, data } => {
+                let Some(data) = self.review_targets(request, data).and_then(|data| self.peer_review_base(request, data)) else { return };
                 let (data, reason) = match data {
                     Ok(data) => (Some(data), None),
                     Err(message) => (None, Some(message)),

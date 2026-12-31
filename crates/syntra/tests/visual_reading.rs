@@ -160,7 +160,7 @@ fn questions(answered: bool) -> Body {
         .into_iter()
         .map(|(label, description)| QuestionChoice { label: label.into(), description: description.into() })
         .collect();
-    let item = Question { id: "platform".into(), header: "Test matrix".into(), text: "Which environments should we include?".into(), multiple: true, choices, free_text: true, secret: false };
+    let item = Question { id: "platform".into(), header: "Test matrix".into(), text: "Which environments should we include?".into(), multiple: true, choices, free_text: true, secret: false, optional: false };
     approval(ApprovalSubject::Questions(vec![item]), vec![ApprovalChoice::Answer, ApprovalChoice::Deny], answered.then_some(ApprovalResolution::Answered))
 }
 
@@ -315,7 +315,7 @@ fn render(stage: &mut Stage, pages: Vec<Page>, ru: bool, dark: bool, name: &str,
         for (n, body) in page.blocks.into_iter().enumerate() {
             let id = BlockId(n as u32);
             if let Body::Approval { request, resolution: None, .. } = &body {
-                status.approvals.push(PendingApproval { block: id, request: request.clone(), worker: None, answered: false })
+                status.approvals.push(PendingApproval { block: id, request: request.clone(), worker: None, answered: false, failures: 0 })
             }
             let block = Arc::new(Block { id, body, revision: 1, at_ms: 0 });
             changes.push(Change::Block { stream: Scope::Foreground, patch: Patch::Put { meta: BlockMeta::of(&block), block } });

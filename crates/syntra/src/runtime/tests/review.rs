@@ -41,7 +41,7 @@ fn drain(e: &mut Engine, conn: ConnectionId) {
 
 fn review(e: &Engine, parent: SessionId, request: u64) -> Effect {
     let slot = &e.sessions[&parent];
-    Effect::ReviewSession { parent, request, connection: slot.connection().unwrap(), source: slot.meta.external_id.clone().unwrap(), profile: e.quota.profile(&slot.scope()) }
+    Effect::ReviewSession { parent, request, connection: slot.connection().unwrap(), source: slot.meta.external_id.clone().unwrap(), profile: e.quota.profile(&slot.scope()), args: String::new() }
 }
 
 fn requests(log: &Log, method: &str) -> Vec<Value> {
@@ -208,5 +208,48 @@ fn separate_review_is_rechecked_before_writing_after_provider_is_disabled() {
         assert!(requests(&log, "review/start").is_empty());
         assert_eq!(requests(&log, "thread/start").len(), usize::from(!before_open));
         assert!(e.reviews.is_empty());
+    }
+}
+
+#[test]
+fn chosen_target_reaches_only_the_separate_thread() {
+    for (args, target) in [
+        ("--base main", json!({"type":"baseBranch","branch":"main"})),
+        ("--commit 1234567abc", json!({"type":"commit","sha":"1234567abc"})),
+        ("--base task-42", json!({"type":"baseBranch","branch":"task-42"})),
+        ("--base fix/password-reset", json!({"type":"baseBranch","branch":"fix/password-reset"})),
+    ] {
+        let (mut e, log, conn) = sessions("syntra/0.177.4 (test)");
+        let mut call = review(&e, A, 1);
+        if let Effect::ReviewSession { args: chosen, .. } = &mut call {
+            *chosen = args.into();
+        }
+        e.effect(call);
+        drain(&mut e, conn);
+        let start = requests(&log, "thread/start").pop().unwrap();
+        input(&mut e, conn, opened(&start, "review-a"));
+        drain(&mut e, conn);
+        let (_, ticket) = created(&log, A);
+        ack(&mut e, ticket);
+        drain(&mut e, conn);
+        let calls = requests(&log, "review/start");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["params"], json!({"threadId":"review-a","delivery":"inline","target":target}));
+        assert!(requests(&log, "turn/start").is_empty());
+        assert!(e.sessions[&A].state.transcript().is_empty() && e.sessions[&A].state.status().turn.is_none());
+    }
+}
+
+#[test]
+fn separate_review_refuses_custom_instructions_and_unknown_options() {
+    for args in ["check the parser", "--base ", "--base main task", "--base --all", "--commit main", "--unknown", "--base password=synthetic-marker", "--base sk-synthetic-marker"] {
+        let (mut e, log, conn) = sessions("syntra/0.177.4 (test)");
+        let mut call = review(&e, A, 1);
+        if let Effect::ReviewSession { args: chosen, .. } = &mut call {
+            *chosen = args.into();
+        }
+        e.effect(call);
+        drain(&mut e, conn);
+        assert!(requests(&log, "thread/start").is_empty(), "{args}");
     }
 }

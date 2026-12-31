@@ -41,6 +41,9 @@ impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self.message.as_str() {
             "CLI maintenance requires host protocol 7" => phrase!("Update the Syntra helper to check CLI versions.", "Обновите помощник Syntra для проверки версий CLI."),
+            "review base unavailable" => {
+                phrase!("Could not find the commit to compare with. The project needs a main or master branch that shares history with the current one.", "Не удалось определить коммит для сравнения. В проекте нужна ветка main или master с общей историей.")
+            }
             "file not found" => phrase!("File or folder not found. Check whether it was moved or deleted.", "Файл или папка не найдены. Проверьте, не переместили ли их или не удалили."),
             "working folder unavailable" => phrase!("Cannot open the working folder. Check its location and permissions in the selected environment.", "Рабочая папка недоступна. Проверьте её расположение и права в выбранной среде."),
             "storage full" => phrase!("No space left. Free space on the destination drive or check your quota.", "Нет места для записи. Освободите место на целевом диске или проверьте квоту."),
@@ -114,7 +117,13 @@ impl fmt::Display for HostError {
             "host closed or queue full" | "request already active or upload capacity exhausted" | "request queue full" | "process limit or duplicate id" => {
                 phrase!("The host cannot start another task. Wait for active tasks to finish and check the connection.", "Исполнитель не может запустить ещё одну задачу. Дождитесь окончания текущих задач и проверьте подключение.")
             }
-            "incompatible host protocol" | "File review requires host protocol 5" | "Git inspection requires host protocol 4" | "Commands require host protocol 3" | "Git counters require host protocol 2" => {
+            "incompatible host protocol"
+            | "Profile images require host protocol 10"
+            | "Review targets require host protocol 10"
+            | "File review requires host protocol 5"
+            | "Git inspection requires host protocol 4"
+            | "Commands require host protocol 3"
+            | "Git counters require host protocol 2" => {
                 phrase!("The helper protocol is incompatible. Update Syntra and reconnect the environment.", "Версия протокола помощника несовместима. Обновите Syntra и заново подключите среду.")
             }
             _ => fallback(self.kind),

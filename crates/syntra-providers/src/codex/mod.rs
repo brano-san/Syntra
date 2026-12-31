@@ -71,6 +71,8 @@ pub struct CodexAdapter {
     models: Vec<ModelDefaults>,
     streams: HashMap<Arc<str>, Stream>,
     detached: VecDeque<Arc<str>>,
+    retired: VecDeque<workers::Retired>,
+    child_added: bool,
     buffered: VecDeque<threads::Deferred>,
     buffered_bytes: usize,
     approvals: approvals::Approvals,
@@ -122,6 +124,8 @@ impl CodexAdapter {
             models: Vec::new(),
             streams: HashMap::new(),
             detached: VecDeque::new(),
+            retired: VecDeque::new(),
+            child_added: false,
             buffered: VecDeque::new(),
             buffered_bytes: 0,
             approvals: Default::default(),
@@ -151,20 +155,29 @@ impl CodexAdapter {
             if let Some(command) = state.queued {
                 reject(out, session, message_key(&command), RejectReason::Refused, None);
             }
+            let mut threads: Vec<_> = self.retired.iter().filter(|old| old.session == session).map(|old| old.worker.id.0.clone()).collect();
+            self.retired.retain(|old| old.session != session);
             self.streams.retain(|thread, stream| {
                 if stream.route.session != session {
                     return true;
                 }
-                if self.detached.len() == 4096 {
-                    self.detached.pop_front();
-                }
-                self.detached.push_back(thread.clone());
+                threads.push(thread.clone());
                 false
             });
+            for thread in threads {
+                self.forget(thread);
+            }
             self.approvals.detach(session, out);
             self.pending.retain(|_, p| p.session() != Some(session));
             out.emit(session, Scope::Foreground, AgentEvent::Disconnected { reason, detail, resumable });
         }
+    }
+
+    fn forget(&mut self, thread: Arc<str>) {
+        if self.detached.len() == 4096 {
+            self.detached.pop_front();
+        }
+        self.detached.push_back(thread);
     }
 
     fn close(&mut self, reason: DisconnectReason, detail: String, out: &mut Outbox) {
@@ -296,9 +309,9 @@ impl Adapter for CodexAdapter {
 
     fn line(&mut self, now_ms: i64, line: &[u8], out: &mut Outbox) {
         if self.phase != Phase::Closed {
-            let count = self.streams.len();
+            self.child_added = false;
             self.receive(now_ms, line, out);
-            if self.streams.len() > count && !self.buffered.is_empty() {
+            if self.child_added && !self.buffered.is_empty() {
                 self.replay(out);
             }
         }
