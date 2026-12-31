@@ -94,11 +94,20 @@ impl Rich {
             self.push(text, range, style);
             return;
         }
+        if style.code && text.contains(' ') && text.split_once(' ').is_some_and(|(first, _)| first.contains(['/', '\\'])) && !text.contains(['=', ';', '"', '\n']) && is_link(text, true) {
+            self.push(text, range, &Style { link: Some(text.into()), ..style.clone() });
+            return;
+        }
         let mut first = 0;
         let mut offset = 0;
         for token in text.split_inclusive(char::is_whitespace) {
             let t = token.trim_end().trim_start_matches(['(', '<', '"', '\'']);
-            let link = t.trim_end_matches(['.', ',', ';', ':', '!', ')', '>', '"', '\'', '?']);
+            let mut link = t.trim_end_matches(['.', ',', ';', ':', '!', '>', '"', '\'', '?']);
+            if link.ends_with(')') {
+                let extra = link.matches(')').count().saturating_sub(link.matches('(').count());
+                let trim = extra.min(link.len() - link.trim_end_matches(')').len());
+                link = &link[..link.len() - trim];
+            }
             if is_link(link, style.code) {
                 let i = offset + token.trim_end().len() - t.len();
                 self.push(&text[first..i], range.start + first..range.start + i, style);
@@ -112,8 +121,13 @@ impl Rich {
 }
 
 fn is_link(link: &str, code: bool) -> bool {
-    if ["https://", "http://", "file:///"].iter().any(|scheme| link.starts_with(scheme)) {
+    if ["https://", "http://", "file:///"].iter().any(|scheme| link.get(..scheme.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))) {
         return true;
+    }
+    if let Some((prefix, suffix)) = link.split_once(':') {
+        if prefix.len() > 1 && prefix.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) && !suffix.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            return false;
+        }
     }
     let path = link.rsplitn(3, ':').find(|s| s.parse::<u32>().is_err()).unwrap_or_default();
     let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -121,7 +135,7 @@ fn is_link(link: &str, code: bool) -> bool {
     let nested = path.matches('/').count() > usize::from(!code) && path.chars().any(char::is_alphabetic) && path.split('/').all(|part| !part.is_empty());
     link.len() <= 4096
         && !link.contains("://")
-        && (extension || ["./", "../"].iter().any(|p| path.starts_with(p)) || path.strip_prefix('/').is_some_and(|rest| rest.trim_end_matches('/').contains('/')) || link.contains('\\') || path.contains('/') && (path != link || nested))
+        && (extension || ["./", "../"].iter().any(|p| path.starts_with(p)) || path.strip_prefix('/').is_some_and(|rest| rest.trim_end_matches('/').contains('/')) || link.trim_start_matches('\\').contains('\\') || path.contains('/') && (path != link || nested))
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -133,6 +147,7 @@ pub(crate) enum Kind {
         row: usize,
         column: usize,
         table: usize,
+        at: usize,
     },
     Code {
         language: String,
@@ -352,7 +367,18 @@ impl Markdown {
         let mut builder = Builder::default();
         let mut depth = 0usize;
         let mut open = None;
-        for (event, span) in parser.into_offset_iter() {
+        let mut events = parser.into_offset_iter().peekable();
+        while let Some((mut event, mut span)) = events.next() {
+            if matches!(&event,Event::Text(s) if s.as_ref()==&src[start+span.start..start+span.end]) {
+                while let Some((Event::Text(s), next)) = events.peek() {
+                    if next.start != span.end || s.as_ref() != &src[start + next.start..start + next.end] {
+                        break;
+                    }
+                    span.end = next.end;
+                    events.next();
+                }
+                event = Event::Text(src[start + span.start..start + span.end].into());
+            }
             let range = start + span.start..start + span.end;
             if depth == 0 && (range.start == 0 || src[..range.start].ends_with("\n\n")) {
                 self.committed = self.parts.len();
@@ -485,7 +511,7 @@ impl Builder {
                 self.row = 0;
                 self.col = 0
             }
-            Start(Tag::TableCell) => self.part.kind = Kind::Cell { row: self.row, column: self.col, table: self.table },
+            Start(Tag::TableCell) => self.part.kind = Kind::Cell { row: self.row, column: self.col, table: self.table, at: range.start },
             End(TagEnd::TableCell) => {
                 self.finish(parts);
                 self.col += 1

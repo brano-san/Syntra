@@ -62,7 +62,7 @@ pub(super) enum Draw {
     Border(Color, f32),
     Toggle(bool, Color),
     Button(String, Color),
-    Picture(Picture, ImageSource),
+    Picture(Picture, ImageSource, f32, f32),
 }
 
 pub(super) struct Item {
@@ -249,9 +249,16 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                 if row > 0 && !text.is_empty() {
                     numeric[column] &= text.chars().any(|c| c.is_ascii_digit()) && text.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || "+-−,%.eE".contains(c));
                 }
-                let mut style = self.ui.style(role);
-                style.bold = row == 0;
-                widths[column] = widths[column].max(self.ui.gfx.measure(text, style).ceil() + 2. * pad + 1.);
+                let width = cell
+                    .rich
+                    .runs
+                    .iter()
+                    .map(|run| {
+                        let font = cache::run_font(self.ui, role, &run.style);
+                        self.ui.gfx.measure(&cell.rich.text[run.shown.clone()], font)
+                    })
+                    .sum::<f32>();
+                widths[column] = widths[column].max(width.ceil() + 2. * pad + 1.);
             }
         }
         let total: f32 = widths.iter().sum();
@@ -282,7 +289,9 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
             let mut cell_rect = rect.inset(pad, pad / 2.);
             if numeric[column] {
                 let w = layout.layout.lines().first().map_or(0., |l| l.width);
-                cell_rect.x += (cell_rect.w - w).max(0.);
+                let shift = (cell_rect.w - w).max(0.);
+                cell_rect.x += shift;
+                cell_rect.w -= shift;
             }
             self.item(cell_rect, Draw::Text(Leaf::Text, layout), None);
             for item in &mut self.scene.items[first..] {

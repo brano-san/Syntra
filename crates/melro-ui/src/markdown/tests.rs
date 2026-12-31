@@ -78,3 +78,32 @@ fn lines_stay_apart_and_words_are_not_files() {
         assert!(is_link(path, false), "{path}");
     }
 }
+
+#[test]
+fn prose_links_keep_balanced_parentheses_and_code_paths() {
+    let md = Markdown::parse(r#"Cost $x = \sqrt{n}$ (https://example.org/a_(b)). `C:\work\Мой файл.rs:2:5` and `src/новый файл.rs`."#);
+    let links: Vec<_> = md.parts[0].rich.runs.iter().filter_map(|r| r.style.link.as_deref()).collect();
+    assert_eq!(links, [r"https://example.org/a_(b)", r"C:\work\Мой файл.rs:2:5", "src/новый файл.rs"]);
+    assert!(!is_link("javascript:demo.txt", false));
+}
+
+#[test]
+fn empty_cells_survive_partial_and_whole_rows() {
+    let src = "|A|B|C|\n|-|-|-|\n||two||\n|four||six|";
+    let doc = Markdown::parse(src);
+    assert_eq!(visible(&doc, src), "A\tB\tC\n\ttwo\t\nfour\t\tsix");
+    let mut out = String::new();
+    markdown_text(&doc, src, src.find("two").unwrap() as u64..src.find("six").unwrap() as u64 + 1, &mut out);
+    assert_eq!(out, "two\t\nfour\t\ts");
+}
+
+#[test]
+fn incomplete_table_link_and_fence_match_live_parse() {
+    let src = "Обзор\n\n| A | B |\n|---|---|\n| one | [two](doc.md) |\n\n[trace](path.md)\n\n```rust\nlet a = 12;\n```";
+    let mut streamed = Markdown::default();
+    for (at, c) in src.char_indices() {
+        let partial = &src[..at + c.len_utf8()];
+        streamed.append(partial);
+        assert_eq!(streamed.parts, Markdown::parse(partial).parts, "{partial:?}");
+    }
+}

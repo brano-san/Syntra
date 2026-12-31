@@ -124,8 +124,13 @@ pub(super) struct Laid {
 }
 
 pub(super) fn code_font<B: TextBackend>(ui: &Ui<'_, B>) -> melro_gfx::text::FontStyle {
-    let mut font = ui.style(TextRole::Code);
-    font.size_q = ui.style(TextRole::Prose).size_q;
+    ui.style(TextRole::Code)
+}
+
+pub(super) fn run_font<B: TextBackend>(ui: &Ui<'_, B>, role: TextRole, style: &crate::markdown::Style) -> melro_gfx::text::FontStyle {
+    let mut font = if style.code { code_font(ui) } else { ui.style(role) };
+    font.bold |= style.strong;
+    font.italic = style.emphasis;
     font
 }
 
@@ -133,9 +138,7 @@ fn spans<B: TextBackend>(ui: &Ui<'_, B>, rich: &Rich, role: TextRole, color: Col
     rich.runs
         .iter()
         .map(|r| {
-            let mut font = if r.style.code || role == TextRole::Code { code_font(ui) } else { ui.style(role) };
-            font.bold |= r.style.strong;
-            font.italic = r.style.emphasis;
+            let font = run_font(ui, role, &r.style);
             let mut span = Span::new(r.shown.clone(), font, if r.style.link.is_some() { ui.palette.blue } else { code::tone(ui.palette, r.style.tone, color) });
             span.underline = r.style.link.is_some();
             span.strike = r.style.strike;
@@ -200,7 +203,8 @@ impl Cache {
             }
         }
         let (tick, cached) = self.text.entry(key).or_insert_with(|| {
-            let layout = TextLayout::new(width, ui.line_height(role), code_font(ui).px() * 2.4, wrap);
+            let tab = if role == TextRole::Code { (ui.gfx.measure("0", code_font(ui)) * 256.).round() / 64. } else { code_font(ui).px() * 2.4 };
+            let layout = TextLayout::new(width, ui.line_height(role), tab, wrap);
             (self.tick, Rc::new(Laid { format, rich: rich.clone(), layout, spans: spans(ui, rich, role, color) }))
         });
         *tick = self.tick;

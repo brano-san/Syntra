@@ -50,6 +50,7 @@ fn write(out: &mut String, text: &str, join: &str) {
 }
 
 pub(crate) fn markdown_text(doc: &Markdown, src: &str, range: Range<u64>, out: &mut String) {
+    let mut previous_row = None;
     for part in &doc.parts {
         let r = &part.rich;
         let a = r.visible(range.start as usize);
@@ -57,7 +58,18 @@ pub(crate) fn markdown_text(doc: &Markdown, src: &str, range: Range<u64>, out: &
         let text = r.text.get(a..b).unwrap_or_default();
         match &part.kind {
             Kind::Code { content, .. } if r.text.is_empty() => write(out, cut(&src[content.clone()], content.start as u64, &range), "\n"),
-            Kind::Cell { column, .. } if *column > 0 => write(out, text, "\t"),
+            Kind::Cell { row, table, at, .. } => {
+                if text.is_empty() && (!r.text.is_empty() || !range.contains(&(*at as u64))) {
+                    continue;
+                }
+                if previous_row == Some((*table, *row)) {
+                    out.push('\t');
+                } else if previous_row.is_some() || !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                previous_row = Some((*table, *row));
+                out.push_str(text);
+            }
             Kind::Rule => {}
             _ if !text.is_empty() => {
                 if !out.is_empty() && !out.ends_with('\n') {
