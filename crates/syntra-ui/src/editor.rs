@@ -4,7 +4,8 @@ use syntra_gfx::input::{Key, Mods, Preedit};
 use smallvec::SmallVec;
 use syntra_gfx::paragraph::{Span, TextLayout};
 use syntra_gfx::render::Rect;
-use syntra_gfx::text::TextBackend;
+use syntra_gfx::shell::WindowCx;
+use syntra_gfx::text::{FontStyle, TextBackend};
 use std::borrow::Cow;
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -24,6 +25,12 @@ struct Edit {
     before: (usize, usize),
     after: usize,
 }
+#[derive(Clone, Copy)]
+pub(crate) struct Metrics {
+    area: Rect,
+    style: FontStyle,
+    line: f32,
+}
 #[derive(Default)]
 pub(crate) struct Editor {
     pub draft: Draft,
@@ -37,6 +44,7 @@ pub(crate) struct Editor {
     run: Run,
     stops: Vec<(usize, Rect)>,
     viewport: Rect,
+    font: Option<(FontStyle, f32)>,
     scroll: f32,
     maximum: f32,
     reveal: bool,
@@ -153,15 +161,70 @@ impl Editor {
     fn caret_row(&self) -> Option<Rect> {
         self.stops.iter().find(|p| p.0 == self.draft.cursor).map(|p| p.1)
     }
-    pub fn needs_layout(&self, k: Key, m: Mods) -> bool {
+    fn needs_layout(&self, k: Key, m: Mods) -> bool {
         match k {
             Key::Up | Key::Down | Key::PageUp | Key::PageDown => self.vertical(k).is_none(),
             Key::Home | Key::End => !m.ctrl && self.caret_row().is_none(),
             _ => false,
         }
     }
-    pub fn show_caret(&mut self) {
+    pub fn metrics(&self) -> Option<Metrics> {
+        self.font.map(|(style, line)| Metrics { area: self.viewport, style, line })
+    }
+    pub fn arrange(&mut self, k: Key, m: Mods, nearby: Option<Metrics>, cx: &mut dyn WindowCx) {
+        if self.draft.text.is_empty() || !self.preedit.text.is_empty() || !self.needs_layout(k, m) {
+            return;
+        }
+        let Some(Metrics { area, style, line }) = self.metrics().or(nearby) else { return };
+        let window = self.window(self.draft.cursor);
+        let Some(layout) = cx.text_layout(&self.draft.text[window.clone()], style, area.w, line) else { return };
         self.reveal = true;
+        self.page = None;
+        self.place(&layout, area, line, window.clone(), self.draft.cursor - window.start, false);
+    }
+    fn window(&self, origin: usize) -> Range<usize> {
+        let full = &self.draft.text;
+        if full.len() <= 32768 {
+            0..full.len()
+        } else {
+            floor(full, origin.saturating_sub(8192))..floor(full, origin.saturating_add(8192))
+        }
+    }
+    fn place(&mut self, p: &TextLayout, area: Rect, h: f32, window: Range<usize>, cursor: usize, composing: bool) -> Rect {
+        let (base, end) = (window.start, window.end);
+        let caret = p.caret(cursor, false);
+        self.maximum = (p.height() - area.h).max(0.);
+        if let Some(at) = self.page {
+            if (self.scroll == 0. && base != 0) || (self.scroll >= self.maximum && end < self.draft.text.len()) {
+                self.scroll = p.caret(at.clamp(base, end) - base, false).y - area.h * 0.5
+            }
+        } else if self.viewport != area || self.reveal || composing {
+            self.scroll = self.scroll.min(caret.y).max(caret.bottom() - area.h);
+            self.reveal = false
+        }
+        self.viewport = area;
+        self.scroll = self.scroll.clamp(0., self.maximum);
+        let absolute = |r: Rect| Rect::new(area.x + r.x, area.y - self.scroll + r.y, r.w, r.h);
+        let top = (self.scroll / h) as usize;
+        self.stops.clear();
+        self.far.clear();
+        let cached = top.saturating_sub(1)..(top + (area.h / h).ceil() as usize + 2).min(p.lines().len());
+        for row in cached.clone() {
+            let start = self.stops.len();
+            p.line_carets(row, |byte, caret| self.stops.push((base + byte, absolute(caret))));
+            if p.lines()[row].runs.len() > 1 {
+                self.stops[start..].sort_unstable_by_key(|&(byte, _)| byte);
+            }
+        }
+        self.page_rows = ((area.h / h) as usize).max(1);
+        self.page_height = self.page_rows as f32 * h;
+        let row = (caret.y / h).round() as usize;
+        for row in [row.saturating_sub(self.page_rows), (row + self.page_rows).min(p.lines().len().saturating_sub(1))] {
+            if !cached.contains(&row) {
+                p.line_carets(row, |byte, caret| self.far.push((base + byte, absolute(caret))));
+            }
+        }
+        absolute(caret)
     }
     fn vertical(&self, k: Key) -> Option<usize> {
         let caret = self.caret_row()?;
@@ -392,9 +455,9 @@ impl Editor {
             self.page = None
         }
         let origin = self.page.unwrap_or(self.draft.cursor);
-        let full = &self.draft.text;
-        let (base, end) = if full.len() <= 32768 { (0, full.len()) } else { (floor(full, origin.saturating_sub(8192)), floor(full, origin.saturating_add(8192))) };
-        let mut text = Cow::Borrowed(&full[base..end]);
+        let window = self.window(origin);
+        let Range { start: base, end } = window;
+        let mut composed = None;
         let visible = |at: usize| at.clamp(base, end) - base;
         let mut cursor = visible(self.draft.cursor);
         let selected = self.selection();
@@ -402,7 +465,8 @@ impl Editor {
         let mut spans = SmallVec::<[Span; 3]>::new();
         let style = ui.style(role);
         if composing {
-            text.to_mut().replace_range(sel.clone(), &self.preedit.text);
+            let mut text = self.draft.text[window.clone()].to_owned();
+            text.replace_range(sel.clone(), &self.preedit.text);
             let end = sel.start + self.preedit.text.len();
             cursor = sel.start + self.preedit.cursor.unwrap_or(self.preedit.text.len()).min(self.preedit.text.len());
             if sel.start > 0 {
@@ -414,11 +478,13 @@ impl Editor {
             if end < text.len() {
                 spans.push(Span::new(end..text.len(), style, ui.palette.text))
             }
+            composed = Some(text);
         } else {
-            spans.push(Span::new(0..text.len(), style, ui.palette.text))
+            spans.push(Span::new(0..window.len(), style, ui.palette.text))
         }
         let h = ui.line_height(role);
-        if full.is_empty() && !composing {
+        self.font = Some((style, h));
+        if self.draft.text.is_empty() && !composing {
             self.viewport = area;
             self.maximum = 0.;
             self.scroll = 0.;
@@ -440,21 +506,10 @@ impl Editor {
         let p = if let Some(measured) = measured {
             measured
         } else {
-            layout = Self::layout(ui, &text, &spans, area.w, h, None);
+            layout = Self::layout(ui, composed.as_deref().unwrap_or(&self.draft.text[window.clone()]), &spans, area.w, h, None);
             &layout
         };
-        let caret = p.caret(cursor, false);
-        self.maximum = (p.height() - area.h).max(0.);
-        if let Some(at) = self.page {
-            if (self.scroll == 0. && base != 0) || (self.scroll >= self.maximum && end < full.len()) {
-                self.scroll = p.caret(visible(at), false).y - area.h * 0.5
-            }
-        } else if self.viewport != area || self.reveal || composing {
-            self.scroll = self.scroll.min(caret.y).max(caret.bottom() - area.h);
-            self.reveal = false
-        }
-        self.viewport = area;
-        self.scroll = self.scroll.clamp(0., self.maximum);
+        let caret = self.place(p, area, h, window.clone(), cursor, composing);
         let y = area.y - self.scroll;
         let absolute = |r: Rect| Rect::new(area.x + r.x, y + r.y, r.w, r.h);
         let first = ui.gfx.dl.instances.len();
@@ -465,26 +520,7 @@ impl Editor {
         }
         let top = (self.scroll / h) as usize;
         let bottom = ((area.bottom() - y) / h).ceil() as usize;
-        p.draw(ui.gfx, &text, &spans, area.x, y, top..bottom.min(p.lines().len()));
-        self.stops.clear();
-        self.far.clear();
-        let cached = top.saturating_sub(1)..(top + (area.h / h).ceil() as usize + 2).min(p.lines().len());
-        for row in cached.clone() {
-            let start = self.stops.len();
-            p.line_carets(row, |byte, caret| self.stops.push((base + byte, absolute(caret))));
-            if p.lines()[row].runs.len() > 1 {
-                self.stops[start..].sort_unstable_by_key(|&(byte, _)| byte);
-            }
-        }
-        self.page_rows = ((area.h / h) as usize).max(1);
-        self.page_height = self.page_rows as f32 * h;
-        let row = (caret.y / h).round() as usize;
-        for row in [row.saturating_sub(self.page_rows), (row + self.page_rows).min(p.lines().len().saturating_sub(1))] {
-            if !cached.contains(&row) {
-                p.line_carets(row, |byte, caret| self.far.push((base + byte, absolute(caret))));
-            }
-        }
-        let caret = absolute(caret);
+        p.draw(ui.gfx, composed.as_deref().unwrap_or(&self.draft.text[window.clone()]), &spans, area.x, y, top..bottom.min(p.lines().len()));
         let focus = focus && (base..=end).contains(&self.draft.cursor);
         if focus {
             ui.gfx.dl.rect(caret, ui.palette.text)

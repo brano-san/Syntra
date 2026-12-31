@@ -3,6 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::window::Shared;
 use syntra_gfx::shell::{WindowCx, Placement};
 use syntra_gfx::input::CursorIcon;
+use syntra_gfx::paragraph::TextLayout;
+use syntra_gfx::text::{FontStyle, Gfx};
+use crate::dwrite::DWriteText;
 use std::path::{Path, PathBuf};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use windows::Win32::{
@@ -16,7 +19,7 @@ use windows::core::{w, PCWSTR, Result};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmNotifyIME, ImmReleaseContext, CPS_CANCEL, NI_COMPOSITIONSTR};
 
-pub struct Context<'a>(pub &'a Shared);
+pub struct Context<'a>(pub &'a Shared, pub Option<&'a mut Gfx<DWriteText>>);
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -153,6 +156,10 @@ pub fn valid_url(url: &str) -> bool {
 }
 
 impl WindowCx for Context<'_> {
+    fn text_layout(&mut self, text: &str, style: FontStyle, width: f32, line_height: f32) -> Option<TextLayout> {
+        self.1.as_deref_mut().map(|gfx| TextLayout::plain(gfx, text, style, width, line_height))
+    }
+
     fn double_click_time(&self) -> std::time::Duration {
         // SAFETY: GetDoubleClickTime takes no arguments and returns a system interval in milliseconds.
         std::time::Duration::from_millis(unsafe { GetDoubleClickTime() }.into())

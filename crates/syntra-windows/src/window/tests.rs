@@ -264,6 +264,8 @@ impl Application for InputScene {
     }
     fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
         if matches!(e, Event::MouseDown { button: MouseButton::Left, .. }) {
+            let layout = cx.text_layout("ab\ncd", syntra_gfx::text::FontStyle::new(syntra_gfx::text::FontFamily::Ui, 15., false), 300., 20.).unwrap();
+            assert_eq!(layout.lines().len(), 2);
             cx.capture_pointer(true);
             cx.capture_pointer(true);
             // SAFETY: The test thread owns this window and its mouse capture.

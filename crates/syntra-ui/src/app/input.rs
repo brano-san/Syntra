@@ -1,11 +1,11 @@
 use super::*;
+use super::paste::{Paste, Step};
 
 pub(super) enum PendingLink {
     Fragment(u64, String),
     Preview(u64, ResolvedLink),
 }
 
-const STALLED_EVENTS: usize = 256;
 impl App {
     pub(super) fn follow_link<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
         let Some((deadline, _)) = &self.pending_link else { return };
@@ -150,23 +150,33 @@ impl App {
             return;
         }
         let Some(Request::Clipboard(f)) = self.requests.remove(&token) else { return };
+        let steps = self.waiting_steps(token);
+        let empty = c.png.is_none() && c.files.is_empty() && c.text.as_deref().is_none_or(str::is_empty);
+        let landed = self.paste(f, c);
+        if let Some(steps) = steps {
+            self.resume_steps(f, steps, landed, empty, cx);
+        }
+    }
+    fn paste(&mut self, f: Field, c: ClipboardContent) -> bool {
         if let Field::Composer(id) = f {
-            if let Some(png) = c.png {
-                if self.can_attach(id, true) && self.persist(id) {
-                    self.attach(id, Effect::StorePastedImage { session: id, png })
+            let image = c.png.is_some();
+            if image || !c.files.is_empty() {
+                let attaching = |a: &Self| a.chats.get(&id).map_or(0, |c| c.attaching);
+                let before = attaching(self);
+                if self.can_attach(id, image) && self.persist(id) {
+                    let effect = match c.png {
+                        Some(png) => Effect::StorePastedImage { session: id, png },
+                        None => Effect::AttachFiles { session: id, paths: c.files },
+                    };
+                    self.attach(id, effect)
                 }
-                return;
-            }
-            if !c.files.is_empty() {
-                if self.can_attach(id, false) && self.persist(id) {
-                    self.attach(id, Effect::AttachFiles { session: id, paths: c.files })
-                }
-                return;
+                return attaching(self) > before;
             }
         }
-        if let Some(text) = c.text {
-            self.insert(f, &text, false)
-        }
+        let Some(text) = c.text else { return false };
+        let before = self.editor(f).map(|e| e.draft.revision);
+        self.insert(f, &text, false);
+        before.is_some() && self.editor(f).map(|e| e.draft.revision) != before
     }
     pub(super) fn field(&self) -> Option<Field> {
         if let Some(p) = &self.popup {
@@ -188,7 +198,7 @@ impl App {
         }
         None
     }
-    fn editor(&mut self, f: Field) -> Option<&mut Editor> {
+    pub(super) fn editor(&mut self, f: Field) -> Option<&mut Editor> {
         match f {
             Field::Queue(id, generation) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).and_then(|c| c.outbox.editor(generation)),
             Field::Side(id) => self.sides.get_mut(&id).filter(|s| s.visible).map(|s| &mut s.editor),
@@ -239,6 +249,7 @@ impl App {
                     return None;
                 }
                 match field {
+                    Some(field) if self.wait_for_paste(field, || Step::Text(text.clone())) => {}
                     Some(field @ (Field::Composer(_) | Field::Side(_))) => {
                         if let Some(editor) = self.composing_editor(field) {
                             editor.insert(&text, true);
@@ -406,9 +417,19 @@ impl App {
             }
         }
     }
+    pub(super) fn arrange_editor(&mut self, f: Field, k: Key, m: Mods, cx: &mut dyn WindowCx) {
+        let nearby = self.surface.composer_metrics.filter(|_| matches!(f, Field::Composer(_)));
+        if let Some(e) = self.editor(f) {
+            e.arrange(k, m, nearby, cx);
+        }
+    }
     pub(super) fn edit_key(&mut self, f: Field, k: Key, m: Mods, cx: &mut dyn WindowCx) {
+        if self.wait_for_paste(f, || Step::Key(k, m)) {
+            return;
+        }
         if m.ctrl && k == Key::Char('v') || m.shift && k == Key::Insert {
             if let Some(t) = self.request(Request::Clipboard(f)) {
+                self.pastes.push(Paste::new(t, f));
                 if let Field::Composer(id) = f {
                     self.prepare_codex(id);
                 }
@@ -416,12 +437,7 @@ impl App {
             }
             return;
         }
-        let approximate = self.approximate;
-        if let Some(e) = self.editor(f).filter(|e| !approximate && e.needs_layout(k, m)) {
-            e.show_caret();
-            self.stalled.push_front(Event::Key { key: k, mods: m, pressed: true, repeat: false });
-            return;
-        }
+        self.arrange_editor(f, k, m, cx);
         if let Some(e) = self.editor(f) {
             let before = e.draft.revision;
             if m.ctrl && matches!(k, Key::Char('c' | 'x') | Key::Insert) {
@@ -490,8 +506,11 @@ impl App {
             }
         }
     }
-    fn key(&mut self, k: Key, m: Mods, repeat: bool, cx: &mut dyn WindowCx) {
+    pub(super) fn key(&mut self, k: Key, m: Mods, repeat: bool, cx: &mut dyn WindowCx) {
         use Key::*;
+        if self.waiting_key(k, m, repeat) {
+            return;
+        }
         if self.suggestion_key(k, m, repeat, cx) {
             return;
         }
@@ -585,7 +604,7 @@ impl App {
         if matches!(k, Tab | Escape) && m == Mods::NONE && self.prompt_suggestion_key(k, repeat) {
             return;
         }
-        if k == Escape && self.vim_escape() {
+        if k == Escape && self.field().is_some_and(|f| self.vim_escape(f)) {
             return;
         }
         if let Some(choice) = self.popup.as_ref().filter(|p| p.kind == Panel::Palette).and_then(|p| p.filters.shortcut(k, m)) {
@@ -894,12 +913,10 @@ impl App {
                     if !self.chats[&id].editor.preedit.text.is_empty() {
                         return;
                     }
-                    if self.settings.enter_sends != m.shift {
-                        if !repeat {
-                            self.run(Action::Submit(id, None), Rect::default(), cx)
-                        }
-                    } else {
+                    if self.breaks_line(f, m) {
                         self.insert(f, "\n", false)
+                    } else if !repeat {
+                        self.run(Action::Submit(id, None), Rect::default(), cx)
                     }
                 }
             } else {
@@ -1481,39 +1498,7 @@ impl App {
         cx.capture_pointer(false);
     }
     pub fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
-        if self.stalled.is_empty() {
-            self.dispatch(e, cx);
-            return;
-        }
-        let idle = matches!(e, Event::Wake | Event::Timer);
-        let mut immediate = None;
-        if idle || matches!(e, Event::Resized { .. } | Event::ScaleChanged(_) | Event::Focus(_) | Event::Visible(_) | Event::ThemeChanged { .. } | Event::Contrast(_) | Event::ReducedMotion(_) | Event::DeviceLost | Event::CloseRequested | Event::SessionEnding) {
-            immediate = Some(e);
-        } else {
-            self.stalled.push_back(e);
-        }
-        let overdue = immediate.is_some() && !idle || self.stalled.len() >= STALLED_EVENTS;
-        if overdue || self.laid_out {
-            self.resume_stalled(overdue, cx);
-        }
-        if let Some(e) = immediate {
-            self.dispatch(e, cx);
-        }
-    }
-    fn resume_stalled(&mut self, overdue: bool, cx: &mut dyn WindowCx) {
-        self.laid_out = false;
-        let mut waiting = std::mem::take(&mut self.stalled);
-        self.approximate = true;
-        while let Some(e) = waiting.pop_front() {
-            self.dispatch(e, cx);
-            self.approximate = overdue;
-            if !self.stalled.is_empty() {
-                self.stalled.append(&mut waiting);
-            }
-        }
-        self.approximate = false;
-    }
-    fn dispatch(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        self.release_pastes(&e, cx);
         if matches!(e, Event::Focus(false) | Event::Visible(false) | Event::CloseRequested | Event::SessionEnding) {
             self.remember_window(cx);
         }
@@ -1724,7 +1709,8 @@ impl App {
             Event::Dictated { token, text } => self.dictated(token, text),
             Event::Text(ref s) if s == " " && self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).is_some_and(|s| s.view.keyboard_preview()) => {}
             Event::Text(_) if self.ignore_settings_text() => {}
-            Event::Text(ref s) if !self.stats.open && self.vim_text(s) => {}
+            Event::Text(ref s) if !s.chars().all(char::is_control) && self.field().is_some_and(|f| self.wait_for_paste(f, || Step::Text(s.clone()))) => {}
+            Event::Text(ref s) if self.field().is_some_and(|f| self.vim_text(f, s, cx)) => {}
             Event::Text(s) => {
                 if let Some(f) = self.field() {
                     if !s.chars().all(char::is_control) {
@@ -1738,7 +1724,9 @@ impl App {
                         } else if !s.chars().all(|c| c.is_control() || c.is_whitespace()) {
                             let field = Field::Composer(id);
                             self.focus_field(field);
-                            self.insert(field, &s, true)
+                            if !self.wait_for_paste(field, || Step::Text(s.clone())) {
+                                self.insert(field, &s, true)
+                            }
                         }
                     }
                 }

@@ -46,6 +46,7 @@ mod actions;
 mod titles;
 mod docking;
 mod input;
+mod paste;
 mod autoscroll;
 mod suggestions;
 mod utility;
@@ -490,6 +491,7 @@ struct Surface {
     tree: Tree,
     node_names: Vec<String>,
     composer_layout: Option<syntra_gfx::paragraph::TextLayout>,
+    composer_metrics: Option<crate::editor::Metrics>,
     parent: u64,
     region: Option<Region>,
     pane_clip: Option<Rect>,
@@ -700,9 +702,7 @@ pub struct App {
     suggestions: Option<suggestions::Suggestions>,
     composing: Option<Origin>,
     composition_home: Option<Origin>,
-    stalled: VecDeque<Event>,
-    laid_out: bool,
-    approximate: bool,
+    pastes: Vec<paste::Paste>,
     edit_menu: Option<edit_menu::EditMenu>,
     prepare_composer: bool,
     prepared_codex: Option<(Target, Instant)>,
@@ -826,9 +826,7 @@ impl App {
             suggestions: None,
             composing: None,
             composition_home: None,
-            stalled: VecDeque::new(),
-            laid_out: false,
-            approximate: false,
+            pastes: Vec::new(),
             edit_menu: None,
             prepare_composer: false,
             prepared_codex: None,

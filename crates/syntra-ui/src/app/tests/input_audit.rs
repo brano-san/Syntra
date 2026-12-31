@@ -22,15 +22,18 @@ fn write(a: &mut App, cx: &mut Window, text: &str) {
         a.event(Event::Text(c.to_string()), cx);
     }
 }
-fn settle(a: &mut App, cx: &mut Window) {
-    for _ in 0..16 {
-        frame(a, 1280.);
-        if a.stalled.is_empty() {
-            return;
-        }
-        a.event(Event::Timer, cx);
-    }
-    panic!("events stay stalled");
+fn pasted(a: &mut App, cx: &mut Window, text: Option<&str>) {
+    let token = cx.token;
+    a.event(Event::Clipboard { token, content: ClipboardContent { text: text.map(Into::into), ..Default::default() } }, cx);
+}
+fn sent(a: &mut App) -> Vec<(SessionId, String)> {
+    a.take_effects().into_iter().filter_map(|e| if let Effect::Submit(s) = e { Some((s.session, s.text.to_string())) } else { None }).collect()
+}
+fn interrupts(a: &mut App) -> Vec<CommandEnvelope> {
+    a.take_effects().into_iter().filter_map(|e| if let Effect::Agent(c) = e { Some(c) } else { None }).collect()
+}
+fn next_turn(a: &mut App, id: SessionId, turn: &str) {
+    a.chats.get_mut(&id).unwrap().status.turn.as_mut().unwrap().id = turn.into();
 }
 fn compose(a: &mut App, cx: &mut Window, text: &str) {
     a.event(Event::CompositionStart, cx);
@@ -432,7 +435,7 @@ fn line_keys_find_a_caret_scrolled_out_of_view() {
     };
     let caret = |a: &mut App, cx: &mut Window, id, k, m| {
         key(a, cx, k, m);
-        settle(a, cx);
+        frame(a, 1280.);
         a.chats[&id].editor.draft.cursor
     };
     let (mut a, mut cx, id) = fresh();
@@ -461,30 +464,28 @@ fn arrows_and_text_between_frames_keep_their_order() {
     a.event(Event::Text("abc\ndef".into()), &mut cx);
     key(&mut a, &mut cx, Key::Up, Mods::SHIFT);
     write(&mut a, &mut cx, "x");
-    settle(&mut a, &mut cx);
+    frame(&mut a, 1280.);
     assert_eq!(text(&a, id), "abcx");
     a.event(Event::Text("\ny".into()), &mut cx);
     key(&mut a, &mut cx, Key::Up, Mods::NONE);
     key(&mut a, &mut cx, Key::Char('a'), Mods::CTRL);
-    settle(&mut a, &mut cx);
+    frame(&mut a, 1280.);
     assert_eq!(a.chats[&id].editor.selection(), 0..6);
     let wrapped = "word ".repeat(200);
     write(&mut a, &mut cx, &wrapped);
-    settle(&mut a, &mut cx);
+    frame(&mut a, 1280.);
     let (mut b, mut other) = (scene(0), Window::default());
     let peer = b.current().unwrap();
     write(&mut b, &mut other, &wrapped);
-    settle(&mut b, &mut other);
+    frame(&mut b, 1280.);
     for (k, typed) in [(Key::Up, "1"), (Key::Up, "2"), (Key::Home, "3"), (Key::Down, "4"), (Key::PageUp, "5"), (Key::End, "6"), (Key::PageDown, "7")] {
         key(&mut a, &mut cx, k, Mods::NONE);
         write(&mut a, &mut cx, typed);
         key(&mut b, &mut other, k, Mods::NONE);
-        settle(&mut b, &mut other);
+        frame(&mut b, 1280.);
         write(&mut b, &mut other, typed);
-        settle(&mut b, &mut other);
+        frame(&mut b, 1280.);
     }
-    assert!(!a.stalled.is_empty());
-    settle(&mut a, &mut cx);
     assert_eq!(text(&a, id), text(&b, peer));
 }
 
@@ -496,24 +497,9 @@ fn enter_after_a_pending_arrow_sends_the_edited_text() {
     key(&mut a, &mut cx, Key::Up, Mods::NONE);
     write(&mut a, &mut cx, "x");
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
-    settle(&mut a, &mut cx);
+    frame(&mut a, 1280.);
     let sent: Vec<_> = a.take_effects().into_iter().filter_map(|e| if let Effect::Submit(s) = e { Some(s.text.to_string()) } else { None }).collect();
     assert_eq!(sent, ["abcx\ndef"]);
-}
-
-#[test]
-fn pending_input_is_applied_before_the_window_loses_focus() {
-    for last in [Event::Focus(false), Event::Visible(false), Event::CloseRequested] {
-        let mut a = scene(0);
-        let mut cx = Window::default();
-        let id = a.current().unwrap();
-        a.event(Event::Text("abc\ndef".into()), &mut cx);
-        key(&mut a, &mut cx, Key::Up, Mods::NONE);
-        write(&mut a, &mut cx, "x");
-        a.event(last, &mut cx);
-        assert_eq!(text(&a, id), "abcx\ndef");
-        assert!(a.stalled.is_empty());
-    }
 }
 
 #[test]
@@ -528,7 +514,7 @@ fn vim_motions_and_text_between_frames_keep_their_order() {
     a.event(Event::Text("abc\ndef".into()), &mut cx);
     a.chats.get_mut(&id).unwrap().vim_normal = true;
     write(&mut a, &mut cx, "kix");
-    settle(&mut a, &mut cx);
+    frame(&mut a, 1280.);
     assert_eq!(text(&a, id), "abcx\ndef");
 }
 
@@ -543,12 +529,12 @@ fn arrow_up_works_at_every_scroll_position() {
             let id = a.current().unwrap();
             a.event(Event::Text(body.clone()), &mut cx);
             a.chats.get_mut(&id).unwrap().editor.select(75, false);
-            settle(&mut a, &mut cx);
+            frame(&mut a, 1280.);
             a.chats.get_mut(&id).unwrap().editor.scroll(-100000.);
             a.chats.get_mut(&id).unwrap().editor.scroll(offset as f32);
             frame(&mut a, 1280.);
             key(&mut a, &mut cx, k, Mods::NONE);
-            settle(&mut a, &mut cx);
+            frame(&mut a, 1280.);
             assert_eq!(a.chats[&id].editor.draft.cursor, expected, "{offset}");
         }
     }
@@ -830,4 +816,300 @@ fn ctrl_end_in_an_empty_composer_follows_the_transcript() {
         key(&mut a, &mut cx, Key::End, Mods::CTRL);
         assert_eq!(a.chats[&id].current().unwrap().view.following(), draft.is_empty());
     }
+}
+
+#[test]
+fn keys_after_a_command_stay_in_the_chat_they_were_typed_in() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let parent = a.current().unwrap();
+    let chat = a.chats.get_mut(&parent).unwrap();
+    chat.meta.provider = ProviderKind::Claude;
+    chat.meta.external_id = Some("test".into());
+    chat.status.turn = None;
+    chat.status.ready.as_mut().unwrap().capabilities.fork = true;
+    chat.workers = Workers::default();
+    a.event(Event::Text("/branch Alternative".into()), &mut cx);
+    assert!(a.dispatch_slash(parent, &mut cx));
+    let effects = a.take_effects();
+    let revision = effects.iter().find_map(|e| if let Effect::ForkSession(r) = e { Some(r.revision) } else { None }).unwrap();
+    let id = SessionId::fresh();
+    let meta = SessionMeta { id, external_id: None, pinned: false, ..a.chats[&parent].meta.clone() };
+    let created = StoredSession { meta, revision: 0, blocks: 1, workers: Default::default(), draft: Default::default(), view: Default::default() };
+    key(&mut a, &mut cx, Key::Home, Mods::NONE);
+    key(&mut a, &mut cx, Key::Char('a'), Mods::CTRL);
+    write(&mut a, &mut cx, "next");
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    a.update(Update::Forked { parent, revision, created: Some(Box::new(created)), background: false, prompt: None });
+    frame(&mut a, 1280.);
+    a.event(Event::Timer, &mut cx);
+    assert_eq!(sent(&mut a), [(parent, "next".into())]);
+    assert_eq!(text(&a, id), "");
+}
+
+#[test]
+fn keys_typed_before_a_queue_edit_opens_stay_in_the_composer() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.event(Event::Text("abc\ndef".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Home, Mods::NONE);
+    write(&mut a, &mut cx, "x");
+    let item = Arc::new(QueueItem { message: "one".into(), draft: Draft { text: "queued".into(), cursor: 6, ..Default::default() } });
+    a.update(Update::Queue { session: id, state: QueueView { items: vec![item.clone()], ..Default::default() } });
+    a.update(Update::QueueEditStarted { session: id, item });
+    frame(&mut a, 1280.);
+    a.event(Event::Timer, &mut cx);
+    assert_eq!(text(&a, id), "abc\nxdef");
+    let field = a.field().unwrap();
+    assert!(matches!(field, Field::Queue(..)));
+    assert_eq!(a.editor(field).unwrap().draft.text, "queued");
+}
+
+#[test]
+fn escape_after_an_arrow_stops_only_the_turn_it_was_pressed_in() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    let (connection, turn) = a.chats[&id].live().unwrap();
+    a.event(Event::Text("abc\ndef".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Up, Mods::NONE);
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    next_turn(&mut a, id, "turn-2");
+    frame(&mut a, 1280.);
+    a.event(Event::Timer, &mut cx);
+    assert_eq!(interrupts(&mut a), [CommandEnvelope { session: id, connection, command: AgentCommand::Interrupt { turn } }]);
+}
+
+#[test]
+fn input_after_a_paste_waits_for_its_text() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.event(Event::Text("abc\ndef".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Up, Mods::NONE);
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    write(&mut a, &mut cx, "xy");
+    key(&mut a, &mut cx, Key::Backspace, Mods::NONE);
+    key(&mut a, &mut cx, Key::Up, Mods::NONE);
+    write(&mut a, &mut cx, "z");
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(text(&a, id), "abc\ndef");
+    assert!(sent(&mut a).is_empty());
+    pasted(&mut a, &mut cx, Some("1\n23"));
+    assert_eq!(sent(&mut a), [(id, "abcz1\n23x\ndef".into())]);
+}
+
+#[test]
+fn a_second_paste_waits_for_the_first() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    let first = cx.token;
+    write(&mut a, &mut cx, "-");
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    write(&mut a, &mut cx, "+");
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(cx.token, first);
+    pasted(&mut a, &mut cx, Some("one"));
+    assert_ne!(cx.token, first);
+    assert_eq!(text(&a, id), "one-");
+    assert!(sent(&mut a).is_empty());
+    pasted(&mut a, &mut cx, Some("two"));
+    assert_eq!(sent(&mut a), [(id, "one-two+".into())]);
+}
+
+#[test]
+fn a_failed_paste_keeps_the_text_and_never_sends_or_saves() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    write(&mut a, &mut cx, "see: ");
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    write(&mut a, &mut cx, "x");
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    pasted(&mut a, &mut cx, None);
+    assert!(sent(&mut a).is_empty());
+    assert_eq!(text(&a, id), "see: x");
+    assert!(a.toast.is_some());
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    queued(&mut a, id);
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    a.take_effects();
+    pasted(&mut a, &mut cx, None);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Queue { action: QueueAction::Finish(_), .. })));
+    assert!(matches!(a.field(), Some(Field::Queue(..))));
+}
+
+#[test]
+fn enter_after_a_paste_saves_the_whole_queue_edit() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    queued(&mut a, id);
+    frame(&mut a, 1280.);
+    key(&mut a, &mut cx, Key::Home, Mods::NONE);
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    a.finish_queue_edit(id, true);
+    let saved = |a: &mut App| a.take_effects().into_iter().find_map(|e| if let Effect::Queue { action: QueueAction::Finish(Some((text, _))), .. } = e { Some(text.to_string()) } else { None });
+    assert_eq!(saved(&mut a), None);
+    pasted(&mut a, &mut cx, Some("new "));
+    assert_eq!(saved(&mut a).as_deref(), Some("new queued"));
+}
+
+#[test]
+fn input_held_for_a_paste_never_moves_to_another_editor() {
+    let mut a = scene(2);
+    let mut cx = Window::default();
+    frame(&mut a, 1280.);
+    let id = a.current().unwrap();
+    a.chats.get_mut(&id).unwrap().status.turn = None;
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    write(&mut a, &mut cx, "x");
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    let other = a.visible_session_ids().find(|s| *s != id).unwrap();
+    a.focus_field(Field::Composer(other));
+    write(&mut a, &mut cx, "o");
+    a.take_effects();
+    pasted(&mut a, &mut cx, Some("p"));
+    assert_eq!(sent(&mut a), [(id, "px".into())]);
+    assert_eq!(text(&a, other), "o");
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    queued(&mut a, id);
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    write(&mut a, &mut cx, "x");
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    a.take_effects();
+    pasted(&mut a, &mut cx, Some("p"));
+    assert_eq!(text(&a, id), "");
+    assert!(a.take_effects().is_empty());
+}
+
+#[test]
+fn enter_held_for_a_paste_is_rejected_when_the_turn_changed() {
+    for mods in [Mods::NONE, Mods::CTRL] {
+        for changed in [true, false] {
+            let mut a = scene(1);
+            let mut cx = Window::default();
+            let id = a.current().unwrap();
+            a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Codex;
+            key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+            key(&mut a, &mut cx, Key::Enter, mods);
+            if changed {
+                next_turn(&mut a, id, "turn-2");
+            }
+            a.take_effects();
+            pasted(&mut a, &mut cx, Some("p"));
+            let commands = a.take_effects().iter().filter(|e| matches!(e, Effect::Submit(_) | Effect::Enqueue { .. })).count();
+            assert_eq!(commands, usize::from(!changed), "{mods:?}");
+            assert_eq!(text(&a, id), "p");
+            assert_eq!(a.toast.is_some(), changed);
+        }
+    }
+}
+
+#[test]
+fn enter_held_for_a_paste_is_rejected_after_a_reconnection() {
+    for (before, after, accepted) in [(Some(1), Some(2), false), (Some(1), Some(1), true), (None, Some(1), true)] {
+        let mut a = scene(1);
+        let mut cx = Window::default();
+        let id = a.current().unwrap();
+        a.chats.get_mut(&id).unwrap().status.turn = None;
+        a.chats.get_mut(&id).unwrap().status.connection = before.map(ConnectionId);
+        key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        a.chats.get_mut(&id).unwrap().status.connection = after.map(ConnectionId);
+        a.take_effects();
+        pasted(&mut a, &mut cx, Some("p"));
+        assert_eq!(sent(&mut a).len(), usize::from(accepted), "{before:?} {after:?}");
+        assert_eq!(text(&a, id), "p");
+    }
+}
+
+#[test]
+fn escape_while_a_paste_is_pending_stops_the_current_turn_at_once() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    let (connection, turn) = a.chats[&id].live().unwrap();
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    write(&mut a, &mut cx, "x");
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    assert_eq!(interrupts(&mut a), [CommandEnvelope { session: id, connection, command: AgentCommand::Interrupt { turn } }]);
+    next_turn(&mut a, id, "turn-2");
+    pasted(&mut a, &mut cx, Some("p"));
+    assert!(interrupts(&mut a).is_empty());
+    assert_eq!(text(&a, id), "px");
+}
+
+#[test]
+fn enter_after_a_paste_in_a_dialog_uses_the_pasted_name() {
+    for closed in [false, true] {
+        let mut a = scene(0);
+        let mut cx = Window::default();
+        let id = a.current().unwrap();
+        a.show(Panel::Rename(id), Rect::default());
+        frame(&mut a, 1280.);
+        key(&mut a, &mut cx, Key::Char('a'), Mods::CTRL);
+        key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+        write(&mut a, &mut cx, "!");
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        assert!(a.popup.is_some());
+        if closed {
+            key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+        }
+        pasted(&mut a, &mut cx, Some("name"));
+        assert_eq!(a.chats[&id].meta.title == "name!", !closed);
+        assert_eq!(text(&a, id), "");
+    }
+}
+
+#[test]
+fn input_held_for_a_paste_is_bounded_and_survives_closing() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    let typed = "k".repeat(400);
+    write(&mut a, &mut cx, &typed);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(a.pastes.is_empty());
+    assert_eq!(sent(&mut a), [(id, typed)]);
+    pasted(&mut a, &mut cx, Some("late"));
+    assert!(!text(&a, id).contains("late"));
+    let mut a = scene(0);
+    let id = a.current().unwrap();
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    write(&mut a, &mut cx, "kept");
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    a.event(Event::CloseRequested, &mut cx);
+    assert_eq!(text(&a, id), "kept");
+    assert!(sent(&mut a).is_empty());
+}
+
+#[test]
+fn vim_input_after_a_paste_keeps_its_order() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.settings.codex_ui.vim = true;
+    let chat = a.chats.get_mut(&id).unwrap();
+    chat.meta.provider = ProviderKind::Codex;
+    chat.vim_normal = false;
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    write(&mut a, &mut cx, "x");
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    write(&mut a, &mut cx, "kiy");
+    a.take_effects();
+    pasted(&mut a, &mut cx, Some("ab\ncd"));
+    assert_eq!(text(&a, id), "aby\ncdx");
+    assert!(interrupts(&mut a).is_empty());
 }
