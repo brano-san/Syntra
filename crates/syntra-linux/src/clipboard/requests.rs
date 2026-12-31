@@ -4,6 +4,7 @@ use syntra_gfx::input::{ClipboardContent, Event};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 use winit::data_transfer::{TypeHint, TypedData};
+use winit::error::FetchError;
 use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, EventLoopProxy};
 
 #[derive(Clone)]
@@ -35,6 +36,7 @@ struct Pending {
     expires: Instant,
     waiting: Vec<(AsyncRequestSerial, TypeHint)>,
     parts: Vec<(TypeHint, Arc<dyn TypedData>)>,
+    broken: bool,
 }
 pub struct Requests {
     replies: Replies,
@@ -103,12 +105,23 @@ impl Requests {
             Ok(None) => return self.answer(nothing(token)),
             Err(_) => return self.answer(failed_read(token)),
         };
-        let waiting: Vec<_> = [TypeHint::UriList, PNG, TypeHint::Plaintext].into_iter().filter_map(|kind| el.fetch_data_transfer(id, &kind).ok().map(|s| (s, kind))).collect();
+        let started = [TypeHint::UriList, PNG, TypeHint::Plaintext].map(|kind| (el.fetch_data_transfer(id, &kind), kind));
+        self.wait(token, started, Instant::now());
+    }
+
+    fn wait(&mut self, token: u64, started: impl IntoIterator<Item = (Result<AsyncRequestSerial, FetchError>, TypeHint)>, now: Instant) {
+        let (mut waiting, mut broken) = (Vec::new(), false);
+        for (result, kind) in started {
+            match result {
+                Ok(serial) => waiting.push((serial, kind)),
+                Err(error) => broken |= !matches!(error, FetchError::TransferType),
+            }
+        }
         if waiting.is_empty() {
-            self.answer(nothing(token));
+            self.answer(if broken { failed_read(token) } else { nothing(token) });
             return;
         }
-        self.pending = Some(Pending { token, expires: Instant::now() + ANSWER_LIMIT, waiting, parts: Vec::new() });
+        self.pending = Some(Pending { token, expires: now + ANSWER_LIMIT, waiting, parts: Vec::new(), broken });
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -129,20 +142,30 @@ impl Requests {
         true
     }
     pub fn finish(&mut self) {
-        let Some(Pending { token, parts, .. }) = self.pending.take() else {
+        let Some(Pending { token, parts, waiting, broken, .. }) = self.pending.take() else {
             return;
         };
+        let mut failed = broken || !waiting.is_empty();
         let started = self.replies.task("syntra-clipboard", &mut self.converting, move || {
             let mut content = ClipboardContent::default();
             for (kind, data) in parts {
                 match kind {
-                    PNG => content.png = data.try_as_bytes().ok().filter(|b| valid_png(b)),
-                    TypeHint::Plaintext => content.text = data.try_as_string().ok().filter(|s| s.len() <= MAX_BYTES),
-                    TypeHint::UriList => content.files = data.try_as_uris().unwrap_or_default().iter().filter_map(|u| uri::local_path(u)).collect(),
+                    PNG => {
+                        content.png = data.try_as_bytes().ok().filter(|b| valid_png(b));
+                        failed |= content.png.is_none();
+                    }
+                    TypeHint::Plaintext => {
+                        content.text = data.try_as_string().ok().filter(|s| s.len() <= MAX_BYTES);
+                        failed |= content.text.is_none();
+                    }
+                    TypeHint::UriList => match data.try_as_uris() {
+                        Ok(uris) => content.files = uris.iter().filter_map(|u| uri::local_path(u)).collect(),
+                        Err(_) => failed = true,
+                    },
                     _ => {}
                 }
             }
-            content.failed = content.png.is_none() && content.files.is_empty() && content.text.is_none();
+            content.failed = failed && content.png.is_none() && content.files.is_empty() && content.text.is_none();
             Event::Clipboard { token, content }
         });
         if !started {

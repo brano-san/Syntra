@@ -652,7 +652,6 @@ impl Cx<'_> {
                     }
                 } else {
                     self.lose_capture(app);
-                    self.state.clipboard.cancel();
                     self.emit(app, Event::Preedit(Preedit::default()));
                 }
                 self.emit(app, Event::Focus(focus));
@@ -843,7 +842,7 @@ impl<A: Application> ApplicationHandler for Runner<A> {
         if state.requests.deadline().is_some_and(|t| t <= now) {
             state.requests.finish();
         }
-        if let Some(event) = state.clipboard.expired(now) {
+        for event in state.clipboard.expired(now) {
             Cx { state, el }.emit(&mut self.app, event);
         }
         if state.drawable() && state.next.is_some_and(|t| t <= now) {

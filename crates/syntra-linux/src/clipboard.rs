@@ -5,9 +5,11 @@ pub use requests::Requests;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use winit::data_transfer::{DataTransferId, DataTransferSendBuilder, TypeHint, TypedData};
+use winit::error::FetchError;
 use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, DndAction};
 
 const ANSWER_LIMIT: Duration = Duration::from_secs(3);
+const PRIMARY_LIMIT: usize = 64;
 const PNG: TypeHint = TypeHint::Image { extension_hint: Some("png") };
 mod png;
 use png::{valid_png, MAX_BYTES};
@@ -21,7 +23,7 @@ struct Payload {
 #[derive(Default)]
 pub struct Clipboard {
     owned: Weak<Payload>,
-    primary: Option<(AsyncRequestSerial, u64, Instant)>,
+    primary: Vec<(Option<AsyncRequestSerial>, u64, Instant)>,
     drop: Option<(AsyncRequestSerial, (f32, f32))>,
 }
 
@@ -38,19 +40,30 @@ impl Clipboard {
         self.owned = Arc::downgrade(&data);
         true
     }
-    pub fn cancel(&mut self) {
-        self.primary = None;
-    }
     pub fn primary(&mut self, el: &dyn ActiveEventLoop, token: u64) -> bool {
-        self.primary = el.primary_selection_ext().and_then(|ext| ext.primary_selection().ok().flatten()).and_then(|id| el.fetch_data_transfer(id, &TypeHint::Plaintext).ok()).map(|serial| (serial, token, Instant::now() + ANSWER_LIMIT));
-        self.primary.is_some()
+        let Some(ext) = el.primary_selection_ext() else { return false };
+        let started = match ext.primary_selection() {
+            Ok(None) => return false,
+            Ok(Some(id)) => match el.fetch_data_transfer(id, &TypeHint::Plaintext) {
+                Err(FetchError::TransferType) => return false,
+                fetched => fetched.ok(),
+            },
+            Err(_) => None,
+        };
+        self.wait(started, token, Instant::now())
+    }
+    fn wait(&mut self, serial: Option<AsyncRequestSerial>, token: u64, now: Instant) -> bool {
+        if self.primary.len() >= PRIMARY_LIMIT {
+            return false;
+        }
+        self.primary.push((serial, token, if serial.is_some() { now + ANSWER_LIMIT } else { now }));
+        true
     }
     pub fn deadline(&self) -> Option<Instant> {
-        self.primary.map(|(.., expires)| expires)
+        self.primary.iter().map(|(.., expires)| *expires).min()
     }
-    pub fn expired(&mut self, now: Instant) -> Option<Event> {
-        let (_, token, _) = self.primary.take_if(|(.., expires)| *expires <= now)?;
-        Some(failed_read(token))
+    pub fn expired(&mut self, now: Instant) -> Vec<Event> {
+        self.primary.extract_if(.., |(.., expires)| *expires <= now).map(|(_, token, _)| failed_read(token)).collect()
     }
     pub fn accepts(el: &dyn ActiveEventLoop, id: DataTransferId) -> bool {
         el.data_transfer(id).is_ok_and(|d| d.has_type(&TypeHint::UriList)) && el.set_valid_dnd_actions(id, &[DndAction::Copy]).is_ok()
@@ -61,8 +74,8 @@ impl Clipboard {
     }
     pub fn received(&mut self, serial: AsyncRequestSerial, value: &dyn TypedData) -> [Option<Event>; 2] {
         let mut events = [None, None];
-        if let Some((_, token, _)) = self.primary.filter(|(s, ..)| *s == serial) {
-            self.primary = None;
+        if let Some(index) = self.primary.iter().position(|(s, ..)| *s == Some(serial)) {
+            let (_, token, _) = self.primary.remove(index);
             let text = value.try_as_string().ok().filter(|s| s.len() <= MAX_BYTES);
             events[0] = Some(Event::Clipboard { token, content: ClipboardContent { failed: text.is_none(), text, ..Default::default() } });
         } else if let Some((_, (x, y))) = self.drop.filter(|(s, _)| *s == serial) {
