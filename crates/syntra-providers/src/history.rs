@@ -215,6 +215,39 @@ fn append_refs(attachments: &mut Vec<Attachment>, refs: Vec<Attachment>) -> Resu
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Entry {
+    pub at_ms: Option<i64>,
+    pub prompt: bool,
+}
+
+impl Format {
+    pub fn entry(self, line: &[u8]) -> Result<Entry, Issue> {
+        let raw: Value = serde_json::from_slice(line).map_err(|_| Issue::Invalid)?;
+        let kind = field(&raw, "type").ok_or(Issue::Invalid)?;
+        let prompt = match self {
+            Self::Claude => {
+                let message = &raw["message"];
+                let answers = message["content"].as_array().is_some_and(|parts| !parts.is_empty() && parts.iter().all(|part| part["type"] == "tool_result"));
+                (kind == "user" || message["role"] == "user") && raw["isMeta"] != true && !answers
+            }
+            Self::Codex => {
+                let payload = &raw["payload"];
+                let item = field(payload, "type").unwrap_or_default();
+                let injected = || payload["content"].as_array().is_some_and(|parts| !parts.is_empty() && parts.iter().all(|part| field(part, "text").is_some_and(|text| injected_context(text.trim()))));
+                match kind {
+                    "event_msg" => matches!(item, "user_message" | "task_started" | "turn_started"),
+                    "response_item" => payload["role"] == "user" && !injected(),
+                    _ => false,
+                }
+            }
+            _ => return Err(Issue::Invalid),
+        };
+        let at_ms = field(&raw, "timestamp").or_else(|| field(&raw["payload"], "timestamp")).and_then(timestamp);
+        Ok(Entry { at_ms, prompt })
+    }
+}
+
 pub struct Parser {
     wire: agents::Wire,
     format: Format,
@@ -533,10 +566,6 @@ impl Parser {
         let session = self.preview.source.session.as_str();
         let matching = session == source.session.as_str() || session.is_empty() && self.format == Format::Codex && rollout_session(&self.preview.file.path) == Some(source.session.as_str());
         !self.mixed && matching && self.preview.source.directory == source.directory && self.preview.source.profile == source.profile
-    }
-
-    pub fn has_prompt(&self) -> bool {
-        self.records.iter().any(|(_, record)| matches!(record, Record::User { .. }))
     }
 
     pub fn has_title(&self) -> bool {

@@ -237,6 +237,7 @@ impl Driver for Codex {
                 chat.settings_updated()
             }
             "turn/start" if !chat.active => {
+                remember(&format!(".codex/sessions/2026/01/01/rollout-2026-01-01T10-00-00-{key}.jsonl"), json!({"type":"event_msg","timestamp":super::claude::iso(millis()),"payload":{"type":"user_message","message":content(&p["input"])}}))?;
                 let arrived = super::receipt(&p["input"]);
                 let changed = ["model", "approvalPolicy", "sandboxPolicy", "effort", "serviceTier"].iter().any(|&field| !p[field].is_null() && p[field] != chat.settings[field]);
                 chat.configure(p);

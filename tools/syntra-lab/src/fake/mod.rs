@@ -151,6 +151,19 @@ fn shared_usage(change: Option<[u32; 2]>) -> io::Result<Option<[u32; 2]>> {
     Ok((!known.is_empty()).then(|| quota(&known)))
 }
 
+fn remember(relative: &str, row: Value) -> io::Result<()> {
+    let home = match std::fs::read_to_string(std::env::current_exe()?.with_file_name(".syntra-lab-history")) {
+        Ok(home) => home,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let file = std::path::Path::new(&home).join(relative);
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(file)?.write_all(format!("{row}\n").as_bytes())
+}
+
 fn resumed(provider: &str) -> io::Result<&'static str> {
     use std::io::Write;
     let path = std::env::current_exe()?.with_file_name(format!(".syntra-lab-{provider}-resumed"));

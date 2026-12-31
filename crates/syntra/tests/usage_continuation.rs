@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod stage;
 use stage::*;
-use syntra_core::quota::{LimitPolicy, LimitPhase};
+use syntra_core::quota::{LimitPolicy, LimitPhase, SessionWatch};
 use syntra_gfx::a11y::Role;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,6 +16,15 @@ fn resumed(shop: &Workshop, provider: &str) -> Vec<u64> {
     std::fs::read_to_string(file).unwrap().lines().map(|s| s.parse().unwrap()).collect()
 }
 
+fn histories(shop: &Workshop) {
+    std::fs::write(shop.0.join(".local/bin/.syntra-lab-history"), shop.0.to_str().unwrap()).unwrap();
+    // SAFETY: Each integration binary runs one test and configures its environment before starting the shell.
+    unsafe {
+        std::env::set_var("CLAUDE_CONFIG_DIR", shop.0.join(".claude"));
+        std::env::set_var("CODEX_HOME", shop.0.join(".codex"));
+    }
+}
+
 fn policy(shop: &Workshop, policy: LimitPolicy) {
     let store = syntra_store::Store::open(shop.0.join("data/syntra.db")).unwrap();
     let mut settings = store.snapshot().unwrap().wait().unwrap().settings;
@@ -26,6 +35,7 @@ fn policy(shop: &Workshop, policy: LimitPolicy) {
 #[test]
 fn same_conversation_is_continued_once_only_after_consent_and_real_refresh() {
     let shop = Workshop::new();
+    histories(&shop);
     let mut s = shop.start(false, 1600, 900, 1.);
     s.pair();
     s.say(0, "text first");
@@ -84,9 +94,12 @@ fn same_conversation_is_continued_once_only_after_consent_and_real_refresh() {
     let reset = now() + 12;
     s.say(0, &format!("limit {reset}"));
     s.wait_text("Syntra will send");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    s.settle();
     s.close();
     let before = snapshot();
     assert_eq!(before.quota.continuations[0].phase, LimitPhase::Automatic);
+    assert!(matches!(before.quota.continuations[0].watch, SessionWatch::Marked(_)));
     let mut s = Stage::open(false, 1600, 900, 1.);
     s.wait_text("Scheduled for");
     std::thread::sleep(std::time::Duration::from_secs(reset.saturating_sub(now())));
@@ -113,6 +126,17 @@ fn same_conversation_is_continued_once_only_after_consent_and_real_refresh() {
     s.click(Role::Button, "Check and continue");
     s.wait("continued after the answer", |_| resumed(&shop, "claude").len() == 3);
     s.wait("continuation finished", |t| !has(t, Role::Button, "Stop") && !has(t, Role::Button, "Cancel"));
+    let reset = now() + 5;
+    s.say(0, &format!("limit {reset}"));
+    s.wait_text("Scheduled for");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    s.settle();
+    let folder = shop.0.join(".claude/projects/-lab");
+    let file = std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()).max_by_key(|f| f.metadata().unwrap().modified().unwrap()).unwrap();
+    let mut history = std::fs::read_to_string(&file).unwrap();
+    history.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"From the terminal\"}}\n");
+    std::fs::write(&file, history).unwrap();
+    s.wait_text("The reset time has passed. Continue this chat?");
     s.close();
     assert_eq!(resumed(&shop, "claude").len(), 3);
     policy(&shop, LimitPolicy::Nothing);

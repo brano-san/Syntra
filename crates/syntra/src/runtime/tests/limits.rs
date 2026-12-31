@@ -1,8 +1,20 @@
 use super::*;
 use serde_json::{json, Value};
-use syntra_core::quota::{LimitChoice as Choice, LimitPhase as Phase, LimitPolicy as Policy};
+use syntra_core::quota::{LimitChoice as Choice, LimitPhase as Phase, LimitPolicy as Policy, SessionWatch as Watch};
 
 fn interrupt(e: &mut Engine, id: SessionId, turn: &str, delay: i64) {
+    stop_at_limit(e, id, turn, delay);
+    allow(e);
+}
+
+fn allow(e: &mut Engine) {
+    let at_ms = e.ms;
+    for wait in &mut e.quota.continuations {
+        wait.watch = Watch::Allowed { at_ms };
+    }
+}
+
+fn stop_at_limit(e: &mut Engine, id: SessionId, turn: &str, delay: i64) {
     event(e, id, AgentEvent::TurnStarted { turn: turn.into(), origin: TurnOrigin::Unknown });
     let reset = e.ms + delay;
     let signal = AgentEvent::UsageLimit(UsageLimit { turn: turn.into(), account: Some("fixture".into()), limit_id: "five_hour".into(), resets_at_ms: (delay > 0).then_some(reset), resumable: true, windows: vec![300], blocking_ids: vec![] });
@@ -80,6 +92,8 @@ fn a_new_reset_moves_the_deadline_and_duplicate_acknowledgements_are_safe() {
         assert_eq!(log.refresh.load(Ordering::Acquire), before);
         advance(&mut e, 1);
         assert_eq!(log.refresh.load(Ordering::Acquire), before + 1);
+        assert_eq!(e.quota.continuations[0].watch, Watch::Unknown);
+        allow(&mut e);
         observation(&mut e, A, None);
         assert_eq!(e.quota.continuations[0].phase, Phase::Dispatching);
         let ticket = log.ticket(|w| matches!(w, Write::Reserve(..)));
@@ -231,6 +245,7 @@ fn unknown_reset_needs_a_full_observation_and_a_second_check_in_the_original_cha
         advance(&mut e, 5);
         assert_eq!(log.refresh.load(Ordering::Acquire), before + usize::from(consent));
         assert!(log.lines().is_empty());
+        allow(&mut e);
         observation(&mut e, A, None);
         if consent {
             ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
@@ -611,8 +626,6 @@ fn an_unconfirmed_codex_account_is_read_again_before_anything_is_sent() {
             assert!(e.processes[&conn].adapter.continuation_account().is_none());
             assert_eq!(e.quota.continuations[0].phase, Phase::Automatic);
         }
-        choose(&mut e, A, Choice::Resume);
-        assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Reserve(..))));
         for _ in 0..400 {
             exchange(&mut e, &log, conn, &mut sent, |rpc| Some(success(rpc, healthy(rpc)?)));
             if log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Reserve(..))) {
@@ -623,6 +636,24 @@ fn an_unconfirmed_codex_account_is_read_again_before_anything_is_sent() {
         assert!(e.processes[&conn].adapter.continuation_account().is_some());
         assert!(continued(&mut e, &log, conn, &mut sent));
     }
+}
+
+#[test]
+fn continue_now_waits_for_a_confirmed_codex_account() {
+    let failure = |rpc: &Value| json!({"id":rpc["id"],"error":{"code":-1,"message":"offline"}});
+    let (mut e, log, conn, mut sent) = live(ProviderKind::Codex);
+    advance(&mut e, 100_000);
+    exchange(&mut e, &log, conn, &mut sent, |rpc| Some(failure(rpc)));
+    choose(&mut e, A, Choice::Cancel);
+    assert_eq!(e.quota.continuations[0].phase, Phase::Paused);
+    assert!(e.processes[&conn].adapter.account_unconfirmed());
+    choose(&mut e, A, Choice::Resume);
+    let asked = exchange(&mut e, &log, conn, &mut sent, |rpc| Some(success(rpc, healthy(rpc)?)));
+    assert_eq!(names(&asked), ["account/read", "account/rateLimits/read"]);
+    assert!(!reserved(&log));
+    assert_eq!(log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::Failure { session: Some(A), message } if message.contains("Nothing was sent"))).count(), 1);
+    choose(&mut e, A, Choice::Resume);
+    assert!(continued(&mut e, &log, conn, &mut sent));
 }
 
 #[test]
@@ -644,6 +675,7 @@ fn a_clock_moved_back_after_the_interruption_does_not_lose_the_check() {
     interrupt(&mut e, A, "one", 1000);
     e.quota.continuations[0].limit.resets_at_ms = Some(e.ms - 3_600_000);
     e.ms -= 3_600_000;
+    allow(&mut e);
     advance(&mut e, 1000);
     observation(&mut e, A, None);
     ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
@@ -662,16 +694,32 @@ pub(super) fn session_file(request: Request, content: &[u8]) -> Reply {
             let name = if directory { "-project".into() } else { format!("{THREAD}.jsonl") };
             Reply::Entries { entries: vec![DirEntry { name, directory, size }], truncated: false }
         }
+        Request::Read { .. } if content.starts_with(b"denied") => Reply::GitIdle,
         Request::Read { offset, .. } => Reply::Bytes { bytes: Payload(content[offset as usize..].to_vec()), total: size },
         other => panic!("{other:?}"),
     }
 }
 
 fn row(kind: &str, id: &str, text: &str, meta: bool) -> String {
-    format!("{}\n", json!({"type":kind,"uuid":id,"sessionId":THREAD,"cwd":"/","isMeta":meta,"message":{"role":kind,"content":text}}))
+    entry(kind, id, json!(text), meta, "9999-01-01T00:00:00Z")
+}
+
+fn entry(kind: &str, id: &str, content: Value, meta: bool, at: &str) -> String {
+    format!("{}\n", json!({"type":kind,"uuid":id,"timestamp":at,"sessionId":THREAD,"cwd":"/","isMeta":meta,"message":{"role":kind,"content":content}}))
+}
+
+fn first() -> String {
+    entry("user", "u1", json!("Do it"), false, "1970-01-01T00:00:00Z")
 }
 
 fn recorded(policy: Policy) -> (Engine, Arc<Log>) {
+    let (mut e, log) = stopped(policy, Some(first()));
+    inspected(&mut e);
+    assert!(matches!(e.quota.continuations[0].watch, Watch::Marked(_)));
+    (e, log)
+}
+
+fn stopped(policy: Policy, file: Option<String>) -> (Engine, Arc<Log>) {
     let (mut e, log) = engine();
     log.limit_account.store(123, Ordering::Release);
     e.settings.limit_policy = policy;
@@ -682,10 +730,8 @@ fn recorded(policy: Policy) -> (Engine, Arc<Log>) {
     ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { .. })));
     e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
     log.hold_refresh.store(true, Ordering::Release);
-    *log.session_file.lock().unwrap() = Some(row("user", "u1", "Do it", false));
-    interrupt(&mut e, A, "one", 1000);
-    inspected(&mut e);
-    assert!(e.quota.continuations[0].mark.is_some());
+    *log.session_file.lock().unwrap() = file;
+    stop_at_limit(&mut e, A, "one", 1000);
     (e, log)
 }
 
@@ -711,7 +757,7 @@ fn a_session_continued_elsewhere_while_syntra_is_open_asks_before_sending() {
     observation(&mut e, A, None);
     inspected(&mut e);
     assert_eq!(e.quota.continuations[0].phase, Phase::Question);
-    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Failure { session: Some(A), message } if message.contains("changed outside Syntra"))));
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Failure { session: Some(A), message } if message.contains("continued outside Syntra"))));
     advance(&mut e, 300_000);
     assert!(!reserved(&log) && log.commands.lock().unwrap().is_empty());
     choose(&mut e, A, Choice::Schedule);
@@ -740,16 +786,124 @@ fn service_records_do_not_stop_the_plan_and_an_unreadable_history_does() {
     assert!(!reserved(&log));
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Case {
+    Unchanged,
+    ServiceRecords,
+    Pending,
+    LateMark,
+    ContinuedBeforeMark,
+    NoFile,
+    WrongFolder,
+    BrokenHistory,
+    Gone,
+    Unreadable,
+    Truncated,
+    Rotated,
+    RotatedLonger,
+    Prompt,
+    ImagePrompt,
+    UnfinishedLine,
+    BrokenLine,
+    Lost,
+    Timeout,
+    Restarted,
+}
+
 #[test]
-fn a_history_check_that_does_not_finish_is_repeated_later() {
-    let (mut e, log) = recorded(Policy::Automatic);
-    advance(&mut e, 1000);
-    observation(&mut e, A, None);
-    let late = e.pool.results.recv_timeout(GRACE).unwrap();
-    advance(&mut e, 31_000);
-    e.completed(late);
-    assert!(!reserved(&log));
-    assert_eq!(e.quota.continuations[0].phase, Phase::Automatic);
-    let (next, _) = restored(&e, Policy::Automatic);
-    assert_eq!(next.quota.continuations[0].mark, e.quota.continuations[0].mark);
+fn only_a_confirmed_unchanged_session_is_continued_without_asking() {
+    use Case::*;
+    let image = || json!([{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]);
+    for case in [Unchanged, ServiceRecords, Pending, LateMark, ContinuedBeforeMark, NoFile, WrongFolder, BrokenHistory, Gone, Unreadable, Truncated, Rotated, RotatedLonger, Prompt, ImagePrompt, UnfinishedLine, BrokenLine, Lost, Timeout, Restarted] {
+        let initial = match case {
+            NoFile => None,
+            WrongFolder => Some(first().replace(THREAD, "12345678-1000-4000-8000-000000000002")),
+            ContinuedBeforeMark => Some(first() + &row("user", "u2", "From the terminal", false)),
+            BrokenHistory => Some(first() + "{\"type\":\"us\n"),
+            _ => Some(first()),
+        };
+        let (mut e, log) = stopped(Policy::Automatic, initial);
+        match case {
+            Pending => {}
+            LateMark => {
+                let late = e.pool.results.recv_timeout(GRACE).unwrap();
+                e.now += Duration::from_secs(31);
+                e.completed(late);
+            }
+            _ => inspected(&mut e),
+        }
+        assert_eq!(matches!(e.quota.continuations[0].watch, Watch::Marked(_)), !matches!(case, Pending | LateMark | ContinuedBeforeMark | NoFile | WrongFolder | BrokenHistory), "{case:?}");
+        let replace = |text: String| *log.session_file.lock().unwrap() = Some(text);
+        match case {
+            ServiceRecords => {
+                append(&log, &row("assistant", "a1", "Limit reached", false));
+                append(&log, &entry("user", "u2", json!([{"type":"tool_result","tool_use_id":"t","content":"ok"}]), false, "9999-01-01T00:00:00Z"));
+                append(&log, &row("user", "u3", "Continue from where you left off.", true));
+            }
+            Pending | Prompt => append(&log, &row("user", "u2", "Continue from the terminal", false)),
+            ImagePrompt => append(&log, &entry("user", "u2", image(), false, "9999-01-01T00:00:00Z")),
+            UnfinishedLine => append(&log, row("assistant", "a1", "Working", false).trim_end()),
+            BrokenLine => append(&log, "{\"type\":\"assistant\",\n"),
+            Gone => *log.session_file.lock().unwrap() = None,
+            Unreadable => replace("denied".repeat(200)),
+            Truncated => replace(first()[10..].into()),
+            Rotated => replace(first().replace("Do it", "Do at")),
+            RotatedLonger => replace(first().replace("Do it", "Do at") + &row("assistant", "a1", "Working", false)),
+            _ => {}
+        }
+        if matches!(case, Restarted) {
+            let (next, _) = restored(&e, Policy::Automatic);
+            assert_eq!(next.quota.continuations[0].watch, e.quota.continuations[0].watch);
+        }
+        advance(&mut e, 1000);
+        observation(&mut e, A, None);
+        match case {
+            Pending | LateMark | ContinuedBeforeMark | NoFile | WrongFolder | BrokenHistory => {}
+            Lost => {
+                e.pool.results.recv_timeout(GRACE).unwrap();
+                advance(&mut e, 31_000);
+            }
+            Timeout => {
+                let late = e.pool.results.recv_timeout(GRACE).unwrap();
+                advance(&mut e, 31_000);
+                e.completed(late);
+            }
+            _ => inspected(&mut e),
+        }
+        if matches!(case, Unchanged | ServiceRecords | Restarted) {
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+            assert_eq!(log.commands.lock().unwrap().len(), 1, "{case:?}");
+        } else {
+            if matches!(case, Pending) {
+                inspected(&mut e);
+            }
+            advance(&mut e, 300_000);
+            assert_eq!(e.quota.continuations[0].phase, Phase::Question, "{case:?}");
+            assert!(!reserved(&log) && log.commands.lock().unwrap().is_empty(), "{case:?}");
+            let expected = if matches!(case, Prompt | ImagePrompt) { "was continued outside" } else { "could not confirm" };
+            assert_eq!(log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::Failure { session: Some(A), message } if message.contains(expected))).count(), 1, "{case:?}");
+        }
+    }
+}
+
+#[test]
+fn an_answer_allows_one_continuation_soon_and_not_after_a_new_reset() {
+    for renewed in [false, true] {
+        let (mut e, log) = stopped(Policy::Automatic, None);
+        inspected(&mut e);
+        advance(&mut e, 1000);
+        observation(&mut e, A, None);
+        assert_eq!(e.quota.continuations[0].phase, Phase::Question);
+        choose(&mut e, A, Choice::Schedule);
+        inspected(&mut e);
+        advance(&mut e, 3000);
+        if renewed {
+            let reset = e.ms + 5000;
+            observation(&mut e, A, Some(reset));
+            advance(&mut e, 10_000);
+        }
+        observation(&mut e, A, None);
+        assert_eq!(reserved(&log), !renewed);
+        assert_eq!(e.quota.continuations[0].phase, if renewed { Phase::Question } else { Phase::Dispatching });
+    }
 }

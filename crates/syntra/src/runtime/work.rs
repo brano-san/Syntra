@@ -711,7 +711,7 @@ impl Engine {
                     self.finish_comparison(*check, result);
                 }
                 if let Some((probe, finding)) = session {
-                    self.session_checked(*probe, finding);
+                    self.session_checked(&probe, finding);
                 }
                 if let Some(archive) = archive {
                     self.import_archive(*archive);

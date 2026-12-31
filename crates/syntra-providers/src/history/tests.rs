@@ -28,6 +28,33 @@ fn codex_import_event_only_and_mirrored_messages() {
 }
 
 #[test]
+fn new_entries_are_prompts_unless_they_are_known_service_records() {
+    for (format, line, prompt) in [
+        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":"Go on"}}"#, true),
+        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64"}}]}}"#, true),
+        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":[{"type":"document"},{"type":"tool_result"}]}}"#, true),
+        (Format::Claude, r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result"}]}}"#, false),
+        (Format::Claude, r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"Continue"}}"#, false),
+        (Format::Claude, r#"{"type":"assistant","message":{"role":"assistant","content":[]}}"#, false),
+        (Format::Claude, r#"{"type":"file-history-snapshot"}"#, false),
+        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"user_message","message":"","images":["data:"]}}"#, true),
+        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"task_started"}}"#, true),
+        (Format::Codex, r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:"}]}}"#, true),
+        (Format::Codex, r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>mock</environment_context>"}]}}"#, false),
+        (Format::Codex, r#"{"type":"event_msg","payload":{"type":"token_count"}}"#, false),
+        (Format::Codex, r#"{"type":"response_item","payload":{"type":"function_call_output","output":"ok"}}"#, false),
+    ] {
+        assert_eq!(format.entry(line.as_bytes()), Ok(Entry { at_ms: None, prompt }), "{line}");
+    }
+    let dated = format!(r#"{{"timestamp":"2026-01-01T10:00:00.123Z","type":"event_msg","payload":{{"type":"{}"}}}}"#, "task_complete");
+    assert_eq!(Format::Codex.entry(dated.as_bytes()), Ok(Entry { at_ms: Some(1767261600123), prompt: false }));
+    for broken in ["{\"type\":\"user\",", "[]", "{}", "null"] {
+        assert_eq!(Format::Claude.entry(broken.as_bytes()), Err(Issue::Invalid));
+    }
+    assert_eq!(Format::Kimi.entry(b"{\"type\":\"user\"}"), Err(Issue::Invalid));
+}
+
+#[test]
 fn codex_import_filters_only_secrets() {
     for prose in ["Change password validation", "<task-list>process</task-list>", "Which strings start with sk-?", "Cookie support", "authorization dialog"] {
         assert_eq!(visible(prose), prose);

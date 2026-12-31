@@ -42,7 +42,7 @@ pub struct Claude {
     child: Option<Sleeper>,
 }
 
-fn iso(ms: u64) -> String {
+pub(super) fn iso(ms: u64) -> String {
     let seconds = ms / 1000;
     let days = seconds / 86400 + 719468;
     let era = days / 146097;
@@ -555,6 +555,7 @@ impl Claude {
         if self.ask.is_some() || self.burst.len() != 0 {
             return Ok(());
         }
+        remember(&format!(".claude/projects/-lab/{}.jsonl", self.session), json!({"type":"user","uuid":id(),"timestamp":now(),"sessionId":self.session,"cwd":self.cwd,"message":{"role":"user","content":input}}))?;
         let arrived = super::receipt(input);
         self.begin()?;
         if let Some(reply) = arrived {
