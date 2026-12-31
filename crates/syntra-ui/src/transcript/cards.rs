@@ -57,6 +57,10 @@ impl Questions {
             self.input.insert((block, index), value.to_owned());
         }
     }
+    #[cfg(test)]
+    pub fn typed(&self) -> String {
+        self.input.values().cloned().collect()
+    }
     pub fn is_editing(&self, block: BlockId, index: usize) -> bool {
         self.focus == Some((block, index))
     }

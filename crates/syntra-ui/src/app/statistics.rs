@@ -81,7 +81,6 @@ pub(super) struct Dashboard {
     menu_ops: Vec<(String, Op)>,
     cap: usize,
     selected: bool,
-    space_used: bool,
     pending: bool,
     busy: bool,
     tooltip: Option<String>,
@@ -91,7 +90,11 @@ pub(super) struct Dashboard {
     exported: bool,
 }
 impl Dashboard {
-    fn type_text(&mut self, text: &str) -> bool {
+    pub(super) fn editing(&self) -> bool {
+        matches!(self.menu, Some((Menu::Search | Menu::Custom | Menu::Values(_), _)))
+    }
+
+    pub(super) fn type_text(&mut self, text: &str) -> bool {
         let kept = if self.selected { 0 } else { self.input.len() };
         if kept + text.len() >= 256 || text.contains(char::is_control) {
             return false;
@@ -348,7 +351,7 @@ impl App {
     }
     pub(super) fn stats_event(&mut self, event: &Event, cx: &mut dyn WindowCx) -> bool {
         let d = &mut self.stats;
-        let editing = matches!(d.menu, Some((Menu::Search | Menu::Custom | Menu::Values(_), _)));
+        let editing = d.editing();
         let typing = editing && matches!(self.focused, None | Some(Action::Stats(Op::Field)));
         match *event {
             Event::Wheel { x, y, dx, dy, mods, .. } if d.area.contains(x, y) => {
@@ -363,19 +366,11 @@ impl App {
                 }
                 true
             }
-            Event::Text(ref s) => {
-                let command = s == " " && d.space_used;
-                if editing && !command && d.type_text(s) {
-                    self.focused = None;
-                }
-                true
-            }
             Event::Preedit(_) | Event::Files { .. } => true,
             Event::Key { key, mods, pressed: true, repeat } => {
                 if repeat && matches!(key, Key::Escape | Key::Enter | Key::Space) {
                     return true;
                 }
-                d.space_used = false;
                 let op = match key {
                     Key::Escape => {
                         if d.menu.is_some() {
@@ -423,7 +418,6 @@ impl App {
                         }
                         let Some((id, Action::Stats(op), _)) = ops.into_iter().find(|(_, a, _)| self.focused.as_ref() == Some(a)) else { return true };
                         let anchor = self.surface.tree.nodes.iter().find(|n| n.id == *id).map(|n| n.bounds).unwrap_or_default();
-                        d.space_used = key == Key::Space;
                         self.stats_action(op.clone(), anchor, cx);
                         return true;
                     }

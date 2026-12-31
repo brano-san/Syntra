@@ -183,7 +183,8 @@ impl TranscriptView {
             Event::Wheel { .. } => nav.close(),
             Event::MouseDown { x, y, .. } if !nav.card.contains(x, y) && !nav.bounds.contains(x, y) => nav.close(),
             Event::Focus(false) | Event::Visible(false) => nav.close(),
-            Event::A11yFocus(id) | Event::A11yReveal(id) => {
+            Event::A11yReveal(id) => return self.interact.hits.iter().any(|h| h.id == id && matches!(h.action, Action::Navigate(_))),
+            Event::A11yFocus(id) => {
                 if let Some(Action::Navigate(command)) = self.interact.hits.iter().find(|h| h.id == id).map(|h| &h.action) {
                     if let Command::Jump(prompt) = command {
                         nav.focus = Some(*prompt);
@@ -191,7 +192,7 @@ impl TranscriptView {
                     }
                     return true;
                 }
-                if matches!(event, Event::A11yFocus(_)) && self.interact.nodes.iter().any(|n| n.id == id) {
+                if self.interact.nodes.iter().any(|n| n.id == id) {
                     nav.focus = None;
                 }
             }

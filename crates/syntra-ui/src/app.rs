@@ -121,6 +121,12 @@ enum Holder {
     Feed(SessionId),
     Control(Action),
 }
+#[derive(Clone, PartialEq, Debug)]
+enum Typing {
+    Field(Field),
+    Answer(SessionId),
+    Statistics,
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Field {
     Composer(SessionId),
@@ -419,12 +425,21 @@ struct Popup {
     selected: usize,
     scroll: f32,
     reveal: bool,
+    shown: Option<usize>,
+    drawn: Range<usize>,
     follow_check: bool,
     workers_changed: bool,
     worker_list: workers::List,
     provider_scroll: HashMap<ProviderKind, f32>,
 }
 impl Popup {
+    fn note_drawn(drawn: &mut Range<usize>, row: usize) {
+        *drawn = drawn.start.min(row)..drawn.end.max(row + 1);
+    }
+    fn row_to_show(&mut self) -> Option<usize> {
+        let selected = std::mem::take(&mut self.reveal).then_some(self.selected);
+        self.shown.take().or(selected)
+    }
     fn editable(&self) -> bool {
         self.worker_list.editing()
             || self.viewer.as_ref().is_some_and(|v| v.find)
@@ -439,6 +454,7 @@ enum PrimaryTarget {
 }
 
 enum Request {
+    Answer(SessionId, Scope, u64),
     Stats(syntra_core::statistics::Dataset),
     Export(ExportChat),
     Clipboard(Field),
@@ -702,7 +718,7 @@ pub struct App {
     capture: Option<Capture>,
     autoscroll: Option<autoscroll::AutoScroll>,
     reset_scroll_cursor: bool,
-    menu_space: bool,
+    spent_key: Option<Key>,
     primary_paste: Option<(u64, PrimaryTarget)>,
     effort_motion: tuning::EffortMotion,
     hover: Option<Action>,
@@ -822,7 +838,7 @@ impl App {
             capture: None,
             autoscroll: None,
             reset_scroll_cursor: false,
-            menu_space: false,
+            spent_key: None,
             primary_paste: None,
             effort_motion: Default::default(),
             hover: None,

@@ -233,6 +233,8 @@ impl Viewer {
                     ui.gfx.dl.outline(node.bounds.inset(k, k), p.focus, 5. * k, k);
                     sf.tree.focus = Some(*id);
                 }
+            } else if let Some(expanded) = &mut self.content {
+                expanded.focused = None;
             }
         }
         ui.gfx.dl.rect(Rect::new(r.x, y, r.w, k), p.border);
@@ -246,6 +248,10 @@ impl Viewer {
             return None;
         }
         self.rich.as_ref()?.view.focused_node()
+    }
+    pub(in crate::app) fn content_focus(&self) -> Option<Action> {
+        let content = self.content.as_ref()?;
+        Some(Action::Viewer(self.page.key, content.focused.unwrap_or(Step::Content(Command::Close))))
     }
     pub(in crate::app) fn focus_step(&mut self, key: u64, step: Step) {
         if let Some(content) = self.content.as_mut().filter(|_| self.page.key == key) {

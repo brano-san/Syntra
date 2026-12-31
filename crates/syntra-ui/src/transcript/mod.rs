@@ -408,6 +408,10 @@ impl TranscriptView {
         }
         *old = next;
     }
+    #[cfg(test)]
+    pub(crate) fn typed_answer(&self) -> String {
+        self.interact.questions.typed()
+    }
     pub fn takes_text(&self) -> bool {
         self.interact.questions.editing().is_some()
     }

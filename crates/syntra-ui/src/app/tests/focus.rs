@@ -3,6 +3,8 @@ use syntra_core::document::BlockMeta;
 use syntra_core::event::{ApprovalResolution, Question, QuestionChoice};
 use syntra_core::session::PendingApproval;
 use syntra_core::transcript::Block;
+use super::super::statistics::{Menu as Filters, Op};
+use crate::transcript::{Content, ContentType};
 use std::collections::BTreeSet;
 
 const PLAIN: Mods = Mods::NONE;
@@ -41,6 +43,18 @@ enum Move {
     Options,
     Search,
     AssistMenu,
+    TabAnswer,
+    Delete,
+    Stats,
+    StatsSearch,
+    Workers,
+    WorkerSearch,
+    AssistWorker,
+    Expand,
+    ExpandMore,
+    AssistCopyPlain,
+    Gallery,
+    RevealLast,
 }
 use Move::*;
 
@@ -89,6 +103,18 @@ const MOVES: &[Move] = &[
     Options,
     Search,
     AssistMenu,
+    TabAnswer,
+    Delete,
+    Stats,
+    StatsSearch,
+    Workers,
+    WorkerSearch,
+    AssistWorker,
+    Expand,
+    ExpandMore,
+    AssistCopyPlain,
+    Gallery,
+    RevealLast,
 ];
 
 struct Desk {
@@ -96,6 +122,7 @@ struct Desk {
     cx: Window,
     gfx: Gfx<TestText>,
     panes: [SessionId; 2],
+    queue: Option<u64>,
 }
 
 fn feed(side: &str) -> Vec<Arc<Block>> {
@@ -130,7 +157,7 @@ impl Desk {
             stream.document.supply(blocks);
         }
         a.refresh_docs = true;
-        let mut desk = Self { a, cx: Window::default(), gfx: Gfx::new(TestText, 1024), panes };
+        let mut desk = Self { a, cx: Window::default(), gfx: Gfx::new(TestText, 1024), panes, queue: None };
         desk.settle();
         desk
     }
@@ -179,6 +206,13 @@ impl Desk {
     }
     fn answer(&self) -> Option<Node> {
         self.node(Some(0), |n| n.role == Role::Edit)
+    }
+    fn last_entry(&self) -> Option<Node> {
+        let actions: Vec<_> = self.a.popup.as_ref()?.entries.iter().rev().map(|e| e.action.clone()).filter(|a| *a != Action::Disabled).collect();
+        actions.iter().find_map(|entry| self.action(|act| act == entry))
+    }
+    fn plain_copy(&self) -> Option<Node> {
+        self.node(None, |n| n.role == Role::Button && n.name == "Копировать как текст")
     }
     fn send(&mut self, node: Option<Node>, event: impl Fn(u64) -> Event) {
         if let Some(node) = node {
@@ -252,10 +286,45 @@ impl Desk {
                 self.a.category(preferences::Page::Appearance)
             }
             Search => self.a.show(Panel::Palette, Rect::default()),
-            AssistMenu => {
-                let entry = self.a.popup.as_ref().and_then(|p| p.entries.iter().rev().find(|e| e.action != Action::Disabled)).map(|e| e.action.clone());
-                self.send(entry.and_then(|entry| self.action(|act| *act == entry)), Event::A11yFocus)
+            AssistMenu => self.send(self.last_entry(), Event::A11yFocus),
+            RevealLast => self.send(self.last_entry(), Event::A11yReveal),
+            TabAnswer => {
+                for _ in 0..60 {
+                    if self.answer().is_none_or(|n| self.a.surface.tree.focus == Some(n.id)) || self.a.popup.is_some() || self.a.stats.open || self.a.gallery.visible() {
+                        break;
+                    }
+                    key(&mut self.a, &mut self.cx, Key::Tab, PLAIN);
+                    self.settle();
+                }
             }
+            Delete => self.a.show(Panel::Delete(panes[0]), Rect::default()),
+            Stats => self.a.stats_action(Op::Toggle, Rect::default(), &mut self.cx),
+            StatsSearch => {
+                if self.a.stats.open && self.a.popup.is_none() {
+                    self.a.stats_action(Op::Menu(Filters::Search), Rect::new(600., 100., 90., 28.), &mut self.cx)
+                }
+            }
+            Workers => {
+                let mut workers = syntra_core::workers::Workers::default();
+                for i in 0..40 {
+                    workers.upsert(worker(&format!("w{i}"), &format!("Build part {i}"), WorkerKind::Agent, None));
+                }
+                self.a.chats.get_mut(&panes[0]).unwrap().workers = workers;
+                self.a.show(Panel::Workers(panes[0], None), Rect::default())
+            }
+            WorkerSearch => {
+                if self.a.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Workers(..))) {
+                    key(&mut self.a, &mut self.cx, Key::Char('f'), Mods::CTRL)
+                }
+            }
+            AssistWorker => self.send(self.action(|act| matches!(act, Action::Stream(_, Some(_)))), Event::A11yFocus),
+            Expand => {
+                let block = Content { kind: ContentType::Table, source: "| Name | Size |\n| --- | --- |\n| one | 2 |".into(), files: vec![], position: 0, partial: false, pages: None };
+                self.a.open_content(block, TargetPath { target: Target::Local, path: "D:/Projects/Syntra".into() })
+            }
+            ExpandMore => self.send(self.action(|act| matches!(act, Action::Viewer(_, viewer::Step::More))), Event::A11yInvoke),
+            AssistCopyPlain => self.send(self.plain_copy(), Event::A11yFocus),
+            Gallery => self.a.open_gallery(super::gallery::entry(0), None),
         }
         self.settle();
     }
@@ -265,7 +334,10 @@ impl Desk {
         let effects: Vec<_> = self.a.take_effects().iter().map(|e| format!("{e:?}")).filter(|e| !quiet.iter().any(|q| e.starts_with(q))).collect();
         let mut text = format!("{effects:?}");
         for (name, id) in ["left", "right"].iter().zip(self.panes) {
-            let chat = &self.a.chats[&id];
+            let Some(chat) = self.a.chats.get(&id) else {
+                text += &format!(" {name} is gone");
+                continue;
+            };
             let view = chat.current().map(|s| (s.view.history_available(), s.view.state().bookmarks.clone()));
             text += &format!(" {name}: {:?} {view:?};", chat.editor.draft.text);
             text = text.replace(&id.0.to_string(), name);
@@ -274,6 +346,11 @@ impl Desk {
         let popup = self.a.popup.as_ref().map(|p| (std::mem::discriminant(&p.kind), p.entries.iter().map(|e| (e.name.clone(), e.checked)).collect::<Vec<_>>()));
         let folded = self.a.projects.iter().map(|p| p.collapsed).collect::<Vec<_>>();
         text += &format!(" copied {:?} popup {popup:?} projects {folded:?} side {side:?} bar {}", self.cx.copied, self.a.settings.sidebar_open);
+        if self.a.stats.open || self.a.gallery.visible() || self.a.popup.as_ref().is_some_and(|p| p.viewer.is_some()) {
+            self.settle();
+            let nodes: Vec<_> = self.a.surface.tree.nodes.iter().filter(|n| n.role != Role::Window && n.bounds.x >= 280.).map(|n| (n.role, n.name.clone(), n.value.clone(), n.expanded)).collect();
+            text += &format!(" shown {nodes:?} stats {}", self.a.stats.open).replace(|c: char| c.is_ascii_digit(), "#");
+        }
         let word = |c: char| c.is_ascii_alphanumeric() || c == '-';
         let mut plain = String::new();
         for part in text.split_inclusive(|c: char| !word(c)) {
@@ -323,9 +400,17 @@ fn broken(path: &[Move], seen: &mut BTreeSet<String>) -> Option<String> {
         (_, Some(node)) if desk.a.doc_nodes.contains_key(&node.id) => format!("message {:?}", node.role),
         (_, Some(node)) => format!("{:?}", node.role),
     });
+    let fail = |expected: &str, got: &str| {
+        let same = expected.chars().zip(got.chars()).take_while(|(a, b)| a == b).count().saturating_sub(60);
+        let part = |text: &str| text.chars().skip(same).take(300).collect::<String>();
+        Some(format!("focus on {shown}\n expected {}\n got      {}", part(expected), part(got)))
+    };
+    if let Some((shown, got)) = desk.misplaced(path, focus.as_ref(), action.as_ref()) {
+        return fail(&shown, &got);
+    }
     let (_, enter) = press(path, Key::Enter);
-    let fail = |expected: &str, got: &str| Some(format!("focus on {shown}\n expected {expected}\n got      {got}"));
     match action {
+        Some(Action::Stats(Op::Field)) => None,
         Some(Action::Field(field)) => {
             let (mut after, _) = press(path, Key::Space);
             let (before, after) = (desk.texts(), after.texts());
@@ -339,13 +424,13 @@ fn broken(path: &[Move], seen: &mut BTreeSet<String>) -> Option<String> {
                 }
             }
             let (mut after, _) = press(path, Key::Enter);
-            let changed: Vec<_> = before.iter().zip(after.texts()).enumerate().filter(|(_, (old, new))| **old != *new).map(|(i, _)| i).collect();
+            let changed: Vec<_> = before.iter().zip(after.texts()).enumerate().filter(|(i, (old, new))| **old != *new && !(*i > 2 && new.is_empty())).map(|(i, _)| i).collect();
             if changed.iter().any(|i| *i != slot) || enter.contains("ResolveApproval") || !enter.contains("copied \"\"") {
                 return fail("only the focused field to react", &enter);
             }
             None
         }
-        Some(Action::Doc(_) | Action::Side(_, side::Op::Body)) | None if focus.as_ref().is_none_or(|n| !desk.a.doc_nodes.contains_key(&n.id)) => {
+        _ if focus.is_none() || matches!(action, Some(Action::Doc(_) | Action::Side(_, side::Op::Body))) => {
             let (_, space) = press(path, Key::Space);
             (enter != still || space != still).then(|| fail(&still, if enter != still { &enter } else { &space })).flatten()
         }
@@ -372,13 +457,54 @@ fn broken(path: &[Move], seen: &mut BTreeSet<String>) -> Option<String> {
 }
 
 impl Desk {
-    fn texts(&mut self) -> [String; 5] {
-        let [left, right] = self.panes.map(|id| self.a.chats[&id].editor.draft.text.clone());
+    fn misplaced(&mut self, path: &[Move], focus: Option<&Node>, action: Option<&Action>) -> Option<(String, String)> {
+        let reported = match action {
+            Some(Action::Field(field)) => Some(self.slot(*field)),
+            Some(Action::Stats(Op::Field)) => Some(STATISTICS),
+            _ => focus.filter(|n| n.role == Role::Edit).map(|_| ANSWER),
+        };
+        let popup = self.a.popup.as_ref();
+        let redirected = if self.a.gallery.visible() {
+            None
+        } else if let Some(popup) = popup {
+            (popup.kind == Panel::Settings && !self.a.ignore_settings_text()).then_some(4)
+        } else if self.a.stats.open {
+            self.action(|act| *act == Action::Stats(Op::Field)).map(|_| STATISTICS)
+        } else if let Some(field) = self.a.field() {
+            Some(self.slot(field))
+        } else {
+            self.a.current().filter(|_| self.a.focus == Region::Document).map(|id| self.slot(Field::Composer(id)))
+        };
+        let press = |code| Event::Key { key: code, mods: PLAIN, pressed: true, repeat: false };
+        let compose = |text: &str| Event::Preedit(Preedit { text: text.into(), cursor: None });
+        for (typed, events) in [('z', vec![press(Key::Char('z')), Event::Text("z".into())]), (' ', vec![press(Key::Space), Event::Text(" ".into())]), ('語', vec![compose("ご"), compose(""), Event::Text("語".into())])] {
+            let expected = reported.or(redirected.filter(|_| typed != ' '));
+            let mut after = arrive(path);
+            let before = after.texts();
+            for event in events {
+                after.a.event(event, &mut after.cx);
+            }
+            after.settle();
+            let texts = after.texts();
+            let count = |text: &str| text.chars().filter(|c| *c == typed).count();
+            let landed: Vec<_> = (0..texts.len()).filter(|i| texts[*i] != before[*i] && (texts[*i] == typed.to_string() || texts[*i].len() == before[*i].len() + typed.len_utf8() && count(&texts[*i]) == count(&before[*i]) + 1)).collect();
+            let saving = matches!(action, Some(Action::Field(Field::Queue(id, generation))) if !self.a.chats[id].outbox.active(*generation));
+            if !saving && landed != Vec::from_iter(expected) {
+                return Some((format!("{typed:?} in {expected:?}"), format!("{landed:?}: {before:?} -> {texts:?}")));
+            }
+        }
+        None
+    }
+    fn texts(&mut self) -> [String; 7] {
+        let answer = self.a.chats.get(&self.panes[0]).and_then(Chat::current).map_or(String::new(), |s| s.view.typed_answer());
+        let statistics = self.action(|act| *act == Action::Stats(Op::Field)).and_then(|n| n.value).unwrap_or_default();
+        let [left, right] = self.panes.map(|id| self.a.chats.get(&id).map_or(String::new(), |c| c.editor.draft.text.clone()));
         let side = self.a.sides.get(&self.panes[1]).map_or(String::new(), |t| t.editor.draft.text.clone());
         let queue = self.a.surface.actions.iter().find_map(|(_, act, _)| if let Action::Field(Field::Queue(_, generation)) = act { Some(*generation) } else { None });
-        let queue = queue.and_then(|generation| self.a.chats.get_mut(&self.panes[0])?.outbox.editor(generation)).map_or(String::new(), |e| e.draft.text.clone());
+        self.queue = queue.or(self.queue);
+        let queue = self.queue.and_then(|generation| self.a.chats.get_mut(&self.panes[0])?.outbox.editor(generation)).map_or(String::new(), |e| e.draft.text.clone());
         let dialog = self.a.popup.as_ref().map_or(String::new(), |p| p.editor.draft.text.clone());
-        [left, right, side, queue, dialog]
+        [left, right, side, queue, dialog, answer, statistics]
     }
     fn slot(&self, field: Field) -> usize {
         match field {
@@ -390,7 +516,21 @@ impl Desk {
     }
 }
 
+const ANSWER: usize = 5;
+const STATISTICS: usize = 6;
+
 const HOLDERS: &[&[Move]] = &[
+    &[Ask, TabAnswer],
+    &[Ask, TabAnswer, Blur],
+    &[Delete],
+    &[Stats],
+    &[Stats, StatsSearch],
+    &[Stats, StatsSearch, AssistSidebar],
+    &[Workers],
+    &[Workers, WorkerSearch],
+    &[Expand],
+    &[Expand, ExpandMore, AssistCopyPlain],
+    &[Gallery, Press(Key::Tab, PLAIN)],
     &[ClickComposer(0)],
     &[ClickComposer(1)],
     &[AssistCopy(0)],
@@ -549,7 +689,6 @@ fn a_control_that_has_gone_is_neither_reported_nor_pressed() {
 
 #[test]
 fn a_focused_statistics_button_is_pressed_instead_of_the_open_search() {
-    use super::super::statistics::{Menu as Filters, Op};
     let mut desk = Desk::new();
     desk.a.stats_action(Op::Toggle, Rect::default(), &mut desk.cx);
     desk.settle();
@@ -578,4 +717,163 @@ fn a_link_focused_in_a_file_preview_is_reported_and_opened() {
     desk.a.take_effects();
     key(&mut desk.a, &mut desk.cx, Key::Enter, PLAIN);
     assert!(desk.a.take_effects().iter().any(|e| matches!(e, Effect::ResolveLink { link, .. } if link.contains("guide.md"))));
+}
+
+#[test]
+fn an_answer_reached_with_tab_takes_everything_typed() {
+    let mut desk = arrive(&[Ask, TabAnswer]);
+    let before = desk.texts();
+    assert_eq!(desk.a.surface.tree.focus, desk.answer().map(|n| n.id));
+    for part in ["my", " ", "answer!"] {
+        if part == " " {
+            key(&mut desk.a, &mut desk.cx, Key::Space, PLAIN);
+        }
+        desk.a.event(Event::Text(part.into()), &mut desk.cx);
+    }
+    desk.a.event(Event::Preedit(Preedit { text: "ご".into(), cursor: None }), &mut desk.cx);
+    desk.a.event(Event::Preedit(Preedit::default()), &mut desk.cx);
+    desk.a.event(Event::Text("語x".into()), &mut desk.cx);
+    key(&mut desk.a, &mut desk.cx, Key::Backspace, PLAIN);
+    key(&mut desk.a, &mut desk.cx, Key::Char('v'), Mods::CTRL);
+    desk.a.event(Event::Clipboard { token: desk.cx.token, content: ClipboardContent { text: Some(" pasted".into()), ..Default::default() } }, &mut desk.cx);
+    desk.settle();
+    let after = desk.texts();
+    assert_eq!(after[ANSWER], "my answer!語 pasted");
+    assert_eq!(after[..ANSWER], before[..ANSWER]);
+    desk.a.take_effects();
+    key(&mut desk.a, &mut desk.cx, Key::Enter, PLAIN);
+    let outcome = desk.outcome();
+    assert!(outcome.contains("ResolveApproval"), "{outcome}");
+}
+
+#[test]
+fn escape_leaves_an_answer_reached_with_tab() {
+    let mut desk = arrive(&[Ask, TabAnswer, Type, Press(Key::Escape, PLAIN)]);
+    assert_eq!(desk.a.surface.tree.focus, desk.action(|act| *act == Action::Doc(desk.panes[0])).map(|n| n.id));
+    key(&mut desk.a, &mut desk.cx, Key::Enter, PLAIN);
+    assert!(!desk.outcome().contains("ResolveApproval"));
+}
+
+#[test]
+fn revealing_the_delete_button_keeps_cancel_as_the_choice() {
+    let mut desk = arrive(&[Delete]);
+    let id = desk.panes[0];
+    let marked = desk.a.surface.tree.focus;
+    let delete = desk.action(|act| *act == Action::Delete(id));
+    assert!(delete.is_some() && delete.as_ref().map(|n| n.id) != marked);
+    desk.send(delete, Event::A11yReveal);
+    desk.settle();
+    assert_eq!(desk.a.surface.tree.focus, marked);
+    key(&mut desk.a, &mut desk.cx, Key::Enter, PLAIN);
+    assert!(desk.a.chats.contains_key(&id) && desk.a.deleting.is_empty());
+    assert!(!desk.outcome().contains("Delete"));
+}
+
+#[test]
+fn revealing_any_node_changes_nothing_that_enter_acts_on() {
+    let extra: &[&[Move]] = &[&[Menu, AssistMenu], &[Options], &[Workers, AssistWorker], &[Expand, ExpandMore], &[Gallery], &[Ask]];
+    for path in HOLDERS.iter().chain(extra) {
+        let mut desk = arrive(path);
+        let choice = |desk: &Desk| (desk.a.holder(), desk.a.focus, desk.a.focused.clone(), desk.a.popup.as_ref().map(|p| p.selected), desk.a.surface.tree.focus, desk.a.current());
+        let (before, texts) = (choice(&desk), desk.texts());
+        for node in desk.a.surface.tree.nodes.clone() {
+            desk.a.event(Event::A11yReveal(node.id), &mut desk.cx);
+            desk.settle();
+            assert_eq!(choice(&desk), before, "{path:?} {:?} {}", node.role, node.name);
+        }
+        assert_eq!(desk.texts(), texts, "{path:?}");
+        key(&mut desk.a, &mut desk.cx, Key::Enter, PLAIN);
+        assert_eq!(desk.outcome(), press(path, Key::Enter).1, "{path:?}");
+    }
+}
+
+#[test]
+fn revealing_a_worker_scrolls_to_it_and_keeps_the_search_focused() {
+    let mut desk = arrive(&[Workers, WorkerSearch]);
+    let row = desk.last_entry().unwrap();
+    let scroll = desk.a.popup.as_ref().unwrap().scroll;
+    let full = desk.action(|act| matches!(act, Action::Stream(_, Some(_)))).unwrap().bounds.h;
+    assert!(row.bounds.h < full, "{} {full}", row.bounds.h);
+    desk.a.event(Event::A11yReveal(row.id), &mut desk.cx);
+    desk.settle();
+    assert!(desk.a.popup.as_ref().unwrap().scroll > scroll);
+    desk.a.event(Event::Text("part 7".into()), &mut desk.cx);
+    assert_eq!(desk.a.popup.as_ref().unwrap().editor.draft.text, "part 7");
+}
+
+#[test]
+fn a_space_that_ran_a_command_is_never_typed() {
+    let space = |desk: &mut Desk| {
+        key(&mut desk.a, &mut desk.cx, Key::Space, PLAIN);
+        desk.a.event(Event::Text(" ".into()), &mut desk.cx);
+        desk.settle();
+    };
+    let mut desk = arrive(&[Stats]);
+    desk.a.chats.get_mut(&desk.panes[0]).unwrap().editor.select_all();
+    let chat = desk.action(|act| matches!(act, Action::Reveal(id, _) if *id == desk.panes[0])).unwrap();
+    desk.a.event(Event::A11yFocus(chat.id), &mut desk.cx);
+    space(&mut desk);
+    assert!(!desk.a.stats.open);
+    assert_eq!(desk.texts()[0], "left draft");
+
+    let mut desk = arrive(&[Stats, StatsSearch, AssistSidebar]);
+    space(&mut desk);
+    assert_eq!(desk.texts()[STATISTICS], "");
+
+    let mut desk = arrive(&[Gallery]);
+    for _ in 0..20 {
+        let focus = desk.a.surface.tree.focus;
+        if desk.a.surface.tree.nodes.iter().any(|n| Some(n.id) == focus && n.name.starts_with("Закрыть")) {
+            break;
+        }
+        desk.make(Press(Key::Tab, PLAIN));
+    }
+    space(&mut desk);
+    assert!(!desk.a.gallery.visible());
+    assert_eq!(desk.texts()[..2], ["left draft", "right draft"]);
+}
+
+#[test]
+fn a_copy_button_that_closed_with_its_menu_is_not_pressed_again() {
+    let mut desk = arrive(&[Expand, ExpandMore, AssistCopyPlain]);
+    assert_eq!(desk.a.surface.tree.focus, desk.plain_copy().map(|n| n.id));
+    desk.make(Press(Key::Enter, PLAIN));
+    assert!(!std::mem::take(&mut desk.cx.copied).is_empty());
+    assert!(desk.plain_copy().is_none());
+    let focus = desk.a.surface.tree.focus;
+    assert!(desk.a.surface.tree.nodes.iter().any(|n| Some(n.id) == focus && n.role == Role::Button && n.name == "Закрыть"));
+    desk.make(Press(Key::Enter, PLAIN));
+    assert_eq!(desk.cx.copied, "");
+    assert!(desk.a.popup.is_none());
+}
+
+#[test]
+fn keys_do_not_edit_the_settings_search_behind_an_open_list() {
+    let mut desk = arrive(&[Options]);
+    desk.a.event(Event::Text("Тема".into()), &mut desk.cx);
+    desk.a.setting(Setting::Menu(preferences::Select::Theme));
+    key(&mut desk.a, &mut desk.cx, Key::Backspace, PLAIN);
+    desk.a.event(Event::Preedit(Preedit { text: "ご".into(), cursor: None }), &mut desk.cx);
+    let editor = &desk.a.popup.as_ref().unwrap().editor;
+    assert_eq!((editor.draft.text.as_str(), editor.preedit.text.as_str()), ("Тема", ""));
+}
+
+#[test]
+fn enter_brings_a_choice_scrolled_away_back_before_running_it() {
+    let mut desk = arrive(&[Workers]);
+    let selected = desk.a.popup.as_ref().unwrap().selected;
+    let area = desk.action(|act| matches!(act, Action::Stream(_, Some(_)))).unwrap().bounds;
+    for _ in 0..12 {
+        desk.a.event(Event::Wheel { x: area.x + 5., y: area.y + 5., dx: 0., dy: -3., mods: PLAIN, precise: false }, &mut desk.cx);
+        desk.settle();
+    }
+    assert_eq!(desk.a.surface.tree.focus, None);
+    desk.make(Press(Key::Enter, PLAIN));
+    let popup = desk.a.popup.as_ref().expect("the list stays open");
+    assert_eq!(popup.selected, selected);
+    let row = desk.action(|act| *act == popup.entries[selected].action).map(|n| n.id);
+    assert!(row.is_some());
+    assert_eq!(desk.a.surface.tree.focus, row);
+    desk.make(Press(Key::Enter, PLAIN));
+    assert!(desk.a.popup.is_none());
 }

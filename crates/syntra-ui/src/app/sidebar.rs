@@ -444,6 +444,12 @@ impl App {
         })
     }
 
+    pub(super) fn show_sidebar_row(&mut self, action: &Action) {
+        if let Some(index) = self.sidebar_rows.iter().position(|row| row.action() == *action) {
+            self.scroll_to_row(index)
+        }
+    }
+
     fn scroll_to_row(&mut self, index: usize) {
         let (view, h) = self.navigation.sidebar_view;
         let y = index as f32 * h;

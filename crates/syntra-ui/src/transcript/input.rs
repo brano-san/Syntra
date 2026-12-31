@@ -141,6 +141,14 @@ impl TranscriptView {
         self.interact.hits.iter().any(|h| h.id == id && matches!(h.action, Action::Edit(block, q) if self.interact.questions.is_editing(block, q)))
     }
 
+    pub(crate) fn answer_node(&self, id: u64) -> bool {
+        self.interact.hits.iter().any(|h| h.id == id && matches!(h.action, Action::Edit(..)))
+    }
+
+    pub(crate) fn edited_node(&self) -> Option<u64> {
+        self.interact.answer_field().map(|(_, field)| field.id)
+    }
+
     pub(crate) fn edit_at(&self, x: f32, y: f32) -> Option<u64> {
         self.interact.hit(x, y).filter(|h| matches!(h.action, Action::Edit(..))).map(|h| h.id)
     }
@@ -655,6 +663,7 @@ impl TranscriptView {
             Event::A11ySetValue { id, ref value } => {
                 let Some(Action::Edit(block, q)) = self.interact.hits.iter().find(|h| h.id == id).map(|h| h.action.clone()) else { return r };
                 if let Some(b) = doc.block(block) {
+                    self.leave_prompts();
                     self.interact.questions.choose(b, q, None, ctx.status);
                     self.interact.questions.replace(block, q, value);
                 }

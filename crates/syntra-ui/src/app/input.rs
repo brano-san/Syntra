@@ -139,16 +139,21 @@ impl App {
             let (Some((_, target)), Some(text)) = (self.primary_paste.take(), c.text) else { return };
             match target {
                 PrimaryTarget::Editor(f) if self.field() == Some(f) => self.insert(f, &text, false),
-                PrimaryTarget::Question(id, scope, node)
-                    if self.current() == Some(id) && self.popup.is_none() && self.focus == Region::Document && self.chats.get(&id).is_some_and(|chat| chat.scope == scope && chat.current().is_some_and(|s| s.view.editing_node(node))) =>
-                {
-                    self.doc_event(id, &Event::Text(text), cx);
-                }
+                PrimaryTarget::Question(id, scope, node) => self.paste_answer(id, &scope, node, text, cx),
                 _ => {}
             }
             return;
         }
-        let Some(Request::Clipboard(f)) = self.requests.remove(&token) else { return };
+        let f = match self.requests.remove(&token) {
+            Some(Request::Clipboard(f)) => f,
+            Some(Request::Answer(id, scope, node)) => {
+                if let Some(text) = c.text {
+                    self.paste_answer(id, &scope, node, text, cx)
+                }
+                return;
+            }
+            _ => return,
+        };
         if let Field::Composer(id) = f {
             if let Some(png) = c.png {
                 if self.can_attach(id, true) && self.persist(id) {
@@ -165,6 +170,12 @@ impl App {
         }
         if let Some(text) = c.text {
             self.insert(f, &text, false)
+        }
+    }
+    fn paste_answer(&mut self, id: SessionId, scope: &Scope, node: u64, text: String, cx: &mut dyn WindowCx) {
+        let editing = self.chats.get(&id).is_some_and(|chat| chat.scope == *scope && chat.current().is_some_and(|s| s.view.editing_node(node)));
+        if editing && self.current() == Some(id) && self.popup.is_none() && self.focus == Region::Document {
+            self.doc_event(id, &Event::Text(text), cx);
         }
     }
     pub(super) fn field(&self) -> Option<Field> {
@@ -188,6 +199,20 @@ impl App {
         None
     }
     pub(super) fn holder(&self) -> Option<Holder> {
+        if let Some(pop) = &self.popup {
+            let action = if let Some(action) = pop.worker_list.control(pop.field) {
+                Some(action)
+            } else if let Some(action) = self.settings_focus().filter(|_| pop.kind == Panel::Settings) {
+                Some(action)
+            } else if pop.editable() && (pop.kind != Panel::Settings || self.preferences.query) {
+                Some(Action::Field(Field::Dialog(pop.field)))
+            } else if let Some(viewer) = pop.viewer.as_ref().filter(|v| v.content_focus().is_some()) {
+                viewer.content_focus()
+            } else {
+                pop.entries.get(pop.selected).map(|i| i.action.clone())
+            };
+            return action.map(|a| if let Action::Field(field) = a { Holder::Field(field) } else { Holder::Control(a) });
+        }
         if self.stats.open {
             return self.focused.clone().map(Holder::Control);
         }
@@ -201,7 +226,79 @@ impl App {
         match &self.focused {
             None | Some(Action::Doc(_)) => current.filter(|_| self.focus == Region::Document).map(Holder::Feed),
             Some(Action::Field(_)) => None,
+            Some(Action::DocumentItem(id, node)) if self.focus == Region::Document && current == Some(*id) && self.chats.get(id).and_then(Chat::current).is_some_and(|s| s.view.editing_node(*node)) => Some(Holder::Feed(*id)),
             Some(action) => Some(Holder::Control(action.clone())),
+        }
+    }
+    fn typing(&self) -> Option<(Typing, bool)> {
+        if self.gallery.visible() || self.ignore_settings_text() {
+            return None;
+        }
+        let holder = self.holder();
+        if self.stats.open && self.popup.is_none() {
+            let reported = matches!(holder, None | Some(Holder::Control(Action::Stats(statistics::Op::Field))));
+            return self.stats.editing().then_some((Typing::Statistics, reported));
+        }
+        if let Some(field) = self.field() {
+            return Some((Typing::Field(field), holder == Some(Holder::Field(field))));
+        }
+        if self.popup.is_some() || self.focus != Region::Document {
+            return None;
+        }
+        let id = self.current()?;
+        let chat = self.chats.get(&id)?;
+        if matches!(holder, Some(Holder::Feed(_))) && chat.current().is_some_and(|s| s.view.takes_text()) {
+            return Some((Typing::Answer(id), true));
+        }
+        (chat.scope == Scope::Foreground).then_some((Typing::Field(Field::Composer(id)), false))
+    }
+    fn typed(&mut self, text: &str, cx: &mut dyn WindowCx) {
+        let Some((target, reported)) = self.typing() else { return };
+        if !reported && text.chars().all(|c| c.is_control() || c.is_whitespace()) {
+            return;
+        }
+        match target {
+            Typing::Field(field) => {
+                let elsewhere = self.field() != Some(field);
+                if !reported {
+                    self.focus_field(field);
+                }
+                if (elsewhere || !self.vim_text(text)) && !text.chars().all(char::is_control) {
+                    self.insert(field, text, true)
+                }
+            }
+            Typing::Answer(id) => {
+                self.doc_event(id, &Event::Text(text.into()), cx);
+            }
+            Typing::Statistics => {
+                if self.stats.type_text(text) {
+                    self.focused = None;
+                }
+            }
+        }
+    }
+    fn resume_answer(&mut self, cx: &mut dyn WindowCx) {
+        if self.popup.is_some() || self.stats.open || self.gallery.visible() || self.focus != Region::Document {
+            return;
+        }
+        let Some(Holder::Control(Action::DocumentItem(id, node))) = self.holder() else { return };
+        if self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.answer_node(node) && !s.view.editing_node(node)) {
+            self.focus_session(id);
+            self.focus = Region::Document;
+            self.focused = Some(Action::DocumentItem(id, node));
+            self.doc_event(id, &Event::A11yFocus(node), cx);
+        }
+    }
+    fn reveal_node(&mut self, node: u64, cx: &mut dyn WindowCx) {
+        let found = self.surface.actions.iter().find(|v| v.0 == node && !matches!(v.1, Action::DocumentItem(..))).map(|(_, a, r)| (a.clone(), *r));
+        if let Some(pop) = &mut self.popup {
+            if let Some((action, _)) = found.filter(|(a, r)| *r == Region::Menu && *a != Action::Disabled) {
+                pop.shown = pop.entries.iter().position(|i| i.action == action);
+            }
+        } else if let Some((action, _)) = found {
+            self.show_sidebar_row(&action)
+        } else if let Some(session) = self.doc_nodes.get(&node).copied() {
+            self.doc_event(session, &Event::A11yReveal(node), cx);
         }
     }
     fn on_screen(&self, action: &Action) -> bool {
@@ -417,13 +514,12 @@ impl App {
             self.edited(f, 0)
         }
     }
-    fn space_activates(&self) -> bool {
-        match self.holder() {
-            Some(Holder::Field(_)) => false,
-            Some(Holder::Feed(id)) => !self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.takes_text()),
-            Some(Holder::Control(_)) => !self.stats.open,
-            None => false,
-        }
+    fn bring_choice_back(&mut self) -> bool {
+        let Some(Holder::Control(held)) = self.holder() else { return false };
+        let Some(pop) = &mut self.popup else { return false };
+        let away = !pop.reveal && !pop.drawn.contains(&pop.selected) && pop.entries.get(pop.selected).is_some_and(|i| i.action == held);
+        pop.reveal |= away;
+        away
     }
     fn focus_dialog(&mut self, a: Action) {
         let Some(pop) = self.popup.as_mut() else { return };
@@ -495,6 +591,9 @@ impl App {
             Char(c) => Char(c.to_ascii_lowercase()),
             _ => k,
         };
+        if matches!(k, Enter | Space) && self.bring_choice_back() {
+            return;
+        }
         if self.worker_key(k, m, repeat, cx) {
             return;
         }
@@ -516,6 +615,9 @@ impl App {
                     let enter = mods.alt && !mods.ctrl && !mods.shift && matches!(key, Up | Down) && stream.document.prompts().len() > 1;
                     let traverse = stream.view.keyboard_preview() && mods == Mods::NONE && matches!(key, Up | Down | PageUp | PageDown | Home | End | Enter | Space | Escape);
                     if enter || traverse {
+                        if matches!(self.focused, Some(Action::DocumentItem(_, node)) if stream.view.answer_node(node)) {
+                            self.focused = Some(Action::Doc(id));
+                        }
                         self.doc_event(id, &Event::Key { key, mods, pressed: true, repeat }, cx);
                         return;
                     }
@@ -531,7 +633,7 @@ impl App {
                 || m.ctrl && matches!(k, Char('a' | 'c' | 'x' | 'v' | 'y' | 'z') | Insert)
                 || m.shift && k == Insert);
         if editor_key && self.capture.is_none() {
-            if let Some(field) = self.field().filter(|f| !matches!(f, Field::Side(_))) {
+            if let Some(field) = self.field().filter(|f| !matches!(f, Field::Side(_)) && !self.ignore_settings_text()) {
                 let workspace_move = m == Mods::CTRL_SHIFT && matches!(k, Up | Down | Left | Right | PageUp | PageDown) && matches!(field, Field::Composer(id) if self.chats[&id].editor.draft.text.is_empty() && self.chats[&id].editor.preedit.text.is_empty());
                 if !workspace_move {
                     self.edit_key(field, k, m, cx);
@@ -611,6 +713,9 @@ impl App {
             }
             if self.focus == Region::Document {
                 if let Some(id) = self.current() {
+                    if self.holder() == Some(Holder::Feed(id)) && matches!(self.focused, Some(Action::DocumentItem(..))) {
+                        self.focused = Some(Action::Doc(id));
+                    }
                     self.doc_event(id, &Event::Key { key: k, mods: m, pressed: true, repeat }, cx);
                 }
                 return;
@@ -863,7 +968,7 @@ impl App {
         if k == F(6) || k == Tab {
             self.cycle(m.shift, k == F(6));
             if let Some(Action::DocumentItem(id, node)) = self.focused {
-                if self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.prompt_button(node)) {
+                if self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.prompt_button(node) || s.view.answer_node(node)) {
                     self.focus_session(id);
                     self.focus = Region::Document;
                     self.focused = Some(Action::DocumentItem(id, node));
@@ -905,6 +1010,13 @@ impl App {
                 self.doc_event(id, &Event::A11yFocus(node), cx);
             }
             if let Some(id) = self.current() {
+                let paste = m.ctrl && k == Char('v') || m.shift && k == Insert;
+                if let Some((node, scope)) = self.chats.get(&id).filter(|_| paste).and_then(|c| Some((c.current()?.view.edited_node()?, c.scope.clone()))) {
+                    if let Some(token) = self.request(Request::Answer(id, scope, node)) {
+                        cx.request_clipboard(token)
+                    }
+                    return;
+                }
                 self.doc_event(id, &Event::Key { key: k, mods: m, pressed: true, repeat }, cx);
             }
         }
@@ -1464,6 +1576,28 @@ impl App {
         cx.capture_pointer(false);
     }
     pub fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        match &e {
+            Event::Text(text) if self.spent_key.is_some_and(|key| key != Key::Space || text == " ") => return,
+            Event::Key { key: Key::Space, pressed: true, repeat: true, .. } if self.spent_key == Some(Key::Space) => return,
+            Event::Key { .. } | Event::MouseDown { .. } | Event::Focus(false) | Event::Text(_) => self.spent_key = None,
+            _ => {}
+        }
+        if matches!(e, Event::Key { pressed: true, .. } | Event::Text(_)) {
+            self.resume_answer(cx);
+        }
+        let printing = match e {
+            Event::Key { key: key @ (Key::Space | Key::Char(_)), mods, pressed: true, .. } if mods.ctrl == mods.alt => Some((key, self.typing())),
+            _ => None,
+        };
+        self.dispatch(e, cx);
+        if let Some((key, before)) = printing {
+            let idle = key == Key::Space && !before.as_ref().is_some_and(|(_, reported)| *reported);
+            if idle || before.map(|(target, _)| target) != self.typing().map(|(target, _)| target) {
+                self.spent_key = Some(key);
+            }
+        }
+    }
+    fn dispatch(&mut self, e: Event, cx: &mut dyn WindowCx) {
         if matches!(e, Event::Focus(false) | Event::Visible(false) | Event::CloseRequested | Event::SessionEnding) {
             self.remember_window(cx);
         }
@@ -1503,12 +1637,6 @@ impl App {
                 return;
             }
             Event::Key { key: Key::Escape, pressed: true, repeat: true, .. } => return,
-            Event::Key { key: Key::Space, pressed: true, repeat: false, .. } => {
-                self.menu_space = self.popup.as_ref().is_some_and(|p| !p.editable()) || self.ignore_settings_text() || self.popup.as_ref().map_or_else(|| self.space_activates(), |p| p.kind == Panel::Settings && !self.preferences.query);
-            }
-            Event::Text(text) if self.menu_space && text == " " => return,
-            Event::Key { key: Key::Space, pressed: true, repeat: true, .. } if self.menu_space => return,
-            Event::Key { .. } | Event::MouseDown { .. } | Event::Focus(false) | Event::Text(_) => self.menu_space = false,
             _ => {}
         }
         if self.autoscroll_event(&e, cx) {
@@ -1663,28 +1791,10 @@ impl App {
             Event::Key { key, mods, pressed: true, repeat } => self.key(key, mods, repeat, cx),
             Event::Key { .. } => redraw = false,
             Event::Dictated { token, text } => self.dictated(token, text),
-            Event::Text(_) if self.ignore_settings_text() => {}
-            Event::Text(ref s) if !self.stats.open && self.vim_text(s) => {}
-            Event::Text(s) => {
-                if let Some(f) = self.field() {
-                    if !s.chars().all(char::is_control) {
-                        self.insert(f, &s, true)
-                    }
-                } else if !self.stats.open && self.popup.is_none() && self.focus == Region::Document {
-                    if let Some(id) = self.current() {
-                        let answering = matches!(self.holder(), Some(Holder::Feed(_))) && self.chats.get_mut(&id).and_then(Chat::current_mut).is_some_and(|stream| stream.view.takes_text());
-                        if answering {
-                            self.doc_event(id, &Event::Text(s), cx);
-                        } else if !s.chars().all(|c| c.is_control() || c.is_whitespace()) {
-                            let field = Field::Composer(id);
-                            self.focus_field(field);
-                            self.insert(field, &s, true)
-                        }
-                    }
-                }
-            }
+            Event::Text(s) => self.typed(&s, cx),
             Event::Preedit(p) => {
-                if let Some(f) = self.field() {
+                let open = p.text.is_empty() || !matches!(self.typing(), None | Some((Typing::Answer(_), _)));
+                if let Some(f) = self.field().filter(|_| open) {
                     if let Field::Composer(id) = f {
                         if let Some(chat) = self.chats.get_mut(&id).filter(|_| !p.text.is_empty()) {
                             chat.invalidate_pending_suggestion();
@@ -1733,7 +1843,8 @@ impl App {
                     self.requests.remove(&token);
                 }
             }
-            Event::A11yFocus(id) | Event::A11yInvoke(id) | Event::A11yReveal(id) | Event::A11ySetValue { id, .. } => {
+            Event::A11yReveal(id) => self.reveal_node(id, cx),
+            Event::A11yFocus(id) | Event::A11yInvoke(id) | Event::A11ySetValue { id, .. } => {
                 if let Some((_, a, r)) = self.surface.actions.iter().find(|v| v.0 == id && !matches!(v.1, Action::DocumentItem(..))).cloned() {
                     if self.popup.is_some() && r != Region::Menu && !matches!(a, Action::Window(_)) {
                         return;
@@ -1771,9 +1882,7 @@ impl App {
                         }
                         _ => {
                             if self.popup.is_some() {
-                                if matches!(e, Event::A11yFocus(_)) || !matches!(a, Action::Field(_)) {
-                                    self.focus_dialog(a);
-                                }
+                                self.focus_dialog(a);
                                 cx.request_frame();
                                 return;
                             }
@@ -1785,7 +1894,7 @@ impl App {
                             self.leave_prompts();
                             if let Action::Doc(id) = a {
                                 self.focus_session(id);
-                                if let Some(stream) = self.chats.get_mut(&id).and_then(Chat::current_mut).filter(|_| matches!(e, Event::A11yFocus(_))) {
+                                if let Some(stream) = self.chats.get_mut(&id).and_then(Chat::current_mut) {
                                     stream.view.focus_feed();
                                 }
                             }

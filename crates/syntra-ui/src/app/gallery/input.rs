@@ -105,7 +105,8 @@ impl App {
                     _ => None,
                 }
             }
-            Event::A11yFocus(id) | Event::A11yReveal(id) | Event::A11yInvoke(id) => {
+            Event::A11yReveal(_) => {}
+            Event::A11yFocus(id) | Event::A11yInvoke(id) => {
                 if let Some((a, _, _)) = v.controls.iter().find(|(a, _, enabled)| *enabled && v.control_id(*a) == id) {
                     if matches!(e, Event::A11yInvoke(_)) {
                         action = Some(*a)

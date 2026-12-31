@@ -134,6 +134,8 @@ impl App {
             selected: 0,
             scroll: 0.,
             reveal: true,
+            shown: None,
+            drawn: 0..usize::MAX,
             follow_check: false,
             workers_changed: false,
             worker_list: Default::default(),
@@ -1129,15 +1131,15 @@ impl App {
                 pop.scroll = saved;
             }
         }
-        if pop.reveal {
-            let at = pop.row_index(pop.selected).saturating_sub(pinned) as f32 * line;
+        if let Some(row) = pop.row_to_show() {
+            let at = pop.row_index(row).saturating_sub(pinned) as f32 * line;
             pop.scroll = pop.scroll.min(at).max(at + line - viewport.h);
-            pop.reveal = false
         }
         pop.scroll = pop.scroll.clamp(0., (rows_h - viewport.h).max(0.));
         sf.clip(Some(viewport));
         let first = ui.gfx.dl.instances.len();
         let mut y = viewport.y - pop.scroll;
+        let mut drawn = usize::MAX..pinned;
         for (i, item) in pop.entries.iter().enumerate().skip(pinned) {
             if matches!(item.decor, Decor::Stop) {
                 y -= line
@@ -1146,6 +1148,9 @@ impl App {
             y += line;
             if rr.y >= viewport.bottom() {
                 break;
+            }
+            if rr.bottom() > viewport.y {
+                Popup::note_drawn(&mut drawn, i);
             }
             let check = match &item.action {
                 A::ProfileQuota(scope) => self.checks.get(scope).copied(),
@@ -1285,6 +1290,7 @@ impl App {
                 }
             }
         }
+        pop.drawn = if pinned > 0 { 0..drawn.end } else { drawn };
         ui.gfx.dl.confine(first, viewport);
         sf.clip(None);
         if rows_h > viewport.h {

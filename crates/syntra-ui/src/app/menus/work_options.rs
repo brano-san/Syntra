@@ -142,20 +142,21 @@ impl App {
         sf.hits.set_layer(4);
         sf.put(child, A::Disabled, Role::Pane, "");
         let view = child.inset(gap, gap);
-        if pop.reveal {
-            let top = pop.selected as f32 * item_h;
+        if let Some(row) = pop.row_to_show() {
+            let top = row as f32 * item_h;
             pop.scroll = pop.scroll.min(top).max(top + item_h - view.h);
-            pop.reveal = false;
         }
         let limit = (rows_h - view.h).max(0.);
         pop.scroll = pop.scroll.clamp(0., limit);
         let first = ui.gfx.dl.instances.len();
         sf.clip(Some(view));
+        let mut drawn = usize::MAX..0;
         for (i, item) in pop.entries.iter().enumerate() {
             let row = Rect::new(view.x, view.y + item_h * i as f32 - pop.scroll, view.w, item_h);
             if row.bottom() <= view.y || row.y >= view.bottom() {
                 continue;
             }
+            Popup::note_drawn(&mut drawn, i);
             if pop.selected == i || ui.hovered(row) {
                 ui.gfx.dl.round_rect(row, if ui.hovered(row) { p.pressed } else { p.hover }, 5. * k);
             }
@@ -168,6 +169,7 @@ impl App {
                 node.mark = item.checked.map(Mark::Choice);
             }
         }
+        pop.drawn = drawn;
         ui.gfx.dl.confine(first, view);
         sf.clip(None);
         if limit > 0. {

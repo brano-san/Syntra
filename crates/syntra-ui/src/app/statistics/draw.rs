@@ -135,7 +135,7 @@ impl App {
                 node.text_selection = Some(TextSelection { anchor_byte: if self.stats.selected { 0 } else { end }, caret_byte: end });
                 node.help = Some(hint.into());
                 let id = node.id;
-                if self.focused.is_none() {
+                if self.focused.is_none() && self.popup.is_none() {
                     self.surface.tree.focus = Some(id);
                 }
             }

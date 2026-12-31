@@ -152,6 +152,7 @@ impl App {
             r.y + 61. * k
         };
         let view = Rect::new(x, y, width, (r.bottom() - y - pad).max(1.));
+        let shown = pop.row_to_show();
         let mut total = 0.;
         let mut cards = Vec::with_capacity(pop.entries.len());
         for item in &pop.entries {
@@ -159,20 +160,19 @@ impl App {
             total += card.height + (4. * k).round();
             cards.push(card)
         }
-        if pop.reveal {
-            if let Some(c) = cards.get(pop.selected) {
-                pop.scroll = pop.scroll.min(c.top).max(c.top + c.height - view.h)
-            }
-            pop.reveal = false;
+        if let Some(card) = shown.and_then(|row| cards.get(row)) {
+            pop.scroll = pop.scroll.min(card.top).max(card.top + card.height - view.h)
         }
         pop.scroll = pop.scroll.clamp(0., (total - view.h).max(0.));
         sf.clip(Some(view));
         let start = ui.gfx.dl.instances.len();
+        let mut drawn = usize::MAX..0;
         for (i, (card, item)) in cards.iter().zip(&pop.entries).enumerate() {
             let row = Rect::new(view.x, view.y + card.top - pop.scroll, view.w, card.height);
             if row.bottom() <= view.y || row.y >= view.bottom() {
                 continue;
             }
+            Popup::note_drawn(&mut drawn, i);
             let cursor = match i == pop.selected && !self.preferences.query {
                 true if self.tabbed => Cursor::Keyboard,
                 true => Cursor::Pointer,
@@ -196,6 +196,7 @@ impl App {
                 }
             }
         }
+        pop.drawn = drawn;
         if !filter {
             sf.feedback.page(ui, pop.field, page, start);
         }

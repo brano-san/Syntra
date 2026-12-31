@@ -684,23 +684,11 @@ impl App {
     fn focus_and_tip<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
         let k = ui.scale;
         let p = ui.palette;
-        let desired = if let Some(pop) = &self.popup {
-            if let Some(op) = pop.worker_list.control(pop.field) {
-                Some(op)
-            } else if pop.kind == Panel::Settings && self.settings_focus().is_some() {
-                self.settings_focus()
-            } else if pop.editable() && (pop.kind != Panel::Settings || self.preferences.query) {
-                Some(Action::Field(Field::Dialog(pop.field)))
-            } else {
-                pop.entries.get(pop.selected).map(|i| i.action.clone())
-            }
-        } else {
-            match self.holder() {
-                Some(Holder::Field(field)) => Some(Action::Field(field)),
-                Some(Holder::Feed(id)) => Some(Action::Doc(id)),
-                Some(Holder::Control(action)) => Some(action),
-                None => self.focused.clone(),
-            }
+        let desired = match self.holder() {
+            Some(Holder::Field(field)) => Some(Action::Field(field)),
+            Some(Holder::Feed(id)) => Some(Action::Doc(id)),
+            Some(Holder::Control(action)) => Some(action),
+            None => self.focused.clone().filter(|_| self.popup.is_none()),
         };
         if let Some((id, a, _)) = self.surface.actions.iter().filter(|(_, a, _)| Some(a) == desired.as_ref()).max_by_key(|(id, _, _)| Some(*id) == self.focus_node) {
             self.surface.tree.focus = Some(*id);
