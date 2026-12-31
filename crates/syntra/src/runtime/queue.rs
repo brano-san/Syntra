@@ -186,6 +186,8 @@ impl Engine {
                 s.permitted = None;
             }
             s.state.unconfirmed(&message);
+            self.continuation_unconfirmed(id, &message);
+            let Some(s) = self.sessions.get(&id) else { continue };
             if let Some(p) = s.connection().and_then(|conn| self.processes.get_mut(&conn)) {
                 p.adapter.forget_reply(id, &message);
             }
@@ -738,6 +740,7 @@ impl Engine {
             id: String,
         }
         let Ok(reply) = serde_json::from_slice::<Reply>(bytes) else { return };
+        self.continuation_answered(id, conn, message, &reply.result.turn.id);
         if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn) && s.unconfirmed.as_ref().is_some_and(|u| u.message == *message)) {
             s.unconfirmed = None;
         }

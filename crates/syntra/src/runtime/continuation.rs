@@ -52,6 +52,8 @@ struct Attempt {
     seen: u32,
     manual: bool,
     sent: bool,
+    turn: Option<NativeId>,
+    confirmed: bool,
 }
 
 fn safe(s: &Session) -> bool {
@@ -194,7 +196,7 @@ impl Engine {
             }
             _ => return,
         };
-        if !self.continuation.attempts.get(&id).is_some_and(|a| a.sent) || matches!(effect, Effect::DeleteSession { .. } | Effect::ClearSession { .. }) {
+        if !self.continuation.attempts.get(&id).is_some_and(|a| a.sent) || self.wait(id).is_some_and(|w| w.phase == Phase::Review) || matches!(effect, Effect::DeleteSession { .. } | Effect::ClearSession { .. }) {
             self.forget_wait(id);
         }
     }
@@ -218,36 +220,73 @@ impl Engine {
         matches!(event,AgentEvent::UserMessage{key,text,..} if self.continuation.attempts.get(&id).is_some_and(|a| a.key==*key || text.as_ref()==CONTINUE_INSTRUCTION))
     }
 
+    fn sent_attempt(&mut self, id: SessionId, conn: ConnectionId) -> Option<&mut Attempt> {
+        self.continuation.attempts.get_mut(&id).filter(|a| a.sent && a.connection == conn)
+    }
+
+    fn confirm_continuation(&mut self, id: SessionId, turn: &NativeId) {
+        let Some(a) = self.continuation.attempts.get_mut(&id).filter(|a| !a.confirmed) else { return };
+        a.turn = Some(turn.clone());
+        a.confirmed = true;
+        if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
+            w.phase = Phase::Running;
+            let text = self.local(syntra_core::phrase!("Continued after the usage limit", "Работа продолжена после лимита"));
+            self.apply(id, Scope::Foreground, AgentEvent::Notice { severity: Severity::Info, text, detail: Some(CONTINUE_INSTRUCTION.into()) });
+            self.save_limits();
+        }
+    }
+
+    pub(super) fn continuation_unconfirmed(&mut self, id: SessionId, key: &NativeId) {
+        if !self.continuation.attempts.get(&id).is_some_and(|a| a.sent && !a.confirmed && a.key == *key) {
+            return;
+        }
+        if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id && w.phase == Phase::Dispatching) {
+            w.phase = Phase::Review;
+            self.save_limits();
+        }
+    }
+
+    pub(super) fn continuation_answered(&mut self, id: SessionId, conn: ConnectionId, key: &NativeId, turn: &str) {
+        let running = self.sessions.get(&id).is_some_and(|s| s.during(&turn.into()));
+        if !running && self.sent_attempt(id, conn).is_some_and(|a| !a.confirmed && a.key == *key) && self.wait(id).is_some_and(|w| w.phase == Phase::Dispatching) {
+            self.forget_wait(id);
+        }
+    }
+
     pub(super) fn limit_event(&mut self, id: SessionId, conn: ConnectionId, event: &AgentEvent) -> Option<Interruption> {
         match event {
-            AgentEvent::TurnStarted { turn, origin } if self.sessions.get(&id).is_some_and(|s| !s.during(turn)) => {
-                let attempt = self.continuation.attempts.get(&id);
-                if attempt.is_some_and(|a| {
-                    a.sent
-                        && a.connection == conn
-                        && match origin {
-                            TurnOrigin::User { message } => message == &a.key,
-                            TurnOrigin::Unknown => true,
-                            _ => false,
-                        }
-                }) {
-                    if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
-                        w.phase = Phase::Running;
-                        let text = self.local(syntra_core::phrase!("Continued after the usage limit", "Работа продолжена после лимита"));
-                        self.apply(id, Scope::Foreground, AgentEvent::Notice { severity: Severity::Info, text, detail: Some(CONTINUE_INSTRUCTION.into()) });
-                        self.save_limits();
-                    }
-                } else {
-                    self.forget_wait(id)
+            AgentEvent::TurnStarted { turn, origin } if self.sessions.get(&id).is_some_and(|s| !s.during(turn)) => match (self.sent_attempt(id, conn), origin) {
+                (Some(a), TurnOrigin::User { message }) if *message == a.key => self.confirm_continuation(id, turn),
+                (Some(a), TurnOrigin::Unknown) => a.turn = Some(turn.clone()),
+                (Some(_), TurnOrigin::Worker { .. }) => {}
+                _ => self.forget_wait(id),
+            },
+            AgentEvent::UserTurnConfirmed { turn, message } if self.sessions.get(&id).is_some_and(|s| s.during(turn)) => match self.sent_attempt(id, conn) {
+                Some(a) if a.key == *message => self.confirm_continuation(id, turn),
+                Some(a) if a.turn.as_ref() == Some(turn) => self.forget_wait(id),
+                _ => {}
+            },
+            AgentEvent::BackgroundTurn { turn, .. } => {
+                if let Some(a) = self.sent_attempt(id, conn).filter(|a| a.turn.as_ref() == Some(turn)) {
+                    a.turn = None;
                 }
             }
+            AgentEvent::MessageUnconfirmed { key } => self.continuation_unconfirmed(id, key),
             AgentEvent::TurnEnded { turn, outcome } if self.sessions.get(&id).is_some_and(|s| s.during(turn)) => {
-                let attempted = self.continuation.attempts.remove(&id).is_some();
-                let signal = self.continuation.signals.remove(&id);
+                let signal = self.continuation.signals.remove(&id).filter(|(source, l)| *source == conn && &l.turn == turn && matches!(outcome, TurnOutcome::Failed { .. }));
+                let unresolved = self.sent_attempt(id, conn).is_some_and(|a| !a.confirmed);
+                if unresolved && (signal.is_none() || self.sent_attempt(id, conn).is_some_and(|a| a.turn.take().is_none())) {
+                    return None;
+                }
+                let attempt = self.continuation.attempts.remove(&id);
+                let attempted = attempt.is_some();
                 if attempted {
                     self.forget_wait(id);
                 }
-                let (_, mut limit) = signal.filter(|(source, l)| *source == conn && &l.turn == turn && matches!(outcome, TurnOutcome::Failed { .. }))?;
+                if let Some(a) = attempt.filter(|_| unresolved) {
+                    self.continuation.attempts.insert(id, a);
+                }
+                let (_, mut limit) = signal?;
                 let s = self.sessions.get(&id)?;
                 let status = s.state.status();
                 let ready = status.ready.as_ref()?;
@@ -756,7 +795,7 @@ impl Engine {
         }
         let key = NativeId::unique();
         let authorization = w.phase;
-        self.continuation.attempts.insert(id, Attempt { connection: conn, key: key.clone(), authorization, look: None, seen: check.seen.unwrap_or_default(), manual: check.manual, sent: false });
+        self.continuation.attempts.insert(id, Attempt { connection: conn, key: key.clone(), authorization, look: None, seen: check.seen.unwrap_or_default(), manual: check.manual, sent: false, turn: None, confirmed: false });
         if let Some(w) = self.quota.continuations.iter_mut().find(|w| w.session == id) {
             w.phase = Phase::Dispatching;
             w.busy = false;

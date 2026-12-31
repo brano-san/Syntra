@@ -1124,3 +1124,88 @@ fn continue_now_uses_the_same_check() {
         assert_eq!(outcome(&e, &log, old), Outcome::SentAfterResume);
     }
 }
+
+fn dispatched(provider: ProviderKind) -> (Engine, Arc<Log>, NativeId) {
+    let (mut e, log) = setup(provider, Policy::Automatic);
+    interrupt(&mut e, A, "one", 4000);
+    advance(&mut e, 78000);
+    observation(&mut e, A, None);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+    let key = log.commands.lock().unwrap().iter().find_map(|(_, c)| if let AgentCommand::Send { message, .. } = c { Some(message.clone()) } else { None }).unwrap();
+    assert_eq!(phase(&e), Some(Phase::Dispatching));
+    (e, log, key)
+}
+
+fn unknown(e: &mut Engine, turn: &str) {
+    event(e, A, AgentEvent::TurnStarted { turn: turn.into(), origin: TurnOrigin::Unknown });
+}
+
+fn completed(e: &mut Engine, turn: &str) {
+    event(e, A, AgentEvent::TurnEnded { turn: turn.into(), outcome: TurnOutcome::Completed });
+}
+
+fn continued_notices(e: &Engine) -> usize {
+    texts(e).iter().filter(|t| t.contains("Continued after the usage limit")).count()
+}
+
+#[test]
+fn a_background_turn_does_not_consume_the_sent_continuation() {
+    for limited in [false, true] {
+        let (mut e, log, key) = dispatched(ProviderKind::Claude);
+        unknown(&mut e, "auto");
+        assert_eq!(phase(&e), Some(Phase::Dispatching));
+        event(&mut e, A, AgentEvent::BackgroundTurn { turn: "auto".into(), id: Some("worker".into()), pending: key.clone() });
+        if limited {
+            stop_at_limit(&mut e, A, "auto", 9000);
+        } else {
+            completed(&mut e, "auto");
+        }
+        assert_eq!(phase(&e), Some(Phase::Dispatching));
+        assert_eq!(continued_notices(&e), 0);
+        unknown(&mut e, "ours");
+        event(&mut e, A, AgentEvent::UserTurnConfirmed { turn: "ours".into(), message: key });
+        assert_eq!(phase(&e), Some(Phase::Running));
+        assert_eq!(continued_notices(&e), 1);
+        stop_at_limit(&mut e, A, "ours", 2000);
+        assert_eq!(phase(&e), Some(Phase::Review));
+        advance(&mut e, 600_000);
+        assert_eq!(sends(&log), 1);
+    }
+}
+
+#[test]
+fn a_codex_reply_for_a_finished_turn_settles_the_continuation() {
+    let (mut e, log, key) = dispatched(ProviderKind::Codex);
+    let conn = e.sessions[&A].connection().unwrap();
+    unknown(&mut e, "ours");
+    completed(&mut e, "ours");
+    assert_eq!(phase(&e), Some(Phase::Dispatching));
+    e.confirm_turn(A, conn, &key, br#"{"result":{"turn":{"id":"ours"}}}"#);
+    assert_eq!(phase(&e), None);
+    assert_eq!(sends(&log), 1);
+}
+
+#[test]
+fn an_unconfirmed_continuation_asks_for_review_and_is_never_sent_again() {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        let (mut e, log, key) = dispatched(provider);
+        if provider == ProviderKind::Claude {
+            event(&mut e, A, AgentEvent::MessageUnconfirmed { key: "other".into() });
+            assert_eq!(phase(&e), Some(Phase::Dispatching));
+            event(&mut e, A, AgentEvent::MessageUnconfirmed { key: key.clone() });
+        } else {
+            unknown(&mut e, "lost");
+            completed(&mut e, "lost");
+            advance(&mut e, 10_000);
+        }
+        assert_eq!(phase(&e), Some(Phase::Review));
+        advance(&mut e, 600_000);
+        assert_eq!(sends(&log), 1);
+        event(&mut e, A, AgentEvent::TurnStarted { turn: "late".into(), origin: TurnOrigin::User { message: key } });
+        assert_eq!(phase(&e), Some(Phase::Running));
+        stop_at_limit(&mut e, A, "late", 2000);
+        assert_eq!(phase(&e), Some(Phase::Review));
+        advance(&mut e, 600_000);
+        assert_eq!(sends(&log), 1);
+    }
+}
