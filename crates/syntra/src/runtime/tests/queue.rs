@@ -1159,3 +1159,253 @@ fn a_codex_turn_that_ends_before_its_reply_still_holds_later_messages() {
         }
     }
 }
+
+fn codex_line(e: &mut Engine, connection: ConnectionId, value: serde_json::Value) {
+    e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&value).unwrap() });
+}
+
+fn codex_turn(e: &mut Engine, connection: ConnectionId, turn: &str, status: &str) {
+    let method = if status == "inProgress" { "turn/started" } else { "turn/completed" };
+    codex_line(e, connection, serde_json::json!({"method":method,"params":{"threadId":"thread-1","turn":{"id":turn,"status":status}}}));
+}
+
+fn codex_echo(e: &mut Engine, connection: ConnectionId, turn: &str, message: &str) {
+    codex_line(e, connection, serde_json::json!({"method":"item/started","params":{"threadId":"thread-1","turnId":turn,"item":{"type":"userMessage","id":message,"clientId":message}}}));
+}
+
+fn codex_requests(log: &Log, method: &str) -> Vec<serde_json::Value> {
+    log.lines().iter().filter_map(|(_, line)| serde_json::from_slice::<serde_json::Value>(line).ok()).filter(|line| line["method"] == method).collect()
+}
+
+fn codex_starts(log: &Log) -> Vec<String> {
+    codex_requests(log, "turn/start").iter().map(|line| line["params"]["clientUserMessageId"].as_str().unwrap().to_owned()).collect()
+}
+
+fn codex_head() -> (Engine, Arc<Log>, ConnectionId, serde_json::Value) {
+    let (mut e, log, connection) = shared_codex();
+    e.effect(Effect::Submit(Submission { message: "head".into(), ..submit(A) }));
+    ack(&mut e, last_submit(&log));
+    e.written(connection, Some("head".into()));
+    let request = codex_requests(&log, "turn/start")[0]["id"].clone();
+    (e, log, connection, request)
+}
+
+fn finish_other_writes(e: &mut Engine, connection: ConnectionId) {
+    for _ in 0..8 {
+        e.written(connection, None);
+    }
+}
+
+fn last_submit(log: &Log) -> u64 {
+    log.ticket(|w| matches!(w, Write::Submit { .. }))
+}
+
+fn queue_request(e: &mut Engine, action: QueueAction) {
+    let settings = e.sessions[&A].meta.settings.clone();
+    e.effect(Effect::Queue { session: A, message: "beta".into(), action, settings });
+}
+
+#[test]
+fn a_missing_codex_reply_pauses_the_queue_after_a_short_wait() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Entry {
+        First,
+        Settings,
+        Stop,
+    }
+    for entry in [Entry::First, Entry::Settings, Entry::Stop] {
+        for echoed in [false, true] {
+            for late in ["next", "other", "error"] {
+                for before_continue in [false, true] {
+                    let (mut e, log, connection, request) = codex_head();
+                    codex_turn(&mut e, connection, "next", "inProgress");
+                    if echoed {
+                        codex_echo(&mut e, connection, "next", "head");
+                    }
+                    follow_up(&mut e, &log);
+                    assert!(!view(&log, A).waiting);
+                    codex_turn(&mut e, connection, "next", if entry == Entry::Stop { "interrupted" } else { "completed" });
+                    if entry == Entry::Settings {
+                        let settings = ProviderSettings { permissions: PermissionMode::ReadOnly, ..Default::default() };
+                        e.effect(Effect::EditSession { session: A, edit: SessionEdit::Settings(settings) });
+                        ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Settings(_), .. }))));
+                    }
+                    if entry != Entry::First {
+                        assert_eq!(view(&log, A).pause, Some(if entry == Entry::Stop { QueuePause::Stop } else { QueuePause::Settings }));
+                        assert!(!view(&log, A).waiting);
+                        queue_request(&mut e, QueueAction::Continue);
+                    }
+                    let first = last_submit(&log);
+                    assert!(view(&log, A).waiting);
+                    advance(&mut e, 9_900);
+                    assert!(e.deadline().unwrap() <= e.now + Duration::from_millis(100));
+                    assert!(view(&log, A).waiting);
+                    assert_eq!(view(&log, A).pause, None);
+                    advance(&mut e, 200);
+                    assert_eq!(view(&log, A).pause, Some(QueuePause::Unanswered));
+                    assert!(!view(&log, A).waiting);
+                    let missing = if echoed { Delivery::Accepted } else { Delivery::Unconfirmed };
+                    assert_eq!(sent(&e, A), missing);
+                    advance(&mut e, 3_600_000);
+                    assert_eq!(view(&log, A).items.len(), 1);
+                    assert_eq!(last_submit(&log), first);
+
+                    let reply = if late == "error" { serde_json::json!({"id":request,"error":{"code":-1,"message":"late"}}) } else { serde_json::json!({"id":request,"result":{"turn":{"id":late}}}) };
+                    let corrected = if late == "error" { missing } else { Delivery::Accepted };
+                    if before_continue {
+                        codex_line(&mut e, connection, reply.clone());
+                        assert_eq!(sent(&e, A), corrected);
+                        assert_eq!(view(&log, A).pause, Some(QueuePause::Unanswered));
+                        assert!(e.sessions[&A].state.status().turn.is_none());
+                        assert_eq!(last_submit(&log), first);
+                    }
+                    queue_request(&mut e, QueueAction::Continue);
+                    assert_ne!(last_submit(&log), first);
+                    ack(&mut e, last_submit(&log));
+                    finish_other_writes(&mut e, connection);
+                    if entry == Entry::Settings {
+                        let update = codex_requests(&log, "thread/settings/update");
+                        assert_eq!(update.len(), 1);
+                        assert_eq!(update[0]["params"]["sandboxPolicy"]["type"], "readOnly");
+                        codex_line(&mut e, connection, serde_json::json!({"id":update[0]["id"],"result":{}}));
+                        finish_other_writes(&mut e, connection);
+                    }
+                    assert_eq!(codex_starts(&log), ["head", "beta"]);
+                    e.written(connection, Some("beta".into()));
+                    if !before_continue {
+                        codex_line(&mut e, connection, reply);
+                        assert_eq!(sent(&e, A), corrected);
+                        assert!(e.sessions[&A].state.status().turn.is_none());
+                    }
+                    codex_turn(&mut e, connection, "two", "inProgress");
+                    codex_line(&mut e, connection, serde_json::json!({"id":codex_requests(&log, "turn/start")[1]["id"],"result":{"turn":{"id":"two"}}}));
+                    codex_turn(&mut e, connection, "two", "completed");
+                    assert!(e.sessions[&A].unconfirmed.is_none());
+                    advance(&mut e, 60_000);
+                    assert_eq!(codex_starts(&log), ["head", "beta"]);
+                    assert!(view(&log, A).items.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_running_codex_turn_has_no_reply_limit() {
+    let (mut e, log, connection, request) = codex_head();
+    codex_turn(&mut e, connection, "next", "inProgress");
+    follow_up(&mut e, &log);
+    advance(&mut e, 3_600_000);
+    assert_eq!(e.reply_deadline(), None);
+    assert_eq!(view(&log, A).pause, None);
+    assert!(!view(&log, A).waiting);
+    let first = last_submit(&log);
+    codex_turn(&mut e, connection, "next", "completed");
+    assert!(view(&log, A).waiting);
+    codex_line(&mut e, connection, serde_json::json!({"id":request,"result":{"turn":{"id":"next"}}}));
+    assert!(!view(&log, A).waiting);
+    assert_ne!(last_submit(&log), first);
+}
+
+#[test]
+fn a_codex_turn_reported_only_by_its_end_has_the_same_reply_limit() {
+    for queued_first in [false, true] {
+        for answered in [false, true] {
+            let (mut e, log, connection, request) = codex_head();
+            if queued_first {
+                follow_up(&mut e, &log);
+            }
+            codex_turn(&mut e, connection, "next", "completed");
+            if !queued_first {
+                follow_up(&mut e, &log);
+            }
+            assert!(view(&log, A).waiting);
+            let first = last_submit(&log);
+            if answered {
+                codex_line(&mut e, connection, serde_json::json!({"id":request,"result":{"turn":{"id":"next"}}}));
+                assert_eq!(view(&log, A).pause, None);
+            } else {
+                advance(&mut e, 10_100);
+                assert_eq!(view(&log, A).pause, Some(QueuePause::Unanswered));
+                assert_eq!(last_submit(&log), first);
+                queue_request(&mut e, QueueAction::Continue);
+            }
+            ack(&mut e, last_submit(&log));
+            finish_other_writes(&mut e, connection);
+            assert_eq!(codex_starts(&log), ["head", "beta"]);
+        }
+    }
+}
+
+#[test]
+fn a_waiting_queue_can_be_stopped() {
+    let (mut e, log, connection, request) = codex_head();
+    codex_turn(&mut e, connection, "next", "inProgress");
+    follow_up(&mut e, &log);
+    queue_request(&mut e, QueueAction::Stop);
+    assert_eq!(view(&log, A).pause, None);
+    codex_turn(&mut e, connection, "next", "completed");
+    let first = last_submit(&log);
+    queue_request(&mut e, QueueAction::Stop);
+    assert_eq!(view(&log, A).pause, Some(QueuePause::Stop));
+    codex_line(&mut e, connection, serde_json::json!({"id":request,"result":{"turn":{"id":"next"}}}));
+    advance(&mut e, 60_000);
+    assert_eq!(view(&log, A).pause, Some(QueuePause::Stop));
+    assert_eq!(view(&log, A).items.len(), 1);
+    assert_eq!(last_submit(&log), first);
+}
+
+#[test]
+fn reconnecting_ends_the_wait_and_keeps_the_queue_paused() {
+    for expired in [false, true] {
+        let (mut e, log, connection, request) = codex_head();
+        codex_turn(&mut e, connection, "next", "inProgress");
+        follow_up(&mut e, &log);
+        e.effect(Effect::Reconnect { session: A });
+        assert_eq!(e.sessions[&A].connection(), Some(connection));
+        codex_turn(&mut e, connection, "next", "completed");
+        if expired {
+            advance(&mut e, 10_100);
+        }
+        let first = last_submit(&log);
+        e.effect(Effect::Reconnect { session: A });
+        let next = e.sessions[&A].connection().unwrap();
+        assert_ne!(next, connection);
+        assert!(e.sessions[&A].unconfirmed.is_none());
+        assert_eq!(sent(&e, A), Delivery::Unconfirmed);
+        e.host_event(HostEvent::Spawned { connection: next, executable: "cli".into() });
+        codex_line(&mut e, connection, serde_json::json!({"id":request,"result":{"turn":{"id":"next"}}}));
+        assert_eq!(e.sessions[&A].state.status().link, Link::Ready);
+        advance(&mut e, 60_000);
+        assert_eq!(view(&log, A).pause, Some(QueuePause::Connection));
+        assert!(!view(&log, A).waiting);
+        assert_eq!(view(&log, A).items.len(), 1);
+        assert_eq!(last_submit(&log), first);
+        queue_request(&mut e, QueueAction::Continue);
+        ack(&mut e, last_submit(&log));
+        assert_eq!(sends(&log), ["beta"]);
+        assert!(view(&log, A).items.is_empty());
+    }
+}
+
+#[test]
+fn steering_from_the_queue_is_refused_with_outdated_permissions() {
+    let full = ProviderSettings { permissions: PermissionMode::Full, ..Default::default() };
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    e.sessions.get_mut(&A).unwrap().meta.settings = full.clone();
+    event(&mut e, A, AgentEvent::SettingsApplied(full.clone()));
+    begin(&mut e, A, "one", "head");
+    e.effect(Effect::EditSession { session: A, edit: SessionEdit::Settings(Default::default()) });
+    let ticket = log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Settings(_), .. })));
+    e.ack(Ack { ticket, result: Err(Error::Busy) });
+    follow_up_during(&mut e, &log, Some((connection, "one".into())));
+    let steer = |e: &mut Engine, settings| e.effect(Effect::Queue { session: A, message: "beta".into(), action: QueueAction::Steer(connection, "one".into()), settings });
+    let submits = || log.store.lock().unwrap().iter().filter(|(_, w)| matches!(w, Write::Submit { .. })).count();
+    steer(&mut e, ProviderSettings::default());
+    assert_eq!(submits(), 0);
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Failure { message, .. } if message.contains("Chat settings changed"))));
+    assert_eq!(view(&log, A).items.len(), 1);
+    steer(&mut e, full);
+    assert_eq!(submits(), 1);
+}

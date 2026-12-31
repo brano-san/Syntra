@@ -314,7 +314,9 @@ impl App {
         let setup = self.setup.get(&(c.meta.provider, target.clone(), c.meta.history.login));
         let login = !target.is_local() && matches!(setup, Some(ProviderSetup::SignedOut { .. }));
         let recovery = c.meta.history.issue.filter(|_| c.status.connection.is_none() && self.settings.enabled(c.meta.provider));
-        if self.settings.enabled(c.meta.provider) && (recovery.is_some() || login || matches!(c.status.link, Link::Lost { .. })) {
+        let paused = c.outbox.state.pause == Some(QueuePause::Unanswered) && c.status.turn.is_none();
+        let unanswered = !login && (c.outbox.state.waiting || paused) && matches!(c.status.link, Link::Ready);
+        if self.settings.enabled(c.meta.provider) && (recovery.is_some() || login || unanswered || matches!(c.status.link, Link::Lost { .. })) {
             let (lost, detail) = match &c.status.link {
                 Link::Lost { reason: DisconnectReason::SignedOut, .. } if matches!(setup, Some(ProviderSetup::Ready { .. })) => (None, ""),
                 Link::Lost { reason, detail, .. } => (Some(*reason), detail.as_str()),
@@ -353,6 +355,14 @@ impl App {
                     msg.push('.')
                 }
             }
+            if unanswered {
+                msg = if paused {
+                    ui.say("Codex did not confirm the previous message. Check the chat, then continue the queue or reconnect.", "Codex не подтвердил предыдущее сообщение. Проверьте чат, затем продолжите очередь или подключитесь заново.")
+                } else {
+                    ui.say("The turn is over, but Codex has not confirmed the message. The queue will pause if there is no reply.", "Ход завершён, но Codex не подтвердил сообщение. Если ответа не будет, очередь встанет на паузу.")
+                }
+                .to_owned();
+            }
             let (action, label) = if let Some(issue) = recovery {
                 msg = recovery::explanation(l, issue).to_owned();
                 (Action::Open(Panel::Recover(id)), l.t(L::Recover))
@@ -377,7 +387,7 @@ impl App {
             let alert = Rect::new(x, y + (if stack { 0. } else { (row_h - text_h) / 2. }), mw, text_h);
             self.surface.put(alert, Action::Disabled, Role::Alert, &msg);
             for (i, text) in lines[..count].iter().enumerate() {
-                ui.label(Rect::new(x, alert.y + i as f32 * line, mw, line), text, notice_style, p.red);
+                ui.label(Rect::new(x, alert.y + i as f32 * line, mw, line), text, notice_style, if unanswered { p.amber } else { p.red });
             }
             let b = Rect::new(if stack { x } else { x + w - bw }, y + if stack { text_h + 4. * k } else { (row_h - bh) / 2. }, bw, bh);
             ui.gfx.dl.round_rect(b, p.input, 6. * k);

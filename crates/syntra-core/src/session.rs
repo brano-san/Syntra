@@ -399,6 +399,11 @@ impl SessionState {
         true
     }
 
+    pub fn unconfirmed(&mut self, message: &NativeId) {
+        self.revision += 1;
+        self.main.transcript.delivered(message, Delivery::Unconfirmed);
+    }
+
     pub fn answered(&mut self, id: ApprovalId) -> bool {
         self.mark_answered(id, true)
     }

@@ -59,6 +59,8 @@ QueueArchive:"Paused · archived","Пауза · архив";
 QueueApproval:"Paused · approval","Пауза · разрешение";
 QueueStorage:"Paused · save failed","Пауза · сбой записи";
 QueueChanged:"Paused · turn changed","Пауза · смена хода";
+QueueUnanswered:"Paused · no reply","Пауза · нет ответа";
+QueueWaiting:"Waiting for Codex","Ждём ответ Codex";
 QueueUp:"Move up","Выше";
 QueueDown:"Move down","Ниже";
 QueueEdit:"Edit queued message","Изменить сообщение";

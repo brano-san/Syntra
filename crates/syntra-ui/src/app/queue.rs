@@ -405,8 +405,9 @@ impl App {
     }
 }
 
-fn heading(pause: Option<QueuePause>) -> L {
-    match pause {
+fn heading(state: &QueueView) -> L {
+    match state.pause {
+        None if state.waiting => L::QueueWaiting,
         None => L::QueueTitle,
         Some(QueuePause::Restart) => L::QueueRestart,
         Some(QueuePause::Stop) => L::QueueStop,
@@ -418,5 +419,6 @@ fn heading(pause: Option<QueuePause>) -> L {
         Some(QueuePause::Approval) => L::QueueApproval,
         Some(QueuePause::Storage) => L::QueueStorage,
         Some(QueuePause::ChangedTurn) => L::QueueChanged,
+        Some(QueuePause::Unanswered) => L::QueueUnanswered,
     }
 }

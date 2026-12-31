@@ -255,6 +255,23 @@ impl Adapter for CodexAdapter {
         }
     }
 
+    fn unanswered_end(&self, session: SessionId, message: &NativeId) -> Option<(NativeId, TurnOutcome)> {
+        let thread = self.sessions.get(&session)?.thread.as_ref()?;
+        let starting = self.streams.get(&thread.0)?.starting.as_ref().filter(|start| start.message == *message)?;
+        starting.completions.iter().next().map(|(turn, (outcome, _))| (NativeId(turn.clone()), outcome.clone()))
+    }
+
+    fn forget_reply(&mut self, session: SessionId, message: &NativeId) {
+        for pending in self.pending.values_mut() {
+            if matches!(pending, Pending::Start(id, key) if *id == session && key == message) {
+                *pending = Pending::LateStart(session, message.clone());
+            }
+        }
+        for stream in self.streams.values_mut().filter(|s| s.starting.as_ref().is_some_and(|start| start.message == *message)) {
+            stream.starting = None;
+        }
+    }
+
     fn discard(&mut self, line: &crate::Line) {
         if let Some(rpc) = line.rpc {
             self.pending.remove(&rpc);

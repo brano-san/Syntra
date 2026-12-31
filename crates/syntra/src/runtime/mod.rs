@@ -500,6 +500,7 @@ impl Engine {
             .chain(self.idle_deadline())
             .chain(self.quota_deadline())
             .chain(self.continuation_deadline())
+            .chain(self.reply_deadline())
             .chain(self.git_deadline())
             .chain(self.icon_deadline())
             .min()
@@ -524,6 +525,7 @@ impl Engine {
             }
             return;
         }
+        self.expire_replies();
         self.publish(false);
         self.tick_phone();
         if self.storage.due.is_some_and(|due| due <= self.now) {

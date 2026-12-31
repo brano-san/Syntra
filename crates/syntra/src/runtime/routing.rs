@@ -60,6 +60,7 @@ impl Engine {
         }
         self.queue_event(id, &scope, &event);
         self.capture_image(id, &mut event);
+        let now = self.now;
         let Some(slot) = self.sessions.get_mut(&id) else { return };
         if let Some(connection) = slot.connection() {
             if scope == Scope::Foreground {
@@ -76,8 +77,8 @@ impl Engine {
                     AgentEvent::UserTurnConfirmed { message, .. } => slot.unconfirmed.as_ref().is_some_and(|u| u.message == *message),
                     AgentEvent::TurnEnded { turn, outcome } => match slot.state.status().turn.as_ref().filter(|t| t.id == *turn && t.origin == TurnOrigin::Unknown) {
                         Some(active) if slot.meta.provider == ProviderKind::Codex => {
-                            if let Some(unconfirmed) = slot.unconfirmed.as_mut().filter(|u| u.ended.is_none()) {
-                                unconfirmed.ended = Some((turn.clone(), queue::ended_pause(active, outcome)));
+                            if let Some(unconfirmed) = slot.unconfirmed.as_mut() {
+                                unconfirmed.ended = Some(queue::Ended::new(turn.clone(), active.interrupting, outcome, now));
                             }
                             false
                         }
@@ -100,6 +101,7 @@ impl Engine {
                 }
             }
         }
+        self.show_wait(id);
     }
 
     pub(super) fn reject(&mut self, id: SessionId, message: Option<NativeId>, reason: RejectReason) {

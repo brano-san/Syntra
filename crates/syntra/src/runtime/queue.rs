@@ -23,9 +23,24 @@ enum Gate {
     Confirming { connection: ConnectionId, message: NativeId, turn: NativeId, completed: bool },
 }
 
+const REPLY_WAIT: Duration = Duration::from_secs(10);
+
 pub(super) struct Unconfirmed {
     pub message: NativeId,
-    pub ended: Option<(NativeId, Option<QueuePause>)>,
+    pub ended: Option<Ended>,
+}
+
+pub(super) struct Ended {
+    turn: NativeId,
+    pause: Option<QueuePause>,
+    until: Instant,
+}
+
+impl Ended {
+    pub fn new(turn: NativeId, interrupting: bool, outcome: &TurnOutcome, now: Instant) -> Self {
+        let pause = if interrupting || *outcome == TurnOutcome::Interrupted { Some(QueuePause::Stop) } else { (*outcome != TurnOutcome::Completed).then_some(QueuePause::Error) };
+        Self { turn, pause, until: now + REPLY_WAIT }
+    }
 }
 
 impl Unconfirmed {
@@ -34,12 +49,9 @@ impl Unconfirmed {
     }
 }
 
-pub(super) fn ended_pause(turn: &syntra_core::session::Turn, outcome: &TurnOutcome) -> Option<QueuePause> {
-    if turn.interrupting || *outcome == TurnOutcome::Interrupted {
-        Some(QueuePause::Stop)
-    } else {
-        (*outcome != TurnOutcome::Completed).then_some(QueuePause::Error)
-    }
+fn missing_reply(session: &Session) -> Option<(&NativeId, &Ended)> {
+    let unconfirmed = session.unconfirmed.as_ref().filter(|_| session.state.status().turn.is_none())?;
+    unconfirmed.ended.as_ref().map(|ended| (&unconfirmed.message, ended))
 }
 
 fn after_submission(session: &Session, connection: ConnectionId) -> Option<Gate> {
@@ -50,7 +62,7 @@ fn after_submission(session: &Session, connection: ConnectionId) -> Option<Gate>
             return Some(Gate::Starting(connection, unsent.message.clone()));
         }
         return unconfirmed.map(|u| match &u.ended {
-            Some((turn, _)) => confirming(&u.message, turn, true),
+            Some(ended) => confirming(&u.message, &ended.turn, true),
             None => Gate::Starting(connection, u.message.clone()),
         });
     };
@@ -69,13 +81,14 @@ pub(super) struct Queue {
     settings: ProviderSettings,
     gate: Gate,
     editing: bool,
+    waiting: bool,
     sending: Option<NativeId>,
     pub(super) hold: Option<NativeId>,
 }
 
 impl Queue {
     pub fn restored(items: Vec<Arc<QueueItem>>) -> Self {
-        Self { items, settings: ProviderSettings::default(), gate: Gate::Paused(QueuePause::Restart), editing: false, sending: None, hold: None }
+        Self { items, settings: ProviderSettings::default(), gate: Gate::Paused(QueuePause::Restart), editing: false, waiting: false, sending: None, hold: None }
     }
 
     pub fn validating(&self) -> bool {
@@ -89,6 +102,10 @@ impl Queue {
         self.editing || self.sending.is_some()
     }
 
+    fn awaits(&self, message: &NativeId) -> bool {
+        matches!(&self.gate, Gate::Starting(_, key) | Gate::Confirming { message: key, .. } if key == message)
+    }
+
     pub fn blocks(&self, message: &NativeId, conn: ConnectionId) -> bool {
         !matches!(&self.gate,Gate::Starting(c,key) if *c==conn && key==message)
     }
@@ -96,13 +113,70 @@ impl Queue {
 
 impl Engine {
     pub(super) fn show_queue(&mut self, id: SessionId) {
-        let Some(q) = self.queues.get(&id) else { return };
+        let waiting = self.waits(id);
+        let Some(q) = self.queues.get_mut(&id) else { return };
+        q.waiting = waiting;
         let pause = if let Gate::Paused(reason) = q.gate { Some(reason) } else { None };
-        let state = QueueView { items: q.items.clone(), pause, busy: q.busy() };
+        let state = QueueView { items: q.items.clone(), pause, waiting, busy: q.busy() };
         if state.items.is_empty() && !state.busy {
             self.queues.remove(&id);
         }
         self.emit(Update::Queue { session: id, state });
+    }
+
+    fn waits(&self, id: SessionId) -> bool {
+        let missing = self.sessions.get(&id).and_then(missing_reply);
+        missing.is_some_and(|(message, _)| self.queues.get(&id).is_some_and(|q| !q.items.is_empty() && q.awaits(message)))
+    }
+
+    pub(super) fn show_wait(&mut self, id: SessionId) {
+        if self.queues.get(&id).is_some_and(|q| q.waiting != self.waits(id)) {
+            self.show_queue(id);
+        }
+    }
+
+    pub(super) fn reply_missing(&self, id: SessionId) -> bool {
+        let Some(s) = self.sessions.get(&id).filter(|s| s.connection().is_some() && !s.failed && s.binding.is_none() && s.pending.is_none() && s.state.status().turn.is_none()) else { return false };
+        missing_reply(s).is_some() || s.waiting.is_none() && self.queues.get(&id).is_some_and(|q| matches!(q.gate, Gate::Paused(QueuePause::Unanswered)))
+    }
+
+    pub(super) fn reply_deadline(&self) -> Option<Instant> {
+        self.sessions.values().filter_map(missing_reply).map(|(_, ended)| ended.until).min()
+    }
+
+    pub(super) fn unanswered_ends(&mut self, conn: ConnectionId) {
+        let Some(p) = self.processes.get(&conn) else { return };
+        let mut ended = Vec::new();
+        for &id in &p.members {
+            let Some(s) = self.sessions.get_mut(&id).filter(|s| s.state.status().turn.is_none()) else { continue };
+            let Some(unconfirmed) = s.unconfirmed.as_mut().filter(|u| u.ended.is_none()) else { continue };
+            if let Some((turn, outcome)) = p.adapter.unanswered_end(id, &unconfirmed.message) {
+                unconfirmed.ended = Some(Ended::new(turn, false, &outcome, self.now));
+                ended.push(id);
+            }
+        }
+        for id in ended {
+            self.show_wait(id);
+        }
+    }
+
+    pub(super) fn expire_replies(&mut self) {
+        let due: Vec<_> = self.sessions.iter().filter(|(_, s)| missing_reply(s).is_some_and(|(_, ended)| ended.until <= self.now)).map(|(&id, _)| id).collect();
+        for id in due {
+            let Some(s) = self.sessions.get_mut(&id) else { continue };
+            let Some(Unconfirmed { message, .. }) = s.unconfirmed.take() else { continue };
+            if s.waiting.as_ref() == Some(&message) {
+                s.waiting = None;
+                s.permitted = None;
+            }
+            s.state.unconfirmed(&message);
+            if let Some(p) = s.connection().and_then(|conn| self.processes.get_mut(&conn)) {
+                p.adapter.forget_reply(id, &message);
+            }
+            if self.queues.get(&id).is_some_and(|q| q.awaits(&message)) {
+                self.pause_queue(id, QueuePause::Unanswered);
+            }
+        }
     }
 
     pub(super) fn pause_matching(&mut self, why: QueuePause, matches: impl Fn(&Session) -> bool) {
@@ -224,16 +298,16 @@ impl Engine {
 
     pub(super) fn enqueue(&mut self, id: SessionId, item: Arc<QueueItem>, during: Option<(ConnectionId, NativeId)>, settings: &ProviderSettings) {
         self.add_to_queue(id, item, settings, |s| {
-            let ended = s.unconfirmed.as_ref().and_then(|u| u.ended.as_ref()).filter(|_| s.state.status().turn.is_none());
+            let ended = missing_reply(s).map(|(_, ended)| ended);
             match during {
                 Some((conn, _)) if s.connection() != Some(conn) => return Some(Gate::Paused(QueuePause::Connection)),
                 Some((conn, t)) if s.during(&t) => return after_submission(s, conn).or(Some(Gate::Turn(conn, t))),
-                Some((_, t)) if ended.is_none_or(|(turn, _)| *turn != t) => return None,
+                Some((_, t)) if ended.is_none_or(|ended| ended.turn != t) => return None,
                 _ => {}
             }
-            match ended {
-                Some((_, Some(pause))) => Some(Gate::Paused(*pause)),
-                _ => after_submission(s, s.connection()?),
+            match ended.and_then(|ended| ended.pause) {
+                Some(pause) => Some(Gate::Paused(pause)),
+                None => after_submission(s, s.connection()?),
             }
         });
     }
@@ -295,6 +369,12 @@ impl Engine {
             self.change_queue(id, QueueEdit::Restore { item, index });
             return;
         }
+        if action == QueueAction::Stop {
+            if self.waits(id) {
+                self.pause_queue(id, QueuePause::Stop);
+            }
+            return;
+        }
         if let QueueAction::SaveDraft(text, cursor) = action {
             if self.queues.get(&id).is_some_and(|q| q.hold.as_ref() == Some(&message)) {
                 let edit = QueueEdit::Draft(QueueDraft { message, text, cursor });
@@ -325,7 +405,7 @@ impl Engine {
             return;
         }
         let edit = match action {
-            QueueAction::SaveDraft(..) | QueueAction::Restore(..) => return,
+            QueueAction::SaveDraft(..) | QueueAction::Restore(..) | QueueAction::Stop => return,
             QueueAction::Edit => {
                 let item = q.items[index].clone();
                 if let Some(q) = self.queues.get_mut(&id) {
@@ -400,7 +480,7 @@ impl Engine {
                     Some(s) if s.meta.archived => Some(ARCHIVED),
                     Some(s) if !self.settings.enabled(s.meta.provider) => Some(routing::DISABLED),
                     Some(s) if !s.state.status().approvals.is_empty() => Some(APPROVAL),
-                    Some(s) if s.state.status().turn.is_some() || s.pending.is_some() || s.waiting.is_some() => {
+                    Some(s) if s.state.status().turn.is_some() || s.pending.is_some() || s.waiting.is_some() && missing_reply(s).is_none() => {
                         Some(phrase!("Wait for the current turn or send to finish before resuming the queue.", "Дождитесь завершения текущего хода или отправки, затем продолжите очередь."))
                     }
                     Some(s) if s.resuming.is_some() => Some(RESTORING),
@@ -536,7 +616,9 @@ impl Engine {
                         return;
                     }
                 }
-                if matches!((&q.gate,origin),(Gate::Starting(c,key),TurnOrigin::User{message}) if *c==conn && key==message) {
+                if matches!((&q.gate,origin),(Gate::Starting(c,key),TurnOrigin::User{message}) if *c==conn && key==message)
+                    || matches!((&q.gate,origin),(Gate::Confirming{connection:c,message:key,turn:t,..},TurnOrigin::User{message}) if *c==conn && key==message && t==turn)
+                {
                     q.gate = Gate::Turn(conn, turn.clone());
                     return;
                 }

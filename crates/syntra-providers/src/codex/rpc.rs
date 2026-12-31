@@ -127,6 +127,7 @@ pub(super) enum Pending {
     ChildStop(SessionId, WorkerRun, NativeId),
     Configure(SessionId, Box<AgentCommand>),
     Start(SessionId, NativeId),
+    LateStart(SessionId, NativeId),
     Steer(SessionId, NativeId, NativeId),
     Interrupt(SessionId, NativeId),
     Compact(SessionId),
@@ -147,6 +148,7 @@ impl Pending {
             | Self::Unsubscribe(id)
             | Self::Latest(id, _)
             | Self::Start(id, ..)
+            | Self::LateStart(id, ..)
             | Self::Steer(id, ..)
             | Self::Interrupt(id, _)
             | Self::Compact(id)
@@ -410,6 +412,7 @@ impl CodexAdapter {
                     self.begin(now, thread.as_str(), turn, TurnOrigin::User { message }, out);
                 }
             }
+            Pending::LateStart(session, key) => out.emit(session, Scope::Foreground, AgentEvent::MessageAccepted { key }),
             Pending::List(_, thread) => self.terminal_page(now, thread, &result, out),
             Pending::Stop(_, thread, process, run) => self.stopped(now, thread, process, run, result["terminated"] == true, out),
             Pending::Steer(session, key, turn) => {
@@ -524,7 +527,7 @@ impl CodexAdapter {
             }
             Pending::Latest(s, _) => reject(out, s, None, RejectReason::Refused, Some(detail(phrase!("Codex could not find the active turn. Reconnect to refresh the chat.", "Codex не нашёл активный ход. Подключитесь заново, чтобы обновить чат.")))),
             Pending::Interrupt(s, _) => reject(out, s, None, RejectReason::Refused, Some(detail(phrase!("Codex did not confirm the stop request. Check whether the turn is still running.", "Codex не подтвердил остановку. Проверьте, продолжается ли ход.")))),
-            Pending::Detached(_) | Pending::Unsubscribe(_) => {}
+            Pending::Detached(_) | Pending::Unsubscribe(_) | Pending::LateStart(..) => {}
         }
     }
 }

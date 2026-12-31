@@ -450,6 +450,7 @@ pub enum QueueAction {
     Remove,
     Take(u64),
     Continue,
+    Stop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,11 +465,13 @@ pub enum QueuePause {
     Approval,
     Storage,
     ChangedTurn,
+    Unanswered,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct QueueView {
     pub items: Vec<Arc<syntra_core::records::QueueItem>>,
     pub pause: Option<QueuePause>,
+    pub waiting: bool,
     pub busy: bool,
 }

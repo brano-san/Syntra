@@ -154,6 +154,11 @@ impl Engine {
                 self.reject_with(id, None, RejectReason::Refused, detail);
                 return;
             }
+            if self.reply_missing(id) {
+                self.disconnect(id, DisconnectReason::Requested, String::new());
+                self.reconnect(id);
+                return;
+            }
             if slot.connection().is_some() || slot.failed || slot.binding.is_some() {
                 let detail = if slot.failed {
                     routing::SAVE_FAILED
@@ -696,6 +701,7 @@ impl Engine {
                         }
                     }
                     self.route(connection, out);
+                    self.unanswered_ends(connection);
                 }
             }
             HostEvent::LineTooLong { connection, shared } => {
