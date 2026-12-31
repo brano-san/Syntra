@@ -30,7 +30,7 @@ claude	2.1.347	cli	chrome	chrome	/chrome	Integrations / chrome	claude-sdk	advert
 claude	2.1.347	cli	claude-api	claude-api	/claude-api	Development / claude-api	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	claude-approvals	claude-approvals	/claude-approvals	Access and extensions / claude-approvals	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	claude-in-chrome	claude-in-chrome	/claude-in-chrome	Integrations / claude-in-chrome	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
-claude	2.1.347	cli	clear	clear	/clear [name]	New tab retaining previous chat	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
+claude	2.1.347	cli	clear	clear	/clear [name]	Clear local history in this tab and start a fresh context	syntra-ui	saved chat with empty queue	interrupt active turn if allowed	modal	registry	not-run
 claude	2.1.347	cli	code-review	code-review	/code-review	Development / code-review	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	color	color	/color	Model and controls / color	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	compact	compact	/compact [instructions]	Compact context	AgentCommand::Compact	advertised / ready	deny	explicit command	compose_slash + adapter	not-run
@@ -107,7 +107,7 @@ claude	2.1.347	cli	reload-skills	reload-skills	/reload-skills	Access and extensi
 claude	2.1.347	cli	remote-control	remote-control	/remote-control	Integrations / remote-control	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 claude	2.1.347	cli	remote-env	remote-env	/remote-env	Integrations / remote-env	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	rename	rename	/rename [name]	Rename dialog	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	reset	clear	/reset	New tab retaining previous chat	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
+claude	2.1.347	cli	reset	clear	/reset	Open a new tab and keep the previous chat (Claude alias handled separately)	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	restart	restart	/restart	Session control / restart	syntra-command	connected source	action dependent	confirm consequential actions	registry	not-run
 claude	2.1.347	cli	resume	resume	/resume [session]	History search	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	review	code-review	/review	Development / review	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
@@ -169,7 +169,7 @@ codex	0.177.4	tui	btw	btw	/btw [question]	Side question	thread/sample	ready root
 codex	0.177.4	tui	cd	cd	/cd [path]	Switch to registered folder before first turn	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
 codex	0.177.4	desktop	chat	chat	/chat [query]	Conversations / chat	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 codex	0.177.4	tui	clean	stop	/clean	Confirm stopping running terminals	terminals	ready / stoppable terminals	local	modal	native + registry	not-run
-codex	0.177.4	tui	clear	clear	/clear	New tab retaining previous chat	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
+codex	0.177.4	tui	clear	clear	/clear	Clear local history in this tab and start a fresh context	syntra-ui	saved chat with empty queue	interrupt active turn if allowed	modal	registry	not-run
 codex	0.177.4	desktop	cloud	cloud	/cloud [prompt]	Conversations / cloud	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 codex	0.177.4	desktop	cloud-environment	cloud-environment	/cloud-environment [ID|default]	Conversations / cloud-environment	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 codex	0.177.4	desktop+tui	compact	compact	/compact	Compact context	AgentCommand::Compact	ready thread	deny	explicit command	compose_slash + adapter	not-run

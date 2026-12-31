@@ -59,12 +59,16 @@ impl App {
         if self.closing {
             c.pending = None;
         }
-        if let Some(p) = &c.pending {
+        if let Some(p) = c.pending.clone() {
             if self.settings.enabled(c.meta.provider) && !c.meta.archived {
+                let title = titles::initial(c, &p.text, self.settings.claude_model_titles);
                 c.started = true;
                 c.opened = true;
                 self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open: Open::New { wanted: native() } });
-                self.effects.push(Effect::Submit(p.clone()));
+                self.effects.push(Effect::Submit(p));
+                if let Some(title) = title {
+                    self.edit_meta(session, SessionEdit::SuggestedTitle(title));
+                }
             } else {
                 c.pending = None;
                 self.error(self.lang().t(L::EnableProvider));

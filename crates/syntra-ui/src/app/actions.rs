@@ -383,15 +383,7 @@ impl App {
             c.pending = Some(p);
             return;
         }
-        let title = if !c.started && !c.meta.titled_by_user && c.meta.title.trim().is_empty() {
-            c.provisional = true;
-            if c.meta.provider == ProviderKind::Claude && self.settings.claude_model_titles {
-                c.title_excerpt = titles::claude_excerpt(&p.text);
-            }
-            titles::local(&p.text)
-        } else {
-            None
-        };
+        let title = titles::initial(c, &p.text, self.settings.claude_model_titles);
         c.started = true;
         c.clear_failed = false;
         c.pending = Some(p.clone());

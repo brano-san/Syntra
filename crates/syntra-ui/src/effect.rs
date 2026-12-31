@@ -219,6 +219,8 @@ pub enum MaintenanceFailure {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    HistoryBackups(Vec<syntra_core::records::HistoryBackup>),
+    IconSaved { project: ProjectId, revision: u32, has_icon: bool },
     ChatRoot { session: SessionId, workspace: WorkspaceId, root: Option<TargetPath> },
     Maintenance { request: u64, result: Result<Box<syntra_core::maintenance::Report>, MaintenanceFailure> },
     Statistics { request: u64, report: Option<Arc<syntra_core::statistics::Report>> },

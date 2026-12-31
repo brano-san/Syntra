@@ -740,20 +740,16 @@ impl App {
                             p.workers_changed |= p.worker_list.invalidate(&stream, block);
                         }
                     }
-                    let current = s.document.supply(blocks);
+                    s.document.supply(blocks);
                     for id in ids {
                         s.view.sync(Applied::Changed(id), &s.document)
-                    }
-                    if !current {
-                        if let Some(blocks) = s.document.missing(requested) {
-                            self.effects.push(Effect::LoadBlocks { session, stream, blocks })
-                        }
                     }
                 }
             }
             Update::SessionHits { session, query, blocks, .. } => {
                 if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Find(session) && p.editor.draft.text == query) {
-                    self.found.extend(blocks.into_iter().take(500usize.saturating_sub(self.found.len())))
+                    self.found.clear();
+                    self.found.extend(blocks.into_iter().take(500))
                 }
             }
             Update::HistoryHits { query, hits, .. } => {
@@ -777,6 +773,14 @@ impl App {
                     self.popup = None;
                 }
                 self.sidebar_dirty = true;
+            }
+            Update::HistoryBackups(copies) => self.history_backups = copies,
+            Update::IconSaved { project, revision, has_icon } => {
+                if let Some(known) = self.projects.iter_mut().find(|p| p.id == project && p.icon_revision <= revision) {
+                    known.icon_revision = revision;
+                    known.has_icon = has_icon;
+                    self.sidebar_dirty = true;
+                }
             }
             Update::Project(project) => {
                 self.projects.retain(|p| p.id != project.id);
@@ -1128,6 +1132,16 @@ impl App {
     }
     pub(super) fn save_due(&mut self, now: Instant, force: bool) -> Option<Duration> {
         let mut next = None;
+        if let Some(Popup { kind: Panel::Find(session), editor, .. }) = &mut self.popup {
+            if let Some(at) = editor.due {
+                if now >= at {
+                    editor.due = None;
+                    self.effects.push(Effect::FindInSession { session: *session, query: editor.draft.text.clone() });
+                } else {
+                    next = Some(at - now);
+                }
+            }
+        }
         let mut due = vec![];
         for (&id, c) in &mut self.chats {
             if let Some(delay) = c.outbox.save_due(id, &c.meta.settings, now, force, &mut self.effects) {

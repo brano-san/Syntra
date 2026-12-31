@@ -256,8 +256,11 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         let mut node = Node::new(parent, None, Role::ListItem, label, bounds);
         node.focusable = true;
         view.interact.write_node(node);
-        if self.doc.block(id).is_none() {
-            view.interact.missing.push((bounds, id));
+        let missing = self.doc.block(id).is_none();
+        let refresh = self.doc.output_refresh(id);
+        if let Some(at) = refresh.filter(|at| *at > self.ui.now) {
+            self.ui.wake_in(at - self.ui.now);
+        } else if missing || refresh.is_some() {
             if view.requests.len() < 4096 && view.requests.insert(id.0) {
                 let stream = view.scope();
                 match self.out.last_mut() {
@@ -265,10 +268,14 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     _ => self.out.push(Effect::LoadBlocks { session: view.session, stream, blocks: id.0..id.0 + 1 }),
                 }
             }
+        } else {
+            view.requests.remove(&id.0);
+        }
+        if missing {
+            view.interact.missing.push((bounds, id));
             self.ui.gfx.dl.round_rect(Rect::new(x, y + self.ui.px(6.), bounds.w * 0.46, self.ui.px(7.)), p.border, self.ui.px(3.));
             return;
         }
-        view.requests.remove(&id.0);
         let viewport = self.area.y - y..self.area.bottom() - y;
         self.stats.missing_text += b.scene.paged.iter().filter(|page| page.misses(&viewport)).count();
         let cwd = |leaf| match (leaf, self.doc.block(id).map(|b| &b.body)) {

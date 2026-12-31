@@ -200,22 +200,14 @@ impl OutputTail {
         self.end() == full.len() as u64 && full.ends_with(&self.text)
     }
 
-    pub(crate) fn receive(&mut self, generation: u32, at: u64, chunk: &str) {
-        let end = at + chunk.len() as u64;
-        if generation < self.generation || (generation == self.generation && end <= self.end()) {
-            return;
-        }
+    pub(crate) fn receive(&mut self, generation: u32, at: u64, chunk: &str) -> bool {
+        let current = if generation == self.generation { self.end() } else { 0 };
+        let Some(known) = current.checked_sub(at) else { return false };
         if generation > self.generation {
             *self = Self { generation, ..Self::default() };
         }
-        match self.end().checked_sub(at) {
-            Some(known) => self.push(suffix_from(chunk, known as usize)),
-            None => {
-                self.text.clear();
-                self.dropped = at;
-                self.push(chunk);
-            }
-        }
+        self.push(suffix_from(chunk, known as usize));
+        true
     }
 }
 

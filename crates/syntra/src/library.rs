@@ -182,11 +182,11 @@ impl Writer {
     }
 
     fn icon(&mut self, project: ProjectId, original: Option<Vec<u8>>, source: Option<Vec<u8>>, icon: IconState, info: Option<syntra_ui::effect::IconInfo>) -> Result<(Option<Ticket<()>>, After)> {
-        let mut known = self.projects.get(&project).cloned().ok_or_else(missing_project)?;
-        known.icon_revision = known.icon_revision.checked_add(1).ok_or_else(|| Error::Service(phrase!("This project has reached the icon revision limit.", "Достигнут предел числа версий значка этого проекта.").into()))?;
-        known.has_icon = original.is_some();
-        let ticket = self.store.set_icon_source(project, known.icon_revision, original, source)?;
-        Ok((Some(ticket), After::Updates(vec![Update::Project(known), Update::IconSource { project, info }, Update::ProjectIcon { project, icon }])))
+        let known = self.projects.get(&project).ok_or_else(missing_project)?;
+        let revision = known.icon_revision.checked_add(1).ok_or_else(|| Error::Service(phrase!("This project has reached the icon revision limit.", "Достигнут предел числа версий значка этого проекта.").into()))?;
+        let has_icon = original.is_some();
+        let ticket = self.store.set_icon_source(project, revision, original, source)?;
+        Ok((Some(ticket), After::Updates(vec![Update::IconSaved { project, revision, has_icon }, Update::IconSource { project, info }, Update::ProjectIcon { project, icon }])))
     }
 }
 
@@ -261,8 +261,17 @@ impl Writer {
             After::Meta(session) => vec![Update::SessionMeta(self.store.load(session)?.wait()?.meta)],
             After::Updates(updates) => {
                 for update in &updates {
-                    if let Update::Project(project) = update {
-                        self.projects.insert(project.id, project.clone());
+                    match update {
+                        Update::Project(project) => {
+                            self.projects.insert(project.id, project.clone());
+                        }
+                        Update::IconSaved { project, revision, has_icon } => {
+                            if let Some(known) = self.projects.get_mut(project) {
+                                known.icon_revision = *revision;
+                                known.has_icon = *has_icon;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 updates

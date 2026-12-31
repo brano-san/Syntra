@@ -45,6 +45,15 @@ pub struct SessionMeta {
     pub active_ms: i64,
 }
 
+#[derive(Clone, Debug)]
+pub struct HistoryBackup {
+    pub path: String,
+    pub number: u16,
+    pub damaged: bool,
+    pub size: u64,
+    pub modified_ms: i64,
+}
+
 impl SessionMeta {
     pub fn bind_external(&mut self, external: NativeId) {
         if self.external_id.is_none() && self.provider == ProviderKind::Claude && self.history.source.is_none() && (self.history.forked_from.is_none() || self.history.branch.as_ref().is_some_and(|point| !point.native)) {
@@ -54,6 +63,9 @@ impl SessionMeta {
     }
 
     pub fn clear_context(&mut self) {
+        if !self.titled_by_user {
+            self.title.clear();
+        }
         self.external_id = None;
         self.history = Arc::new(SessionHistory { login: self.history.login, account: self.history.account, ..Default::default() });
     }
