@@ -439,12 +439,12 @@ fn december_trends_and_cache_views() {
         };
         let mut zoom = None;
         for _ in 0..15 {
-            zoom = action(&mut scene, Role::Button, "Tracked dates", "Дни наблюдения");
+            zoom = action(&mut scene, Role::ToggleButton, "Tracked dates", "Дни наблюдения");
             if let Some(key) = zoom {
                 let top = scene.accessibility().unwrap().nodes.iter().find(|n| n.id == key).unwrap().bounds.y;
                 scroll(&mut scene, top.min(245. * dpi) - top, &mut desk);
                 render(&mut scene, &mut screen);
-                zoom = action(&mut scene, Role::Button, "Tracked dates", "Дни наблюдения");
+                zoom = action(&mut scene, Role::ToggleButton, "Tracked dates", "Дни наблюдения");
                 break;
             }
             scroll(&mut scene, -140., &mut desk);
@@ -461,7 +461,7 @@ fn december_trends_and_cache_views() {
         r.chart.splice(0..0, (2..27).map(|i| Bucket { label: format!("2026-12-{i:02}"), ..Default::default() }));
         scene.0.update(Update::Statistics { request, report: Some(Arc::new(r)) });
         render(&mut scene, &mut screen);
-        let zoom = action(&mut scene, Role::Button, "Tracked dates", "Дни наблюдения").unwrap();
+        let zoom = action(&mut scene, Role::ToggleButton, "Tracked dates", "Дни наблюдения").unwrap();
         assert!(scene.accessibility().unwrap().nodes.iter().any(|n| n.id == zoom && n.enabled));
         scene.event(Event::A11yInvoke(zoom), &mut desk);
         render(&mut scene, &mut screen);

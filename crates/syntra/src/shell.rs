@@ -198,7 +198,7 @@ impl Shell {
             cx.request_frame();
             return;
         }
-        let keeps_running = self.standalone && !self.hidden && self.initialized && self.app.background_enabled() && (cfg!(windows) || self.app.has_managed_work());
+        let keeps_running = self.standalone && !self.hidden && self.initialized && self.app.background_enabled() && (cfg!(windows) && cx.can_reopen() || self.app.has_managed_work());
         let reachable = self.runtime.is_some() && self.owner.as_ref().is_some_and(crate::owner::Owner::ready);
         match closing(keeps_running, cx.can_reopen(), reachable, self.kept) {
             Closing::Quit => self.app.event(Event::CloseRequested, cx),
