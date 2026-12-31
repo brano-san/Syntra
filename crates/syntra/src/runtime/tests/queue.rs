@@ -99,6 +99,43 @@ fn third_review_stop_ends_only_the_targeted_wait_and_prevents_automatic_continua
 }
 
 #[test]
+fn stop_pressed_before_the_turn_is_confirmed_stops_exactly_that_turn() {
+    use serde_json::{json, Value};
+    for expired in [false, true] {
+        let (mut e, log, connection) = claude_slash::start_claude();
+        let frame = |e: &mut Engine, v: Value| e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&v).unwrap() });
+        let stop = || Effect::StopDeliveryWait { session: A, connection, message: "question".into() };
+        let session = e.sessions[&A].meta.external_id.clone().unwrap();
+        let interrupts = || log.requests().iter().filter(|v| v["request"]["subtype"] == "interrupt").count();
+        begin(&mut e, A, "first", "initial");
+        committed(&mut e, &log, A, "question");
+        committed(&mut e, &log, A, "next");
+        finish(&mut e, A, "first", TurnOutcome::Completed);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        e.written(connection, Some("question".into()));
+        let uuid = log.requests()[0]["uuid"].clone();
+        if expired {
+            e.effect(stop());
+            assert_eq!(sent(&e, A), Delivery::Unconfirmed);
+        }
+        frame(&mut e, json!({"type":"system","subtype":"init"}));
+        if !expired {
+            e.effect(stop());
+        }
+        assert_eq!(interrupts(), 0);
+        frame(&mut e, json!({"type":"user","isReplay":true,"uuid":uuid,"session_id":session.as_str(),"message":{"role":"user","content":"question"}}));
+        assert!(e.sessions[&A].state.status().turn.as_ref().unwrap().interrupting);
+        assert_eq!(interrupts(), 1);
+        e.effect(stop());
+        assert_eq!(interrupts(), 1);
+        frame(&mut e, json!({"type":"result","subtype":"error_during_execution","terminal_reason":"aborted_streaming","user_message_uuid":uuid}));
+        assert!(e.sessions[&A].state.status().turn.is_none());
+        assert_eq!(view(&log, A).pause, Some(QueuePause::Stop));
+        assert_eq!(log.requests().iter().filter(|v| v["type"] == "user").count(), 1);
+    }
+}
+
+#[test]
 fn third_review_unrelated_turn_cannot_release_queue_and_stale_notification_cannot_hold_chat() {
     use serde_json::{json, Value};
     for stale in [false, true] {

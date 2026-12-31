@@ -253,6 +253,7 @@ struct Session {
     resuming: Option<Submission>,
     replacing: bool,
     waiting: Option<NativeId>,
+    stop_message: Option<(ConnectionId, NativeId)>,
     unconfirmed: Option<queue::Unconfirmed>,
     permitted: Option<NativeId>,
     continuation_key: Option<NativeId>,
@@ -288,6 +289,7 @@ impl Session {
             resuming: None,
             replacing: false,
             waiting: None,
+            stop_message: None,
             unconfirmed: None,
             permitted: None,
             continuation_key: None,
@@ -308,6 +310,10 @@ impl Session {
     fn connection(&self) -> Option<ConnectionId> {
         self.state.status().connection
     }
+    fn answering(&self, message: &NativeId) -> bool {
+        self.state.status().turn.as_ref().is_some_and(|t| matches!(&t.origin, TurnOrigin::User { message: key } if key == message))
+    }
+
     fn during(&self, turn: &NativeId) -> bool {
         self.state.status().turn.as_ref().is_some_and(|t| t.id == *turn)
     }
@@ -709,8 +715,14 @@ impl Engine {
             Effect::Maintain { .. } | Effect::DownloadNpm { .. } | Effect::Utility { .. } | Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } | Effect::ListFonts(_) => self.job(effect),
             Effect::CancelNpmDownload(request) => self.pool.cancel_download(request),
             Effect::StopDeliveryWait { session, connection, message } => {
-                let Some(s) = self.sessions.get(&session) else { return };
-                if s.connection() != Some(connection) || s.meta.provider != ProviderKind::Claude || s.state.status().turn.is_some() || s.waiting.as_ref() != Some(&message) || !s.state.transcript().is_sent_prompt(&message) {
+                let Some(s) = self.sessions.get_mut(&session) else { return };
+                let undelivered = s.waiting.as_ref() == Some(&message) && s.state.transcript().is_sent_prompt(&message);
+                if s.connection() != Some(connection) || s.meta.provider != ProviderKind::Claude || !undelivered && !s.answering(&message) {
+                    return;
+                }
+                s.stop_message = Some((connection, message.clone()));
+                if s.state.status().turn.is_some() {
+                    self.stop_requested_turn(session);
                     return;
                 }
                 let Some(deadline) = self.processes.get(&connection).and_then(|p| p.adapter.response_deadline()) else { return };
