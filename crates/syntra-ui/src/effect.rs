@@ -108,6 +108,7 @@ pub enum Effect {
     Enqueue { session: SessionId, item: Arc<syntra_core::records::QueueItem>, during: Option<(ConnectionId, NativeId)> },
     Queue { session: SessionId, message: NativeId, action: QueueAction },
     Agent(CommandEnvelope),
+    StopDeliveryWait { session: SessionId, connection: ConnectionId, message: NativeId },
     Reconnect { session: SessionId },
     Recover { session: SessionId, restart: bool },
     ReleaseSession { session: SessionId },

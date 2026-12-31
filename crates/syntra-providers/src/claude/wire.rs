@@ -60,10 +60,15 @@ pub(super) struct Frame<'a> {
     result: Option<String>,
     num_turns: Option<u64>,
     result_index: Option<u64>,
-    origin: Value,
+    #[serde(deserialize_with = "present_origin")]
+    origin: Option<Value>,
     api_error_status: Option<u16>,
     attempt: Option<u64>,
     error: Value,
+}
+
+fn present_origin<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 impl Frame<'_> {
@@ -282,6 +287,7 @@ impl ClaudeAdapter {
         if f.kind == "user" && f.replay {
             if scope == Scope::Foreground && f.session_id == Some(self.external.as_str()) && f.message["role"] == "user" {
                 if self.steering.as_ref().is_some_and(|s| Some(s.uuid.as_str()) == f.uuid) {
+                    self.echoes_prompt_ids = true;
                     if let Some(sent) = self.steering.take() {
                         self.delivery_wait = None;
                         self.emit(out, AgentEvent::MessageAccepted { key: sent.key });
@@ -469,6 +475,7 @@ impl ClaudeAdapter {
     }
 
     fn identify(&mut self, f: &Frame<'_>, out: &mut Outbox) {
+        self.echoes_prompt_ids |= f.prompt_ids().next().is_some();
         let mut late = None;
         let replay_only = f.kind == "user" && self.turn(&Scope::Foreground).is_none();
         self.late_prompts.retain_mut(|sent| {
@@ -508,14 +515,15 @@ impl ClaudeAdapter {
         }
         self.begin(&Scope::Foreground, out);
         let Some(turn) = self.turn(&Scope::Foreground).cloned() else { return };
-        if !matched && (f.origin["kind"] == "task-notification" || self.parent.identified || self.parent.notification.is_some()) {
-            let id = self.parent.notification.take().or_else(|| f.origin["runId"].as_str().map(NativeId::from));
+        if !matched && (f.origin.as_ref().is_some_and(|origin| origin["kind"] != "human") || self.parent.identified) {
+            let id = self.parent.notification.take().or_else(|| f.origin.as_ref()?["runId"].as_str().map(NativeId::from));
             if let Some(sent) = &self.sent {
                 self.emit(out, AgentEvent::BackgroundTurn { turn, id, pending: sent.key.clone() });
             }
             return;
         }
-        if matched || self.parent.after_write {
+        let legacy = self.parent.after_write && !self.echoes_prompt_ids && self.late_prompts.is_empty() && (self.parent.notification.is_none() || f.origin.is_some());
+        if matched || legacy {
             if let Some(sent) = self.sent.take() {
                 self.emit(out, AgentEvent::MessageAccepted { key: sent.key.clone() });
                 self.confirm_turn(sent.key, out);
@@ -769,6 +777,7 @@ impl ClaudeAdapter {
     }
 
     fn result(&mut self, now: i64, scope: Scope, f: &Frame<'_>, out: &mut Outbox) {
+        let origin = f.origin.as_ref().unwrap_or(&Value::Null);
         if scope == Scope::Foreground {
             if self.awaiting_input() && !self.has_late_prompt(f) {
                 return;
@@ -841,7 +850,7 @@ impl ClaudeAdapter {
         if scope == Scope::Foreground && (outcome != TurnOutcome::Completed || self.interrupt.is_some() || f.session_id.is_some_and(|id| id != self.external.as_str())) {
             self.suggestion_turn = None;
         }
-        if scope == Scope::Foreground && !self.parent.saw_text && outcome == TurnOutcome::Completed && (f.origin["kind"] != "task-notification" || self.parent.user && f.num_turns == Some(0)) {
+        if scope == Scope::Foreground && !self.parent.saw_text && outcome == TurnOutcome::Completed && (origin["kind"] != "task-notification" || self.parent.user && f.num_turns == Some(0)) {
             if let Some(text) = f.result.as_deref().filter(|s| !s.trim().is_empty()) {
                 if self.parent.slash && !self.parent.resumed {
                     self.emit(out, AgentEvent::TextFinished { key: self.turn_operation(&scope, "slash-result"), text: capped(text, FIELD_BYTES).into() });
@@ -856,8 +865,8 @@ impl ClaudeAdapter {
         let unfinished_agents = self.workers.running_agents() || !self.parent.pending.is_empty();
         self.settle_agents(now, &scope, outcome == TurnOutcome::Interrupted, out);
         if scope == Scope::Foreground && outcome == TurnOutcome::Completed && self.interrupt.is_none() && self.parent.user {
-            if f.origin["kind"] == "task-notification" && f.origin["runId"].is_string() {
-                let run_id = f.origin["runId"].as_str();
+            if origin["kind"] == "task-notification" && origin["runId"].is_string() {
+                let run_id = origin["runId"].as_str();
                 let pending = &mut self.parent.pending;
                 if let Some(position) = pending.iter().position(|id| id.as_deref() == run_id).or_else(|| pending.iter().position(Option::is_none)) {
                     pending.remove(position);

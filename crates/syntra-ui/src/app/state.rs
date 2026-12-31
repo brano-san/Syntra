@@ -88,6 +88,7 @@ impl Chat {
             attaching: 0,
             strip: Default::default(),
             queued: None,
+            sent_prompt: None,
         }
     }
     pub(super) fn show(&mut self, out: &mut Vec<Effect>) {
@@ -186,6 +187,11 @@ impl Chat {
                             }
                             self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
                             if let Body::User { key, delivery, text, attachments, steering } = &block.body {
+                                if self.meta.provider == ProviderKind::Claude && !steering && *delivery == Delivery::Sent {
+                                    self.sent_prompt = Some(key.clone());
+                                } else if self.sent_prompt.as_ref() == Some(key) {
+                                    self.sent_prompt = None;
+                                }
                                 if self.outbox.awaiting_slash && *delivery != Delivery::Queued && self.pending.as_ref().is_some_and(|p| p.message == *key) {
                                     self.outbox.awaiting_slash = false;
                                     let sent = matches!(delivery, Delivery::Sent | Delivery::Accepted);
@@ -263,6 +269,9 @@ impl Chat {
                         self.turn_git = git.map(Arc::downgrade);
                     }
                     self.status.clone_from(st);
+                    if st.connection.is_none() {
+                        self.sent_prompt = None;
+                    }
                     if self.changing_mode.is_some_and(|(connection, _, _)| Some(connection) != st.connection || st.link != Link::Ready) {
                         self.changing_mode = None;
                     }

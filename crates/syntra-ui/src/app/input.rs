@@ -563,6 +563,8 @@ impl App {
                     }
                     if let Some((conn, t)) = self.chats[&id].live() {
                         self.run(Action::Stop(id, conn, t), Rect::default(), cx)
+                    } else if let Some((conn, key)) = self.chats[&id].delivery_wait() {
+                        self.run(Action::StopDeliveryWait(id, conn, key), Rect::default(), cx)
                     }
                 }
             }

@@ -76,6 +76,106 @@ fn written_prompt(a: &mut ClaudeAdapter, key: &str) -> Value {
 }
 
 #[test]
+fn third_review_only_human_or_absent_origin_can_confirm_without_uuid() {
+    let mut accepted_origins = Vec::new();
+    for kind in ["absent", "human", "task-notification", "auto-continuation", "peer", "coordinator", "channel", "unclassified", "future-kind", "missing-kind", "null"] {
+        let mut a = initialized();
+        let uuid = written_prompt(&mut a, "question");
+        let mut frame = json!({"type":"result","subtype":"success","result_index":0});
+        match kind {
+            "absent" => {}
+            "missing-kind" => frame["origin"] = json!({}),
+            "null" => frame["origin"] = Value::Null,
+            _ => frame["origin"] = json!({"kind":kind}),
+        }
+        let out = input(&mut a, frame.clone());
+        assert!(out.lines.is_empty());
+        if !accepted(&out).is_empty() {
+            accepted_origins.push(kind);
+        } else {
+            assert!(out.events.iter().any(|e| matches!(e.event, AgentEvent::BackgroundTurn { .. })), "{kind}");
+            frame["result_index"] = json!(1);
+            frame["user_message_uuid"] = uuid;
+            assert_eq!(accepted(&input(&mut a, frame)), ["question"], "{kind}");
+        }
+    }
+    assert_eq!(accepted_origins, ["absent", "human"]);
+}
+
+#[test]
+fn third_review_uuid_echo_disables_legacy_confirmation_for_this_connection() {
+    for source in ["result", "assistant", "replay"] {
+        for human in [true, false] {
+            let mut a = initialized();
+            let first = written_prompt(&mut a, "first");
+            let mut end = json!({"type":"result","subtype":"success","result_index":0});
+            let confirmation = match source {
+                "replay" => json!({"type":"user","uuid":first,"isReplay":true,"session_id":a.external.as_str(),"message":{"role":"user"}}),
+                "assistant" => json!({"type":"assistant","message":{"id":"answer","content":[]},"user_message_uuids":[first]}),
+                _ => {
+                    end["user_message_uuid"] = first;
+                    end.clone()
+                }
+            };
+            assert_eq!(accepted(&input(&mut a, confirmation)), ["first"]);
+            if source != "result" {
+                input(&mut a, end);
+            }
+            let next = written_prompt(&mut a, "next");
+            let mut no_echo = json!({"type":"result","subtype":"success","result_index":1});
+            if human {
+                no_echo["origin"] = json!({"kind":"human"});
+            }
+            let out = input(&mut a, no_echo);
+            assert!(accepted(&out).is_empty(), "{source}, human={human}");
+            assert!(out.events.iter().any(|e| matches!(&e.event, AgentEvent::MessageUnconfirmed { key } if key.as_str() == "next")));
+            assert!(out.lines.is_empty() && a.is_idle());
+            let late = input(&mut a, json!({"type":"result","subtype":"success","result_index":2,"user_message_uuid":next}));
+            assert_eq!(accepted(&late), ["next"]);
+        }
+    }
+}
+
+#[test]
+fn third_review_expired_legacy_prompt_cannot_confirm_its_successor() {
+    let mut a = initialized();
+    let first = written_prompt(&mut a, "q1");
+    let mut expired = Outbox::default();
+    a.expire_response(a.response_deadline().unwrap(), &mut expired);
+    let next = written_prompt(&mut a, "q2");
+    input(&mut a, json!({"type":"system","subtype":"init"}));
+    let out = input(&mut a, json!({"type":"result","subtype":"success","result_index":0,"origin":{"kind":"human"}}));
+    assert!(accepted(&out).is_empty());
+    assert!(out.events.iter().any(|e| matches!(&e.event, AgentEvent::MessageUnconfirmed { key } if key.as_str() == "q2")));
+    assert!(a.is_idle() && out.lines.is_empty());
+    for (index, key, uuid) in [(1, "q1", first), (2, "q2", next)] {
+        let late = input(&mut a, json!({"type":"result","subtype":"success","result_index":index,"user_message_uuid":uuid}));
+        assert_eq!(accepted(&late), [key]);
+        assert!(late.lines.is_empty());
+    }
+}
+
+#[test]
+fn third_review_stale_notification_releases_legacy_prompt_without_moving_it() {
+    for stopped in [false, true] {
+        let mut a = initialized();
+        input(&mut a, notification(0));
+        written_prompt(&mut a, "question");
+        input(&mut a, assistant("answer", json!([{"type":"text","text":"Reply"}])));
+        let mut result = json!({"type":"result","subtype":"success"});
+        if stopped {
+            cmd(&mut a, AgentCommand::Interrupt { turn: "t1".into() });
+            result["terminal_reason"] = json!("aborted_streaming");
+        }
+        let out = input(&mut a, result);
+        assert!(a.is_idle() && a.response_deadline().is_none());
+        assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::BackgroundTurn { .. } | AgentEvent::UserTurnConfirmed { .. })));
+        assert!(out.events.iter().any(|e| matches!(&e.event, AgentEvent::MessageUnconfirmed { key } if key.as_str() == "question")));
+        assert!(accepted(&out).is_empty() && out.lines.is_empty());
+    }
+}
+
+#[test]
 fn followup_late_hook_result_confirms_the_original_prompt_and_shows_its_reason_once() {
     for late_start in [false, true] {
         let mut a = initialized();

@@ -538,6 +538,9 @@ impl Claude {
     }
     fn prompt(&mut self, v: &Value) -> io::Result<()> {
         let input = &v["message"]["content"];
+        if input == "hold before turn" {
+            return Ok(());
+        }
         if self.replay && v["priority"] == "next" && self.slow.is_some() && input == "hold until stop" {
             return Ok(());
         }

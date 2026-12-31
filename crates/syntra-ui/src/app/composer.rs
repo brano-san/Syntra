@@ -195,7 +195,9 @@ impl App {
         }
         let send = Rect::new(input.right() - 38. * k, bottom, 30. * k, 30. * k);
         let interrupting = c.interrupt.is_some() || c.status.turn.as_ref().is_some_and(|t| t.interrupting);
-        let generating = live.is_some();
+        let delivery = c.delivery_wait();
+        let waiting = delivery.is_some();
+        let generating = live.is_some() || waiting;
         let (a, hint) = if let Some((conn, turn)) = live {
             if steer && !interrupting {
                 let b = Rect::new(send.x - 36. * k, bottom, 30. * k, 30. * k);
@@ -222,6 +224,8 @@ impl App {
             } else {
                 (Action::Disabled, L::UnsupportedStop)
             }
+        } else if let Some((conn, key)) = delivery {
+            (Action::StopDeliveryWait(id, conn, key), L::Stop)
         } else {
             let hint = if let Some(status) = folder {
                 status
@@ -267,7 +271,10 @@ impl App {
             ui.gfx.dl.polyline(&[(8.5, 15.), (15., 8.5), (21.5, 15.)].map(|(x, y)| (send.x + x * k, send.y + y * k)), 2. * k, ink)
         }
         if let Some(node) = self.surface.put(send, a, Role::Button, l.t(hint)) {
-            if interrupting {
+            if waiting {
+                node.show_help = true;
+                node.help = Some(ui.say("Stop waiting for delivery confirmation · The message may still be processed", "Перестать ждать подтверждения доставки · Сообщение ещё может быть обработано").into());
+            } else if interrupting {
                 node.help = Some(ui.say("Stopping…", "Остановка…").into());
             } else if generating && enabled {
                 node.show_help = true;
