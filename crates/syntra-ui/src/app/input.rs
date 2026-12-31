@@ -289,11 +289,13 @@ impl App {
         if self.composing.as_ref().is_none_or(|to| *to == self.typing_recipient()) {
             return;
         }
-        let origin = self.composing.take().flatten();
-        if let Some(editor) = origin.and_then(|to| self.destination(&to)) {
-            editor.preedit = Preedit::default();
-        }
+        self.cancel_composition(cx);
+    }
+    fn cancel_composition(&mut self, cx: &mut dyn WindowCx) -> bool {
+        let Some(origin) = self.composing.take() else { return false };
         cx.cancel_composition();
+        let preedit = origin.and_then(|to| self.destination(&to)).map(|editor| std::mem::take(&mut editor.preedit));
+        preedit.is_some_and(|preedit| !preedit.text.is_empty())
     }
     fn composition_event(&mut self, e: Event) -> Option<Event> {
         let moved = matches!(e, Event::Preedit(_) | Event::Commit(_)) && self.composition_home.as_ref().is_some_and(|home| *home != self.typing_recipient());
@@ -310,7 +312,7 @@ impl App {
                 }
                 None
             }
-            Event::Commit(text) => {
+            Event::Commit(text) | Event::Text(text) => {
                 self.composing = None;
                 Some(Event::Text(text))
             }
@@ -1622,6 +1624,10 @@ impl App {
                 return;
             }
             Event::Key { key: Key::Escape, pressed: true, repeat: true, .. } => return,
+            Event::Key { key: Key::Escape, pressed: true, .. } if self.cancel_composition(cx) => {
+                cx.request_frame();
+                return;
+            }
             Event::Key { key: Key::Space, pressed: true, repeat: false, .. } => {
                 self.menu_space = self.popup.as_ref().is_some_and(|p| !p.editable()) || self.ignore_settings_text();
             }

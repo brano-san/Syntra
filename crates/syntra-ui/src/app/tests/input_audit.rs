@@ -1809,3 +1809,43 @@ fn a_paste_follows_the_draft_when_a_provider_change_opens_a_new_chat() {
     pasted(&mut a, &mut cx, Some("link"));
     assert_eq!((text(&a, old), text(&a, new)), ("", "draft link"));
 }
+
+#[test]
+fn a_composition_without_an_end_event_never_blocks_sending_for_good() {
+    for queue in [false, true] {
+        for visible in [false, true] {
+            for escape in [false, true] {
+                let mut a = scene(0);
+                let mut cx = Window::default();
+                let id = a.current().unwrap();
+                if queue {
+                    queued(&mut a, id);
+                } else {
+                    write(&mut a, &mut cx, "queued");
+                }
+                a.take_effects();
+                let case = (queue, visible, escape);
+                a.event(Event::CompositionStart, &mut cx);
+                if visible {
+                    a.event(Event::Preedit(Preedit { text: "ni".into(), cursor: None }), &mut cx);
+                }
+                if escape && (visible || !queue) {
+                    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+                    assert_eq!(cx.compositions_cancelled, 1, "{case:?}");
+                    assert!(interrupts(&mut a).is_empty(), "{case:?}");
+                } else {
+                    a.event(Event::Text("!".into()), &mut cx);
+                }
+                assert!(a.composing.is_none(), "{case:?}");
+                let expected = if escape && (visible || !queue) { "queued" } else { "queued!" };
+                key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+                if queue {
+                    assert_eq!(saves(&mut a), [expected], "{case:?}");
+                } else {
+                    assert_eq!(sent(&mut a), [(id, expected.into())], "{case:?}");
+                }
+                assert!(a.toast.is_none(), "{case:?}");
+            }
+        }
+    }
+}
