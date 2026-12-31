@@ -90,8 +90,16 @@ impl App {
                     settings.effort = None
                 }
             }
-            Choice::Effort(v) => settings.effort = v,
+            Choice::Effort(v) => {
+                if binding.provider == ProviderKind::Codex && settings.model.is_none() {
+                    settings.model = c.next_settings().model;
+                }
+                settings.effort = v;
+            }
             Choice::Permission(v) => settings.permissions = v,
+        }
+        if binding.provider == ProviderKind::Codex && binding.provider == c.meta.provider {
+            c.chosen.resolve_codex_defaults(models::catalogue(&self.setup, &binding), &mut settings);
         }
         if binding != c.meta {
             if c.attaching > 0 {
@@ -165,7 +173,7 @@ impl App {
             self.show(Panel::Setup(id), Rect::default());
             return;
         }
-        if c.pending.is_some() || c.outbox.adding.is_some() || !self.persist(id) {
+        if c.pending.is_some() || c.outbox.adding.is_some() || c.outbox.taking.is_some() || !self.persist(id) {
             return;
         }
         let Some(c) = self.chats.get_mut(&id) else { return };
@@ -203,7 +211,9 @@ impl App {
                             return;
                         }
                         if let Some(q) = c.status.approvals.iter_mut().find(|q| q.request.id == *id) {
-                            q.answered = true
+                            q.answered = true;
+                            c.notice.status(&c.status, &c.status);
+                            self.sidebar_dirty = true;
                         }
                     }
                     AgentCommand::Interrupt { turn } => {
@@ -373,6 +383,12 @@ impl App {
             A::NextAttention => {
                 if let Some((id, block)) = self.next_attention() {
                     self.reveal(id, block);
+                    if block.is_none() {
+                        self.stream(id, None);
+                        if let Some(s) = self.chats.get_mut(&id).and_then(Chat::current_mut) {
+                            s.view.jump_to_latest();
+                        }
+                    }
                     self.changed_layout(old)
                 }
             }

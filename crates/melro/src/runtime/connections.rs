@@ -22,6 +22,7 @@ pub(super) struct Process {
     pub normal: VecDeque<Line>,
     pub bytes: usize,
     pub writing: Option<(Option<SessionId>, Option<NativeId>)>,
+    pub deferred: VecDeque<SessionId>,
     idle_since: Option<Instant>,
     pub probe_until: Option<Instant>,
     pub initialized: bool,
@@ -160,6 +161,7 @@ impl Engine {
                     normal: VecDeque::new(),
                     bytes: 0,
                     writing: None,
+                    deferred: VecDeque::new(),
                     idle_since: None,
                     probe_until: session.is_none().then_some(self.now + PROBE),
                     initialized: false,
@@ -256,6 +258,7 @@ impl Engine {
         self.mark_lost(id, conn, reason, detail, resumable, &unwritten);
         if let Some(p) = self.processes.get_mut(&conn) {
             p.members.remove(&id);
+            p.deferred.retain(|session| *session != id);
             for queue in [&mut p.normal, &mut p.urgent] {
                 queue.retain(|line| {
                     if line.session == Some(id) {
@@ -421,8 +424,17 @@ impl Engine {
             }
             HostEvent::Line { connection, bytes } => {
                 let now = self.ms;
-                if self.processes.get(&connection).is_some_and(|p| p.executable.is_some()) {
-                    self.call(connection, |a, out| a.line(now, &bytes, out));
+                if let Some(p) = self.processes.get_mut(&connection).filter(|p| p.executable.is_some()) {
+                    let mut out = Outbox::default();
+                    p.adapter.line(now, &bytes, &mut out);
+                    for routed in &out.events {
+                        if let AgentEvent::MessageAccepted { key } = &routed.event {
+                            if routed.scope == Scope::Foreground {
+                                self.confirm_turn(routed.session, connection, key, &bytes);
+                            }
+                        }
+                    }
+                    self.route(connection, out);
                 }
             }
             HostEvent::LineTooLong { connection } => self.stop(connection, DisconnectReason::ProtocolError, self.local(melro_core::phrase!("Provider line too long", "Слишком длинная строка провайдера"))),

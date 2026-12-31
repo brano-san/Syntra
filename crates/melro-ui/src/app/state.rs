@@ -197,6 +197,9 @@ impl App {
             }
             Update::Queue { session, state } => {
                 if let Some(c) = self.chats.get_mut(&session) {
+                    if state.pause == Some(QueuePause::Storage) && !state.busy {
+                        c.outbox.taking = None;
+                    }
                     c.started |= !state.items.is_empty();
                     c.outbox.state = state;
                 }
@@ -252,10 +255,11 @@ impl App {
                         return;
                     }
                     c.started |= meta.external_id.is_some();
-                    c.meta = meta;
+                    if meta.external_id.is_some() {
+                        c.meta.external_id = meta.external_id;
+                        c.meta.facts = meta.facts;
+                    }
                     c.persisted = true;
-                } else {
-                    self.chats.insert(meta.id, Chat::stored(StoredSession { meta, revision: 0, blocks: 0, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() }));
                 }
                 self.sidebar_dirty = true
             }
@@ -398,6 +402,9 @@ impl App {
             Update::Failure { session, message } => {
                 if let Some(c) = session.and_then(|id| self.chats.get_mut(&id)) {
                     c.interrupt = None;
+                    if !c.outbox.state.busy {
+                        c.outbox.taking = None;
+                    }
                     if c.streams.values().any(|s| s.loading) {
                         c.hide(&mut self.effects)
                     }
@@ -540,7 +547,7 @@ impl App {
         }
         for id in due {
             if !self.chats[&id].meta.root.path.is_empty() && self.persist(id) {
-                self.effects.push(Effect::SaveDraft { session: id, draft: self.chats[&id].editor.draft.clone() })
+                self.effects.push(Effect::SaveDraft { session: id, draft: self.chats[&id].draft_to_save() })
             }
         }
         next

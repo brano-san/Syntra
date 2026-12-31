@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct PanelState {
     pub state: QueueView,
     pub adding: Option<Arc<QueueItem>>,
+    pub taking: Option<(Arc<QueueItem>, u64)>,
     offset: usize,
     visible: usize,
     area: Rect,
@@ -20,6 +21,33 @@ impl PanelState {
 }
 
 impl Chat {
+    pub(super) fn draft_to_save(&self) -> Draft {
+        let current = &self.editor.draft;
+        let (message, mut draft) = if let Some((item, revision)) = &self.outbox.taking {
+            if current.revision < *revision {
+                return current.clone();
+            }
+            let mut draft = item.draft.clone();
+            merge_input(&mut draft, current);
+            (item.message.clone(), draft)
+        } else {
+            let (message, revision, text, attachments) = if let Some(item) = &self.outbox.adding {
+                (&item.message, item.draft.revision, item.draft.text.as_str(), &item.draft.attachments)
+            } else if let Some(p) = &self.pending {
+                (&p.message, p.draft_revision, p.text.as_ref(), &p.attachments)
+            } else {
+                return current.clone();
+            };
+            if revision == 0 || current.revision <= revision || !current.text.starts_with(text) || !current.attachments.starts_with(attachments) {
+                return current.clone();
+            }
+            let draft = Draft { text: current.text[text.len()..].to_owned(), attachments: current.attachments[attachments.len()..].to_vec(), cursor: current.cursor.saturating_sub(text.len()), revision: current.revision, ..Default::default() };
+            (message.clone(), draft)
+        };
+        draft.queued.push(Arc::new(QueueItem { message, draft: current.clone() }));
+        draft
+    }
+
     pub(super) fn submission_result(&mut self, message: NativeId, stored: bool) {
         if self.outbox.adding.as_ref().is_some_and(|item| item.message == message) {
             if let Some(item) = self.outbox.adding.take().filter(|_| stored) {
@@ -34,33 +62,42 @@ impl Chat {
     }
 
     pub(super) fn take_draft(&mut self, mut draft: Draft) {
+        self.outbox.taking = None;
         let current = &self.editor.draft;
         let changed = current.revision >= draft.revision;
         if changed {
-            if !current.text.is_empty() {
-                draft.text.push('\n');
-                draft.text.push_str(&current.text);
-                draft.cursor = draft.text.len();
-            }
-            draft.attachments.extend_from_slice(&current.attachments);
-            draft.revision = current.revision;
+            merge_input(&mut draft, current);
         }
         self.editor = Editor::from_draft(draft);
         if changed {
-            self.editor.changed();
+            self.editor.due = Some(Instant::now());
         }
     }
 }
 
+fn merge_input(draft: &mut Draft, current: &Draft) {
+    if !current.text.is_empty() {
+        if !draft.text.is_empty() {
+            draft.text.push('\n');
+        }
+        draft.cursor = draft.text.len() + current.cursor;
+        draft.text.push_str(&current.text);
+    }
+    draft.attachments.extend_from_slice(&current.attachments);
+    draft.revision = current.revision.saturating_add(1);
+}
+
 impl App {
     pub(super) fn queue_action(&mut self, id: SessionId, message: NativeId, action: QueueAction) {
-        let Some(c) = self.chats.get_mut(&id).filter(|c| !c.outbox.state.busy && c.outbox.state.items.iter().any(|i| i.message == message)) else { return };
+        let Some(c) = self.chats.get_mut(&id).filter(|c| !c.outbox.state.busy && c.outbox.taking.is_none()) else { return };
+        let Some(item) = c.outbox.state.items.iter().find(|i| i.message == message) else { return };
         if let QueueAction::Take(revision) = action {
             let draft = &c.editor.draft;
             if c.attaching > 0 || !draft.text.is_empty() || !draft.attachments.is_empty() || revision != draft.revision.saturating_add(1) || c.pending.is_some() || c.outbox.adding.is_some() {
                 self.error(self.lang().t(L::QueueEmpty));
                 return;
             }
+            c.outbox.taking = Some((item.clone(), revision));
         }
         if action == QueueAction::Continue && !c.opened {
             let open = c.meta.external_id.clone().map_or_else(|| Open::New { wanted: NativeId::unique() }, Open::Resume);

@@ -78,16 +78,27 @@ pub(super) struct Chosen {
 
 impl Chosen {
     pub(super) fn note(&mut self, choice: &Choice) {
-        self.model |= matches!(choice, Choice::Model(..));
-        self.effort |= matches!(choice, Choice::Model(..) | Choice::Effort(_));
+        self.model = matches!(choice, Choice::Model(_, None));
+        self.effort = matches!(choice, Choice::Effort(None) | Choice::Model(..));
+    }
+
+    pub(super) fn resolve_codex_defaults(&self, models: &[ModelInfo], settings: &mut ProviderSettings) {
+        if self.model {
+            settings.model = find(models, None).filter(|m| m.id != "default").map(|m| m.id.clone());
+        }
+        if self.effort && settings.effort.is_none() {
+            settings.effort = find(models, settings.model.as_deref()).and_then(|m| m.default_effort.clone()).filter(|s| s != "default");
+        }
     }
 }
 
 impl Chat {
     pub(super) fn next_settings(&self) -> ProviderSettings {
         let (next, applied) = (&self.meta.settings, self.applied());
-        let keep = |next: &Option<String>, applied: &Option<String>, chosen: bool| next.clone().or_else(|| applied.clone().filter(|_| !chosen));
-        ProviderSettings { model: keep(&next.model, &applied.model, self.chosen.model), effort: keep(&next.effort, &applied.effort, self.chosen.effort), permissions: next.permissions }
+        if self.meta.provider == ProviderKind::Claude {
+            return next.clone();
+        }
+        ProviderSettings { model: next.model.clone().or_else(|| applied.model.clone()), effort: next.effort.clone().or_else(|| applied.effort.clone()), permissions: next.permissions }
     }
 
     pub(super) fn applied(&self) -> &ProviderSettings {
@@ -120,7 +131,7 @@ impl App {
                 add(label(l, model), Choice::Model(m.provider, Some(model.id.clone())), current == Some(&model.id), &model.description)
             }
         } else {
-            let model = find(models, m.settings.model.as_deref());
+            let model = find(models, next.model.as_deref());
             let base = model.and_then(|m| m.default_effort.as_deref()).filter(|s| *s != "default");
             let current = next.effort.as_deref();
             add(default(base.map(|s| effort(l, s)).unwrap_or_default()), Choice::Effort(None), current.is_none() || current == base || current == Some("default"), "");

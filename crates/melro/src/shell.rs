@@ -270,7 +270,7 @@ impl Shell {
     }
 
     fn settle(&mut self, cx: &mut dyn WindowCx) {
-        if self.app.drain_background() || !self.shown && self.updates.as_ref().is_some_and(|rx| !rx.is_empty()) {
+        if self.app.drain_background() || !self.shown && self.runtime.is_some() && self.updates.as_ref().is_some_and(|rx| !rx.is_empty()) {
             if let Some(waker) = &self.waker {
                 waker.wake();
             }
@@ -407,3 +407,6 @@ fn translate(update: &mut Update, russian: bool) {
         *text = chosen;
     }
 }
+
+#[cfg(test)]
+mod tests;
