@@ -1415,6 +1415,9 @@ impl App {
                 self.navigation.sleep(&mut self.effects);
             }
         }
+        if matches!(e, Event::Focus(true)) && self.attention.background() {
+            self.discover_history();
+        }
         self.attention.event(&e);
         self.flush_window(cx);
         if self.closing {

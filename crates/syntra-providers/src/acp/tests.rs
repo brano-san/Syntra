@@ -7,6 +7,110 @@ use syntra_core::transcript::Body;
 const SID: SessionId = SessionId(1);
 const LINK: ConnectionId = ConnectionId(42);
 
+#[test]
+fn permission_allows_token_code_and_search_but_rejects_token_values() {
+    let benign = [
+        json!({"newText":"let token = lexer.next();"}),
+        json!({"max_tokens":4096}),
+        json!({"pattern":"token"}),
+        json!({"command":"grep -rn 'token =' src"}),
+        json!({"newText":"struct Lexer { token: Token }"}),
+        json!({"newText":"fn parse(token: &str)"}),
+        json!({"newText":"token = tokens[i]"}),
+        json!({"newText":"self.token = None"}),
+        json!({"newText":"let token = self.current;"}),
+        json!({"newText":"const token = await next();"}),
+        json!({"max_token":16}),
+        json!({"command":"grep -rn token: src"}),
+        json!({"command":"token=mock-sensitive"}),
+        json!({"token":"mock-sensitive"}),
+        json!({"token":"mock-sensitive()"}),
+        json!({"token":"short1"}),
+        json!({"token":"words with spaces in example 1234"}),
+        json!({"token":"abcdefghijklmnopqrstuvwxyz"}),
+        json!({"token":"123456789012345678901234"}),
+        json!({"next_token":"mock-sensitive-1234567890"}),
+        json!({"command":"tool --tokenizer value"}),
+        json!({"command":"tool --token"}),
+        json!({"args":["--token"]}),
+        json!({"args":["--token","--help"]}),
+        json!({"command":"deploy --token $DEPLOY_TOKEN"}),
+        json!({"command":"deploy --token \"$DEPLOY_TOKEN\""}),
+        json!({"command":"deploy --token=${DEPLOY_TOKEN}"}),
+        json!({"command":"deploy --token <TOKEN>"}),
+        json!({"command":"GITHUB_TOKEN=mock-sensitive-1234567890"}),
+        json!({"newText":"let token = mock_identifier_1234567890;"}),
+        json!({"command":"grep -rn 'X-Token: example' src"}),
+        json!({"pattern":"?token=example"}),
+    ];
+    let mut rejected = Vec::new();
+    for (i, input) in benign.into_iter().enumerate() {
+        let mut req = permission(json!(1));
+        req["params"]["toolCall"]["rawInput"] = input;
+        let out = frame(&mut active(), req);
+        if !out.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalRequested(_))) {
+            rejected.push(i);
+        }
+    }
+    assert!(rejected.is_empty(), "{rejected:?}");
+    for input in [
+        json!({"command":"tool --token mock-sensitive"}),
+        json!({"command":"tool --token=mock-sensitive"}),
+        json!({"command":"tool --token \"mock-sensitive\""}),
+        json!({"args":["--token","mock-sensitive"]}),
+        json!({"token":"mock-sensitive-1234567890"}),
+        json!({"newText":"let token = 'mock-sensitive-1234567890';"}),
+        json!({"newText":"call()\ntoken = 'mock-sensitive-1234567890'"}),
+        json!({"newText":"const TOKEN = \"mock-sensitive-1234567890\";"}),
+        json!({"command":"Authorization: Bearer mock-sensitive"}),
+        json!({"command":"sk-mock-sensitive"}),
+        json!({"access_token":"mock-sensitive"}),
+        json!({"refresh_token":"mock-sensitive"}),
+    ] {
+        let mut req = permission(json!(1));
+        req["params"]["toolCall"]["rawInput"] = input;
+        let out = frame(&mut active(), req);
+        assert_eq!(wire(&out)["result"]["outcome"]["outcome"], "cancelled");
+        assert!(!format!("{out:?}").contains("mock-sensitive"));
+    }
+}
+
+#[test]
+fn permissions_reject_f290fe6_sensitive_inputs() {
+    let inputs = [
+        json!({"passwords":["mock-sensitive"]}),
+        json!({"cookies":{"sid":"mock-sensitive"}}),
+        json!({"cookies":"sid=mock-sensitive"}),
+        json!({"refresh_tokens":["mock-sensitive"]}),
+        json!({"name":"password","value":"mock-sensitive"}),
+        json!({"command":"tool -password mock-sensitive"}),
+        json!({"command":"tool -password","args":["mock-sensitive"]}),
+        json!({"credentials":[{"value":"mock-sensitive","name":"client_secret"}]}),
+        json!({"args":["-password","mock-sensitive"]}),
+    ];
+    let mut leaked = Vec::new();
+    for (i, input) in inputs.into_iter().enumerate() {
+        let mut req = permission(json!(1));
+        req["params"]["toolCall"]["rawInput"] = input;
+        let out = frame(&mut active(), req);
+        if out.lines.is_empty() || wire(&out)["result"]["outcome"]["outcome"] != "cancelled" || format!("{out:?}").contains("mock-sensitive") {
+            leaked.push(i);
+        }
+    }
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
+
+#[test]
+fn acp_session_titles_allow_task_words_and_reject_secrets() {
+    for name in ["Fix the task-list", "Check disk-usage", "Add a password field", "Explain the cookie banner"] {
+        let out = update(&mut active(), json!({"sessionUpdate":"session_info_update","title":name}));
+        assert_eq!(out.title, Some((SID, name.into())));
+    }
+    for name in ["sk-synthetic", "password=sample", "tool -password sample", "cookie: sample", "Authorization: Bearer sample"] {
+        assert!(update(&mut active(), json!({"sessionUpdate":"session_info_update","title":name})).title.is_none());
+    }
+}
+
 fn spec() -> SessionSpec {
     SessionSpec { cwd: TargetPath { target: Target::Local, path: "C:/work tree".into() }, settings: ProviderSettings::default(), open: Open::New { wanted: "local".into() } }
 }
@@ -373,6 +477,28 @@ fn repeated_rpc_withdraws_queued_consent_even_after_resolution() {
         assert!(frame(&mut a, req).withdrawn.is_empty());
         assert!(command(&mut a, answer(id, "ok")).lines.is_empty());
     }
+}
+
+#[test]
+fn permission_preserves_ordinary_words_and_declines_sensitive_values() {
+    for path in ["src/task-list.rs", "disk-usage", "password-field", "cookie-banner", "authorization-dialog"] {
+        let mut req = permission(json!(1));
+        req["params"]["toolCall"] = json!({"toolCallId":"task-list","title":path,"kind":"read","rawInput":{"path":path}});
+        let out = frame(&mut active(), req);
+        assert!(matches!(&question(&out).subject, ApprovalSubject::Tool { input, .. } if input.contains(path)));
+    }
+    for command in ["password=synthetic-value", "Authorization: Bearer synthetic-value", "sk-synthetic-value", "Cookie: synthetic-value", "--password synthetic-value", "<password>synthetic-value</password>"] {
+        let mut req = permission(json!(1));
+        req["params"]["toolCall"]["rawInput"]["command"] = json!(command);
+        let out = frame(&mut active(), req);
+        assert_eq!(wire(&out)["result"]["outcome"]["outcome"], "cancelled");
+        assert!(!format!("{out:?}").contains("synthetic-value"));
+    }
+    let mut req = permission(json!(1));
+    req["params"]["toolCall"]["rawInput"]["args"] = json!(["--password", "synthetic-value"]);
+    let out = frame(&mut active(), req);
+    assert_eq!(wire(&out)["result"]["outcome"]["outcome"], "cancelled");
+    assert!(!format!("{out:?}").contains("synthetic-value"));
 }
 
 #[test]

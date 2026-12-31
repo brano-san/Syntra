@@ -1,6 +1,25 @@
 use super::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub(super) fn record_digest(records: &[(i64, Record)]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"syntra-history-records-v1");
+    for (_, record) in records {
+        let (kind, key) = match record {
+            Record::User { key, .. } => (0, key.as_str()),
+            Record::Assistant { key, .. } => (1, key.as_str()),
+            Record::Tool { key, .. } => (2, key.as_str()),
+            Record::Result { key, .. } => (3, key.as_str()),
+            Record::Image { key, .. } => (4, key.as_str()),
+            Record::Notice(text) => (5, text.as_str()),
+        };
+        hash.update([kind]);
+        hash.update((key.len() as u64).to_le_bytes());
+        hash.update(key.as_bytes());
+    }
+    hash.finalize().into()
+}
+
 pub(super) fn group(listing: &mut Listing) {
     let mut groups = BTreeMap::<NativeId, Preview>::new();
     listing.rows.sort_by(|a, b| (a.at_ms, &a.file.path).cmp(&(b.at_ms, &b.file.path)));
@@ -133,7 +152,7 @@ impl Roots {
         let parts = std::iter::once((&row.file, row.size)).chain(row.lineage.segments.iter().map(|(p, size)| (p, *size)));
         for (index, (file, size)) in parts.enumerate() {
             let relative = self.relative(file)?;
-            let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, relative, false, None)?;
+            let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, relative, None)?;
             if stat.size != size {
                 return Err(Error::Busy);
             }
@@ -197,7 +216,18 @@ impl Roots {
         }
         let grouped = budget.digests.len() > 1;
         let digest = if grouped { Sha256::digest(budget.digests.as_flattened()).into() } else { budget.digests.first().copied().ok_or(Error::InvalidData)? };
-        let stamp = ImportStamp { recovered: row.lineage.recovered, grouped, relative: self.relative(&row.file)?.into(), size: budget.size, modified_ms: budget.modified_ms, digest, records: archive.records.len(), account: None };
+        archive.preview.lineage.legacy_profiles = self.legacy.clone();
+        let stamp = ImportStamp {
+            record_digest: Some(record_digest(&archive.records)),
+            recovered: row.lineage.recovered,
+            grouped,
+            relative: self.relative(&row.file)?.into(),
+            size: budget.size,
+            modified_ms: budget.modified_ms,
+            digest,
+            records: archive.records.len(),
+            account: None,
+        };
         Ok((archive, stamp))
     }
 }

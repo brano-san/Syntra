@@ -54,7 +54,7 @@ impl Probe {
     }
 
     pub(crate) fn run(&self, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Finding> {
-        let found = Roots::for_login(self.home.clone(), &self.scope).and_then(|roots| match &self.task {
+        let found = Roots::for_login(self.home.clone(), &self.scope, port, cancel).and_then(|roots| match &self.task {
             Task::Mark { stopped_ms } => roots.mark(port, cancel, &self.external, *stopped_ms, self.started).map(Finding::Marked),
             Task::Compare { mark, .. } => roots.since(port, cancel, &self.external, mark),
         });
@@ -71,12 +71,11 @@ fn fingerprint(tail: &[u8]) -> u64 {
 }
 
 impl Roots {
-    fn for_login(home: TargetPath, scope: &QuotaScope) -> Result<Self> {
-        let mut roots = Self::new(home.clone(), scope.provider)?;
-        if let Some(directory) = scope.config_dir() {
-            roots.root.path = format!("{}/{directory}", home.path.trim_end_matches(['/', '\\'])).into();
-        }
-        Ok(roots)
+    fn for_login(home: TargetPath, scope: &QuotaScope, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Self> {
+        let Some(directory) = scope.config_dir() else { return Self::new(home, scope.provider, port, cancel) };
+        let Capability::Local { format, .. } = capability(scope.provider) else { return Err(Error::Unsupported) };
+        let base = format!("{}/{directory}", home.path.trim_end_matches(['/', '\\']));
+        Self::at(home, format, &base, port, cancel)
     }
 
     fn slice(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, range: std::ops::Range<u64>, size: u64) -> Result<Vec<u8>> {
@@ -163,7 +162,8 @@ impl Roots {
             if !recent.ends_with(b"\n") || last.replace(current) != Some(current) {
                 continue;
             }
-            let file = self.parse(port, cancel, &relative, true, None)?;
+            let stat = self.verify(port, cancel, &relative, false)?;
+            let file = self.parse_file(port, cancel, &relative, stat, ReadMode::Preview)?;
             let preview = file.parser.finish_preview(file.complete).map_err(parse_error)?;
             if &preview.source.session != session || !self.settled(&recent, start, first, stopped_ms)? {
                 return Err(Error::InvalidData);

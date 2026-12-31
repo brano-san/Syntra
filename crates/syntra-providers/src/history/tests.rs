@@ -4,6 +4,292 @@ use syntra_core::target::Target;
 
 const ID: &str = "12345678-1000-4000-8000-000000000001";
 
+#[test]
+fn explicit_null_prompt_rewinds_to_a_new_root() {
+    let mut parser = claude_parser();
+    for line in [
+        r#"{"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":"old answer"}}"#,
+        r#"{"type":"user","uuid":"c","parentUuid":null,"message":{"content":"new prompt"}}"#,
+        r#"{"type":"assistant","uuid":"d","parentUuid":"c","message":{"content":"new answer"}}"#,
+    ] {
+        parser.line(line.as_bytes()).unwrap();
+    }
+    let archive = parser.import().unwrap();
+    assert_eq!(archive.preview.count, Some(2));
+    assert_eq!(archive.preview.title, "new prompt");
+    assert_eq!(archive.warnings, 0);
+    assert!(matches!(archive.records.as_slice(), [(_,Record::User{text:prompt,..}),(_,Record::Assistant{text,..})] if prompt.as_ref()=="new prompt" && text=="new answer"));
+}
+
+#[test]
+fn service_roots_do_not_damage_claude_history() {
+    use serde_json::json;
+    for kind in ["user", "system", "progress", "attachment"] {
+        let mut parser = Format::Claude.preview(TargetPath { target: Target::Local, path: format!("history/{ID}.jsonl").into() }, 1, 0);
+        for (uuid, parent) in [("s1", None), ("s2", Some("s1")), ("s3", Some("s2"))] {
+            let item = json!({"sessionId":ID,"type":kind,"isMeta":kind=="user","uuid":uuid,"parentUuid":parent});
+            parser.line(item.to_string().as_bytes()).unwrap();
+        }
+        parser.line(br#"{"type":"user","uuid":"a","parentUuid":"s3","message":{"content":"first"}}"#).unwrap();
+        parser.line(br#"{"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":"reply"}}"#).unwrap();
+        let data = parser.import().unwrap();
+        assert_eq!(data.records.len(), 2);
+        assert_eq!(data.warnings, 0, "{kind}");
+        assert!(!data.preview.damaged);
+    }
+}
+
+#[test]
+fn compaction_without_logical_parent_keeps_the_earlier_conversation() {
+    let mut parser = claude_parser();
+    parser.line(br#"{"type":"system","uuid":"s","subtype":"compact_boundary","parentUuid":null}"#).unwrap();
+    parser.line(br#"{"type":"user","uuid":"b","isCompactSummary":true,"parentUuid":"s","message":{"content":"summary"}}"#).unwrap();
+    parser.line(br#"{"type":"user","uuid":"c","parentUuid":"b","message":{"content":"later"}}"#).unwrap();
+    let data = parser.import().unwrap();
+    assert_eq!(data.preview.title, "first");
+    assert_eq!(data.records.len(), 3);
+    assert_eq!(data.warnings, 0);
+}
+
+fn claude_parser() -> Parser {
+    let mut parser = Format::Claude.preview(TargetPath { target: Target::Local, path: format!("history/{ID}.jsonl").into() }, 1, 0);
+    parser.line(serde_json::json!({"sessionId":ID,"type":"user","uuid":"a","message":{"content":"first"}}).to_string().as_bytes()).unwrap();
+    parser
+}
+
+#[test]
+fn parallel_tool_calls_and_results_keep_file_order() {
+    use serde_json::json;
+    let mut observed = Vec::new();
+    for (first, last) in [("t1", "t2"), ("t2", "t1")] {
+        let mut parser = claude_parser();
+        for (id, parent) in [("t1", "a"), ("t2", "t1")] {
+            let item = json!({"uuid":id,"parentUuid":parent,"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":id,"name":"Read"}]}});
+            parser.line(item.to_string().as_bytes()).unwrap();
+        }
+        for id in [first, last] {
+            let item = json!({"uuid":format!("r-{id}"),"parentUuid":id,"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"ok"}]}});
+            parser.line(item.to_string().as_bytes()).unwrap();
+        }
+        let answer = json!({"uuid":"end","parentUuid":format!("r-{last}"),"type":"assistant","message":{"content":"done"}});
+        parser.line(answer.to_string().as_bytes()).unwrap();
+        let archive = parser.import().unwrap();
+        let keys = archive
+            .records
+            .iter()
+            .filter_map(|(_, r)| match r {
+                Record::Tool { key, .. } => Some(format!("call {}", key.as_str())),
+                Record::Result { key, .. } => Some(format!("result {}", key.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        observed.push(keys);
+    }
+    assert_eq!(observed, [["call archive/tool/t1", "call archive/tool/t2", "result archive/tool/t1", "result archive/tool/t2"], ["call archive/tool/t1", "call archive/tool/t2", "result archive/tool/t2", "result archive/tool/t1"],]);
+}
+
+#[test]
+fn missing_damaged_and_skipped_parents_keep_prior_messages() {
+    let mut counts = Vec::new();
+    for middle in ["", "{", r#"{"type":"user","uuid":"c","parentUuid":"b","isSidechain":true,"message":{"content":"skip"}}"#, r#"{"type":"user","uuid":"c","parentUuid":"b","teamName":"x","message":{"content":"skip"}}"#] {
+        let mut parser = claude_parser();
+        parser.line(br#"{"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":"second"}}"#).unwrap();
+        parser.line(middle.as_bytes()).unwrap();
+        parser.line(br#"{"type":"user","uuid":"d","parentUuid":"c","message":{"content":"later"}}"#).unwrap();
+        let data = parser.import().unwrap();
+        counts.push((data.records.len(), data.warnings > 0));
+    }
+    assert_eq!(counts, [(3, true); 4]);
+}
+
+#[test]
+fn compaction_follows_logical_parent_and_keeps_real_title() {
+    let mut parser = claude_parser();
+    for line in [
+        r#"{"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":"reply"}}"#,
+        r#"{"type":"user","uuid":"gone","parentUuid":"b","message":{"content":"abandoned"}}"#,
+        r#"{"type":"system","subtype":"compact_boundary","uuid":"c","parentUuid":null,"logicalParentUuid":"b"}"#,
+        r#"{"type":"user","uuid":"d","parentUuid":"c","isCompactSummary":true,"message":{"content":"summary"}}"#,
+        r#"{"type":"user","uuid":"e","parentUuid":"d","message":{"content":"later"}}"#,
+    ] {
+        parser.line(line.as_bytes()).unwrap();
+    }
+    let archive = parser.import().unwrap();
+    assert_eq!(archive.preview.title, "first");
+    assert_eq!(archive.preview.count, Some(4));
+    assert_eq!(archive.warnings, 0);
+    assert!(!archive.records.iter().any(|(_, r)| matches!(r, Record::User {text,..} if text.as_ref() == "abandoned")));
+}
+
+#[test]
+fn progress_does_not_consume_message_budget() {
+    let mut parser = claude_parser();
+    for i in 0..33000 {
+        let line = format!(r#"{{"type":"progress","uuid":"p{i}"}}"#);
+        parser.line(line.as_bytes()).unwrap();
+    }
+    parser.line(br#"{"type":"assistant","uuid":"end","parentUuid":"p32999","message":{"content":"last"}}"#).unwrap();
+    assert_eq!(parser.import().unwrap().preview.count, Some(2));
+}
+
+const BASE_MASKS: &[(&str, &str)] = &[
+    ("-token mysql -psample", "sample"),
+    ("-password Authorization: Basic sample", "sample"),
+    ("Password={abc}}def}; TAIL", "def"),
+    ("password={abc}def TAIL", "def"),
+    ("password=[abc]def TAIL", "def"),
+    ("password={\n // don't share\n value: 'sample'\n} TAIL", "sample"),
+    ("password=[abc\nsample", "sample"),
+    ("password=\"abc\nsample", "sample"),
+    ("password='abc\nsample", "sample"),
+    ("password=\x60abc\nsample", "sample"),
+    ("sk-tiny", "sk-tiny"),
+    ("sk-container-id-1", "sk-container-id-1"),
+    ("sk-learn-extra", "sk-learn-extra"),
+    ("password=sample", "sample"),
+    ("Authorization: Bearer sample", "sample"),
+    ("cookie: sample", "sample"),
+    ("https://user:sample@example.test/", "sample"),
+    ("mysql -psample", "sample"),
+    ("<token>sample</token>", "sample"),
+    ("clientSecret: |\n  sample\nTAIL", "sample"),
+];
+
+fn base_inputs() -> Vec<Value> {
+    use serde_json::json;
+    let mut cases: Vec<_> =
+        ["db.password", "spring.datasource.password", "headers.Authorization", "github.token", "user password", "$password", "next_token", "max_token", "password", "accessToken", "db.password "].into_iter().map(|field| json!({field:"sample"})).collect();
+    cases.push(json!({"lines":[concat!("-----BEGIN ", "PRIVATE KEY-----"),"sample",concat!("-----END ", "PRIVATE KEY-----"),"TAIL"]}));
+    cases.extend([
+        json!({"command":"tool --password \\\nsample"}),
+        json!({"command":"tool --password \\\r\n  sample"}),
+        json!({"headers":"Authorization: Basic\n sample"}),
+        json!({"headers":"Authorization: Basic\nsample"}),
+        json!({"headers":"Cookie: a=1;\r\n b=sample"}),
+        json!({"headers":"Cookie: a=1;\nb=sample"}),
+        json!({"<password>":"sample"}),
+    ]);
+    cases
+}
+
+#[test]
+fn text_keeps_f290fe6_secret_coverage() {
+    let exposed: Vec<_> = BASE_MASKS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (text, hidden))| {
+            let mut warnings = 0;
+            let masked = visible(text, &mut warnings);
+            (masked.contains(hidden) || warnings == 0).then_some(i)
+        })
+        .collect();
+    assert!(exposed.is_empty(), "{exposed:?}");
+}
+
+#[test]
+fn ordinary_lines_keep_the_rest_of_the_text() {
+    let lines = ["const cookie = parse(req);", "if cookie == None:", "def f(cookie: str)", r#""Authorization": f"Bearer {t}","#, "-token = x", "-token refresh is broken", "Authorization: Basic", "Cookie: a=1;", "Cookie: value"];
+    let mut lost = Vec::new();
+    for (i, line) in lines.into_iter().enumerate() {
+        let tail = if line == "Authorization: Basic" { "NEXT\nTAIL" } else { "  NEXT\nTAIL" };
+        let text = format!("{line}\n{tail}");
+        let args = redaction::input(serde_json::json!({"command":text}), &mut 0);
+        if !visible(&text, &mut 0).ends_with(tail) || !args.contains(&tail.replace('\n', "\\n")) {
+            lost.push(i);
+        }
+    }
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
+#[test]
+fn continuations_hide_only_the_immediately_following_line() {
+    let mut lost = Vec::new();
+    for (i, line) in ["curl -H \"Authorization: Bearer mock \\", "curl -H 'Authorization: Digest username=\"mock\", \\", "tool --password \\", "tool --password part\\", "Authorization: Basic", "Proxy-Authorization: Bearer", "Cookie:"].into_iter().enumerate() {
+        for newline in ["\n", "\r\n"] {
+            let text = format!("{line}{newline}\tmock-value{newline}  NEXT{newline}TAIL");
+            let masked = visible(&text, &mut 0);
+            let args = redaction::input(serde_json::json!({"command":text}), &mut 0);
+            if masked.contains("mock-value") || !masked.ends_with(&format!("{newline}  NEXT{newline}TAIL")) || args.contains("mock-value") || !args.contains("  NEXT") || !args.contains("TAIL") {
+                lost.push(i);
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
+#[test]
+fn a_command_keeps_the_line_after_a_closed_header() {
+    for line in [
+        r#"curl -H "Authorization: Bearer mock-value" \"#,
+        r#"curl -H "Authorization: Bearer mock-value" -k \"#,
+        r#"curl -H 'Cookie: a=mock-value' \"#,
+        r#"curl -H 'Authorization: Digest username="mock-value"' \"#,
+        r#"tool -password "mock-value" \"#,
+        r#"tool --password "mock-value" \"#,
+    ] {
+        for next in ["  https://example.test/path", "  -d '{\"a\":1}'", "  -X POST https://example.test/path"] {
+            let masked = visible(&format!("{line}\n{next}\nTAIL"), &mut 0);
+            assert!(!masked.contains("mock-value"), "{masked}");
+            assert!(masked.ends_with(&format!("\n{next}\nTAIL")), "{masked}");
+        }
+    }
+}
+
+#[test]
+fn values_on_the_line_below_their_name_stay_hidden() {
+    for name in ["Here is my cookie:", "authorization:", "Proxy-Authorization:", "const cookie =", "let authorization =", "\"cookie\":", "tool --password", "password:"] {
+        for (value, end) in [("mock-value", ""), ("\"mock-value\"", "\""), ("sid=mock-value", "")] {
+            for gap in ["\n", "\r\n", "\n  ", " \n\t"] {
+                let text = format!("{name}{gap}{value}\nNEXT\nTAIL");
+                let masked = visible(&text, &mut 0);
+                let args = redaction::input(serde_json::json!({"command":text}), &mut 0);
+                assert!(!masked.contains("mock-value") && !args.contains("mock-value"), "{text:?}");
+                assert!(masked.ends_with(&format!("{end}\nNEXT\nTAIL")) && args.contains("NEXT\\nTAIL"), "{text:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn split_values_in_headers_keep_the_next_header() {
+    for header in ["Cookie: a=1;\r\n b=sample", "Cookie: a=1;\nb=sample", "Authorization: Basic\nsample"] {
+        for prefix in ["", "From: example\n"] {
+            let value = serde_json::json!({"headers":format!("{prefix}{header}\nAccept: text/plain")});
+            let masked = redaction::input(value, &mut 0);
+            assert!(!masked.contains("sample"));
+            assert!(masked.contains("Accept: text/plain"));
+        }
+    }
+}
+
+#[test]
+fn split_keys_stay_masked_when_the_header_is_itself_a_hidden_field() {
+    use serde_json::json;
+    let begin = concat!("-----BEGIN ", "TEST PRIVATE KEY-----");
+    let end = concat!("-----END ", "TEST PRIVATE KEY-----");
+    for data in [json!({"password":begin,"parts":["mock-sensitive",end,"TAIL"]}), json!(["--password", begin, "mock-sensitive", end, "TAIL"]), json!({"cookies":["mock-sensitive"],"other":"TAIL"})] {
+        let masked = redaction::input(data, &mut 0);
+        assert!(!masked.contains("mock-sensitive"));
+        assert!(masked.contains("TAIL"));
+    }
+}
+
+#[test]
+fn tool_inputs_keep_f290fe6_secret_coverage() {
+    let mut exposed = Vec::new();
+    for (i, case) in base_inputs().into_iter().enumerate() {
+        let mut warnings = 0;
+        let input = redaction::input(case.clone(), &mut warnings);
+        if input.contains("sample") || warnings == 0 || redaction::arguments(&case.to_string(), &mut 0).contains("sample") {
+            exposed.push(i);
+        }
+        if case.get("lines").is_some() {
+            assert!(input.contains("TAIL"));
+        }
+    }
+    assert!(exposed.is_empty(), "{exposed:?}");
+}
+
 fn codex_parser() -> Parser {
     let path = format!("sessions/2026/01/01/rollout-2026-01-01T10-00-00-{ID}.jsonl");
     Format::Codex.preview(TargetPath { target: Target::Local, path: path.into() }, 1, 0)
@@ -68,7 +354,7 @@ fn only_known_service_records_are_told_apart_from_activity() {
 #[test]
 fn codex_import_filters_only_secrets() {
     for prose in ["Change password validation", "<task-list>process</task-list>", "Which strings start with sk-?", "Cookie support", "authorization dialog"] {
-        assert_eq!(visible(prose), prose);
+        assert_eq!(visible(prose, &mut 0), prose);
     }
     for (value, secret) in [
         ("before password=fixture-only after", "fixture-only"),
@@ -81,17 +367,126 @@ fn codex_import_filters_only_secrets() {
         ("before password: |\n  fixture-only\n  second\nafter", "fixture-only"),
         ("before https://user:fixture-only@localhost/x after", "fixture-only"),
         (concat!("before -----BEGIN ", "TEST PRIVATE KEY-----\nfixture-only\n-----END TEST PRIVATE KEY----- after"), "fixture-only"),
+        (concat!("before password=-----BEGIN ", "TEST PRIVATE KEY-----\nfixture-only\n-----END TEST PRIVATE KEY----- after"), "fixture-only"),
+        (concat!("before password=\"-----BEGIN ", "TEST PRIVATE KEY-----\nfixture-only\n-----END TEST PRIVATE KEY-----\"\nafter"), "fixture-only"),
+        ("before password=\"first\nfixture-only\" after", "fixture-only"),
+        ("before token={\"value\":\n\"fixture-only\"} after", "fixture-only"),
         (r#"before {"client_secret":"fixture only"} after"#, "fixture only"),
         (r#"before {"clientSecret":{"value":"fixture only"}} after"#, "fixture only"),
         ("before Authorization: Bearer fixture-only\nafter", "fixture-only"),
         ("before sk-abcdefghijklmnopqrstuvwxyz0123456789 after", "abcdefghijklmnopqrstuvwxyz"),
         ("before Cookie: user=fixture; other=private\nafter", "private"),
     ] {
-        let masked = visible(value);
+        let mut warnings = 0;
+        let masked = visible(value, &mut warnings);
+        assert_eq!(warnings, 1);
         assert!(!masked.contains(secret));
         assert!(masked.contains("before") && masked.contains("after"));
         assert_eq!(syntra_core::phrase::pick(&masked, false).matches("[Sensitive field omitted]").count(), 1);
     }
+}
+
+#[test]
+fn import_masks_individual_values_and_counts_every_warning() {
+    let mut parser = codex_parser();
+    parser.line(serde_json::json!({"type":"session_meta","payload":{"id":ID}}).to_string().as_bytes()).unwrap();
+    let normal = "Rename the task-list widget. Check disk-usage of the build folder. Add a password field. Explain how a cookie banner works.";
+    let mut lines = vec![normal, "token: { type: String, data: '}' } TAIL", "let token = [first, second]; TAIL", "password={value} TAIL", "password=\"synthetic\"\nTAIL", "before sk-synthetic-value TAIL", "password: \"synthetic\" TAIL"];
+    for text in &lines {
+        parser.line(serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":text}}).to_string().as_bytes()).unwrap();
+    }
+    let archive = parser.import().unwrap();
+    assert!(archive.preview.damaged);
+    assert_eq!(archive.warnings as usize, lines.len() - 1);
+    for ((_, record), original) in archive.records.iter().zip(lines.drain(..)) {
+        let Record::User { text, .. } = record else { panic!() };
+        if original == normal {
+            assert_eq!(text.as_ref(), normal);
+        } else {
+            assert!(text.contains("TAIL") && !text.contains("synthetic") && text.contains('\u{1e}'));
+        }
+    }
+}
+
+#[test]
+fn tool_input_is_redacted_before_encoding_and_keeps_paths_and_line_breaks() {
+    use serde_json::json;
+    let input = json!({"content":"const password = \"synthetic\";\n// Authorization: Bearer synthetic\nTAIL","file_path":"src/task-list.rs","fields":[{"client_secret":"synthetic"}],"args":["--password","synthetic","other"]});
+    for format in [Format::Claude, Format::Codex] {
+        let mut parser = if format == Format::Claude {
+            let mut parser = format.preview(TargetPath { target: Target::Local, path: format!("history/{ID}.jsonl").into() }, 1, 0);
+            parser.line(json!({"type":"user","sessionId":ID,"message":{"content":"Write file"}}).to_string().as_bytes()).unwrap();
+            parser
+        } else {
+            let mut parser = codex_parser();
+            parser.line(json!({"type":"session_meta","payload":{"id":ID}}).to_string().as_bytes()).unwrap();
+            parser.line(br#"{"type":"event_msg","payload":{"type":"user_message","message":"Write file"}}"#).unwrap();
+            parser
+        };
+        let row = if format == Format::Claude {
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"write","name":"Write","input":input}]}})
+        } else {
+            json!({"type":"response_item","payload":{"type":"function_call","name":"Write","call_id":"write","arguments":input.to_string()}})
+        };
+        parser.line(row.to_string().as_bytes()).unwrap();
+        let archive = parser.import().unwrap();
+        assert_eq!(archive.warnings, 4);
+        let Record::Tool { operation, .. } = &archive.records[1].1 else { panic!() };
+        let value = syntra_core::phrase::pick(operation.input.as_deref().unwrap(), false);
+        assert!(!value.contains("synthetic"));
+        let parsed: Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(parsed["file_path"], "src/task-list.rs");
+        assert_eq!(parsed["args"][2], "other");
+        assert!(parsed["content"].as_str().unwrap().ends_with("\nTAIL"));
+    }
+}
+
+#[test]
+fn claude_rewind_keeps_only_the_last_main_chain_including_tool_records() {
+    use serde_json::json;
+    let mut parser = Format::Claude.preview(TargetPath { target: Target::Local, path: format!("history/{ID}.jsonl").into() }, 1, 0);
+    for (id, parent, role, content) in [
+        ("a", None, "user", json!("first")),
+        ("b", Some("a"), "assistant", json!("answer")),
+        ("c", Some("b"), "user", json!("ABANDONED")),
+        ("d", Some("c"), "assistant", json!([{"type":"tool_use","id":"gone","name":"Write"}])),
+        ("e", Some("b"), "user", json!("kept prompt")),
+        ("f", Some("e"), "assistant", json!([{"type":"tool_use","id":"kept","name":"Read"},{"type":"text","text":"kept answer"}])),
+        ("g", Some("b"), "user", json!("SUBAGENT PROMPT")),
+        ("h", Some("b"), "user", json!("TEAM MESSAGE")),
+    ] {
+        let row = json!({"type":role,"sessionId":ID,"uuid":id,"parentUuid":parent,"message":{"role":role,"content":content},"isSidechain":id=="g","teamName":(id=="h").then_some("group")});
+        parser.line(row.to_string().as_bytes()).unwrap();
+    }
+    let archive = parser.import().unwrap();
+    assert_eq!(archive.preview.count, Some(4));
+    assert_eq!(archive.records.len(), 5);
+    assert!(matches!(&archive.records[3].1, Record::Tool { operation, .. } if operation.title == "Read"));
+    let messages: Vec<_> = archive
+        .records
+        .iter()
+        .filter_map(|(_, r)| match r {
+            Record::User { text, .. } => Some(text.as_ref()),
+            Record::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages, ["first", "answer", "kept prompt", "kept answer"]);
+}
+
+#[test]
+fn codex_combined_context_is_not_a_prompt_but_similar_user_text_survives() {
+    let mut parser = codex_parser();
+    let instructions = "# AGENTS.md instructions for /work\n<INSTRUCTIONS>Test</INSTRUCTIONS>";
+    let env = "<environment_context>mock</environment_context>";
+    let context = serde_json::json!({"type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":instructions},{"type":"input_text","text":env}]}});
+    parser.line(context.to_string().as_bytes()).unwrap();
+    parser.line(br#"{"type":"event_msg","payload":{"type":"user_message","message":"Fix the parser"}}"#).unwrap();
+    let archive = parser.import().unwrap();
+    assert_eq!(archive.preview.title, "Fix the parser");
+    assert_eq!(archive.preview.count, Some(1));
+    assert!(!injected_context(&format!("{instructions} Please explain {env}")));
+    assert!(!injected_context(&format!("{env} explain")));
 }
 
 #[test]

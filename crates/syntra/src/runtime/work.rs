@@ -40,6 +40,7 @@ enum Key {
     Copy,
     History,
     Import(u64, ProviderKind),
+    Discover(u64),
     Compare(u64),
     Session(SessionId),
     Export(u64),
@@ -77,6 +78,7 @@ impl Key {
             Effect::Statistics { request, .. } => Key::Statistics(*request),
             Effect::SearchHistory { .. } => Key::History,
             Effect::BrowseImport { request, provider, .. } => Key::Import(*request, *provider),
+            Effect::DiscoverHistory { request, .. } => Key::Discover(*request),
             Effect::CompareHistory { request, .. } => Key::Compare(*request),
             Effect::ExportChat { request, .. } => Key::Export(*request),
             Effect::InspectTurn { request, .. } => Key::InspectTurn(*request),
@@ -119,6 +121,14 @@ enum Check {
     Edit(Box<AgentEdit>),
 }
 
+struct DiscoveryJob {
+    id: u64,
+    request: u64,
+    workspaces: Vec<syntra_core::records::Workspace>,
+    check: Box<import::Discovery>,
+    cancel: Cancellation,
+}
+
 struct Job {
     id: u64,
     revisions: Vec<Option<u64>>,
@@ -153,6 +163,7 @@ impl From<Update> for Output {
 
 pub(super) struct Pool {
     git: git::Monitor,
+    discovery: Option<Sender<DiscoveryJob>>,
     jobs: Sender<Job>,
     captures: Sender<capture::Capture>,
     capture_keys: HashMap<u64, (SessionId, NativeId)>,
@@ -202,7 +213,21 @@ impl Pool {
                 }
             })?;
         }
-        Ok(Self { sender: tx, maintenance: HashMap::new(), utilities: HashMap::new(), git: git::Monitor::default(), jobs, captures, capture_keys: HashMap::new(), image_requests: VecDeque::new(), results, deferred: VecDeque::new(), pending: HashMap::new(), next: 0 })
+        Ok(Self {
+            sender: tx,
+            discovery: None,
+            maintenance: HashMap::new(),
+            utilities: HashMap::new(),
+            git: git::Monitor::default(),
+            jobs,
+            captures,
+            capture_keys: HashMap::new(),
+            image_requests: VecDeque::new(),
+            results,
+            deferred: VecDeque::new(),
+            pending: HashMap::new(),
+            next: 0,
+        })
     }
 
     fn cancel(&self, key: Key) {
@@ -245,6 +270,51 @@ impl Pool {
                 c.cancel();
             }
         }
+    }
+
+    pub(super) fn cancel_discovery(&mut self) {
+        self.deferred.retain(|(_, e, _)| !matches!(e, Effect::DiscoverHistory { .. }));
+        for (key, cancel, _) in self.pending.values() {
+            if matches!(key, Key::Discover(_)) {
+                cancel.cancel();
+            }
+        }
+    }
+
+    pub(super) fn forget_discovery(&mut self) {
+        self.cancel_discovery();
+        self.discovery = None;
+    }
+
+    fn discover(&mut self, port: Arc<dyn WorkPort>, request: u64, workspaces: Vec<syntra_core::records::Workspace>, check: Box<import::Discovery>) -> Result<()> {
+        if self.discovery.is_none() {
+            let (tx, rx) = bounded::<DiscoveryJob>(1);
+            let results = self.sender.clone();
+            thread::Builder::new().name("cli-history".into()).spawn(move || {
+                let mut cache = import::PreviewCache::default();
+                let mut next = Instant::now();
+                while let Ok(job) = rx.recv() {
+                    if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                        thread::sleep(wait);
+                    }
+                    let result = job.cancel.check().and_then(|_| {
+                        next = Instant::now() + Duration::from_secs(1);
+                        let groups = job.check.scan(port.as_ref(), &job.cancel, &job.workspaces, &mut cache)?;
+                        Ok(Update::DiscoveredHistory { request: job.request, groups }.into())
+                    });
+                    if results.send(Completed { id: job.id, result }).is_err() {
+                        break;
+                    }
+                }
+            })?;
+            self.discovery = Some(tx);
+        }
+        let cancel = Cancellation::default();
+        self.next += 1;
+        let job = DiscoveryJob { id: self.next, request, workspaces, check, cancel: cancel.clone() };
+        self.discovery.as_ref().ok_or(Error::Closed)?.try_send(job).map_err(|_| Error::Busy)?;
+        self.pending.insert(self.next, (Key::Discover(request), cancel, 0));
+        Ok(())
     }
 
     pub fn cancel_all(&self) {
@@ -421,6 +491,7 @@ impl Engine {
             Key::Image(_) => phrase!("Could not load the image.", "Не удалось загрузить изображение."),
             Key::GalleryIndex(_) | Key::GalleryPage(_) => phrase!("Could not load images from this chat.", "Не удалось загрузить изображения чата."),
             Key::History => phrase!("Could not search chat history.", "Не удалось выполнить поиск по истории чатов."),
+            Key::Discover(_) => phrase!("Could not check for new CLI chats.", "Не удалось проверить новые чаты CLI."),
             Key::Find(_) => phrase!("Could not search this chat.", "Не удалось выполнить поиск в чате."),
             Key::InspectTurn(_) => phrase!("Could not load turn details.", "Не удалось загрузить подробности хода."),
             Key::Statistics(_) => phrase!("Cannot load statistics.", "Не удалось загрузить статистику."),
@@ -443,6 +514,26 @@ impl Engine {
     }
     pub(super) fn job(&mut self, effect: Effect) {
         let key = Key::of(&effect);
+        if let Effect::DiscoverHistory { request, workspaces } = effect {
+            if self.settings.discover_cli_history && self.closing.is_none() && !workspaces.is_empty() {
+                if self.pool.pending.values().any(|(pending, cancel, _)| *pending == key && cancel.check().is_ok()) {
+                    return;
+                }
+                self.pool.cancel_discovery();
+                if workspaces.iter().any(|w| w.root.target.is_local()) && !self.hosts.get(&Target::Local).is_some_and(|host| host.ready) {
+                    if self.pool.deferred.len() < 64 {
+                        self.pool.deferred.push_back((Target::Local, Effect::DiscoverHistory { request, workspaces }, 0));
+                        self.connect(Target::Local);
+                    }
+                    return;
+                }
+                let check = self.discovery(&workspaces);
+                if let Err(error) = self.pool.discover(self.ports.work.clone(), request, workspaces, check) {
+                    self.work_failed(key, error);
+                }
+            }
+            return;
+        }
         if let Effect::CheckImage { key, file } = &effect {
             if self.closing.is_none()
                 && self.window
@@ -586,6 +677,7 @@ impl Engine {
             return;
         }
         if let Key::Import(_, provider) = key {
+            self.pool.cancel_discovery();
             if !self.settings.enabled(provider) {
                 self.work_failed(key, Error::Unsupported);
                 return;
@@ -1099,11 +1191,11 @@ impl Job {
                 return Ok(Output { comparison: Some((check, result)), ..Output::default() });
             }
             Effect::BrowseImport { request, provider, .. } => {
-                let listing = import::Roots::new(self.root.ok_or(Error::InvalidData)?, provider)?.scan(port, c).map_err(import_error)?;
+                let listing = import::Roots::browse(self.root.ok_or(Error::InvalidData)?, provider, port, c).map_err(import_error)?;
                 Update::ImportListing { request, listing }
             }
             Effect::ImportOne { request, entry, project, workspace } => {
-                let (archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider)?.for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
+                let (archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider, port, c)?.for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
                 return Ok(Output { archive: Some(Box::new(import::Imported { request, project, workspace, archive, stamp })), ..Output::default() });
             }
             Effect::WatchGit { roots, include_untracked } => {

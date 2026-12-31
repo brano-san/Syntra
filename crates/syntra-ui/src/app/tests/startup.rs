@@ -264,6 +264,20 @@ fn provider_and_host_details_follow_the_ui_language_in_setup_and_settings() {
 }
 
 #[test]
+fn local_titles_keep_ordinary_words_and_omit_private_locations() {
+    for prompt in ["Rename the task-list widget", "Check disk-usage of the build folder", "Add a password field", "Explain how a cookie banner works"] {
+        assert_eq!(titles::local(prompt).as_deref(), Some(prompt));
+    }
+    for path in ["/home/mock/file", "/Users/mock/file", "/mnt/file", r"C:\Mock\file", "http://example.test/"] {
+        assert_eq!(titles::local(&format!("Check the file {path}")).as_deref(), Some("Check the file"));
+        assert!(titles::claude_excerpt(&format!("Check the file {path}")).is_none());
+    }
+    for value in ["password=synthetic", "Cookie: synthetic", "sk-synthetic", "Authorization: Bearer synthetic", "password = 'synthetic'", "tool -password synthetic", r#"{"name":"password","value":"synthetic"}"#, "cookies: synthetic"] {
+        assert!(titles::local(value).is_none());
+    }
+}
+
+#[test]
 fn feedback_06_09_18_32_title_races_delete_target_and_installation_checks() {
     let mut a = scene(1);
     let id = a.chats.keys().copied().find(|s| Some(*s) != a.current()).unwrap();

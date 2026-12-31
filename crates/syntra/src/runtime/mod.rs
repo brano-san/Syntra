@@ -588,7 +588,7 @@ impl Engine {
             }
             Effect::Update(_) => self.failure(None, syntra_core::phrase!("The update service is unavailable. Restart Syntra to check for updates.", "Служба обновлений недоступна. Перезапустите Syntra для проверки обновлений.")),
             Effect::Shutdown => self.shutdown(),
-            Effect::BrowseImport { .. } | Effect::ImportOne { .. } | Effect::CompareHistory { .. } => self.job(effect),
+            Effect::BrowseImport { .. } | Effect::ImportOne { .. } | Effect::CompareHistory { .. } | Effect::DiscoverHistory { .. } => self.job(effect),
             Effect::CancelImport { request } => self.pool.cancel_import(Some(request)),
             Effect::WatchGit { roots, include_untracked } => self.watch_git(roots, include_untracked),
             Effect::ReadGit { .. } | Effect::ReviewEdit { .. } => self.job(effect),
@@ -663,6 +663,9 @@ impl Engine {
             Effect::SaveSettings(ref settings) => {
                 let disabled = self.settings.enabled_providers().any(|p| !settings.enabled(p));
                 self.settings = settings.as_ref().clone();
+                if disabled || !settings.discover_cli_history {
+                    self.pool.forget_discovery();
+                }
                 self.reconcile_limits();
                 if disabled {
                     self.disable_usage();

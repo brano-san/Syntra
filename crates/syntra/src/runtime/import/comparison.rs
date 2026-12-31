@@ -86,7 +86,7 @@ impl Engine {
 
 impl Check {
     pub(crate) fn compare(&self, port: &dyn WorkPort, cancel: &Cancellation) -> ComparisonResult {
-        let roots = Roots::new(self.home.clone(), self.provider).map_err(read_problem)?.for_project(self.project.as_ref());
+        let roots = Roots::new(self.home.clone(), self.provider, port, cancel).map_err(read_problem)?.for_project(self.project.as_ref());
         let source = self.history.source.as_ref().ok_or(Problem::IdentityChanged)?;
         roots.compare(port, cancel, self.session, source, self.history.import_stamp.as_ref())
     }
@@ -119,7 +119,8 @@ fn legacy_messages(port: &dyn WorkPort, cancel: &Cancellation, session: SessionI
                 Body::Notice { .. } if matched => return (Difference::MessagesOnly, messages.next().map_or(archive.records.len(), |m| m.0)),
                 _ => return unknown,
             };
-            if messages.next().map(|(_, user, key, text)| (user, key, text)) != Some(local) {
+            let Some((_, user, key, text)) = messages.next() else { return (Difference::Diverged, 0) };
+            if user != local.0 || key != local.1 || text != local.2 && ![false, true].iter().any(|&ru| syntra_core::phrase::pick(text, ru) == local.2) {
                 return (Difference::Diverged, 0);
             }
             matched = true;
@@ -131,7 +132,7 @@ fn legacy_messages(port: &dyn WorkPort, cancel: &Cancellation, session: SessionI
 impl Roots {
     fn locate(&self, port: &dyn WorkPort, cancel: &Cancellation, source: &HistorySource) -> std::result::Result<String, Problem> {
         let suffix = self.format.suffix(source.session.as_str());
-        let listing = self.scan_matching(port, cancel, Some(&suffix)).map_err(read_problem)?;
+        let listing = self.scan_matching(port, cancel, Some(&suffix), &mut ScanBudget::default()).map_err(read_problem)?;
         let mut matches = listing.rows.iter().filter(|row| row.source.session == source.session);
         let Some(row) = matches.next() else {
             return Err(if listing.truncated || listing.unreadable > 0 { Problem::Incomplete } else { Problem::Missing });
@@ -143,7 +144,7 @@ impl Roots {
     }
 
     pub(crate) fn compare(&self, port: &dyn WorkPort, cancel: &Cancellation, session: SessionId, source: &HistorySource, stamp: Option<&ImportStamp>) -> ComparisonResult {
-        if self.profile != source.profile {
+        if self.profile != source.profile && !self.legacy.contains(&source.profile) {
             return Err(Problem::ProfileChanged);
         }
         let relative = match stamp {
@@ -167,8 +168,8 @@ impl Roots {
             }
             (archive, current.size, current.modified_ms, current.digest)
         } else {
-            let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, &relative, false, stamp.map(|s| s.size)).map_err(read_problem)?;
-            if !parser.matches_source(source) {
+            let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, &relative, stamp.map(|s| s.size)).map_err(read_problem)?;
+            if !parser.matches_source(&HistorySource { profile: self.profile, ..source.clone() }) {
                 return Err(Problem::IdentityChanged);
             }
             let mut archive = parser.import().map_err(|e| read_problem(parse_error(e)))?;
@@ -177,8 +178,10 @@ impl Roots {
         };
         let (difference, first) = match stamp {
             None => legacy_messages(port, cancel, session, &archive),
-            Some(s) if s.size > size || s.digest != digest || s.records > archive.records.len() => (Difference::Diverged, 0),
+            Some(s) if s.size > size || s.digest != digest => (Difference::Diverged, 0),
             Some(s) if s.size == size => (Difference::Identical, archive.records.len()),
+            Some(s) if s.record_digest.is_none() && matches!(self.format, Format::Claude | Format::Codex) => legacy_messages(port, cancel, session, &archive),
+            Some(s) if s.records > archive.records.len() || s.record_digest.is_some_and(|expected| lineage::record_digest(&archive.records[..s.records]) != expected) => (Difference::Diverged, 0),
             Some(s) => (Difference::Appended, s.records),
         };
         let mut messages = Vec::new();

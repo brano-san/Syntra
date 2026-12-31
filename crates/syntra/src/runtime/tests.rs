@@ -41,6 +41,10 @@ struct Log {
     reads: AtomicUsize,
     git: AtomicUsize,
     history_file: Mutex<Option<Result<Vec<u8>>>>,
+    history_reads: AtomicUsize,
+    history_bytes: AtomicUsize,
+    history_modified: AtomicUsize,
+    history_worker: AtomicBool,
     history_blocks: Mutex<Vec<Arc<Block>>>,
     history_growing: AtomicBool,
     session_file: Mutex<Option<String>>,
@@ -73,7 +77,18 @@ impl UiSink for Arc<Log> {
 impl WorkPort for Log {
     fn request(&self, target: &Target, request: Request, _: &Cancellation) -> Result<Reply> {
         if matches!(target, Target::Wsl(wsl) if wsl.registration.as_ref() == "fixture-history") {
-            return history::reply(request, self.history_file.lock().unwrap().as_ref(), self.history_growing.load(Ordering::Relaxed));
+            if matches!(request, Request::Read { .. }) {
+                self.history_worker.store(thread::current().name() == Some("cli-history"), Ordering::Relaxed);
+                self.history_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut reply = history::reply(request, self.history_file.lock().unwrap().as_ref(), self.history_growing.load(Ordering::Relaxed))?;
+            if let Reply::Bytes { bytes, .. } = &reply {
+                self.history_bytes.fetch_add(bytes.0.len(), Ordering::Relaxed);
+            }
+            if let Reply::Stat(stat) = &mut reply {
+                stat.modified_ms = self.history_modified.load(Ordering::Relaxed) as i64;
+            }
+            return Ok(reply);
         }
         if let Some(text) = self.session_file.lock().unwrap().as_ref().filter(|_| matches!(&request, Request::List { .. }) || matches!(&request, Request::Stat { path, .. } | Request::Read { path, .. } if path.contains("/projects"))) {
             return Ok(limits::session_file(request, text.as_bytes(), self.session_copies.load(Ordering::Acquire)));

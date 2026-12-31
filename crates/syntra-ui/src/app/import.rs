@@ -1,8 +1,28 @@
 use super::*;
 use syntra_core::history::{Listing, PAGE};
+use crate::effect::CliHistory;
+
+#[derive(Default)]
+pub(super) struct Discovered {
+    request: Option<u64>,
+    groups: Vec<CliHistory>,
+}
+
+impl Discovered {
+    pub(super) fn remove(&mut self, meta: &SessionMeta) {
+        let Some(source) = &meta.history.source else { return };
+        for group in &mut self.groups {
+            if group.provider == meta.provider && group.workspace.root.target == meta.root.target {
+                group.listing.rows.retain(|row| row.source.session != source.session || !row.profiles().any(|id| id == source.profile));
+            }
+        }
+        self.groups.retain(|group| !group.listing.rows.is_empty());
+    }
+}
 
 #[derive(Default)]
 pub(super) struct State {
+    discovered: bool,
     source: Option<Target>,
     destinations: bool,
     projectless: bool,
@@ -29,6 +49,7 @@ pub(super) struct State {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Choice {
+    Discovered(usize),
     Source(Target),
     Destinations,
     Projectless,
@@ -82,6 +103,68 @@ impl State {
 }
 
 impl App {
+    pub(super) fn discover_history(&mut self) {
+        if self.closing || !self.settings.discover_cli_history || self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) || self.importing.blocks_restart() {
+            return;
+        }
+        let workspaces: Vec<_> = self.projects.iter().filter(|p| !p.archived).flat_map(|p| &p.workspaces).filter(|w| w.root.target.is_local() || matches!(self.hosts.get(&w.root.target), Some(HostStatus::Ready(_)))).cloned().collect();
+        if workspaces.is_empty() {
+            self.discovered = Default::default();
+            return;
+        }
+        let request = self.discovered.request.unwrap_or_else(token);
+        self.discovered.request = Some(request);
+        self.effects.retain(|e| !matches!(e, Effect::DiscoverHistory { .. }));
+        self.effects.push(Effect::DiscoverHistory { request, workspaces });
+    }
+
+    fn discovery_project(&self, group: &CliHistory) -> Option<ProjectId> {
+        let target = &group.workspace.root.target;
+        if !self.settings.discover_cli_history || !self.settings.enabled(group.provider) || !self.targets.contains(target) || !target.is_local() && !matches!(self.hosts.get(target), Some(HostStatus::Ready(_))) {
+            return None;
+        }
+        self.projects.iter().find(|p| !p.archived && p.workspaces.contains(&group.workspace)).map(|p| p.id)
+    }
+
+    pub(super) fn discovered_history(&mut self, request: u64, mut groups: Vec<CliHistory>) {
+        if self.discovered.request != Some(request) {
+            return;
+        }
+        groups.retain(|g| !g.listing.rows.is_empty() && self.discovery_project(g).is_some());
+        self.discovered = Discovered { request: None, groups };
+    }
+
+    pub(super) fn prune_discovered(&mut self) {
+        let mut groups = std::mem::take(&mut self.discovered.groups);
+        groups.retain(|group| self.discovery_project(group).is_some());
+        self.discovered.groups = groups;
+    }
+
+    pub(super) fn discovery_label(&self) -> Option<String> {
+        let n: usize = self.discovered.groups.iter().map(|g| g.listing.rows.len()).sum();
+        if n == 0 || !self.settings.discover_cli_history {
+            return None;
+        }
+        let l = self.lang();
+        let forms: &[&str] = if l.0 { &["новый чат в CLI", "новых чата в CLI", "новых чатов в CLI"] } else { &["new CLI chat", "new CLI chats"] };
+        Some(format!("{n} {}", forms[l.plural(n)]))
+    }
+
+    pub(super) fn open_discovered(&mut self, index: usize) {
+        if self.importing.blocks_restart() {
+            return;
+        }
+        let Some(group) = self.discovered.groups.get(index) else { return };
+        let Some(project) = self.discovery_project(group) else { return };
+        self.discovered.request = None;
+        let request = token();
+        self.importing = State { source: Some(group.workspace.root.target.clone()), destination: Some((project, group.workspace.id)), provider: Some(group.provider), request: Some(request), discovered: true, ..Default::default() };
+        let listing = group.listing.clone();
+        self.show(Panel::Import, Rect::default());
+        self.import_listing(request, listing);
+        self.refresh_choices();
+    }
+
     pub(super) fn open_import(&mut self, project: Option<ProjectId>) {
         self.close_import();
         let wanted = project.or_else(|| self.current().and_then(|id| self.chats.get(&id).map(|c| c.meta.project)));
@@ -125,6 +208,7 @@ impl App {
             return;
         }
         match choice {
+            Choice::Discovered(i) => return self.open_discovered(i),
             Choice::Source(target) => {
                 if self.targets.contains(&target) && self.importing.target() != &target {
                     self.importing = State { projectless: target.is_local(), source: Some(target), ..Default::default() };
@@ -242,7 +326,7 @@ impl App {
                 }
             }
             for (index, row) in listing.rows.iter_mut().enumerate() {
-                if let Some(&recovered) = known.get(&(row.source.profile, &row.source.session)) {
+                if let Some(recovered) = row.profiles().filter_map(|id| known.get(&(id, &row.source.session))).copied().max() {
                     s.existing.insert(index, recovered);
                 }
                 if row.at_ms != 0 {
@@ -323,6 +407,17 @@ impl App {
             rows.push(Item::new(label, Action::Disabled));
             rows.push(row(l.t(L::Cancel), Choice::Cancel));
             return rows;
+        }
+        if s.discovered && self.discovered.groups.len() > 1 {
+            if let Some(label) = self.discovery_label() {
+                rows.push(Item::new(label, Action::Disabled).decor(Decor::Heading));
+            }
+            for (index, group) in self.discovered.groups.iter().enumerate() {
+                let Some(project) = self.discovery_project(group) else { continue };
+                let mut item = Item::new(group.workspace.root.path.as_ref(), Action::Import(Choice::Discovered(index))).value(&format!("{} · {}", group.provider.label(), group.listing.rows.len())).tip(group.workspace.root.path.as_ref());
+                item.checked = Some(s.destination == Some((project, group.workspace.id)) && s.provider == Some(group.provider));
+                rows.push(item);
+            }
         }
         for t in self.targets.iter().chain(std::iter::once(target).filter(|t| !self.targets.contains(t))) {
             let mut item = Item::new(l.target(t), Action::Import(Choice::Source(t.clone())));

@@ -116,7 +116,7 @@ impl AcpAdapter {
         if parent_update(v) {
             match kind {
                 "session_info_update" => {
-                    if let Some(name) = v["title"].as_str().filter(|s| s.len() <= 1024 && !crate::credential(s)) {
+                    if let Some(name) = v["title"].as_str().filter(|s| s.len() <= 1024 && !s.contains(char::is_control) && !tools::credentials(s)) {
                         out.title = Some((self.session, name.to_owned()));
                     }
                     if self.agent != AcpAgent::OpenCode || !(meta["opencode/retry"].is_object() || meta["opencode/compaction"].is_object()) {
