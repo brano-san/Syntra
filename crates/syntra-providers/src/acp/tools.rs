@@ -34,7 +34,8 @@ pub(super) fn credentials(text: &str) -> bool {
                     }
                     let argument = rest.strip_prefix("\",\"").filter(|_| prefix.ends_with("[\"") || prefix.ends_with(",\""));
                     let value = rest.strip_prefix('=').or_else(|| rest.strip_prefix(char::is_whitespace)).or_else(|| rest.strip_prefix("\\t")).or(argument);
-                    return value.is_some_and(|v| !v.trim_matches([' ', '\t', '"', '\'', '}', ']', ',']).is_empty());
+                    let value = value.map(|v| v.trim_matches([' ', '\t', '\\', '"', '\'', '}', ']', ','])).unwrap_or_default();
+                    return !value.is_empty() && !value.starts_with(['$', '<', '-']);
                 }
                 if before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-')) && !before.ends_with("\\n") && !before.ends_with("\\t") {
                     return false;

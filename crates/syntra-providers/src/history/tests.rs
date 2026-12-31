@@ -188,10 +188,10 @@ fn text_keeps_f290fe6_secret_coverage() {
 
 #[test]
 fn ordinary_lines_keep_the_rest_of_the_text() {
-    let lines = ["const cookie = parse(req);", "if cookie == None:", "def f(cookie: str)", r#""Authorization": f"Bearer {t}","#, "-token = x", "-token refresh is broken", "Authorization: Basic", "Cookie: a=1;", "Authorization:", "Cookie: value"];
+    let lines = ["const cookie = parse(req);", "if cookie == None:", "def f(cookie: str)", r#""Authorization": f"Bearer {t}","#, "-token = x", "-token refresh is broken", "Authorization: Basic", "Cookie: a=1;", "Cookie: value"];
     let mut lost = Vec::new();
     for (i, line) in lines.into_iter().enumerate() {
-        let tail = if matches!(line, "Authorization: Basic" | "Authorization:") { "NEXT\nTAIL" } else { "  NEXT\nTAIL" };
+        let tail = if line == "Authorization: Basic" { "NEXT\nTAIL" } else { "  NEXT\nTAIL" };
         let text = format!("{line}\n{tail}");
         let args = redaction::input(serde_json::json!({"command":text}), &mut 0);
         if !visible(&text, &mut 0).ends_with(tail) || !args.contains(&tail.replace('\n', "\\n")) {
@@ -204,7 +204,7 @@ fn ordinary_lines_keep_the_rest_of_the_text() {
 #[test]
 fn continuations_hide_only_the_immediately_following_line() {
     let mut lost = Vec::new();
-    for (i, line) in ["curl -H \"Authorization: Bearer mock\" \\", "tool --password \\", "tool --password part\\", "Authorization: Basic", "Proxy-Authorization: Bearer", "Cookie:"].into_iter().enumerate() {
+    for (i, line) in ["curl -H \"Authorization: Bearer mock \\", "curl -H 'Authorization: Digest username=\"mock\", \\", "tool --password \\", "tool --password part\\", "Authorization: Basic", "Proxy-Authorization: Bearer", "Cookie:"].into_iter().enumerate() {
         for newline in ["\n", "\r\n"] {
             let text = format!("{line}{newline}\tmock-value{newline}  NEXT{newline}TAIL");
             let masked = visible(&text, &mut 0);
@@ -215,6 +215,39 @@ fn continuations_hide_only_the_immediately_following_line() {
         }
     }
     assert!(lost.is_empty(), "{lost:?}");
+}
+
+#[test]
+fn a_command_keeps_the_line_after_a_closed_header() {
+    for line in [
+        r#"curl -H "Authorization: Bearer mock-value" \"#,
+        r#"curl -H "Authorization: Bearer mock-value" -k \"#,
+        r#"curl -H 'Cookie: a=mock-value' \"#,
+        r#"curl -H 'Authorization: Digest username="mock-value"' \"#,
+        r#"tool -password "mock-value" \"#,
+        r#"tool --password "mock-value" \"#,
+    ] {
+        for next in ["  https://example.test/path", "  -d '{\"a\":1}'", "  -X POST https://example.test/path"] {
+            let masked = visible(&format!("{line}\n{next}\nTAIL"), &mut 0);
+            assert!(!masked.contains("mock-value"), "{masked}");
+            assert!(masked.ends_with(&format!("\n{next}\nTAIL")), "{masked}");
+        }
+    }
+}
+
+#[test]
+fn values_on_the_line_below_their_name_stay_hidden() {
+    for name in ["Here is my cookie:", "authorization:", "Proxy-Authorization:", "const cookie =", "let authorization =", "\"cookie\":", "tool --password", "password:"] {
+        for (value, end) in [("mock-value", ""), ("\"mock-value\"", "\""), ("sid=mock-value", "")] {
+            for gap in ["\n", "\r\n", "\n  ", " \n\t"] {
+                let text = format!("{name}{gap}{value}\nNEXT\nTAIL");
+                let masked = visible(&text, &mut 0);
+                let args = redaction::input(serde_json::json!({"command":text}), &mut 0);
+                assert!(!masked.contains("mock-value") && !args.contains("mock-value"), "{text:?}");
+                assert!(masked.ends_with(&format!("{end}\nNEXT\nTAIL")) && args.contains("NEXT\\nTAIL"), "{text:?}");
+            }
+        }
+    }
 }
 
 #[test]

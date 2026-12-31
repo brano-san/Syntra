@@ -22,8 +22,10 @@ fn continued_line_end(value: &str, header: bool) -> usize {
     let first = &value[..end];
     let rest = &value[end..];
     let next = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix(['\r', '\n'])).unwrap_or_default();
-    let folded = header && matches!(first.trim_end(), "" | "basic" | "bearer" | "digest" | "negotiate") && next.starts_with([' ', '\t']);
-    if first.ends_with('\\') || folded {
+    let folded = header && matches!(first.trim_end(), "basic" | "bearer" | "digest" | "negotiate") && next.starts_with([' ', '\t']);
+    let quote = |c: char| matches!(c, '\'' | '"' | '\x60');
+    let closed = (first.matches(quote).count() % 2 == 1) != first.starts_with(quote);
+    if first.ends_with('\\') && !closed || folded {
         value.len() - next.len() + line_end(next)
     } else {
         end
@@ -137,10 +139,11 @@ fn secret(s: &str, original: &str, xml: bool) -> Option<(usize, usize)> {
     } else {
         return None;
     };
-    let value = if header || field.starts_with('-') { value.trim_start_matches([' ', '\t']) } else { value.trim_start() };
+    let short_flag = field.starts_with('-') && !field.starts_with("--") && assignment.is_none();
+    let value = if short_flag { value.trim_start_matches([' ', '\t']) } else { value.trim_start() };
     let start = s.len() - value.len();
     let first = *value.as_bytes().first()?;
-    let (a, b) = if field.starts_with('-') && !field.starts_with("--") && assignment.is_none() {
+    let (a, b) = if short_flag {
         (start, start + continued_line_end(value, false))
     } else if let Some(end) = private_key_end(value) {
         (start, start + end)
