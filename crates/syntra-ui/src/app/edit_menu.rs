@@ -36,6 +36,11 @@ impl App {
         self.edit_menu.as_ref().is_some_and(|menu| self.popup.as_ref().is_some_and(|p| Field::Dialog(p.field) == menu.field))
     }
 
+    pub(super) fn edit_menu_choice(&self) -> Option<Action> {
+        let menu = self.edit_menu.as_ref().filter(|_| self.edit_menu_open())?;
+        self.edit_items(menu.field).get(menu.selected).map(|item| item.action.clone())
+    }
+
     pub(super) fn edit_menu_event(&mut self, event: &Event, cx: &mut dyn WindowCx) -> bool {
         if !self.edit_menu_open() {
             self.edit_menu = None;
@@ -80,8 +85,7 @@ impl App {
                 self.edit_menu = Some(menu);
                 return true;
             }
-            Event::Key { key: key @ (Key::Enter | Key::Space), pressed: true, repeat, .. } => {
-                self.menu_space |= key == Key::Space;
+            Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat, .. } => {
                 if repeat {
                     self.edit_menu = Some(menu);
                     return true;

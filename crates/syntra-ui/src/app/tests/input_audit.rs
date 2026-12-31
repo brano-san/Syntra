@@ -780,7 +780,7 @@ fn typing_after_saving_a_queue_edit_with_its_button_reaches_the_composer() {
                 frame(&mut a, 1280.);
             }
         } else {
-            let save = Action::QueueFinish(id, true);
+            let save = finish_edit(&a, id, true);
             for _ in 0..200 {
                 if a.focused.as_ref() == Some(&save) {
                     break;
@@ -1111,7 +1111,8 @@ fn a_queue_edit_is_not_saved_until_its_paste_arrives() {
         key(&mut a, &mut cx, Key::Enter, Mods::NONE);
         assert!(a.toast.is_some());
         write(&mut a, &mut cx, "next ");
-        a.run(Action::QueueFinish(id, true), Rect::default(), &mut cx);
+        let save = finish_edit(&a, id, true);
+        a.run(save, Rect::default(), &mut cx);
         assert!(saves(&mut a).is_empty());
         let files = if content.is_none() { vec!["D:/a.txt".into()] } else { vec![] };
         let token = cx.token;
@@ -1546,7 +1547,8 @@ fn interrupted(a: &mut App, cx: &mut Window, id: SessionId, kind: Kind, before: 
         Before::Closed => match kind {
             Kind::Main => a.run(Action::Close(a.active().unwrap()), Rect::default(), cx),
             Kind::Queue => {
-                a.run(Action::QueueFinish(id, false), Rect::default(), cx);
+                let cancel = finish_edit(a, id, false);
+                a.run(cancel, Rect::default(), cx);
                 a.chats.get_mut(&id).unwrap().outbox.finish(&"one".into(), true);
             }
             Kind::Side | Kind::WorkerSide => a.run(Action::Side(id, side::Op::Clear), Rect::default(), cx),
@@ -1561,7 +1563,7 @@ fn try_to_send(a: &mut App, cx: &mut Window, id: SessionId, kind: Kind) -> Vec<E
     a.take_effects();
     match kind {
         Kind::Main | Kind::Queue | Kind::Side | Kind::WorkerSide => {
-            for action in [Action::Submit(id, None), Action::QueueFinish(id, true), Action::Side(id, side::Op::Send)] {
+            for action in [Action::Submit(id, None), finish_edit(a, id, true), Action::Side(id, side::Op::Send)] {
                 a.run(action, Rect::default(), cx);
             }
         }
@@ -1595,9 +1597,6 @@ fn late_text_lands_only_in_the_editor_it_was_requested_for() {
     let mut failures = vec![];
     for kind in [Kind::Main, Kind::Queue, Kind::Side, Kind::WorkerSide, Kind::Rename, Kind::Settings, Kind::Answer(0), Kind::Answer(1)] {
         for way in [Way::Keys, Way::MiddleClick, Way::Composition] {
-            if way == Way::Keys && matches!(kind, Kind::Answer(_)) {
-                continue;
-            }
             let all = [Before::Nothing, Before::Tab, Before::OtherField, Before::OtherScope, Before::OtherTab, Before::Dialog, Before::Closed];
             for (before, sending) in all.into_iter().flat_map(|before| [(before, false), (before, true)]) {
                 let (mut a, mut cx, id) = prepared(kind);
@@ -1682,7 +1681,7 @@ fn a_middle_click_paste_reaches_the_queue_edit_after_tab_moves_to_save() {
     frame(&mut a, 1280.);
     let at = middle(button(&a, &Action::Field(a.field().unwrap())));
     press(&mut a, &mut cx, at, MouseButton::Middle, 1);
-    while a.focused != Some(Action::QueueFinish(id, true)) {
+    while a.focused != Some(finish_edit(&a, id, true)) {
         key(&mut a, &mut cx, Key::Tab, Mods::NONE);
     }
     a.take_effects();
@@ -1690,7 +1689,7 @@ fn a_middle_click_paste_reaches_the_queue_edit_after_tab_moves_to_save() {
     assert!(refused(&mut a));
     assert!(saves(&mut a).is_empty());
     pasted(&mut a, &mut cx, Some("picked"));
-    assert_eq!(a.focused, Some(Action::QueueFinish(id, true)));
+    assert_eq!(a.focused, Some(finish_edit(&a, id, true)));
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
     let saved = saves(&mut a);
     assert!(saved.len() == 1 && saved[0].contains("picked"), "{saved:?}");

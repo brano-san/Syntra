@@ -74,6 +74,10 @@ impl PanelState {
     }
 
     #[cfg(test)]
+    pub(super) fn generation(&self) -> u64 {
+        self.editing.as_ref().map_or(0, |edit| edit.generation)
+    }
+    #[cfg(test)]
     pub(super) fn edited(&self) -> Option<&Editor> {
         self.editing.as_ref().map(|e| &e.editor)
     }
@@ -332,7 +336,7 @@ impl App {
         let Some(edit) = q.editing.as_mut() else { return };
         edit.saving = true;
         let field = Action::Field(Field::Queue(session, edit.generation));
-        if self.focused.as_ref().is_some_and(|focused| *focused == field || matches!(focused, Action::QueueFinish(id, _) if *id == session)) {
+        if self.focused.as_ref().is_some_and(|focused| *focused == field || matches!(focused, Action::QueueFinish(id, ..) if *id == session)) {
             self.focus = Region::Composer;
             self.focused = None;
             edit.handed_over = Some(revision);

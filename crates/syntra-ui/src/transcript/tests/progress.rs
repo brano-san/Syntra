@@ -14,6 +14,11 @@ fn status(test: &Test) -> &Node {
     test.view.interact.nodes.iter().find(|n| n.role == Role::Status).unwrap()
 }
 
+fn clock(test: &Test) -> &Node {
+    let key = cache::hash((test.view.id, "clock"));
+    test.view.interact.nodes.iter().find(|n| n.id == key).unwrap()
+}
+
 fn color(test: &Test) -> u32 {
     let row = status(test).bounds;
     test.gfx.dl.instances.iter().find(|i| i.rect[0] == row.x && i.rect[2] == 6. && i.rect[1] > row.y && i.rect[1] < row.bottom()).unwrap().color
@@ -26,7 +31,7 @@ fn long_turns_and_commands_use_localized_hours_minutes_and_seconds() {
             let mut active = running();
             active.ru = russian;
             active.render_at(1., true, ms, false, &[]);
-            assert!(status(&active).name.contains(clock));
+            assert_eq!(super::progress::clock(&active).name, clock);
             let mut completed = group(1);
             let command = Arc::make_mut(&mut completed.operations[0]);
             command.operation.invocation = Some(Invocation::CommandLine);
@@ -62,7 +67,8 @@ fn pulse_tracks_elapsed_time_and_activity_survives_output_and_approval() {
     for (ms, expected) in [(0, 255), (400, 166), (800, 77), (1200, 166), (1600, 255)] {
         let (_, next) = t.render_time(1., true, 12_000 + ms, true, &[], start + Duration::from_millis(ms as u64));
         assert_eq!(next, Some(Duration::ZERO));
-        assert_eq!(status(&t).name, format!("Working · {}s · Running a command", 12 + ms / 1000));
+        assert_eq!(status(&t).name, "Working · Running a command");
+        assert_eq!(clock(&t).name, format!("{}s", 12 + ms / 1000));
         assert_eq!(color(&t) & 0x00ff_ffff, DARK.blue.0 & 0x00ff_ffff);
         assert!(((color(&t) >> 24) as i32 - expected).abs() <= 1);
     }
@@ -71,7 +77,8 @@ fn pulse_tracks_elapsed_time_and_activity_survives_output_and_approval() {
     t.status.approvals.push(syntra_core::session::PendingApproval { request: pending(), block: BlockId(1), answered: false, worker: None });
     t.ru = true;
     let (_, next) = t.render_at(1., true, 65_200, false, &[]);
-    assert_eq!(status(&t).name, "Ход · 1 мин 5 с · Жду разрешения");
+    assert_eq!(status(&t).name, "Ход · Жду разрешения");
+    assert_eq!(clock(&t).name, "1 мин 5 с");
     assert_eq!(color(&t), DARK.amber.0);
     assert_eq!(status(&t).bounds, row);
     assert_eq!(next, Some(Duration::from_millis(800)));
@@ -175,7 +182,7 @@ fn feedback01_completed_sleep_uses_its_own_frozen_clock() {
         t.render_at(1., true, now, false, &[]);
         assert!(t.view.interact.texts.iter().any(|h| h.laid.rich.text == "Ожидание заняло 2 мин 37 с"));
         assert!(!t.contains("Пауза"));
-        assert!(status(&t).name.contains("Работаю · 11 мин"));
+        assert!(status(&t).name.contains("Работаю") && clock(&t).name.contains("11 мин"));
     }
 }
 
@@ -190,7 +197,7 @@ fn feedback34_status_follows_document_end_and_stays_out_of_reading_history() {
     assert!(status(&long).bounds.y > long.area.h * 0.8);
     long.view.document_anchor(Scroll::Reading { at: first(BlockId(7)), offset: 0. });
     long.frame();
-    assert!(!long.view.nodes().iter().any(|n| n.role == Role::Status));
+    assert!(!long.view.nodes().iter().any(|n| n.role == Role::Status || n.id == cache::hash((long.view.id, "clock"))));
     let before = long.view.scroll.top;
     long.status.turn = None;
     long.frame();
@@ -209,4 +216,22 @@ fn feedback01_active_sleep_shows_total_time_separately() {
     t.status.turn = Some(syntra_core::session::Turn { id: "t".into(), origin: TurnOrigin::Unknown, started_ms: 0, interrupting: false });
     t.render_at(1., true, 684_000, false, &[]);
     assert!(status(&t).name.contains("Весь ход") && !status(&t).name.contains("Работаю"));
+}
+
+#[test]
+fn the_announced_status_changes_with_the_stage_and_not_with_the_clock() {
+    let mut t = running();
+    let start = Instant::now();
+    let mut names = Vec::new();
+    for second in 0..4 {
+        t.render_time(1., true, 12_000 + second * 1000, true, &[], start + Duration::from_secs(second as u64));
+        assert_eq!(clock(&t).name, format!("{}s", 12 + second));
+        assert_eq!(t.view.interact.nodes.iter().filter(|n| n.id == clock(&t).id || n.id == status(&t).id).count(), 2);
+        names.push(status(&t).name.clone());
+    }
+    t.status.turn.as_mut().unwrap().interrupting = true;
+    t.render_time(1., true, 16_000, true, &[], start + Duration::from_secs(5));
+    names.push(status(&t).name.clone());
+    names.dedup();
+    assert_eq!(names.len(), 2, "{names:?}");
 }

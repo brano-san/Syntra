@@ -30,6 +30,26 @@ pub(super) fn metric(m: Metric, ru: bool) -> &'static str {
         a
     }
 }
+pub(super) fn menu_title(menu: &Menu, ru: bool) -> &'static str {
+    let (a, b) = match menu {
+        Menu::Dates | Menu::Custom => ("Period", "Период"),
+        Menu::Filters => ("Filters", "Фильтры"),
+        Menu::Values(dim) => return dimension(*dim, ru),
+        Menu::Metric => ("Metric", "Показатель"),
+        Menu::Group => ("Group by", "Группировка"),
+        Menu::Interval => ("Interval", "Интервал"),
+        Menu::Chart => ("Chart type", "Вид графика"),
+        Menu::Export => ("Export", "Экспорт"),
+        Menu::Clear => ("Clear statistics", "Очистить статистику"),
+        Menu::Columns => ("Columns", "Столбцы"),
+        Menu::Search => ("Search", "Поиск"),
+    };
+    if ru {
+        b
+    } else {
+        a
+    }
+}
 pub(super) fn dimension(d: Dim, ru: bool) -> &'static str {
     let (a, b) = match d {
         Dim::Origin => ("Initiator", "Инициатор"),

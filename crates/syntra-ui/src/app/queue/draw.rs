@@ -73,7 +73,7 @@ fn editor<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Cha
         let w = (ui.measure(l.t(label), Style::Control) + 16. * k).min(r.w * 0.36);
         end -= w;
         let b = Rect::new(end, bounds.y + 2. * k, w, 27. * k);
-        let action = if q.state.busy || edit.saving { Action::Disabled } else { Action::QueueFinish(id, save) };
+        let action = if q.state.busy || edit.saving { Action::Disabled } else { Action::QueueFinish(id, edit.generation, save) };
         if save {
             ui.gfx.dl.round_rect(b, p.pressed, 6. * k)
         }
@@ -91,7 +91,7 @@ fn editor<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Cha
         *ctx.ime = Some(caret);
     }
     if let Some(node) = surface.put(field_rect, if edit.saving { Action::Disabled } else { Action::Field(field) }, Role::Edit, l.t(L::QueueEdit)) {
-        edit.editor.describe(node, 4096);
+        edit.editor.describe(node, usize::MAX);
         node.show_help = true;
         node.help = Some(ui.say("Enter to save · Esc to cancel · Shift+Enter for a new line", "Enter — сохранить · Esc — отменить · Shift+Enter — новая строка").into());
     }

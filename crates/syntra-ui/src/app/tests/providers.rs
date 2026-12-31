@@ -244,10 +244,10 @@ fn unavailable_suggested_model_remains_in_the_settings_menu() {
     let Action::Setting(Setting::Menu(field)) = item.action else { panic!() };
     a.setting(Setting::Menu(field));
     frame(&mut a, 1280.);
-    let options: Vec<_> = a.surface.tree.nodes.iter().filter(|n| n.role == Role::MenuItem).map(|n| (&n.name, n.selected)).collect();
+    let options: Vec<_> = a.surface.tree.nodes.iter().filter(|n| n.role == Role::MenuItem).map(|n| (&n.name, n.mark)).collect();
     assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Heading && n.name == "Выбор модели"));
     assert!(options.iter().any(|(s, _)| s.contains("Не удалось проверить")));
-    assert_eq!(options.iter().filter(|(s, checked)| s.contains("Opus 5.6") && *checked == Some(true)).count(), 1);
+    assert_eq!(options.iter().filter(|(s, checked)| s.contains("Opus 5.6") && *checked == Some(syntra_gfx::a11y::Mark::Choice(true))).count(), 1);
 }
 
 #[test]

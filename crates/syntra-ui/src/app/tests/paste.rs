@@ -123,13 +123,15 @@ fn pending_paste_refuses_queue_finish_without_losing_text() {
     a.event(Event::Text("fix: ".into()), &mut cx);
     key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
     assert_ne!(cx.token, 0);
-    a.run(Action::QueueFinish(id, true), Rect::default(), &mut cx);
+    let save = finish_edit(&a, id, true);
+    a.run(save, Rect::default(), &mut cx);
     let finished = |e: &Effect| matches!(e, Effect::Queue { action: QueueAction::Finish(_), .. });
     assert!(!a.take_effects().iter().any(finished));
     assert!(a.toast.is_some());
     a.event(Event::Clipboard { token: cx.token, content: ClipboardContent { text: Some("this".into()), ..Default::default() } }, &mut cx);
     assert!(!a.take_effects().iter().any(finished));
-    a.run(Action::QueueFinish(id, true), Rect::default(), &mut cx);
+    let save = finish_edit(&a, id, true);
+    a.run(save, Rect::default(), &mut cx);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Queue { action: QueueAction::Finish(Some((text, _))), .. } if &**text == "fix: this")));
 }
 

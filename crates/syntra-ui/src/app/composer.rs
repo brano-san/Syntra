@@ -6,6 +6,7 @@ mod attachments;
 pub(super) use attachments::{Preview, Strip};
 pub(super) use footer::{FooterMode, provider};
 pub(super) use prompt::PromptSuggestion;
+pub(super) const EXPOSED_DRAFT: usize = syntra_core::records::MAX_QUEUE_TEXT;
 impl App {
     pub(super) fn body<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, focused: bool, ime: &mut Option<Rect>) {
         let folder = self.folder_status(id);
@@ -152,6 +153,10 @@ impl App {
             } else if live.is_some() {
                 node.help = Some(ui.say("Messages wait for the next turn", "Сообщения ждут следующего хода").into());
             }
+            if c.editor.draft.text.len() > EXPOSED_DRAFT {
+                let cut = l.t(L::DraftTooLong);
+                node.help = Some(node.help.take().map_or_else(|| cut.into(), |help| format!("{help} · {cut}")));
+            }
             field_index
         });
         if chip > 0. || !c.editor.draft.attachments.is_empty() {
@@ -195,7 +200,7 @@ impl App {
             self.surface.composer_metrics = c.editor.metrics();
         }
         if let Some(index) = field {
-            c.editor.describe(&mut self.surface.tree.nodes[index], 4096);
+            c.editor.describe(&mut self.surface.tree.nodes[index], EXPOSED_DRAFT);
         }
         if let Some(layout) = measured.filter(|layout| layout.heap_bytes() <= 32 * 1024) {
             self.surface.composer_layout = Some(layout);

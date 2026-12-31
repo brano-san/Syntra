@@ -40,8 +40,8 @@ use syntra_core::ids::{ApprovalId, SessionId};
 use syntra_core::phrase::pick;
 use syntra_core::session::SessionStatus;
 use syntra_core::target::TargetPath;
-use syntra_core::transcript::{Block, BlockId, Body};
-use syntra_gfx::a11y::{Node, Role};
+use syntra_core::transcript::{Block, BlockId, BlockKind, Body};
+use syntra_gfx::a11y::{Node, Role, SetPosition};
 use syntra_gfx::input::{CursorIcon, Event};
 use syntra_gfx::render::{Color, Rect};
 use syntra_gfx::text::TextBackend;
@@ -226,6 +226,7 @@ struct Interactions {
     hover: Option<u64>,
     hint: Option<(u64, Instant)>,
     keyboard: Option<Action>,
+    assisted: Option<u64>,
     pan: HashMap<Region, (f32, f32)>,
     diffs: HashSet<Region>,
     folded_files: HashSet<(BlockId, Leaf)>,
@@ -233,6 +234,7 @@ struct Interactions {
     more: HashSet<(BlockId, u32)>,
     pages: HashMap<(BlockId, Leaf), u64>,
     questions: cards::Questions,
+    returning: u8,
     images: HashSet<u64>,
     image_details: Option<(BlockId, usize)>,
     expanded_content: Option<expanded::Layout>,
@@ -244,6 +246,8 @@ struct Interactions {
 pub struct TranscriptView {
     session: SessionId,
     id: u64,
+    provider: Option<ProviderKind>,
+    file: bool,
     state: ViewState,
     heights: heights::Heights,
     metrics: [f32; 7],
@@ -266,6 +270,9 @@ pub struct TranscriptView {
 
 impl TranscriptView {
     pub fn set_provider(&mut self, provider: ProviderKind) -> bool {
+        if self.provider.replace(provider) != Some(provider) {
+            self.idle = None;
+        }
         let codex = provider == ProviderKind::Codex;
         if self.interact.codex == codex {
             return false;
@@ -294,6 +301,8 @@ impl TranscriptView {
         Self {
             session,
             id: next(),
+            provider: None,
+            file: false,
             state: view,
             heights: heights::Heights::default(),
             metrics: [0.; 7],
@@ -313,6 +322,12 @@ impl TranscriptView {
             queued: None,
             interact: Interactions::default(),
         }
+    }
+
+    pub(crate) fn of_file(session: SessionId, view: ViewState) -> Self {
+        let mut it = Self::new(session, view);
+        it.file = true;
+        it
     }
 
     fn scope(&self) -> Scope {
@@ -387,7 +402,7 @@ impl TranscriptView {
         let start = self.state.read_until.map_or(0, |b| b.0 as usize + 1).min(doc.len());
         let next = start..doc.len();
         let (old, n) = &mut self.unread;
-        let replies = |range: Range<usize>| doc.metas()[range].iter().filter(|m| m.kind == syntra_core::transcript::BlockKind::Assistant && m.bytes > 0).count();
+        let replies = |range: Range<usize>| doc.metas()[range].iter().filter(|m| m.kind == BlockKind::Assistant && m.bytes > 0).count();
         if start < old.start || start >= old.end || old.end > next.end || start - old.start > next.len() {
             *n = replies(next.clone());
         } else {
@@ -399,8 +414,12 @@ impl TranscriptView {
     pub(crate) fn typed_answers(&self) -> impl Iterator<Item = ((BlockId, usize), &str)> {
         self.interact.questions.typed()
     }
+    #[cfg(test)]
+    pub(crate) fn typed_answer(&self) -> String {
+        self.typed_answers().map(|(_, text)| text).collect()
+    }
     pub(crate) fn answering(&self) -> Option<(BlockId, usize)> {
-        self.interact.questions.focused()
+        self.interact.questions.editing()
     }
     pub fn takes_text(&self) -> bool {
         self.interact.questions.editing().is_some()

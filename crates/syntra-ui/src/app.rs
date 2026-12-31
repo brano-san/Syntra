@@ -17,7 +17,7 @@ use syntra_core::session::{Activity, Batch, Change, Link, SessionStatus};
 use syntra_core::target::{Target, TargetPath};
 use syntra_core::transcript::{BlockId, Body, Delivery, Patch};
 use syntra_core::workers::{Workers, Indicator};
-use syntra_gfx::a11y::{Node, Role, Tree};
+use syntra_gfx::a11y::{Mark, Node, Role, Tree};
 use syntra_gfx::input::*;
 use syntra_gfx::render::{Color, Rect};
 use syntra_gfx::shell::{WindowCx, FrameInfo, FrameOutcome};
@@ -115,6 +115,18 @@ enum Region {
     Document,
     Composer,
     Menu,
+}
+#[derive(Clone, PartialEq, Debug)]
+enum Holder {
+    Field(Field),
+    Feed(SessionId),
+    Control(Action),
+}
+#[derive(Clone, PartialEq, Debug)]
+enum Typing {
+    Field(Field),
+    Answer(SessionId),
+    Statistics,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Field {
@@ -329,7 +341,7 @@ enum Action {
     QueueFiles(SessionId, NativeId),
     QueueFold(SessionId),
     QueueUndo(SessionId, NativeId),
-    QueueFinish(SessionId, bool),
+    QueueFinish(SessionId, u64, bool),
     ScrollQueue(SessionId, bool),
     Field(Field),
     Complete(u64, usize),
@@ -437,12 +449,22 @@ struct Popup {
     selected: usize,
     scroll: f32,
     reveal: bool,
+    shown: Option<usize>,
+    drawn: Range<usize>,
+    fixed_rows: usize,
     follow_check: bool,
     workers_changed: bool,
     worker_list: workers::List,
     provider_scroll: HashMap<ProviderKind, f32>,
 }
 impl Popup {
+    fn note_drawn(drawn: &mut Range<usize>, row: usize) {
+        *drawn = if drawn.start == drawn.end { row } else { drawn.start }..row + 1;
+    }
+    fn row_to_show(&mut self) -> Option<usize> {
+        let selected = std::mem::take(&mut self.reveal).then_some(self.selected);
+        self.shown.take().or(selected)
+    }
     fn editable(&self) -> bool {
         self.worker_list.editing()
             || self.viewer.as_ref().is_some_and(|v| v.find)
@@ -506,6 +528,7 @@ struct Surface {
     actions: Vec<(u64, Action, Region)>,
     tree: Tree,
     node_names: Vec<String>,
+    repeated_names: HashMap<u64, u32>,
     composer_layout: Option<syntra_gfx::paragraph::TextLayout>,
     composer_metrics: Option<crate::editor::Metrics>,
     parent: u64,
@@ -724,7 +747,7 @@ pub struct App {
     capture: Option<Capture>,
     autoscroll: Option<autoscroll::AutoScroll>,
     reset_scroll_cursor: bool,
-    menu_space: bool,
+    spent_key: Option<Key>,
     held_after_failed_paste: bool,
     failed_pastes: Vec<Recipient>,
     effort_motion: tuning::EffortMotion,
@@ -848,7 +871,7 @@ impl App {
             capture: None,
             autoscroll: None,
             reset_scroll_cursor: false,
-            menu_space: false,
+            spent_key: None,
             held_after_failed_paste: false,
             failed_pastes: Vec::new(),
             effort_motion: Default::default(),

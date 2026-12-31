@@ -232,7 +232,7 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
 
     fn GetAttributeValue(&self, attr: UIA_TEXTATTRIBUTE_ID) -> Result<VARIANT> {
         if attr == UIA_IsReadOnlyAttributeId {
-            return self.owner.edit(|n| flag(!n.enabled));
+            return self.owner.edit(|n| flag(!writable(n)));
         }
         // SAFETY: UIA returns a reference-counted sentinel for unsupported attributes.
         Ok(VARIANT::from(unsafe { UiaGetReservedNotSupportedValue()? }))

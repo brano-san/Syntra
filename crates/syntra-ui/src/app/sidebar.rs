@@ -436,6 +436,20 @@ impl App {
         }
     }
 
+    pub(super) fn sidebar_row_visible(&self, action: &Action) -> bool {
+        let (view, h) = self.navigation.sidebar_view;
+        self.sidebar_rows.iter().position(|row| row.action() == *action).is_some_and(|i| {
+            let y = i as f32 * h - self.side_scroll;
+            y + h > 0. && y < view.h
+        })
+    }
+
+    pub(super) fn show_sidebar_row(&mut self, action: &Action) {
+        if let Some(index) = self.sidebar_rows.iter().position(|row| row.action() == *action) {
+            self.scroll_to_row(index)
+        }
+    }
+
     fn scroll_to_row(&mut self, index: usize) {
         let (view, h) = self.navigation.sidebar_view;
         let y = index as f32 * h;

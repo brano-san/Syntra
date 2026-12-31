@@ -85,6 +85,7 @@ impl Editor {
         let text = &self.draft.text;
         let end = text.floor_char_boundary(limit.min(text.len()));
         node.value = Some(text[..end].into());
+        node.read_only = end < text.len();
         node.text_selection = Some(syntra_gfx::a11y::TextSelection { anchor_byte: self.anchor.min(end), caret_byte: self.draft.cursor.min(end) });
         if cfg!(windows) && self.preedit.text.is_empty() {
             node.text_carets.extend(self.stops.iter().copied().filter(|(at, r)| *at <= end && r.y < self.viewport.bottom() && r.bottom() > self.viewport.y).take(4097));

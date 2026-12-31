@@ -318,9 +318,8 @@ impl TranscriptView {
 
     pub(crate) fn paint_progress<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, doc: &Document, status: &SessionStatus) {
         let key = cache::hash((self.id, "working"));
-        if self.interact.nodes.last().is_some_and(|node| node.id == key) {
-            self.interact.nodes.pop();
-        }
+        let clock_key = cache::hash((self.id, "clock"));
+        while self.interact.nodes.pop_if(|node| node.id == key || node.id == clock_key).is_some() {}
         let Some(turn) = self.working(status).filter(|_| area.h > 0. && area.w > 0.) else {
             self.progress = None;
             return;
@@ -366,14 +365,15 @@ impl TranscriptView {
             ui.say("Working", "Работаю")
         };
         let mut text = title.to_owned();
+        let mut time = None;
         x += ui.label(Rect::new(x, rect.y, rect.right() - x, rect.h), title, TextRole::Control, color);
         if let Some(ms) = elapsed_ms {
             let clock = elapsed(ms, ui.russian);
-            text.push_str(" · ");
-            text.push_str(&clock);
             x += ui.label(Rect::new(x, rect.y, rect.right() - x, rect.h), " · ", TextRole::Control, color);
             let width = ui.measure(&clock, TextRole::Code);
             ui.label(Rect::new(x, rect.y, width.ceil() + 1., rect.h), &clock, TextRole::Code, color);
+            let bounds = Rect::new(x, rect.y, width.min(rect.right() - x).max(0.), visible.h);
+            time = Some(Node::new(clock_key, None, Role::Text, clock, bounds));
             x += width;
             ui.wake_in(Duration::from_millis(1000 - ms % 1000));
         }
@@ -400,5 +400,6 @@ impl TranscriptView {
         }
         ui.gfx.dl.confine(first, visible);
         self.interact.nodes.push(Node::new(key, None, Role::Status, text, visible));
+        self.interact.nodes.extend(time);
     }
 }

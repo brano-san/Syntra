@@ -1,7 +1,15 @@
 use super::*;
 mod side_panel;
 mod pane_tools;
+use std::fmt::Write;
 use std::hash::{Hash, Hasher, DefaultHasher};
+struct Identity<'a>(&'a mut DefaultHasher);
+impl Write for Identity<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0.write(text.as_bytes());
+        Ok(())
+    }
+}
 pub(super) fn center<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, text: &str, role: Style, color: Color) {
     let w = ui.measure(text, role);
     ui.label(Rect::new(r.x + (r.w - w).max(0.) * 0.5, r.y, r.w, r.h), text, role, color);
@@ -45,6 +53,7 @@ impl Surface {
             n.name
         }));
         self.tree.focus = None;
+        self.repeated_names.clear();
     }
 
     pub(super) fn node_name(&mut self, name: &str) -> String {
@@ -112,7 +121,7 @@ impl Surface {
             }
             Action::QueueHandle(id, message) | Action::QueueFiles(id, message) | Action::QueueUndo(id, message) => (id, message).hash(&mut hasher),
             Action::Latest(id) | Action::QueueFold(id) => id.hash(&mut hasher),
-            Action::QueueFinish(id, save) => (id, save).hash(&mut hasher),
+            Action::QueueFinish(id, generation, save) => (id, generation, save).hash(&mut hasher),
             Action::Submit(id, steer) => (id, steer).hash(&mut hasher),
             Action::Phone(request) => request.hash(&mut hasher),
             Action::SendShared(review) => review.hash(&mut hasher),
@@ -123,12 +132,15 @@ impl Surface {
             Action::Disabled if self.region == Some(Region::Sidebar) && role == Role::Pane => name.hash(&mut hasher),
             _ => {
                 name.hash(&mut hasher);
-                self.actions.len().hash(&mut hasher)
+                let _ = write!(Identity(&mut hasher), "{a:?}");
+                let repeats = self.repeated_names.entry(hasher.clone().finish()).or_default();
+                repeats.hash(&mut hasher);
+                *repeats += 1;
             }
         }
         let id = hasher.finish() | 1 << 63;
         let cursor = match &a {
-            Action::Field(_) => CursorIcon::Text,
+            Action::Field(_) | Action::Stats(statistics::Op::Field) => CursorIcon::Text,
             Action::Divider(_, Axis::Vertical) => CursorIcon::ResizeVertical,
             Action::Resize | Action::Divider(..) => CursorIcon::ResizeHorizontal,
             Action::Disabled | Action::Focus(_) | Action::Doc(_) | Action::Dismiss => CursorIcon::Default,
@@ -674,31 +686,27 @@ impl App {
     fn focus_and_tip<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
         let k = ui.scale;
         let p = ui.palette;
-        let desired = if let Some(pop) = &self.popup {
-            if let Some(op) = pop.worker_list.control(pop.field) {
-                Some(op)
-            } else if pop.kind == Panel::Settings && self.settings_focus().is_some() {
-                self.settings_focus()
-            } else if pop.editable() && (pop.kind != Panel::Settings || self.preferences.query) {
-                Some(Action::Field(Field::Dialog(pop.field)))
-            } else {
-                pop.entries.get(pop.selected).map(|i| i.action.clone())
-            }
-        } else {
-            self.focused.clone().or_else(|| self.current().map(|id| if self.focus == Region::Document { Action::Doc(id) } else { Action::Field(Field::Composer(id)) }))
+        let desired = match self.holder() {
+            Some(Holder::Field(field)) => Some(Action::Field(field)),
+            Some(Holder::Feed(id)) => Some(Action::Doc(id)),
+            Some(Holder::Control(action)) => Some(action),
+            None => self.focused.clone().filter(|_| self.popup.is_none()),
         };
         if let Some((id, a, _)) = self.surface.actions.iter().filter(|(_, a, _)| Some(a) == desired.as_ref()).max_by_key(|(id, _, _)| Some(*id) == self.focus_node) {
             self.surface.tree.focus = Some(*id);
-            if self.focused.is_some() && !matches!(a, Action::Field(_)) && (self.tabbed || !matches!(a, Action::Doc(_))) && self.popup.is_none() {
+            if self.focused.as_ref() == Some(a) && !matches!(a, Action::Field(_)) && (self.tabbed || !matches!(a, Action::Doc(_))) && self.popup.is_none() {
                 if let Some(n) = self.surface.tree.nodes.iter().find(|n| n.id == *id) {
                     ui.gfx.dl.outline(n.bounds.inset(1., 1.), p.focus, 4. * k, 1.5 * k)
                 }
             }
         }
-        if self.popup.is_none() {
-            if let Some(node) = self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).and_then(|s| s.view.focused_prompt()) {
-                self.surface.tree.focus = Some(node);
-            }
+        let inner = match &self.popup {
+            Some(pop) => pop.viewer.as_ref().and_then(|v| v.inner_focus()),
+            None if desired.as_ref().is_some_and(|a| matches!(a, Action::Doc(_))) => self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).and_then(|s| s.view.focused_prompt().or_else(|| s.view.focused_node())),
+            None => None,
+        };
+        if inner.is_some() {
+            self.surface.tree.focus = inner;
         }
         if self.popup.as_ref().is_some_and(|pop| matches!(pop.kind, Panel::Workers(..) | Panel::Confirm(..))) {
             self.worker_tip(ui);

@@ -356,3 +356,29 @@ fn split_during_streaming_keeps_resident_images_and_following() {
         }
     }
 }
+
+#[test]
+fn enter_does_not_press_a_button_of_the_closed_gallery_menu() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    a.open_gallery(entry(0), None);
+    let image = take_original(&mut a);
+    a.update(Update::Image { key: image, image: Ok(original(200, 111)) });
+    frame(&mut a, 1300.);
+    let button = |a: &App, name: &str| a.surface.tree.nodes.iter().find(|n| n.name == name).map(|n| n.id);
+    let copy = |a: &App| button(a, "Копировать изображение");
+    let more = button(&a, "Другие действия").unwrap();
+    a.event(Event::A11yInvoke(more), &mut cx);
+    frame(&mut a, 1300.);
+    let id = copy(&a).unwrap();
+    a.event(Event::A11yFocus(id), &mut cx);
+    frame(&mut a, 1300.);
+    assert_eq!(a.surface.tree.focus, Some(id));
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    frame(&mut a, 1300.);
+    assert!(a.gallery.visible() && copy(&a).is_none());
+    assert_ne!(a.surface.tree.focus, Some(id));
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(a.take_effects().is_empty());
+}

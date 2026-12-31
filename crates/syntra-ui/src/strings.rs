@@ -286,6 +286,7 @@ Permissions:"Permissions","Разрешения";
 Ask:"Ask","Спрашивать";
 Accept:"Accept edits","Правки";
 Plan:"Plan","План";
+DraftTooLong:"The draft is larger than 1 MiB. Assistive tools see only its beginning and cannot replace it.","Черновик больше 1 МиБ. Средствам доступности видно только начало, заменить текст через них нельзя.";
 Read:"Read only","Только чтение";
 Default:"Default","По умолчанию";
 ProviderDefault:"Provider default","По умолчанию у провайдера";

@@ -2,6 +2,13 @@ use super::*;
 use crate::app::paint::wrap_line;
 use syntra_core::update::{Phase, Request as UpdateRequest};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cursor {
+    Away,
+    Pointer,
+    Keyboard,
+}
+
 struct Card<'a> {
     name: Vec<&'a str>,
     hint: Vec<&'a str>,
@@ -146,6 +153,7 @@ impl App {
             r.y + 61. * k
         };
         let view = Rect::new(x, y, width, (r.bottom() - y - pad).max(1.));
+        let shown = pop.row_to_show();
         let mut total = 0.;
         let mut cards = Vec::with_capacity(pop.entries.len());
         for item in &pop.entries {
@@ -153,22 +161,25 @@ impl App {
             total += card.height + (4. * k).round();
             cards.push(card)
         }
-        if pop.reveal {
-            if let Some(c) = cards.get(pop.selected) {
-                pop.scroll = pop.scroll.min(c.top).max(c.top + c.height - view.h)
-            }
-            pop.reveal = false;
+        if let Some(card) = shown.and_then(|row| cards.get(row)) {
+            pop.scroll = pop.scroll.min(card.top).max(card.top + card.height - view.h)
         }
         pop.scroll = pop.scroll.clamp(0., (total - view.h).max(0.));
         sf.clip(Some(view));
         let start = ui.gfx.dl.instances.len();
+        let mut drawn = 0..0;
         for (i, (card, item)) in cards.iter().zip(&pop.entries).enumerate() {
             let row = Rect::new(view.x, view.y + card.top - pop.scroll, view.w, card.height);
             if row.bottom() <= view.y || row.y >= view.bottom() {
                 continue;
             }
-            let active = i == pop.selected && !self.preferences.query;
-            let anchor = draw_card(ui, sf, row, card, item, active, &self.settings);
+            Popup::note_drawn(&mut drawn, i);
+            let cursor = match i == pop.selected && !self.preferences.query {
+                true if self.tabbed => Cursor::Keyboard,
+                true => Cursor::Pointer,
+                false => Cursor::Away,
+            };
+            let anchor = draw_card(ui, sf, row, card, item, cursor, &self.settings);
             if let (A::Setting(Setting::Update(UpdateRequest::Cancel)), Phase::Downloading { received, total }) = (&item.action, self.updates.phase) {
                 let bar = Rect::new(row.x + 16. * k, row.bottom() - 7. * k, (row.w - 32. * k).max(0.), 3. * k);
                 ui.gfx.dl.round_rect(bar, p.track, 1.5 * k);
@@ -186,6 +197,7 @@ impl App {
                 }
             }
         }
+        pop.drawn = drawn;
         if !filter {
             sf.feedback.page(ui, pop.field, page, start);
         }
@@ -277,7 +289,8 @@ impl App {
                 ui.gfx.dl.check(Rect::new(row.right() - 21. * k, row.y + step / 2. - 7. * k, 14. * k, 14. * k), p.accent)
             }
             if let Some(n) = sf.put(row, A::Setting(Setting::Pick(kind, i)), Role::MenuItem, value) {
-                n.selected = Some(i == index);
+                n.selected = Some(i == selected);
+                n.mark = Some(Mark::Choice(i == index));
                 if ui.hovered(row) && ui.measure(value, Style::Control) > label.w {
                     n.show_help = true;
                     n.help = Some((*value).to_owned());
@@ -299,8 +312,9 @@ fn draw_combo<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, value: &str) {
     ui.gfx.dl.chevron((r.right() - 16. * k, r.y + r.h / 2.), 8. * k, 90., 1.4 * k, p.secondary)
 }
 
-fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, card: &Card<'_>, item: &Item, active: bool, v: &Settings) -> Rect {
+fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, card: &Card<'_>, item: &Item, cursor: Cursor, v: &Settings) -> Rect {
     let (k, p) = (ui.scale, ui.palette);
+    let active = cursor != Cursor::Away;
     if matches!(item.decor, Decor::Heading) {
         ui.label(row, &item.name, Style::Heading(3), p.text);
         sf.put(row, A::Disabled, Role::Heading, &item.name);
@@ -356,7 +370,8 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
         ui.gfx.dl.round_rect(row, color, 7. * k);
     }
     if active && enabled {
-        ui.gfx.dl.outline(row, p.outline, 7. * k, k);
+        let (color, width) = if cursor == Cursor::Keyboard { (p.focus, 1.5 * k) } else { (p.outline, k) };
+        ui.gfx.dl.outline(row, color, 7. * k, width);
     }
     for label in &card.name {
         ui.label(Rect::new(at.x, y, width, heading), label, Style::Control, p.text);
@@ -370,7 +385,8 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     let slider = matches!(item.action, A::Setting(Setting::Slider(_)));
     if !slider {
         if let Some(n) = sf.put(row, if enabled { item.action.clone() } else { A::Disabled }, if enabled { Role::MenuItem } else { Role::Text }, &item.name) {
-            n.selected = item.checked.or(Some(active));
+            n.selected = Some(active);
+            n.mark = item.checked.map(Mark::Toggle);
             n.value.clone_from(&item.value);
             if !item.detail.is_empty() {
                 n.help = Some(item.detail.clone());

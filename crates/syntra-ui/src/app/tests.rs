@@ -43,6 +43,8 @@ mod icons;
 mod providers;
 mod accounts;
 mod desktop;
+mod accessibility;
+mod focus;
 mod history;
 mod input_audit;
 use syntra_core::session::{SessionState, Resume};
@@ -789,6 +791,10 @@ fn quota_only_frame_reuses_visible_glyphs() {
     let outcome = a.frame(&mut g, info(1280., 720.));
     assert!(outcome.next.is_none());
     assert!(g.dl.instances.windows(before.len()).any(|items| items.iter().zip(&before).all(|(a, b)| a.rect == b.rect && a.color == b.color && a.uv == b.uv)))
+}
+
+fn finish_edit(a: &App, id: SessionId, save: bool) -> Action {
+    Action::QueueFinish(id, a.chats[&id].outbox.generation(), save)
 }
 
 fn button(a: &App, action: &Action) -> Rect {

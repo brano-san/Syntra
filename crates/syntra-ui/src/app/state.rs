@@ -448,7 +448,7 @@ impl App {
                 let mut resumed = None;
                 if let Some(c) = self.chat_for_update(session) {
                     resumed = c.edit_to_resume(&message).filter(|_| !success && idle);
-                    if c.outbox.finish(&message, success) && matches!(self.focused, Some(Action::Field(Field::Queue(id,_)) | Action::QueueFinish(id,_)) if id == session) {
+                    if c.outbox.finish(&message, success) && matches!(self.focused, Some(Action::Field(Field::Queue(id,_)) | Action::QueueFinish(id,..)) if id == session) {
                         self.focused = None;
                     }
                 }

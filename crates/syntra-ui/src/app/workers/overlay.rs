@@ -305,15 +305,14 @@ impl App {
             Rect::default()
         };
         let view = Rect::new(r.x + outer, r.y + pad + header + search, (width - 2. * outer).max(0.), (body - (shift - pad).max(0.)).max(0.));
-        if pop.reveal || self.capture.is_some() {
-            list.glide = None;
+        let shown = pop.row_to_show();
+        if shown.is_some() || self.capture.is_some() {
+            pop.worker_list.glide = None;
         }
-        if pop.reveal {
-            if let Some(at) = list.layout.positions.get(pop.selected) {
-                pop.scroll = pop.scroll.min(*at).max(at + line - body);
-            }
-            pop.reveal = false;
+        if let Some(at) = shown.and_then(|row| pop.worker_list.layout.positions.get(row)) {
+            pop.scroll = pop.scroll.min(*at).max(at + line - body);
         }
+        let list = &mut pop.worker_list;
         let max = (rows_h - body).max(0.);
         pop.scroll = pop.scroll.clamp(0., max);
         list.scroll_step(ui, &mut pop.scroll, max);
@@ -357,10 +356,14 @@ impl App {
             sf.clip(Some(view));
         }
         let begin = positions.partition_point(|pos| *pos + line <= pop.scroll);
+        let mut drawn = 0..0;
         for (i, item) in pop.entries.iter().enumerate().skip(begin) {
             let row = Rect::new(view.x, base + positions[i], view.w, line);
             if row.y > view.bottom() + 12. * k {
                 break;
+            }
+            if row.y < view.bottom() {
+                Popup::note_drawn(&mut drawn, i);
             }
             let selected = i == pop.selected && list.focus.is_none() && list.menu.is_none();
             if matches!(item.decor, Decor::Header(_) | Decor::Fold(..)) {
@@ -416,6 +419,7 @@ impl App {
                 }
             }
         }
+        pop.drawn = drawn;
         ui.gfx.dl.confine(first, view);
         sf.clip(None);
         if rows_h > body && body > 0. {

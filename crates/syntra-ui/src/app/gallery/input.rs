@@ -101,11 +101,12 @@ impl App {
                         v.cycle(mods.shift);
                         None
                     }
-                    Key::Enter | Key::Space if !repeat => v.focus,
+                    Key::Enter | Key::Space if !repeat => v.focus.filter(|a| v.controls.iter().any(|(shown, _, enabled)| shown == a && *enabled)),
                     _ => None,
                 }
             }
-            Event::A11yFocus(id) | Event::A11yReveal(id) | Event::A11yInvoke(id) => {
+            Event::A11yReveal(_) => {}
+            Event::A11yFocus(id) | Event::A11yInvoke(id) => {
                 if let Some((a, _, _)) = v.controls.iter().find(|(a, _, enabled)| *enabled && v.control_id(*a) == id) {
                     if matches!(e, Event::A11yInvoke(_)) {
                         action = Some(*a)

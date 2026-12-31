@@ -135,6 +135,9 @@ impl App {
             selected: 0,
             scroll: 0.,
             reveal: true,
+            shown: None,
+            drawn: 0..usize::MAX,
+            fixed_rows: 0,
             follow_check: false,
             workers_changed: false,
             worker_list: Default::default(),
@@ -1077,7 +1080,7 @@ impl App {
                     super::paint::center(ui, b, provider.label(), Style::Control, if current { p.text } else { p.secondary });
                     let action = if c.started || current { A::Disabled } else { A::Provider(c.meta.id, provider) };
                     if let Some(n) = sf.put(b, action, Role::MenuItem, provider.label()) {
-                        n.selected = Some(current);
+                        n.mark = Some(Mark::Choice(current));
                         if c.started {
                             n.show_help = true;
                             n.help = Some(l.t(L::Locked).into())
@@ -1148,15 +1151,15 @@ impl App {
                 pop.scroll = saved;
             }
         }
-        if pop.reveal {
-            let at = pop.row_index(pop.selected).saturating_sub(pinned) as f32 * line;
+        if let Some(row) = pop.row_to_show() {
+            let at = pop.row_index(row).saturating_sub(pinned) as f32 * line;
             pop.scroll = pop.scroll.min(at).max(at + line - viewport.h);
-            pop.reveal = false
         }
         pop.scroll = pop.scroll.clamp(0., (rows_h - viewport.h).max(0.));
         sf.clip(Some(viewport));
         let first = ui.gfx.dl.instances.len();
         let mut y = viewport.y - pop.scroll;
+        let mut drawn = 0..0;
         for (i, item) in pop.entries.iter().enumerate().skip(pinned) {
             if matches!(item.decor, Decor::Stop) {
                 y -= line
@@ -1165,6 +1168,9 @@ impl App {
             y += line;
             if rr.y >= viewport.bottom() {
                 break;
+            }
+            if rr.bottom() > viewport.y {
+                Popup::note_drawn(&mut drawn, i);
             }
             let check = match &item.action {
                 A::ProfileQuota(scope) => self.checks.get(scope).copied(),
@@ -1246,7 +1252,7 @@ impl App {
             let mut text = Rect::new(rr.x + indent, rr.y, rr.w - indent - 8. * k, rr.h);
             if let Some(checked) = item.checked {
                 text.w -= 24. * k;
-                if matches!(item.action, A::Import(import::Choice::Select(_))) {
+                if matches!(item.action, A::Import(import::Choice::Select(..))) {
                     ui.gfx.dl.outline(Rect::new(rr.right() - 27. * k, rr.y + 6. * k, 18. * k, 18. * k), if checked { p.accent } else { p.decoration }, 4. * k, 1.4 * k);
                 }
                 if checked {
@@ -1285,7 +1291,8 @@ impl App {
                 ui.label(text, &item.name, Style::Control, color);
             }
             if let Some(n) = sf.put(rr, item.action.clone(), if enabled { Role::MenuItem } else { Role::Text }, &item.name) {
-                n.selected = item.checked.or(Some(i == pop.selected));
+                n.selected = Some(i == pop.selected);
+                n.mark = item.checked.map(if matches!(item.action, A::Import(import::Choice::Select(..) | import::Choice::Recover(..))) { Mark::Toggle } else { Mark::Choice });
                 n.value.clone_from(&item.value);
                 if !item.detail.is_empty() && item.detail != item.name && !matches!(item.action, A::Import(import::Choice::Destinations)) {
                     n.help = Some(item.detail.clone());
@@ -1303,6 +1310,8 @@ impl App {
                 }
             }
         }
+        pop.drawn = drawn;
+        pop.fixed_rows = pinned;
         ui.gfx.dl.confine(first, viewport);
         sf.clip(None);
         if rows_h > viewport.h {

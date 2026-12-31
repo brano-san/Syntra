@@ -1,4 +1,5 @@
 use super::*;
+use syntra_gfx::a11y::TextSelection;
 
 impl App {
     pub(super) fn stats_button<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, op: Op, label: &str) {
@@ -23,6 +24,7 @@ impl App {
         let (k, p, ru) = (ui.scale, ui.palette, ui.russian);
         let mut rows = Vec::<(String, Op)>::new();
         let mut field = None;
+        let (title, editable) = (menu_title(&m, ru), m != Menu::Clear);
         match m {
             Menu::Dates => {
                 for range in [Period::Today, Period::Yesterday, Period::Hours, Period::Week, Period::Month, Period::Seven, Period::Thirty, Period::Ninety, Period::Year, Period::All] {
@@ -61,8 +63,7 @@ impl App {
                         if !search.is_empty() && !name.to_lowercase().contains(&search) {
                             continue;
                         }
-                        let checked = self.stats.query.filters.get(&d).is_some_and(|values| values.contains(key));
-                        rows.push((format!("{}  {name}", if checked { "✓" } else { "  " }), Op::Filter(d, key.clone())));
+                        rows.push((name, Op::Filter(d, key.clone())));
                     }
                     rows.push((ui.say("Done", "Готово").into(), Op::Dismiss));
                 }
@@ -86,7 +87,7 @@ impl App {
             }
             Menu::Columns => {
                 for (i, title) in tables::columns(ru).iter().enumerate() {
-                    rows.push((format!("{}  {title}", if self.stats.columns.contains(&i) { "  " } else { "✓" }), Op::Column(i)));
+                    rows.push(((*title).into(), Op::Column(i)));
                 }
             }
             Menu::Export => {
@@ -117,7 +118,7 @@ impl App {
         let x = anchor.x.min(area.right() - width - 6. * k).max(area.x);
         let y = (anchor.bottom() + 5. * k).min(area.bottom() - height - 6. * k).max(area.y);
         let panel = Rect::new(x, y, width, height);
-        self.surface.group(Role::Menu, "", panel, Region::Menu, 65532);
+        self.surface.group(Role::Menu, title, panel, Region::Menu, 65532);
         self.surface.put(area, Action::Stats(Op::Dismiss), Role::Pane, ui.say("Close", "Закрыть"));
         ui.gfx.dl.shadow(panel, p.shadow, k * 9., k * 14.);
         ui.gfx.dl.round_rect(panel, p.raised, k * 9.);
@@ -126,7 +127,18 @@ impl App {
             let cell = Rect::new(x + 6. * k, y + 6. * k, width - 12. * k, 31. * k);
             ui.gfx.dl.round_rect(cell, if self.stats.selected { p.selected } else { p.input }, k * 5.);
             ui.label(cell.inset(7. * k, 0.), if self.stats.input.is_empty() { hint } else { &self.stats.input }, Style::Control, if self.stats.input.is_empty() { p.secondary } else { p.text });
-            self.surface.put(cell, Action::Disabled, Role::Edit, hint);
+            if !editable {
+                self.surface.put(cell, Action::Disabled, Role::Text, hint);
+            } else if let Some(node) = self.surface.put(cell, Action::Stats(Op::Field), Role::Edit, title) {
+                let end = self.stats.input.len();
+                node.value = Some(self.stats.input.clone());
+                node.text_selection = Some(TextSelection { anchor_byte: if self.stats.selected { 0 } else { end }, caret_byte: end });
+                node.help = Some(hint.into());
+                let id = node.id;
+                if self.focused.is_none() && self.popup.is_none() {
+                    self.surface.tree.focus = Some(id);
+                }
+            }
         }
         let n = rows.len();
         self.stats.cap = cap;
@@ -134,12 +146,24 @@ impl App {
         self.stats.offset = self.stats.offset.min(n.saturating_sub(cap));
         for (i, (name, op)) in rows.iter().skip(self.stats.offset).take(cap).cloned().enumerate() {
             let row = Rect::new(x + 6. * k, y + 6. * k + field_h + i as f32 * line, width - 12. * k, line);
+            let mark = match &op {
+                Op::Filter(d, key) => Some(self.stats.query.filters.get(d).is_some_and(|values| values.contains(key))),
+                Op::Column(i) => Some(!self.stats.columns.contains(i)),
+                _ => None,
+            };
             let a = Action::Stats(op);
             if ui.hovered(row) || self.focused.as_ref() == Some(&a) {
                 ui.gfx.dl.round_rect(row, p.hover, 5. * k)
             }
-            ui.label(row.inset(8. * k, 0.), &name, Style::Control, if a == Action::Stats(Op::Clear) { p.red } else { p.text });
-            self.surface.put(row, a, Role::Button, &name);
+            let label = match mark {
+                Some(true) => format!("✓  {name}"),
+                Some(false) => format!("    {name}"),
+                None => name.clone(),
+            };
+            ui.label(row.inset(8. * k, 0.), &label, Style::Control, if a == Action::Stats(Op::Clear) { p.red } else { p.text });
+            if let Some(node) = self.surface.put(row, a, if mark.is_some() { Role::ToggleButton } else { Role::Button }, &name) {
+                node.selected = mark;
+            }
         }
         if n > cap {
             let unit = cap as f32 * line / n as f32;
