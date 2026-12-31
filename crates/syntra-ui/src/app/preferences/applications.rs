@@ -21,6 +21,7 @@ struct Entry {
     website: bool,
     waiting: bool,
     browser: bool,
+    opening: bool,
     details: bool,
     logs: bool,
     inspecting: bool,
@@ -319,12 +320,19 @@ impl App {
     pub(in crate::app) fn installer_return(&mut self) {
         let mut returning = Vec::new();
         for ((provider, target), entry) in &mut self.maintenance.0 {
+            entry.opening = false;
             if std::mem::take(&mut entry.browser) {
                 returning.push((*provider, target.clone()));
             }
         }
         for (provider, target) in returning {
             self.recheck_provider(provider, target);
+        }
+    }
+
+    pub(in crate::app) fn installer_site_failed(&mut self) {
+        for entry in self.maintenance.0.values_mut() {
+            entry.opening = false;
         }
     }
 
@@ -338,13 +346,11 @@ impl App {
         }
         if website {
             let Some(url) = desktop_url(provider) else { return };
-            let Some(entry) = self.maintenance.0.get_mut(&(provider, target)).filter(|e| e.expanded && e.website && !e.browser) else { return };
-            if cx.open_url(url) {
-                entry.browser = true;
-                entry.waiting = true;
-            } else {
-                self.error(if self.lang().0 { "Не удалось открыть сайт. Проверьте браузер по умолчанию." } else { "Could not open the official site. Check your default browser." });
-            }
+            let Some(entry) = self.maintenance.0.get_mut(&(provider, target)).filter(|e| e.expanded && e.website && !e.opening) else { return };
+            entry.opening = true;
+            entry.browser = true;
+            entry.waiting = true;
+            self.effects.push(Effect::OpenUrl { url: url.into() });
         } else if let Some(id) = self.request(Request::Program(provider, target)) {
             cx.pick_file(id, if self.lang().0 { "Выберите исполняемый файл" } else { "Choose executable" }, if cfg!(windows) { &["exe", "cmd"] } else { &[] });
         }
@@ -394,6 +400,7 @@ impl App {
                 entry.expanded = false;
                 entry.waiting = false;
                 entry.browser = false;
+                entry.opening = false;
             }
             Setting::ProviderDiagnostics => entry.details = !entry.details,
             Setting::InstallLog => entry.logs = !entry.logs,

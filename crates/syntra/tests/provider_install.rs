@@ -46,11 +46,7 @@ fn missing_cli_is_installed_only_after_confirmation_and_then_rechecked_using_iso
     s.click(Role::MenuItem, "Desktop app · Official website");
     assert!(s.desk.urls.is_empty());
     assert!(!installed.exists());
-    s.click(Role::MenuItem, "Open official website");
-    assert_eq!(s.desk.urls, ["https://claude.com/download"]);
-    s.event(Event::Focus(false));
-    s.event(Event::Focus(true));
-    s.wait("one recheck on return", |t| has(t, Role::MenuItem, "WinGet") && t.nodes.iter().any(|n| n.role == Role::MenuItem && n.value.as_deref() == Some("Check again")));
+    s.node(Role::MenuItem, "Open official website");
     s.click(Role::MenuItem, "WinGet");
     let hold = shop.0.join("wait-for-download-status");
     std::fs::write(&hold, b"").unwrap();

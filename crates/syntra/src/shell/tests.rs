@@ -159,3 +159,26 @@ fn a_notification_click_does_not_restore_the_window_during_shutdown() {
     assert!(clicks.is_empty());
     assert_eq!(cx.activations, 1);
 }
+
+#[test]
+fn a_window_that_cannot_be_reopened_is_never_detached() {
+    for reachable in [true, false] {
+        for kept in [true, false] {
+            assert_eq!(closing(true, false, reachable, kept), if kept { Closing::Confirm } else { Closing::Keep });
+            assert_eq!(closing(true, true, reachable, kept), if reachable { Closing::Detach } else { Closing::Unreachable });
+            assert_eq!([closing(false, true, reachable, kept), closing(false, false, reachable, kept)], [Closing::Quit, Closing::Quit]);
+        }
+    }
+}
+
+#[test]
+fn returning_to_a_kept_window_lets_it_be_minimized_again() {
+    let mut shell = Shell::new(false);
+    let mut cx = Counter::default();
+    shell.initialized = true;
+    shell.kept = true;
+    shell.event(Event::Visible(false), &mut cx);
+    assert!(shell.kept);
+    shell.event(Event::Visible(true), &mut cx);
+    assert!(!shell.kept);
+}

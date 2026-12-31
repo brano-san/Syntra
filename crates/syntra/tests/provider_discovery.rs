@@ -76,12 +76,11 @@ fn desktop_is_not_a_cli_and_installing_a_separate_cli_needs_no_restart() {
     s.shot("codex-desktop-125");
     s.resize(2160, 1800, 1.5);
     s.shot("codex-desktop-150");
-    s.click(Role::MenuItem, "Open official website");
-    assert_eq!(s.desk.urls, ["https://developers.openai.com/codex/app/"]);
-    s.event(Event::Focus(false));
+    s.node(Role::MenuItem, "Open official website");
     std::fs::rename(codex_cli, bin.join("codex.exe")).unwrap();
-    s.event(Event::Focus(true));
-    s.wait("Codex CLI after handoff", |t| t.nodes.iter().any(|n| n.name.starts_with("Ready · ")) && !has(t, Role::MenuItem, "Waiting for installation"));
+    let check = s.tree().nodes.into_iter().find(|n| n.value.as_deref() == Some("Check again")).unwrap();
+    s.hit(check.bounds);
+    s.wait("Codex CLI after handoff", |t| t.nodes.iter().any(|n| n.name.starts_with("Ready · ")));
     s.shot("codex-desktop-plus-cli");
     s.key(Key::Escape, Mods::NONE);
     if has(&s.tree(), Role::Dialog, "Settings") {

@@ -19,6 +19,7 @@ const SCENARIO: &str = "SYNTRA_WINDOW_SCENARIO";
 const HIDDEN_ON_WAYLAND: &str = "minimize_hides_the_window_without_frame_callbacks";
 const INHERITED_SOCKET: &str = "broken_inherited_socket_falls_back_to_x11";
 const FROZEN_COMPOSITOR: &str = "frames_stopped_later_hide_the_window";
+const WITHDRAWN_ON_WAYLAND: &str = "a_hidden_wayland_window_leaves_the_screen_for_good";
 const CONTINUOUS_DRAWING: &str = "continuous_drawing_stays_visible";
 const SCENARIOS: &[(&str, fn())] = &[
     ("refused_minimize_keeps_drawing", refused_minimize_keeps_drawing),
@@ -37,6 +38,7 @@ const SCENARIOS: &[(&str, fn())] = &[
     ("sigterm_survives_a_full_queue", sigterm_survives_a_full_queue),
     ("failed_opener_is_reported", failed_opener_is_reported),
     (INHERITED_SOCKET, broken_wayland_falls_back_to_x11),
+    (WITHDRAWN_ON_WAYLAND, a_hidden_wayland_window_leaves_the_screen_for_good),
     (CONTINUOUS_DRAWING, continuous_drawing_stays_visible),
     (FROZEN_COMPOSITOR, frames_stopped_later_hide_the_window),
     (HIDDEN_ON_WAYLAND, minimize_hides_the_window_without_frame_callbacks),
@@ -104,7 +106,7 @@ pub fn main() {
             let (inherited, _) = std::os::unix::net::UnixStream::pair().unwrap();
             child.env_remove("WAYLAND_DISPLAY").env("WAYLAND_SOCKET", "0").stdin(Stdio::from(std::os::fd::OwnedFd::from(inherited)));
         }
-        if [HIDDEN_ON_WAYLAND, CONTINUOUS_DRAWING, FROZEN_COMPOSITOR].contains(name) {
+        if [HIDDEN_ON_WAYLAND, WITHDRAWN_ON_WAYLAND, CONTINUOUS_DRAWING, FROZEN_COMPOSITOR].contains(name) {
             weston = compositor(&tools);
             if weston.is_none() {
                 println!("window scenario {name} skipped: weston is not installed");
@@ -591,6 +593,32 @@ fn frames_stopped_later_hide_the_window() {
     let signal = move |signal| unsafe { assert_eq!(libc::kill(compositor, signal), 0) };
     let (_, events) = Probe::run(vec![(2500, Box::new(move |_, _| signal(libc::SIGSTOP))), (4500, Box::new(move |_, _| signal(libc::SIGCONT))), (6000, Box::new(|_, cx| cx.quit()))]);
     assert_eq!(visibility(&events), [true, false, true], "{events:?}");
+}
+
+fn a_hidden_wayland_window_leaves_the_screen_for_good() {
+    let (sender, hidden) = channel();
+    let (frames, events) = Probe::run(vec![
+        (
+            1500,
+            Box::new(move |_, cx| {
+                assert!(!cx.can_reopen());
+                cx.hide();
+                sender.send(Instant::now()).unwrap();
+            }),
+        ),
+        (
+            2500,
+            Box::new(|_, cx| {
+                cx.activate();
+                cx.request_frame();
+            }),
+        ),
+        (3500, Box::new(|_, cx| cx.quit())),
+    ]);
+    let at = hidden.recv().unwrap();
+    assert!(frames.iter().filter(|frame| **frame < at).count() >= 10);
+    assert!(!frames.iter().any(|frame| *frame > at), "frames after leaving the screen");
+    assert_eq!(visibility(&events), [true, false], "{events:?}");
 }
 
 fn continuous_drawing_stays_visible() {

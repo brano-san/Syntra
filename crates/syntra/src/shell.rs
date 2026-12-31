@@ -61,6 +61,25 @@ impl Alarm {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Closing {
+    Quit,
+    Unreachable,
+    Detach,
+    Keep,
+    Confirm,
+}
+
+fn closing(working: bool, can_reopen: bool, reachable: bool, kept: bool) -> Closing {
+    match (working, can_reopen) {
+        (false, _) => Closing::Quit,
+        (true, true) if reachable => Closing::Detach,
+        (true, true) => Closing::Unreachable,
+        (true, false) if kept => Closing::Confirm,
+        (true, false) => Closing::Keep,
+    }
+}
+
 pub struct Shell {
     app: App,
     desktop: Option<Desktop>,
@@ -95,6 +114,7 @@ pub struct Shell {
     shown: bool,
     hidden: bool,
     detached: bool,
+    kept: bool,
     owner: Option<crate::owner::Owner>,
     standalone: bool,
     waker: Option<Arc<dyn Waker>>,
@@ -136,6 +156,7 @@ impl Shell {
             shown: true,
             hidden: false,
             detached: false,
+            kept: false,
             owner: None,
             standalone: false,
             waker: None,
@@ -170,20 +191,33 @@ impl Shell {
         if self.detached {
             return;
         }
-        if self.standalone && !self.hidden && self.initialized && self.app.background_enabled() && self.app.has_managed_work() {
-            if self.runtime.is_none() || !self.owner.as_ref().is_some_and(crate::owner::Owner::ready) {
+        let working = self.standalone && !self.hidden && self.initialized && self.app.background_enabled() && self.app.has_managed_work();
+        let reachable = self.runtime.is_some() && self.owner.as_ref().is_some_and(crate::owner::Owner::ready);
+        match closing(working, cx.can_reopen(), reachable, self.kept) {
+            Closing::Quit => self.app.event(Event::CloseRequested, cx),
+            Closing::Unreachable => {
                 self.app.background_unavailable();
                 cx.request_frame();
-                return;
             }
-            self.detached = true;
-            self.shown = false;
-            self.app.event(Event::Visible(false), cx);
-            self.app.detach_window();
-            cx.background_indicator(Some(if self.russian { "Syntra · Чаты работают в фоне. Открыть Syntra" } else { "Syntra · Chats running in background. Open Syntra" }));
-            cx.hide();
-        } else {
-            self.app.event(Event::CloseRequested, cx);
+            Closing::Detach => {
+                self.detached = true;
+                self.shown = false;
+                self.app.event(Event::Visible(false), cx);
+                self.app.detach_window();
+                cx.background_indicator(Some(if self.russian { "Syntra · Чаты работают в фоне. Открыть Syntra" } else { "Syntra · Chats running in background. Open Syntra" }));
+                cx.hide();
+            }
+            Closing::Keep => {
+                self.kept = true;
+                self.app.keep_window();
+                cx.request_frame();
+                cx.minimize();
+            }
+            Closing::Confirm => {
+                self.app.confirm_close();
+                cx.request_frame();
+                cx.attention();
+            }
         }
     }
 
@@ -712,6 +746,7 @@ impl Application for Shell {
                 }
                 if let Event::Visible(shown) = other {
                     self.shown = shown;
+                    self.kept &= !shown;
                 }
                 self.app.event(other, cx);
             }

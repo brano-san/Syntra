@@ -1,6 +1,6 @@
 # Background work
 
-Syntra keeps the existing runtime, provider handles, protocol state and database writer together while work is active. The Windows window is hidden and the Linux window is unmapped. Both stop painting and sending read receipts. The window model consumes the same bounded stream of ordered updates as it does in the foreground. This avoids a second writer, subscription or history replay when the window returns. Rendering caches can remain resident. Closing the window is intended to keep work going, and does not guarantee a lower memory footprint.
+Syntra keeps the existing runtime, provider handles, protocol state and database writer together while work is active. The Windows window is hidden and the X11 window is unmapped. A Wayland window cannot be hidden and shown again, so closing it with active work minimizes it instead and the live window stays available. Closing it again before returning offers a confirmed stop. Hidden windows stop painting and sending read receipts. The window model consumes the same bounded stream of ordered updates as it does in the foreground. This avoids a second writer, subscription or history replay when the window returns. Rendering caches can remain resident. Closing the window is intended to keep work going, and does not guarantee a lower memory footprint.
 
 ## Ownership and activation
 

@@ -32,6 +32,8 @@ pub struct Desk {
     pub urls: Vec<String>,
     pub spoken: Vec<String>,
     pub hidden: bool,
+    pub cannot_reopen: bool,
+    pub minimized: usize,
     pub captured: bool,
     pub quit: bool,
 }
@@ -49,7 +51,12 @@ impl WindowCx for Desk {
     fn hide(&mut self) {
         self.hidden = true;
     }
-    fn minimize(&mut self) {}
+    fn can_reopen(&self) -> bool {
+        !self.cannot_reopen
+    }
+    fn minimize(&mut self) {
+        self.minimized += 1;
+    }
     fn toggle_maximize(&mut self) {}
     fn placement(&self) -> Option<Placement> {
         None

@@ -1060,6 +1060,8 @@ impl App {
                     if c.streams.values().any(|s| s.loading) {
                         c.hide(&mut self.effects)
                     }
+                } else if session.is_none() {
+                    self.installer_site_failed();
                 }
                 self.session_error(session, message)
             }

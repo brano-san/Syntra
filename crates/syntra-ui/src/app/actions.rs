@@ -627,23 +627,34 @@ impl App {
         self.settings.continue_in_background && !self.closing && !self.maintenance.installing()
     }
 
+    pub fn confirm_close(&mut self) {
+        self.confirm_quit_all();
+    }
+
+    pub fn keep_window(&mut self) {
+        let (title, body) = if self.lang().0 {
+            ("Syntra продолжает работать", "Чаты ещё работают, поэтому окно не закрыто. Завершить все сеансы можно в Настройки → Общие.")
+        } else {
+            ("Syntra is still running", "Chats are still running, so the window stays open. To stop all sessions, go to Settings → General.")
+        };
+        self.error(body);
+        self.leave_window(title, body);
+    }
+
     pub fn detach_window(&mut self) {
+        let (title, body) = if self.lang().0 {
+            ("Syntra работает в фоне", "Откройте Syntra, чтобы вернуться к чатам. Завершить все сеансы можно в Настройки → Общие.")
+        } else {
+            ("Syntra is running in the background", "Open Syntra to return to your chats. To stop all sessions, go to Settings → General.")
+        };
+        self.leave_window(title, body);
+    }
+
+    fn leave_window(&mut self, title: &str, body: &str) {
         self.save_due(Instant::now(), true);
         self.save_layout();
         if self.settings.notifications.desktop {
-            let ru = self.lang().0;
-            self.desktop.push(notifications::Request::Show(notifications::Alert {
-                destination: None,
-                title: if ru { "Syntra работает в фоне" } else { "Syntra is running in the background" }.into(),
-                body: if ru {
-                    "Откройте Syntra, чтобы вернуться к чатам. Завершить все сеансы можно в Настройки → Общие."
-                } else {
-                    "Open Syntra to return to your chats. To stop all sessions, go to Settings → General."
-                }
-                .into(),
-                sound: false,
-                quiet: self.settings.notifications.quiet,
-            }));
+            self.desktop.push(notifications::Request::Show(notifications::Alert { destination: None, title: title.into(), body: body.into(), sound: false, quiet: self.settings.notifications.quiet }));
         }
     }
 

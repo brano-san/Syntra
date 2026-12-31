@@ -16,6 +16,31 @@ impl Dispatch<WlRegistry, GlobalListContents> for Ignored {
 }
 delegate_noop!(Ignored: ignore XdgActivationV1);
 
+fn native(window: &dyn Window) -> Option<(*mut c_void, *mut c_void)> {
+    match (window.display_handle().ok()?.as_raw(), window.window_handle().ok()?.as_raw()) {
+        (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(surface)) => Some((display.display.as_ptr(), surface.surface.as_ptr())),
+        _ => None,
+    }
+}
+
+unsafe fn adopt(display: *mut c_void, surface: *mut c_void) -> Option<(Connection, WlSurface)> {
+    // SAFETY: The caller provides a live display.
+    let connection = Connection::from_backend(unsafe { Backend::from_foreign_display(display.cast()) });
+    // SAFETY: The caller provides a live surface of that display.
+    let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.cast()) }.ok()?;
+    let surface = WlSurface::from_id(&connection, id).ok()?;
+    Some((connection, surface))
+}
+
+pub(crate) fn withdraw(window: &dyn Window) -> bool {
+    let Some((display, surface)) = native(window) else { return false };
+    // SAFETY: The window keeps its surface and display alive during this call.
+    let Some((connection, surface)) = (unsafe { adopt(display, surface) }) else { return false };
+    surface.attach(None, 0, 0);
+    surface.commit();
+    connection.flush().is_ok()
+}
+
 pub(crate) struct Activation {
     manager: XdgActivationV1,
     surface: WlSurface,
@@ -26,17 +51,14 @@ pub(crate) struct Activation {
 
 impl Activation {
     pub(crate) fn new(window: &dyn Window) -> Option<Self> {
-        let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(surface)) = (window.display_handle().ok()?.as_raw(), window.window_handle().ok()?.as_raw()) else { return None };
+        let (display, surface) = native(window)?;
         // SAFETY: The caller keeps the window, its surface and its display alive longer than this value.
-        unsafe { Self::attach(display.display.as_ptr(), surface.surface.as_ptr()) }
+        unsafe { Self::attach(display, surface) }
     }
 
     unsafe fn attach(display: *mut c_void, surface: *mut c_void) -> Option<Self> {
-        // SAFETY: The caller provides a live display.
-        let connection = Connection::from_backend(unsafe { Backend::from_foreign_display(display.cast()) });
-        // SAFETY: The caller provides a live surface of that display.
-        let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.cast()) }.ok()?;
-        let surface = WlSurface::from_id(&connection, id).ok()?;
+        // SAFETY: The caller provides a live surface and its display.
+        let (connection, surface) = unsafe { adopt(display, surface) }?;
         let (globals, queue) = registry_queue_init::<Ignored>(&connection).ok()?;
         let manager = globals.bind(&queue.handle(), 1..=1, ()).ok()?;
         Some(Self { manager, surface, connection, _globals: globals, queue })

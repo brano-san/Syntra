@@ -902,3 +902,31 @@ fn ready_shortcut_opens_settings_for_the_chat_environment() {
     assert_eq!(p.kind, Panel::Settings);
     assert!(p.entries.iter().any(|i| i.action == Action::Setting(Setting::Provider(provider)) && i.detail.contains("Ubuntu")));
 }
+
+#[test]
+fn the_official_site_opens_in_the_background_and_a_return_checks_the_cli() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let provider = ProviderKind::Claude;
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Providers);
+    a.setup.insert((provider, Target::Local, None), ProviderSetup::Missing { searched: "CLI".into(), tools: None });
+    a.setting(Setting::InspectHost(provider, 0));
+    let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, .. } = e { Some(request) } else { None }).unwrap();
+    a.update(Update::Inventory { request, inventory: Default::default() });
+    a.drain();
+    a.setting(Setting::ExpandInstall);
+    a.setting(Setting::SelectInstaller(None));
+    a.take_effects();
+    let mut visit = |a: &mut App| {
+        a.run(Action::ConfigureProvider(provider, true), Rect::default(), &mut cx);
+        a.take_effects().into_iter().filter(|e| matches!(e, Effect::OpenUrl { url } if url == "https://claude.com/download")).count()
+    };
+    assert_eq!([visit(&mut a), visit(&mut a)], [1, 0]);
+    a.update(Update::Failure { session: None, message: "The browser did not open.".into() });
+    a.drain();
+    assert_eq!([visit(&mut a), visit(&mut a)], [1, 0]);
+    a.event(Event::Focus(false), &mut Window::default());
+    a.event(Event::Focus(true), &mut Window::default());
+    assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::RecheckProvider { target: Target::Local, provider: ProviderKind::Claude })).count(), 1);
+}

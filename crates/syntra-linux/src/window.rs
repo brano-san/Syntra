@@ -184,6 +184,7 @@ struct State {
     occluded: bool,
     minimized: bool,
     shown: bool,
+    withdrawn: bool,
     probe: Option<Probe>,
     awaiting_frame: bool,
     leaving: Option<Handoff>,
@@ -268,6 +269,7 @@ impl State {
             occluded: false,
             minimized: false,
             shown: opts.visible,
+            withdrawn: false,
             probe: None,
             awaiting_frame: false,
             leaving: None,
@@ -295,7 +297,7 @@ impl State {
 
     fn drawable(&self) -> bool {
         let size = self.window.surface_size();
-        !self.occluded && !self.minimized && size.width != 0 && size.height != 0
+        !self.withdrawn && !self.occluded && !self.minimized && size.width != 0 && size.height != 0
     }
 
     fn redraw(&mut self) {
@@ -399,7 +401,7 @@ impl State {
         input::resize_edge(x, y, (size.width as f32, size.height as f32), 5. * self.window.scale_factor() as f32)
     }
     fn reveal(&mut self) {
-        if !self.visible {
+        if !self.visible && !self.withdrawn {
             self.visible = true;
             self.minimized = false;
             self.occluded = false;
@@ -471,6 +473,12 @@ impl WindowCx for Cx<'_> {
     fn hide(&mut self) {
         self.state.window.set_visible(false);
         self.state.visible = false;
+        if self.state.wayland && !self.state.withdrawn {
+            self.state.withdrawn = crate::activation::withdraw(&*self.state.window);
+        }
+    }
+    fn can_reopen(&self) -> bool {
+        !self.state.wayland
     }
     fn minimize(&mut self) {
         self.state.window.set_minimized(true);
