@@ -356,3 +356,61 @@ fn active_scroll() {
     frame(&mut scene, &mut screen);
     shot(&mut screen, "autoscroll-stop", 1920, 1080);
 }
+
+#[test]
+#[ignore = "D3D11 external screenshot and completed chat"]
+fn screenshot_and_completed_chat() {
+    use syntra_core::document::BlockMeta;
+    use syntra_core::session::{Batch, Change, SessionStatus};
+    use syntra_core::transcript::{Block, BlockId, Body, Patch};
+    let (w, h) = (1280, 800);
+    let mut screen = Offscreen::new(w, h, 1., false).unwrap();
+    let (mut scene, _) = fixture::workspace(Case::Opaque);
+    let mut desk = stage::Desk::default();
+    scene.event(Event::ReducedMotion(true), &mut desk);
+    let path = "D:/screenshots/notice-1400-offer.png";
+    let file = TargetPath { target: Target::Local, path: path.into() };
+    let text = format!("![Update notification]({path})\n\n[Release notes](D:/screenshots/notice-1400-notes.png)");
+    let block = Arc::new(Block { id: BlockId(0), revision: 1, at_ms: 0, body: Body::Assistant { key: "image".into(), text, complete: true, summary: None, duration_ms: None } });
+    let changes = [
+        Change::Block { stream: Scope::Foreground, patch: Patch::Put { meta: BlockMeta::of(&block), block } },
+        Change::Status(Box::new(SessionStatus { finished_turns: 1, last_outcome: Some(TurnOutcome::Completed), last_finished_turn: Some("review".into()), ..Default::default() })),
+    ];
+    for (i, change) in changes.into_iter().enumerate() {
+        scene.0.update(Update::Session(Batch { session: SessionId(1 + i as u64), from: 0, through: 1, changes: Arc::new(vec![change]) }));
+    }
+    for _ in 0..3 {
+        frame(&mut scene, &mut screen);
+    }
+    let image_key = |scene: &mut Scene, expected: &str| {
+        scene
+            .0
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::DecodeImage { key, base, source: ImageSource::Path(p), .. } if p == path && base == expected => Some(key),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let key = image_key(&mut scene, "C:/work/Atlas");
+    scene.0.update(Update::ExternalImage { key, file: file.clone() });
+    frame(&mut scene, &mut screen);
+    let tree = scene.accessibility().unwrap();
+    assert!(stage::has(&tree, Role::Button, "Working  0"));
+    assert!(!tree.nodes.iter().any(|n| n.name.starts_with("Done ·")));
+    shot(&mut screen, "chat-screenshot", w, h);
+    invoke(&mut scene, &mut desk, Role::Button, "View image");
+    let key = image_key(&mut scene, "C:/work/Atlas");
+    scene.0.update(Update::ExternalImage { key, file });
+    frame(&mut scene, &mut screen);
+    assert_eq!(image_key(&mut scene, path), key);
+    if let Some(source) = env::var_os("SYNTRA_TEST_SCREENSHOT") {
+        let bytes = std::fs::read(source).unwrap();
+        let image = syntra::runtime::decode_image(&bytes, u32::MAX).unwrap();
+        scene.0.update(Update::Image { key, image: Ok(image) });
+        frame(&mut scene, &mut screen);
+        assert!(scene.accessibility().unwrap().nodes.iter().any(|n| n.role == Role::Image));
+        shot(&mut screen, "chat-gallery", w, h);
+    }
+}

@@ -226,7 +226,8 @@ impl Navigation {
         }
         let show_groups = folded > 0 || (total > 4 || total == 1) && self.work_counts[WorkGroup::Running as usize] != total;
         let representatives = expanded.min(limit);
-        let headings = (folded + representatives) as f32 * heading;
+        let includes_finished = self.work_counts[WorkGroup::Finished as usize] > 0 && representatives == expanded;
+        let headings = (folded + representatives - usize::from(includes_finished)) as f32 * heading;
         let grouped_min = headings + representatives as f32 * card + if representatives < total { heading } else { 0. };
         let grouped = show_groups && height >= grouped_min;
         let room = height - if grouped { headings } else { 0. };
@@ -236,7 +237,7 @@ impl Navigation {
         let mut reserved = if grouped { representatives } else { 0 };
         let mut hidden = total;
         for (group, ids) in self.work_groups() {
-            if grouped && (remaining > 0 || self.folded(group)) {
+            if grouped && group != WorkGroup::Finished && (remaining > 0 || self.folded(group)) {
                 rows.push(WorkRow::Heading(group, ids.len()));
             }
             if !self.folded(group) {
@@ -258,6 +259,9 @@ impl Navigation {
     }
 
     pub(super) fn toggle_group(&mut self, group: WorkGroup) {
+        if group == WorkGroup::Finished {
+            return;
+        }
         self.work_rows.clear();
         self.folded[group as usize] ^= true;
     }

@@ -909,6 +909,8 @@ impl App {
                     self.gallery.stored(session, &key, &mut self.effects);
                 }
             }
+            Update::ExternalImage { key, file } if self.gallery.owns(key) => self.gallery.external(key, file, &mut self.effects),
+            Update::ExternalImage { key, .. } => self.apply_image(key, Err(EXTERNAL_IMAGE.into())),
             Update::Image { key, image } if self.gallery.owns(key) => self.gallery.receive(key, image),
             Update::FileImage { key, file, image } => {
                 if file.path == file.base && file.max_side == 480 {

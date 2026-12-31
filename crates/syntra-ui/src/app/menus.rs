@@ -124,6 +124,7 @@ impl App {
             provider_text: Default::default(),
             process_info: Default::default(),
             link_parent: None,
+            preview_image: false,
             link_text: None,
             viewer,
             kind,

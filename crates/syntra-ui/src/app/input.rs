@@ -468,6 +468,9 @@ impl App {
                 return;
             }
         }
+        if self.notice_key(k, m, repeat) {
+            return;
+        }
         if self.process_tip_key(k, repeat) {
             return;
         }
@@ -1070,6 +1073,7 @@ impl App {
         if let Some((anchor, scope)) = link {
             if let Some(popup) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Link(..))) {
                 popup.anchor = anchor;
+                popup.preview_image = matches!(e, Event::MouseUp { button: MouseButton::Left, .. } | Event::Key { key: Key::Enter | Key::Space, .. } | Event::A11yInvoke(_));
                 self.link_source = hit.map(|(key, _)| (id, scope, key));
             }
         }
@@ -1198,6 +1202,15 @@ impl App {
         }
         self.copied = None;
         let owner = self.popup.as_ref().map(|p| p.field);
+        if self.notice_contains(x, y) {
+            if button == MouseButton::Left && clicks == 1 {
+                if let Some((a @ Action::UpdateNotice(..), ..)) = self.surface.at(x, y) {
+                    self.capture = Some(Capture::OverlayButton(Box::new(a)));
+                    cx.capture_pointer(true);
+                }
+            }
+            return;
+        }
         if button == MouseButton::Left && self.grab_choice_scrollbar(x, y) {
             cx.capture_pointer(true);
             return;
@@ -1369,7 +1382,7 @@ impl App {
             }
             Action::Queue(_, _, QueueAction::Steer(..) | QueueAction::Edit | QueueAction::Remove) | Action::QueueUndo(..) => {
                 if clicks == 1 {
-                    self.capture = Some(Capture::QueueButton(Box::new(a)));
+                    self.capture = Some(Capture::OverlayButton(Box::new(a)));
                 }
             }
             Action::Delete(_) | Action::DeleteProject(_) | Action::Clear(..) if self.popup.as_ref().is_some_and(Popup::confirmation) => {
@@ -1399,7 +1412,7 @@ impl App {
         let (ox, oy) = self.pointer.replace((x, y)).unwrap_or((x, y));
         let p = Point { x, y };
         match &mut self.capture {
-            Some(Capture::WorkerStop(..) | Capture::Confirm(..) | Capture::QueueButton(..)) => {}
+            Some(Capture::WorkerStop(..) | Capture::Confirm(..) | Capture::OverlayButton(..)) => {}
             Some(Capture::Queue(id, _)) => {
                 let over = self.chats.get(id).is_some_and(|c| c.outbox.drop_index(x, y).is_some());
                 cx.set_cursor(if over { CursorIcon::Grabbing } else { CursorIcon::NotAllowed });
@@ -1514,7 +1527,7 @@ impl App {
         }
         self.pointer = self.size.contains(x, y).then_some((x, y));
         match self.capture.take() {
-            Some(Capture::QueueButton(action)) => {
+            Some(Capture::OverlayButton(action)) => {
                 if self.popup.is_none() {
                     if let Some((hit, rect, _)) = self.surface.at(x, y).filter(|(hit, _, _)| hit == action.as_ref()) {
                         self.run(hit, rect, cx);
@@ -1707,6 +1720,11 @@ impl App {
                     return;
                 }
                 let by = -(if dy != 0. { dy } else { dx }) * if precise { 1. } else { 34. * self.scale };
+                if self.notice_contains(x, y) {
+                    self.update_notice.scroll(by);
+                    cx.request_frame();
+                    return;
+                }
                 if let Some((Action::Side(id, side::Op::Body), ..)) = self.surface.at(x, y) {
                     self.side_event(id, &e, cx);
                 } else if self.import_wheel(by) || self.settings_wheel(x, y, by) || self.suggestion_wheel(x, y, by) {

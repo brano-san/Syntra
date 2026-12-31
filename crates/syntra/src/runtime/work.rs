@@ -904,7 +904,21 @@ fn inline_image_error(error: Error) -> Error {
     Error::Service(message.into())
 }
 
-fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limit: usize, cancel: &Cancellation) -> Result<(TargetPath, String, u64)> {
+enum ImageAccess {
+    Allowed(TargetPath, String, u64),
+    External(TargetPath),
+}
+
+impl ImageAccess {
+    fn inside(self) -> Result<(TargetPath, String, u64)> {
+        match self {
+            Self::Allowed(root, name, size) => Ok((root, name, size)),
+            Self::External(_) => Err(Error::Service(syntra_ui::effect::EXTERNAL_IMAGE.into())),
+        }
+    }
+}
+
+fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limit: usize, cancel: &Cancellation) -> Result<ImageAccess> {
     let name = image_path(target, path)?;
     let path = name.as_ref();
     if !valid_path(target, path) || !valid_path(target, base) {
@@ -912,7 +926,7 @@ fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limi
     }
     let info = stat(port, target, path.into(), Some(base.to_owned()), cancel)?;
     let root = if within(target, base, &info.path) { base.to_owned() } else { stat(port, target, base.to_owned(), None, cancel)?.path };
-    if !valid_path(target, &info.path) || !valid_path(target, &root) || !within(target, &root, &info.path) {
+    if !valid_path(target, &info.path) || !valid_path(target, &root) {
         return Err(Error::Service(phrase!("Syntra could not verify that this image is inside the project. Copy it into the project folder.", "Не удалось подтвердить, что изображение находится внутри проекта. Скопируйте его в папку проекта.").into()));
     }
     if info.directory {
@@ -920,6 +934,13 @@ fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limi
     }
     if info.size > limit as u64 {
         return Err(Error::TooLarge);
+    }
+    if !within(target, &root, &info.path) {
+        let same_file = if cfg!(windows) && target.is_local() { path.replace('/', "\\").eq_ignore_ascii_case(&info.path.replace('/', "\\")) } else { path == info.path };
+        if !same_file || !syntra_ui::effect::image_path(path) {
+            return Err(Error::Service(phrase!("This image path points outside the project. Use the full path to the image.", "Путь ведёт за пределы проекта. Укажите полный путь к изображению.").into()));
+        }
+        return Ok(ImageAccess::External(TargetPath { target: target.clone(), path: info.path.into() }));
     }
     let relative = Path::new(path).strip_prefix(base).ok().and_then(Path::to_str).filter(|s| !s.is_empty()).unwrap_or(path);
     let name = if relative.split(['/', '\\']).any(|s| s == "..") {
@@ -937,16 +958,34 @@ fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limi
     } else {
         relative.to_owned()
     };
-    Ok((TargetPath { target: target.clone(), path: root.into() }, name, info.size))
+    Ok(ImageAccess::Allowed(TargetPath { target: target.clone(), path: root.into() }, name, info.size))
 }
 
 fn image_bytes(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limit: usize, cancel: &Cancellation) -> Result<(Vec<u8>, syntra_host::proto::ImageStamp)> {
-    let (root, name, _) = image_file(port, target, base, path, limit, cancel)?;
+    let (root, name, _) = image_file(port, target, base, path, limit, cancel)?.inside()?;
     capture::read_stamped(port, &root, &name, None, i64::MAX, limit, cancel)
 }
 
+fn decode_file(port: &dyn WorkPort, key: u64, target: Target, base: String, path: String, max_side: u32, c: &Cancellation) -> Result<Update> {
+    match image_file(port, &target, &base, &path, LIMIT, c)? {
+        ImageAccess::External(file) => Ok(Update::ExternalImage { key, file }),
+        ImageAccess::Allowed(root, name, _) => {
+            let (bytes, info) = capture::read_stamped(port, &root, &name, None, i64::MAX, LIMIT, c)?;
+            let image = image::for_display(&bytes, max_side).map_err(|e| e.to_string());
+            Ok(match image {
+                Ok(image) if max_side <= 640 => {
+                    let file = Arc::new(syntra_ui::effect::ImageFile { target, base, path, identity: info.id, modified_ns: info.modified_ns, bytes: info.size, max_side });
+                    Update::FileImage { key, file, image }
+                }
+                image if path == base && max_side == 480 => Update::AttachmentPreview { key, bytes: bytes.len(), image },
+                image => Update::Image { key, image },
+            })
+        }
+    }
+}
+
 fn image_changed(port: &dyn WorkPort, file: &syntra_ui::effect::ImageFile, cancel: &Cancellation) -> Result<bool> {
-    let (root, path, size) = image_file(port, &file.target, &file.base, &file.path, LIMIT, cancel)?;
+    let (root, path, size) = image_file(port, &file.target, &file.base, &file.path, LIMIT, cancel)?.inside()?;
     if size != file.bytes {
         return Ok(true);
     }
@@ -1303,30 +1342,16 @@ impl Job {
                 Update::ImageStored { session, key, error }
             }
             Effect::DecodeImage { key, target, base, source, max_side } => {
-                let mut attachment = None;
-                let mut file = None;
-                let decode = || match source {
+                let image = match source {
                     ImageSource::Stored { session, key, .. } => capture::decode(port, session, &key, max_side, c),
                     ImageSource::Encoded { bytes, .. } => image::for_display(&bytes, max_side),
                     ImageSource::Remote(_) => Err(Error::Service(phrase!("Syntra does not download remote images. Open the link in your browser.", "Syntra не загружает изображения по внешним ссылкам. Откройте ссылку в браузере.").into())),
                     ImageSource::Path(path) => {
-                        let requested = path == base && max_side == 480;
-                        let (bytes, info) = image_bytes(port, &target, &base, &path, LIMIT, c).map_err(inline_image_error)?;
-                        if requested {
-                            attachment = Some(bytes.len());
-                        }
-                        if max_side <= 640 {
-                            file = Some(Arc::new(syntra_ui::effect::ImageFile { target, base, path, identity: info.id, modified_ns: info.modified_ns, bytes: info.size, max_side }));
-                        }
-                        image::for_display(&bytes, max_side)
+                        let read = decode_file(port, key, target, base, path, max_side, c);
+                        return Ok(read.unwrap_or_else(|e| Update::Image { key, image: Err(inline_image_error(e).to_string()) }).into());
                     }
                 };
-                let image = decode().map_err(|e| e.to_string());
-                match (file, image, attachment) {
-                    (Some(file), Ok(image), _) => Update::FileImage { key, file, image },
-                    (_, image, Some(bytes)) => Update::AttachmentPreview { key, bytes, image },
-                    (_, image, None) => Update::Image { key, image },
-                }
+                Update::Image { key, image: image.map_err(|e| e.to_string()) }
             }
             Effect::DiscoverIcons { project } => {
                 let Some(Check::Icon(task)) = self.check else { return Err(Error::InvalidData) };

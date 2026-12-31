@@ -321,3 +321,104 @@ fn hiding_without_paint_restarts_the_full_countdown_on_explicit_return() {
         assert!(matches!(a.take_effects().last(), Some(Effect::Update(UpdateRequest::Restart))));
     }
 }
+
+fn notice_status(version: &str, phase: Phase) -> Status {
+    Status { phase, release: Some(Release { version: version.into(), notes: (0..100).map(|i| format!("- Item {i}\n")).collect() }), ..Status::default() }
+}
+
+#[test]
+fn startup_offer_is_nonmodal_opt_in_and_dismissed_per_version() {
+    use update_notice::Op;
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let focused = a.current();
+    let mut offer = notice_status("1.0.0", Phase::Available);
+    a.settings.auto_updates = false;
+    a.update_status(offer.clone());
+    frame(&mut a, 1200.);
+    assert!(a.update_notice.bounds.is_none());
+    a.settings.auto_updates = true;
+    offer.managed = true;
+    a.update_status(offer.clone());
+    frame(&mut a, 1200.);
+    assert!(a.update_notice.bounds.is_none());
+    offer.managed = false;
+    a.show(Panel::Settings, Rect::default());
+    a.update_status(offer.clone());
+    frame(&mut a, 1200.);
+    assert!(a.update_notice.bounds.is_none());
+    a.popup = None;
+    frame(&mut a, 1200.);
+    assert!(a.update_notice.bounds.is_some());
+    assert_eq!(a.current(), focused);
+    let later = Action::UpdateNotice("1.0.0".into(), Op::Later);
+    let rect = button(&a, &later);
+    drag(&mut a, &mut cx, later.clone(), rect.x + 3., rect.y + 4., None);
+    a.update_status(offer);
+    frame(&mut a, 1200.);
+    assert!(a.update_notice.bounds.is_none());
+    assert!(a.update_available());
+    a.update_status(notice_status("1.1.0", Phase::Available));
+    frame(&mut a, 1200.);
+    assert!(a.update_notice.bounds.is_some());
+    a.run(later, Rect::default(), &mut cx);
+    frame(&mut a, 1200.);
+    assert!(a.update_notice.bounds.is_some());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Update(_))));
+}
+
+#[test]
+fn update_notice_scrolls_notes_and_only_runs_the_current_version_action() {
+    use update_notice::Op;
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    a.settings.reduce_motion = true;
+    a.update_status(notice_status("1.0.0", Phase::Available));
+    let op = |op| Action::UpdateNotice("1.0.0".into(), op);
+    frame(&mut a, 1200.);
+    let small = a.update_notice.bounds.unwrap();
+    let action = op(Op::Notes);
+    let rect = button(&a, &action);
+    drag(&mut a, &mut cx, action, rect.x + 5., rect.y + 6., None);
+    frame(&mut a, 1200.);
+    let big = a.update_notice.bounds.unwrap();
+    assert!(big.h > small.h && (big.bottom() - small.bottom()).abs() < 1.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Text && n.name.contains("Item 0")));
+    a.event(Event::Wheel { x: big.x + 50., y: big.y + 100., dx: 0., dy: -500., precise: false, mods: Mods::NONE }, &mut cx);
+    frame(&mut a, 1200.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Text && n.name.contains("Item 99")));
+    a.take_effects();
+    let install = op(Op::Run(UpdateRequest::Install));
+    let rect = button(&a, &install);
+    drag(&mut a, &mut cx, install.clone(), rect.x + 4., rect.y + 3., None);
+    a.run(install.clone(), rect, &mut cx);
+    assert!(matches!(a.take_effects().as_slice(), [Effect::Update(UpdateRequest::Install)]));
+    a.update_status(notice_status("1.0.0", Phase::Downloading { received: 1, total: 4 }));
+    frame(&mut a, 1200.);
+    a.run(install.clone(), rect, &mut cx);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::ProgressBar && n.value.as_ref().is_some_and(|s| s.contains("25%"))));
+    a.run(op(Op::Run(UpdateRequest::Cancel)), rect, &mut cx);
+    assert!(matches!(a.take_effects().as_slice(), [Effect::Update(UpdateRequest::Cancel)]));
+    a.update_status(notice_status("1.1.0", Phase::Available));
+    frame(&mut a, 1200.);
+    a.run(install, rect, &mut cx);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Update(_))));
+}
+
+#[test]
+fn staged_notice_preserves_running_jobs_and_retry_stages() {
+    use update_notice::Op;
+    use syntra_core::update::Step;
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    a.settings.reduce_motion = true;
+    for (phase, expected) in [(Phase::Retry(Step::Verify, Failure::Verifier), UpdateRequest::Download), (Phase::Ready, UpdateRequest::WhenSafe), (Phase::Scheduled, UpdateRequest::CancelPlan)] {
+        a.update_status(notice_status("1.0.0", phase));
+        frame(&mut a, 1200.);
+        a.take_effects();
+        let action = Action::UpdateNotice("1.0.0".into(), Op::Run(expected));
+        let rect = button(&a, &action);
+        a.run(action, rect, &mut cx);
+        assert!(matches!(a.take_effects().as_slice(),[Effect::Update(req)] if *req==expected));
+    }
+}

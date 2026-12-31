@@ -181,6 +181,9 @@ fn gallery_neighbors_cross_unloaded_history_and_late_results_are_discarded() {
         .unwrap();
     key(&mut a, &mut cx, Key::Left, Mods::NONE);
     let third = take_original(&mut a);
+    a.update(Update::ExternalImage { key: first, file: TargetPath { target: entry(11).root.target, path: "/outside/11.png".into() } });
+    a.drain();
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::DecodeImage { .. })));
     a.update(Update::Image { key: second, image: Ok(original(600, 400)) });
     a.update(Update::Image { key: first, image: Ok(original(100, 50)) });
     a.update(Update::Image { key: third, image: Ok(original(320, 180)) });
@@ -354,5 +357,80 @@ fn split_during_streaming_keeps_resident_images_and_following() {
         for &texture in &resident {
             assert!(gfx.dl.instances.iter().any(|i| i.texture_id() == Some(texture)), "frame {frame}");
         }
+    }
+}
+
+#[test]
+fn markdown_screenshots_outside_the_project_open_only_on_explicit_selection() {
+    let path = "D:/screenshots/notice-1400-offer.png";
+    let file = TargetPath { target: Target::Local, path: path.into() };
+    for (inline, button) in [(true, MouseButton::Left), (false, MouseButton::Left), (false, MouseButton::Right)] {
+        let mut a = scene(1);
+        let mut cx = Window::default();
+        a.settings.language = Language::English;
+        let id = a.current().unwrap();
+        let chat = a.chats.get_mut(&id).unwrap();
+        chat.meta.provider = ProviderKind::Codex;
+        chat.meta.root = TargetPath { target: Target::Local, path: "E:/project".into() };
+        let s = chat.current_mut().unwrap();
+        let text = format!("{}[Screenshot]({path})", if inline { "!" } else { "" });
+        let block = Arc::new(syntra_core::transcript::Block { id: BlockId(0), revision: 1, at_ms: 0, body: Body::Assistant { key: "answer".into(), text, complete: true, summary: None, duration_ms: None } });
+        s.document = Document::new(vec![syntra_core::document::BlockMeta::of(&block)]);
+        s.document.supply([block]);
+        s.view = TranscriptView::new(id, ViewState::default());
+        let mut gfx = frame(&mut a, 1280.);
+        let effects = a.take_effects();
+        let (role, label) = if inline {
+            let key = effects
+                .iter()
+                .find_map(|e| match e {
+                    Effect::DecodeImage { key, source: ImageSource::Path(p), base, .. } if p == path && base == "E:/project" => Some(*key),
+                    _ => None,
+                })
+                .unwrap();
+            a.update(Update::ExternalImage { key, file: file.clone() });
+            a.frame(&mut gfx, info(1280., 720.));
+            assert!(!a.gallery.visible());
+            assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::DecodeImage { .. })));
+            (Role::Button, "View image")
+        } else {
+            (Role::Link, "Screenshot")
+        };
+        let rect = a.surface.tree.nodes.iter().find(|n| n.role == role && n.name == label).unwrap().bounds;
+        let (x, y) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+        a.event(Event::MouseDown { x, y, button, clicks: 1, mods: Mods::NONE }, &mut cx);
+        a.event(Event::MouseUp { x, y, button, mods: Mods::NONE }, &mut cx);
+        let effects = a.take_effects();
+        if inline {
+            let key = effects
+                .iter()
+                .find_map(|e| match e {
+                    Effect::DecodeImage { key, max_side: u32::MAX, .. } => Some(*key),
+                    _ => None,
+                })
+                .unwrap();
+            a.update(Update::ExternalImage { key, file: file.clone() });
+        } else {
+            let request = effects.iter().find_map(|e| if let Effect::ResolveLink { request, .. } = e { Some(*request) } else { None }).unwrap();
+            a.update(Update::Link { request, link: ResolvedLink::File { path: path.into(), directory: false, outside: true, line: None, column: None } });
+        }
+        a.drain();
+        if button == MouseButton::Right {
+            assert!(matches!(a.popup.as_ref().map(|p| &p.kind), Some(Panel::Link(..))));
+            assert!(!a.gallery.visible());
+            continue;
+        }
+        assert!(a.gallery.visible());
+        let key = a
+            .take_effects()
+            .iter()
+            .find_map(|e| match e {
+                Effect::DecodeImage { key, max_side: u32::MAX, source: ImageSource::Path(p), base, target: Target::Local } if p == path && base == path => Some(*key),
+                _ => None,
+            })
+            .unwrap();
+        a.update(Update::Image { key, image: Ok(original(320, 180)) });
+        a.frame(&mut gfx, info(1280., 720.));
+        assert_eq!(visible(&a).w, 320.);
     }
 }

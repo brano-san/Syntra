@@ -15,6 +15,7 @@ pub(super) use providers::FieldKind;
 use providers::Value;
 mod shortcuts;
 mod updates;
+pub(super) use updates::{failure as update_failure, progress as update_progress, recovery as update_recovery};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) enum Page {

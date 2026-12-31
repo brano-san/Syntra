@@ -14,6 +14,12 @@ use std::sync::Arc;
 
 use crate::model::{Draft, HostStatus, Leaf, Project, ProviderSetup, SessionEdit, SessionMeta, Settings, TextPosition, ViewState};
 
+pub fn image_path(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| ["png", "jpg", "jpeg", "ico", "gif", "webp"].iter().any(|e| ext.eq_ignore_ascii_case(e)))
+}
+
+pub const EXTERNAL_IMAGE: &str = syntra_core::phrase!("Image outside the project. Open it to view it in Syntra.", "Изображение вне проекта. Откройте его для просмотра в Syntra.");
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PhoneRequest {
     Networks,
@@ -321,6 +327,7 @@ pub enum Update {
     GalleryIndex { request: u64, entries: Option<Vec<ImageLocation>> },
     GalleryPage { request: u64, pictures: Vec<GalleryImage> },
     Image { key: u64, image: Result<DecodedImage, String> },
+    ExternalImage { key: u64, file: TargetPath },
     FileImage { key: u64, file: Arc<ImageFile>, image: DecodedImage },
     AttachmentPreview { key: u64, bytes: usize, image: Result<DecodedImage, String> },
     ImageStored { session: SessionId, key: NativeId, error: Option<String> },

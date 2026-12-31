@@ -791,6 +791,7 @@ impl App {
                 | A::Provider(..)
                 | A::About(..)
                 | A::ConfigureProvider(..)
+                | A::UpdateNotice(..)
                 | A::Setting(_)
                 | A::Connect(_)
                 | A::Check(_)
@@ -1159,6 +1160,7 @@ impl App {
             A::QuotaReminder(reset, enable) => self.set_reminder(reset, enable, now_ms()),
             A::LimitChoice(session, generation, choice) => self.effects.push(Effect::LimitChoice { session, generation, choice }),
             A::CheckReset(reset) => self.check_reset(reset),
+            A::UpdateNotice(version, op) => self.notice_action(&version, op),
             A::Reload(id) => {
                 if let Some(c) = self.chats.get_mut(&id) {
                     c.show(&mut self.effects)

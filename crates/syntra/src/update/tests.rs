@@ -5,10 +5,12 @@ use super::*;
 fn offline_backoff_is_bounded_persistent_and_reset_on_success() {
     let mut schedule = Schedule::default();
     assert_eq!(schedule.delay(10), Duration::ZERO);
+    assert_eq!(schedule.startup_delay(10), STARTUP_DELAY);
     let at = now();
     for seconds in [900, 1800, 3600, 7200, 14400, 28800, 57600, 86400, 86400] {
         schedule.record(at, false);
         assert_eq!(schedule.delay(at + 5), Duration::from_secs(seconds - 5));
+        assert_eq!(schedule.startup_delay(at + 5), Duration::from_secs(seconds - 5));
     }
     let path = std::env::temp_dir().join(format!("syntra-updates-{}-{}.json", std::process::id(), at));
     schedule.save(&path).unwrap();
@@ -19,6 +21,7 @@ fn offline_backoff_is_bounded_persistent_and_reset_on_success() {
     let restored = Schedule::read(&path);
     assert_eq!(restored.failures, 0);
     assert_eq!(restored.delay(at + 1), Duration::from_secs(DAILY - 1));
+    assert_eq!(restored.startup_delay(at + 1), STARTUP_DELAY);
     fs::remove_file(path).unwrap();
 }
 

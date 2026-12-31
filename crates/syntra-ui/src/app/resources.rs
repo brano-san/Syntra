@@ -68,9 +68,7 @@ pub(super) fn filename(path: &str) -> &str {
         name
     }
 }
-pub(super) fn image_path(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, ext)| ["png", "jpg", "jpeg", "ico", "gif", "webp"].iter().any(|e| ext.eq_ignore_ascii_case(e)))
-}
+pub(super) use crate::effect::image_path;
 pub(super) fn decode(key: u64, source: &TargetPath, max_side: u32) -> Effect {
     Effect::DecodeImage { key, target: source.target.clone(), base: source.path.to_string(), source: ImageSource::Path(source.path.to_string()), max_side }
 }
@@ -191,6 +189,16 @@ impl App {
             self.viewer_link(request, &link);
             return;
         };
+        if p.preview_image {
+            if let (Panel::Link(target, _), ResolvedLink::File { path, line: None, directory: false, .. }) = (&p.kind, &link) {
+                if image_path(path) && p.link_text.as_deref().is_some_and(image_path) {
+                    let source = TargetPath { target: target.clone(), path: path.as_str().into() };
+                    self.close_link();
+                    self.preview_file(source, None);
+                    return;
+                }
+            }
+        }
         if p.link_parent.as_ref().and_then(|p| p.viewer.as_ref()).is_some_and(|v| v.can_follow(request, &link)) {
             self.popup = p.link_parent.take().map(|p| *p);
             if let Some(after) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()).and_then(|v| v.navigate_after.take()).filter(|after| *after > Instant::now()) {

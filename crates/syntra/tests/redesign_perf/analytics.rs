@@ -574,3 +574,58 @@ fn import_coverage_examples() {
         capture(&mut screen, &format!("import-{name}"), w, h);
     }
 }
+
+#[test]
+#[ignore = "D3D11 update notice snapshots"]
+fn update_notice_at_startup() {
+    use syntra_core::update::{Phase, Release, Status, Step, Failure};
+    for (w, h, dpi, lang) in [(1400, 900, 1., Language::Russian), (960, 820, 1.25, Language::English), (540, 920, 1.5, Language::Russian), (640, 420, 1., Language::English)] {
+        let ru = lang == Language::Russian;
+        let (mut scene, updates) = if ru {
+            fixture::workspace_at(Case::One, lang, 5000)
+        } else {
+            let settings = Settings { language: lang, theme: ThemeChoice::Light, ..Settings::default() };
+            let snapshot = syntra_ui::effect::Snapshot { settings, targets: vec![Target::Local], ..Default::default() };
+            (Scene(App::new(false), None, None), vec![Update::Loaded(Box::new(snapshot))])
+        };
+        let mut desk = stage::Desk::default();
+        let mut screen = Offscreen::new(w, h, dpi, false).unwrap();
+        frame(&mut scene, &mut screen);
+        for u in updates {
+            scene.0.update(u);
+        }
+        let notes = if ru {
+            "## Что изменилось\n- В списке агентов можно сворачивать группы.\n- Скачивание обновления продолжается с места остановки.\n- В поиске появились фильтры по статусу."
+        } else {
+            "## Changes\n- Collapse groups in the agents menu.\n- Resume an interrupted download.\n- Filter search results by status."
+        };
+        let status = |phase| Status { phase, release: Some(Release { version: "0.7.0".into(), notes: notes.into() }), ..Status::default() };
+        let start = Instant::now();
+        for (i, (name, phase)) in
+            [("offer", Phase::Available), ("notes", Phase::Available), ("download", Phase::Downloading { received: 3_120_000, total: 8_000_000 }), ("retry", Phase::Retry(Step::Download, Failure::Network)), ("ready", Phase::Ready)].into_iter().enumerate()
+        {
+            scene.0.update_status(status(phase));
+            if name == "notes" {
+                let tree = scene.accessibility().unwrap();
+                let button = tree.nodes.iter().find(|n| n.role == Role::Button && n.name == if ru { "Что нового" } else { "What’s new" }).unwrap();
+                scene.event(Event::A11yInvoke(button.id), &mut desk);
+            }
+            for ms in [0, 250] {
+                scene.1 = Some(start + Duration::from_millis(i as u64 * 300 + ms));
+                frame(&mut scene, &mut screen);
+            }
+            let tree = scene.accessibility().unwrap();
+            let notice = tree.nodes.iter().find(|n| n.role == Role::Alert && n.name.contains("0.7.0")).unwrap();
+            assert!(notice.bounds.x >= 0. && notice.bounds.right() <= w as f32 && notice.bounds.bottom() <= h as f32);
+            if name == "offer" {
+                for input in tree.nodes.iter().filter(|n| n.role == Role::Edit && n.focusable) {
+                    assert!(notice.bounds.bottom() <= input.bounds.y || notice.bounds.y >= input.bounds.bottom(), "notice {:?} overlaps input {:?}", notice.bounds, input.bounds);
+                }
+            }
+            if name == "notes" {
+                assert!(tree.nodes.iter().any(|n| n.role == Role::Text && n.name.contains(if ru { "группы" } else { "groups" })));
+            }
+            capture(&mut screen, &format!("notice-{w}-{name}"), w, h);
+        }
+    }
+}

@@ -175,6 +175,19 @@ impl Gallery {
         }
     }
 
+    pub(super) fn external(&mut self, key: u64, file: TargetPath, out: &mut Vec<Effect>) {
+        let Some(v) = self.viewer.as_mut().filter(|v| v.key == key) else { return };
+        let Some(location) = v.entries.get(v.position) else { return };
+        let Some(pic) = v.pictures.iter_mut().find(|p| p.location == *location) else { return };
+        if !matches!(&pic.source, ImageSource::Path(path) if path != pic.root.path.as_ref()) || file.target != pic.root.target || !resources::image_path(&file.path) {
+            v.error = Some(syntra_core::phrase!("Cannot open this image. Check the file path and format.", "Не удалось открыть изображение. Проверьте путь и формат файла.").into());
+            return;
+        }
+        pic.source = ImageSource::Path(file.path.to_string());
+        pic.root = file;
+        v.decode(out);
+    }
+
     pub(super) fn receive(&mut self, key: u64, image: Result<DecodedImage, String>) {
         let Some(v) = self.viewer.as_mut().filter(|v| v.key == key) else { return };
         match image {

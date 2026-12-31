@@ -157,7 +157,7 @@ fn panes_reveal_the_request_and_unread_result_without_consuming_a_draft() {
 }
 
 #[test]
-fn completed_group_folds_and_the_popup_tracks_the_selected_session_across_changes() {
+fn completed_chats_are_direct_rows_and_the_popup_tracks_the_selected_session_across_changes() {
     let (mut a, [_, _, error, done]) = panes();
     let mut cx = Window::default();
     a.settings.language = Language::English;
@@ -166,13 +166,12 @@ fn completed_group_folds_and_the_popup_tracks_the_selected_session_across_change
     frame(&mut a, 1280.);
     assert_eq!(a.navigation.working, vec![done]);
     assert_eq!(a.navigation.work_groups().next().unwrap().0, WorkGroup::Finished);
-    let group = Action::FoldWorkGroup(WorkGroup::Finished);
-    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "Done · 1" && n.expanded == Some(true)));
-    click(&mut a, &mut cx, group.clone());
-    frame(&mut a, 1280.);
-    assert!(!a.surface.actions.iter().any(|(_, action, _)| *action == Action::Working(done)));
-    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "Done · 1" && n.expanded == Some(false)));
-    click(&mut a, &mut cx, Action::Open(Panel::Working(0)));
+    assert_eq!(a.navigation.work_rows.as_slice(), [navigation::WorkRow::Chat(done)]);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "Working  0"));
+    assert!(!a.surface.tree.nodes.iter().any(|n| n.name == "Done · 1"));
+    assert!(a.surface.actions.iter().any(|(_, action, _)| *action == Action::Working(done)));
+    assert_eq!(a.chats[&done].work_state(), L::ChatFinished);
+    a.show(Panel::Working(0), Rect::default());
     update(&mut a, error, vec![result(TurnOutcome::Unknown)]);
     frame(&mut a, 1280.);
     let popup = a.popup.as_ref().unwrap();

@@ -35,6 +35,7 @@ impl App {
     pub fn update_status(&mut self, status: Status) {
         if self.updates.release != status.release {
             self.preferences.notes = 0;
+            self.update_notice.release_changed(status.release.as_ref());
         }
         if status.phase != self.updates.phase {
             self.pause_update_timer();
@@ -202,6 +203,10 @@ impl App {
         {
             return;
         }
+        self.execute_update(request);
+    }
+
+    pub(in crate::app) fn execute_update(&mut self, request: UpdateRequest) {
         match request {
             UpdateRequest::Restart => self.restart_effects(),
             UpdateRequest::StopAndUpdate => self.preferences.restart_stops = Some(self.stoppable_work()),
@@ -292,7 +297,7 @@ impl App {
         } else {
             let on = self.auto_updates();
             let mut toggle = Item::new(say("Check for updates automatically", "Проверять обновления автоматически"), A::Setting(Setting::AutoUpdates))
-                .help(say("Check daily. Downloads start only on request.", "Проверять раз в день. Скачивать только по запросу."))
+                .help(say("Check at startup and daily. Downloads start only on request.", "Проверять при запуске и раз в день. Скачивать только по запросу."))
                 .value(l.t(if on { L::On } else { L::Off }));
             toggle.checked = Some(on);
             rows.push(toggle);
@@ -365,7 +370,7 @@ impl App {
     }
 }
 
-fn progress(received: u64, total: u64, lang: Lang) -> String {
+pub(in crate::app) fn progress(received: u64, total: u64, lang: Lang) -> String {
     let unit = if lang.0 { "МБ" } else { "MB" };
     let mb = |bytes| bytes as f64 / 1_000_000.;
     let value = if total > 0 {
@@ -381,7 +386,7 @@ fn progress(received: u64, total: u64, lang: Lang) -> String {
     }
 }
 
-fn recovery(error: Failure, l: Lang) -> &'static str {
+pub(in crate::app) fn recovery(error: Failure, l: Lang) -> &'static str {
     let (en, ru) = match error {
         Failure::Network => ("Check your internet connection and retry.", "Проверьте подключение к интернету и повторите проверку."),
         Failure::Invalid => ("Check again later for valid release data.", "Повторите проверку позже, чтобы получить корректные данные о версии."),
@@ -400,7 +405,7 @@ fn recovery(error: Failure, l: Lang) -> &'static str {
     }
 }
 
-fn failure(error: Failure, l: Lang) -> &'static str {
+pub(in crate::app) fn failure(error: Failure, l: Lang) -> &'static str {
     let (en, ru) = match error {
         Failure::Network => ("Could not reach the update server", "Нет связи с сервером обновлений"),
         Failure::Invalid => ("Invalid update data", "Некорректные данные обновления"),

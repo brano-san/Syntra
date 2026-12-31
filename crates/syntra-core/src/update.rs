@@ -1,7 +1,8 @@
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Request {
     Check,
     Download,
+    Install,
     Cancel,
     Restart,
     WhenSafe,

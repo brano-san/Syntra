@@ -116,6 +116,10 @@ fn resolution_and_automatic_image_requests_do_not_open_external_files() {
     assert_eq!(work.stats.load(Ordering::Relaxed), 0);
     let uri = if cfg!(windows) { "file:///C:/other/a%20b.png" } else { "file:///other/a%20b.png" };
     assert!(matches!(resolve(uri), Update::Link { link: ResolvedLink::File { outside: true, .. }, .. }));
+    for path in [uri, ELSEWHERE] {
+        runtime.effect(Effect::DecodeImage { key: 42, target: Target::Local, base: ROOT.into(), source: ImageSource::Path(path.into()), max_side: 640 }).unwrap();
+        assert!(matches!(next(), Update::ExternalImage { key: 42, file } if file.target == Target::Local && file.path.as_ref() == ELSEWHERE));
+    }
     let long = "x".repeat(8192);
     for path in invalid.into_iter().chain(["../other/a b.png", "folder/../alias.png", "a\u{202e}.png", &long]) {
         runtime.effect(Effect::DecodeImage { key: 1, target: Target::Local, base: ROOT.into(), source: ImageSource::Path(path.into()), max_side: 32 }).unwrap();

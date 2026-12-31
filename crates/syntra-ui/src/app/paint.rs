@@ -84,6 +84,7 @@ impl Surface {
         std::mem::discriminant(&a).hash(&mut hasher);
         match &a {
             Action::WorkerControl(op) => op.hash(&mut hasher),
+            Action::UpdateNotice(version, op) => (version, op).hash(&mut hasher),
             Action::Stream(id, child) => (id, child).hash(&mut hasher),
             Action::InspectWorker(id, run) => (id, run).hash(&mut hasher),
             Action::StopGroup(id, conn, kind, runs) => (id, conn, kind, runs).hash(&mut hasher),
@@ -193,6 +194,7 @@ impl Surface {
 impl App {
     pub fn frame<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
         let focused = self.attention.frame_focus(info.focused);
+        self.update_notice.bounds = None;
         self.drain();
         self.resume_notification();
         self.usage_tick(info.now);
@@ -601,6 +603,7 @@ impl App {
             ui.pointer = self.pointer;
             self.draw_gallery(&mut ui, info.maximized);
         } else {
+            self.draw_update_notice(&mut ui);
             self.focus_and_tip(&mut ui);
             self.copy_notice(&mut ui);
         }

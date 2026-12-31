@@ -400,7 +400,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
     surface.clip(Some(before.map_or(visible, |clip| overlap(clip, visible))));
     let controls = Controls {
         pressed: match ctx.capture {
-            Some(Capture::QueueButton(action)) => Some(action),
+            Some(Capture::OverlayButton(action)) => Some(action),
             _ => None,
         },
         focus: ctx.focus,

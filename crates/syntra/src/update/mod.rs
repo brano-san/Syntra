@@ -16,7 +16,7 @@ use syntra_core::update::{Failure, Phase, Request, Status, Step};
 use syntra_gfx::diagnostics::event;
 use syntra_gfx::shell::Waker;
 
-const STARTUP_DELAY: Duration = Duration::from_secs(30);
+const STARTUP_DELAY: Duration = Duration::from_secs(3);
 const DAILY: u64 = 86400;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -60,6 +60,14 @@ impl Schedule {
             n => (900u64 << (n - 1).min(7)).min(DAILY),
         };
         Duration::from_secs(self.checked.map_or(0, |t| interval.saturating_sub(at.saturating_sub(t))))
+    }
+
+    fn startup_delay(&self, at: u64) -> Duration {
+        if self.failures == 0 {
+            STARTUP_DELAY
+        } else {
+            self.delay(at).max(STARTUP_DELAY)
+        }
     }
 
     fn record(&mut self, at: u64, ok: bool) {
@@ -113,7 +121,22 @@ impl Control {
 enum Task {
     Connect(Arc<dyn Waker>),
     Configure,
-    Run(Request, Arc<AtomicBool>),
+    Run(Request, Arc<AtomicBool>, Option<String>),
+}
+
+fn staged_phase(cache: Option<&source::Cache>, request: Request) -> Phase {
+    let scheduled = match request {
+        Request::WhenSafe | Request::Install => true,
+        Request::CancelPlan => false,
+        _ => return Phase::Ready,
+    };
+    if !cache.is_some_and(|c| c.schedule(scheduled).is_ok()) {
+        Phase::Failed(Failure::Save)
+    } else if scheduled {
+        Phase::Scheduled
+    } else {
+        Phase::Ready
+    }
 }
 
 struct Candidate(PathBuf);
@@ -167,7 +190,8 @@ impl Port {
             Request::Restart | Request::KeepRunning | Request::StopAndUpdate | Request::ConfirmStop => {}
             _ => {
                 let Some(cancel) = self.control.begin(Mode::Manual) else { return };
-                if self.requests.try_send(Task::Run(request, cancel)).is_err() {
+                let version = self.status.release.as_ref().map(|r| r.version.clone());
+                if self.requests.try_send(Task::Run(request, cancel, version)).is_err() {
                     self.control.finish();
                     self.status.phase = Phase::Failed(Failure::Busy);
                 }
@@ -285,7 +309,7 @@ impl Worker {
         if std::env::var_os("SYNTRA_UPDATE_FAILED").is_some() {
             status.phase = Phase::Failed(Failure::Restart);
         }
-        let mut next = Instant::now() + schedule.delay(now()).max(STARTUP_DELAY);
+        let mut next = Instant::now() + schedule.startup_delay(now());
         let mut offer = None;
         let mut staged = None;
         let open_cache = || crate::data_folder().ok_or(Failure::Io).and_then(|folder| source::Cache::open(&folder));
@@ -326,7 +350,14 @@ impl Worker {
             let auto = self.control.automatic.load(SeqCst) && !status.managed && staged.is_none() && !matches!(status.phase, Phase::Retry(..));
             let task = if auto { self.rx.recv_timeout(next.saturating_duration_since(Instant::now())) } else { self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected) };
             let (request, cancel) = match task {
-                Ok(Task::Run(request, cancel)) => (request, cancel),
+                Ok(Task::Run(request, cancel, version)) => {
+                    if matches!(request, Request::Install | Request::Download | Request::WhenSafe) && version.as_ref() != status.release.as_ref().map(|r| &r.version) {
+                        self.control.finish();
+                        self.notify(&status, waker.as_ref());
+                        continue;
+                    }
+                    (request, cancel)
+                }
                 Ok(_) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
@@ -370,7 +401,7 @@ impl Worker {
                         }
                     };
                 }
-            } else if request == Request::Download && !status.managed && staged.is_none() {
+            } else if matches!(request, Request::Download | Request::Install) && !status.managed && staged.is_none() {
                 if let Some(found) = &offer {
                     if cache.is_err() {
                         cache = open_cache();
@@ -391,19 +422,14 @@ impl Worker {
                         match result {
                             Ok(file) => {
                                 staged = Some(file);
-                                Phase::Ready
+                                staged_phase(cache.as_ref().ok(), request)
                             }
                             Err((step, error)) => Phase::Retry(step, error),
                         }
                     };
                 }
             } else if matches!(request, Request::WhenSafe | Request::CancelPlan) && staged.is_some() {
-                let scheduled = request == Request::WhenSafe;
-                status.phase = match cache.as_ref().map_err(|&e| e).and_then(|cache| cache.schedule(scheduled)) {
-                    Ok(()) if scheduled => Phase::Scheduled,
-                    Ok(()) => Phase::Ready,
-                    Err(_) => Phase::Failed(Failure::Save),
-                };
+                status.phase = staged_phase(cache.as_ref().ok(), request);
             }
             self.control.finish();
             self.notify(&status, waker.as_ref());

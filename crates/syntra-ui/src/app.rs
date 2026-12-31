@@ -36,6 +36,7 @@ mod transfer;
 mod export;
 mod statistics;
 mod disclosure;
+mod update_notice;
 mod comparison;
 mod fork;
 mod turn_usage;
@@ -313,6 +314,7 @@ enum Action {
     QuotaReminder(Arc<quota::Reset>, bool),
     LimitChoice(SessionId, NativeId, LimitChoice),
     CheckReset(Arc<quota::Reset>),
+    UpdateNotice(String, update_notice::Op),
     Reconnect(SessionId),
     OpenImport(Option<ProjectId>),
     Import(import::Choice),
@@ -427,6 +429,7 @@ struct Popup {
     provider_text: availability::ProviderText,
     process_info: process_usage::Info,
     link_parent: Option<Box<Popup>>,
+    preview_image: bool,
     link_text: Option<String>,
     viewer: Option<Box<viewer::Viewer>>,
     icon_choices: Option<Vec<(IconInfo, resources::ProjectIcon)>>,
@@ -486,7 +489,7 @@ enum Capture {
     Confirm(u64, Box<Action>),
     WorkerStop(u64, Box<Action>),
     Queue(SessionId, NativeId),
-    QueueButton(Box<Action>),
+    OverlayButton(Box<Action>),
     ChoiceScroll(f32),
     Scroll { owner: Option<u64>, start: f32, offset: f32, ratio: f32 },
     SideResize(SessionId),
@@ -667,6 +670,7 @@ pub struct App {
     transitions: motion::Transitions,
     settings: Settings,
     updates: syntra_core::update::Status,
+    update_notice: update_notice::Notice,
     restore_after_update: bool,
     layout: Layout,
     zoomed: Option<PaneId>,
@@ -788,6 +792,7 @@ impl App {
             transitions: Default::default(),
             settings: Settings::default(),
             updates: syntra_core::update::Status::default(),
+            update_notice: update_notice::Notice::default(),
             restore_after_update: false,
             layout: Layout::new(),
             zoomed: None,

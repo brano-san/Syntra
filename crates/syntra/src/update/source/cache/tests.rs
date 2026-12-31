@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use std::cell::Cell;
+use syntra_core::update::Request;
+use crate::update::staged_phase;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::json;
@@ -56,6 +58,7 @@ fn one_transfer_across_busy_restart_and_retry_with_verified_identity() {
     let cache = Cache::open(&fixture.folder).unwrap();
     let mut job = cache.load().unwrap().unwrap();
     assert_eq!(job.failure, Some(Failure::Busy));
+    assert_eq!(staged_phase(Some(&cache), Request::Install), Phase::Failed(Failure::Save));
     assert!(job.authenticate("0.6.0", &fixture.key).unwrap().is_some());
     assert!(job.authenticate("1.0.0", &fixture.key).unwrap().is_none());
     assert!(cache.recover().is_err());
@@ -63,7 +66,9 @@ fn one_transfer_across_busy_restart_and_retry_with_verified_identity() {
     job.step = Step::Ready;
     job.failure = None;
     cache.save(&job).unwrap();
-    cache.schedule(true).unwrap();
+    assert_eq!(staged_phase(Some(&cache), Request::Download), Phase::Ready);
+    assert!(!cache.load().unwrap().unwrap().scheduled);
+    assert_eq!(staged_phase(Some(&cache), Request::Install), Phase::Scheduled);
     drop(cache);
     let cache = Cache::open(&fixture.folder).unwrap();
     let mut job = cache.load().unwrap().unwrap();
@@ -72,7 +77,7 @@ fn one_transfer_across_busy_restart_and_retry_with_verified_identity() {
     assert_eq!(count.get(), 1);
     job.digest = "d".repeat(64);
     assert!(job.authenticate("0.6.0", &fixture.key).is_err());
-    cache.schedule(false).unwrap();
+    assert_eq!(staged_phase(Some(&cache), Request::CancelPlan), Phase::Ready);
     assert!(!cache.load().unwrap().unwrap().scheduled);
 }
 
