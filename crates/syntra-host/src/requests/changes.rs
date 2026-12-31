@@ -17,6 +17,8 @@ use windows::Watch;
 
 mod scan;
 mod worktrees;
+mod copies;
+pub(super) use copies::execute as create_copy;
 mod diff;
 mod targets;
 mod edit;
@@ -91,6 +93,10 @@ fn worktree(root: &str) -> Option<PathBuf> {
     canonical.ancestors().find(|dir| dir.join(".git").exists()).map(Path::to_owned)
 }
 
+pub fn unfinished_copy(folder: &str) -> bool {
+    worktree(folder).is_some_and(|root| worktrees::unwritten(&root))
+}
+
 fn linked_git_dir(root: &Path) -> Option<PathBuf> {
     let marker = root.join(".git");
     let meta = marker.symlink_metadata().ok()?;
@@ -111,6 +117,10 @@ pub(super) fn inspect(cwd: &str, query: GitQuery, stop: &AtomicBool) -> Result<G
     let root = worktree(cwd).ok_or_else(|| HostError::new(HostErrorKind::Unsupported, "Git worktree unavailable"))?;
     match query {
         GitQuery::Worktrees => Ok(GitData::Worktrees(worktrees::list(&scan::Git::new(&root, stop)?)?)),
+        GitQuery::Copies => {
+            let copies = worktrees::copies(&scan::Git::new(&root, stop)?)?;
+            Ok(GitData::Copies { root: root.to_str().ok_or_else(invalid)?.to_owned(), copies })
+        }
         GitQuery::VerifyWorktree(tree) => {
             worktrees::verify(&scan::Git::new(&root, stop)?, &tree, stop)?;
             Ok(GitData::Verified(tree))

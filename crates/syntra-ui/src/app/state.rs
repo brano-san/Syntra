@@ -3,10 +3,8 @@ impl App {
     fn apply_image(&mut self, key: u64, image: Result<DecodedImage, String>) {
         self.image_files.forget(key);
         self.images.retain(|(pending, _)| *pending != key);
-        for id in self.visible_session_ids().collect::<Vec<_>>() {
-            if let Some(stream) = self.chats.get_mut(&id).and_then(Chat::current_mut) {
-                stream.view.image_changed(key);
-            }
+        for stream in self.chats.values_mut().flat_map(|chat| chat.streams.values_mut()) {
+            stream.view.image_changed(key);
         }
         self.image_info.retain(|i| i.key != key);
         if self.image_info.len() >= 1024 {
@@ -364,7 +362,7 @@ impl App {
                 }
                 if matches!(self.popup.as_ref().map(|p| &p.kind), Some(Panel::Diff(_))) {
                     self.diff_result(request, data, reason);
-                } else {
+                } else if !self.copy_source(request, data.as_ref(), reason.as_deref()) {
                     self.worktree_result(request, data, reason);
                 }
             }
@@ -729,7 +727,11 @@ impl App {
                 let pending = self.folders.iter().position(|f| f.project.is_none_or(|p| p == project) && root == Some(&f.root));
                 if let Some(PendingFolder { project: parent, session, .. }) = pending.and_then(|i| self.folders.remove(i)) {
                     if let Some(id) = session.filter(|id| self.chats.get(id).is_some_and(|c| !c.started)) {
+                        let tab = self.layout.session_tab(id);
                         self.choose(id, Choice::Workspace(project, workspace));
+                        if let Some(moved) = tab.and_then(|tab| self.session(tab)).filter(|moved| *moved != id) {
+                            self.copy_moved(id, moved);
+                        }
                     } else if parent.is_none() && session.is_none() {
                         if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) {
                             self.import_folder_added(project, workspace);

@@ -201,6 +201,12 @@ impl TexturePool {
         &self.missing
     }
 
+    pub fn miss(&mut self, key: u64) {
+        if !self.missing.contains(&key) {
+            self.missing.push(key);
+        }
+    }
+
     pub fn take_missing(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.missing)
     }

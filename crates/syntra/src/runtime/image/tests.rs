@@ -253,6 +253,19 @@ fn jpeg_modes_and_incomplete_scan() {
 }
 
 #[test]
+fn bytes_after_the_first_complete_image_do_not_damage_it() {
+    for image in [jpeg_blocks(1, false, None, 0), jpeg_blocks(3, true, None, 6), animated_gif()] {
+        let expected = decode(&image, 32).unwrap();
+        for tail in [b"\0".as_slice(), b"SEFH maker data \xff\xd9", b";", &image] {
+            let actual = decode(&[&image, tail].concat(), 32).unwrap();
+            assert_eq!((actual.width, actual.height, actual.original), (expected.width, expected.height, expected.original));
+            assert_eq!(actual.rgba, expected.rgba);
+        }
+        assert!(decode(&[&image[..image.len() - 2], b"\0maker data".as_slice()].concat(), 32).is_err());
+    }
+}
+
+#[test]
 fn exif_rotates_and_mirrors_both_endian_orders() {
     let orders = [[1, 2, 3, 4, 5, 6], [3, 2, 1, 6, 5, 4], [6, 5, 4, 3, 2, 1], [4, 5, 6, 1, 2, 3], [1, 4, 2, 5, 3, 6], [4, 1, 5, 2, 6, 3], [6, 3, 5, 2, 4, 1], [3, 6, 2, 5, 1, 4]];
     for (index, order) in orders.into_iter().enumerate() {

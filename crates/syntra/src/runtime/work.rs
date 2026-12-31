@@ -27,7 +27,7 @@ impl Cancellation {
         }
     }
 
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
 }
@@ -658,6 +658,17 @@ impl Engine {
         }
     }
 
+    pub(super) fn cancel_utility(&mut self, request: u64) {
+        let key = Key::Utility(request);
+        let waiting = self.pool.deferred.len();
+        self.pool.deferred.retain(|(_, effect, _)| Key::of(effect) != key);
+        if self.pool.deferred.len() < waiting {
+            self.work_failed(key, Error::Service(syntra_core::git::COPY_CANCELLED.into()));
+        } else {
+            self.pool.cancel(key);
+        }
+    }
+
     pub(super) fn completed(&mut self, job: Completed) {
         let Some((key, cancel, _)) = self.pool.pending.remove(&job.id) else { return };
         self.pool.utilities.remove(&job.id);
@@ -677,7 +688,11 @@ impl Engine {
                 }
             }
         }
-        if cancel.check().is_err() && !matches!(key, Key::Export(_)) {
+        if cancel.check().is_err() && !matches!(key, Key::Export(_) | Key::Utility(_)) {
+            return;
+        }
+        if cancel.check().is_err() && matches!((&key, &job.result), (Key::Utility(_), Err(Error::Cancelled))) {
+            self.work_failed(key, Error::Service(syntra_core::git::COPY_CANCELLED.into()));
             return;
         }
         if key == Key::Git {
@@ -888,7 +903,17 @@ fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limi
     if info.size > limit as u64 {
         return Err(Error::TooLarge);
     }
-    let relative = Path::new(path).strip_prefix(base).ok().and_then(Path::to_str).filter(|s| !s.is_empty()).unwrap_or(path);
+    let relative = if path == base {
+        root.clone()
+    } else {
+        let absolute = path.starts_with('/') || Path::new(path).is_absolute();
+        let textual = [base, root.as_str()].into_iter().find_map(|root| below(target, root, path));
+        match textual {
+            Some(textual) => textual,
+            None if absolute => aliased(port, target, &root, path, cancel)?.unwrap_or_else(|| path.to_owned()),
+            None => path.to_owned(),
+        }
+    };
     let name = if relative.split(['/', '\\']).any(|s| s == "..") {
         let mut parts = Vec::new();
         for part in relative.split(['/', '\\']) {
@@ -902,7 +927,7 @@ fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limi
         }
         parts.join("/")
     } else {
-        relative.to_owned()
+        relative
     };
     Ok((TargetPath { target: target.clone(), path: root.into() }, name, info.size))
 }
@@ -931,6 +956,36 @@ fn inside(port: &dyn WorkPort, target: &Target, base: &str, path: &str, cancel: 
         Err(Error::Cancelled) => Err(Error::Cancelled),
         Err(_) => Ok(false),
     }
+}
+
+fn slash(target: &Target) -> impl Fn(char) -> bool {
+    let windows = cfg!(windows) && target.is_local();
+    move |c| c == '/' || windows && c == '\\'
+}
+
+fn below(target: &Target, root: &str, path: &str) -> Option<String> {
+    let windows = cfg!(windows) && target.is_local();
+    if path.starts_with('/') != root.starts_with('/') {
+        return None;
+    }
+    let parts = |path: &str| path.split(slash(target)).filter(|part| !matches!(*part, "" | ".")).map(str::to_owned).collect::<Vec<_>>();
+    let (root, path) = (parts(root), parts(path));
+    let same = |(one, other): (&String, &String)| one == other || windows && one.to_lowercase() == other.to_lowercase();
+    if path.len() <= root.len() || !root.iter().zip(&path).all(same) {
+        return None;
+    }
+    Some(path[root.len()..].join("/"))
+}
+
+fn aliased(port: &dyn WorkPort, target: &Target, root: &str, path: &str, cancel: &Cancellation) -> Result<Option<String>> {
+    for (at, _) in path.match_indices(slash(target)).skip(1).take(64) {
+        match stat(port, target, path[..at].to_owned(), None, cancel) {
+            Ok(found) if found.directory && within(target, root, &found.path) => return Ok(if within(target, &found.path, root) { below(target, &path[..at], path) } else { None }),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn within(target: &Target, root: &str, path: &str) -> bool {

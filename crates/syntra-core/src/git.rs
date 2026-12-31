@@ -1,3 +1,4 @@
+use crate::phrase;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -76,6 +77,46 @@ pub struct Worktree {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingCopy {
+    pub tree: Worktree,
+    pub incomplete: bool,
+    pub main: bool,
+    pub locked: bool,
+}
+
+pub const COPY_CANCELLED: &str = phrase!("Creation cancelled. No folder or branch was created.", "Создание отменено. Папка и ветка не созданы.");
+pub const COPY_UNFINISHED: &str = phrase!("Git did not write all files. An unfinished copy remains on disk.", "Git записал не все файлы. На диске осталась незавершённая копия.");
+pub const COPY_CONFLICT: &str =
+    phrase!("A file already existed where Git was going to write its own. The existing file was kept. An unfinished copy remains on disk.", "На месте файла, который записывал Git, уже был другой. Он сохранён без изменений. На диске осталась незавершённая копия.");
+pub const COPY_TIMED_OUT: &str = phrase!("Git did not finish in 30 minutes and was stopped. An unfinished copy remains on disk.", "Git не закончил за 30 минут и остановлен. На диске осталась незавершённая копия.");
+pub const COPY_FAILED: &str = phrase!("Git wrote all files but did not finish the last step, possibly a hook. The copy remains on disk.", "Git записал все файлы, но не завершил последний шаг, возможно хук. Копия осталась на диске.");
+pub const COPY_BRANCH_ONLY: &str = phrase!("Git did not create the folder, but the repository now has the branch.", "Git не создал папку, но ветка уже есть в репозитории.");
+pub const BRANCH_EXISTS: &str = phrase!("A branch with this or a conflicting name already exists. Choose another name.", "Ветка с таким или конфликтующим именем уже есть. Выберите другое имя.");
+
+pub fn settled(message: &str) -> bool {
+    [COPY_CANCELLED, COPY_BRANCH_ONLY, BRANCH_EXISTS].contains(&message) || leaves_folder(message)
+}
+
+pub fn leaves_folder(message: &str) -> bool {
+    message == COPY_FAILED || leaves_unfinished(message)
+}
+
+pub fn leaves_unfinished(message: &str) -> bool {
+    [COPY_UNFINISHED, COPY_CONFLICT, COPY_TIMED_OUT].contains(&message)
+}
+
+pub fn valid_branch(name: &str) -> bool {
+    name.len() <= 128
+        && name != "HEAD"
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+        && name.split('/').all(|part| !part.is_empty() && !part.starts_with(['.', '-']) && !part.ends_with('.') && !part.ends_with(".lock") && !part.contains(".."))
+}
+
+pub fn copy_folder(repository: &str, name: &str) -> String {
+    format!("{repository}-{}", name.replace('/', "-"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffLine {
     pub before: Option<u32>,
     pub after: Option<u32>,
@@ -101,6 +142,7 @@ pub enum GitQuery {
     Diff { worktree: String, path: String },
     ReviewTargets,
     ReviewBase,
+    Copies,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +173,7 @@ pub enum GitData {
     Edit(Box<EditResult>),
     ReviewTargets(Box<ReviewTargets>),
     ReviewBase(ReviewBase),
+    Copies { root: String, copies: Vec<WorkingCopy> },
 }
 
 impl GitData {
@@ -138,6 +181,7 @@ impl GitData {
         let size = |tree: &Worktree| tree.path.capacity() + tree.head.capacity() + tree.branch.as_ref().map_or(0, String::capacity) + size_of::<Worktree>();
         match self {
             Self::Worktrees(trees) => trees.iter().map(size).sum(),
+            Self::Copies { root, copies } => root.capacity() + copies.iter().map(|copy| size(&copy.tree) + size_of::<WorkingCopy>()).sum::<usize>(),
             Self::Verified(tree) => size(tree),
             Self::ReviewTargets(targets) => targets.branches.iter().map(|name| name.capacity() + size_of::<String>()).sum::<usize>() + targets.commits.iter().map(|commit| commit.sha.capacity() + commit.title.capacity() + size_of::<ReviewCommit>()).sum::<usize>(),
             Self::ReviewBase(base) => base.commit.capacity() + base.against.capacity() + size_of::<ReviewBase>(),

@@ -229,8 +229,13 @@ impl App {
         if !matches!(self.popup.as_ref().map(|p| &p.kind), Some(Panel::ProjectIcons(_))) {
             self.released_textures.append(&mut self.icon_previews);
         }
+        let released = std::mem::take(&mut self.released_textures);
+        for &key in &released {
+            gfx.textures.release(key);
+        }
+        let (mut stored, mut failed) = (Vec::new(), Vec::new());
         for (key, image) in std::mem::take(&mut self.images) {
-            if self.released_textures.contains(&key) {
+            if released.contains(&key) {
                 continue;
             }
             if let Err(error) = gfx.textures.insert_preview(key, image.width, image.height, image.rgba) {
@@ -242,19 +247,21 @@ impl App {
                         info.height = 0;
                         info.error = Some(
                             match error {
-                                syntra_gfx::texture::TextureError::Budget => syntra_core::phrase!("Insufficient image memory. Open a lower-resolution copy.", "Недостаточно памяти для изображения. Откройте копию с меньшим разрешением."),
+                                syntra_gfx::texture::TextureError::Budget => gallery::IMAGE_MEMORY,
                                 _ => syntra_core::phrase!("Could not prepare the image for display. Reopen the viewer.", "Не удалось подготовить изображение к показу. Откройте просмотр заново."),
                             }
                             .into(),
                         );
                     }
                 } else {
-                    self.error(self.lang().t(L::IconError))
+                    failed.push(key);
                 }
+            } else {
+                stored.push(key);
             }
         }
-        for key in self.released_textures.drain(..) {
-            gfx.textures.release(key);
+        if !stored.is_empty() || !failed.is_empty() {
+            self.settle_icons(&gfx.textures, &stored, &failed);
         }
         let l = self.lang();
         let mut ui = Ui {
@@ -608,6 +615,7 @@ impl App {
             ui.wake_in(next)
         }
         self.budget();
+        self.restore_missing_icons(&ui.gfx.textures.take_missing());
         if !self.navigation.hidden && !self.image_info.is_empty() {
             self.image_files.check(&mut ui, &mut self.effects);
         }

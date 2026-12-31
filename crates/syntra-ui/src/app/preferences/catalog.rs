@@ -224,6 +224,12 @@ impl App {
                     v.git_untracked,
                     Setting::Untracked,
                 ),
+                switch(
+                    say("Create working copies", "Создание рабочих копий"),
+                    say("Offer a Git working copy with its own branch in the project menu of a new chat", "Предлагать рабочую копию Git с отдельной веткой в меню проекта нового чата"),
+                    v.chat_copies,
+                    Setting::ChatCopies,
+                ),
             ],
             Page::Alerts => vec![
                 switch(say("Desktop notifications", "Системные уведомления"), say("Notify about events in live conversations", "Только о новых событиях в чатах"), v.notifications.desktop, Setting::NotifyDesktop),

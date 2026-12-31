@@ -13,6 +13,7 @@ mod error;
 
 pub use client::{HostEvent, HostHandle};
 pub use requests::regular::{icon_file, icon_entries};
+pub use requests::unfinished_copy;
 
 use proto::{HostError, HostErrorKind};
 
@@ -21,7 +22,7 @@ impl HostError {
         Self { kind, message: message.into() }
     }
 
-    fn cancelled() -> Self {
+    pub fn cancelled() -> Self {
         Self::new(HostErrorKind::Cancelled, "cancelled")
     }
 }

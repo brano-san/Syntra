@@ -91,8 +91,9 @@ fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspecti
     let id = host.request(Request::ProcessUsage);
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let profile = Request::ReadProfileImage { root: "/repo".into(), path: "a.png".into(), live: (syntra_core::event::ProviderKind::Codex, None), login: 1, at_ms: 1, offset: 0, expected: None };
-    let targets = [GitQuery::ReviewTargets, GitQuery::ReviewBase].map(|query| Request::ReadGit { cwd: "/repo".into(), query });
-    for (version, request) in [4, 9].into_iter().flat_map(|version| targets.iter().chain([&profile]).map(move |request| (version, request.clone()))) {
+    let branch = Request::Utility { cwd: "/repo".into(), operation: syntra_core::command::Utility::WorktreeBranch("one".into()) };
+    let queries = [GitQuery::ReviewTargets, GitQuery::ReviewBase, GitQuery::Copies].map(|query| Request::ReadGit { cwd: "/repo".into(), query });
+    for (version, request) in [4, 10].into_iter().flat_map(|version| queries.iter().chain([&profile, &branch]).map(move |request| (version, request.clone()))) {
         negotiated.store(version, Ordering::Release);
         let id = host.request(request);
         assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));

@@ -1,7 +1,7 @@
 use crate::frame::FrameError;
 use crate::proto::{HostError, HostErrorKind};
 use std::{fmt, io};
-use syntra_core::phrase;
+use syntra_core::{git, phrase};
 
 impl From<io::Error> for HostError {
     fn from(error: io::Error) -> Self {
@@ -72,6 +72,17 @@ impl fmt::Display for HostError {
             "invalid environment key" | "invalid PATH" => phrase!("The launch environment is invalid. Check variable names and PATH.", "Неверные переменные окружения. Проверьте имена переменных и PATH."),
             "Git worktree unavailable" => phrase!("Cannot locate a Git worktree. Check that the selected folder belongs to a repository.", "Не найдена рабочая копия Git. Проверьте, что выбранная папка входит в репозиторий."),
             "Git worktree creation failed" => phrase!("Git could not create the worktree. Check HEAD and write access to the parent folder.", "Git не создал рабочую копию. Проверьте наличие коммита HEAD и права на запись в родительской папке."),
+            "Git worktree unfinished" => git::COPY_UNFINISHED,
+            "Git worktree has existing files" => git::COPY_CONFLICT,
+            "Git branch without worktree" => git::COPY_BRANCH_ONLY,
+            "Git worktree created with errors" => git::COPY_FAILED,
+            "Git worktree timed out" => git::COPY_TIMED_OUT,
+            "Git branch exists" => git::BRANCH_EXISTS,
+            "invalid branch name" => phrase!("Git does not accept this branch name. Use letters, digits, dots, dashes, underscores and slashes.", "Git не примет такое имя ветки. Используйте буквы, цифры, точки, дефисы, подчёркивания и косую черту."),
+            "Git worktree incomplete" => {
+                phrase!("Git has not finished this copy, so files are missing. It cannot be connected.", "Git не закончил эту копию, часть файлов отсутствует. Подключить её нельзя.")
+            }
+
             "Git command failed" => phrase!("Git returned an error. Check repository access and run git status in the selected environment.", "Git завершился с ошибкой. Проверьте доступ к репозиторию и выполните git status в выбранной среде."),
             "invalid or changed Git selection" => phrase!("The Git selection changed or is no longer available. Refresh changes and select it again.", "Выбранные данные Git изменились или недоступны. Обновите список изменений и повторите выбор."),
             "Git cache unavailable" => phrase!("The Git status cache is unavailable. Restart Syntra to reload it.", "Кэш состояния Git недоступен. Перезапустите Syntra для его обновления."),
@@ -118,8 +129,9 @@ impl fmt::Display for HostError {
                 phrase!("The host cannot start another task. Wait for active tasks to finish and check the connection.", "Исполнитель не может запустить ещё одну задачу. Дождитесь окончания текущих задач и проверьте подключение.")
             }
             "incompatible host protocol"
-            | "Profile images require host protocol 10"
-            | "Review targets require host protocol 10"
+            | "working copies require a newer host protocol"
+            | "Profile images require host protocol 11"
+            | "Review targets require host protocol 11"
             | "File review requires host protocol 5"
             | "Git inspection requires host protocol 4"
             | "Commands require host protocol 3"

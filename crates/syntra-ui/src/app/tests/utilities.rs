@@ -10,6 +10,14 @@ fn invoke(a: &mut App, command: &str) -> SessionId {
     id
 }
 
+fn only_the_copy_folder_is_looked_up(a: &mut App, command: &str) -> bool {
+    let effects = a.take_effects();
+    if command.starts_with("/worktree") {
+        return matches!(effects.as_slice(), [Effect::ReadGit { query: syntra_core::git::GitQuery::Copies, .. }]);
+    }
+    effects.is_empty()
+}
+
 #[test]
 fn confirmation_is_bound_to_the_source_and_draft() {
     for command in ["/logout", "/worktree test", "/cloud run test", "/feedback message", "/daemon stop"] {
@@ -17,7 +25,7 @@ fn confirmation_is_bound_to_the_source_and_draft() {
         a.take_effects();
         let id = invoke(&mut a, command);
         let token = a.popup.as_ref().unwrap().field;
-        assert!(a.take_effects().is_empty());
+        assert!(only_the_copy_folder_is_looked_up(&mut a, command));
         a.chats.get_mut(&id).unwrap().editor.insert(" changed", false);
         a.run_utility(token);
         assert!(a.take_effects().is_empty());
@@ -104,7 +112,7 @@ fn utility_validation_explains_the_specific_argument_and_never_queues_it() {
             a.run_utility(a.popup.as_ref().unwrap().field);
             let message = &a.toast.as_ref().unwrap().0;
             assert!(message.contains(if a.lang().0 { ru } else { en }), "{command}: {message}");
-            assert!(a.take_effects().is_empty());
+            assert!(only_the_copy_folder_is_looked_up(&mut a, command));
             assert_eq!(a.chats[&id].editor.draft.text, command);
         }
     }

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 pub const MAGIC: [u8; 4] = *b"SYNT";
 pub const OLDEST_VERSION: u16 = 1;
-pub const NEWEST_VERSION: u16 = 10;
+pub const COPIES_VERSION: u16 = 11;
+pub const NEWEST_VERSION: u16 = COPIES_VERSION;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const STDOUT_WINDOW: u32 = 960 << 10;
@@ -102,6 +103,13 @@ pub enum Request {
     Maintenance { launch: Launch, provider: syntra_core::event::ProviderKind, install: Option<Box<syntra_core::maintenance::Ticket>> },
     ProcessUsage,
     ReadProfileImage { root: String, path: String, live: (syntra_core::event::ProviderKind, Option<String>), login: u64, at_ms: i64, offset: u64, expected: Option<ImageStamp> },
+}
+
+impl Request {
+    pub(crate) fn needs_copies(&self) -> bool {
+        use syntra_core::{command::Utility, git::GitQuery};
+        matches!(self, Self::ReadGit { query: GitQuery::Copies, .. } | Self::Utility { operation: Utility::WorktreeBranch(_), .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

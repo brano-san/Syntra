@@ -105,6 +105,10 @@ impl Writer {
     }
 
     fn add_workspace(&mut self, project: Option<ProjectId>, root: TargetPath) -> Result<(Option<Ticket<()>>, After)> {
+        if root.target.is_local() && syntra_host::unfinished_copy(&root.path) {
+            let reason = phrase!("Git has not finished this working copy, so files are missing.", "Git не закончил эту рабочую копию, часть файлов отсутствует.");
+            return Err(Error::Service(reason.into()));
+        }
         if let Some((project, workspace)) = self.known(project, &root) {
             let added = Update::WorkspaceAdded { project, workspace };
             if let Some(mut restored) = self.projects.get(&project).filter(|p| p.archived).cloned() {

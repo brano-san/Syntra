@@ -1,5 +1,6 @@
 use super::*;
 mod prompts;
+mod copies;
 
 pub(super) fn label(provider: ProviderKind, name: &str) -> Option<L> {
     let claude = provider == ProviderKind::Claude;
@@ -45,6 +46,9 @@ pub(super) struct Dialog {
     operation: Utility,
     args: String,
     output: Option<Arc<str>>,
+    running: Option<(u64, bool)>,
+    source: copies::Source,
+    left: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for Dialog {
@@ -64,7 +68,7 @@ fn registered_workspace(app: &App, c: &Chat) -> bool {
 impl Dialog {
     fn same_source(&self, app: &App) -> bool {
         app.chats.get(&self.id).is_some_and(|c| {
-            (!matches!(self.operation, Utility::Worktree(_)) || registered_workspace(app, c))
+            (!self.operation.creates_copy() || registered_workspace(app, c))
                 && c.meta.project == self.project
                 && c.meta.provider == self.provider
                 && self.root == c.meta.root
@@ -73,6 +77,9 @@ impl Dialog {
         })
     }
     fn unchanged(&self, app: &App) -> bool {
+        if matches!(self.operation, Utility::WorktreeBranch(_)) {
+            return self.same_source(app) && app.chats.get(&self.id).is_some_and(|c| app.can_copy(c));
+        }
         self.same_source(app) && app.chats.get(&self.id).is_some_and(|c| c.scope == Scope::Foreground && c.editor.draft.revision == self.revision && c.attaching == 0 && c.editor.draft.attachments.is_empty() && c.editor.preedit.text.is_empty())
     }
 }
@@ -91,7 +98,7 @@ pub(super) fn input_error(c: &Chat, args: &str) -> Option<L> {
     }
 }
 
-fn lines(rows: &mut Vec<Item>, text: &str) {
+pub(super) fn lines(rows: &mut Vec<Item>, text: &str) {
     for part in text.lines() {
         let mut tail = part;
         while !tail.is_empty() && rows.len() < 160 {
@@ -187,6 +194,10 @@ impl App {
                 });
                 return;
             }
+            "worktree" if self.creating_copy() => {
+                self.show_running_copy();
+                return;
+            }
             "worktree" => Utility::Worktree(if args.is_empty() { format!("syntra-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()) } else { args.to_owned() }),
             "feedback" | "share" | "bug" => Utility::Report { provider, description: args.into() },
             "prompts:<name>" => Utility::Prompt(word.split_once(':').map_or("", |(_, n)| if n == "<name>" { "" } else { n }).to_owned()),
@@ -199,7 +210,10 @@ impl App {
                 return;
             }
         }
-        let dialog = Arc::new(Dialog { title, id, project: c.meta.project, root, profile, provider, operation, input, revision: c.editor.draft.revision, args: args.into(), output: None });
+        let mut dialog = Arc::new(Dialog { title, id, project: c.meta.project, root, profile, provider, operation, input, revision: c.editor.draft.revision, args: args.into(), output: None, running: None, source: Default::default(), left: None });
+        if dialog.operation.creates_copy() {
+            self.find_source(Arc::make_mut(&mut dialog));
+        }
         if matches!(dialog.operation, Utility::Prompt(_)) || matches!(&dialog.operation,Utility::Daemon(a) if a=="version") {
             self.start_utility(dialog)
         } else {
@@ -211,6 +225,10 @@ impl App {
         let l = self.lang();
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
         let mut rows = vec![Item::new(format!("{} · {}", d.provider.label(), l.target(&d.root.target)), Action::Disabled)];
+        if d.running.is_some() || d.left.is_some() || matches!(d.operation, Utility::WorktreeBranch(_)) {
+            self.copy_rows(d, p, &mut rows);
+            return rows;
+        }
         if matches!(d.operation, Utility::Worktree(_)) && d.same_source(self) && self.current() == Some(d.id) {
             rows.push(Item::new(l.t(L::ExistingTree), Action::Worktree(p.field, worktrees::Step::Browse(d.project, d.root.clone()))));
         }
@@ -267,13 +285,15 @@ impl App {
             Utility::Daemon(_) => (say("Change the local Codex daemon. Stopping or restarting it can interrupt other clients.", "Изменить состояние службы Codex. Остановка и перезапуск могут прервать работу других клиентов."), say("Apply", "Применить")),
             Utility::Worktree(name) => {
                 rows.push(Item::new(d.root.path.as_ref(), Action::Disabled));
-                rows.push(Item::new(format!("…-{name}"), Action::Disabled));
+                if !self.copy_place(d, name, &mut rows) {
+                    return rows;
+                }
                 (
                     say("Create a sibling Git worktree at HEAD (detached) and register it in this project. Checkout can run repository hooks.", "Создать соседнюю рабочую папку Git на HEAD без ветки и добавить в проект. Возможен запуск хуков Git."),
                     say("Create worktree", "Создать рабочее дерево"),
                 )
             }
-            Utility::Prompt(_) => return rows,
+            Utility::Prompt(_) | Utility::WorktreeBranch(_) => return rows,
         };
         lines(&mut rows, detail);
         if !d.input && !d.args.is_empty() {
@@ -296,6 +316,7 @@ impl App {
             if value.is_empty() {
                 let l = self.lang();
                 let reason = match d.title {
+                    L::CopyBranch => l.t(L::BranchName),
                     L::UtilityEnvironment => {
                         if l.0 {
                             "Введите ID среды или default для сброса."
@@ -326,6 +347,7 @@ impl App {
             match &mut edit.operation {
                 Utility::Report { description, .. } => *description = value.into(),
                 Utility::Cloud { prompt, .. } => *prompt = value.into(),
+                Utility::WorktreeBranch(name) => *name = value.into(),
                 _ => return,
             }
         }
@@ -357,9 +379,12 @@ impl App {
                 .values()
                 .any(|c| c.meta.provider == d.provider && c.meta.root.target == d.root.target && (c.status.turn.is_some() || c.pending.is_some() || !c.outbox.state.items.is_empty() || c.workers.active() != Default::default()))
                 .then_some(say("Before signing out, finish tasks and process queued messages for this provider in this environment.", "Перед выходом завершите задачи и обработайте очередь во всех чатах этого провайдера в этой среде.")),
+            operation if operation.creates_copy() && self.creating_copy() => Some(l.t(L::CopyBusy)),
+            Utility::WorktreeBranch(name) if !syntra_core::git::valid_branch(name) => Some(l.t(L::BranchName)),
             Utility::Worktree(_) if d.root.path.is_empty() => Some(l.t(L::Choose)),
             Utility::Worktree(name) if !valid(name) => Some(l.t(L::InvalidUtilityName)),
-            Utility::Worktree(_) if self.folders.len() >= 64 => Some(l.t(L::FolderBusy)),
+            Utility::Worktree(_) | Utility::WorktreeBranch(_) if self.folders.len() >= 64 => Some(l.t(L::FolderBusy)),
+            Utility::Worktree(name) | Utility::WorktreeBranch(name) if self.new_copy_path(&d, name).is_none() => Some(say("The folder for the copy is not known yet.", "Папка для копии ещё не определена.")),
             Utility::Prompt(name) if !name.is_empty() && !valid(name) => Some(l.t(L::InvalidUtilityName)),
             _ => None,
         };
@@ -381,18 +406,29 @@ impl App {
         }
         let request = token();
         self.effects.push(Effect::Utility { request, root: d.root.clone(), provider: d.provider, profile: d.profile, operation: d.operation.clone() });
+        if d.operation.creates_copy() {
+            self.track_copy(request, d);
+            return;
+        }
         self.utilities.pending.insert(request, d);
         self.error(if l.0 { "Команда выполняется…" } else { "Running command…" });
     }
     pub(super) fn utility_result(&mut self, request: u64, result: Result<Arc<str>, String>) {
         let Some(mut d) = self.utilities.pending.remove(&request) else { return };
+        if matches!(self.popup.as_ref().map(|p| &p.kind), Some(Panel::Utility(open)) if open.running.is_some_and(|(id, _)| id == request)) {
+            self.popup = None;
+        }
         let l = self.lang();
         let text = match result {
             Ok(text) => text,
+            Err(detail) if syntra_core::git::settled(&detail) => {
+                self.copy_refused(d, &detail);
+                return;
+            }
             Err(detail) => {
                 let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
                 let reason = match &d.operation {
-                    Utility::Worktree(_) => say("Git did not confirm creation. Check Git worktrees in the project menu before retrying.", "Создание не подтверждено. Перед повтором проверьте «Рабочие копии Git» в меню проекта."),
+                    Utility::Worktree(_) | Utility::WorktreeBranch(_) => say("Git did not confirm creation. Check Git worktrees in the project menu before retrying.", "Создание не подтверждено. Перед повтором проверьте «Рабочие копии Git» в меню проекта."),
                     Utility::Logout(_) => say("Sign-out not confirmed. Check the account in provider settings.", "Выход из аккаунта не подтверждён. Проверьте аккаунт в настройках провайдера."),
                     Utility::Report { .. } => say("Report save not confirmed. Check your home folder and write permissions.", "Сохранение отчёта не подтверждено. Проверьте домашнюю папку и права на запись."),
                     Utility::Cloud { .. } => say("Cloud submission not confirmed. Check Codex Cloud tasks before resubmitting.", "Отправка не подтверждена. Перед повторной отправкой проверьте задачи в Codex Cloud."),
@@ -411,6 +447,10 @@ impl App {
                 return;
             }
         };
+        if d.running.is_some() {
+            self.copy_created(d, text);
+            return;
+        }
         let logout = matches!(d.operation, Utility::Logout(_));
         if !logout && !d.same_source(self) {
             self.error(l.t(L::SlashExpired));
@@ -435,14 +475,6 @@ impl App {
         if !matches!(d.operation, Utility::Prompt(_)) && d.unchanged(self) {
             self.set_utility_draft(d.id, "")
         }
-        if matches!(d.operation, Utility::Worktree(_)) && !text.is_empty() {
-            if let Some(c) = self.chats.get(&d.id) {
-                let project = Some(c.meta.project);
-                let root = TargetPath { target: d.root.target.clone(), path: text.to_string().into() };
-                self.effects.push(Effect::AddWorkspace { project, target: root.target.clone(), path: root.path.to_string() });
-                self.folders.push_back(PendingFolder { project, session: None, root, deadline: Instant::now() + Duration::from_secs(30) });
-            }
-        }
         if text.is_empty() && !matches!(d.operation, Utility::Prompt(_)) {
             self.error(if l.0 { "Команда выполнена" } else { "Command completed" });
             return;
@@ -451,6 +483,11 @@ impl App {
         edit.output = Some(text);
         edit.input = false;
         self.toast = None;
+        self.offer_result(d);
+    }
+
+    fn offer_result(&mut self, d: Arc<Dialog>) {
+        let l = self.lang();
         if self.current() == Some(d.id) && self.popup.is_none() {
             self.show(Panel::Utility(d), Rect::default())
         } else {

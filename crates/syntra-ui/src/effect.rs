@@ -82,6 +82,7 @@ pub enum Effect {
     Statistics { request: u64, query: Box<syntra_core::statistics::Query>, task: syntra_core::statistics::Task },
     ExportChat { request: u64, chat: ExportChat, path: PathBuf },
     CancelExport(u64),
+    CancelUtility(u64),
     Phone(PhoneRequest),
     SuggestPrompt { session: SessionId, connection: ConnectionId, turn: NativeId },
     Update(syntra_core::update::Request),

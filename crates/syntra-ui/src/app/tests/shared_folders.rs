@@ -69,6 +69,7 @@ fn the_folder_menu_lists_every_active_owner_and_cancel_keeps_the_draft() {
     for owner in [first, next] {
         assert!(popup.entries.iter().any(|i| i.action == Action::Reveal(owner, None)));
     }
+    assert!(popup.entries.iter().any(|i| i.action == Action::NewCopy(id)));
     assert!(popup.entries.iter().any(|i| i.action == Action::Open(Panel::Select(id, Selector::Project))));
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     assert_eq!(a.chats[&id].editor.draft, draft);
@@ -276,4 +277,21 @@ fn conflict_has_one_picker_and_the_chat_menu_works_when_it_is_hidden() {
     assert_eq!(a.popup.as_ref().unwrap().anchor, r);
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     no_send(&mut a);
+}
+
+#[test]
+fn a_narrow_warning_opens_the_menu_that_creates_a_copy() {
+    let (mut a, mut cx, id, _) = pair(ProviderKind::Codex);
+    for width in [360., 480., 1280.] {
+        frame(&mut a, width);
+        let direct = a.surface.actions.iter().any(|(_, action, _)| *action == Action::NewCopy(id));
+        let menu = a.surface.actions.iter().find(|(_, act, _)| matches!(act, Action::Open(Panel::SharedFolder(_)))).map(|(_, act, _)| act.clone());
+        if let Some(menu) = menu.filter(|_| !direct) {
+            a.run(menu, Rect::default(), &mut cx);
+            assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::NewCopy(id)));
+            a.run(Action::Dismiss, Rect::default(), &mut cx);
+        } else {
+            assert!(direct, "{width}");
+        }
+    }
 }

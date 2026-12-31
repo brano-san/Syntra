@@ -222,6 +222,10 @@ TreeChanged:"The worktree changed. Refresh the list and select it again.","Ра�
 DiffStale:"File or HEAD changed. Select lines again.","Файл или HEAD изменился. Выберите строки заново.";
 DiffInsert:"Add to draft","Добавить в черновик";
 ExistingTree:"Connect existing worktree","Подключить рабочую копию";
+CopyBranch:"New working copy: branch name","Новая рабочая копия: имя ветки";
+NewCopy:"Create working copy…","Создать рабочую копию…";
+CopyBusy:"Wait for the current working copy operation to finish.","Дождитесь завершения текущей операции с рабочей копией.";
+BranchName:"Use letters, digits, dots, hyphens, underscores and slashes, up to 128 bytes. Example: feature/login.","Буквы, цифры, точки, дефисы, подчёркивания и косая черта, до 128 байт. Пример: feature/login.";
 Settings:"Settings","Настройки";
 Statistics:"Statistics","Статистика";
 Archive:"Archive","Архив";

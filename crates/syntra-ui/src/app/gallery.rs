@@ -4,6 +4,7 @@ mod input;
 mod paint;
 
 pub(super) const BACKDROP: Color = Color::rgba(0x06080ceb);
+pub(super) const IMAGE_MEMORY: &str = syntra_core::phrase!("Insufficient image memory. Open a lower-resolution copy.", "Недостаточно памяти для изображения. Откройте копию с меньшим разрешением.");
 
 pub(super) struct Conversation {
     pub session: SessionId,
@@ -198,7 +199,7 @@ impl Gallery {
                     Ok(_) => v.original = Some(image.original),
                     Err(error) => {
                         let reason = match error {
-                            TextureError::Budget => syntra_core::phrase!("Insufficient image memory. Open a lower-resolution copy.", "Недостаточно памяти для изображения. Откройте копию с меньшим разрешением."),
+                            TextureError::Budget => IMAGE_MEMORY,
                             TextureError::InvalidDimensions => syntra_core::phrase!("The image dimensions do not match its data. Export a new copy.", "Размеры изображения не соответствуют данным. Сохраните новую копию."),
                             TextureError::InUse | TextureError::Exhausted => syntra_core::phrase!("Could not prepare the image for display. Reopen the viewer.", "Не удалось подготовить изображение к показу. Откройте просмотр заново."),
                         };
