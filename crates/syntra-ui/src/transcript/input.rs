@@ -170,8 +170,8 @@ impl TranscriptView {
         self.interact.questions.editor(answer)
     }
 
-    pub(crate) fn answer_secret(&self, answer: (BlockId, usize)) -> bool {
-        self.interact.questions.hides(answer)
+    pub(crate) fn answer_secret(&self, answer: (BlockId, usize), status: &SessionStatus) -> bool {
+        self.interact.questions.hides(answer, status)
     }
 
     fn answer_id(&self, (block, q): (BlockId, usize)) -> u64 {
@@ -759,7 +759,7 @@ impl TranscriptView {
                 if let Some(Action::Edit(id, q)) = action {
                     self.activate(Action::Edit(id, q), doc, ctx, out, &mut r, unfinished);
                     self.interact.keyboard = Some(Action::Edit(id, q));
-                    self.interact.questions.pointer(x, y, mods.shift, clicks);
+                    self.interact.questions.pointer(x, y, mods.shift, clicks, ctx.status);
                     return Response { handled: true, capture: true, redraw: true, ..r };
                 }
                 if let Some(bar) = self.interact.bar(x, y).filter(|_| !matches!(action, Some(Action::Navigate(_)))) {
@@ -782,7 +782,7 @@ impl TranscriptView {
             }
             Event::MouseMove { x, y, .. } => {
                 if self.interact.questions.dragging {
-                    self.interact.questions.pointer(x, y, true, 1);
+                    self.interact.questions.pointer(x, y, true, 1, ctx.status);
                     return Response { handled: true, redraw: true, ..r };
                 }
                 r.cursor = self.interact.cursor(x, y);

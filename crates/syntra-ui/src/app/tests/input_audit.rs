@@ -4,29 +4,29 @@ fn sized(a: &mut App, w: f32, h: f32) {
     let mut g = Gfx::new(TestText, 1024);
     a.frame(&mut g, info(w, h));
 }
-fn press(a: &mut App, cx: &mut Window, (x, y): (f32, f32), button: MouseButton, clicks: u8) {
+pub(super) fn press(a: &mut App, cx: &mut Window, (x, y): (f32, f32), button: MouseButton, clicks: u8) {
     a.event(Event::MouseDown { x, y, button, clicks, mods: Mods::NONE }, cx);
 }
-fn release(a: &mut App, cx: &mut Window, (x, y): (f32, f32), button: MouseButton) {
+pub(super) fn release(a: &mut App, cx: &mut Window, (x, y): (f32, f32), button: MouseButton) {
     a.event(Event::MouseUp { x, y, button, mods: Mods::NONE }, cx);
 }
-fn middle(r: Rect) -> (f32, f32) {
+pub(super) fn middle(r: Rect) -> (f32, f32) {
     (r.x + r.w / 2., r.y + r.h / 2.)
 }
 #[track_caller]
-fn button(a: &App, action: &Action) -> Rect {
+pub(super) fn button(a: &App, action: &Action) -> Rect {
     a.surface.hits.iter().find(|h| a.surface.actions[h.action].1 == *action).unwrap_or_else(|| panic!("{action:?}")).area
 }
-fn write(a: &mut App, cx: &mut Window, text: &str) {
+pub(super) fn write(a: &mut App, cx: &mut Window, text: &str) {
     for c in text.chars() {
         a.event(Event::Text(c.to_string()), cx);
     }
 }
-fn pasted(a: &mut App, cx: &mut Window, text: Option<&str>) {
+pub(super) fn pasted(a: &mut App, cx: &mut Window, text: Option<&str>) {
     let token = cx.token;
     a.event(Event::Clipboard { token, content: ClipboardContent { text: text.map(Into::into), ..Default::default() } }, cx);
 }
-fn sent(a: &mut App) -> Vec<(SessionId, String)> {
+pub(super) fn sent(a: &mut App) -> Vec<(SessionId, String)> {
     a.take_effects().into_iter().filter_map(|e| if let Effect::Submit(s) = e { Some((s.session, s.text.to_string())) } else { None }).collect()
 }
 fn interrupts(a: &mut App) -> Vec<CommandEnvelope> {
@@ -43,15 +43,18 @@ fn refused(a: &mut App) -> bool {
     let notice = a.lang().t(L::PastePending);
     a.toast.take().is_some_and(|t| t.0 == notice)
 }
-fn answers(a: &mut App) -> Vec<Vec<String>> {
+pub(super) fn answers(a: &mut App) -> Vec<Vec<String>> {
     let resolved = |c: CommandEnvelope| if let AgentCommand::ResolveApproval { answers, .. } = c.command { Some(answers.0.into_values().flatten().collect()) } else { None };
     interrupts(a).into_iter().filter_map(resolved).collect()
 }
-fn ask(a: &mut App, id: SessionId, texts: &[&str]) {
+pub(super) fn ask(a: &mut App, id: SessionId, texts: &[&str]) {
+    ask_with(a, id, texts, false);
+}
+pub(super) fn ask_with(a: &mut App, id: SessionId, texts: &[&str], secret: bool) {
     let mut state = SessionState::new(id, Resume { through: a.chats[&id].revision, next_block: a.chats[&id].blocks, ..Default::default() });
     let connection = ConnectionId::fresh();
     state.connecting(connection);
-    let questions = texts.iter().map(|t| Question { id: (*t).into(), header: String::new(), text: (*t).into(), choices: vec![], multiple: false, free_text: true, secret: false, optional: false }).collect();
+    let questions = texts.iter().map(|t| Question { id: (*t).into(), header: String::new(), text: (*t).into(), choices: vec![], multiple: false, free_text: true, secret, optional: false }).collect();
     let request = ApprovalRequest {
         id: ApprovalId { connection, serial: 7 },
         operation: None,
@@ -72,7 +75,7 @@ fn ask(a: &mut App, id: SessionId, texts: &[&str]) {
     }
     a.take_effects();
 }
-fn answer_fields(a: &App, id: SessionId) -> Vec<(f32, f32)> {
+pub(super) fn answer_fields(a: &App, id: SessionId) -> Vec<(f32, f32)> {
     let area = button(a, &Action::Doc(id));
     let stream = a.chats[&id].current().unwrap();
     let mut found: Vec<(u64, (f32, f32))> = vec![];
@@ -105,7 +108,7 @@ fn commit(a: &mut App, cx: &mut Window, text: &str) {
     a.event(Event::Preedit(Preedit::default()), cx);
     a.event(Event::Commit(text.into()), cx);
 }
-fn text(a: &App, id: SessionId) -> &str {
+pub(super) fn text(a: &App, id: SessionId) -> &str {
     &a.chats[&id].editor.draft.text
 }
 fn queued(a: &mut App, id: SessionId) -> Arc<QueueItem> {

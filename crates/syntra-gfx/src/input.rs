@@ -101,6 +101,7 @@ pub enum Event {
     DeviceLost,
     CloseRequested,
     SessionEnding,
+    InputCaughtUp,
     Timer,
     Wake,
 }

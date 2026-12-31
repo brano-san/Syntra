@@ -582,8 +582,10 @@ impl App {
         self.error(if self.lang().0 { "Сократите ответ до 16 КиБ." } else { "Shorten your answer to 16 KiB." });
     }
     fn copy_answer(&mut self, id: SessionId, cut: bool, cx: &mut dyn WindowCx) -> bool {
-        let Some(stream) = self.chats.get_mut(&id).and_then(Chat::current_mut) else { return false };
-        let Some(editor) = stream.view.answering().filter(|answer| !stream.view.answer_secret(*answer)).and_then(|answer| stream.view.answer_editor(answer)) else { return false };
+        let Some(chat) = self.chats.get_mut(&id) else { return false };
+        let Some(answer) = chat.current().and_then(|s| s.view.answering().filter(|answer| !s.view.answer_secret(*answer, &chat.status))) else { return false };
+        let Some(stream) = chat.current_mut() else { return false };
+        let Some(editor) = stream.view.answer_editor(answer) else { return false };
         let selected = editor.selection();
         if selected.is_empty() {
             return false;
@@ -2476,6 +2478,7 @@ impl App {
                     self.doc_event(session, &e, cx);
                 }
             }
+            Event::InputCaughtUp => self.follow_held_notification(cx),
             Event::CloseRequested => self.shutdown(),
             Event::SessionEnding => self.finish_shutdown(),
             Event::ThemeChanged { dark } => self.dark = dark,

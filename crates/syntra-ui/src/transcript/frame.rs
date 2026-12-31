@@ -514,8 +514,8 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     selected_choice = selected;
                     role = match action {
                         Some(Action::Edit(id, q)) => {
-                            let secret = self.doc.block(id).is_some_and(|block| matches!(&block.body, Body::Approval { request, .. } if matches!(&request.subject, ApprovalSubject::Questions(items) if items.get(q).is_some_and(|item| item.secret))));
-                            if on && !secret {
+                            let plain = self.doc.block(id).is_some_and(|block| matches!(&block.body, Body::Approval { request, .. } if matches!(&request.subject, ApprovalSubject::Questions(items) if items.get(q).is_some_and(|item| !item.secret))));
+                            if on && plain {
                                 view.interact.questions.draw(ui, id, q, rect, &name);
                                 answer = Some((id, q));
                             }

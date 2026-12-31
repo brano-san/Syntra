@@ -36,6 +36,27 @@ fn review_timeout_preserves_enter_and_line_breaks_in_order() {
 }
 
 #[test]
+fn a_mark_keeps_its_place_behind_held_input_and_before_later_input() {
+    let jobs = Jobs::new().unwrap();
+    let (reader, _requests) = sync_channel(1);
+    jobs.reader.replace(Some(reader));
+    let mut queue = VecDeque::new();
+    assert!(jobs.queue_read(17));
+    assert!(!jobs.mark_held(&mut queue));
+    queue.extend([Event::Text("before".into()), enter(Mods::NONE), Event::Wake]);
+    assert_eq!(jobs.next_event(&mut queue), Some(Event::Wake));
+    assert!(jobs.mark_held(&mut queue));
+    queue.push_back(Event::Text("after".into()));
+    assert_eq!(jobs.next_event(&mut queue), None);
+    jobs.complete(17, ClipboardContent { text: Some("pasted".into()), ..Default::default() });
+    assert!(matches!(jobs.next_event(&mut queue), Some(Event::Clipboard { token: 17, .. })));
+    for expected in [Event::Text("before".into()), enter(Mods::NONE), Event::InputCaughtUp, Event::Text("after".into())] {
+        assert_eq!(jobs.next_event(&mut queue), Some(expected));
+    }
+    assert_eq!(jobs.next_event(&mut queue), None);
+}
+
+#[test]
 fn failed_paste_guard_ends_at_the_original_queue_boundary() {
     for failures in [1, 2] {
         for empty in [true, false] {

@@ -153,10 +153,13 @@ impl Kind {
     }
 }
 
+const HELD_LIMIT: usize = 16;
+
 #[derive(Default)]
 pub(super) struct Inbox {
     access: Access,
     deferred: Option<Destination>,
+    held: VecDeque<Destination>,
     pending: VecDeque<Request>,
     seen: VecDeque<(SessionId, Key)>,
 }
@@ -185,9 +188,24 @@ impl App {
     }
 
     pub fn activate_notification(&mut self, dest: Destination, cx: &mut dyn WindowCx) {
-        if self.closing {
+        if self.closing || self.desktop.held.len() >= HELD_LIMIT {
             return;
         }
+        if cx.mark_held_input() {
+            self.desktop.held.push_back(dest);
+        } else {
+            self.follow_notification(dest, cx);
+        }
+    }
+
+    pub(super) fn follow_held_notification(&mut self, cx: &mut dyn WindowCx) {
+        if let Some(dest) = self.desktop.held.pop_front().filter(|_| !self.closing) {
+            self.follow_notification(dest, cx);
+            cx.request_frame();
+        }
+    }
+
+    fn follow_notification(&mut self, dest: Destination, cx: &mut dyn WindowCx) {
         if self.gallery.visible() {
             self.close_gallery(cx);
         }

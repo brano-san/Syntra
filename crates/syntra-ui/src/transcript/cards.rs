@@ -43,7 +43,6 @@ struct Sent {
 pub(super) struct Questions {
     chosen: HashMap<(BlockId, usize), Vec<usize>>,
     input: HashMap<(BlockId, usize), crate::editor::Editor>,
-    secret: HashSet<(BlockId, usize)>,
     pub(super) dragging: bool,
     pub(super) caret: Option<Rect>,
     sent: HashMap<BlockId, Sent>,
@@ -55,7 +54,6 @@ pub(super) struct Questions {
 impl Questions {
     pub fn clear(&mut self, block: BlockId) {
         self.chosen.retain(|(b, _), _| *b != block);
-        self.secret.retain(|(b, _)| *b != block);
         self.input.retain(|(b, _), _| *b != block);
         self.sent.remove(&block);
         if self.review.as_ref().is_some_and(|(b, ..)| *b == block) {
@@ -128,8 +126,8 @@ impl Questions {
     pub fn typed(&self) -> impl Iterator<Item = ((BlockId, usize), &str)> {
         self.input.iter().map(|(key, editor)| (*key, editor.draft.text.as_str())).filter(|(_, text)| !text.is_empty())
     }
-    pub(super) fn hides(&self, answer: (BlockId, usize)) -> bool {
-        self.secret.contains(&answer)
+    pub(super) fn hides(&self, answer: (BlockId, usize), status: &SessionStatus) -> bool {
+        self.pending(answer, status).is_none_or(|question| question.secret)
     }
     pub(super) fn editor(&mut self, answer: (BlockId, usize)) -> Option<&mut crate::editor::Editor> {
         self.input.get_mut(&answer)
@@ -154,9 +152,6 @@ impl Questions {
     }
     pub(super) fn draw<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, block: BlockId, q: usize, rect: Rect, hint: &str) {
         let key = (block, q);
-        if self.secret.contains(&key) {
-            return;
-        }
         let focused = self.focus == Some(key);
         let editor = self.input.entry(key).or_default();
         let caret = editor.draw(ui, rect.inset(10. * ui.scale, 6. * ui.scale), focused, hint);
@@ -165,8 +160,8 @@ impl Questions {
         }
     }
 
-    pub(super) fn pointer(&mut self, x: f32, y: f32, extend: bool, clicks: u8) {
-        if let Some(key) = self.focus.filter(|key| !self.secret.contains(key)) {
+    pub(super) fn pointer(&mut self, x: f32, y: f32, extend: bool, clicks: u8, status: &SessionStatus) {
+        if let Some(key) = self.focus.filter(|key| !self.hides(*key, status)) {
             self.input.entry(key).or_default().pointer(x, y, extend, clicks);
             self.dragging = true;
         }
@@ -226,9 +221,6 @@ impl Questions {
                 chosen.push(index)
             }
         } else if item.free_text {
-            if item.secret {
-                self.secret.insert(key);
-            }
             if !item.multiple {
                 chosen.clear()
             }

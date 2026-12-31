@@ -91,6 +91,9 @@ pub trait WindowCx {
     fn capture_pointer(&mut self, on: bool);
     fn set_title(&mut self, title: &str);
     fn hide(&mut self);
+    fn can_reopen(&self) -> bool {
+        true
+    }
     fn minimize(&mut self);
     fn toggle_maximize(&mut self);
     fn placement(&self) -> Option<Placement>;
@@ -109,6 +112,9 @@ pub trait WindowCx {
     }
     fn request_clipboard(&mut self, token: u64);
     fn held_after_failed_paste(&self) -> bool {
+        false
+    }
+    fn mark_held_input(&mut self) -> bool {
         false
     }
     fn paste_primary(&mut self, _token: u64) -> bool {

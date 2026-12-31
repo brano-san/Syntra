@@ -284,6 +284,14 @@ impl Jobs {
         queue.remove(queue.iter().position(bypasses_paste)?)
     }
 
+    pub fn mark_held(&self, queue: &mut VecDeque<Event>) -> bool {
+        let held = queue.iter().any(|event| !bypasses_paste(event));
+        if held {
+            queue.push_back(Event::InputCaughtUp);
+        }
+        held
+    }
+
     pub fn next_event(&self, queue: &mut VecDeque<Event>) -> Option<Event> {
         self.held_after_failure.set(false);
         let mut event = if self.reads.borrow().is_empty() { queue.pop_front()? } else { self.poll_read(queue)? };
@@ -302,6 +310,10 @@ impl Jobs {
 }
 
 impl Shared {
+    pub(crate) fn mark_held_input(&self) -> bool {
+        self.jobs.mark_held(&mut self.queue.borrow_mut())
+    }
+
     pub(crate) fn held_after_failed_paste(&self) -> bool {
         self.jobs.held_after_failure.get()
     }

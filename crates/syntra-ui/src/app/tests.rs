@@ -50,6 +50,7 @@ mod history;
 mod workload;
 mod first_run;
 mod input_audit;
+mod port_review;
 mod update_budget;
 use syntra_core::session::{SessionState, Resume};
 use syntra_gfx::paragraph::TextLayout;
@@ -69,6 +70,8 @@ pub(super) struct Window {
     copied: String,
     clipboard_failed: bool,
     held_after_failed_paste: bool,
+    input_held: bool,
+    marks: usize,
     announcement: String,
     compositions_cancelled: usize,
 }
@@ -108,6 +111,10 @@ impl WindowCx for Window {
     }
     fn held_after_failed_paste(&self) -> bool {
         self.held_after_failed_paste
+    }
+    fn mark_held_input(&mut self) -> bool {
+        self.marks += usize::from(self.input_held);
+        self.input_held
     }
     fn set_clipboard_text(&mut self, text: &str) -> bool {
         if self.clipboard_failed {
