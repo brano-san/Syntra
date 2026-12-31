@@ -313,7 +313,7 @@ impl Pool {
                         let groups = job.check.scan(port.as_ref(), &job.cancel, &job.workspaces, &mut cache)?;
                         Ok(Update::DiscoveredHistory { request: job.request, groups }.into())
                     });
-                    if results.send(Completed { id: job.id, result }).is_err() {
+                    if results.send(Completed { id: job.id, result, failed_read: None }).is_err() {
                         break;
                     }
                 }
