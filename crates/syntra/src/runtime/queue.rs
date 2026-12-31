@@ -283,6 +283,7 @@ impl Engine {
             let Some(s) = self.sessions.get_mut(&id) else { return };
             s.resuming = Some(sub);
             if s.restarting.is_some() {
+                self.replace_wait(id);
                 return;
             }
             if s.connection().is_none() {
@@ -292,6 +293,7 @@ impl Engine {
             if waiting.connection().is_none() {
                 self.abort_resume(id);
             } else {
+                self.replace_wait(id);
                 self.publish_one(id);
                 self.commit_session(id);
             }
@@ -324,6 +326,7 @@ impl Engine {
         let item = Arc::new(QueueItem { answers: sub.answers, message: sub.message, draft });
         let Some(settings) = self.sessions.get(&id).map(|s| s.meta.settings.clone()) else { return };
         self.queues.insert(id, Queue { gate: Gate::Validating(conn), settings, ..Queue::restored(Vec::new()) });
+        self.replace_wait(id);
         self.change_queue(id, QueueEdit::Add(item));
     }
 
@@ -564,6 +567,7 @@ impl Engine {
                     q.gate = gate;
                     q.settings = settings;
                 }
+                self.replace_wait(id);
                 self.show_queue(id);
                 self.drive_queue(id);
                 return;

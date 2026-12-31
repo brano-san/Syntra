@@ -42,6 +42,7 @@ impl Engine {
             self.reject(id, None, RejectReason::Busy);
             return;
         }
+        self.replace_wait(id);
         if let Some(value) = enforce {
             if let Some(s) = self.sessions.get_mut(&id) {
                 s.enforce_sandbox = value;

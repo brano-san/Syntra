@@ -242,6 +242,7 @@ impl Engine {
             s.state.question_message(&sub.message, answers.clone());
         }
         s.pending = Some(Pending { submission: sub, confirmed_slash, through, submitted: false, acknowledged: false, git: GitPreparation::Initial });
+        self.replace_wait(id);
         self.publish_one(id);
     }
 
@@ -435,7 +436,7 @@ impl Engine {
                 s.stop = Some(lifecycle::Stop::new(self.now, connection, turn));
                 self.pause_queue(id, QueuePause::Stop);
             }
-            if replaces {
+            if replaces && !out.events.iter().any(|r| r.session == id && matches!(r.event, AgentEvent::CommandResult { rows: None, .. })) {
                 self.replace_wait(id);
             }
         }

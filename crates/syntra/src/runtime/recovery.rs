@@ -26,6 +26,7 @@ impl Engine {
             s.open = Open::Resume(key);
         }
         let scope = s.scope();
+        self.replace_wait(id);
         self.start(scope, Some(id));
     }
 
