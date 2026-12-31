@@ -89,6 +89,19 @@ fn names_target(raw: &Value, kind: OperationKind) -> bool {
     })
 }
 
+const NO_PARAMETERS: &str = phrase!("The agent sent no parameters.", "Агент не передал параметры.");
+
+fn approval_input(current: &tools::Tool) -> Option<String> {
+    let input = current.operation.input.as_deref()?;
+    if input != "{}" {
+        return Some(input.to_owned());
+    }
+    Some(match &current.last_arguments {
+        Some(previous) => format!("{}\n{previous}", phrase!("The agent sent no parameters in this request. Earlier arguments for this call are shown below.", "Агент не передал параметры в этом запросе. Ниже приведены прежние аргументы этого вызова.")),
+        None => NO_PARAMETERS.to_owned(),
+    })
+}
+
 fn subject(current: &tools::Tool) -> Option<ApprovalSubject> {
     if current.invalid_diff || current.incomplete_input {
         return None;
@@ -104,8 +117,8 @@ fn subject(current: &tools::Tool) -> Option<ApprovalSubject> {
         return Some(ApprovalSubject::Edit { changes: changes.to_vec() });
     }
     let hidden_text = matches!(current.description.as_deref(), Some(tools::HIDDEN_TEXT | tools::LARGE_TEXT));
-    let only_flags = raw.as_object().is_some_and(|fields| fields.values().all(|value| value.is_boolean() || value.is_null()));
-    let needs_target = !input.is_empty() && op.paths.is_empty() && (only_flags || matches!(op.kind, OperationKind::Read | OperationKind::Edit | OperationKind::Delete | OperationKind::Command | OperationKind::WebFetch));
+    let only_flags = raw.as_object().is_some_and(|fields| !fields.is_empty() && fields.values().all(|value| value.is_boolean() || value.is_null()));
+    let needs_target = op.paths.is_empty() && (only_flags || current.partial_content) && matches!(op.kind, OperationKind::Read | OperationKind::Edit | OperationKind::Delete | OperationKind::Command | OperationKind::WebFetch);
     if (current.hidden_paths != 0 || current.hidden_title || hidden_text || needs_target) && !names_target(&raw, op.kind) {
         return None;
     }
@@ -113,7 +126,7 @@ fn subject(current: &tools::Tool) -> Option<ApprovalSubject> {
         return None;
     }
     let mut extra: Vec<_> = approval_paths(current).chain(description(current)).collect();
-    if op.kind == OperationKind::Command {
+    if op.kind == OperationKind::Command && input != "{}" {
         let command = raw["command"].as_str().or_else(|| raw.as_str()).unwrap_or(input);
         if !command.trim().is_empty() {
             if raw["command"].is_string() {
@@ -126,11 +139,11 @@ fn subject(current: &tools::Tool) -> Option<ApprovalSubject> {
             return Some(ApprovalSubject::Command { command: command.into(), cwd: Some(op.cwd.clone()?), kind: CommandRequest::Run, extra });
         }
     }
-    if !input.is_empty() {
-        extra.insert(0, input.to_owned());
+    if let Some(input) = approval_input(current) {
+        extra.insert(0, input);
     }
     if extra.is_empty() {
-        extra.push(current.source_title.clone()?);
+        extra.push(current.source_title.clone().unwrap_or_else(|| NO_PARAMETERS.to_owned()));
     }
     Some(ApprovalSubject::Tool { name: op.title.clone(), input: extra.join("\n") })
 }
@@ -139,7 +152,7 @@ fn reason(current: &tools::Tool, subject: &ApprovalSubject) -> Option<String> {
     let title = if current.hidden_title { Some(phrase!("Tool title hidden.", "Заголовок инструмента скрыт.").to_owned()) } else { current.source_title.clone() };
     let ApprovalSubject::Edit { changes } = subject else { return title };
     let paths = approval_paths(current).filter(|path| !changes.iter().any(|change| change.path == *path));
-    let raw = current.operation.input.as_deref().map(str::to_owned);
+    let raw = approval_input(current);
     let details = title.into_iter().chain(raw).chain(paths).chain(description(current)).collect::<Vec<_>>().join("\n");
     (!details.is_empty()).then_some(details)
 }

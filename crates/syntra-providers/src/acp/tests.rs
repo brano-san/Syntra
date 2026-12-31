@@ -897,13 +897,139 @@ fn third_acp_warnings_survive_partial_requests_and_clear_on_replacement() {
     assert_eq!(req.reason.as_deref(), Some("Edit"));
 }
 
+fn profile_turn(agent: AcpAgent) -> AcpAdapter {
+    let open: Value = serde_json::from_str(include_str!("../../fixtures/acp/fake-new.jsonl").lines().nth(1).unwrap()).unwrap();
+    let (mut a, _) = ready(agent, open["result"].clone());
+    let sent = command(&mut a, send(Some("ollama/test")));
+    a.written(sent.lines[0].message.as_ref().unwrap(), &mut Outbox::default());
+    a
+}
+
+#[test]
+fn fourth_acp_ordinary_requests_show_cards_for_every_profile() {
+    let cases = [
+        json!({"title":"MCP · list","kind":"other","rawInput":{},"locations":[]}),
+        json!({"title":"MCP · publish","kind":"other","rawInput":{"private":true}}),
+        json!({"title":"MCP · query","kind":"other","rawInput":{"filters":[{"owner":"user"}]},"_meta":{"provenance":"mcp","serverId":"notes"}}),
+        json!({"title":"Run","kind":"execute","rawInput":{"code":"print(1)"}}),
+        json!({"title":"Fetch","kind":"fetch","rawInput":{"prompt":"Read https://example.test/"}}),
+        json!({"title":"Move","kind":"move","rawInput":{"source":"a.txt","destination":"b.txt"}}),
+        json!({"title":"Edit","kind":"edit","rawInput":{"notebook_path":"a.ipynb","cell_number":1}}),
+        json!({"title":"Build","kind":"execute","rawInput":{"command":"make","directory":"build"}}),
+        json!({"title":"Read","kind":"read","rawInput":{"filePath":"file.rs"}}),
+        json!({"title":"Delete","kind":"delete","locations":[{"path":"file.rs"}]}),
+        json!({"title":"Search","kind":"search","rawInput":{"ignoreCase":true}}),
+        json!({"title":"Review","_meta":{"effect_kind":"skill","skill_name":"review"}}),
+        json!({"title":"Write","kind":"edit","content":[{"type":"diff","path":"file.rs","newText":"ok"}]}),
+    ];
+    let mut declined = vec![];
+    for &agent in AcpAgent::ALL {
+        for tool in &cases {
+            let out = frame(&mut profile_turn(agent), review_request(tool.clone()));
+            if !out.lines.is_empty() || !out.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalRequested(_))) {
+                declined.push((agent, &tool["title"]));
+            }
+        }
+    }
+    assert!(declined.is_empty(), "{declined:?}");
+}
+
+#[test]
+fn fourth_acp_flags_alone_still_decline_targeted_actions() {
+    for kind in ["read", "edit", "delete", "execute", "fetch"] {
+        let out = frame(&mut active(), review_request(json!({"kind":kind,"title":"Tool","rawInput":{"force":true}})));
+        assert_eq!(wire(&out)["result"]["outcome"]["optionId"], "no");
+    }
+}
+
+#[test]
+fn fourth_acp_empty_mcp_input_is_explicit() {
+    let out = frame(&mut profile_turn(AcpAgent::OpenCode), review_request(json!({"title":"MCP · list","kind":"other","locations":[],"rawInput":{}})));
+    let ApprovalSubject::Tool { input, .. } = &question(&out).subject else { panic!() };
+    assert!(phrase::pick(input, false).contains("no parameters") && phrase::pick(input, true).contains("не передал параметр"));
+}
+
+#[test]
+fn fourth_acp_empty_mcp_request_includes_prior_arguments() {
+    let mut a = profile_turn(AcpAgent::OpenCode);
+    update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"exec","kind":"other","title":"MCP · list","rawInput":{"repo":"project","limit":5}}));
+    for id in 1..=2 {
+        let mut req = review_request(json!({"kind":"other","title":"MCP · list","locations":[],"rawInput":{}}));
+        req["id"] = json!(id);
+        let out = frame(&mut a, req);
+        assert!(matches!(&question(&out).subject, ApprovalSubject::Tool {input,..} if input.contains("project") && input.contains("limit")));
+    }
+    let out = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","rawInput":{"repo":"other"}}));
+    assert_eq!(out.events.iter().filter(|e| matches!(e.event, AgentEvent::ApprovalResolved { resolution: ApprovalResolution::Withdrawn, .. })).count(), 2);
+    let mut next = review_request(json!({"kind":"other","rawInput":{}}));
+    next["id"] = json!(3);
+    let out = frame(&mut a, next);
+    assert!(matches!(&question(&out).subject, ApprovalSubject::Tool {input,..} if input.contains("other") && !input.contains("project")));
+}
+
+#[test]
+fn fourth_acp_empty_mcp_request_cannot_hide_incomplete_input() {
+    let mut a = profile_turn(AcpAgent::OpenCode);
+    update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"exec","kind":"other","rawInput":{"data":"x".repeat(65536)}}));
+    let out = frame(&mut a, review_request(json!({"kind":"other","rawInput":{},"locations":[]})));
+    assert_eq!(wire(&out)["result"]["outcome"]["optionId"], "no");
+}
+
+#[test]
+fn fourth_acp_same_command_keeps_workdir() {
+    for (raw, expected) in [(json!({"command":"make"}), "/srv/build"), (json!({"command":"make","cwd":"/srv/other"}), "/srv/other"), (json!({"command":"make clean"}), "C:/work tree")] {
+        let mut a = profile_turn(AcpAgent::OpenCode);
+        update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"exec","kind":"execute","rawInput":{"command":"make","workdir":"/srv/build"}}));
+        let out = frame(&mut a, review_request(json!({"title":"Build","kind":"execute","rawInput":raw})));
+        assert!(matches!(&question(&out).subject, ApprovalSubject::Command {cwd,..} if cwd.as_deref()==Some(expected)), "{raw} {:?}", question(&out));
+    }
+}
+
+#[test]
+fn fourth_acp_text_replaces_card_content_but_preserves_result_diff() {
+    for intermediate in [false, true] {
+        let mut a = active();
+        update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"exec","kind":"edit","title":"Edit","content":[{"type":"diff","path":"a.txt","newText":"new"}]}));
+        if intermediate {
+            update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","content":[{"type":"content","content":{"type":"text","text":"Writing"}}]}));
+            let out = frame(&mut a, review_request(json!({"title":"Edit"})));
+            assert!(matches!(&question(&out).subject, ApprovalSubject::Tool {input,..} if input=="Writing"));
+        }
+        let done = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Done"}}]}));
+        let AgentEvent::OperationFinished { result, .. } = &done.events.last().unwrap().event else { panic!() };
+        assert_eq!(result.output.as_deref(), Some("Done"));
+        assert_eq!(result.changes.len(), 1);
+        assert_eq!(result.changes[0].path, "a.txt");
+        assert!(result.changes[0].diff.as_deref().unwrap().contains("+new"));
+    }
+}
+
+#[test]
+fn fourth_acp_empty_arrays_match_absent_fields() {
+    for field in ["locations", "content"] {
+        let mut a = active();
+        let first = question(&frame(&mut a, permission(json!(1)))).id;
+        let second = question(&frame(&mut a, permission(json!(2)))).id;
+        command(&mut a, answer(first, "ok"));
+        let out = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"exec",(field):[]}));
+        assert!(out.withdrawn.is_empty() && out.lines.is_empty(), "{field}");
+        assert_eq!(wire(&command(&mut a, answer(second, "ok")))["result"]["outcome"]["optionId"], "ok");
+    }
+    assert_tool_revision(json!({"kind":"read","locations":[{"path":"a"}]}), json!({"locations":[]}));
+}
+
+#[test]
+fn fourth_acp_long_and_multiline_titles_are_visible() {
+    for title in ["Search\nworkspace".to_owned(), "я".repeat(1500)] {
+        let out = frame(&mut active(), review_request(json!({"kind":"search","title":title,"rawInput":{"pattern":"TODO"}})));
+        assert_eq!(question(&out).reason.as_deref(), Some(title.as_str()));
+    }
+}
+
 #[test]
 fn followup_acp_source_title_protects_every_profile() {
-    let open: Value = serde_json::from_str(include_str!("../../fixtures/acp/fake-new.jsonl").lines().nth(1).unwrap()).unwrap();
     for &agent in AcpAgent::ALL {
-        let (mut a, _) = ready(agent, open["result"].clone());
-        let sent = command(&mut a, send(Some("ollama/test")));
-        a.written(sent.lines[0].message.as_ref().unwrap(), &mut Outbox::default());
+        let mut a = profile_turn(agent);
         let meta = json!({"effect_kind":"skill","skill_name":"deploy"});
         let mut req = review_request(json!({"title":"make clean","_meta":meta}));
         let out = frame(&mut a, req.clone());

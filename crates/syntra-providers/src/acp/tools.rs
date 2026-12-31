@@ -30,7 +30,8 @@ impl ToolDigest {
     }
 
     fn merge(self, patch: Self, op: &Operation) -> Self {
-        Self { title: patch.title.or(self.title), kind: patch.kind.or(self.kind), input: patch.input.or(self.input), locations: patch.locations.or(self.locations), content: patch.content.or(self.content), resolved: digest((op.kind, &op.cwd)) }
+        let array = |next: Option<u64>, old| next.or(old).filter(|&hash| hash != digest(Value::Array(Vec::new())));
+        Self { title: patch.title.or(self.title), kind: patch.kind.or(self.kind), input: patch.input.or(self.input), locations: array(patch.locations, self.locations), content: array(patch.content, self.content), resolved: digest((op.kind, &op.cwd)) }
     }
 }
 
@@ -47,6 +48,7 @@ pub(super) struct Tool {
     pub denied: bool,
     pub invalid_diff: bool,
     pub incomplete_input: bool,
+    pub last_arguments: Option<Arc<str>>,
     pub hidden_paths: usize,
     pub additional_paths: Vec<String>,
     pub source_title: Option<String>,
@@ -97,6 +99,10 @@ fn locations(v: &Value) -> impl Iterator<Item = &str> {
     items(&v["locations"]).iter().filter_map(|l| location(field(l, "path")))
 }
 
+fn command_text(raw: &Value) -> Option<&str> {
+    raw["command"].as_str().or_else(|| raw.as_str()).filter(|s| !s.trim().is_empty())
+}
+
 fn directory(raw: &Value, root: &str, old: Option<&Operation>) -> Option<String> {
     if raw.is_null() {
         return old.map_or_else(|| Some(root.into()), |op| op.cwd.clone());
@@ -127,7 +133,15 @@ fn directory(raw: &Value, root: &str, old: Option<&Operation>) -> Option<String>
         }
         directory.get_or_insert(path);
     }
-    Some(directory.unwrap_or_else(|| root.to_owned()))
+    if directory.is_some() {
+        return directory;
+    }
+    if let (Some(command), Some(previous)) = (command_text(raw), old) {
+        if previous.input.as_deref().is_some_and(|s| serde_json::from_str::<Value>(s).is_ok_and(|value| command_text(&value) == Some(command))) {
+            return previous.cwd.clone();
+        }
+    }
+    Some(root.to_owned())
 }
 
 fn operation(agent: AcpAgent, v: &Value, cwd: &str, old: Option<&Operation>) -> Operation {
@@ -268,8 +282,9 @@ impl Tool {
         self.description = description(v);
         self.partial_content = !v["content"].is_array() || parts.iter().any(|part| part["type"] != "diff" && text_part(part).is_none());
         let parsed = changes(v, self.operation.kind);
-        self.invalid_diff = parsed.len() != parts.iter().filter(|part| part["type"] == "diff").count();
-        if permission {
+        let diff_count = parts.iter().filter(|part| part["type"] == "diff").count();
+        self.invalid_diff = parsed.len() != diff_count;
+        if permission || !parts.is_empty() && diff_count == 0 {
             self.preview = Some(parsed);
         } else {
             self.preview = None;
@@ -359,6 +374,7 @@ impl AcpAdapter {
                     denied: false,
                     invalid_diff: false,
                     incomplete_input: false,
+                    last_arguments: None,
                     hidden_paths: 0,
                     additional_paths: vec![],
                     source_title: None,
@@ -386,8 +402,9 @@ impl AcpAdapter {
         };
         let mut before = tool.digest;
         tool.digest = before.merge(patch, &op);
-        if !v["rawInput"].is_null() {
+        if !v["rawInput"].is_null() && op.input.as_deref() != Some("{}") {
             tool.incomplete_input = op.input.is_none() || matches!(source, Source::Redacted { redacted_input: true, .. });
+            tool.last_arguments.clone_from(&op.input);
         }
         if !v["locations"].is_null() {
             let mut size = 0;
@@ -405,7 +422,9 @@ impl AcpAdapter {
         }
         let was_hidden = tool.hidden_title;
         if !v["title"].is_null() {
-            tool.source_title = identifier(field(v, "title")).map(str::to_owned);
+            let title = field(v, "title");
+            let readable = !title.trim().is_empty() && title.len() <= SNAPSHOT_LIMIT && !title.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t'));
+            tool.source_title = (readable && !crate::credential(title) && !credentials(title)).then(|| title.to_owned());
             tool.hidden_title = tool.source_title.is_none() && v["title"] != "";
         }
         let progress = before.title != tool.digest.title
@@ -416,7 +435,7 @@ impl AcpAdapter {
             && !was_hidden
             && !tool.hidden_title
             && tool.source_title.is_some()
-            && op.input.as_deref().is_some_and(|s| serde_json::from_str::<Value>(s).is_ok_and(|raw| raw["command"].as_str().or_else(|| raw.as_str()).is_some_and(|s| !s.trim().is_empty())));
+            && op.input.as_deref().is_some_and(|s| serde_json::from_str::<Value>(s).is_ok_and(|raw| command_text(&raw).is_some()));
         if progress {
             before.title = tool.digest.title;
         }
