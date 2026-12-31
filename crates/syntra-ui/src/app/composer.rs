@@ -190,6 +190,9 @@ impl App {
         if let Some(caret) = c.editor.draw_measured(ui, edit, focus, hint, measured.as_ref()) {
             *ime = Some(caret)
         }
+        if focused {
+            self.surface.composer_metrics = c.editor.metrics();
+        }
         if let Some(layout) = measured.filter(|layout| layout.heap_bytes() <= 32 * 1024) {
             self.surface.composer_layout = Some(layout);
         }

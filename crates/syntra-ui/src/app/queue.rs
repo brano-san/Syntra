@@ -27,6 +27,7 @@ struct Editing {
     generation: u64,
     editor: Editor,
     saving: bool,
+    handed_over: Option<u64>,
 }
 
 impl PanelState {
@@ -42,14 +43,14 @@ impl PanelState {
     }
 
     pub(super) fn restored(draft: Option<QueueDraft>) -> Self {
-        let editing = draft.map(|d| Editing { message: d.message, generation: token(), saving: false, editor: Editor::from_draft(Draft { text: d.text.to_string(), cursor: d.cursor, ..Default::default() }) });
+        let editing = draft.map(|d| Editing { message: d.message, generation: token(), saving: false, handed_over: None, editor: Editor::from_draft(Draft { text: d.text.to_string(), cursor: d.cursor, ..Default::default() }) });
         Self { editing, ..Default::default() }
     }
 
     pub(super) fn start(&mut self, item: &QueueItem) -> u64 {
         let generation = token();
         let draft = Draft { text: item.draft.text.clone(), cursor: item.draft.cursor, ..Default::default() };
-        self.editing = Some(Editing { message: item.message.clone(), generation, saving: false, editor: Editor::from_draft(draft) });
+        self.editing = Some(Editing { message: item.message.clone(), generation, saving: false, handed_over: None, editor: Editor::from_draft(draft) });
         self.collapsed = false;
         generation
     }
@@ -70,6 +71,11 @@ impl PanelState {
 
     pub(super) fn can_edit(&self, generation: u64, key: char) -> bool {
         self.editing.as_ref().is_some_and(|e| e.generation == generation && !e.saving && e.editor.can_edit(key))
+    }
+
+    #[cfg(test)]
+    pub(super) fn edited(&self) -> Option<&Editor> {
+        self.editing.as_ref().map(|e| &e.editor)
     }
 
     pub(super) fn editor(&mut self, generation: u64) -> Option<&mut Editor> {
@@ -137,6 +143,12 @@ impl PanelState {
 }
 
 impl Chat {
+    pub(super) fn edit_to_resume(&mut self, message: &NativeId) -> Option<u64> {
+        let edit = self.outbox.editing.as_mut().filter(|e| e.message == *message)?;
+        let revision = edit.handed_over.take()?;
+        (revision == self.editor.draft.revision && self.editor.preedit.text.is_empty()).then_some(edit.generation)
+    }
+
     pub(super) fn follow_on_submit(&mut self) {
         if let Some(s) = self.streams.get_mut(&Scope::Foreground) {
             s.view.follow_on_submit();
@@ -222,6 +234,9 @@ fn merge_input(draft: &mut Draft, current: &Draft) {
 
 impl App {
     pub(super) fn queue_action(&mut self, id: SessionId, message: NativeId, action: QueueAction) {
+        if matches!(action, QueueAction::Steer(..) | QueueAction::Continue) && self.refuse_paste_commit(PasteTarget::Chat(id)) {
+            return;
+        }
         if let QueueAction::Steer(conn, turn) = &action {
             if self.chats.get(&id).and_then(|c| self.queue_steer(c)).as_ref() != Some(&(*conn, turn.clone())) {
                 self.error(if self.lang().0 { "Ход изменился. Проверьте очередь." } else { "The turn changed. Check the queue." });
@@ -304,7 +319,10 @@ impl App {
     }
 
     pub(super) fn finish_queue_edit(&mut self, session: SessionId, save: bool) {
-        let Some(q) = self.chats.get_mut(&session).map(|c| &mut c.outbox).filter(|q| !q.state.busy) else { return };
+        if save && self.refuse_paste_commit(PasteTarget::Chat(session)) {
+            return;
+        }
+        let Some((q, revision)) = self.chats.get_mut(&session).map(|c| (&mut c.outbox, c.editor.draft.revision)).filter(|(q, _)| !q.state.busy) else { return };
         let Some(edit) = q.editing.as_ref().filter(|e| !e.saving && e.editor.preedit.text.is_empty()) else { return };
         if save && edit.editor.draft.text.trim().is_empty() && !q.state.items.iter().any(|i| i.message == edit.message && !i.draft.attachments.is_empty()) {
             self.error(if self.lang().0 { "Введите сообщение или удалите его из очереди." } else { "Enter a message or remove it from the queue." });
@@ -313,6 +331,12 @@ impl App {
         q.save_due(session, Instant::now(), true, &mut self.effects);
         let Some(edit) = q.editing.as_mut() else { return };
         edit.saving = true;
+        let field = Action::Field(Field::Queue(session, edit.generation));
+        if self.focused.as_ref().is_some_and(|focused| *focused == field || matches!(focused, Action::QueueFinish(id, _) if *id == session)) {
+            self.focus = Region::Composer;
+            self.focused = None;
+            edit.handed_over = Some(revision);
+        }
         let draft = &edit.editor.draft;
         let action = QueueAction::Finish(save.then(|| (draft.text.as_str().into(), draft.cursor)));
         self.effects.push(Effect::Queue { session, message: edit.message.clone(), action });

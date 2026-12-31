@@ -500,7 +500,17 @@ impl Application for Shell {
         if !self.hidden
             && matches!(
                 event,
-                Event::MouseDown { .. } | Event::Key { pressed: true, .. } | Event::Text(_) | Event::Preedit(_) | Event::Clipboard { .. } | Event::Picked { .. } | Event::Files { .. } | Event::Dictated { .. } | Event::A11yInvoke(_) | Event::A11ySetValue { .. }
+                Event::MouseDown { .. }
+                    | Event::Key { pressed: true, .. }
+                    | Event::Text(_)
+                    | Event::Preedit(_)
+                    | Event::Commit(_)
+                    | Event::Clipboard { .. }
+                    | Event::Picked { .. }
+                    | Event::Files { .. }
+                    | Event::Dictated { .. }
+                    | Event::A11yInvoke(_)
+                    | Event::A11ySetValue { .. }
             )
         {
             if let Some(port) = &mut self.updater {

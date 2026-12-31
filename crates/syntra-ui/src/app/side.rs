@@ -220,6 +220,7 @@ impl App {
                 self.parked.insert((id, t.source.clone()), t);
             }
         }
+        let Some(c) = self.chats.get(&id) else { return false };
         if let Some(mut t) = self.parked.remove(&(id, c.scope.clone())) {
             t.parent = c.status.connection;
             self.sides.insert(id, t);
@@ -253,6 +254,9 @@ impl App {
         true
     }
     pub(super) fn side_action(&mut self, id: SessionId, op: Op) {
+        if matches!(op, Op::Send | Op::Snapshot(_)) && self.refuse_paste_commit(PasteTarget::Chat(id)) {
+            return;
+        }
         if op == Op::Open {
             self.open_side(id, "");
             return;
@@ -361,7 +365,9 @@ impl App {
                 t.pending = Some(request);
                 t.failure = None;
                 t.watermark = source.document.len();
+                let editor = t.editor.id;
                 t.editor = Editor::default();
+                t.editor.id = editor;
                 t.rebuild("");
                 self.effects.push(Effect::SideAsk { codex: active, session: id, parent, request, prompt: prompt.into(), profile: t.profile });
                 self.focus_field(Field::Side(id));

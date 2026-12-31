@@ -150,6 +150,7 @@ pub struct Response {
     pub pending: Option<u64>,
     pub retry: Option<BlockId>,
     pub(crate) draft_reply: Option<String>,
+    pub(crate) refused: Option<BlockId>,
     pub(crate) approval_mode: bool,
     pub(crate) metrics: Option<(BlockId, Arc<syntra_core::transcript::TurnSummary>)>,
     pub(crate) content: Option<Content>,
@@ -393,6 +394,13 @@ impl TranscriptView {
             *n = n.saturating_sub(replies(old.start..start)) + replies(old.end..next.end);
         }
         *old = next;
+    }
+    #[cfg(test)]
+    pub(crate) fn typed_answers(&self) -> impl Iterator<Item = ((BlockId, usize), &str)> {
+        self.interact.questions.typed()
+    }
+    pub(crate) fn answering(&self) -> Option<(BlockId, usize)> {
+        self.interact.questions.focused()
     }
     pub fn takes_text(&self) -> bool {
         self.interact.questions.editing().is_some()

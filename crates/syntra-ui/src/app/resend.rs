@@ -28,6 +28,9 @@ impl State {
 
 impl App {
     pub(super) fn repeat_prompt(&mut self, id: SessionId, block: BlockId, confirmed: Option<bool>) {
+        if self.refuse_paste_commit(PasteTarget::Chat(id)) {
+            return;
+        }
         let Some(chat) = self.chats.get(&id) else { return };
         if self.resend.checking.is_some() || self.closing || chat.scope != Scope::Foreground || chat.meta.archived || chat.pending.is_some() || chat.outbox.adding.is_some() || chat.outbox.taking.is_some() {
             return;

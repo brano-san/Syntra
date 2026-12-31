@@ -128,6 +128,7 @@ impl App {
             field: token(),
             context,
             icon_choices: None,
+            readable: false,
             filters: Default::default(),
             editor,
             entries: vec![],
@@ -563,14 +564,7 @@ impl App {
                 }
             }
             Panel::Edit(f) => {
-                for (k, key) in [(L::Undo, 'z'), (L::Redo, 'y'), (L::Cut, 'x'), (L::Copy, 'c'), (L::Paste, 'v'), (L::All, 'a')] {
-                    let enabled = match f {
-                        Field::Composer(id) => self.chats.get(&id).is_some_and(|c| c.editor.can_edit(key)),
-                        Field::Queue(id, generation) => self.chats.get(&id).is_some_and(|c| c.outbox.can_edit(generation, key)),
-                        _ => false,
-                    };
-                    rows.push(row(k, if enabled { A::Edit(f, Key::Char(key)) } else { A::Disabled }))
-                }
+                rows.extend(self.edit_items(f));
                 if let Field::Composer(id) = f {
                     rows.push(Item::new(if l.0 { "Параметры чата" } else { "Chat settings" }, A::Open(Panel::Select(id, Selector::Composer))));
                 }
@@ -603,6 +597,7 @@ impl App {
             Panel::Workers(id, _) => return p.worker_list.rows(id, l),
             Panel::Confirm(id, conn, kind, runs) => {
                 if let Some(c) = self.chats.get(&id) {
+                    rows.push(row(L::Cancel, A::Dismiss));
                     rows.push(Item::new(format!("{} · {}", t(L::ConfirmStop), l.count(kind, runs.len())), A::StopGroup(id, conn, kind, runs.clone())));
                     for run in runs {
                         if let Some(w) = c.workers.get(&run.id).filter(|w| w.run == run.run) {
@@ -699,13 +694,7 @@ impl App {
             }
             Panel::Approval(id, approval) => {
                 if let Some(a) = self.chats.get(&id).and_then(|c| c.status.approvals.iter().find(|a| a.request.id == approval && !a.answered && !c.answered.contains(&approval))) {
-                    let desc = match &a.request.subject {
-                        ApprovalSubject::Command { command, cwd, extra, .. } => format!("{} · {command} {}", cwd.as_deref().unwrap_or_default(), extra.join(" ")),
-                        ApprovalSubject::Edit { changes } => changes.iter().map(|v| v.path.as_str()).collect::<Vec<_>>().join(", "),
-                        ApprovalSubject::Tool { name, input } => format!("{name} · {input}"),
-                        ApprovalSubject::Questions(_) => t(L::Review).into(),
-                    };
-                    rows.push(Item::new(desc, A::Reveal(id, Some(a.block))));
+                    rows.push(Item::new(self.approval_summary(&a.request), A::Reveal(id, Some(a.block))));
                     if !matches!(a.request.subject, ApprovalSubject::Questions(_)) {
                         if let Some(chat) = self.chats.get(&id) {
                             rows.push(Item::new(t(L::Permissions), A::ApprovalMode(id)).value(l.permission(chat.applied().permissions)));
@@ -714,7 +703,10 @@ impl App {
                     if let Some(reason) = &a.request.reason {
                         rows.push(Item::new(reason, A::Disabled))
                     }
-                    if !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. }) {
+                    let decidable = !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. });
+                    if decidable && !p.readable {
+                        rows.push(Item::new(if l.0 { "Открыть запрос полностью" } else { "Open the full request" }, A::Reveal(id, Some(a.block))));
+                    } else if decidable {
                         for option in &a.request.options {
                             if option.kind != ApprovalChoice::Answer {
                                 rows.push(Item::new(l.option(option), A::Answer(id, approval, option.id.clone())))
@@ -728,6 +720,25 @@ impl App {
             rows.push(row(L::Empty, A::Disabled))
         }
         rows
+    }
+    fn approval_summary(&self, request: &ApprovalRequest) -> String {
+        match &request.subject {
+            ApprovalSubject::Command { command, cwd, extra, .. } => format!("{} · {command} {}", cwd.as_deref().unwrap_or_default(), extra.join(" ")),
+            ApprovalSubject::Edit { changes } => changes.iter().map(|v| v.path.as_str()).collect::<Vec<_>>().join(", "),
+            ApprovalSubject::Tool { name, input } => format!("{name} · {input}"),
+            ApprovalSubject::Questions(_) => self.lang().t(L::Review).into(),
+        }
+    }
+    fn approval_readable<B: TextBackend>(&self, ui: &mut Ui<'_, B>, id: SessionId, approval: ApprovalId) -> bool {
+        let Some(pending) = self.chats.get(&id).and_then(|c| c.status.approvals.iter().find(|a| a.request.id == approval)) else { return false };
+        let request = &pending.request;
+        let l = self.lang();
+        let width = (480. * ui.scale).min((self.size.w - 16. * ui.scale).max(1.)) - 32. * ui.scale;
+        let texts = std::iter::once(self.approval_summary(request)).chain(request.reason.clone()).chain(request.options.iter().map(|option| l.option(option)));
+        texts.into_iter().all(|text| {
+            let text = l.pick(&text);
+            !text.contains(char::is_control) && ui.measure(&text, Style::Control) <= width
+        })
     }
     pub(super) fn draw_popup<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, ime: &mut Option<Rect>) {
         let Some(mut pop) = self.popup.take() else { return };
@@ -795,6 +806,9 @@ impl App {
                 if let Some(A::Working(id)) = pop.entries.get(pop.selected).map(|item| &item.action) {
                     *page = self.working_page(*id, *page);
                 }
+            }
+            if let Panel::Approval(id, approval) = pop.kind {
+                pop.readable = self.approval_readable(ui, id, approval);
             }
             let next = self.entries(&pop);
             pop.retain_confirmation(&next);
@@ -944,18 +958,16 @@ impl App {
             30. * k
         };
         let pinned = if metrics { pop.entries.iter().take_while(|item| matches!(item.action, A::CopyCommand(_))).count() } else { usize::from(pop.kind == Panel::Quota) };
-        let rows_h = pop.entries.iter().skip(pinned).filter(|i| !matches!(i.decor, Decor::Stop)).count() as f32 * line;
+        let mut rows_h = pop.entries.iter().skip(pinned).filter(|i| !matches!(i.decor, Decor::Stop)).count() as f32 * line;
         if let Panel::Select(session, Selector::Model) = pop.kind {
-            if pop.anchor == Rect::default() {
-                pop.anchor = self.tuning_anchor(session);
-            }
+            self.follow_tuning_anchor(&mut pop, session);
         }
         if let Panel::Select(id, Selector::Project) = pop.kind {
             let origin = |selector| self.surface.hits.iter().find(|h| self.surface.actions[h.action].1 == A::Open(Panel::Select(id, selector))).map(|hit| hit.area);
             if let Some(area) = origin(Selector::Project).or_else(|| origin(Selector::Composer)).or_else(|| self.surface.hits.iter().find(|h| self.surface.actions[h.action].1 == A::Field(Field::Composer(id))).map(|hit| hit.area)) {
                 pop.anchor = area;
             }
-        } else if (providers.is_none() && !matches!(pop.kind, Panel::Select(_, Selector::Permission)) || pop.anchor == Rect::default()) && matches!(pop.kind, Panel::Quota | Panel::ProcessUsage | Panel::Select(..)) {
+        } else if (providers.is_none() && !matches!(pop.kind, Panel::Select(_, Selector::Permission)) || pop.anchor == Rect::default() || self.splits.moved) && matches!(pop.kind, Panel::Quota | Panel::ProcessUsage | Panel::Select(..)) {
             if let Some(hit) = self.surface.hits.iter().find(|h| matches!(&self.surface.actions[h.action].1, A::Open(panel) if *panel == pop.kind)) {
                 pop.anchor = hit.area;
             }
@@ -964,17 +976,24 @@ impl App {
         if matches!(pop.kind, Panel::SharedFolder(_)) && anchor.y.max(self.size.h - anchor.bottom()) < rows_h + header + 16. * k {
             anchor = Rect::default();
         }
-        let above = anchor.y - 10. * k;
+        let top = if matches!(pop.kind, Panel::Link(..)) { 6. } else { 36. } * k;
+        let above = anchor.y - top - 4. * k;
         let below = self.size.h - anchor.bottom() - 10. * k;
         let prefer_up = if providers.is_some() || matches!(pop.kind, Panel::Select(_, Selector::Permission)) { above >= below } else { matches!(pop.kind, Panel::Select(..)) && (above >= header + line + 6. * k || above >= below) };
         let max = if center || metrics || anchor == Rect::default() {
-            self.size.h - 24. * k
+            self.size.h - top - 6. * k
         } else if prefer_up {
             above
         } else {
             above.max(below)
         };
         let available = ((max - header - 6. * k) / line).floor().max(1.) * line;
+        if pop.readable && rows_h > available.min(360. * k) {
+            pop.readable = false;
+            pop.entries = self.entries(&pop);
+            pop.selected = pop.selected.min(pop.entries.len().saturating_sub(1));
+            rows_h = pop.entries.len() as f32 * line;
+        }
         let body = if providers.is_some() { 360. * k } else { rows_h };
         let h = body.min(available).min(if center || metrics || pop.kind == Panel::Quota { rows_h } else { 360. * k }) + header + 6. * k;
         let (x, y) = if matches!(pop.kind, Panel::Link(..)) && (anchor != Rect::default() || pop.link_text.is_some()) {
@@ -1014,7 +1033,7 @@ impl App {
             let y = if prefer_up || h > below && above > below { anchor.y - h - 4. * k } else { anchor.bottom() + 3. * k };
             (x, y)
         };
-        let r = Rect::new(x.clamp(6. * k, (self.size.w - width - 6. * k).max(6. * k)), y.clamp(6. * k, (self.size.h - h - 6. * k).max(6. * k)), width, h);
+        let r = Rect::new(x.clamp(6. * k, (self.size.w - width - 6. * k).max(6. * k)), y.min(self.size.h - h - 6. * k).max(top), width, h);
         let direct_model = providers.is_some_and(|c| self.direct_model(c));
         let sf = &mut self.surface;
         sf.hits.set_layer(3);

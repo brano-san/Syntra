@@ -61,6 +61,7 @@ pub enum DropPhase {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClipboardContent {
+    pub failed: bool,
     pub text: Option<String>,
     pub png: Option<Vec<u8>>,
     pub files: Vec<PathBuf>,
@@ -78,7 +79,9 @@ pub enum Event {
     CaptureLost,
     Key { key: Key, mods: Mods, pressed: bool, repeat: bool },
     Text(String),
+    CompositionStart,
     Preedit(Preedit),
+    Commit(String),
     Files { x: f32, y: f32, phase: DropPhase, paths: Vec<PathBuf> },
     Focus(bool),
     Visible(bool),

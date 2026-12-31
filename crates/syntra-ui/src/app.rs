@@ -1,5 +1,5 @@
 use crate::doc::{self, TranscriptView};
-use crate::editor::Editor;
+use crate::editor::{Editor, EditorId};
 use crate::effect::*;
 use crate::hit::HitMap;
 use crate::model::*;
@@ -66,6 +66,7 @@ mod preferences;
 use preferences::Setting;
 mod menus;
 mod viewer;
+mod edit_menu;
 mod confirmation;
 mod quota;
 mod continuation;
@@ -121,6 +122,28 @@ enum Field {
     Queue(SessionId, u64),
     Side(SessionId),
     Dialog(u64),
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PasteTarget {
+    Chat(SessionId),
+    Dialog(u64),
+}
+#[derive(Clone, PartialEq, Debug)]
+enum Recipient {
+    Composer(SessionId),
+    Queue(SessionId, u64),
+    Side(SessionId, EditorId),
+    Dialog(u64, EditorId),
+    Answer(SessionId, Scope, (BlockId, usize)),
+}
+impl Recipient {
+    fn paste_target(&self) -> Option<PasteTarget> {
+        match *self {
+            Self::Composer(id) | Self::Queue(id, _) | Self::Side(id, _) => Some(PasteTarget::Chat(id)),
+            Self::Dialog(field, _) => Some(PasteTarget::Dialog(field)),
+            Self::Answer(..) => None,
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Selector {
@@ -403,6 +426,7 @@ struct Popup {
     link_text: Option<String>,
     viewer: Option<Box<viewer::Viewer>>,
     icon_choices: Option<Vec<(IconInfo, resources::ProjectIcon)>>,
+    readable: bool,
     kind: Panel,
     anchor: Rect,
     field: u64,
@@ -427,15 +451,10 @@ impl Popup {
             || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
     }
 }
-enum PrimaryTarget {
-    Editor(Field),
-    Question(SessionId, Scope, u64),
-}
-
 enum Request {
     Stats(syntra_core::statistics::Dataset),
     Export(ExportChat),
-    Clipboard(Field),
+    Clipboard(Recipient),
     Files(SessionId),
     LocateImage(SessionId, NativeId),
     Folder(Option<ProjectId>, Option<SessionId>),
@@ -488,6 +507,7 @@ struct Surface {
     tree: Tree,
     node_names: Vec<String>,
     composer_layout: Option<syntra_gfx::paragraph::TextLayout>,
+    composer_metrics: Option<crate::editor::Metrics>,
     parent: u64,
     region: Option<Region>,
     pane_clip: Option<Rect>,
@@ -497,6 +517,11 @@ impl Surface {
     fn at(&self, x: f32, y: f32) -> Option<(Action, Rect, CursorIcon)> {
         let hit = self.hits.at(x, y)?;
         Some((self.actions.get(hit.action)?.1.clone(), hit.area, hit.cursor))
+    }
+    fn beneath_menu(&self, x: f32, y: f32) -> Option<(Action, Rect, CursorIcon)> {
+        let hits = self.hits.iter().filter(|hit| hit.area.contains(x, y));
+        let (hit, action) = hits.filter_map(|hit| self.actions.get(hit.action).filter(|(_, _, region)| *region != Region::Menu).map(|(_, action, _)| (hit, action))).max_by_key(|(hit, _)| hit.layer)?;
+        Some((action.clone(), hit.area, hit.cursor))
     }
 }
 struct Stream {
@@ -544,6 +569,7 @@ struct Chat {
     command_result: Option<suggestions::CodexResult>,
     remote_command: Option<claude_extra::RemoteResult>,
     vim_normal: bool,
+    commands_closed: bool,
     effort_before_persistent: Option<(String, String)>,
     commands: Option<(ConnectionId, Vec<String>)>,
     command_revision: u64,
@@ -689,6 +715,9 @@ pub struct App {
     utilities: utility::State,
     sides: HashMap<SessionId, side::Thread>,
     suggestions: Option<suggestions::Suggestions>,
+    composing: Option<Option<Recipient>>,
+    composition_home: Option<Option<Recipient>>,
+    edit_menu: Option<edit_menu::EditMenu>,
     prepare_composer: bool,
     prepared_codex: Option<(Target, Instant)>,
     pointer: Option<(f32, f32)>,
@@ -696,7 +725,6 @@ pub struct App {
     autoscroll: Option<autoscroll::AutoScroll>,
     reset_scroll_cursor: bool,
     menu_space: bool,
-    primary_paste: Option<(u64, PrimaryTarget)>,
     effort_motion: tuning::EffortMotion,
     hover: Option<Action>,
     hover_id: Option<u64>,
@@ -809,6 +837,9 @@ impl App {
             utilities: utility::State::default(),
             sides: HashMap::new(),
             suggestions: None,
+            composing: None,
+            composition_home: None,
+            edit_menu: None,
             prepare_composer: false,
             prepared_codex: None,
             pointer: None,
@@ -816,7 +847,6 @@ impl App {
             autoscroll: None,
             reset_scroll_cursor: false,
             menu_space: false,
-            primary_paste: None,
             effort_motion: Default::default(),
             hover: None,
             hover_id: None,

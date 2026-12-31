@@ -177,6 +177,7 @@ pub(super) unsafe fn handle(s: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_SYSCHAR if wp.0 != ' ' as usize => {}
         WM_IME_SETCONTEXT => return Some(DefWindowProcW(hwnd, msg, wp, LPARAM(lp.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize)))),
         WM_IME_STARTCOMPOSITION => {
+            s.send(Event::CompositionStart);
             if let Some(a) = s.ime.get() {
                 position(hwnd, a);
             }
@@ -187,7 +188,7 @@ pub(super) unsafe fn handle(s: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 let text = composition(hwnd, GCS_RESULTSTR).text;
                 s.send(Event::Preedit(Preedit::default()));
                 if !text.is_empty() {
-                    s.send(Event::Text(text));
+                    s.send(Event::Commit(text));
                 }
             }
             if flags & (GCS_COMPSTR.0 | GCS_CURSORPOS.0) != 0 {

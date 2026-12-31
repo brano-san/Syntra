@@ -43,8 +43,11 @@ mod providers;
 mod accounts;
 mod desktop;
 mod history;
+mod input_audit;
 use syntra_core::session::{SessionState, Resume};
+use syntra_gfx::paragraph::TextLayout;
 use syntra_gfx::testing::TestText;
+use syntra_gfx::text::FontStyle;
 use syntra_gfx::shell::Placement;
 use std::path::Path;
 #[derive(Default)]
@@ -59,17 +62,25 @@ struct Window {
     copied: String,
     clipboard_failed: bool,
     announcement: String,
+    compositions_cancelled: usize,
 }
 impl WindowCx for Window {
+    fn text_layout(&mut self, text: &str, style: FontStyle, width: f32, line_height: f32) -> Option<TextLayout> {
+        Some(TextLayout::plain(&mut Gfx::new(TestText, 1024), text, style, width, line_height))
+    }
     fn hide(&mut self) {}
+    fn cancel_composition(&mut self) {
+        self.compositions_cancelled += 1
+    }
     fn request_frame(&mut self) {
         self.frames += 1
     }
     fn set_cursor(&mut self, cursor: CursorIcon) {
         self.cursor = cursor
     }
-    fn paste_primary(&mut self, _token: u64) -> bool {
+    fn paste_primary(&mut self, token: u64) -> bool {
         self.primary += 1;
+        self.token = token;
         true
     }
     fn capture_pointer(&mut self, v: bool) {
@@ -653,7 +664,7 @@ fn approval_once_and_worker_snapshot() {
     a.show(Panel::Workers(main, None), Rect::default());
     let action = a.popup.as_ref().unwrap().entries.iter().find(|i| matches!(i.action, Action::Open(Panel::Confirm(_, _, WorkerKind::Agent, _)))).unwrap().action.clone();
     a.run(action, Rect::default(), &mut cx);
-    let confirm = a.popup.as_ref().unwrap().entries[0].action.clone();
+    let confirm = a.popup.as_ref().unwrap().entries[1].action.clone();
     assert!(a.effects.is_empty());
     a.chats.get_mut(&main).unwrap().workers.upsert(worker("late", "Late", WorkerKind::Agent, None));
     a.run(confirm.clone(), Rect::default(), &mut cx);

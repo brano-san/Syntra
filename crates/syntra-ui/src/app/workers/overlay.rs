@@ -389,12 +389,24 @@ impl App {
                 sf.clip(Some(view));
             } else if !sf.row(ui, row, item, selected, None) {
                 let enabled = item.action != A::Disabled;
+                let cancel = item.action == A::Dismiss;
                 if enabled && (ui.hovered(row) || selected) {
-                    ui.gfx.dl.round_rect(row, p.red.alpha(26), 6. * k);
+                    ui.gfx.dl.round_rect(row, if cancel { p.hover } else { p.red.alpha(26) }, 6. * k);
                 }
                 let text = list::single_line(&item.name);
                 let label = presentation::shorten(ui, &text, row.w - 20. * k, Style::Control);
-                ui.label(row.inset(10. * k, 0.), &label, Style::Control, if enabled { p.red } else { p.secondary });
+                ui.label(
+                    row.inset(10. * k, 0.),
+                    &label,
+                    Style::Control,
+                    if cancel {
+                        p.text
+                    } else if enabled {
+                        p.red
+                    } else {
+                        p.secondary
+                    },
+                );
                 sf.put(row, item.action.clone(), if enabled { Role::MenuItem } else { Role::Text }, &item.name);
             }
             if matches!(&self.capture,Some(Capture::WorkerStop(field,action)) if *field==pop.field && action.as_ref()==&item.action) {

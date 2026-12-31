@@ -257,13 +257,15 @@ impl Application for InputScene {
             assert!(GetCapture().is_invalid());
             SendMessageW(hwnd, WM_MBUTTONDOWN, Some(WPARAM(16)), Some(LPARAM(5)));
             ReleaseCapture().unwrap();
-            for (msg, wp, lp) in [(WM_KEYDOWN, VK_LEFT.0 as usize, 1 << 30), (WM_CHAR, 0xd83d, 0), (WM_CHAR, 0xde42, 0), (WM_MOUSEWHEEL, 30 << 16, 0), (WM_LBUTTONDOWN, 1, 5)] {
+            for (msg, wp, lp) in [(WM_KEYDOWN, VK_LEFT.0 as usize, 1 << 30), (WM_CHAR, 0xd83d, 0), (WM_CHAR, 0xde42, 0), (WM_MOUSEWHEEL, 30 << 16, 0), (WM_IME_STARTCOMPOSITION, 0, 0), (WM_LBUTTONDOWN, 1, 5)] {
                 PostMessageW(Some(hwnd), msg, WPARAM(wp), LPARAM(lp)).unwrap();
             }
         }
     }
     fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
         if matches!(e, Event::MouseDown { button: MouseButton::Left, .. }) {
+            let layout = cx.text_layout("ab\ncd", syntra_gfx::text::FontStyle::new(syntra_gfx::text::FontFamily::Ui, 15., false), 300., 20.).unwrap();
+            assert_eq!(layout.lines().len(), 2);
             cx.capture_pointer(true);
             cx.capture_pointer(true);
             // SAFETY: The test thread owns this window and its mouse capture.
@@ -295,6 +297,7 @@ impl Application for InputScene {
         assert!(scales.windows(3).any(|s| s == [1.5, 2., 1.]), "{scales:?}");
         assert!(self.events.iter().any(|e| matches!(e, Event::Key { key: Key::Left, repeat: true, .. })));
         assert!(self.events.contains(&Event::Text("🙂".into())));
+        assert!(self.events.contains(&Event::CompositionStart));
         assert!(self.events.iter().any(|e| matches!(e, Event::Wheel { dy: 0.25, precise: true, .. })));
         let at = |predicate: fn(&Event) -> bool| self.events.iter().position(predicate).unwrap();
         assert!(at(|e| matches!(e, Event::MouseDown { button: MouseButton::Left, .. })) < at(|e| matches!(e, Event::MouseUp { button: MouseButton::Left, .. })));

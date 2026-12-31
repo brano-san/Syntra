@@ -60,8 +60,9 @@ impl App {
     pub(in crate::app) fn draw_settings<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, pop: &mut Popup, ime: &mut Option<Rect>) {
         let (k, p, l) = (ui.scale, ui.palette, self.lang());
         let w = (1160. * k).min(self.size.w - 24. * k).max(1.);
-        let h = (864. * k).min(self.size.h - 32. * k).max(1.);
-        let r = Rect::new(((self.size.w - w) * 0.5).round(), ((self.size.h - h) * 0.5).round(), w, h);
+        let bar = 36. * k;
+        let h = (864. * k).min(self.size.h - bar - 16. * k).max(1.);
+        let r = Rect::new(((self.size.w - w) * 0.5).round(), ((self.size.h - h) * 0.5).round().max(bar), w, h);
         let large = ui.text_scale.max(1.);
         let narrow = w < 705. * k * large || h < (110. + 35. * Page::ALL.len() as f32 * large) * k;
         let nav = if narrow { 0. } else { 216. * k * large };

@@ -383,7 +383,7 @@ impl Acceleration {
 }
 
 fn interactive(event: &Event) -> bool {
-    matches!(event, Event::MouseDown { .. } | Event::Wheel { .. } | Event::Key { pressed: true, .. } | Event::Text(_) | Event::Files { .. } | Event::A11yInvoke(_) | Event::A11ySetValue { .. })
+    matches!(event, Event::MouseDown { .. } | Event::Wheel { .. } | Event::Key { pressed: true, .. } | Event::Text(_) | Event::Commit(_) | Event::Files { .. } | Event::A11yInvoke(_) | Event::A11ySetValue { .. })
 }
 
 pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<()> {
@@ -466,9 +466,9 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&host as *const Host<A>) as isize);
         SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)?;
         let waker = Wake::new()?;
-        host.app.borrow_mut().start(waker.clone(), &mut Context(&host.state));
+        host.app.borrow_mut().start(waker.clone(), &mut Context(&host.state, None));
         for event in host.state.settings() {
-            host.app.borrow_mut().event(event, &mut Context(&host.state));
+            host.app.borrow_mut().event(event, &mut Context(&host.state, None));
         }
         let text = match fonts {
             Ok(worker) => worker.join().map_err(|_| WindowsError::from_hresult(E_FAIL)).and_then(|result| result).map(DWriteText::with_fonts),
@@ -546,7 +546,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             }
             interacted |= interactive(&event);
             syntra_gfx::diagnostics::input(&event, state.queue.borrow().len());
-            host.app.borrow_mut().event(event, &mut Context(state));
+            host.app.borrow_mut().event(event, &mut Context(state, Some(&mut *gfx)));
             if state.quit.get() {
                 return Ok(());
             }

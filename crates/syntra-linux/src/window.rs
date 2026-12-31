@@ -6,7 +6,8 @@ use crate::{
 };
 use syntra_gfx::input::{CursorIcon, Event, MouseButton, Mods, DropPhase, HitArea, Preedit};
 use syntra_gfx::shell::{Application, FrameInfo, Placement, Waker, WindowCx, WindowOptions};
-use syntra_gfx::text::Gfx;
+use syntra_gfx::paragraph::TextLayout;
+use syntra_gfx::text::{FontStyle, Gfx};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle, HasDisplayHandle, RawDisplayHandle, DisplayHandle};
 use std::ffi::{c_void, c_ulong, c_uint, c_int, c_char, CString};
 use std::path::Path;
@@ -177,6 +178,7 @@ struct State {
     placement: Placement,
     minimum: (f32, f32),
     ime: Option<syntra_gfx::render::Rect>,
+    composition: input::Composition,
     recovering: bool,
     appearance: [Option<bool>; 3],
     meta: bool,
@@ -254,6 +256,7 @@ impl State {
             placement,
             minimum: (opts.min_width, opts.min_height),
             ime: None,
+            composition: input::Composition::default(),
             recovering: false,
             appearance: [None; 3],
             meta: false,
@@ -340,6 +343,10 @@ struct Cx<'a> {
     el: &'a dyn ActiveEventLoop,
 }
 impl WindowCx for Cx<'_> {
+    fn text_layout(&mut self, text: &str, style: FontStyle, width: f32, line_height: f32) -> Option<TextLayout> {
+        Some(TextLayout::plain(&mut self.state.gfx, text, style, width, line_height))
+    }
+
     fn double_click_time(&self) -> std::time::Duration {
         input::double_click_time()
     }
@@ -410,6 +417,10 @@ impl WindowCx for Cx<'_> {
     }
     fn request_clipboard(&mut self, token: u64) {
         self.state.requests.request(token, self.el, &self.state.clipboard);
+    }
+    fn cancel_composition(&mut self) {
+        self.state.composition.cancel(Instant::now());
+        self.state.update_ime(None);
     }
     fn paste_primary(&mut self, token: u64) -> bool {
         self.state.clipboard.primary(self.el, token)
@@ -641,7 +652,6 @@ impl Cx<'_> {
                     }
                 } else {
                     self.lose_capture(app);
-                    self.state.clipboard.cancel();
                     self.emit(app, Event::Preedit(Preedit::default()));
                 }
                 self.emit(app, Event::Focus(focus));
@@ -665,12 +675,21 @@ impl Cx<'_> {
             }
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
                 let cursor = cursor.map(|(i, _)| i).filter(|&i| text.is_char_boundary(i));
+                if (text.is_empty() || self.state.ime.is_some()) && self.state.composition.preedit(text.is_empty(), Instant::now()) {
+                    self.emit(app, Event::CompositionStart);
+                }
                 self.emit(app, Event::Preedit(Preedit { text, cursor }));
             }
-            WindowEvent::Ime(Ime::Disabled) => self.emit(app, Event::Preedit(Preedit::default())),
-            WindowEvent::Ime(Ime::Commit(text)) => {
+            WindowEvent::Ime(Ime::Disabled) => {
+                self.state.composition.preedit(true, Instant::now());
                 self.emit(app, Event::Preedit(Preedit::default()));
-                self.emit(app, Event::Text(text));
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                if self.state.composition.commit(Instant::now()) {
+                    self.emit(app, Event::CompositionStart);
+                }
+                self.emit(app, Event::Preedit(Preedit::default()));
+                self.emit(app, Event::Commit(text));
             }
             WindowEvent::PointerMoved { position, primary: true, .. } | WindowEvent::PointerEntered { position, .. } => {
                 let (x, y) = (position.x as f32, position.y as f32);
@@ -792,6 +811,9 @@ impl<A: Application> ApplicationHandler for Runner<A> {
             return;
         };
         let mut cx = Cx { state, el };
+        for event in cx.state.requests.answers() {
+            cx.emit(&mut self.app, event);
+        }
         for event in self.events.try_iter().take(128) {
             if matches!(event, Event::Wake) {
                 cx.request_frame();
@@ -820,13 +842,16 @@ impl<A: Application> ApplicationHandler for Runner<A> {
         if state.requests.deadline().is_some_and(|t| t <= now) {
             state.requests.finish();
         }
+        for event in state.clipboard.expired(now) {
+            Cx { state, el }.emit(&mut self.app, event);
+        }
         if state.drawable() && state.next.is_some_and(|t| t <= now) {
             state.next = None;
             Cx { state, el }.emit(&mut self.app, Event::Timer);
             state.redraw();
         }
-        let deadline = state.requests.deadline();
-        let next = state.next.filter(|_| state.drawable()).into_iter().chain(deadline).min();
+        let answers = state.requests.deadline().into_iter().chain(state.clipboard.deadline());
+        let next = state.next.filter(|_| state.drawable()).into_iter().chain(answers).min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }

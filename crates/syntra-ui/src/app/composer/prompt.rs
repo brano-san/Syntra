@@ -36,7 +36,7 @@ impl App {
             && c.editor.preedit.text.is_empty()
             && !self.dictation.is_some_and(|(_, session, _)| session == id)
             && self.folder_status(id).is_none()
-            && !self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id))
+            && !self.requests.values().any(|r| matches!(r, Request::Clipboard(Recipient::Composer(s)) | Request::Files(s) if *s == id))
     }
 
     pub(in crate::app) fn prepare_prompt_suggestion(&mut self, id: SessionId) {

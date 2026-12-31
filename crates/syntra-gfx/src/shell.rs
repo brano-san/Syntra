@@ -1,7 +1,8 @@
 use crate::a11y::Tree;
 use crate::input::{CursorIcon, Event, HitArea};
+use crate::paragraph::TextLayout;
 use crate::render::Rect;
-use crate::text::{Gfx, TextBackend};
+use crate::text::{FontStyle, Gfx, TextBackend};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -96,6 +97,10 @@ pub trait WindowCx {
         false
     }
     fn stop_dictation(&mut self) {}
+    fn cancel_composition(&mut self) {}
+    fn text_layout(&mut self, _text: &str, _style: FontStyle, _width: f32, _line_height: f32) -> Option<TextLayout> {
+        None
+    }
     fn request_clipboard(&mut self, token: u64);
     fn paste_primary(&mut self, _token: u64) -> bool {
         false
