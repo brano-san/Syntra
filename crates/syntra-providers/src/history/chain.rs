@@ -14,7 +14,7 @@ struct Node {
 #[derive(Default)]
 pub(super) struct Chain {
     ids: HashMap<String, usize>,
-    links: HashMap<String, usize>,
+    links: HashMap<String, Option<usize>>,
     nodes: Vec<Node>,
 }
 
@@ -26,21 +26,24 @@ impl Chain {
             return Ok(());
         }
         let previous = self.nodes.len().checked_sub(1);
-        let boundary = v["subtype"] == "compact_boundary";
+        let boundary = v["subtype"] == "compact_boundary" || v["isCompactSummary"] == true;
+        let new_root = message && kind == "user" && !boundary && v.get("parentUuid") == Some(&Value::Null) && !v["message"]["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "tool_result"));
         let logical = field(v, "logicalParentUuid").filter(|_| boundary || v["parentUuid"].is_null());
-        let parent = if let Some(key) = logical.or_else(|| field(v, "parentUuid")) {
-            self.ids.get(key).or_else(|| self.links.get(key)).copied().or_else(|| {
+        let parent = if new_root {
+            None
+        } else if let Some(key) = logical.or_else(|| field(v, "parentUuid")) {
+            self.ids.get(key).copied().map(Some).or_else(|| self.links.get(key).copied()).unwrap_or_else(|| {
                 *warnings += 1;
                 previous
             })
         } else {
-            if previous.is_some() && (boundary || message && v.get("parentUuid").is_some()) {
+            if previous.is_some() && message && !boundary && v.get("parentUuid").is_some() {
                 *warnings += 1;
             }
             previous
         };
         if !message {
-            if let (Some(id), Some(parent)) = (id.filter(|s| s.len() <= 256), parent) {
+            if let Some(id) = id.filter(|s| s.len() <= 256) {
                 if self.links.len() >= MAX_LINKS {
                     self.links.clear();
                 }

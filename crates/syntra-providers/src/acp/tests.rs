@@ -8,6 +8,36 @@ const SID: SessionId = SessionId(1);
 const LINK: ConnectionId = ConnectionId(42);
 
 #[test]
+fn permission_allows_token_code_and_search_but_rejects_token_values() {
+    let benign = [json!({"newText":"let token = lexer.next();"}), json!({"max_tokens":4096}), json!({"pattern":"token"}), json!({"command":"grep -rn 'token =' src"})];
+    let mut rejected = Vec::new();
+    for (i, input) in benign.into_iter().enumerate() {
+        let mut req = permission(json!(1));
+        req["params"]["toolCall"]["rawInput"] = input;
+        let out = frame(&mut active(), req);
+        if !out.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalRequested(_))) {
+            rejected.push(i);
+        }
+    }
+    assert!(rejected.is_empty(), "{rejected:?}");
+    for input in [
+        json!({"command":"token=mock-sensitive"}),
+        json!({"token":"mock-sensitive"}),
+        json!({"token":"mock-sensitive()"}),
+        json!({"command":"Authorization: Bearer mock-sensitive"}),
+        json!({"command":"sk-mock-sensitive"}),
+        json!({"access_token":"mock-sensitive"}),
+        json!({"refresh_token":"mock-sensitive"}),
+    ] {
+        let mut req = permission(json!(1));
+        req["params"]["toolCall"]["rawInput"] = input;
+        let out = frame(&mut active(), req);
+        assert_eq!(wire(&out)["result"]["outcome"]["outcome"], "cancelled");
+        assert!(!format!("{out:?}").contains("mock-sensitive"));
+    }
+}
+
+#[test]
 fn permissions_reject_f290fe6_sensitive_inputs() {
     let inputs = [
         json!({"passwords":["mock-sensitive"]}),

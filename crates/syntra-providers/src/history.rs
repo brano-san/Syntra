@@ -584,6 +584,11 @@ impl Parser {
         !self.preview.title.is_empty()
     }
 
+    pub fn preview_directory(&self) -> Option<&str> {
+        let directory = &self.preview.source.directory;
+        (!directory.is_empty() && (!self.preview.provider.is_acp() || self.preview.count != Some(0))).then_some(directory)
+    }
+
     pub fn content_bytes(&self) -> usize {
         self.bytes
     }

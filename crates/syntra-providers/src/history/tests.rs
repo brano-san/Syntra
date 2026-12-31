@@ -4,6 +4,53 @@ use syntra_core::target::Target;
 
 const ID: &str = "12345678-1000-4000-8000-000000000001";
 
+#[test]
+fn explicit_null_prompt_rewinds_to_a_new_root() {
+    let mut parser = claude_parser();
+    for line in [
+        r#"{"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":"old answer"}}"#,
+        r#"{"type":"user","uuid":"c","parentUuid":null,"message":{"content":"new prompt"}}"#,
+        r#"{"type":"assistant","uuid":"d","parentUuid":"c","message":{"content":"new answer"}}"#,
+    ] {
+        parser.line(line.as_bytes()).unwrap();
+    }
+    let archive = parser.import().unwrap();
+    assert_eq!(archive.preview.count, Some(2));
+    assert_eq!(archive.preview.title, "new prompt");
+    assert_eq!(archive.warnings, 0);
+    assert!(matches!(archive.records.as_slice(), [(_,Record::User{text:prompt,..}),(_,Record::Assistant{text,..})] if prompt.as_ref()=="new prompt" && text=="new answer"));
+}
+
+#[test]
+fn service_roots_do_not_damage_claude_history() {
+    use serde_json::json;
+    for kind in ["user", "system", "progress", "attachment"] {
+        let mut parser = Format::Claude.preview(TargetPath { target: Target::Local, path: format!("history/{ID}.jsonl").into() }, 1, 0);
+        for (uuid, parent) in [("s1", None), ("s2", Some("s1")), ("s3", Some("s2"))] {
+            let item = json!({"sessionId":ID,"type":kind,"isMeta":kind=="user","uuid":uuid,"parentUuid":parent});
+            parser.line(item.to_string().as_bytes()).unwrap();
+        }
+        parser.line(br#"{"type":"user","uuid":"a","parentUuid":"s3","message":{"content":"first"}}"#).unwrap();
+        parser.line(br#"{"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":"reply"}}"#).unwrap();
+        let data = parser.import().unwrap();
+        assert_eq!(data.records.len(), 2);
+        assert_eq!(data.warnings, 0, "{kind}");
+        assert!(!data.preview.damaged);
+    }
+}
+
+#[test]
+fn compaction_without_logical_parent_keeps_the_earlier_conversation() {
+    let mut parser = claude_parser();
+    parser.line(br#"{"type":"system","uuid":"s","subtype":"compact_boundary","parentUuid":null}"#).unwrap();
+    parser.line(br#"{"type":"user","uuid":"b","isCompactSummary":true,"parentUuid":"s","message":{"content":"summary"}}"#).unwrap();
+    parser.line(br#"{"type":"user","uuid":"c","parentUuid":"b","message":{"content":"later"}}"#).unwrap();
+    let data = parser.import().unwrap();
+    assert_eq!(data.preview.title, "first");
+    assert_eq!(data.records.len(), 3);
+    assert_eq!(data.warnings, 0);
+}
+
 fn claude_parser() -> Parser {
     let mut parser = Format::Claude.preview(TargetPath { target: Target::Local, path: format!("history/{ID}.jsonl").into() }, 1, 0);
     parser.line(serde_json::json!({"sessionId":ID,"type":"user","uuid":"a","message":{"content":"first"}}).to_string().as_bytes()).unwrap();
@@ -86,6 +133,8 @@ fn progress_does_not_consume_message_budget() {
 }
 
 const BASE_MASKS: &[(&str, &str)] = &[
+    ("-token mysql -psample", "sample"),
+    ("-password Authorization: Basic sample", "sample"),
     ("Password={abc}}def}; TAIL", "def"),
     ("password={abc}def TAIL", "def"),
     ("password=[abc]def TAIL", "def"),
@@ -111,6 +160,15 @@ fn base_inputs() -> Vec<Value> {
     let mut cases: Vec<_> =
         ["db.password", "spring.datasource.password", "headers.Authorization", "github.token", "user password", "$password", "next_token", "max_token", "password", "accessToken", "db.password "].into_iter().map(|field| json!({field:"sample"})).collect();
     cases.push(json!({"lines":[concat!("-----BEGIN ", "PRIVATE KEY-----"),"sample",concat!("-----END ", "PRIVATE KEY-----"),"TAIL"]}));
+    cases.extend([
+        json!({"command":"tool --password \\\nsample"}),
+        json!({"command":"tool --password \\\r\n  sample"}),
+        json!({"headers":"Authorization: Basic\n sample"}),
+        json!({"headers":"Authorization: Basic\nsample"}),
+        json!({"headers":"Cookie: a=1;\r\n b=sample"}),
+        json!({"headers":"Cookie: a=1;\nb=sample"}),
+        json!({"<password>":"sample"}),
+    ]);
     cases
 }
 

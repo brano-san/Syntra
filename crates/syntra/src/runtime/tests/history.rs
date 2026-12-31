@@ -112,9 +112,9 @@ pub(super) fn reply(request: Request, fixture: Option<&Result<Vec<u8>>>, growing
             }
             Reply::Entries { entries, truncated: false }
         }
-        Request::Read { path, offset, .. } if path == file || path == codex => {
+        Request::Read { path, offset, limit } if path == file || path == codex => {
             let start = offset as usize;
-            let chunk = if content.len() > 256 << 10 { 256 << 10 } else { 57 };
+            let chunk = (limit as usize).min(if content.len() > 256 << 10 { 256 << 10 } else { 57 });
             Reply::Bytes { bytes: Payload(content[start..(start + chunk).min(content.len())].to_vec()), total: content.len() as u64 + u64::from(growing) }
         }
         other => panic!("unexpected history access: {other:?}"),
@@ -217,6 +217,36 @@ fn claude_rewind_is_not_an_append_and_old_stamps_do_not_use_obsolete_indexes() {
 }
 
 #[test]
+fn discovery_stops_reading_at_a_foreign_directory() {
+    use syntra_core::records::Workspace;
+    let (mut e, log) = engine();
+    let target = home().target;
+    e.settings.discover_cli_history = true;
+    e.settings.codex = false;
+    e.targets.push(target.clone());
+    e.connect(target.clone());
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Ready { generation, facts: TargetFacts { os: "linux".into(), registration: Some("fixture-history".into()), user: "mock".into(), home: "/home/mock".into(), distro: Some("Test".into()), ..facts() } });
+    let workspaces = [Workspace { id: WorkspaceId(1), root: TargetPath { target, path: "/sandbox/project".into() } }];
+    let cancel = Cancellation::default();
+    let mut cache = import::PreviewCache::default();
+    let header = serde_json::json!({"type":"user","uuid":"first","sessionId":FILE.trim_end_matches(".jsonl"),"cwd":"/foreign","message":{"content":"first"}});
+    let body = serde_json::json!({"type":"assistant","uuid":"last","parentUuid":"first","message":{"content":"x".repeat(300<<10)}});
+    *log.history_file.lock().unwrap() = Some(Ok(format!("{header}\n{body}\n").into_bytes()));
+    let check = e.discovery(&workspaces);
+    for _ in 0..2 {
+        assert!(check.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap().is_empty());
+        assert_eq!(log.history_bytes.load(Ordering::Relaxed), 32 << 10);
+    }
+    let roots = import::Roots::new(home(), ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
+    let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+    assert_eq!(listing.rows.len(), 1);
+    assert_eq!(log.history_bytes.load(Ordering::Relaxed), (32 + 256) << 10);
+    let (archive, _) = roots.load(log.as_ref(), &cancel, &listing.rows[0]).unwrap();
+    assert_eq!(archive.records.len(), 2);
+}
+
+#[test]
 fn history_discovery_requires_consent_and_an_online_project_and_skips_known_sessions() {
     use syntra_core::records::{SessionHistory, Workspace};
     let (mut e, log) = engine();
@@ -271,7 +301,7 @@ fn history_discovery_requires_consent_and_an_online_project_and_skips_known_sess
             e.completed(e.pool.results.recv_timeout(Duration::from_secs(5)).unwrap());
         }
         assert!(log.history_worker.load(Ordering::Relaxed));
-        assert_eq!(log.history_reads.load(Ordering::Relaxed), resized + first);
+        assert_eq!(log.history_reads.load(Ordering::Relaxed), resized + (resized - changed));
     }
 }
 

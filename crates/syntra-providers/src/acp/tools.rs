@@ -26,6 +26,12 @@ pub(super) fn credentials(text: &str) -> bool {
     fields.iter().any(|&field| {
         text.match_indices(field).any(|(at, name)| {
             let rest = &text[at + name.len()..];
+            if field == "token" && !text[..at].ends_with('-') {
+                let Some(value) = rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']).strip_prefix([':', '=']) else { return false };
+                let literal = value.trim_start().starts_with(['\\', '"', '\'']);
+                let word = value.trim_start().trim_start_matches(['\\', '"', '\'']).split(|c: char| c.is_whitespace() || "'\";}".contains(c)).next().unwrap_or_default();
+                return !word.is_empty() && (literal || !word.contains('(') || !word.ends_with(')'));
+            }
             let rest = rest.strip_prefix('s').unwrap_or(rest);
             let tail = rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']);
             tail.starts_with([':', '=', '>'])

@@ -42,6 +42,7 @@ struct Log {
     git: AtomicUsize,
     history_file: Mutex<Option<Result<Vec<u8>>>>,
     history_reads: AtomicUsize,
+    history_bytes: AtomicUsize,
     history_modified: AtomicUsize,
     history_worker: AtomicBool,
     history_blocks: Mutex<Vec<Arc<Block>>>,
@@ -79,6 +80,9 @@ impl WorkPort for Log {
                 self.history_reads.fetch_add(1, Ordering::Relaxed);
             }
             let mut reply = history::reply(request, self.history_file.lock().unwrap().as_ref(), self.history_growing.load(Ordering::Relaxed))?;
+            if let Reply::Bytes { bytes, .. } = &reply {
+                self.history_bytes.fetch_add(bytes.0.len(), Ordering::Relaxed);
+            }
             if let Reply::Stat(stat) = &mut reply {
                 stat.modified_ms = self.history_modified.load(Ordering::Relaxed) as i64;
             }

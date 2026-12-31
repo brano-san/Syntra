@@ -152,7 +152,7 @@ impl Roots {
         let parts = std::iter::once((&row.file, row.size)).chain(row.lineage.segments.iter().map(|(p, size)| (p, *size)));
         for (index, (file, size)) in parts.enumerate() {
             let relative = self.relative(file)?;
-            let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, relative, false, None)?;
+            let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, relative, None)?;
             if stat.size != size {
                 return Err(Error::Busy);
             }

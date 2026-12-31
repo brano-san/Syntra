@@ -20,6 +20,13 @@ const MAX_FILES: usize = 8192;
 const MAX_LIST_BYTES: usize = 8 << 20;
 const PREVIEW_BYTES: usize = 256 << 10;
 const CHUNK: u32 = 256 << 10;
+const DISCOVERY_CHUNK: u32 = 32 << 10;
+
+enum ReadMode<'a> {
+    Full(Option<u64>),
+    Preview,
+    Discovery(&'a [Workspace]),
+}
 
 #[derive(Default)]
 struct ScanBudget<'a> {
@@ -27,6 +34,7 @@ struct ScanBudget<'a> {
     visited: usize,
     directories: usize,
     cache: Option<&'a mut PreviewCache>,
+    workspaces: Option<&'a [Workspace]>,
 }
 
 impl ScanBudget<'_> {
@@ -284,7 +292,7 @@ impl Roots {
                     if suffix.is_some_and(|s| !relative.ends_with(s)) {
                         continue;
                     }
-                    match self.preview(port, cancel, &relative, budget.cache.as_deref_mut()) {
+                    match self.preview(port, cancel, &relative, budget.cache.as_deref_mut(), budget.workspaces) {
                         Ok(row) => {
                             budget.total += discovery::weight(&row);
                             listing.rows.push(row);
@@ -306,16 +314,22 @@ impl Roots {
         Ok(listing)
     }
 
-    fn parse(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, preview: bool, prefix: Option<u64>) -> Result<Parsed> {
+    fn parse(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, prefix: Option<u64>) -> Result<Parsed> {
         if !self.format.discover(relative, false) {
             return Err(Error::InvalidData);
         }
         let stat = self.verify(port, cancel, relative, false)?;
-        self.parse_file(port, cancel, relative, stat, preview, prefix)
+        self.parse_file(port, cancel, relative, stat, ReadMode::Full(prefix))
     }
 
-    fn parse_file(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, stat: FileStat, preview: bool, prefix: Option<u64>) -> Result<Parsed> {
+    fn parse_file(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, stat: FileStat, mode: ReadMode<'_>) -> Result<Parsed> {
         let size = stat.size;
+        let preview = !matches!(mode, ReadMode::Full(_));
+        let mut projects = match mode {
+            ReadMode::Discovery(workspaces) => Some(workspaces),
+            _ => None,
+        };
+        let limit = if projects.is_some() { DISCOVERY_CHUNK } else { CHUNK };
         let mut digest = Sha256::new();
         let file = self.file(relative);
         let mut parser = self.format.preview(file.clone(), self.profile, size);
@@ -323,14 +337,14 @@ impl Roots {
         let mut line = Vec::new();
         while offset < size {
             cancel.check()?;
-            let Reply::Bytes { bytes, total } = port.request(&file.target, Request::Read { path: file.path.to_string(), offset, limit: CHUNK }, cancel)? else { return Err(Error::InvalidData) };
+            let Reply::Bytes { bytes, total } = port.request(&file.target, Request::Read { path: file.path.to_string(), offset, limit }, cancel)? else { return Err(Error::InvalidData) };
             if total != size {
                 return Err(Error::Busy);
             }
-            if bytes.0.is_empty() || bytes.0.len() > CHUNK as usize || offset + bytes.0.len() as u64 > size {
+            if bytes.0.is_empty() || bytes.0.len() > limit as usize || offset + bytes.0.len() as u64 > size {
                 return Err(Error::InvalidData);
             }
-            if !preview {
+            if let ReadMode::Full(prefix) = mode {
                 let n = prefix.unwrap_or(size).saturating_sub(offset).min(bytes.0.len() as u64);
                 digest.update(&bytes.0[..n as usize]);
             }
@@ -344,6 +358,12 @@ impl Roots {
                 if line.ends_with(b"\n") {
                     parser.line(&line).map_err(parse_error)?;
                     line.clear();
+                    if let (Some(workspaces), Some(cwd)) = (projects, parser.preview_directory()) {
+                        if !workspaces.iter().any(|w| w.root.target == file.target && path_eq(&file.target, &w.root.path, cwd)) {
+                            return Ok(Parsed { parser, complete: false, stat, digest: [0; 32] });
+                        }
+                        projects = None;
+                    }
                 }
             }
             if preview && offset >= PREVIEW_BYTES as u64 && offset < size && (self.format != Format::Codex || parser.has_title() || offset >= 2 << 20) {

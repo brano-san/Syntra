@@ -17,6 +17,17 @@ fn line_end(s: &str) -> usize {
     s.find(['\r', '\n']).unwrap_or(s.len())
 }
 
+fn header_end(value: &str) -> usize {
+    let end = line_end(value);
+    let first = value[..end].trim_end();
+    let rest = value[end..].trim_start_matches(['\r', '\n']);
+    if matches!(first, "basic" | "bearer" | "digest" | "negotiate") || first.ends_with([';', ',', '\\']) || rest.starts_with([' ', '\t']) {
+        value.len()
+    } else {
+        end
+    }
+}
+
 fn private_key_tag(s: &str) -> Option<String> {
     let header = "-----begin";
     let line = s.strip_prefix(header)?.lines().next()?;
@@ -125,7 +136,9 @@ fn secret(s: &str, original: &str, xml: bool) -> Option<(usize, usize)> {
     };
     let start = s.len() - value.len();
     let first = *value.as_bytes().first()?;
-    let (a, b) = if let Some(end) = private_key_end(value) {
+    let (a, b) = if value.starts_with("\\\n") || value.starts_with("\\\r") || field.starts_with('-') && !field.starts_with("--") && rest.starts_with(char::is_whitespace) {
+        (start, s.len())
+    } else if let Some(end) = private_key_end(value) {
         (start, start + end)
     } else if matches!(first, b'|' | b'>') && value.lines().next()?.trim_end_matches(['-', '+']).len() == 1 {
         let mut end = 0;
@@ -141,7 +154,9 @@ fn secret(s: &str, original: &str, xml: bool) -> Option<(usize, usize)> {
         (start + 1, start + 1 + quoted_end(content, first).max(private_key_end(content).unwrap_or_default()))
     } else if value.starts_with(['[', '{']) {
         (start, start + bracket_end(value))
-    } else if header || value.starts_with("\\\"") {
+    } else if header {
+        (start, start + header_end(value))
+    } else if value.starts_with("\\\"") {
         (start, start + line_end(value))
     } else {
         (start, start + value.find(|c: char| c.is_whitespace() || "'\"\x60".contains(c)).unwrap_or(value.len()))
@@ -196,7 +211,7 @@ pub(super) fn visible(input: &str, warnings: &mut u32) -> String {
 }
 
 fn sensitive_key(key: &str) -> bool {
-    let word = key.trim_end_matches(['\'', '"', '\x60', '\\', ' ', '\t']).rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-')).next().unwrap_or_default();
+    let word = key.trim_end_matches(['\'', '"', '\x60', '\\', ' ', '\t', '>']).rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-')).next().unwrap_or_default();
     let lower = word.to_ascii_lowercase();
     sensitive_field(&lower, word) || lower.strip_suffix('s').is_some_and(|singular| sensitive_field(singular, &word[..singular.len()]))
 }

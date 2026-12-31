@@ -168,7 +168,7 @@ impl Roots {
             }
             (archive, current.size, current.modified_ms, current.digest)
         } else {
-            let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, &relative, false, stamp.map(|s| s.size)).map_err(read_problem)?;
+            let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, &relative, stamp.map(|s| s.size)).map_err(read_problem)?;
             if !parser.matches_source(&HistorySource { profile: self.profile, ..source.clone() }) {
                 return Err(Problem::IdentityChanged);
             }

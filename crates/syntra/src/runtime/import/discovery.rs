@@ -48,7 +48,7 @@ impl PreviewCache {
 }
 
 impl Roots {
-    pub(super) fn preview(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, mut cache: Option<&mut PreviewCache>) -> Result<Arc<Preview>> {
+    pub(super) fn preview(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, mut cache: Option<&mut PreviewCache>, workspaces: Option<&[Workspace]>) -> Result<Arc<Preview>> {
         let stat = self.verify(port, cancel, relative, false)?;
         let file = self.file(relative);
         let size = stat.size;
@@ -59,7 +59,8 @@ impl Roots {
                 return entry.row.clone();
             }
         }
-        let row = self.parse_file(port, cancel, relative, stat, true, None).and_then(|parsed| {
+        let mode = workspaces.map_or(ReadMode::Preview, ReadMode::Discovery);
+        let row = self.parse_file(port, cancel, relative, stat, mode).and_then(|parsed| {
             let mut row = parsed.parser.finish_preview(parsed.complete).map_err(parse_error)?;
             row.lineage.legacy_profiles = self.legacy.clone();
             Ok(Arc::new(row))
@@ -111,7 +112,7 @@ impl Engine {
 
 impl Discovery {
     pub(crate) fn scan(&self, port: &dyn WorkPort, cancel: &Cancellation, workspaces: &[Workspace], cache: &mut PreviewCache) -> Result<Vec<CliHistory>> {
-        let mut budget = ScanBudget { cache: Some(cache), ..Default::default() };
+        let mut budget = ScanBudget { cache: Some(cache), workspaces: Some(workspaces), ..Default::default() };
         let mut groups = Vec::new();
         let mut seen = HashSet::new();
         let mut failure = None;
