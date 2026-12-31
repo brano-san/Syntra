@@ -459,7 +459,7 @@ impl Engine {
                     }
                 }
                 Err(error) => {
-                    self.storage.reads.retain(|(session, ..)| *session != id);
+                    self.drop_reads(id);
                     self.failure(Some(id), receipt.failure(&error));
                 }
             }
@@ -831,6 +831,14 @@ impl Engine {
         }
     }
 
+    fn drop_reads(&mut self, id: SessionId) {
+        let failed: Vec<_> = self.storage.reads.iter().filter(|(session, ..)| *session == id).filter_map(|(_, _, effect)| work::read_failure(effect)).collect();
+        self.storage.reads.retain(|(session, ..)| *session != id);
+        for update in failed {
+            self.emit(update);
+        }
+    }
+
     fn store_failed(&mut self, id: SessionId, reason: &str) {
         if !self.storage.failed_sessions.insert(id) {
             return;
@@ -841,11 +849,7 @@ impl Engine {
         self.storage.batches.retain(|b| b.session != id);
         self.storage.buffered = self.storage.batches.iter().map(Batch::weight).sum();
         self.storage.views.remove(&id);
-        let failed: Vec<_> = self.storage.reads.iter().filter(|(session, ..)| *session == id).filter_map(|(_, _, effect)| work::read_failure(effect)).collect();
-        self.storage.reads.retain(|(session, ..)| *session != id);
-        for update in failed {
-            self.emit(update);
-        }
+        self.drop_reads(id);
         self.storage.published.remove(&id);
         if let Some(slot) = self.sessions.get_mut(&id) {
             slot.failed = true;
