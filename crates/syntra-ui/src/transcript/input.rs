@@ -179,8 +179,8 @@ impl TranscriptView {
         Some((block, q)).filter(|answer| self.state.stream.is_none() && !self.interact.questions.hides(*answer, status))
     }
 
-    pub(crate) fn editable_answer(&self, id: u64, status: &SessionStatus) -> bool {
-        self.plain_answer(id, status).is_some()
+    pub(crate) fn selectable_answer(&self, id: u64, start: usize, end: usize, status: &SessionStatus) -> bool {
+        self.plain_answer(id, status).and_then(|answer| self.interact.questions.length(answer)).is_some_and(|length| start <= end && end <= length)
     }
 
     fn answer_id(&self, (block, q): (BlockId, usize)) -> u64 {

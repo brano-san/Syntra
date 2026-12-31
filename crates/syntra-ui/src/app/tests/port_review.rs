@@ -1,5 +1,5 @@
 use super::history::{browse_import, import_listing_rows};
-use super::input_audit::{answer_fields, ask_with, compose, press, release, sent, text, write};
+use super::input_audit::{answer_fields, ask_with, button, compose, middle, press, release, sent, text, write};
 use super::usage::interruption;
 use super::*;
 use super::super::import::{self, Choice as Pick, Destination as Folder};
@@ -238,4 +238,54 @@ fn a_chat_from_a_folder_of_two_projects_is_imported_only_after_a_choice() {
             assert_eq!(to, Some(ProjectId(if project { 9_001 } else { 0 })));
         }
     }
+}
+
+#[test]
+fn a_held_click_on_find_searches_for_the_pasted_text() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    a.stats.open = true;
+    for (menu, before, pasted, expected) in [(Menu::Search, "old", "new", Op::Search("new".into())), (Menu::Page, "1", "3", Op::Page(2))] {
+        a.receive_stats(0, Some(Arc::new(syntra_core::statistics::Report { history_count: 800, ..Default::default() })));
+        a.stats_action(Op::Menu(menu.clone()), Rect::default(), &mut cx);
+        key(&mut a, &mut cx, Key::Char('a'), Mods::CTRL);
+        write(&mut a, &mut cx, before);
+        frame(&mut a, 1280.);
+        let row = a.popup.as_ref().unwrap().entries[0].action.clone();
+        assert_ne!(row, Action::Stats(expected.clone()));
+        let at = middle(button(&a, &row));
+        key(&mut a, &mut cx, Key::Char('a'), Mods::CTRL);
+        key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+        a.take_effects();
+        a.event(Event::Clipboard { token: cx.token, content: ClipboardContent { text: Some(pasted.into()), ..Default::default() } }, &mut cx);
+        press(&mut a, &mut cx, at, MouseButton::Left, 1);
+        release(&mut a, &mut cx, at, MouseButton::Left);
+        let query = a.take_effects().into_iter().find_map(|e| if let Effect::Statistics { query, .. } = e { Some(query) } else { None }).unwrap();
+        let (search, page) = if menu == Menu::Search { ("new", 0) } else { ("new", 2) };
+        assert_eq!((query.search.as_str(), query.page), (search, page));
+        assert!(a.popup.is_none());
+    }
+}
+
+#[test]
+fn a_stale_assistive_selection_leaves_the_focus_alone() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    ask_with(&mut a, id, &["Which?"], false);
+    tab_to_answer(&mut a, &mut cx, id);
+    write(&mut a, &mut cx, "ab");
+    frame(&mut a, 1280.);
+    let field = a.chats[&id].current().unwrap().view.question_editor().unwrap().0;
+    a.focus_field(Field::Composer(id));
+    for (start, end) in [(1, 9), (2, 1)] {
+        a.event(Event::A11ySelect { id: field, start, end }, &mut cx);
+        assert_eq!(a.field(), Some(Field::Composer(id)));
+    }
+    key(&mut a, &mut cx, Key::Char('t'), Mods::CTRL);
+    frame(&mut a, 1280.);
+    let other = a.current().unwrap();
+    a.doc_nodes.insert(field, id);
+    a.event(Event::A11ySelect { id: field, start: 1, end: 9 }, &mut cx);
+    assert_eq!((a.current(), a.field()), (Some(other), Some(Field::Composer(other))));
 }

@@ -132,6 +132,9 @@ impl Questions {
     pub(super) fn editor(&mut self, answer: (BlockId, usize)) -> Option<&mut crate::editor::Editor> {
         self.input.get_mut(&answer)
     }
+    pub(super) fn length(&self, answer: (BlockId, usize)) -> Option<usize> {
+        self.input.get(&answer).map(|editor| editor.draft.text.len())
+    }
     pub fn editing(&self) -> Option<(BlockId, usize)> {
         self.focus
     }

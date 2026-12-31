@@ -2477,10 +2477,13 @@ impl App {
                         }
                     }
                 } else if let Some(session) = self.doc_nodes.get(&id).copied().filter(|_| self.popup.is_none()) {
-                    if let Event::A11ySelect { .. } | Event::A11yScrollText { .. } = e {
-                        if self.chats.get(&session).is_none_or(|chat| chat.current().is_none_or(|s| !s.view.editable_answer(id, &chat.status))) {
-                            return;
-                        }
+                    let range = match e {
+                        Event::A11ySelect { start, end, .. } => Some((start, end)),
+                        Event::A11yScrollText { .. } => Some((0, 0)),
+                        _ => None,
+                    };
+                    if range.is_some_and(|(start, end)| self.chats.get(&session).is_none_or(|chat| chat.current().is_none_or(|s| !s.view.selectable_answer(id, start, end, &chat.status)))) {
+                        return;
                     }
                     if !matches!(e, Event::A11yScrollText { .. }) {
                         self.focus_session(session);

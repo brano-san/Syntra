@@ -685,6 +685,14 @@ impl App {
         if commit.is_some_and(|target| self.refuse_paste_commit(target)) {
             return;
         }
+        let a = match self.typed_statistics(&a) {
+            Some(A::Disabled) => {
+                self.refresh_choices();
+                return;
+            }
+            Some(current) => current,
+            None => a,
+        };
         if self.stats.open && matches!(a, A::New(_) | A::NewIn(..) | A::Reveal(..) | A::Shortcut(..) | A::Archive | A::NextAttention | A::Back(_) | A::Reopen | A::Split(_) | A::Tab(_) | A::Working(_) | A::InspectWorker(..) | A::OpenBeside(..) | A::Close(_)) {
             self.close_stats();
         }
