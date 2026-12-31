@@ -1760,7 +1760,15 @@ fn an_unfinished_copy_is_not_added_as_an_ordinary_folder() {
     }
     assert!(add(&folder).is_ok());
     std::fs::write(admin.join("index"), "").unwrap();
-    assert!(add(&copy).is_ok());
+    let opened = |updates: Vec<Update>| updates.into_iter().find_map(|update| if let Update::WorkspaceAdded { workspace, .. } = update { Some(workspace) } else { None }).unwrap();
+    let known = opened(add(&copy).unwrap());
+    assert_eq!(opened(add(&copy).unwrap()), known);
+    std::fs::remove_file(admin.join("index")).unwrap();
+    assert!(add(&copy).unwrap_err().to_string().contains("Git has not finished this working copy"));
+    std::fs::write(admin.join("index"), "").unwrap();
+    assert_eq!(opened(add(&copy).unwrap()), known);
+    std::fs::remove_dir_all(&copy).unwrap();
+    assert_eq!(opened(add(&copy).unwrap()), known);
     drop(library);
     let _ = std::fs::remove_dir_all(folder);
 }
