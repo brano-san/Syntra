@@ -508,6 +508,9 @@ impl App {
         if self.suggestions.as_ref().is_none_or(|s| s.request != id || row >= s.rows.len()) {
             return;
         }
+        if self.suggestions.as_ref().is_some_and(|s| !s.commands.is_empty()) && self.refuse_paste_commit() {
+            return;
+        }
         let Some(p) = self.suggestions.take() else { return };
         let l = self.lang();
         let Some(chat) = self.chats.get_mut(&p.session) else { return };

@@ -229,6 +229,9 @@ fn merge_input(draft: &mut Draft, current: &Draft) {
 
 impl App {
     pub(super) fn queue_action(&mut self, id: SessionId, message: NativeId, action: QueueAction) {
+        if matches!(action, QueueAction::Steer(..) | QueueAction::Continue) && self.refuse_paste_commit() {
+            return;
+        }
         if let QueueAction::Steer(conn, turn) = &action {
             if self.chats.get(&id).and_then(|c| self.queue_steer(c)).as_ref() != Some(&(*conn, turn.clone())) {
                 self.error(if self.lang().0 { "Ход изменился. Проверьте очередь." } else { "The turn changed. Check the queue." });
@@ -311,13 +314,11 @@ impl App {
     }
 
     pub(super) fn finish_queue_edit(&mut self, session: SessionId, save: bool) {
-        let Some((q, revision)) = self.chats.get_mut(&session).map(|c| (&mut c.outbox, c.editor.draft.revision)).filter(|(q, _)| !q.state.busy) else { return };
-        let Some(edit) = q.editing.as_ref().filter(|e| !e.saving && e.editor.preedit.text.is_empty()) else { return };
-        let field = Field::Queue(session, edit.generation);
-        if save && self.requests.values().any(|r| matches!(r, Request::Clipboard(f) if *f == field)) {
-            self.error(if self.lang().0 { "Дождитесь вставки из буфера обмена перед сохранением." } else { "Wait for the clipboard paste to finish before saving." });
+        if save && self.refuse_paste_commit() {
             return;
         }
+        let Some((q, revision)) = self.chats.get_mut(&session).map(|c| (&mut c.outbox, c.editor.draft.revision)).filter(|(q, _)| !q.state.busy) else { return };
+        let Some(edit) = q.editing.as_ref().filter(|e| !e.saving && e.editor.preedit.text.is_empty()) else { return };
         if save && edit.editor.draft.text.trim().is_empty() && !q.state.items.iter().any(|i| i.message == edit.message && !i.draft.attachments.is_empty()) {
             self.error(if self.lang().0 { "Введите сообщение или удалите его из очереди." } else { "Enter a message or remove it from the queue." });
             return;

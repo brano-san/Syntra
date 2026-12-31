@@ -46,7 +46,6 @@ mod actions;
 mod titles;
 mod docking;
 mod input;
-mod paste;
 mod autoscroll;
 mod suggestions;
 mod utility;
@@ -702,7 +701,6 @@ pub struct App {
     suggestions: Option<suggestions::Suggestions>,
     composing: Option<Origin>,
     composition_home: Option<Origin>,
-    pastes: Vec<paste::Paste>,
     edit_menu: Option<edit_menu::EditMenu>,
     prepare_composer: bool,
     prepared_codex: Option<(Target, Instant)>,
@@ -826,7 +824,6 @@ impl App {
             suggestions: None,
             composing: None,
             composition_home: None,
-            pastes: Vec::new(),
             edit_menu: None,
             prepare_composer: false,
             prepared_codex: None,

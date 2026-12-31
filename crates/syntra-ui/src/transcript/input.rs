@@ -284,7 +284,11 @@ impl TranscriptView {
         }
     }
 
-    fn activate(&mut self, a: Action, doc: &Document, ctx: &DocContext, out: &mut Vec<Effect>, r: &mut Response) {
+    fn activate(&mut self, a: Action, doc: &Document, ctx: &DocContext, out: &mut Vec<Effect>, r: &mut Response, block_reply: bool) {
+        if block_reply && matches!(a, Action::DraftReply(_) | Action::Reply(..)) {
+            r.paste_refused = true;
+            return;
+        }
         match a {
             Action::Navigate(command) => self.navigate(command, doc),
             Action::Expand(e) => {
@@ -432,6 +436,10 @@ impl TranscriptView {
     }
 
     pub fn event(&mut self, event: &Event, area: Rect, doc: &mut Document, ctx: &DocContext, out: &mut Vec<Effect>) -> Response {
+        self.event_with_paste(event, area, doc, ctx, out, false)
+    }
+
+    pub(crate) fn event_with_paste(&mut self, event: &Event, area: Rect, doc: &mut Document, ctx: &DocContext, out: &mut Vec<Effect>, block_reply: bool) -> Response {
         self.idle = None;
         self.scroll.sequence = self.scroll.sequence.wrapping_add(1);
         let mut r = Response::default();
@@ -461,7 +469,7 @@ impl TranscriptView {
                     _ => None,
                 };
                 if let Some(action) = shortcut.filter(|a| self.interact.hits.iter().any(|h| &h.action == a && h.rect.h > 0.)) {
-                    self.activate(action, doc, ctx, out, &mut r);
+                    self.activate(action, doc, ctx, out, &mut r, block_reply);
                     return Response { handled: true, redraw: true, ..r };
                 }
             }
@@ -501,7 +509,7 @@ impl TranscriptView {
                     None => self.interact.keyboard.clone().filter(|a| self.interact.hits.iter().any(|h| &h.action == a && h.rect.h > 0.)),
                 };
                 if let Some(action) = action {
-                    self.activate(action, doc, ctx, out, &mut r);
+                    self.activate(action, doc, ctx, out, &mut r, block_reply);
                     return Response { handled: true, redraw: true, ..r };
                 }
             }
@@ -533,7 +541,7 @@ impl TranscriptView {
                     },
                     _ => return r,
                 };
-                self.activate(action, doc, ctx, out, &mut r);
+                self.activate(action, doc, ctx, out, &mut r, block_reply);
             }
             Event::MouseDown { x, y, button: MouseButton::Left, clicks, mods } if area.contains(x, y) => {
                 self.scroll.horizontal = None;
@@ -590,7 +598,7 @@ impl TranscriptView {
                 }
                 if let Some((a, sx, sy)) = self.interact.pressed.take() {
                     if (x - sx).hypot(y - sy) <= 4. * self.metrics[1] && self.interact.hit(x, y).is_some_and(|hit| hit.action == a) {
-                        self.activate(a, doc, ctx, out, &mut r)
+                        self.activate(a, doc, ctx, out, &mut r, block_reply)
                     }
                 }
             }
@@ -642,7 +650,7 @@ impl TranscriptView {
             }
             Event::A11yInvoke(id) => {
                 let Some(a) = self.interact.hits.iter().find(|h| h.id == id).map(|h| h.action.clone()) else { return r };
-                self.activate(a, doc, ctx, out, &mut r);
+                self.activate(a, doc, ctx, out, &mut r, block_reply);
             }
             Event::A11yReveal(id) | Event::A11yFocus(id) => {
                 let Some(node) = self.interact.nodes.iter().find(|n| n.id == id) else { return r };

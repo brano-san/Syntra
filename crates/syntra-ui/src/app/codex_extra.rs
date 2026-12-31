@@ -81,8 +81,8 @@ impl App {
         parts.join(" · ")
     }
 
-    pub(super) fn vim_escape(&mut self, field: Field) -> bool {
-        let Field::Composer(id) = field else { return false };
+    pub(super) fn vim_escape(&mut self) -> bool {
+        let Some(Field::Composer(id)) = self.field() else { return false };
         if !self.settings.codex_ui.vim || self.capture.is_some() {
             return false;
         }
@@ -91,8 +91,8 @@ impl App {
         true
     }
 
-    pub(super) fn vim_text(&mut self, field: Field, text: &str, cx: &mut dyn WindowCx) -> bool {
-        let Field::Composer(id) = field else { return false };
+    pub(super) fn vim_text(&mut self, text: &str, cx: &mut dyn WindowCx) -> bool {
+        let Some(field @ Field::Composer(id)) = self.field() else { return false };
         if !self.settings.codex_ui.vim {
             return false;
         }
