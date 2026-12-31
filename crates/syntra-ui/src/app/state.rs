@@ -86,6 +86,7 @@ impl Chat {
             fork_revision: None,
             pending: None,
             outbox,
+            limit_text: Default::default(),
             attaching: 0,
             strip: Default::default(),
             queued: None,

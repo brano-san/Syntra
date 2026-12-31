@@ -1557,7 +1557,7 @@ impl App {
                             if let Some(editor) = self.editor(f) {
                                 editor.scroll(by);
                             }
-                        } else if self.chats.get_mut(&id).is_some_and(|c| c.outbox.scroll_preview(x, y, by > 0.)) {
+                        } else if self.chats.get_mut(&id).is_some_and(|c| c.outbox.scroll_preview(x, y, by > 0.) || c.limit_text.scroll(x, y, by > 0.)) {
                             cx.request_frame();
                         } else if let Some(c) = self.chats.get_mut(&id).filter(|c| c.outbox.contains(x, y)) {
                             c.outbox.scroll(by > 0.);

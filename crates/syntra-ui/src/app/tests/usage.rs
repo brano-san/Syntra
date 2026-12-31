@@ -302,7 +302,7 @@ fn interruption(meta: &SessionMeta, phase: LimitPhase, resets_at_ms: Option<i64>
         executable: None,
         interrupted_ms: 1,
         blocks: 0,
-        mark: None,
+        watch: Default::default(),
     }
 }
 
@@ -328,6 +328,67 @@ fn a_narrow_limit_card_shows_the_whole_message() {
             let expected = card.name.split(" · ").map(ink).sum::<usize>();
             let drawn = g.dl.instances.iter().filter(|i| matches!(i.kind, kind::GLYPH | kind::LCD_GLYPH) && card.bounds.contains(i.rect[0], i.rect[1])).count();
             assert!(drawn >= expected, "{phase:?}: {drawn} of {expected}");
+        }
+    }
+}
+
+#[test]
+fn a_cramped_limit_card_keeps_its_buttons_and_scrolls_the_whole_text() {
+    use syntra_gfx::render::kind;
+    for language in [Language::English, Language::Russian] {
+        for (width, height, scale) in [(640., 480., 1.), (640., 480., 1.25), (640., 480., 1.5), (640., 480., 2.), (380., 300., 1.), (380., 250., 1.)] {
+            for (phase, reset, choices) in [(LimitPhase::Question, 1000, 2), (LimitPhase::Automatic, now_ms() + 3_600_000, 1), (LimitPhase::Review, 1000, 2)] {
+                let mut a = scene(0);
+                a.settings.language = language;
+                a.settings.text_scale = scale;
+                let id = a.current().unwrap();
+                let c = a.chats.get_mut(&id).unwrap();
+                c.started = true;
+                c.status = SessionStatus::default();
+                let wait = interruption(&c.meta.clone(), phase, Some(reset), true);
+                let mut next = a.quota.clone();
+                next.continuations = vec![wait];
+                a.replace_quota(next);
+                let draw = |a: &mut App| {
+                    let mut g = Gfx::new(TestText, 1024);
+                    a.frame(&mut g, info(width, height));
+                    g
+                };
+                draw(&mut a);
+                let name = format!("{language:?} {width}x{height} {scale} {phase:?}");
+                let mut seen = 0;
+                let mut expected = 0;
+                for step in 0.. {
+                    assert!(step < 60, "{name}");
+                    let g = draw(&mut a);
+                    let card = a.surface.tree.nodes.iter().find(|n| n.role == Role::Status && n.name.contains(CONTINUE_INSTRUCTION)).unwrap_or_else(|| panic!("{name}"));
+                    let ink = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+                    expected = card.name.split(" · ").map(ink).sum::<usize>();
+                    let buttons: Vec<_> = a.surface.hits.iter().filter(|h| matches!(a.surface.actions[h.action].1, Action::LimitChoice(..))).map(|h| h.area).collect();
+                    assert_eq!(buttons.len(), choices, "{name}");
+                    assert!(buttons.iter().all(|b| card.bounds.contains(b.x, b.y) && b.right() <= card.bounds.right() && b.bottom() <= card.bounds.bottom() && b.w >= 24. && b.h >= 18.), "{name}: {buttons:?} in {:?}", card.bounds);
+                    let text = &a.chats[&id].limit_text;
+                    let top = buttons.iter().map(|b| b.y).fold(f32::MAX, f32::min);
+                    let rows: std::collections::BTreeMap<i32, usize> = g.dl.instances.iter().filter(|i| matches!(i.kind, kind::GLYPH | kind::LCD_GLYPH) && card.bounds.contains(i.rect[0], i.rect[1]) && i.rect[1] < top).fold(Default::default(), |mut rows, i| {
+                        *rows.entry(i.rect[1] as i32).or_default() += 1;
+                        rows
+                    });
+                    assert!(!rows.is_empty(), "{name}");
+                    if text.first == text.last {
+                        seen += rows.values().sum::<usize>();
+                        break;
+                    }
+                    seen += rows.values().next().unwrap();
+                    let (x, y) = (text.area.x + 5., text.area.y + 5.);
+                    a.event(Event::Wheel { x, y, dx: 0., dy: -1., precise: false, mods: Mods::NONE }, &mut Window::default());
+                }
+                assert!(seen >= expected, "{name}: {seen} of {expected}");
+                if a.chats[&id].limit_text.last > 0 {
+                    a.run(Action::LimitText(id), Rect::default(), &mut Window::default());
+                    draw(&mut a);
+                    assert_eq!(a.chats[&id].limit_text.first, 0, "{name}");
+                }
+            }
         }
     }
 }

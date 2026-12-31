@@ -1048,6 +1048,11 @@ impl App {
             A::Refresh(provider, target) => self.request_usage(provider, target),
             A::RefreshGroup(provider) => self.refresh_group(provider),
             A::QuotaReminder(reset, enable) => self.set_reminder(reset, enable, now_ms()),
+            A::LimitText(session) => {
+                if let Some(c) = self.chats.get_mut(&session) {
+                    c.limit_text.turn();
+                }
+            }
             A::LimitChoice(session, generation, choice) => self.effects.push(Effect::LimitChoice { session, generation, choice }),
             A::CheckReset(reset) => self.check_reset(reset),
             A::Reload(id) => {

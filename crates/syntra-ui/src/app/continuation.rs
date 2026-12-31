@@ -20,6 +20,29 @@ pub(super) fn stage(phase: LimitPhase, l: Lang) -> &'static str {
     }
 }
 
+#[derive(Default)]
+pub(super) struct CardText {
+    pub(super) area: Rect,
+    shown: Option<(NativeId, LimitPhase)>,
+    pub(super) first: usize,
+    pub(super) last: usize,
+    page: usize,
+}
+
+impl CardText {
+    pub(super) fn scroll(&mut self, x: f32, y: f32, down: bool) -> bool {
+        let inside = self.last > 0 && self.area.contains(x, y);
+        if inside {
+            self.first = if down { (self.first + 1).min(self.last) } else { self.first.saturating_sub(1) };
+        }
+        inside
+    }
+
+    pub(super) fn turn(&mut self) {
+        self.first = if self.first >= self.last { 0 } else { (self.first + self.page).min(self.last) };
+    }
+}
+
 impl App {
     pub(super) fn sync_limits(&mut self, next: &QuotaCache, announce: bool) {
         if next.continuations == self.quota.continuations {
@@ -67,9 +90,19 @@ impl App {
     }
 
     pub(super) fn limit_card<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, area: Rect) -> f32 {
+        let mut text = self.chats.get_mut(&id).map(|c| std::mem::take(&mut c.limit_text)).unwrap_or_default();
+        text.area = Rect::default();
+        let top = self.draw_limit_card(ui, id, area, &mut text);
+        if let Some(c) = self.chats.get_mut(&id) {
+            c.limit_text = text;
+        }
+        top
+    }
+
+    fn draw_limit_card<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, area: Rect, text: &mut CardText) -> f32 {
         let Some(wait) = self.limit_for(id) else { return area.bottom() };
         let k = ui.scale;
-        if area.h < 48. * k || self.chats.get(&id).is_none_or(|c| c.clearing.is_some() || c.meta.archived) {
+        if area.h < 40. * k || self.chats.get(&id).is_none_or(|c| c.clearing.is_some() || c.meta.archived) {
             return area.bottom();
         }
         let l = self.lang();
@@ -130,11 +163,11 @@ impl App {
         let line_h = ui.line_height(Style::Strong).max(18. * k);
         let sub_h = ui.line_height(Style::Caption).max(16. * k);
         let gap = 6. * k;
-        let mut lines = [""; 4];
+        let mut lines = [""; 8];
         let count = paint::notice_lines(ui, &heading, width, Style::Strong, &mut lines);
-        let mut details = [""; 6];
+        let mut details = [""; 16];
         let n = paint::notice_lines(ui, &detail, width, Style::Caption, &mut details);
-        let mut message = [""; 12];
+        let mut message = [""; 32];
         let m = instruction.as_deref().map_or(0, |text| paint::notice_lines(ui, text, width, Style::Caption, &mut message));
         let widths: Vec<_> = actions.iter().map(|(_, text)| ui.measure(text, Style::Control).ceil() + 20. * k).collect();
         let mut rows = Vec::new();
@@ -149,7 +182,7 @@ impl App {
             offset += w + gap;
         }
         let buttons = if actions.is_empty() { 0. } else { (button_h + gap) * (row + 1) as f32 };
-        let height = (2. * pad + line_h * count as f32 + sub_h * (n + m) as f32 + buttons + 2. * k).min(area.h - gap);
+        let height = (2. * pad + line_h * count as f32 + sub_h * (n + m) as f32 + buttons).min(area.h - gap);
         let card = Rect::new(area.x, area.bottom() - gap - height, area.w, height);
         ui.gfx.dl.round_rect(card, p.input, 10. * k);
         ui.gfx.dl.outline(card, p.outline, 10. * k, k);
@@ -159,22 +192,49 @@ impl App {
             summary.push_str(&format!("\n{text}"));
         }
         self.surface.put(card, Action::Disabled, Role::Status, &summary);
-        let mut y = card.y + pad;
         let compact = height < buttons + line_h + 2. * pad;
-        let start = card.bottom() - pad - if compact { button_h } else { buttons - gap };
+        let block = match actions.len() {
+            0 => 0.,
+            _ if compact => button_h + gap,
+            _ => buttons,
+        };
+        let edge = if height < block + line_h + 2. * pad { 4. * k } else { pad };
+        let start = card.bottom() - edge - (block - gap).max(0.);
         let items = actions.len() as f32;
-        for line in &lines[..count] {
-            if y + line_h <= start {
-                ui.label(Rect::new(inner.x, y, width, line_h), line, Style::Strong, p.text);
-                y += line_h;
-            }
+        let view = Rect::new(inner.x, card.y + edge, width, (card.bottom() - edge - block - card.y - edge).max(0.));
+        let rows_of_text = || lines[..count].iter().map(|line| (*line, Style::Strong, line_h)).chain(details[..n].iter().chain(&message[..m]).map(|line| (*line, Style::Caption, sub_h)));
+        let total = count + n + m;
+        let fits = |rows: &mut dyn Iterator<Item = f32>| {
+            let mut used = 0.;
+            rows.take_while(|h| {
+                used += h;
+                used <= view.h + 0.5
+            })
+            .count()
+        };
+        let heights: Vec<_> = rows_of_text().map(|(_, _, h)| h).collect();
+        text.last = total - fits(&mut heights.iter().rev().copied()).min(total);
+        let shown = Some((key.clone(), phase));
+        if text.shown != shown {
+            text.shown = shown;
+            text.first = 0;
         }
-        y += 2. * k;
-        for line in details[..n].iter().chain(&message[..m]) {
-            if y + sub_h <= start {
-                ui.label(Rect::new(inner.x, y, width, sub_h), line, Style::Caption, p.secondary);
-                y += sub_h;
-            }
+        text.first = text.first.min(text.last);
+        let page = fits(&mut heights[text.first..].iter().copied());
+        text.page = page.max(1);
+        let mut y = view.y;
+        for (line, style, h) in rows_of_text().skip(text.first).take(page) {
+            ui.label(Rect::new(inner.x, y, width, h), line, style, if style == Style::Strong { p.text } else { p.secondary });
+            y += h;
+        }
+        if text.last > 0 {
+            text.area = view;
+            let label = ui.say("Show more text", "Показать остальной текст");
+            self.surface.put(view, Action::LimitText(id), Role::Button, label);
+            let track = Rect::new(card.right() - 7. * k, view.y, 3. * k, view.h);
+            let length = (track.h * page as f32 / total as f32).max(12. * k).min(track.h);
+            let offset = (track.h - length) * text.first as f32 / text.last as f32;
+            ui.gfx.dl.round_rect(Rect::new(track.x, track.y + offset, track.w, length), p.secondary.alpha(140), 1.5 * k);
         }
         for (i, (choice, label)) in actions.into_iter().enumerate() {
             let (line, offset) = rows[i];
