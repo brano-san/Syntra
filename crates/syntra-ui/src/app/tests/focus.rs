@@ -1112,7 +1112,7 @@ fn a_stop_button_cut_off_by_the_edge_of_the_workers_window_stops_nothing() {
     a.show(Panel::Workers(id, None), Rect::default());
     a.frame(&mut gfx, size);
     let popup = a.popup.as_mut().unwrap();
-    popup.selected = popup.entries.iter().position(|i| matches!(i.decor, Decor::Stop)).unwrap();
+    popup.selected = popup.entries.iter().position(|i| matches!(i.decor, Decor::Stop) && !matches!(i.action, Action::Open(_))).unwrap();
     popup.reveal = true;
     a.frame(&mut gfx, size);
     let focus = a.surface.tree.focus;

@@ -117,7 +117,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
     let closed = live.is_none() && card.data.structured && !card.data.form;
     card.closure_shown |= closed && !missing && !sending;
     let empty_other = card.fields.get(card.data.page).is_some_and(|f| f.other && f.editor.draft.text.trim().is_empty());
-    let title = if empty_other {
+    let title = if empty_other && (!closed || missing) {
         ui.say("Type an answer or choose an option", "Введите ответ или выберите вариант")
     } else if missing {
         ui.say("Answer required", "Заполните ответ")

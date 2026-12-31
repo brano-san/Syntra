@@ -268,10 +268,11 @@ fn abandoned_downloads_are_removed_only_without_other_instances() {
     install.sweep();
     assert!(!abandoned.exists());
     assert!(foreign.iter().chain([&other, &folder]).all(|path| path.exists()));
-    let second = f.open();
-    assert_eq!(install.candidate(), Err(Failure::Busy));
-    drop(second);
     let path = staged(&install);
+    let second = f.open();
+    second.sweep();
+    assert!(path.exists());
+    drop(second);
     drop(install);
     assert!(path.exists());
     f.open().sweep();

@@ -591,7 +591,7 @@ impl App {
         }
         let installed = exe.is_some();
         let label = if installed { say("Change installation", "Изменить установку") } else { say("Advanced", "Дополнительно") };
-        rows.push(Item::new(label, A::Setting(Setting::ProviderDiagnostics)).value(if entry.details { say("Hide details", "Скрыть сведения") } else { say("Details", "Сведения") }));
+        rows.push(Item::new(label, A::Setting(Setting::ProviderDiagnostics)).value(if entry.details { say("Hide details", "Скрыть подробности") } else { say("Details", "Подробнее") }));
         if entry.details {
             if let Some(path) = explicit.or(exe) {
                 let label = if explicit.is_some() { say("Selected executable", "Выбранный файл") } else { say("Executable", "Исполняемый файл") };
@@ -736,7 +736,7 @@ impl App {
             rows.push(Item::new(heading, A::Setting(Setting::InstallLog)).help(if complete { "" } else { detail.as_str() }).value(if entry.logs { say("Hide log", "Скрыть журнал") } else { say("Show log", "Показать журнал") }));
             if entry.logs {
                 let mut log = vec![say("Preparing", "Подготовка").to_owned()];
-                log.extend(entry.events.iter().zip(&entry.timestamps).map(|(event, stamp)| format!("+{:.1}s  {}", stamp.as_secs_f32(), progress_text(*event, l.0))));
+                log.extend(entry.events.iter().zip(&entry.timestamps).map(|(event, stamp)| format!("+{} {}  {}", l.fixed_decimal(stamp.as_secs_f64()), say("s", "с"), progress_text(*event, l.0))));
                 if success {
                     log.push(say("Verifying", "Проверка").into());
                 }

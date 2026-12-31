@@ -165,7 +165,7 @@ impl Installation {
 
     pub(crate) fn candidate(&self) -> Result<PathBuf, Failure> {
         let local = self.0.as_ref().map_err(|_| Failure::Unsupported)?;
-        if identity(&regular(&local.exe)?)? != local.original {
+        if local.replaced || identity(&regular(&local.exe)?)? != local.original {
             return Err(Failure::Invalid);
         }
         let id = files::nonce()?;

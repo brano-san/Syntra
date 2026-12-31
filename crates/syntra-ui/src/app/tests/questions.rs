@@ -66,7 +66,9 @@ fn enter_before_the_first_frame_never_sends_an_answer_to_a_question_withdrawn_in
         let (mut a, id) = quiet();
         let request = ask(&mut a, id, 1, (0..pages).map(|i| question(&format!("q{i}"), &format!("Question {i}?"))).collect(), true);
         for i in 0..pages {
-            a.chats.get_mut(&id).unwrap().questions.editor(BlockId(1), i).unwrap().insert("alpha", false);
+            let questions = &mut a.chats.get_mut(&id).unwrap().questions;
+            questions.editor(BlockId(1), i).unwrap().insert("alpha", false);
+            questions.edited(BlockId(1), i);
         }
         if pages == 2 {
             a.question_action(id, BlockId(1), Op::Next(0));

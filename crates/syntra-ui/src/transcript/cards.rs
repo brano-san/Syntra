@@ -118,6 +118,7 @@ impl Questions {
         }
         if !text.chars().all(char::is_control) {
             editor.insert(text, typing);
+            self.other.insert(answer);
             if !multiple {
                 self.chosen.remove(&answer);
             }
