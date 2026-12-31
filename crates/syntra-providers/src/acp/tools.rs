@@ -26,11 +26,25 @@ pub(super) fn credentials(text: &str) -> bool {
     fields.iter().any(|&field| {
         text.match_indices(field).any(|(at, name)| {
             let rest = &text[at + name.len()..];
-            if field == "token" && !text[..at].ends_with('-') {
+            if field == "token" {
+                let before = &text[..at];
+                if let Some(prefix) = before.strip_suffix("--") {
+                    if !prefix.is_empty() && !prefix.ends_with([' ', '\t', '\n', '"', '\'']) && !prefix.ends_with("\\n") && !prefix.ends_with("\\t") {
+                        return false;
+                    }
+                    let argument = rest.strip_prefix("\",\"").filter(|_| prefix.ends_with("[\"") || prefix.ends_with(",\""));
+                    let value = rest.strip_prefix('=').or_else(|| rest.strip_prefix(char::is_whitespace)).or_else(|| rest.strip_prefix("\\t")).or(argument);
+                    return value.is_some_and(|v| !v.trim_matches([' ', '\t', '"', '\'', '}', ']', ',']).is_empty());
+                }
+                if before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-')) && !before.ends_with("\\n") && !before.ends_with("\\t") {
+                    return false;
+                }
                 let Some(value) = rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']).strip_prefix([':', '=']) else { return false };
-                let literal = value.trim_start().starts_with(['\\', '"', '\'']);
-                let word = value.trim_start().trim_start_matches(['\\', '"', '\'']).split(|c: char| c.is_whitespace() || "'\";}".contains(c)).next().unwrap_or_default();
-                return !word.is_empty() && (literal || !word.contains('(') || !word.ends_with(')'));
+                let literal = value.trim_start().trim_start_matches('\\');
+                let Some(quote @ ('"' | '\'')) = literal.chars().next() else { return false };
+                let Some((key, _)) = literal[1..].split_once(quote) else { return false };
+                let key = key.trim_end_matches('\\');
+                return key.len() >= 16 && !key.contains(char::is_whitespace) && key.bytes().any(|b| b.is_ascii_alphabetic()) && key.bytes().any(|b| b.is_ascii_digit());
             }
             let rest = rest.strip_prefix('s').unwrap_or(rest);
             let tail = rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']);

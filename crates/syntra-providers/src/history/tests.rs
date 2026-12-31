@@ -187,6 +187,49 @@ fn text_keeps_f290fe6_secret_coverage() {
 }
 
 #[test]
+fn ordinary_lines_keep_the_rest_of_the_text() {
+    let lines = ["const cookie = parse(req);", "if cookie == None:", "def f(cookie: str)", r#""Authorization": f"Bearer {t}","#, "-token = x", "-token refresh is broken", "Authorization: Basic", "Cookie: a=1;", "Authorization:", "Cookie: value"];
+    let mut lost = Vec::new();
+    for (i, line) in lines.into_iter().enumerate() {
+        let tail = if matches!(line, "Authorization: Basic" | "Authorization:") { "NEXT\nTAIL" } else { "  NEXT\nTAIL" };
+        let text = format!("{line}\n{tail}");
+        let args = redaction::input(serde_json::json!({"command":text}), &mut 0);
+        if !visible(&text, &mut 0).ends_with(tail) || !args.contains(&tail.replace('\n', "\\n")) {
+            lost.push(i);
+        }
+    }
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
+#[test]
+fn continuations_hide_only_the_immediately_following_line() {
+    let mut lost = Vec::new();
+    for (i, line) in ["curl -H \"Authorization: Bearer mock\" \\", "tool --password \\", "tool --password part\\", "Authorization: Basic", "Proxy-Authorization: Bearer", "Cookie:"].into_iter().enumerate() {
+        for newline in ["\n", "\r\n"] {
+            let text = format!("{line}{newline}\tmock-value{newline}  NEXT{newline}TAIL");
+            let masked = visible(&text, &mut 0);
+            let args = redaction::input(serde_json::json!({"command":text}), &mut 0);
+            if masked.contains("mock-value") || !masked.ends_with(&format!("{newline}  NEXT{newline}TAIL")) || args.contains("mock-value") || !args.contains("  NEXT") || !args.contains("TAIL") {
+                lost.push(i);
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
+#[test]
+fn split_values_in_headers_keep_the_next_header() {
+    for header in ["Cookie: a=1;\r\n b=sample", "Cookie: a=1;\nb=sample", "Authorization: Basic\nsample"] {
+        for prefix in ["", "From: example\n"] {
+            let value = serde_json::json!({"headers":format!("{prefix}{header}\nAccept: text/plain")});
+            let masked = redaction::input(value, &mut 0);
+            assert!(!masked.contains("sample"));
+            assert!(masked.contains("Accept: text/plain"));
+        }
+    }
+}
+
+#[test]
 fn split_keys_stay_masked_when_the_header_is_itself_a_hidden_field() {
     use serde_json::json;
     let begin = concat!("-----BEGIN ", "TEST PRIVATE KEY-----");

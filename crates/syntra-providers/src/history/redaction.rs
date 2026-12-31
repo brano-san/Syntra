@@ -17,12 +17,14 @@ fn line_end(s: &str) -> usize {
     s.find(['\r', '\n']).unwrap_or(s.len())
 }
 
-fn header_end(value: &str) -> usize {
+fn continued_line_end(value: &str, header: bool) -> usize {
     let end = line_end(value);
-    let first = value[..end].trim_end();
-    let rest = value[end..].trim_start_matches(['\r', '\n']);
-    if matches!(first, "basic" | "bearer" | "digest" | "negotiate") || first.ends_with([';', ',', '\\']) || rest.starts_with([' ', '\t']) {
-        value.len()
+    let first = &value[..end];
+    let rest = &value[end..];
+    let next = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix(['\r', '\n'])).unwrap_or_default();
+    let folded = header && matches!(first.trim_end(), "" | "basic" | "bearer" | "digest" | "negotiate") && next.starts_with([' ', '\t']);
+    if first.ends_with('\\') || folded {
+        value.len() - next.len() + line_end(next)
     } else {
         end
     }
@@ -127,17 +129,19 @@ fn secret(s: &str, original: &str, xml: bool) -> Option<(usize, usize)> {
         return (start < end).then_some((start, end));
     }
     let value = rest.trim_start_matches(['\'', '"', '\x60', '\\', ' ', '\t']);
-    let value = if let Some(after) = value.strip_prefix(['=', ':']) {
-        after.trim_start()
+    let assignment = value.strip_prefix(['=', ':']);
+    let value = if let Some(after) = assignment {
+        after
     } else if (bearer || field.starts_with('-')) && rest.starts_with(char::is_whitespace) {
-        rest.trim_start()
+        rest
     } else {
         return None;
     };
+    let value = if header || field.starts_with('-') { value.trim_start_matches([' ', '\t']) } else { value.trim_start() };
     let start = s.len() - value.len();
     let first = *value.as_bytes().first()?;
-    let (a, b) = if value.starts_with("\\\n") || value.starts_with("\\\r") || field.starts_with('-') && !field.starts_with("--") && rest.starts_with(char::is_whitespace) {
-        (start, s.len())
+    let (a, b) = if field.starts_with('-') && !field.starts_with("--") && assignment.is_none() {
+        (start, start + continued_line_end(value, false))
     } else if let Some(end) = private_key_end(value) {
         (start, start + end)
     } else if matches!(first, b'|' | b'>') && value.lines().next()?.trim_end_matches(['-', '+']).len() == 1 {
@@ -155,11 +159,13 @@ fn secret(s: &str, original: &str, xml: bool) -> Option<(usize, usize)> {
     } else if value.starts_with(['[', '{']) {
         (start, start + bracket_end(value))
     } else if header {
-        (start, start + header_end(value))
+        (start, start + continued_line_end(value, rest.starts_with(':')))
     } else if value.starts_with("\\\"") {
         (start, start + line_end(value))
     } else {
-        (start, start + value.find(|c: char| c.is_whitespace() || "'\"\x60".contains(c)).unwrap_or(value.len()))
+        let end = value.find(|c: char| c.is_whitespace() || "'\"\x60".contains(c)).unwrap_or(value.len());
+        let continued = value[..end].ends_with('\\') && value[end..].starts_with(['\r', '\n']);
+        (start, start + if continued { continued_line_end(value, false) } else { end })
     };
     (a < b).then_some((a, b))
 }
@@ -246,6 +252,35 @@ fn redact_string(text: &str, warnings: &mut u32, key_end: &mut Option<String>) -
     result
 }
 
+fn split_header_value(head: &str, tail: &str) -> bool {
+    let Some((name, value)) = head.split_once(':') else { return false };
+    let part = tail.trim();
+    if part.is_empty() || part.contains(char::is_whitespace) || part.contains(':') {
+        return false;
+    }
+    match name.trim().to_ascii_lowercase().as_str() {
+        "authorization" | "proxy-authorization" => matches!(value.trim().to_ascii_lowercase().as_str(), "basic" | "bearer" | "digest" | "negotiate"),
+        "cookie" | "set-cookie" => value.trim_end().ends_with(';') && part.contains('='),
+        _ => false,
+    }
+}
+
+fn unfold_header_values(headers: &mut Value) {
+    let Value::String(text) = headers else { return };
+    let mut lines = text.split_inclusive('\n').peekable();
+    let mut unfolded = String::with_capacity(text.len());
+    while let Some(line) = lines.next() {
+        if let Some(next) = lines.next_if(|next| split_header_value(line, next)) {
+            unfolded.push_str(line.trim_end_matches(['\r', '\n']));
+            unfolded.push(' ');
+            unfolded.push_str(next);
+        } else {
+            unfolded.push_str(line);
+        }
+    }
+    *text = unfolded;
+}
+
 fn redact(value: &mut Value, warnings: &mut u32, key_end: &mut Option<String>) {
     match value {
         Value::String(s) => *s = redact_string(s, warnings, key_end),
@@ -273,6 +308,9 @@ fn redact(value: &mut Value, warnings: &mut u32, key_end: &mut Option<String>) {
             let first = header.and_then(|name| input.remove_entry(&name));
             for (key, mut v) in first.into_iter().chain(input) {
                 let hide = sensitive_key(&key) || named_secret && key.eq_ignore_ascii_case("value");
+                if key.eq_ignore_ascii_case("headers") {
+                    unfold_header_values(&mut v);
+                }
                 let key = if key_end.is_none() { redact_string(&key, warnings, key_end) } else { visible(&key, warnings) };
                 if hide {
                     redact(&mut v, &mut 0, key_end);

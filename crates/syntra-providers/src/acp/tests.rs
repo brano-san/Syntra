@@ -9,7 +9,35 @@ const LINK: ConnectionId = ConnectionId(42);
 
 #[test]
 fn permission_allows_token_code_and_search_but_rejects_token_values() {
-    let benign = [json!({"newText":"let token = lexer.next();"}), json!({"max_tokens":4096}), json!({"pattern":"token"}), json!({"command":"grep -rn 'token =' src"})];
+    let benign = [
+        json!({"newText":"let token = lexer.next();"}),
+        json!({"max_tokens":4096}),
+        json!({"pattern":"token"}),
+        json!({"command":"grep -rn 'token =' src"}),
+        json!({"newText":"struct Lexer { token: Token }"}),
+        json!({"newText":"fn parse(token: &str)"}),
+        json!({"newText":"token = tokens[i]"}),
+        json!({"newText":"self.token = None"}),
+        json!({"newText":"let token = self.current;"}),
+        json!({"newText":"const token = await next();"}),
+        json!({"max_token":16}),
+        json!({"command":"grep -rn token: src"}),
+        json!({"command":"token=mock-sensitive"}),
+        json!({"token":"mock-sensitive"}),
+        json!({"token":"mock-sensitive()"}),
+        json!({"token":"short1"}),
+        json!({"token":"words with spaces in example 1234"}),
+        json!({"token":"abcdefghijklmnopqrstuvwxyz"}),
+        json!({"token":"123456789012345678901234"}),
+        json!({"next_token":"mock-sensitive-1234567890"}),
+        json!({"command":"tool --tokenizer value"}),
+        json!({"command":"tool --token"}),
+        json!({"args":["--token"]}),
+        json!({"command":"GITHUB_TOKEN=mock-sensitive-1234567890"}),
+        json!({"newText":"let token = mock_identifier_1234567890;"}),
+        json!({"command":"grep -rn 'X-Token: example' src"}),
+        json!({"pattern":"?token=example"}),
+    ];
     let mut rejected = Vec::new();
     for (i, input) in benign.into_iter().enumerate() {
         let mut req = permission(json!(1));
@@ -21,9 +49,13 @@ fn permission_allows_token_code_and_search_but_rejects_token_values() {
     }
     assert!(rejected.is_empty(), "{rejected:?}");
     for input in [
-        json!({"command":"token=mock-sensitive"}),
-        json!({"token":"mock-sensitive"}),
-        json!({"token":"mock-sensitive()"}),
+        json!({"command":"tool --token mock-sensitive"}),
+        json!({"command":"tool --token=mock-sensitive"}),
+        json!({"args":["--token","mock-sensitive"]}),
+        json!({"token":"mock-sensitive-1234567890"}),
+        json!({"newText":"let token = 'mock-sensitive-1234567890';"}),
+        json!({"newText":"call()\ntoken = 'mock-sensitive-1234567890'"}),
+        json!({"newText":"const TOKEN = \"mock-sensitive-1234567890\";"}),
         json!({"command":"Authorization: Bearer mock-sensitive"}),
         json!({"command":"sk-mock-sensitive"}),
         json!({"access_token":"mock-sensitive"}),

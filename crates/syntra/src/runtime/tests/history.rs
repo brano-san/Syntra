@@ -247,6 +247,38 @@ fn discovery_stops_reading_at_a_foreign_directory() {
 }
 
 #[test]
+fn discovery_recovers_the_title_when_a_project_is_added() {
+    use syntra_core::records::Workspace;
+    let (mut e, log) = engine();
+    let target = home().target;
+    e.settings.discover_cli_history = true;
+    e.settings.claude = false;
+    e.settings.codex = true;
+    e.targets.push(target.clone());
+    e.connect(target.clone());
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Ready { generation, facts: TargetFacts { os: "linux".into(), registration: Some("fixture-history".into()), user: "mock".into(), home: "/home/mock".into(), distro: Some("Test".into()), ..facts() } });
+    let mut workspaces = vec![Workspace { id: WorkspaceId(1), root: TargetPath { target: target.clone(), path: "/sandbox/project".into() } }];
+    let cancel = Cancellation::default();
+    let mut cache = import::PreviewCache::default();
+    let header = serde_json::json!({"type":"session_meta","payload":{"id":FILE.trim_end_matches(".jsonl"),"cwd":"/foreign"}});
+    let prompt = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Real title"}});
+    *log.history_file.lock().unwrap() = Some(Ok(format!("{header}\n{prompt}\n").into_bytes()));
+    let scan = |workspaces: &[Workspace], cache: &mut import::PreviewCache| e.discovery(workspaces).scan(log.as_ref(), &cancel, workspaces, cache).unwrap();
+    assert!(scan(&workspaces, &mut cache).is_empty());
+    let first = log.history_reads.load(Ordering::Relaxed);
+    assert!(first > 0);
+    assert!(scan(&workspaces, &mut cache).is_empty());
+    assert_eq!(log.history_reads.load(Ordering::Relaxed), first);
+    workspaces.push(Workspace { id: WorkspaceId(2), root: TargetPath { target, path: "/foreign".into() } });
+    assert_eq!(scan(&workspaces, &mut cache)[0].listing.rows[0].title, "Real title");
+    let refreshed = log.history_reads.load(Ordering::Relaxed);
+    assert!(refreshed > first);
+    assert_eq!(scan(&workspaces, &mut cache)[0].listing.rows[0].title, "Real title");
+    assert_eq!(log.history_reads.load(Ordering::Relaxed), refreshed);
+}
+
+#[test]
 fn history_discovery_requires_consent_and_an_online_project_and_skips_known_sessions() {
     use syntra_core::records::{SessionHistory, Workspace};
     let (mut e, log) = engine();
