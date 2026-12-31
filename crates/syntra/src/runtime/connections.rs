@@ -4,6 +4,7 @@ use syntra_host::proto::{Cleanup, HostErrorKind, MAX_CHUNK};
 
 const PREPARE: Duration = Duration::from_secs(30);
 const PROBE: Duration = Duration::from_secs(20);
+const PROBE_LIMIT: Duration = Duration::from_secs(50);
 const CONNECT: Duration = Duration::from_secs(25);
 const IDLE: Duration = Duration::from_secs(600);
 
@@ -39,6 +40,7 @@ pub(super) struct Process {
     idle_since: Option<Instant>,
     account_until: Option<Instant>,
     prepared_until: Option<Instant>,
+    pub probe_since: Instant,
     pub probe_until: Option<Instant>,
     pub initialized: bool,
     pub catalog_owner: bool,
@@ -82,6 +84,12 @@ impl Process {
 
     fn reusable(&self) -> bool {
         !self.signed_out || self.scope.provider == ProviderKind::Codex
+    }
+
+    pub(super) fn allow_probe(&mut self, until: Instant) {
+        if self.probe_until.is_some() {
+            self.probe_until = Some(until.clamp(self.probe_since + PROBE, self.probe_since + PROBE_LIMIT));
+        }
     }
 
     pub(super) fn can_refresh(&self) -> bool {
@@ -332,8 +340,8 @@ impl Engine {
 
     pub(super) fn finish_probe(&mut self, conn: ConnectionId) {
         if let Some(p) = self.processes.get_mut(&conn).filter(|p| !p.signed_out && p.prepared_until.is_some_and(|end| end > self.now)) {
-            if let Some(due) = p.probe_until {
-                syntra_gfx::diagnostics::slow("provider.probe", conn.0, self.now.saturating_duration_since(due - PROBE), 1000, 1);
+            if p.probe_until.is_some() {
+                syntra_gfx::diagnostics::slow("provider.probe", conn.0, self.now.saturating_duration_since(p.probe_since), 1000, 1);
             }
             p.probe_until = None;
         } else {
@@ -415,6 +423,7 @@ impl Engine {
                     idle_since: None,
                     account_until: None,
                     prepared_until: prepare.then_some(self.now + PREPARE),
+                    probe_since: self.now,
                     probe_until: session.is_none().then_some(self.now + PROBE),
                     initialized: false,
                     catalog_owner: true,
@@ -428,8 +437,8 @@ impl Engine {
         }
         if let Some(id) = session {
             if let Some(p) = self.processes.get_mut(&conn) {
-                if let Some(due) = p.probe_until {
-                    syntra_gfx::diagnostics::slow("provider.probe", conn.0, self.now.saturating_duration_since(due - PROBE), 1000, 1);
+                if p.probe_until.is_some() {
+                    syntra_gfx::diagnostics::slow("provider.probe", conn.0, self.now.saturating_duration_since(p.probe_since), 1000, 1);
                 }
                 p.probe_until = None;
                 p.prepared_until = None;
@@ -1004,7 +1013,12 @@ impl Engine {
             }
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && p.probe_until.is_some()) {
                 syntra_gfx::diagnostics::warn_about("provider.probe.timeout", conn.0);
-                let reason = format!("{} {} {}", phrase!("The provider did not respond within", "Провайдер не ответил за"), PROBE.as_secs(), phrase!("s. Check network access and CLI sign-in, then retry.", "с. Проверьте сеть и вход в CLI, затем повторите попытку."));
+                let reason = format!(
+                    "{} {} {}",
+                    phrase!("The provider did not respond within", "Провайдер не ответил за"),
+                    self.now.saturating_duration_since(p.probe_since).as_secs(),
+                    phrase!("s. Check network access and CLI sign-in, then retry.", "с. Проверьте сеть и вход в CLI, затем повторите попытку.")
+                );
                 self.emit(Update::Setup { login: p.scope.login, target: p.scope.target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason } });
             }
             self.stop(conn, DisconnectReason::Requested, String::new());

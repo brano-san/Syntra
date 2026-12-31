@@ -276,3 +276,82 @@ fn a_recheck_reads_usage_from_the_new_process_even_when_another_read_is_running(
         assert_eq!(usage(&log, new).len(), 1, "{release:?}");
     }
 }
+
+#[test]
+fn a_probe_gets_the_full_time_for_its_own_usage_read_within_an_overall_bound() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Busy,
+        BusyUntilTimeout,
+        SlowStart,
+        Silent,
+    }
+    let usage = |log: &Log, connection: ConnectionId| -> Vec<Value> { log.lines().iter().filter(|(id, _)| *id == connection).map(|(_, bytes)| serde_json::from_slice::<Value>(bytes).unwrap()).filter(|v| v["request"]["subtype"] == "get_usage").collect() };
+    let answer = |e: &mut Engine, connection, request: &Value| {
+        reply(e, connection, json!({"type":"control_response","response":{"request_id":request["request_id"],"subtype":"success","response":{"rate_limits_available":true}}}));
+        e.written(connection, None);
+    };
+    for case in [Case::Busy, Case::BusyUntilTimeout, Case::SlowStart, Case::Silent] {
+        let (mut e, log) = engine();
+        e.ports.adapters = Box::new(crate::boot::Adapters);
+        e.settings.codex = false;
+        let initialize = |e: &mut Engine, connection| {
+            e.written(connection, None);
+            let init = json!({"account":{"apiProvider":"firstParty","tokenSource":"oauth"},"capabilities":["get_usage_detached_v1"]});
+            reply(e, connection, json!({"type":"control_response","response":{"request_id":"init","subtype":"success","response":init}}));
+            e.written(connection, None);
+        };
+        let old = start(&mut e, &log, A, ProviderKind::Claude);
+        initialize(&mut e, old);
+        answer(&mut e, old, &usage(&log, old)[0]);
+        e.effect(Effect::RecheckProvider { target: Target::Local, provider: ProviderKind::Claude });
+        let new = *e.processes.iter().find(|(_, p)| p.catalog_owner && p.probe_until.is_some()).unwrap().0;
+        e.host_event(HostEvent::Spawned { connection: new, executable: "new".into() });
+        let mut elapsed = 0;
+        let mut at = |e: &mut Engine, second: u64| {
+            while elapsed < second {
+                advance(e, 1000);
+                elapsed += 1;
+            }
+        };
+        let sent = match case {
+            Case::SlowStart => {
+                at(&mut e, 19);
+                initialize(&mut e, new);
+                19
+            }
+            _ => {
+                at(&mut e, 8);
+                e.read_usage(e.sessions[&A].scope(), true);
+                e.written(old, None);
+                assert_eq!(usage(&log, old).len(), 2);
+                at(&mut e, 10);
+                initialize(&mut e, new);
+                assert!(usage(&log, new).is_empty());
+                if case == Case::Busy {
+                    at(&mut e, 21);
+                    answer(&mut e, old, &usage(&log, old)[1]);
+                    21
+                } else {
+                    at(&mut e, 23);
+                    23
+                }
+            }
+        };
+        e.written(new, None);
+        assert_eq!(usage(&log, new).len(), 1, "{case:?}");
+        at(&mut e, sent + 14);
+        assert!(e.processes.contains_key(&new), "{case:?}");
+        if case == Case::Silent {
+            at(&mut e, sent + 15);
+            assert!(!e.processes.contains_key(&new));
+            let ProviderSetup::Failed { reason } = last_status(&log, ProviderKind::Claude, &Target::Local) else { panic!() };
+            assert!(reason.contains("38"), "{reason}");
+        } else {
+            answer(&mut e, new, &usage(&log, new)[0]);
+            let status = last_status(&log, ProviderKind::Claude, &Target::Local);
+            assert!(matches!(&status, ProviderSetup::Ready { executable, .. } if executable == "new"), "{case:?} {status:?}");
+        }
+        assert_eq!(usage(&log, new).len(), 1, "{case:?}");
+    }
+}

@@ -116,22 +116,41 @@ impl Engine {
 
     fn read_waiting_probe(&mut self, scope: &QuotaScope) {
         let Some(conn) = self.refresh.get_mut(scope).filter(|r| r.flight.is_none() && r.shared_with.is_none()).and_then(|r| r.probe.take()) else { return };
-        let Some(p) = self.processes.get_mut(&conn).filter(|p| p.catalog_owner && p.probe_until.is_some()) else { return };
-        p.probe_until = p.probe_until.max(Some(self.now + TIMEOUT));
+        if self.processes.get(&conn).is_some_and(|p| p.catalog_owner && p.probe_until.is_some()) {
+            self.read_probe(conn, scope.clone());
+        }
+    }
+
+    fn read_probe(&mut self, conn: ConnectionId, scope: QuotaScope) {
+        let until = self.now + TIMEOUT;
         self.read_on(scope.clone(), true, Some(conn));
+        if self.refresh.get(&scope).is_some_and(|r| r.flight.is_some_and(|(id, ..)| id == conn)) {
+            if let Some(p) = self.processes.get_mut(&conn) {
+                p.allow_probe(until);
+            }
+        }
     }
 
     pub(super) fn refresh_process(&mut self, conn: ConnectionId, scope: QuotaScope) {
-        let Some(p) = self.processes.get(&conn).filter(|p| p.probe_until.is_some()) else {
+        let Some(owner) = self.processes.get(&conn).filter(|p| p.probe_until.is_some()).map(|p| p.catalog_owner) else {
             self.refresh_scope(scope);
             return;
         };
         if self.refresh_free(&scope) {
-            self.read_on(scope, true, Some(conn));
-        } else if p.catalog_owner {
-            if let Some(state) = self.refresh.get_mut(&scope) {
-                state.probe = Some(conn);
-            }
+            self.read_probe(conn, scope);
+            return;
+        }
+        let flight = |state: &Refresh| state.flight.map(|(id, _, end)| (id, end));
+        let state = self.refresh.get(&scope);
+        let busy = state.and_then(flight).or_else(|| self.refresh.get(state?.shared_with.as_ref()?).and_then(flight));
+        if !owner || busy.is_some_and(|(id, _)| id == conn) {
+            return;
+        }
+        if let Some(state) = self.refresh.get_mut(&scope) {
+            state.probe = Some(conn);
+        }
+        if let Some(p) = self.processes.get_mut(&conn) {
+            p.allow_probe(busy.map_or(self.now, |(_, end)| end) + TIMEOUT);
         }
     }
 

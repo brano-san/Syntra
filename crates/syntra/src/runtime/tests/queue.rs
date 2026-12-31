@@ -246,6 +246,64 @@ fn every_stopped_message_stops_its_own_late_turn() {
 }
 
 #[test]
+fn a_stopped_message_replayed_during_an_earlier_turn_still_stops_its_own_turn() {
+    for third in [false, true] {
+        for stopped in [false, true] {
+            let mut d = LiveClaude::new();
+            let first = d.write("first");
+            d.stop("first");
+            let second = d.write("second");
+            d.stop("second");
+            if third {
+                d.write("third");
+            }
+            d.answer("one", &first);
+            assert_eq!(d.interrupting(), Some(true));
+            finish_other_writes(&mut d.engine, d.connection);
+            d.replay(&second);
+            d.replay(&second);
+            assert_eq!(d.interrupts(), 1);
+            d.result(&first, 0, stopped);
+            assert_eq!(d.interrupting(), None);
+            d.frame(serde_json::json!({"type":"system","subtype":"init"}));
+            assert_eq!(d.interrupting(), Some(false), "third={third} stopped={stopped}");
+            d.answer("two", &second);
+            assert_eq!(d.interrupting(), Some(true), "third={third} stopped={stopped}");
+            finish_other_writes(&mut d.engine, d.connection);
+            assert_eq!(d.interrupts(), 2);
+            d.result(&second, 1, true);
+            assert_eq!(d.interrupting(), None);
+            assert!(d.engine.sessions[&A].stops.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_limit_error_of_a_stopped_turn_never_plans_a_continuation() {
+    use syntra_core::quota::LimitPolicy;
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        for (stopped, rejected) in [(false, false), (true, false), (true, true)] {
+            let (mut e, log) = engine();
+            log.limit_account.store(123, Ordering::Release);
+            let connection = start(&mut e, &log, A, provider);
+            e.settings.limit_policy = LimitPolicy::Automatic;
+            begin(&mut e, A, "turn", "initial");
+            if stopped {
+                e.effect(Effect::Agent(CommandEnvelope { session: A, connection, command: AgentCommand::Interrupt { turn: "turn".into() } }));
+            }
+            if rejected {
+                event(&mut e, A, AgentEvent::InterruptRejected { turn: "turn".into(), detail: "rejected".into() });
+            }
+            assert_eq!(e.sessions[&A].state.status().turn.as_ref().unwrap().interrupting, stopped && !rejected);
+            let limit = UsageLimit { turn: "turn".into(), account: Some("fixture".into()), limit_id: "five_hour".into(), resets_at_ms: Some(e.ms + 4000), resumable: true, windows: vec![300], blocking_ids: vec![] };
+            event(&mut e, A, AgentEvent::UsageLimit(limit));
+            finish(&mut e, A, "turn", TurnOutcome::Failed { message: "Usage limit reached".into() });
+            assert_eq!(e.quota.continuations.len(), usize::from(!stopped), "{provider:?} stopped={stopped} rejected={rejected}");
+        }
+    }
+}
+
+#[test]
 fn remembered_stops_are_bounded_and_belong_to_one_connection() {
     let mut d = LiveClaude::new();
     for i in 0..syntra_core::transcript::LATE_PROMPT_LIMIT + 3 {

@@ -565,6 +565,8 @@ impl ClaudeAdapter {
         self.echoes_prompt_ids |= f.prompt_ids().next().is_some();
         let mut late = None;
         let replay_only = f.kind == "user" && self.turn(&Scope::Foreground).is_none();
+        let bound = self.parent.user || self.live_input.is_some();
+        let keep = replay_only || bound && f.kind != "result";
         self.late_prompts.retain_mut(|sent| {
             if !f.prompt_ids().any(|id| id == sent.uuid.as_str()) {
                 return true;
@@ -574,11 +576,12 @@ impl ClaudeAdapter {
                 sent.replayed = true;
             }
             late = Some((sent.key.clone(), sent.uuid.clone()));
-            replay_only
+            keep
         });
         if replay_only && late.is_some() {
             return;
         }
+        self.parent.followed |= late.is_some() && self.parent.user && f.kind == "user";
         let matched = self.sent.as_ref().is_some_and(|sent| f.prompt_ids().any(|id| id == sent.uuid.as_str()));
         if let Some((key, uuid)) = late.filter(|_| !matched && !self.parent.user && self.live_input.is_none()) {
             self.begin(&Scope::Foreground, out);

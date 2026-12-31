@@ -745,3 +745,25 @@ fn a_turn_answering_an_earlier_prompt_keeps_its_owner_while_another_prompt_waits
         }
     }
 }
+
+#[test]
+fn an_unconfirmed_prompt_replayed_during_another_turn_stays_known_until_its_own_turn() {
+    for answered_together in [false, true] {
+        let mut a = initialized();
+        let first = expired_prompt(&mut a, "first");
+        let second = expired_prompt(&mut a, "second");
+        assert_eq!(confirmed(&input(&mut a, json!({"type":"assistant","message":{"id":"one","content":[]},"user_message_uuid":first}))), [("t1", "first")]);
+        let echo = json!({"type":"user","uuid":second,"isReplay":true,"session_id":a.external.as_str(),"message":{"role":"user"}});
+        assert_eq!(accepted(&input(&mut a, echo.clone())), ["second"]);
+        assert!(input(&mut a, echo).events.is_empty());
+        let named = if answered_together { json!([first, second]) } else { json!([first]) };
+        let out = input(&mut a, json!({"type":"result","subtype":"success","result_index":0,"user_message_uuids":named}));
+        assert_eq!(ended(&out), ["t1"]);
+        assert!(confirmed(&out).is_empty());
+        assert_eq!(a.late_prompts.len(), usize::from(!answered_together));
+        if !answered_together {
+            assert_eq!(confirmed(&input(&mut a, json!({"type":"assistant","message":{"id":"two","content":[]},"user_message_uuid":second}))), [("t2", "second")]);
+            assert!(a.late_prompts.is_empty());
+        }
+    }
+}
