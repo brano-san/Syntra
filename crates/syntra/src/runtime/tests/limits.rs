@@ -744,6 +744,8 @@ fn stopped_with(policy: Policy, file: Option<String>, copies: usize) -> (Engine,
     ready(&mut e);
     ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { .. })));
     e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
+    let home = if cfg!(windows) { "C:/Users/mock" } else { "/home/mock" };
+    e.facts.insert(Target::Local, TargetFacts { home: home.into(), ..facts() });
     log.hold_refresh.store(true, Ordering::Release);
     *log.session_file.lock().unwrap() = file;
     stop_at_limit(&mut e, A, "one", 1000);
