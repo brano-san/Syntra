@@ -176,7 +176,8 @@ fn times_show_local_day_and_zone_only_for_dated_prompts_and_finished_answers() {
     {
         let (mut a, id) = conversation(Delivery::Accepted, vec![], false);
         a.settings.language = language;
-        a.set_utc_offset(Duration::from_secs(3 * 3600 + 30 * 60), behind);
+        let offset = (3 * 3600 + 30 * 60) * 1000;
+        a.set_zone(crate::zone::Zone::fixed(if behind { -offset } else { offset }));
         let doc = &mut a.chats.get_mut(&id).unwrap().current_mut().unwrap().document;
         for (index, time, complete) in [(2, 0, true), (3, 1_709_251_300_000, false)] {
             let block = Arc::new(Block { id: BlockId(index), revision: 1, at_ms: time, body: Body::Assistant { key: index.to_string().into(), text: "more".into(), complete, summary: None, duration_ms: None } });
@@ -245,7 +246,7 @@ fn rejected_resend_does_not_restore_history_into_an_empty_editor() {
     let patch = Patch::Put { meta: BlockMeta::of(&block), block };
     let from = a.chats[&id].revision;
     a.update(Update::Session(Batch { session: id, from, through: from + 1, changes: Arc::new(vec![Change::Block { stream: Scope::Foreground, patch }]) }));
-    a.drain();
+    apply_all(&mut a);
     assert!(matches!(&a.chats[&id].current().unwrap().document.block(BlockId(2)).unwrap().body, Body::User { delivery: Delivery::Rejected, .. }));
     assert_draft(&a, id, &Draft::default());
 }
@@ -306,7 +307,7 @@ fn attachment_checks_are_bound_to_one_request_and_never_resubmit_after_a_failure
         assert!(a.take_effects().is_empty());
         a.update(Update::AttachmentsChecked { request, available });
         a.update(Update::AttachmentsChecked { request, available: true });
-        a.drain();
+        apply_all(&mut a);
         let effects = a.take_effects();
         if available {
             let [Effect::Submit(sub)] = effects.as_slice() else { panic!() };
@@ -469,7 +470,7 @@ fn clear_rollback_keeps_followup_unsubmitted_until_a_new_context_or_explicit_cho
                 app.update(Update::ClearResult { session: id, revision: Some(revision + 2), released: true });
             }
             app.update(Update::Session(late));
-            app.drain();
+            apply_all(&mut app);
             assert!(app.chats[&id].current().unwrap().document.is_empty());
             let effects = app.take_effects();
             assert_eq!(effects.iter().filter(|e| matches!(e,Effect::Submit(p) if p.text.as_ref()=="next draft")).count(), 1);

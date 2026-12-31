@@ -140,6 +140,27 @@ impl Rich {
     }
 }
 
+fn prose_file(file: &str, ext: &str) -> bool {
+    if ["node.js", "next.js", "vue.js", "nuxt.js", "react.js", "express.js", "console.log"].iter().any(|name| file.eq_ignore_ascii_case(name)) {
+        return false;
+    }
+    if matches!(file.as_bytes(), [b'A'..=b'Z', b'.', b'A'..=b'Z']) {
+        return false;
+    }
+    let ext = ext.to_ascii_lowercase();
+    if ext == "sum" {
+        return file.eq_ignore_ascii_case("go.sum");
+    }
+    if ext == "map" {
+        return file.rsplit('.').nth(1).is_some_and(|source| matches!(source.to_ascii_lowercase().as_str(), "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "css"));
+    }
+    syntax::language(&ext).is_some()
+        || matches!(ext.as_str(), "java" | "kt" | "kts" | "swift" | "rb" | "php" | "lua" | "zig" | "dart" | "scala" | "ex" | "exs" | "erl" | "hs" | "r" | "jl" | "pl" | "asm" | "s" | "wgsl")
+        || matches!(ext.as_str(), "bat" | "cmd" | "proto" | "graphql" | "tf" | "gradle" | "sln" | "mod" | "cmake" | "snap" | "iml" | "dockerignore")
+        || matches!(ext.as_str(), "txt" | "csv" | "tsv" | "log" | "ini" | "conf" | "cfg" | "properties" | "env" | "service" | "pem" | "crt" | "db" | "sqlite" | "sqlite3" | "rst" | "tex" | "pdf" | "docx" | "xlsx" | "pptx")
+        || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico" | "mp4" | "mp3" | "wav" | "woff2" | "ttf" | "zip" | "gz" | "tar" | "tgz" | "7z" | "msi" | "deb" | "rpm" | "exe" | "dll" | "lnk" | "so" | "dylib" | "bin" | "wasm" | "out")
+}
+
 fn is_link(link: &str, code: bool) -> bool {
     if ["https://", "http://", "file:///"].iter().any(|scheme| link.get(..scheme.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))) {
         return true;
@@ -151,7 +172,9 @@ fn is_link(link: &str, code: bool) -> bool {
     }
     let path = link.rsplitn(3, ':').find(|s| s.parse::<u32>().is_err()).unwrap_or_default();
     let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
-    let extension = file.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && (1..=12).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) && ext.chars().any(|c| c.is_ascii_alphabetic()));
+    let extension = file.rsplit_once('.').is_some_and(|(stem, ext)| {
+        (1..=12).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) && ext.chars().any(|c| c.is_ascii_alphabetic()) && (code || path != file || stem.bytes().any(|b| !b.is_ascii_digit() && b != b'.') && prose_file(file, ext))
+    });
     let nested = path.matches('/').count() > usize::from(!code) && path.chars().any(char::is_alphabetic) && path.split('/').all(|part| !part.is_empty());
     link.len() <= 4096
         && !link.contains("://")
@@ -192,7 +215,7 @@ pub(crate) struct Part {
 
 impl Part {
     pub fn marker_display(&self) -> Option<(Rich, Rich)> {
-        if self.depth == 0 {
+        if self.depth == 0 || matches!(self.kind, Kind::Code { .. }) {
             return None;
         }
         let (prefix, len) = if let Some(done) = self.task {
@@ -671,7 +694,10 @@ impl Builder {
                     self.finish(parts);
                     self.part.kind = Kind::Formula;
                 }
-                let math = (isolated || !display && !matches!(self.part.kind, Kind::Cell { .. })).then_some(display);
+                let expression = source.trim_end_matches('$').trim_end();
+                let dangling = expression.strip_suffix(['/', ':', '-']).is_some_and(|prefix| !prefix.ends_with(['^', '_']));
+                let inline = !display && !matches!(self.part.kind, Kind::Cell { .. }) && !src[range.end..].starts_with(char::is_alphanumeric) && !dangling;
+                let math = (isolated || inline).then_some(display);
                 self.part.rich.push(source, range, &Style { math, ..self.style.clone() });
                 if isolated {
                     self.finish(parts);

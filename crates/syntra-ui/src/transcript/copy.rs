@@ -175,6 +175,7 @@ pub(crate) fn markdown_text(doc: &Markdown, src: &str, range: Range<u64>, out: &
         let text = r.text.get(a..b).unwrap_or_default();
         match &part.kind {
             Kind::Code { content, .. } if r.text.is_empty() => write(out, cut(&src[content.clone()], content.start as u64, &range), "\n"),
+            Kind::Code { .. } => write(out, text, "\n"),
             Kind::Cell { row, table, at, .. } => {
                 if text.is_empty() && (!r.text.is_empty() || !range.contains(&(*at as u64))) {
                     continue;
@@ -193,14 +194,18 @@ pub(crate) fn markdown_text(doc: &Markdown, src: &str, range: Range<u64>, out: &
                     out.push('\n')
                 }
                 if a == 0 && r.origin().is_some_and(|origin| range.start < origin as u64) {
-                    for _ in 0..part.quote {
-                        out.push_str("> ")
+                    for line in text.split_inclusive('\n') {
+                        for _ in 0..part.quote {
+                            out.push_str("> ")
+                        }
+                        for _ in 1..part.depth {
+                            out.push_str("  ")
+                        }
+                        out.push_str(line);
                     }
-                    for _ in 1..part.depth {
-                        out.push_str("  ")
-                    }
+                } else {
+                    out.push_str(text)
                 }
-                out.push_str(text)
             }
             _ => {}
         }

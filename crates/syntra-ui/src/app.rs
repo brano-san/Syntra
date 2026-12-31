@@ -160,7 +160,7 @@ enum Panel {
     Setup(SessionId),
     Recover(SessionId),
     Context(SessionId),
-    Transfer(SessionId),
+    Transfer(SessionId, QuotaScope),
     Export(SessionId),
     Turn(Arc<fork::Review>),
     TurnUsage(SessionId, BlockId, turn_usage::Report),
@@ -298,9 +298,11 @@ enum Action {
     RefreshGroup(Option<ProviderKind>),
     QuotaReminder(Arc<quota::Reset>, bool),
     LimitChoice(SessionId, NativeId, LimitChoice),
+    LimitText(SessionId),
     CheckReset(Arc<quota::Reset>),
     Reconnect(SessionId),
     OpenImport(Option<ProjectId>),
+    OpenDiscovered,
     Import(import::Choice),
     Recover(SessionId, bool),
     Include(u64, BlockId, u32),
@@ -429,7 +431,7 @@ impl Popup {
             || self.viewer.as_ref().is_some_and(|v| v.find)
             || matches!(&self.kind,Panel::Turn(r) if r.editable())
             || matches!(&self.kind,Panel::Utility(d) if d.input)
-            || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
+            || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(..) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
     }
 }
 enum PrimaryTarget {
@@ -543,6 +545,7 @@ struct Chat {
     last_duration: Option<u64>,
     limit_phase: Option<LimitPhase>,
     work_result: Option<syntra_core::records::WorkResult>,
+    interrupted: bool,
     turn_git: Option<std::sync::Weak<syntra_core::git::GitStats>>,
     notice: attention::Notice,
     alerts: notifications::Progress,
@@ -572,6 +575,7 @@ struct Chat {
     fork_revision: Option<u64>,
     pending: Option<Submission>,
     outbox: queue::PanelState,
+    limit_text: continuation::CardText,
     attaching: usize,
     strip: composer::Strip,
     queued: Option<(NativeId, u64)>,
@@ -640,6 +644,7 @@ pub struct App {
     navigation: navigation::Navigation,
     diff_quotes: VecDeque<diff::Anchor>,
     importing: import::State,
+    discovered: import::Discovered,
     preferences: preferences::State,
     attention: attention::Window,
     desktop: notifications::Inbox,
@@ -658,7 +663,7 @@ pub struct App {
     phone: PhoneStatus,
     exporting: Option<(SessionId, u64, u64)>,
     peer_review: Option<(SessionId, u64)>,
-    utc_offset_ms: i64,
+    zone: crate::zone::Zone,
     icons: HashMap<ProjectId, resources::ProjectIcon>,
     icon_info: HashMap<ProjectId, IconInfo>,
     icon_drop: Option<ProjectId>,
@@ -761,6 +766,7 @@ impl App {
             navigation: navigation::Navigation::default(),
             diff_quotes: VecDeque::new(),
             importing: import::State::default(),
+            discovered: import::Discovered::default(),
             preferences: preferences::State::default(),
             stats: Default::default(),
             attention: attention::Window::default(),
@@ -780,7 +786,7 @@ impl App {
             phone: PhoneStatus::Off,
             exporting: None,
             peer_review: None,
-            utc_offset_ms: 0,
+            zone: Default::default(),
             icons: HashMap::new(),
             icon_info: HashMap::new(),
             icon_drop: None,
@@ -901,9 +907,8 @@ impl App {
     pub fn has_history(&self, id: SessionId) -> bool {
         self.chats.get(&id).is_some_and(|chat| chat.blocks > 0)
     }
-    pub fn set_utc_offset(&mut self, offset: Duration, behind: bool) {
-        let ms = offset.as_millis() as i64;
-        self.utc_offset_ms = if behind { -ms } else { ms };
+    pub fn set_zone(&mut self, zone: crate::zone::Zone) {
+        self.zone = zone;
     }
     pub fn should_hide(&self) -> bool {
         self.closing

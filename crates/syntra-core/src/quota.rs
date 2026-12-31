@@ -120,6 +120,14 @@ impl QuotaCache {
         &self.entries
     }
 
+    pub fn settle(&mut self, now_ms: i64, slack_ms: i64) -> bool {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            changed |= entry.settle(now_ms, slack_ms);
+        }
+        changed
+    }
+
     pub fn observe(&mut self, scope: QuotaScope, at_ms: i64, seen: QuotaObservation) -> bool {
         let at = self.entries.iter().position(|entry| entry.scope == scope).unwrap_or_else(|| {
             self.entries.push(QuotaEntry::empty(scope));
@@ -169,6 +177,32 @@ impl QuotaEntry {
         Self { scope, account: None, plan: None, availability: QuotaAvailability::Reported, blocked: None, buckets: Vec::new(), observed_at_ms: i64::MIN, state_at_ms: i64::MIN, account_since_ms: i64::MIN, full_since_ms: None, blocked_at_ms: None, failed_at_ms: None }
     }
 
+    fn settle(&mut self, now_ms: i64, slack_ms: i64) -> bool {
+        let latest = now_ms.saturating_add(slack_ms);
+        let settled = now_ms.saturating_sub(1);
+        let measured = self.buckets.iter().any(|m| m.at_ms > latest || m.order() > latest);
+        let states = [&mut self.observed_at_ms, &mut self.state_at_ms];
+        let events = [&mut self.full_since_ms, &mut self.blocked_at_ms, &mut self.failed_at_ms];
+        let windows = self.buckets.iter_mut().flat_map(|m| std::iter::once(&mut m.at_ms).chain(m.ordered_at_ms.as_mut()));
+        let mut changed = false;
+        for mark in states.into_iter().chain(events.into_iter().flatten()).chain(windows).filter(|mark| **mark > latest) {
+            *mark = settled;
+            changed = true;
+        }
+        if measured {
+            self.failed_at_ms = self.failed_at_ms.max(Some(settled));
+        }
+        changed
+    }
+
+    pub fn owner_since(&self, now_ms: i64) -> i64 {
+        if self.account_since_ms > now_ms {
+            i64::MIN
+        } else {
+            self.account_since_ms
+        }
+    }
+
     fn merge(&mut self, peer: &Self) {
         for known in &mut self.buckets {
             if let Some(newer) = peer.buckets.iter().find(|m| same_window(&m.bucket, &known.bucket) && m.order() > known.order()) {
@@ -199,7 +233,7 @@ impl QuotaEntry {
         let signed_out = seen.availability == QuotaAvailability::SignedOut;
         let current = asked_ms >= self.state_at_ms;
         if self.full_since_ms.is_some_and(|since| asked_ms < since)
-            || asked_ms < self.account_since_ms && (seen.account.is_none() || changed)
+            || asked_ms < self.owner_since(at_ms) && (seen.account.is_none() || changed)
             || !current && (signed_out || changed || !full)
             || self.availability == QuotaAvailability::SignedOut && !signed_out && seen.account.is_none() && (!full || matches!(seen.availability, QuotaAvailability::Failed { .. }))
         {
@@ -257,6 +291,12 @@ impl QuotaEntry {
         true
     }
 
+    pub fn block_lapsed(&self, now_ms: i64) -> bool {
+        let known = self.buckets.iter().any(Measured::exhausted);
+        let latest = self.buckets.iter().filter(|m| !known || m.exhausted()).filter_map(|m| m.bucket.resets_at_ms).max();
+        self.blocked == Some(true) && latest.is_some_and(|reset| reset <= now_ms && self.blocked_at_ms.is_none_or(|at| reset > at))
+    }
+
     pub fn reading(&self, measured: &Measured, now_ms: i64) -> Reading {
         let bucket = &measured.bucket;
         if bucket.resets_at_ms.is_some_and(|reset| reset <= now_ms) {
@@ -283,6 +323,10 @@ impl QuotaEntry {
 }
 
 impl Measured {
+    pub fn exhausted(&self) -> bool {
+        self.bucket.status == BucketStatus::Exhausted || self.bucket.used_percent.is_some_and(|used| used >= 100.)
+    }
+
     fn order(&self) -> i64 {
         self.ordered_at_ms.unwrap_or(self.at_ms)
     }

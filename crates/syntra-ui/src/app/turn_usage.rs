@@ -48,7 +48,7 @@ impl App {
     pub(super) fn turn_usage_rows(&self, id: SessionId, block: BlockId, report: Report) -> Vec<Item> {
         if let Report::Detailed(details) = &report {
             let copied = self.chats.get(&id).and_then(|c| c.meta.history.branch.as_ref()).is_some_and(|point| block.0 < point.messages);
-            return details.rows(self.lang(), self.utc_offset_ms, copied);
+            return details.rows(self.lang(), &self.zone, copied);
         }
         let l = self.lang();
         let say = |en, ru| if l.0 { ru } else { en };
@@ -89,7 +89,7 @@ impl App {
 }
 
 impl Details {
-    fn rows(&self, language: Lang, offset: i64, copied: bool) -> Vec<Item> {
+    fn rows(&self, language: Lang, zone: &crate::zone::Zone, copied: bool) -> Vec<Item> {
         let ru = language.0;
         let s = &self.summary;
         let say = |en, russian| if ru { russian } else { en };
@@ -98,7 +98,7 @@ impl Details {
         let duration = |ms: u64| if ms < 1000 { format!("{ms} {}", say("ms", "мс")) } else { crate::duration::elapsed(ms, ru) };
         let millis = |ms: u64| format!("{} {}", formatted(ms), say("ms", "мс"));
         let stamp = |ms: i64| {
-            let (_, full) = crate::transcript::stamp(ms, offset, ru);
+            let (_, full) = crate::transcript::stamp(ms, zone.offset(ms), ru);
             let date = full.split_once(" UTC").map_or(full.as_str(), |(text, _)| text);
             format!("{date}:{:02}.{:03}", ms.div_euclid(1000).rem_euclid(60), ms.rem_euclid(1000))
         };
@@ -151,8 +151,8 @@ impl Details {
             if let Some(t) = s.wait_ms {
                 rows.push(metric(say("Awaiting decisions", "Ожидание решений"), duration(t)).tip(millis(t)));
             }
-            rows.push(metric(say("Started", "Начало"), stamp(s.started_ms)).tip(crate::transcript::stamp(s.started_ms, offset, ru).1));
-            rows.push(metric(say("Finished", "Окончание"), stamp(s.ended_ms)).tip(crate::transcript::stamp(s.ended_ms, offset, ru).1));
+            rows.push(metric(say("Started", "Начало"), stamp(s.started_ms)).tip(crate::transcript::stamp(s.started_ms, zone.offset(s.started_ms), ru).1));
+            rows.push(metric(say("Finished", "Окончание"), stamp(s.ended_ms)).tip(crate::transcript::stamp(s.ended_ms, zone.offset(s.ended_ms), ru).1));
             if let Some(n) = s.usage.filter(|u| !u.partial && ms > 0).and_then(|u| u.output) {
                 let speed = decimal(n as f64 * 1000. / ms as f64, ru);
                 rows.push(metric(say("Output over entire turn", "Выход за весь ход"), format!("{speed} {}", say("tok/s", "ток/с"))).tip(say("Includes tools and waiting time", "С учётом инструментов и ожидания")));

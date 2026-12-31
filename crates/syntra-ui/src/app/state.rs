@@ -54,6 +54,7 @@ impl Chat {
             last_duration: s.view.work_duration,
             limit_phase: None,
             work_result: s.view.work_result,
+            interrupted: s.view.interrupted,
             turn_git: None,
             notice: attention::Notice::restore(s.view.unread_result),
             alerts: Default::default(),
@@ -83,6 +84,7 @@ impl Chat {
             fork_revision: None,
             pending: None,
             outbox,
+            limit_text: Default::default(),
             attaching: 0,
             strip: Default::default(),
             queued: None,
@@ -128,7 +130,7 @@ impl Chat {
         self.weight = 0;
     }
     fn view_metadata_changed(&self) -> bool {
-        self.saved.work_result != self.work_result || self.saved.work_duration != self.last_duration || self.saved.unread_result != self.notice.unread()
+        self.saved.work_result != self.work_result || self.saved.work_duration != self.last_duration || self.saved.unread_result != self.notice.unread() || self.saved.interrupted != self.interrupted
     }
     pub(super) fn save_view(&mut self, out: &mut Vec<Effect>) {
         if self.clearing.is_some() {
@@ -140,6 +142,7 @@ impl Chat {
                 self.saved.work_result = self.work_result;
                 self.saved.work_duration = self.last_duration;
                 self.saved.unread_result = unread;
+                self.saved.interrupted = self.interrupted;
                 if self.persisted {
                     out.push(Effect::SaveView { session: self.meta.id, at_revision: self.revision, view: self.saved.clone() });
                 }
@@ -150,6 +153,7 @@ impl Chat {
         state.work_result = self.work_result;
         state.work_duration = self.last_duration;
         state.unread_result = unread;
+        state.interrupted = self.interrupted;
         if self.scope == Scope::Foreground && s.view.following() {
             state.read_until = self.blocks.checked_sub(1).map(BlockId)
         } else if self.scope != Scope::Foreground {
@@ -236,6 +240,7 @@ impl Chat {
                     }
                     if st.turn.is_some() {
                         self.work_result = None;
+                        self.interrupted = false;
                     } else if st.failure.is_some() && self.status.failure != st.failure {
                         self.work_result = Some(WorkResult::Failed);
                     } else if st.finished_turns > self.status.finished_turns || self.status.turn.is_some() {
@@ -464,6 +469,7 @@ impl App {
                 }
             }
             Update::ImportListing { request, listing } => self.import_listing(request, listing),
+            Update::DiscoveredHistory { request, groups } => self.discovered_history(request, groups),
             Update::Compared { request, result } => self.compared(request, result),
             Update::TurnDetails { request, preview } => self.turn_details(request, preview),
             Update::Statistics { request, report } => self.receive_stats(request, report),
@@ -473,6 +479,7 @@ impl App {
             Update::Imported { request, session, warnings } => {
                 let added = session.as_ref().map(|s| s.meta.id);
                 if let Some(session) = session {
+                    self.discovered.remove(&session.meta);
                     self.chats.insert(session.meta.id, Chat::stored(*session));
                     self.sidebar_dirty = true;
                 }
@@ -672,6 +679,19 @@ impl App {
                     }
                 }
             }
+            Update::BlocksFailed { session, stream, requested } => {
+                if let Some(s) = self.chats.get_mut(&session).and_then(|c| c.streams.get_mut(&stream)) {
+                    s.view.blocks_failed(requested);
+                }
+            }
+            Update::LeafFailed { session, stream, block, leaf, from } => {
+                if let Some(s) = self.chats.get_mut(&session).and_then(|c| c.streams.get_mut(&stream)) {
+                    s.view.leaf_failed(block, leaf, from);
+                }
+                if let Some(viewer) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()) {
+                    viewer.range_failed(session, &stream, block, leaf, from);
+                }
+            }
             Update::Blocks { session, stream, requested, blocks } => {
                 if let Some(s) = self.chats.get_mut(&session).and_then(|c| c.streams.get_mut(&stream)).filter(|s| !s.loading) {
                     s.view.loaded(requested.clone());
@@ -707,6 +727,7 @@ impl App {
             Update::ProjectOrderSaved { order, success } => self.projects_saved(order, success),
             Update::ProjectDeleted(project) => {
                 self.projects.retain(|p| p.id != project);
+                self.prune_discovered();
                 let before = self.settings.project_models.len();
                 self.settings.project_models.retain(|rule| rule.project != project);
                 if self.settings.project_models.len() != before {
@@ -722,6 +743,7 @@ impl App {
             Update::Project(project) => {
                 self.projects.retain(|p| p.id != project.id);
                 self.projects.push(project);
+                self.prune_discovered();
                 self.sidebar_dirty = true;
             }
             Update::WorkspaceAdded { project, workspace } => {
@@ -769,9 +791,11 @@ impl App {
                 }
                 self.availability.host_changed(&target, &status, &self.settings.logins);
                 self.hosts.insert(target, status);
+                self.prune_discovered();
             }
             Update::Targets(t) => {
                 self.set_targets(t);
+                self.prune_discovered();
                 self.finish_discovery();
             }
             Update::Setup { provider, .. } if !self.settings.enabled(provider) => {}
@@ -1130,6 +1154,7 @@ fn weight(u: &Update) -> usize {
         Update::TurnGit { git: Some(git), .. } => git.worktree.capacity() + git.head.capacity(),
         Update::SideReply { text, .. } | Update::PromptSuggestion { text, .. } => text.capacity(),
         Update::Compared { result: Ok(report), .. } => report.messages.iter().map(|message| message.text.capacity() + 32).sum(),
+        Update::DiscoveredHistory { groups, .. } if !groups.is_empty() => 8 << 20,
         Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
         Update::GitData { data: Ok(data), .. } => data.weight(),
         Update::Fonts { families: paths, .. } | Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),

@@ -77,6 +77,13 @@ impl PartialEq for DetachedHistory {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct CliHistory {
+    pub workspace: syntra_core::records::Workspace,
+    pub provider: ProviderKind,
+    pub listing: syntra_core::history::Listing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     PrepareChat { session: SessionId, workspace: WorkspaceId },
     Statistics { request: u64, query: Box<syntra_core::statistics::Query>, task: syntra_core::statistics::Task },
@@ -97,6 +104,7 @@ pub enum Effect {
     SideAsk { codex: Option<NativeId>, session: SessionId, parent: ConnectionId, request: u64, prompt: Arc<str>, profile: syntra_core::quota::QuotaProfile },
     SideCancel { session: SessionId, request: u64 },
     BrowseImport { request: u64, provider: ProviderKind, target: Target },
+    DiscoverHistory { request: u64, workspaces: Vec<syntra_core::records::Workspace> },
     CompareHistory { request: u64, session: SessionId, profile: syntra_core::quota::QuotaProfile },
     ImportOne { request: u64, entry: Arc<syntra_core::history::Preview>, project: ProjectId, workspace: syntra_core::records::Workspace },
     CancelImport { request: u64 },
@@ -236,6 +244,7 @@ pub enum Update {
     Forked { parent: SessionId, revision: u64, created: Option<Box<StoredSession>>, background: bool, prompt: Option<Box<Submission>> },
     SideReply { session: SessionId, request: u64, text: String, done: bool, failed: bool },
     ImportListing { request: u64, listing: syntra_core::history::Listing },
+    DiscoveredHistory { request: u64, groups: Vec<CliHistory> },
     Compared { request: u64, result: syntra_core::history::ComparisonResult },
     ImportFailed { request: u64, message: String },
     Imported { request: u64, session: Option<Box<StoredSession>>, warnings: u32 },
@@ -260,6 +269,8 @@ pub enum Update {
     SettingsSaved { session: SessionId, settled: Option<ProviderSettings>, success: bool },
     Index { session: SessionId, stream: Scope, through: u64, metas: Vec<BlockMeta> },
     Blocks { session: SessionId, stream: Scope, requested: Range<u32>, blocks: Vec<Arc<Block>> },
+    BlocksFailed { session: SessionId, stream: Scope, requested: Range<u32> },
+    LeafFailed { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, from: u64 },
     Leaf { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, revision: u32, from: u64, text: Arc<str>, total: u64 },
     Copied { request: u64, text: Arc<str> },
     HistoryHits { query: String, hits: Vec<HistoryHit>, complete: bool },

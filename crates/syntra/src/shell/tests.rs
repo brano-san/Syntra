@@ -75,3 +75,20 @@ fn review_minimized_no_self_wake_before_runtime_arrives() {
     shell.event(Event::Wake, &mut cx);
     assert_eq!(waker.0.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn a_minimized_window_is_woken_at_the_reset_deadline() {
+    let waker = Arc::new(WakeCount::default());
+    let alarm = Alarm::set(wall_clock() + 150, waker.clone()).unwrap();
+    assert_eq!(waker.0.load(Ordering::Relaxed), 0);
+    let until = Instant::now() + Duration::from_secs(10);
+    while waker.0.load(Ordering::Relaxed) == 0 && Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(waker.0.load(Ordering::Relaxed), 1);
+    assert!(wall_clock() >= alarm.deadline);
+    let cancelled = Alarm::set(wall_clock() + 150, waker.clone()).unwrap();
+    drop(cancelled);
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(waker.0.load(Ordering::Relaxed), 1);
+}

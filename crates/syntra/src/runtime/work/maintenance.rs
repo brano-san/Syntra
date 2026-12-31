@@ -63,7 +63,7 @@ impl Engine {
                 };
                 Ok(Output::from(update))
             });
-            let _ = sender.send(Completed { id, result });
+            let _ = sender.send(Completed { id, result, failed_read: None });
         })?;
         self.pool.maintenance.insert(id, (scope, installing));
         self.pool.pending.insert(id, (key, cancel, 0));

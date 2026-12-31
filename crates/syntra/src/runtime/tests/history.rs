@@ -5,6 +5,73 @@ use syntra_core::history::Record;
 const FILE: &str = "12345678-1000-4000-8000-000000000001.jsonl";
 const CLAUDE: &[u8] = include_bytes!("../../../../syntra-providers/fixtures/claude/history.jsonl");
 const ROOT: &str = "/home/mock/.claude/projects";
+const CODEX: &str = "/home/mock/.codex/archived_sessions";
+
+#[test]
+fn unchanged_legacy_copies_use_the_file_digest_and_appends_normalize_markers() {
+    use syntra_core::history::Difference;
+    let (_, log) = engine();
+    let cancel = Cancellation::default();
+    let roots = import::Roots::new(home(), ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
+    let first = r#"{"type":"user","uuid":"a","sessionId":"12345678-1000-4000-8000-000000000001","message":{"content":"first"}}"#;
+    let second = r#"{"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":"password=sample"}}"#;
+    let rewind = r#"{"type":"assistant","uuid":"c","parentUuid":"a","message":{"content":"kept"}}"#;
+    let extra = r#"{"type":"user","uuid":"d","parentUuid":"b","message":{"content":"more"}}"#;
+    let mut differences = Vec::new();
+    for lines in [vec![first], vec![first, second, rewind], vec![first, second]] {
+        let data = lines.join("\n") + "\n";
+        *log.history_file.lock().unwrap() = Some(Ok(data.as_bytes().to_vec()));
+        let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+        let entry = &listing.rows[0];
+        let (_, mut stamp) = roots.load(log.as_ref(), &cancel, entry).unwrap();
+        stamp.record_digest = None;
+        stamp.records = lines.len();
+        let compare = || roots.compare(log.as_ref(), &cancel, A, &entry.source, Some(&stamp)).unwrap();
+        differences.push(compare().difference);
+        if lines.len() == 2 {
+            for ru in [false, true] {
+                let mut copy = SessionState::new(A, Resume::default());
+                *log.history_file.lock().unwrap() = Some(Ok(data.as_bytes().to_vec()));
+                let (archive, _) = roots.load(log.as_ref(), &cancel, entry).unwrap();
+                for (at, mut record) in archive.records {
+                    if let Record::Assistant { text, .. } = &mut record {
+                        *text = syntra_core::phrase::pick(text, ru).into_owned();
+                    }
+                    copy.import_record(at, record);
+                }
+                copy.finish_import();
+                copy.note(50, "Local copy");
+                let transcript = copy.transcript();
+                *log.history_blocks.lock().unwrap() = (0..transcript.len() as u32).map(|i| transcript.block(syntra_core::transcript::BlockId(i)).unwrap().clone()).collect();
+                *log.history_file.lock().unwrap() = Some(Ok(format!("{data}{extra}").into_bytes()));
+                differences.push(compare().difference);
+            }
+        }
+    }
+    assert_eq!(differences, [Difference::Identical, Difference::Identical, Difference::Identical, Difference::MessagesOnly, Difference::MessagesOnly]);
+}
+
+#[test]
+fn appending_a_compaction_preserves_the_imported_prefix() {
+    use syntra_core::history::Difference;
+    let (_, log) = engine();
+    let cancel = Cancellation::default();
+    let roots = import::Roots::new(home(), ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
+    let start = br#"{"type":"user","uuid":"a","sessionId":"12345678-1000-4000-8000-000000000001","message":{"content":"first"}}
+{"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":"reply"}}
+"#;
+    let more = br#"{"type":"system","subtype":"compact_boundary","uuid":"boundary","parentUuid":null,"logicalParentUuid":"b"}
+{"type":"user","uuid":"summary","parentUuid":"boundary","isCompactSummary":true,"message":{"content":"summary"}}
+{"type":"assistant","uuid":"c","parentUuid":"summary","message":{"content":"later"}}"#;
+    *log.history_file.lock().unwrap() = Some(Ok(start.to_vec()));
+    let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+    let row = &listing.rows[0];
+    let (_, stamp) = roots.load(log.as_ref(), &cancel, row).unwrap();
+    *log.history_file.lock().unwrap() = Some(Ok([start.as_slice(), more.as_slice()].concat()));
+    let result = roots.compare(log.as_ref(), &cancel, A, &row.source, Some(&stamp)).unwrap();
+    assert_eq!(result.difference, Difference::Appended);
+    assert_eq!(result.messages.len(), 2);
+}
 
 pub(super) fn reply(request: Request, fixture: Option<&Result<Vec<u8>>>, growing: bool) -> Result<Reply> {
     let content = match fixture {
@@ -14,22 +81,260 @@ pub(super) fn reply(request: Request, fixture: Option<&Result<Vec<u8>>>, growing
     };
     let directory = format!("{ROOT}/-project");
     let file = format!("{directory}/{FILE}");
+    let codex = format!("{CODEX}/rollout-{FILE}");
     Ok(match request {
+        Request::Stat { path, base: None } if path == "/home/mock/.codex" || path == CODEX || path == codex => Reply::Stat(FileStat { directory: path != codex, path, size: content.len() as u64, modified_ms: 0 }),
+        Request::Stat { path, base: None } if path == "/home/mock/.codex/sessions" => return Err(Error::Host(syntra_host::proto::HostError { kind: syntra_host::proto::HostErrorKind::NotFound, message: "mock".into() })),
+        Request::List { path, .. } if path == CODEX => Reply::Entries { entries: vec![DirEntry { name: format!("rollout-{FILE}"), directory: false, size: content.len() as u64 }], truncated: false },
+        Request::Stat { path, base: None } if path == "/linked/.claude" => Reply::Stat(FileStat { directory: true, path: "/home/mock/.claude".into(), size: 0, modified_ms: 0 }),
+        Request::Stat { path, base: None } if path == format!("{ROOT}/-outside") => Reply::Stat(FileStat { directory: true, path: "/elsewhere".into(), size: 0, modified_ms: 0 }),
+        Request::Stat { path, base: None } if path == format!("{ROOT}/-denied") => Reply::Stat(FileStat { directory: true, path, size: 0, modified_ms: 0 }),
+        Request::List { path, .. } if path == format!("{ROOT}/-denied") => {
+            return Err(match content {
+                b"closed" => Error::Closed,
+                b"cancelled" => Error::Cancelled,
+                _ => Error::Host(syntra_host::proto::HostError { kind: syntra_host::proto::HostErrorKind::PermissionDenied, message: "mock".into() }),
+            })
+        }
         Request::Stat { path, base: None } if path == "/project/missing" => return Err(Error::InvalidData),
         Request::Stat { path, base: None } if path == "/project/link" => Reply::Stat(FileStat { directory: false, path: "/outside/media".into(), size: 1, modified_ms: 0 }),
         Request::Stat { path, base: None } if path.starts_with("/project/media-") && path != "/project/media-128" => Reply::Stat(FileStat { directory: false, path, size: 1, modified_ms: 0 }),
-        Request::Stat { path, base: None } if path == ROOT || path == directory || path == file => Reply::Stat(FileStat { directory: path != file, path, size: content.len() as u64, modified_ms: 0 }),
+        Request::Stat { path, base: None } if path == "/home/mock/.claude" || path == ROOT || path == directory || path == file => Reply::Stat(FileStat { directory: path != file, path, size: content.len() as u64, modified_ms: 0 }),
         Request::List { path, .. } if path == ROOT || path == directory => {
             let folder = path == ROOT;
             let name = if folder { "-project" } else { FILE };
-            Reply::Entries { entries: vec![DirEntry { name: name.into(), directory: folder, size: content.len() as u64 }], truncated: false }
+            let mut entries = vec![DirEntry { name: name.into(), directory: folder, size: content.len() as u64 }];
+            if folder && (content.starts_with(b"denied") || matches!(content, b"closed" | b"cancelled")) {
+                entries.push(DirEntry { name: "-denied".into(), directory: true, size: 0 });
+            }
+            if folder && content.starts_with(b"outside") {
+                entries.push(DirEntry { name: "-outside".into(), directory: true, size: 0 });
+            }
+            Reply::Entries { entries, truncated: false }
         }
-        Request::Read { path, offset, .. } if path == file => {
+        Request::Read { path, offset, limit } if path == file || path == codex => {
             let start = offset as usize;
-            Reply::Bytes { bytes: Payload(content[start..(start + 57).min(content.len())].to_vec()), total: content.len() as u64 + u64::from(growing) }
+            let chunk = (limit as usize).min(if content.len() > 256 << 10 { 256 << 10 } else { 57 });
+            Reply::Bytes { bytes: Payload(content[start..(start + chunk).min(content.len())].to_vec()), total: content.len() as u64 + u64::from(growing) }
         }
         other => panic!("unexpected history access: {other:?}"),
     })
+}
+
+fn home() -> TargetPath {
+    TargetPath { target: Target::wsl("fixture-history", "Test", "mock"), path: "/home/mock".into() }
+}
+
+#[test]
+fn linked_profile_is_resolved_but_a_link_inside_projects_is_not_followed() {
+    let (_, log) = engine();
+    let cancel = Cancellation::default();
+    *log.history_file.lock().unwrap() = Some(Ok([b"outside\n", CLAUDE].concat()));
+    let roots = import::Roots::new(TargetPath { path: "/linked".into(), ..home() }, ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
+    let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+    assert_eq!(listing.unreadable, 1);
+    assert_eq!(listing.rows.len(), 1);
+    assert!(listing.rows[0].file.path.starts_with(ROOT));
+    roots.load(log.as_ref(), &cancel, &listing.rows[0]).unwrap();
+}
+
+#[test]
+fn list_denial_is_partial_but_disconnect_and_cancellation_stop_scanning() {
+    let (_, log) = engine();
+    let cancel = Cancellation::default();
+    let roots = import::Roots::new(home(), ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
+    *log.history_file.lock().unwrap() = Some(Ok([b"denied\n", CLAUDE].concat()));
+    let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+    assert_eq!(listing.unreadable, 1);
+    assert_eq!(listing.rows.len(), 1);
+    *log.history_file.lock().unwrap() = Some(Ok(b"closed".to_vec()));
+    assert!(matches!(roots.scan(log.as_ref(), &cancel), Err(Error::Closed)));
+    *log.history_file.lock().unwrap() = Some(Ok(b"cancelled".to_vec()));
+    assert!(matches!(roots.scan(log.as_ref(), &cancel), Err(Error::Cancelled)));
+}
+
+#[test]
+fn large_first_claude_message_uses_provisional_filename_then_checks_session() {
+    let (_, log) = engine();
+    let cancel = Cancellation::default();
+    let roots = import::Roots::new(home(), ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
+    let text = serde_json::json!({"sessionId":FILE.trim_end_matches(".jsonl"),"type":"user","message":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"eHh4".repeat(100*1024)}}]}}).to_string();
+    *log.history_file.lock().unwrap() = Some(Ok(text.as_bytes().to_vec()));
+    let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+    let row = &listing.rows[0];
+    assert_eq!(row.count, None);
+    let (archive, _) = roots.load(log.as_ref(), &cancel, row).unwrap();
+    assert_eq!(archive.preview.count, Some(1));
+    *log.history_file.lock().unwrap() = Some(Ok(text.replace("000000000001", "000000000003").into_bytes()));
+    assert!(matches!(roots.load(log.as_ref(), &cancel, row), Err(Error::InvalidData)));
+}
+
+#[test]
+fn codex_fork_uses_only_the_first_metadata_for_import_and_comparison() {
+    use syntra_core::history::Difference;
+    let (_, log) = engine();
+    let cancel = Cancellation::default();
+    let roots = import::Roots::new(home(), ProviderKind::Codex, log.as_ref(), &cancel).unwrap();
+    let data = br#"{"type":"session_meta","payload":{"id":"12345678-1000-4000-8000-000000000001","cwd":"/work","forked_from_id":"12345678-1000-4000-8000-000000000002"}}
+{"type":"session_meta","payload":{"id":"12345678-1000-4000-8000-000000000002","cwd":"/other","thread_name":"unrelated"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"First"}}
+"#;
+    *log.history_file.lock().unwrap() = Some(Ok(data.to_vec()));
+    let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+    let row = &listing.rows[0];
+    assert_eq!(row.source.directory, "/work");
+    assert_eq!(row.title, "First");
+    let (_, stamp) = roots.load(log.as_ref(), &cancel, row).unwrap();
+    let compare = || roots.compare(log.as_ref(), &cancel, A, &row.source, Some(&stamp)).unwrap();
+    assert_eq!(compare().difference, Difference::Identical);
+    let extra = br#"{"type":"event_msg","payload":{"type":"agent_message","message":"Second"}}"#;
+    *log.history_file.lock().unwrap() = Some(Ok([data.as_slice(), extra.as_slice()].concat()));
+    assert_eq!(compare().difference, Difference::Appended);
+    assert_eq!(compare().messages[0].text, "Second");
+}
+
+#[test]
+fn claude_rewind_is_not_an_append_and_old_stamps_do_not_use_obsolete_indexes() {
+    use syntra_core::history::Difference;
+    let (_, log) = engine();
+    let cancel = Cancellation::default();
+    let roots = import::Roots::new(home(), ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
+    let data = br#"{"sessionId":"12345678-1000-4000-8000-000000000001","type":"user","uuid":"a","message":{"content":"first"}}
+{"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":"gone"}}
+"#;
+    *log.history_file.lock().unwrap() = Some(Ok(data.to_vec()));
+    let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+    let row = &listing.rows[0];
+    let (_, mut stamp) = roots.load(log.as_ref(), &cancel, row).unwrap();
+    let extra = br#"{"type":"assistant","uuid":"c","parentUuid":"a","message":{"content":"kept"}}"#;
+    *log.history_file.lock().unwrap() = Some(Ok([data.as_slice(), extra.as_slice()].concat()));
+    let result = roots.compare(log.as_ref(), &cancel, A, &row.source, Some(&stamp)).unwrap();
+    assert_eq!(result.difference, Difference::Diverged);
+    assert_eq!(result.messages.last().unwrap().text, "kept");
+    stamp.record_digest = None;
+    let result = roots.compare(log.as_ref(), &cancel, A, &row.source, Some(&stamp)).unwrap();
+    assert_eq!(result.difference, Difference::Unverified);
+}
+
+#[test]
+fn discovery_stops_reading_at_a_foreign_directory() {
+    use syntra_core::records::Workspace;
+    let (mut e, log) = engine();
+    let target = home().target;
+    e.settings.discover_cli_history = true;
+    e.settings.codex = false;
+    e.targets.push(target.clone());
+    e.connect(target.clone());
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Ready { generation, facts: TargetFacts { os: "linux".into(), registration: Some("fixture-history".into()), user: "mock".into(), home: "/home/mock".into(), distro: Some("Test".into()), ..facts() } });
+    let workspaces = [Workspace { id: WorkspaceId(1), root: TargetPath { target, path: "/sandbox/project".into() } }];
+    let cancel = Cancellation::default();
+    let mut cache = import::PreviewCache::default();
+    let header = serde_json::json!({"type":"user","uuid":"first","sessionId":FILE.trim_end_matches(".jsonl"),"cwd":"/foreign","message":{"content":"first"}});
+    let body = serde_json::json!({"type":"assistant","uuid":"last","parentUuid":"first","message":{"content":"x".repeat(300<<10)}});
+    *log.history_file.lock().unwrap() = Some(Ok(format!("{header}\n{body}\n").into_bytes()));
+    let check = e.discovery(&workspaces);
+    for _ in 0..2 {
+        assert!(check.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap().is_empty());
+        assert_eq!(log.history_bytes.load(Ordering::Relaxed), 32 << 10);
+    }
+    let roots = import::Roots::new(home(), ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
+    let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+    assert_eq!(listing.rows.len(), 1);
+    assert_eq!(log.history_bytes.load(Ordering::Relaxed), (32 + 256) << 10);
+    let (archive, _) = roots.load(log.as_ref(), &cancel, &listing.rows[0]).unwrap();
+    assert_eq!(archive.records.len(), 2);
+}
+
+#[test]
+fn discovery_recovers_the_title_when_a_project_is_added() {
+    use syntra_core::records::Workspace;
+    let (mut e, log) = engine();
+    let target = home().target;
+    e.settings.discover_cli_history = true;
+    e.settings.claude = false;
+    e.settings.codex = true;
+    e.targets.push(target.clone());
+    e.connect(target.clone());
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Ready { generation, facts: TargetFacts { os: "linux".into(), registration: Some("fixture-history".into()), user: "mock".into(), home: "/home/mock".into(), distro: Some("Test".into()), ..facts() } });
+    let mut workspaces = vec![Workspace { id: WorkspaceId(1), root: TargetPath { target: target.clone(), path: "/sandbox/project".into() } }];
+    let cancel = Cancellation::default();
+    let mut cache = import::PreviewCache::default();
+    let header = serde_json::json!({"type":"session_meta","payload":{"id":FILE.trim_end_matches(".jsonl"),"cwd":"/foreign"}});
+    let prompt = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Real title"}});
+    *log.history_file.lock().unwrap() = Some(Ok(format!("{header}\n{prompt}\n").into_bytes()));
+    let scan = |workspaces: &[Workspace], cache: &mut import::PreviewCache| e.discovery(workspaces).scan(log.as_ref(), &cancel, workspaces, cache).unwrap();
+    assert!(scan(&workspaces, &mut cache).is_empty());
+    let first = log.history_reads.load(Ordering::Relaxed);
+    assert!(first > 0);
+    assert!(scan(&workspaces, &mut cache).is_empty());
+    assert_eq!(log.history_reads.load(Ordering::Relaxed), first);
+    workspaces.push(Workspace { id: WorkspaceId(2), root: TargetPath { target, path: "/foreign".into() } });
+    assert_eq!(scan(&workspaces, &mut cache)[0].listing.rows[0].title, "Real title");
+    let refreshed = log.history_reads.load(Ordering::Relaxed);
+    assert!(refreshed > first);
+    assert_eq!(scan(&workspaces, &mut cache)[0].listing.rows[0].title, "Real title");
+    assert_eq!(log.history_reads.load(Ordering::Relaxed), refreshed);
+}
+
+#[test]
+fn history_discovery_requires_consent_and_an_online_project_and_skips_known_sessions() {
+    use syntra_core::records::{SessionHistory, Workspace};
+    let (mut e, log) = engine();
+    let target = home().target;
+    let workspace = Workspace { id: WorkspaceId(1), root: TargetPath { target: target.clone(), path: "/sandbox/project".into() } };
+    let workspaces = [workspace.clone()];
+    let cancel = Cancellation::default();
+    e.effect(Effect::DiscoverHistory { request: 1, workspaces: workspaces.to_vec() });
+    assert_eq!(e.pool.depths(), [0; 4]);
+    e.settings.discover_cli_history = true;
+    e.settings.codex = false;
+    let mut cache = import::PreviewCache::default();
+    assert!(e.discovery(&workspaces).scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap().is_empty());
+    assert!(log.host.lock().unwrap().is_empty());
+    e.targets.push(target.clone());
+    e.connect(target.clone());
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Ready { generation, facts: TargetFacts { os: "linux".into(), registration: Some("fixture-history".into()), user: "mock".into(), home: "/home/mock".into(), distro: Some("Test".into()), ..facts() } });
+    let mut foreign = workspace;
+    foreign.root.path = "/other".into();
+    let groups = e.discovery(&workspaces);
+    assert!(groups.scan(log.as_ref(), &cancel, &[foreign], &mut cache).unwrap().is_empty());
+    let first = log.history_reads.load(Ordering::Relaxed);
+    assert!(first > 0);
+    let found = groups.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap();
+    assert_eq!(first, log.history_reads.load(Ordering::Relaxed));
+    log.history_modified.store(1, Ordering::Relaxed);
+    groups.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap();
+    let changed = log.history_reads.load(Ordering::Relaxed);
+    assert!(changed > first);
+    *log.history_file.lock().unwrap() = Some(Ok([CLAUDE, b"\n"].concat()));
+    groups.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap();
+    let resized = log.history_reads.load(Ordering::Relaxed);
+    assert!(resized > changed);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].listing.rows.len(), 1);
+    let row = &found[0].listing.rows[0];
+    let mut stored = meta(A, ProviderKind::Claude);
+    stored.root.target = target;
+    let mut source = row.source.clone();
+    source.profile = row.lineage.legacy_profiles[0];
+    stored.history = Arc::new(SessionHistory { source: Some(source), ..Default::default() });
+    e.saved.insert(A, (stored, Resume::default()));
+    assert!(e.discovery(&workspaces).scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap().is_empty());
+    assert_eq!(resized, log.history_reads.load(Ordering::Relaxed));
+    assert!(log.commands.lock().unwrap().is_empty());
+    for request in [2, 3] {
+        for _ in 0..3 {
+            e.effect(Effect::DiscoverHistory { request, workspaces: workspaces.to_vec() });
+        }
+        while !log.ui.lock().unwrap().iter().any(|u| matches!(u,Update::DiscoveredHistory {request:r,..} if *r == request)) {
+            e.completed(e.pool.results.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        assert!(log.history_worker.load(Ordering::Relaxed));
+        assert_eq!(log.history_reads.load(Ordering::Relaxed), resized + (resized - changed));
+    }
 }
 
 #[test]
@@ -37,8 +342,8 @@ fn import_and_comparison_keep_only_verified_project_attachments_within_the_looku
     let (_, log) = engine();
     let target = Target::wsl("fixture-history", "Test", "mock");
     let project = TargetPath { target: target.clone(), path: "/project".into() };
-    let roots = || import::Roots::new(TargetPath { target: target.clone(), path: "/home/mock".into() }, ProviderKind::Claude).unwrap();
     let cancel = Cancellation::default();
+    let roots = || import::Roots::new(TargetPath { target: target.clone(), path: "/home/mock".into() }, ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
     let mut rows = Vec::new();
     for group in 0..3 {
         let content = (group * 64..((group + 1) * 64).min(129))
@@ -84,8 +389,8 @@ fn comparing_cli_history_distinguishes_appended_divergent_missing_and_denied_fil
     use syntra_host::proto::{HostError, HostErrorKind};
     let (_, log) = engine();
     let wsl = Target::wsl("fixture-history", "Test", "mock");
-    let roots = import::Roots::new(TargetPath { target: wsl, path: "/home/mock".into() }, ProviderKind::Claude).unwrap();
     let cancel = Cancellation::default();
+    let roots = import::Roots::new(TargetPath { target: wsl, path: "/home/mock".into() }, ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
     let listing = roots.scan(log.as_ref(), &cancel).unwrap();
     let entry = &listing.rows[0];
     let (archive, stamp) = roots.load(log.as_ref(), &cancel, entry).unwrap();
@@ -93,6 +398,9 @@ fn comparing_cli_history_distinguishes_appended_divergent_missing_and_denied_fil
     let legacy = || roots.compare(log.as_ref(), &cancel, A, &entry.source, None);
     let same = compare().unwrap();
     assert_eq!(same.difference, Difference::Identical);
+    let mut previous = entry.source.clone();
+    previous.profile = entry.lineage.legacy_profiles[0];
+    assert_eq!(roots.compare(log.as_ref(), &cancel, A, &previous, Some(&stamp)).unwrap().difference, Difference::Identical);
     assert!(same.messages.is_empty());
     log.history_growing.store(true, Ordering::Relaxed);
     assert_eq!(compare(), Err(Problem::ChangedWhileReading));
@@ -154,8 +462,8 @@ fn comparing_is_read_only_rechecks_account_and_host_and_never_opens_wsl() {
     let target = Target::wsl("fixture-history", "Test", "mock");
     let provider = ProviderKind::Claude;
     let scope = QuotaScope { login: None, provider, target: target.clone() };
-    let roots = import::Roots::new(TargetPath { target: target.clone(), path: "/home/mock".into() }, provider).unwrap();
     let cancel = Cancellation::default();
+    let roots = import::Roots::new(TargetPath { target: target.clone(), path: "/home/mock".into() }, provider, log.as_ref(), &cancel).unwrap();
     let listing = roots.scan(log.as_ref(), &cancel).unwrap();
     let entry = &listing.rows[0];
     let (_, mut stamp) = roots.load(log.as_ref(), &cancel, entry).unwrap();
@@ -192,8 +500,8 @@ fn wsl_import_stays_in_its_original_profile_and_ignores_stale_work() {
     let (mut e, log) = engine();
     let wsl = Target::wsl("fixture-history", "Test", "mock");
     let root = TargetPath { target: wsl.clone(), path: "/home/mock".into() };
-    let roots = import::Roots::new(root, ProviderKind::Claude).unwrap();
     let cancel = Cancellation::default();
+    let roots = import::Roots::new(root, ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
     let listing = roots.scan(log.as_ref(), &cancel).unwrap();
     assert_eq!(listing.rows.len(), 1);
     let entry = &listing.rows[0];
@@ -226,8 +534,8 @@ fn feedback35_wsl_retry_while_saving_then_duplicate_after_commit_keeps_local_ses
     let (mut e, log) = engine();
     let target = Target::wsl("fixture-history", "Test", "mock");
     let provider = ProviderKind::Claude;
-    let roots = import::Roots::new(TargetPath { target: target.clone(), path: "/home/mock".into() }, provider).unwrap();
     let cancel = Cancellation::default();
+    let roots = import::Roots::new(TargetPath { target: target.clone(), path: "/home/mock".into() }, provider, log.as_ref(), &cancel).unwrap();
     let listing = roots.scan(log.as_ref(), &cancel).unwrap();
     let entry = &listing.rows[0];
     let mut stored = meta(A, provider);

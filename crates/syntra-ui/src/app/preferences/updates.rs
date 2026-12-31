@@ -115,7 +115,7 @@ impl App {
             || say("Never checked", "Проверок ещё не было").to_owned(),
             |t| {
                 let ms = i64::try_from(t.saturating_mul(1000)).unwrap_or(i64::MAX);
-                let date = crate::transcript::stamp(ms, self.utc_offset_ms, l.0).1;
+                let date = crate::transcript::stamp(ms, self.zone.offset(ms), l.0).1;
                 format!("{} · {date}", say("Last checked", "Последняя проверка"))
             },
         );

@@ -17,7 +17,6 @@ pub(crate) use transport::Transport;
 mod tests;
 
 pub type Sink = Box<dyn Fn(HostEvent) + Send + Sync>;
-pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(PartialEq)]
 pub enum HostEvent {
@@ -75,7 +74,6 @@ struct Waiting {
     requests: HashSet<RequestId>,
     spawning: HashSet<ProcessId>,
     upload_bytes: usize,
-    waker: Option<Waker>,
     closing: bool,
 }
 
@@ -94,13 +92,6 @@ impl Shared {
     fn emit(&self, event: HostEvent) {
         if self.generation.load(Ordering::Acquire) != 0 {
             (self.sink)(event);
-            self.wake();
-        }
-    }
-    fn wake(&self) {
-        let waker = self.lock().waker.clone();
-        if let Some(wake) = waker {
-            wake()
         }
     }
 }
@@ -140,9 +131,6 @@ impl HostHandle {
     pub fn invalidate(&self) {
         self.0.shared.generation.store(0, Ordering::Release);
         let _ = self.0.abort.try_send(None);
-    }
-    pub fn set_waker(&self, wake: Waker) {
-        self.0.shared.lock().waker = Some(wake)
     }
     pub fn pause_output(&self, paused: bool) -> bool {
         self.0.shared.paused.store(paused, Ordering::Release);

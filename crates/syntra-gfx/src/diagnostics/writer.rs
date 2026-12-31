@@ -10,6 +10,7 @@ const LIMIT: usize = 24576;
 const WINDOW: u64 = 15_000_000;
 const AFTER: Duration = Duration::from_secs(3);
 const MAX_FILES: usize = 5;
+const RETIRED: [&str; 2] = ["warnings.jsonl", "warnings.old.jsonl"];
 
 #[derive(Default)]
 struct Ring {
@@ -108,6 +109,9 @@ fn result(out: io::Result<()>) {
     STATE.store(if out.is_ok() { 2 } else { 3 }, Ordering::Release)
 }
 pub(super) fn run(folder: PathBuf, rx: Receiver<Work>) {
+    for name in RETIRED {
+        let _ = fs::remove_file(folder.join(name));
+    }
     let mut log = journal::Journal::open(&folder).ok();
     FAILED.store(log.is_none(), Ordering::Release);
     let mut ring = Ring::default();

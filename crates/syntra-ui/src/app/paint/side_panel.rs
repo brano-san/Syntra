@@ -54,7 +54,16 @@ impl App {
             ui.label(Rect::new(r.x + 36. * k, y, r.w - 40. * k, r.h), l.t(hint), Style::Control, p.text);
             self.surface.put(r, a, Role::Button, l.t(hint));
         }
-        let offset = 108. * k;
+        let mut offset = 108. * k;
+        if let Some(label) = self.discovery_label() {
+            let r = Rect::new(side.x + 8. * k, side.y + offset - 4. * k, side.w - 16. * k, 32. * k);
+            if let Some(color) = self.surface.feedback.hover(ui, r, ui.hovered(r)) {
+                ui.gfx.dl.round_rect(r, color, 6. * k);
+            }
+            ui.label(r.inset(10. * k, 0.), &label, Style::Control, p.accent);
+            self.surface.put(r, Action::OpenDiscovered, Role::Button, &label);
+            offset += r.h;
+        }
         let mut view = Rect::new(side.x, side.y + offset, side.w, (side.h - offset - 72. * k).max(0.));
         let h = (if self.settings.appearance.compact { 26. } else { 30. } * k).max(ui.line_height(Style::Control) + 4. * k);
         view.h -= self.working_section(ui, view, h);
@@ -376,10 +385,11 @@ impl App {
             L::NeedsPermission => ui.say("Needs approval", "Разрешение"),
             L::NeedsReply => ui.say("Needs input", "Нужен ответ"),
             L::ChatFailed => ui.say("Error", "Ошибка"),
+            L::ChatInterrupted => ui.say("Interrupted", "Прервано"),
             _ if stopped => ui.say("Stopped", "Остановлено"),
             _ => ui.say("Done", "Готово"),
         };
-        let ink = if state == L::UsageStopped {
+        let ink = if matches!(state, L::UsageStopped | L::ChatInterrupted) {
             p.amber
         } else if stopped {
             p.secondary

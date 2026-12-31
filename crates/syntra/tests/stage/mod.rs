@@ -301,6 +301,7 @@ impl Workshop {
         let shop = Self(folder);
         let bin = shop.0.join(".local/bin");
         fake_providers(&bin);
+        std::fs::write(bin.join(".syntra-lab-claude-usage"), []).unwrap();
         // SAFETY: Each integration binary runs one test and configures its environment before starting the shell.
         unsafe {
             std::env::set_var("PATH", &bin);

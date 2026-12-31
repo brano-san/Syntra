@@ -44,6 +44,14 @@ impl App {
         }
     }
 
+    pub(super) fn account_line(&self, c: &Chat) -> Option<String> {
+        let meta = &c.meta;
+        if c.started || c.scope != Scope::Foreground || !self.settings.enabled(meta.provider) || meta.history.login.is_none() && self.login_scopes(meta.provider, &meta.root.target).len() < 2 {
+            return None;
+        }
+        Some(format!("{} · {}", if self.lang().0 { "Аккаунт" } else { "Account" }, self.login_name(&meta.quota_scope())))
+    }
+
     pub(super) fn login_scopes(&self, provider: ProviderKind, target: &Target) -> Vec<QuotaScope> {
         let mut scopes = vec![QuotaScope { login: None, provider, target: target.clone() }];
         scopes.extend(self.settings.logins.iter().filter(|p| p.scope.provider == provider && p.scope.target == *target && p.scope.login.is_some()).map(|p| p.scope.clone()));
@@ -84,7 +92,7 @@ impl App {
                         if let Some(plan) = q.plan.as_deref().filter(|s| quota::public_label(s)) {
                             detail.push(plan.to_string());
                         }
-                        if q.blocked == Some(true) {
+                        if quota::still_blocked(q, now_ms()) {
                             detail.push(l.t(L::Blocked).into())
                         } else {
                             for m in q.ordered().into_iter().take(2) {
@@ -208,6 +216,7 @@ impl App {
                     login.preferred = false;
                 }
                 self.settings.hidden_logins.push(scope);
+                self.prune_reminders();
                 self.limits_bar = None;
                 self.save_settings();
                 self.return_to_accounts();

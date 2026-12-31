@@ -26,6 +26,11 @@ fn choose(s: &mut Stage, policy: &str) {
 #[test]
 fn cancel_survives_restart_and_policy_changes_do_not_revive_declined_work() {
     let shop = Workshop::new();
+    // SAFETY: Each integration binary runs one test and configures its environment before starting the shell.
+    unsafe {
+        std::env::set_var("CLAUDE_CONFIG_DIR", shop.0.join(".claude"));
+        std::env::set_var("CODEX_HOME", shop.0.join(".codex"));
+    }
     shop.use_provider_defaults();
     let mut s = Stage::open(false, 1570, 855, 1.);
     s.wait("initial tab", |t| has(t, Role::Edit, ""));

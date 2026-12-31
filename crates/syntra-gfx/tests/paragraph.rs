@@ -110,6 +110,25 @@ fn tabs_rtl_selection_and_clipped_decorations() {
 }
 
 #[test]
+fn wrapped_direction_survives_steps_and_resume() {
+    let mut gfx = Gfx::new(TestText, 128);
+    let mut layout = TextLayout::new(54., 16., 24., true);
+    let text = "אבגדוזח ABC אבגד ABC אבגד ABC אבגד ABC אבגד";
+    for (i, s) in [text.to_owned(), format!("{text} ABC אבגד\nABC אבגד")].into_iter().enumerate() {
+        if i == 1 {
+            assert!(layout.resume(text.len(), &s));
+        }
+        while !layout.step(&mut gfx, &s, &[span(&s)], 5) {}
+        assert!(layout.lines().len() >= 5);
+        for line in &layout.lines()[1..] {
+            let run = &layout.runs()[line.runs.start];
+            assert!(s[line.range.clone()].starts_with("ABC"));
+            assert_eq!(s[run.range.clone()].starts_with("ABC"), s[..line.range.start].ends_with('\n'));
+        }
+    }
+}
+
+#[test]
 fn mixed_directions_and_styles() {
     let s = "ab אב cd";
     let mut a = span(s);

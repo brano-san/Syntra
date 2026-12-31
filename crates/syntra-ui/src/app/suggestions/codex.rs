@@ -251,7 +251,7 @@ impl App {
         let mut children: Vec<_> = self.chats.values().filter(|c| self.review_parent(c).is_some_and(|p| p.meta.id == chat.meta.id)).collect();
         children.sort_unstable_by_key(|c| std::cmp::Reverse((c.meta.created_ms, c.meta.id)));
         for child in children.into_iter().take(12) {
-            let when = l.clock(child.meta.created_ms.saturating_add(self.utc_offset_ms), now_ms().saturating_add(self.utc_offset_ms));
+            let when = l.clock(self.zone.local(child.meta.created_ms), self.zone.local(now_ms()));
             rows.push(Item::new(if l.0 { "Открыть проверку" } else { "Open code review" }, Action::Reveal(child.meta.id, None)).value(&when).tip(child.title(l)));
         }
         rows

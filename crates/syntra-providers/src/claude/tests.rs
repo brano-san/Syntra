@@ -179,7 +179,7 @@ fn replay(fixture: &str, size: usize, repeat: usize) -> Replay {
         }
         state.take_batch();
     }
-    assert_eq!(a.unknown_count(), 0);
+    assert_eq!(a.unread().unknown, 0);
     assert!(state.status().turn.is_none());
     assert!(state.status().approvals.is_empty());
     Replay { state, events, account, active, origins }
@@ -591,6 +591,20 @@ fn one_usage_read_at_a_time_nulls_and_offsets() {
     assert_eq!(q.buckets[0].resets_at_ms, Some(123));
 }
 
+#[test]
+fn an_abandoned_usage_request_is_replaced_and_its_late_reply_is_ignored() {
+    let mut a = initialized();
+    let mut out = Outbox::default();
+    a.refresh_account(500, &mut out);
+    a.abandon_refresh();
+    a.refresh_account(100, &mut out);
+    assert_eq!(out.lines.len(), 2);
+    let usage = json!({"rate_limits":{"five_hour":{"utilization":10}}});
+    assert!(reply(&mut a, &parsed(&out.lines[0])["request_id"], usage.clone()).account.is_empty());
+    let answer = reply(&mut a, &parsed(&out.lines[1])["request_id"], usage);
+    assert!(matches!(answer.account.as_slice(), [AgentEvent::Quota(q)] if q.coverage == QuotaCoverage::Full { asked_ms: 100 }));
+}
+
 fn assistant(id: &str, content: Value) -> Value {
     json!({"type":"assistant","message":{"id":id,"content":content}})
 }
@@ -734,7 +748,7 @@ fn diagnostics_errors_and_redaction() {
     input(&mut a, json!({"type":"future"}));
     let out = input(&mut a, json!({"type":"control_request","request_id":4,"request":{"subtype":"unknown"}}));
     assert_eq!(parsed(&out.lines[0])["response"]["subtype"], "error");
-    assert_eq!(a.unknown_count(), 2);
+    assert_eq!(a.unread(), crate::Unread { unknown: 2, malformed: 2 });
     let out = input(&mut a, json!({"type":"result","subtype":"error_during_execution","api_error_status":429}));
     assert!(out.account.is_empty());
     let out = input(&mut a, json!({"type":"result","subtype":"error_during_execution","api_error_status":429,"errors":["Usage limit reached"]}));

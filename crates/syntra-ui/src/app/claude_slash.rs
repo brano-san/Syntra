@@ -36,7 +36,7 @@ impl Review {
         };
         let mut rows = vec![
             Item::new(format!("/{} · {}", self.name, self.provider.label()), Action::Disabled),
-            Item::new(format!("{} · {} · {}", l.target(&self.root.target), self.model, l.permission(self.settings.permissions)), Action::Disabled),
+            Item::new(format!("{} · {} · {}", l.target(&self.root.target), self.model, l.provider_permission(self.provider.is_acp(), self.settings.permissions)), Action::Disabled),
             Item::new(self.root.path.as_ref(), Action::Disabled),
             Item::new(warning, Action::Disabled),
         ];

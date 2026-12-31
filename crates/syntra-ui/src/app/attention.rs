@@ -260,6 +260,11 @@ impl App {
                 c.notice = next;
                 self.sidebar_dirty |= before != next;
             }
+            if c.interrupted && c.current().is_some_and(|s| !s.loading && s.view.following()) {
+                c.interrupted = false;
+                c.save_view(&mut self.effects);
+                self.sidebar_dirty = true;
+            }
             if c.work_result == Some(WorkResult::Done) && c.work_activity() == Activity::Quiet && c.status.failure.is_none() {
                 c.work_result = Some(WorkResult::Dismissed);
                 c.save_view(&mut self.effects);

@@ -102,7 +102,7 @@ impl Surface {
             Action::Pick(session, Choice::Effort(level)) => (session, "effort", level).hash(&mut hasher),
             Action::Pick(session, Choice::ResetModel) => (session, "reset").hash(&mut hasher),
             Action::Open(Panel::Select(session, Selector::Model)) => (session, "model").hash(&mut hasher),
-            Action::Doc(id) | Action::Attach(id) | Action::Working(id) => id.hash(&mut hasher),
+            Action::Doc(id) | Action::Attach(id) | Action::Working(id) | Action::LimitText(id) => id.hash(&mut hasher),
             Action::FoldWorkGroup(group) => group.hash(&mut hasher),
             Action::Queue(id, message, action) => {
                 (id, message, std::mem::discriminant(action)).hash(&mut hasher);

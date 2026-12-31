@@ -25,9 +25,7 @@ fn visible_files_are_checked_after_focus_and_failures_remove_old_and_pending_tex
     for other in 1..1100 {
         app.update(Update::Image { key: key ^ other, image: Err("NotFound".into()) });
     }
-    while !app.queue.is_empty() {
-        app.drain();
-    }
+    apply_all(&mut app);
     app.frame(&mut gfx, info(1280., 720.));
     assert_eq!(app.image_info.len(), 1024);
     assert_eq!(gfx.textures.get(key), Some(resident));
@@ -36,12 +34,14 @@ fn visible_files_are_checked_after_focus_and_failures_remove_old_and_pending_tex
     assert!(app.take_effects().iter().any(|e| matches!(e, Effect::CheckImage { key: k, .. } if *k == key)));
     app.update(success());
     app.update(failure());
+    apply_all(&mut app);
     app.frame(&mut gfx, info(1280., 720.));
     assert!(gfx.textures.get(key).is_none());
     assert!(!app.image_files.tracks(key));
     assert!(!app.surface.tree.nodes.iter().any(|n| n.role == Role::Image && n.name == "Photo"));
     app.update(failure());
     app.update(success());
+    apply_all(&mut app);
     app.frame(&mut gfx, info(1280., 720.));
     assert!(gfx.textures.visible_keys().any(|k| k == key));
     assert!(app.image_files.tracks(key));
@@ -61,7 +61,7 @@ fn stored_image_arriving_after_preview_failure_reloads_only_its_session() {
         app.update(Update::Image { key: id, image: Err("missing".into()) });
     }
     app.update(Update::ImageStored { session: SessionId(session.0 + 1), key: key.clone(), error: None });
-    app.drain();
+    apply_all(&mut app);
     assert!(app.image_info.iter().any(|i| i.key == texture && i.error.is_some()));
     assert!(app.take_effects().is_empty());
     app.update(Update::ImageStored { session, key, error: None });
@@ -413,6 +413,7 @@ fn split_during_streaming_keeps_resident_images_and_following() {
     for &key in &keys {
         app.update(Update::Image { key, image: Ok(original(128, 64)) });
     }
+    apply_all(&mut app);
     app.frame(&mut gfx, base);
     let resident = keys.iter().map(|&k| gfx.textures.get(k).unwrap()).collect::<Vec<_>>();
     let mut cx = Window::default();

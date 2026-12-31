@@ -303,7 +303,7 @@ impl<'a> Footer<'a> {
             Target::Local => Cow::Borrowed(l.t(L::Local)),
             t => Cow::Owned(l.target(t)),
         };
-        let permission = l.permission(next.permissions);
+        let permission = l.provider_permission(c.meta.provider.is_acp(), next.permissions);
         let select = |sel, icon, key, label: Cow<'a, str>, long: Option<&str>, current: Option<&str>| {
             let locked = c.scope != Scope::Foreground || c.started && matches!(sel, Selector::Project | Selector::Target);
             let value = long.unwrap_or(&label);
@@ -359,7 +359,7 @@ impl<'a> Footer<'a> {
         let pending = running.map(|(name, level)| combined(&name, &level)).filter(|now| *now != value);
         let mut right = vec![
             select(Selector::Effort, Icon::Model(c.meta.provider), L::Model, value.into(), None, pending.as_deref()),
-            select(Selector::Permission, Icon::Shield(next.permissions == PermissionMode::Full), L::Permissions, permission.into(), None, (applied.permissions != next.permissions).then_some(l.permission(applied.permissions))),
+            select(Selector::Permission, Icon::Shield(next.permissions == PermissionMode::Full), L::Permissions, permission.into(), None, (applied.permissions != next.permissions).then_some(l.provider_permission(c.meta.provider.is_acp(), applied.permissions))),
         ];
         if c.scope == Scope::Foreground && app.settings.enabled(c.meta.provider) {
             let usage = c.context_usage(models);

@@ -162,6 +162,7 @@ impl App {
 
     pub(super) fn toggle_provider(&mut self, provider: ProviderKind) {
         self.settings.toggle_provider(provider);
+        self.discovered = Default::default();
         self.prune_reminders();
         self.save_settings();
         self.suggestions = None;
@@ -235,7 +236,10 @@ impl App {
             ));
         }
         if !catalog && selected.is_none() && self.settings.acp.len() < AcpAgent::ALL.len() {
-            rows.push(Item::new(say("Add provider…", "Добавить провайдера…"), A::Setting(Setting::Catalog)).help(say("Experimental ACP · CLI settings apply, including API charges", "Экспериментальный ACP · действуют настройки и тарифы CLI")));
+            rows.push(
+                Item::new(say("Add provider…", "Добавить провайдера…"), A::Setting(Setting::Catalog))
+                    .help(say("Experimental ACP · CLI settings and charges apply. The CLI may act without asking.", "Экспериментальный ACP · действуют настройки и тарифы CLI. CLI может действовать без запроса.")),
+            );
         }
         for p in ProviderKind::ALL.into_iter().chain(AcpAgent::ALL.iter().copied().map(ProviderKind::Acp)) {
             if selected.is_some_and(|provider| p != provider) || catalog && self.settings.enabled(p) {
@@ -311,6 +315,12 @@ impl App {
         }
         if self.settings.enabled_providers().any(ProviderKind::has_local_history) {
             rows.push(Item::new(say("Import conversations", "Импортировать чаты"), A::OpenImport(None)).value(say("Import", "Импорт")));
+            let on = self.settings.discover_cli_history;
+            let mut item = Item::new(say("Check for new CLI chats", "Искать новые чаты CLI"), A::Setting(Setting::DiscoverHistory))
+                .help(say("On focus, read CLI history previews to count chats for open projects. No automatic import.", "При возврате в окно читать начало файлов истории CLI и считать чаты открытых проектов. Без автоматического импорта."))
+                .value(l.t(if on { L::On } else { L::Off }));
+            item.checked = Some(on);
+            rows.push(item);
         }
         rows.push(Item::new(Page::Hosts.label(l), A::Setting(Setting::Page(Page::Hosts))).help(say("Check installations and manage sign-in for each environment", "Проверить установку и вход отдельно для каждой среды")).value(say("Manage", "Управление")));
         rows

@@ -866,8 +866,9 @@ impl App {
             A::Pin(id, v) => self.edit_meta(id, SessionEdit::Pinned(v)),
             A::ArchiveChat(id, v) => self.edit_meta(id, SessionEdit::Archived(v)),
             A::ClearFinished => {
-                for chat in self.chats.values_mut().filter(|c| c.persisted && c.work_activity() == Activity::Quiet && (c.work_result.is_some() || c.notice.mark().is_some() || c.status.failure.is_some())) {
+                for chat in self.chats.values_mut().filter(|c| c.persisted && c.work_activity() == Activity::Quiet && (c.interrupted || c.work_result.is_some() || c.notice.mark().is_some() || c.status.failure.is_some())) {
                     chat.work_result = Some(syntra_core::records::WorkResult::Dismissed);
+                    chat.interrupted = false;
                     chat.save_view(&mut self.effects);
                 }
                 self.sidebar_dirty = true;
@@ -1053,6 +1054,11 @@ impl App {
             A::Refresh(provider, target) => self.request_usage(provider, target),
             A::RefreshGroup(provider) => self.refresh_group(provider),
             A::QuotaReminder(reset, enable) => self.set_reminder(reset, enable, now_ms()),
+            A::LimitText(session) => {
+                if let Some(c) = self.chats.get_mut(&session) {
+                    c.limit_text.turn();
+                }
+            }
             A::LimitChoice(session, generation, choice) => self.effects.push(Effect::LimitChoice { session, generation, choice }),
             A::CheckReset(reset) => self.check_reset(reset),
             A::Reload(id) => {
@@ -1084,6 +1090,7 @@ impl App {
             }
             A::CreateBranch(..) | A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunSlash(_) | A::RunRemote(_) | A::Worktree(..) | A::Diff(..) => {}
             A::OpenImport(project) => self.open_import(project),
+            A::OpenDiscovered => self.open_discovered(0),
             A::Import(import::Choice::Add) => {
                 if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) && !self.importing.blocks_restart() {
                     if let Some(t) = self.request(Request::Folder(None, None)) {

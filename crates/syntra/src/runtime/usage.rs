@@ -114,6 +114,9 @@ impl Engine {
     pub(super) fn disable_usage(&mut self) {
         for (scope, state) in &mut self.refresh {
             if !self.settings.enabled(scope.provider) || !self.settings.accepts_login(scope) || self.settings.hidden_logins.contains(scope) {
+                if let Some(p) = state.flight.and_then(|(conn, ..)| self.processes.get_mut(&conn)) {
+                    p.adapter.abandon_refresh();
+                }
                 state.cancel(self.now);
                 state.failures = 0;
             }
@@ -137,6 +140,12 @@ impl Engine {
         self.read_on(scope, immediate, None);
     }
 
+    fn settle_clock(&mut self, slack_ms: i64) {
+        if self.quota.settle(self.ms, slack_ms) {
+            self.emit(Update::Quota(self.quota.clone()));
+        }
+    }
+
     pub(super) fn read_on(&mut self, scope: QuotaScope, immediate: bool, source: Option<ConnectionId>) {
         if !self.settings.enabled(scope.provider)
             || !self.settings.accepts_login(&scope)
@@ -147,10 +156,12 @@ impl Engine {
             return;
         }
         let Some((&conn, _)) = self.processes.iter().filter(|(id, p)| source.is_none_or(|conn| conn == **id) && p.scope == scope && p.can_refresh()).min_by_key(|(_, p)| p.signed_out) else { return };
+        self.settle_clock(0);
         let now = self.ms;
         let state = self.refresh.entry(scope).or_insert_with(|| Refresh::new(self.now));
         state.last_read_ms = Some(now);
         state.flight = Some((conn, now, self.now + TIMEOUT));
+        state.obsolete = state.obsolete.filter(|(id, at)| *id != conn || *at != now);
         self.call(conn, |a, out| a.refresh_account(now, out));
     }
 
@@ -198,7 +209,10 @@ impl Engine {
 
     fn usage_timeout(&mut self, scope: &QuotaScope) {
         let state = self.refresh.entry(scope.clone()).or_insert_with(|| Refresh::new(self.now));
-        let asked_ms = state.flight.map_or(self.ms, |(_, asked, _)| asked);
+        let asked_ms = state.flight.map_or(self.ms, |(_, asked, _)| asked.min(self.ms));
+        if let Some(p) = state.flight.and_then(|(conn, ..)| self.processes.get_mut(&conn)) {
+            p.adapter.abandon_refresh();
+        }
         state.cancel(self.now);
         if self.usage_available(scope) && self.quota.entry(scope).is_some_and(|q| !q.buckets.is_empty()) {
             let reason = self.local(syntra_core::phrase!("Usage check timed out.", "Время проверки лимитов истекло."));
@@ -241,6 +255,7 @@ impl Engine {
         if !self.settings.enabled(scope.provider) || !self.settings.accepts_login(&scope) {
             return;
         }
+        self.settle_clock(REFRESH_FLOOR_MS);
         let full = matches!(seen.coverage, QuotaCoverage::Full { .. });
         let success = matches!(seen.availability, QuotaAvailability::Reported | QuotaAvailability::Unlimited);
         let signed_out = seen.availability == QuotaAvailability::SignedOut;
@@ -249,7 +264,7 @@ impl Engine {
         let state = self.refresh.entry(scope.clone()).or_insert_with(|| Refresh::new(self.now));
         let mut finished = false;
         if let QuotaCoverage::Full { asked_ms } = seen.coverage {
-            if state.obsolete.is_some_and(|(id, at)| id == conn && asked_ms <= at) || previous.is_some_and(|entry| asked_ms < entry.account_since_ms && (seen.account.is_none() || seen.account != entry.account)) {
+            if state.obsolete == Some((conn, asked_ms)) || previous.is_some_and(|entry| asked_ms < entry.owner_since(self.ms) && (seen.account.is_none() || seen.account != entry.account)) {
                 return;
             }
             if let Some((id, at, _)) = state.flight {
@@ -265,6 +280,8 @@ impl Engine {
         let signal = self.quota.continuations.iter().any(|w| w.scope == scope).then(|| seen.clone());
         if !self.quota.observe(scope.clone(), self.ms, seen) {
             if finished {
+                state.last = self.now;
+                state.failures = state.failures.saturating_add(1);
                 self.usage_done(&scope, false);
             }
             return;

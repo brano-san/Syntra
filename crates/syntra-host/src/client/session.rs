@@ -43,9 +43,7 @@ impl Heartbeat {
         if self.waiting == Some(nonce) {
             self.waiting = None;
             self.missed = 0;
-            if shared.suspended.swap(false, Ordering::AcqRel) {
-                shared.wake()
-            }
+            shared.suspended.store(false, Ordering::Release);
         }
     }
 }
@@ -407,8 +405,6 @@ impl Session {
                             }
                             if let Some(tag) = line.tag {
                                 shared.emit(HostEvent::Written { process, tag })
-                            } else {
-                                shared.wake()
                             }
                         }
                     }
@@ -426,7 +422,6 @@ impl Session {
                     }
                     input.lines.clear();
                 }
-                shared.wake();
             }
             FromHost::Exited { process, code, signal, truncated, cleanup } => {
                 shared.lock().inputs.remove(&process);

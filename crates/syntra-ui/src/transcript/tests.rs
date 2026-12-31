@@ -6,10 +6,12 @@ mod activity;
 mod reading_drift;
 mod diagram_math;
 mod expanded_content;
+mod transcript_audit;
 mod gestures;
 mod progress;
 mod prompts;
 mod image_stability;
+mod workload;
 use syntra_core::document::BlockMeta;
 use syntra_core::ids::{NativeId, ConnectionId};
 use syntra_core::target::Target;
@@ -75,10 +77,13 @@ impl Test {
         Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None }
     }
     fn frame(&mut self) -> FrameStats {
+        self.frame_with_leaves(&[])
+    }
+    fn frame_with_leaves(&mut self, leaves: &[LeafPage]) -> FrameStats {
         let palette = if self.ru { LIGHT } else { DARK };
         self.gfx.begin(palette.background);
         let mut ui = Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None };
-        let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images: &[], leaves: &[] };
+        let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images: &[], leaves };
         self.view.frame(&mut ui, self.area, &mut self.doc, &ctx, &mut self.out)
     }
     fn event(&mut self, event: Event) -> Response {
@@ -479,6 +484,77 @@ fn long_code_line() {
         }
     }
     assert!(t.view.interact.texts[0].laid.rich.source(0, false) > 5000);
+}
+
+#[test]
+fn followup_acp_file_label_marks_direction_controls() {
+    let path = "src/\u{202e}txt.rs";
+    let mut req = pending();
+    req.subject = ApprovalSubject::Edit { changes: vec![FileChange { path: path.into(), kind: ChangeKind::Add, moved_to: None, added: 1, removed: 0, diff: Some("+a\n".into()) }] };
+    let mut t = interactive(req);
+    t.frame();
+    assert!(t.contains("src/⟨U+202E⟩txt.rs"));
+    assert!(t.view.interact.nodes.iter().any(|n| n.help.as_deref() == Some("src/⟨U+202E⟩txt.rs")));
+    assert!(t.view.interact.hits.iter().any(|h| matches!(&h.action,Action::Link(s,_) if s==path)));
+}
+
+#[test]
+fn review_acp_diff_marks_direction_controls() {
+    let mut req = pending();
+    req.subject = ApprovalSubject::Edit { changes: vec![FileChange { path: "index.rs".into(), kind: ChangeKind::Add, moved_to: None, added: 1, removed: 0, diff: Some("@@ -0,0 +1 @@\n+echo \u{202e}olleh\u{202c}\n".into()) }] };
+    let mut t = interactive(req);
+    t.frame();
+    let line = &t.view.interact.texts.iter().find(|h| h.laid.rich.text.starts_with("+echo")).unwrap().laid.rich;
+    assert_eq!(line.text, "+echo ⟨U+202E⟩olleh⟨U+202C⟩");
+    assert_eq!(line.source(line.text.len(), true) - line.origin().unwrap(), "+echo \u{202e}olleh\u{202c}".len());
+}
+
+#[test]
+fn review_acp_expanded_command_marks_direction_controls() {
+    let mut g = group(1);
+    let r = Arc::make_mut(&mut g.operations[0]);
+    r.operation.input = Some("echo \u{202e}olleh\u{202c}".into());
+    r.operation.invocation = Some(Invocation::CommandLine);
+    let mut t = Test::new(vec![block(0, Body::Work(g))]);
+    t.view.set_provider(ProviderKind::Acp(AcpAgent::Qwen));
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded::new(BlockId(0), operation)).to_vec();
+    t.frame();
+    assert!(t.contains("Ran echo ⟨U+202E⟩olleh⟨U+202C⟩"));
+    let line = &t.view.interact.texts.iter().find(|h| matches!(h.leaf, Leaf::Operation { field: OperationField::Input, .. })).unwrap().laid.rich;
+    assert_eq!(line.text, "echo ⟨U+202E⟩olleh⟨U+202C⟩");
+    assert_eq!(line.source(line.text.len(), true), "echo \u{202e}olleh\u{202c}".len());
+    let copy = t.view.interact.hits.iter().find(|h| matches!(h.action, Action::Copy(..))).unwrap().id;
+    assert_eq!(t.event(Event::A11yInvoke(copy)).clipboard.as_deref(), Some("echo \u{202e}olleh\u{202c}"));
+}
+
+#[test]
+fn acp_approval_exposes_direction_controls_and_copies_original_command() {
+    let command = "echo \u{202e}olleh\u{202c} world \u{2066}a\u{2069}";
+    for (width, ru) in [(320, true), (620, false)] {
+        let mut req = pending();
+        req.subject = ApprovalSubject::Command { command: command.into(), cwd: Some("/srv/other".into()), kind: CommandRequest::Run, extra: vec!["is_background: true".into()] };
+        req.options[1] = ApprovalOption { id: "never".into(), kind: ApprovalChoice::DenyAlways, detail: Some("Block this".into()) };
+        let mut t = Test::new(vec![block(0, Body::Approval { request: req.clone(), worker: None, resolution: None })]);
+        t.view.set_provider(ProviderKind::Acp(AcpAgent::Qwen));
+        t.area = Rect::new(0., 0., width as f32, 460.);
+        t.ru = ru;
+        t.status.connection = Some(req.id.connection);
+        t.status.approvals.push(syntra_core::session::PendingApproval { request: req.clone(), worker: None, failures: 0, block: BlockId(0), answered: false });
+        t.frame();
+        let shown = &t.view.interact.texts.iter().find(|t| t.laid.rich.text.starts_with("echo ")).unwrap().laid.rich;
+        assert_eq!(shown.text, "echo ⟨U+202E⟩olleh⟨U+202C⟩ world ⟨U+2066⟩a⟨U+2069⟩");
+        let after = shown.source(shown.text.len(), true);
+        assert_eq!(after, command.len());
+        assert_eq!(shown.source(shown.text.find("world").unwrap(), false), command.find("world").unwrap());
+        let mut copied = String::new();
+        copy::copy_text(std::slice::from_ref(t.doc.block(BlockId(0)).unwrap()), first(BlockId(0)), pos(BlockId(0), Leaf::Text, after as u64), &mut copied, ru, "", None);
+        assert_eq!(copied, command);
+        let label = if ru { "Всегда отклонять · Block this" } else { "Always deny · Block this" };
+        assert!(t.view.interact.nodes.iter().any(|n| n.name == label));
+        let id = t.action(|a| matches!(a, Action::Reply(_, _, 1)));
+        t.event(Event::A11yInvoke(id));
+        assert!(matches!(&t.out[0],Effect::Agent(cmd) if matches!(&cmd.command,syntra_core::command::AgentCommand::ResolveApproval {option,..} if option=="never")));
+    }
 }
 
 #[test]

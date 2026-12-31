@@ -145,6 +145,8 @@ pub struct ViewState {
     pub work_duration: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread_result: Option<UnreadResult>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     pub stream: Option<NativeId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<Box<ViewState>>,
@@ -333,6 +335,7 @@ pub struct Settings {
     pub model_titles: bool,
     #[serde(default)]
     pub claude_model_titles: bool,
+    pub discover_cli_history: bool,
     pub prompt_suggestions: bool,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
@@ -426,6 +429,7 @@ impl Default for Settings {
             enter_sends: true,
             model_titles: false,
             claude_model_titles: false,
+            discover_cli_history: false,
             prompt_suggestions: true,
             sidebar_open: true,
             sidebar_width: 276.0,
@@ -643,6 +647,8 @@ pub struct TurnPreview {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportStamp {
+    #[serde(default)]
+    pub record_digest: Option<[u8; 32]>,
     #[serde(default)]
     pub recovered: bool,
     #[serde(default)]

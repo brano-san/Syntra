@@ -31,10 +31,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Install Rust stable with rust-toolchain from 2026-12-10
+      - name: Install the pinned Rust with rust-toolchain from 2026-12-10
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: stable
+          toolchain: 1.98.1
           components: clippy, rustfmt
           targets: x86_64-unknown-linux-musl
       - run: cargo fmt --all --check
@@ -45,12 +45,12 @@ jobs:
       - name: Restore Windows test dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          key: msvc-musl-dev-test-default-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'tools/*/Cargo.toml', '.cargo/config.toml', 'crates/*/build.rs') }}
+          key: msvc-musl-dev-test-default
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --locked -p syntra -p syntra-lab --bins
-      - run: cargo test --workspace --locked -- --test-threads=2
+      - run: cargo test --workspace --locked --no-fail-fast -- --test-threads=2
 
   windows-package:
     runs-on: windows-latest
@@ -63,12 +63,13 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: stable
+          toolchain: 1.98.1
+          components: clippy, rustfmt
           targets: x86_64-unknown-linux-musl
       - name: Restore Windows package dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          key: msvc-musl-dist-default-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'tools/*/Cargo.toml', '.cargo/config.toml', 'crates/*/build.rs') }}
+          key: msvc-musl-dist-default
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
       - run: ./scripts/package-windows.ps1
@@ -89,16 +90,16 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Install Rust stable with rust-toolchain from 2026-12-10
+      - name: Install the pinned Rust with rust-toolchain from 2026-12-10
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: stable
-          components: clippy
+          toolchain: 1.98.1
+          components: clippy, rustfmt
           targets: x86_64-unknown-linux-musl
       - name: Restore Linux dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          key: gnu-musl-dev-test-dist-default-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'tools/*/Cargo.toml', '.cargo/config.toml', 'crates/*/build.rs') }}
+          key: gnu-musl-dev-test-dist-default
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -107,7 +108,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends dpkg-dev desktop-file-utils xvfb xauth weston libegl1 libgl1-mesa-dri libfontconfig1 fontconfig fonts-dejavu-core fonts-noto-color-emoji libxkbcommon-x11-0 libwayland-client0
       - run: cargo build --locked -p syntra -p syntra-lab --bins
-      - run: xvfb-run --auto-servernum cargo test --workspace --locked -- --test-threads=2
+      - run: xvfb-run --auto-servernum cargo test --workspace --locked --no-fail-fast -- --test-threads=2
       - name: Build the static WSL helper
         run: cargo build --profile dist --locked -p syntra-host --bin syntra-hostd --target x86_64-unknown-linux-musl
       - run: bash scripts/package-linux.sh

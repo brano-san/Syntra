@@ -414,6 +414,16 @@ impl Store {
     pub fn save_view(&self, s: SessionId, at_revision: u64, v: ViewState) -> Result<Ticket<()>> {
         self.action(move |db| catalog::view(db, s, at_revision, v))
     }
+    pub fn save_interrupted(&self, views: Vec<(SessionId, u64, ViewState)>, notes: Vec<Batch>) -> Result<Ticket<()>> {
+        self.transaction(true, move |db| {
+            validate(db, &notes, &mut HashMap::new())?;
+            for (session, revision, view) in views {
+                catalog::view(db, session, revision, view)?;
+                db.execute("UPDATE sessions SET interrupted=1 WHERE id=? AND interrupted=2", [session.0])?;
+            }
+            blocks::apply(db, notes.iter())
+        })
+    }
     pub fn save_layout(&self, w: WindowId, l: Layout) -> Result<Ticket<()>> {
         self.action(move |db| catalog::layout(db, w, l))
     }
@@ -424,10 +434,10 @@ impl Store {
         })
     }
     pub fn save_quota(&self, v: QuotaCache) -> Result<Ticket<()>> {
-        self.action(move |db| {
-            db.execute("INSERT INTO quota_observations VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [to_record(&v)?])?;
-            Ok(())
-        })
+        self.action(move |db| write_quota(db, &v))
+    }
+    pub fn save_limits(&self, v: QuotaCache) -> Result<Ticket<()>> {
+        self.transaction(true, move |db| write_quota(db, &v))
     }
     pub fn clear_session(&self, s: SessionId, expected: u64) -> Result<Ticket<()>> {
         self.transaction(true, move |db| {
@@ -462,6 +472,11 @@ impl Store {
             Ok(())
         })
     }
+}
+
+fn write_quota(db: &Connection, cache: &QuotaCache) -> Result<()> {
+    db.execute("INSERT INTO quota_observations VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [to_record(cache)?])?;
+    Ok(())
 }
 
 fn imported_change(change: &syntra_core::session::Change, workers: Option<&syntra_core::workers::Workers>) -> bool {
@@ -793,3 +808,6 @@ fn read_loop(db: Connection, front: Receiver<Job>, back: Receiver<Job>, stop: Re
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

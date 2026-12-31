@@ -145,6 +145,12 @@ impl Outbox {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unread {
+    pub unknown: u64,
+    pub malformed: u64,
+}
+
 pub trait Adapter: Send {
     fn history() -> history::Capability
     where
@@ -154,6 +160,9 @@ pub trait Adapter: Send {
     }
     fn continuation_account(&self) -> Option<u64> {
         None
+    }
+    fn account_unconfirmed(&self) -> bool {
+        false
     }
     fn legacy_account_tag(&self) -> Option<u64> {
         None
@@ -181,6 +190,7 @@ pub trait Adapter: Send {
     fn command(&mut self, now_ms: i64, session: SessionId, command: AgentCommand, out: &mut Outbox);
     fn refresh_models(&mut self, _out: &mut Outbox) {}
     fn refresh_account(&mut self, now_ms: i64, out: &mut Outbox);
+    fn abandon_refresh(&mut self) {}
     fn line(&mut self, now_ms: i64, line: &[u8], out: &mut Outbox);
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox);
     fn response_deadline(&self) -> Option<std::time::Instant> {
@@ -188,4 +198,7 @@ pub trait Adapter: Send {
     }
     fn expire_response(&mut self, _now: std::time::Instant, _out: &mut Outbox) {}
     fn is_idle(&self) -> bool;
+    fn unread(&self) -> Unread {
+        Unread::default()
+    }
 }

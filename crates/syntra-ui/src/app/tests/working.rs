@@ -555,3 +555,47 @@ fn restored_projectless_chat_has_the_same_bubble_in_tabs_recent_and_working() {
         }
     }
 }
+
+#[test]
+fn chats_interrupted_by_a_shutdown_form_one_group_until_they_are_viewed() {
+    let (mut a, [draft, first, second, done]) = panes();
+    let mut cx = Window::default();
+    a.settings.language = Language::English;
+    let restore = |a: &mut App, id: SessionId, view: ViewState| {
+        let chat = Chat::stored(StoredSession { meta: a.chats[&id].meta.clone(), revision: 3, blocks: 0, workers: Default::default(), draft: Default::default(), view });
+        a.chats.insert(id, chat);
+    };
+    for id in [first, second] {
+        restore(&mut a, id, ViewState { interrupted: true, work_result: Some(syntra_core::records::WorkResult::Dismissed), ..Default::default() });
+    }
+    restore(&mut a, done, ViewState { work_result: Some(syntra_core::records::WorkResult::Done), ..Default::default() });
+    a.rebuild_sidebar();
+    let mut expected = vec![first, second];
+    expected.sort();
+    let groups: Vec<_> = a.navigation.work_groups().map(|(group, ids)| (group, ids.to_vec())).collect();
+    assert_eq!(groups, [(WorkGroup::Interrupted, expected.clone()), (WorkGroup::Finished, vec![done])]);
+    let rows = a.navigation.work_preview(620., 26., 65., None);
+    assert!(rows.contains(&navigation::WorkRow::Heading(WorkGroup::Interrupted, 2)));
+    assert_eq!(a.working_items(0)[0].name, "Interrupted · 2");
+    a.take_effects();
+    a.event(Event::Focus(false), &mut cx);
+    frame(&mut a, 1280.);
+    assert!(a.chats[&first].interrupted && a.chats[&second].interrupted);
+    a.event(Event::Focus(true), &mut cx);
+    a.run(Action::Working(second), Rect::default(), &mut cx);
+    frame(&mut a, 1280.);
+    frame(&mut a, 1280.);
+    assert_eq!(a.current(), Some(second));
+    assert!(!a.chats[&second].interrupted && a.chats[&first].interrupted);
+    let effects = a.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::SaveView { session, view, .. } if *session == second && !view.interrupted)));
+    assert!(effects.iter().all(|e| !matches!(e, Effect::Agent(_) | Effect::Submit(_) | Effect::Enqueue { .. } | Effect::OpenSession { .. })));
+    let saved = a.chats[&second].saved.clone();
+    restore(&mut a, second, saved);
+    a.rebuild_sidebar();
+    assert_eq!(a.navigation.work_groups().next().map(|(group, ids)| (group, ids.to_vec())), Some((WorkGroup::Interrupted, vec![first])));
+    let started = SessionStatus { turn: Some(syntra_core::session::Turn { id: "next".into(), started_ms: 1, origin: TurnOrigin::Unknown, interrupting: false }), ..Default::default() };
+    update(&mut a, first, vec![Change::Status(Box::new(started))]);
+    assert!(!a.chats[&first].interrupted);
+    let _ = draft;
+}

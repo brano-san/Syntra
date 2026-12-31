@@ -91,11 +91,6 @@ pub fn install(distro: &str, bytes: &[u8], sha256: &str) -> Result<String, HostE
     deliver(distro, &default_user(distro)?, bytes, sha256, &AtomicBool::new(false))
 }
 
-pub fn install_for(target: &WslTarget, bytes: &[u8], sha256: &str) -> Result<String, HostError> {
-    let name = registered_name(&target.registration)?;
-    deliver(&name, &target.user, bytes, sha256, &AtomicBool::new(false))
-}
-
 pub fn install_cancellable(target: &WslTarget, bytes: &[u8], sha256: &str, cancel: &AtomicBool) -> Result<String, HostError> {
     let name = registered_name(&target.registration)?;
     deliver(&name, &target.user, bytes, sha256, cancel)

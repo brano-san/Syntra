@@ -168,7 +168,7 @@ fn open(path: &Path) -> Result<(Connection, u64)> {
     let tx = db.transaction()?;
     let highest = tx.query_row("SELECT highest FROM schema_version", [], |r| r.get(0))?;
     tx.execute("UPDATE sessions SET interrupted=0 WHERE interrupted=1", [])?;
-    tx.execute("UPDATE sessions SET interrupted=1,turn_open=0 WHERE turn_open=1 OR id IN (SELECT session FROM blocks WHERE pending=1 UNION SELECT session FROM workers WHERE running=1)", [])?;
+    tx.execute("UPDATE sessions SET interrupted=2,turn_open=0 WHERE turn_open=1 OR id IN (SELECT session FROM blocks WHERE pending=1 UNION SELECT session FROM workers WHERE running=1)", [])?;
     tx.execute("UPDATE blocks SET pending=2 WHERE pending=1", [])?;
     tx.execute("DELETE FROM session_images WHERE owner IS NULL", [])?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_millis() as i64);

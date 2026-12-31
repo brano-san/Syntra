@@ -187,7 +187,7 @@ impl Capture {
 
     pub(super) fn execute(self, port: &dyn WorkPort) -> Completed {
         let error = self.save(port).err().map(|e| e.to_string());
-        Completed { id: self.id, result: Ok(Update::ImageStored { session: self.session, key: self.key, error }.into()) }
+        Completed { id: self.id, result: Ok(Update::ImageStored { session: self.session, key: self.key, error }.into()), failed_read: None }
     }
 }
 

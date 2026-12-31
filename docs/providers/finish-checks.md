@@ -52,7 +52,7 @@
 ```powershell
 cargo test -p syntra-providers -p syntra-ui --lib
 cargo test -p syntra --lib runtime::tests::dot
-cargo test -p syntra --test prompt_suggestions --test codex_dot --test compose_slash --test codex_commands --test claude_slash --test codex_display
+cargo test -p syntra --test prompt_suggestions --test compose_slash --test codex_commands --test claude_slash --test codex_display
 $env:SYNTRA_WSL = 'Ubuntu-22.04'
 $env:SYNTRA_WSL_FOLDER = $null
 cargo test -p syntra --test wsl_codex -- --ignored --test-threads=1

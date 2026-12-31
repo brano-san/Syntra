@@ -24,7 +24,7 @@ fn issue_text(l: Lang, reason: Problem) -> &'static str {
     }
 }
 
-fn describe(l: Lang, chat: &Chat, result: ComparisonResult, offset: i64) -> String {
+fn describe(l: Lang, chat: &Chat, result: ComparisonResult, zone: &crate::zone::Zone) -> String {
     let say = |en, ru| if l.0 { ru } else { en };
     let unchanged = say("Your local copy was not changed.", "Локальная копия сохранена без изменений.");
     let report = match result {
@@ -39,8 +39,8 @@ fn describe(l: Lang, chat: &Chat, result: ComparisonResult, offset: i64) -> Stri
         Difference::Diverged => say("The histories diverged. Showing the CLI version separately.", "Истории расходятся. Версия CLI показана отдельно."),
         Difference::Unverified => say("Older import without a file fingerprint. Showing the CLI version separately.", "У старой копии нет исходной контрольной суммы. Версия CLI показана отдельно."),
     };
-    let now = now_ms().saturating_add(offset);
-    let stamp = |size, modified: i64| format!("{size} {} · {}", say("B", "Б"), l.clock(modified.saturating_add(offset), now));
+    let now = zone.local(now_ms());
+    let stamp = |size, modified: i64| format!("{size} {} · {}", say("B", "Б"), l.clock(zone.local(modified), now));
     let mut text = format!("{summary}\n{unchanged}\n");
     if let Some(original) = &chat.meta.history.import_stamp {
         text.push_str(&format!("\n{} · {}", say("At import", "При импорте"), stamp(original.size, original.modified_ms)));
@@ -104,7 +104,7 @@ impl App {
         let Some(Panel::Compare(id, profile)) = self.popup.as_ref().filter(|p| p.field == request && p.editor.draft.text.is_empty()).map(|p| &p.kind) else { return };
         let Some(c) = self.chats.get(id) else { return };
         let result = self.comparison_problem(*id, *profile).map_or(result, Err);
-        let text = describe(self.lang(), c, result, self.utc_offset_ms);
+        let text = describe(self.lang(), c, result, &self.zone);
         if let Some(pop) = &mut self.popup {
             pop.editor = Editor::from_draft(Draft { text, ..Draft::default() });
         }
@@ -118,7 +118,7 @@ impl App {
         let r = self.size.inset((self.size.w * 0.06).max((self.size.w - 680. * k) * 0.5), (self.size.h * 0.08).max((self.size.h - 550. * k) * 0.5));
         let target = self.chats.get(&id).map_or_else(String::new, |c| format!("{} · {}", c.meta.provider.label(), l.target(&c.meta.root.target)));
         if let Some(reason) = self.comparison_problem(id, profile) {
-            let text = self.chats.get(&id).map_or_else(|| issue_text(l, reason).into(), |chat| describe(l, chat, Err(reason), self.utc_offset_ms));
+            let text = self.chats.get(&id).map_or_else(|| issue_text(l, reason).into(), |chat| describe(l, chat, Err(reason), &self.zone));
             if pop.editor.draft.text != text {
                 pop.editor = Editor::from_draft(Draft { text, ..Draft::default() });
             }

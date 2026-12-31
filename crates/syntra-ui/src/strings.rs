@@ -44,6 +44,7 @@ Import:"Import conversations","Импортировать чаты";
 ImportMessages:"Local copy · Add messages to draft…","Локальная копия · Добавить реплики в черновик…";
 ImportContext:"Review context for the new thread","Проверьте контекст новой ветки";
 TransferContext:"Review text for another provider","Проверьте текст для другого провайдера";
+TransferAccount:"Review text for another account","Проверьте текст для другого аккаунта";
 CompareHistory:"Compare with CLI history","Сверить с историей CLI";
 ContextChanged:"The draft or recipient changed. Reopen the message picker.","Черновик или адресат изменились. Откройте выбор сообщений заново.";
 ContextLimit:"Context exceeds 64 KiB. Select fewer messages.","Контекст превышает 64 КиБ. Выберите меньше сообщений.";
@@ -59,8 +60,6 @@ QueueArchive:"Paused · archived","Пауза · архив";
 QueueApproval:"Paused · approval","Пауза · разрешение";
 QueueStorage:"Paused · save failed","Пауза · сбой записи";
 QueueChanged:"Paused · turn changed","Пауза · смена хода";
-QueueUp:"Move up","Выше";
-QueueDown:"Move down","Ниже";
 QueueEdit:"Edit queued message","Изменить сообщение";
 QueueRemove:"Remove from queue","Убрать из очереди";
 QueueEarlier:"Earlier messages","Выше по очереди";
@@ -317,6 +316,7 @@ NextAttention:"Next chat needing attention","Следующий чат, треб
 WindowAttention:"Highlight the window for chat updates","Подсвечивать окно при событиях в чатах";
 ChatFinished:"Finished","Завершено";
 ChatFailed:"Failed","Ошибка";
+ChatInterrupted:"Stopped when Syntra closed","Остановлено при закрытии Syntra";
 Attention:"Needs a decision","Нужно решение";
 NeedsReply:"Needs an answer","Нужен ответ";
 NeedsPermission:"Needs approval","Нужно разрешение";
@@ -358,12 +358,8 @@ System:"System","Системная";
 Dark:"Dark","Тёмная";
 Light:"Light","Светлая";
 TextSize:"Text size","Размер текста";
-Increase:"Increase text size","Увеличить текст";
-Decrease:"Decrease text size","Уменьшить текст";
 Enter:"Send with","Отправка";
 Appearance:"Appearance","Внешний вид";
-Messages:"Messages","Сообщения";
-Computers:"Computers","Компьютеры";
 Copied:"Copied","Скопировано";
 Providers:"Providers","Провайдеры";
 On:"On","Вкл";
@@ -542,6 +538,17 @@ impl Lang {
         };
         self.pick(&label).into_owned()
     }
+    pub fn provider_permission(self, acp: bool, mode: PermissionMode) -> &'static str {
+        if acp && mode == PermissionMode::Ask {
+            if self.0 {
+                "По правилам CLI"
+            } else {
+                "CLI policy"
+            }
+        } else {
+            self.permission(mode)
+        }
+    }
     pub fn permission(self, p: PermissionMode) -> &'static str {
         self.t(match p {
             PermissionMode::Full => Full,
@@ -569,6 +576,7 @@ impl Lang {
             (ApprovalChoice::AllowRule { rule }, _) => format!("{} {}", say(phrase!("Allow rule", "Разрешить правило")), say(rule)),
             (ApprovalChoice::Grant { access, whole_session }, _) => format!("{} · {}", say(access), say(if *whole_session { phrase!("For this chat", "Для этого чата") } else { phrase!("Once", "Один раз") })),
             (ApprovalChoice::Deny, _) => say(phrase!("Deny", "Отклонить")),
+            (ApprovalChoice::DenyAlways, _) => say(phrase!("Always deny", "Всегда отклонять")),
             (ApprovalChoice::DenyAndStop, _) => say(phrase!("Deny and stop", "Отклонить и остановить")),
             (ApprovalChoice::Answer, _) => say(phrase!("Answer", "Ответить")),
         };

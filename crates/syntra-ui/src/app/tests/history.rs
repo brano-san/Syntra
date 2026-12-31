@@ -6,6 +6,51 @@ use syntra_core::document::BlockMeta;
 use syntra_core::transcript::Block;
 
 #[test]
+fn focus_discovery_is_opt_in_and_discards_late_results_after_opt_out() {
+    let mut app = scene(1);
+    let mut window = Window::default();
+    let focus = |app: &mut App, window: &mut Window| {
+        app.event(Event::Focus(false), window);
+        app.event(Event::Focus(true), window);
+        app.take_effects().into_iter().find_map(|effect| match effect {
+            Effect::DiscoverHistory { request, workspaces } => Some((request, workspaces)),
+            _ => None,
+        })
+    };
+    assert!(focus(&mut app, &mut window).is_none());
+    app.setting(preferences::Setting::DiscoverHistory);
+    app.projects[1].archived = true;
+    app.hosts.clear();
+    let (request, workspaces) = focus(&mut app, &mut window).unwrap();
+    assert_eq!(focus(&mut app, &mut window).unwrap().0, request);
+    assert_eq!(workspaces.len(), 2);
+    assert!(workspaces.iter().all(|w| w.root.target.is_local()));
+    app.setting(preferences::Setting::DiscoverHistory);
+    let workspace = workspaces[0].clone();
+    let mut listing = Listing::default();
+    listing.rows.push(Arc::new(Preview {
+        lineage: Default::default(),
+        provider: ProviderKind::Claude,
+        file: TargetPath { target: Target::Local, path: "history.jsonl".into() },
+        source: HistorySource { session: "test".into(), profile: 1, directory: workspace.root.path.to_string(), agent: None },
+        size: 1,
+        title: "Test conversation".into(),
+        model: None,
+        date: None,
+        at_ms: 0,
+        count: Some(1),
+        damaged: false,
+    }));
+    let groups = vec![crate::effect::CliHistory { provider: ProviderKind::Claude, workspace, listing }];
+    app.update(Update::DiscoveredHistory { request, groups });
+    app.drain();
+    assert!(app.discovery_label().is_none());
+    assert!(focus(&mut app, &mut window).is_none());
+    app.setting(preferences::Setting::DiscoverHistory);
+    assert!(app.discovery_label().is_none());
+}
+
+#[test]
 fn import_paging_selected_filter_cancel_and_late_results() {
     let mut a = scene(1);
     a.settings.claude = false;
@@ -201,7 +246,15 @@ fn import_context_invalidates_review_on_recipient_profile_or_draft_changes() {
 
 fn reviewed_transfer(a: &mut App, id: SessionId, cx: &mut Window) -> Action {
     a.show(Panel::Chat(id), Rect::default());
-    let open = Action::Open(Panel::Transfer(id));
+    let provider = if a.chats[&id].meta.provider == ProviderKind::Claude { ProviderKind::Codex } else { ProviderKind::Claude };
+    reviewed_transfer_to(a, id, QuotaScope { login: None, provider, target: a.chats[&id].meta.root.target.clone() }, cx)
+}
+
+fn reviewed_transfer_to(a: &mut App, id: SessionId, scope: QuotaScope, cx: &mut Window) -> Action {
+    if a.popup.is_none() {
+        a.show(Panel::Chat(id), Rect::default());
+    }
+    let open = Action::Open(Panel::Transfer(id, scope));
     assert!(a.popup.as_ref().unwrap().entries.iter().any(|entry| entry.action == open));
     a.run(open, Rect::default(), cx);
     let list = a.popup.as_ref().unwrap();
@@ -280,7 +333,7 @@ fn transfer_never_opens_on_cancel_changed_account_or_unavailable_destination() {
         assert!(a.take_effects().is_empty());
         assert_eq!(a.current(), Some(id));
         if case == 1 {
-            assert_eq!(a.transfer_item(id).unwrap().action, Action::Disabled);
+            assert_eq!(a.transfer_items(id)[0].action, Action::Disabled);
         }
     }
 }
@@ -292,7 +345,8 @@ fn transfer_prefills_only_the_selected_range_of_a_completed_message() {
         let at = |byte| TextPosition { block: BlockId(i), leaf: Leaf::Text, byte, after: false };
         let selection = Some((at(6), at(0)));
         a.chats.get_mut(&id).unwrap().current_mut().unwrap().view = TranscriptView::new(id, ViewState { selection, ..Default::default() });
-        assert_eq!(a.selected_transfer(id).as_deref(), expected);
+        let scope = QuotaScope { login: None, provider: ProviderKind::Codex, target: a.chats[&id].meta.root.target.clone() };
+        assert_eq!(a.selected_transfer(id, &scope).as_deref(), expected);
     }
 }
 
@@ -481,6 +535,7 @@ fn peer_review_opens_an_editable_request_and_never_sends_it() {
         c.meta.provider = ProviderKind::Codex;
         c.meta.settings.permissions = PermissionMode::Full;
         let root = c.meta.root.clone();
+        let panel = Panel::Transfer(id, QuotaScope { login: None, provider: ProviderKind::Claude, target: root.target.clone() });
         a.setup.insert((ProviderKind::Claude, root.target.clone(), None), model_setup("Recipient"));
         a.show(Panel::Chat(id), Rect::default());
         let item = a.popup.as_ref().unwrap().entries.iter().find(|entry| entry.action == Action::PeerReview(id)).unwrap();
@@ -505,12 +560,12 @@ fn peer_review_opens_an_editable_request_and_never_sends_it() {
         }
         a.drain();
         if case != 0 {
-            assert!(!a.popup.as_ref().is_some_and(|p| p.kind == Panel::Transfer(id)));
+            assert!(!a.popup.as_ref().is_some_and(|p| p.kind == panel));
             assert_eq!(a.toast.is_some(), case != 3);
             continue;
         }
         let popup = a.popup.as_ref().unwrap();
-        assert_eq!(popup.kind, Panel::Transfer(id));
+        assert_eq!(popup.kind, panel);
         let text = popup.editor.draft.text.clone();
         assert!(text.contains(&format!("Base commit: {commit} (shared with origin/main)")) && text.contains(&format!("git diff {commit}")) && text.contains("do not edit"));
         assert!(popup.entries.iter().any(|entry| entry.name.contains("no read-only guarantee")));
@@ -524,4 +579,78 @@ fn peer_review_opens_an_editable_request_and_never_sends_it() {
         assert_eq!(a.chats[&new].editor.draft.text, text);
         assert!(a.take_effects().iter().all(|effect| !matches!(effect, Effect::Agent(_) | Effect::Submit(_) | Effect::Enqueue { .. } | Effect::OpenSession { .. })));
     }
+}
+
+#[test]
+fn a_draft_for_another_account_names_it_before_sending_and_leaves_the_source_alone() {
+    let (mut a, id) = imported();
+    let mut cx = Window::default();
+    a.settings.language = Language::English;
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.provider = ProviderKind::Claude;
+    c.meta.external_id = Some("original".into());
+    let target = c.meta.root.target.clone();
+    let source = c.meta.clone();
+    let draft = c.editor.draft.clone();
+    let scope = |login| QuotaScope { login: Some(login), provider: ProviderKind::Claude, target: target.clone() };
+    for (login, name) in [(71, "Work"), (72, "Signed out"), (73, "Unchecked")] {
+        a.settings.logins.push(SavedLogin { scope: scope(login), name: name.into(), preferred: false });
+    }
+    a.setup.insert((ProviderKind::Claude, target.clone(), Some(71)), model_setup("Recipient"));
+    a.setup.insert((ProviderKind::Claude, target.clone(), Some(72)), ProviderSetup::SignedOut { executable: "claude".into(), command: "claude".into() });
+    let names: Vec<_> = a.transfer_items(id).into_iter().filter(|item| item.action != Action::Disabled).map(|item| item.name).collect();
+    assert!(names.iter().any(|name| name == "Draft for Claude · Work…"), "{names:?}");
+    assert!(!names.iter().any(|name| name.contains("Signed out") || name.contains("Unchecked") || name.contains("CLI profile")), "{names:?}");
+    frame(&mut a, 1280.);
+    let confirm = reviewed_transfer_to(&mut a, id, scope(71), &mut cx);
+    let popup = a.popup.as_ref().unwrap();
+    assert!(popup.entries[0].name.starts_with("Claude · Work · "), "{}", popup.entries[0].name);
+    assert!(popup.entries.iter().any(|item| item.name.contains("full context stays with the original account")));
+    let expected = popup.editor.draft.text.clone();
+    a.take_effects();
+    a.run(confirm, Rect::default(), &mut cx);
+    let new = a.current().unwrap();
+    assert_ne!(new, id);
+    let c = &a.chats[&new];
+    assert_eq!(c.meta.quota_scope(), scope(71));
+    assert_eq!(c.editor.draft.text, expected);
+    assert_eq!(c.meta.settings.permissions, PermissionMode::Ask);
+    assert!(!c.started && c.meta.external_id.is_none());
+    assert_eq!(a.chats[&id].meta, source);
+    assert_eq!(a.chats[&id].editor.draft, draft);
+    assert!(a.take_effects().iter().all(|effect| !matches!(effect, Effect::Agent(_) | Effect::Submit(_) | Effect::Enqueue { .. } | Effect::Recover { .. } | Effect::OpenSession { .. })));
+    for width in [1280., 420.] {
+        frame(&mut a, width);
+        assert!(a.surface.tree.nodes.iter().any(|node| node.role == Role::Button && node.name == "Account · Work"), "{width}");
+    }
+}
+
+#[test]
+fn a_chat_without_a_project_offers_a_draft_for_another_account() {
+    let (mut a, id) = imported();
+    let mut cx = Window::default();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.provider = ProviderKind::Claude;
+    c.meta.external_id = Some("original".into());
+    c.meta.project = ProjectId(0);
+    c.meta.workspace = WorkspaceId(77);
+    c.meta.root = TargetPath { target: Target::Local, path: std::path::Path::new("base").join("chats").join("77").to_string_lossy().into_owned().into() };
+    let source = c.meta.clone();
+    let scope = QuotaScope { login: Some(71), provider: ProviderKind::Claude, target: Target::Local };
+    a.settings.logins.push(SavedLogin { scope: scope.clone(), name: "Work".into(), preferred: false });
+    a.setup.insert((ProviderKind::Claude, Target::Local, Some(71)), model_setup("Recipient"));
+    frame(&mut a, 1280.);
+    let confirm = reviewed_transfer_to(&mut a, id, scope.clone(), &mut cx);
+    a.run(confirm, Rect::default(), &mut cx);
+    let new = a.current().unwrap();
+    assert_ne!(new, id);
+    let meta = &a.chats[&new].meta;
+    assert_eq!(meta.quota_scope(), scope);
+    assert!(meta.projectless() && meta.isolated_root());
+    assert_eq!((&meta.root, meta.workspace), (&source.root, source.workspace));
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Submit(s) if s.session == new)));
+    a.chats.get_mut(&id).unwrap().meta.project = ProjectId(500);
+    assert!(a.transfer_recipient(id, &scope).is_none());
 }

@@ -90,36 +90,226 @@ pub(super) struct LargeFence {
     pub lines: usize,
 }
 
-pub(super) fn large_fence(text: &str, lines: u32) -> Option<LargeFence> {
-    let sample = &text[..text.floor_char_boundary(4096.min(text.len()))];
-    let mut prefix = 0;
-    for (before, head) in sample.split_inclusive('\n').enumerate() {
-        let marker = *head.as_bytes().first()?;
-        let n = head.bytes().take_while(|b| *b == marker).count();
-        if n < 3 || !matches!(marker, b'`' | b'~') || !head.ends_with('\n') {
-            prefix += head.len();
-            continue;
+#[derive(Default)]
+pub(super) struct Fences {
+    length: usize,
+    scanned: usize,
+    open: Option<(u8, usize)>,
+    containers: Vec<Container>,
+    ranges: Vec<FenceRange>,
+}
+
+struct FenceRange {
+    start: usize,
+    close: usize,
+    end: usize,
+}
+
+enum Container {
+    Quote,
+    Item(usize),
+}
+
+fn expand_indent<'a>(line: &'a str, expanded: &'a mut String) -> &'a str {
+    let mut from = 0;
+    expanded.clear();
+    for (i, b) in line.bytes().enumerate() {
+        match b {
+            b'\t' => {
+                expanded.push_str(&line[from..i]);
+                expanded.push_str(&"    "[expanded.len() % 4..]);
+                from = i + 1;
+            }
+            b' ' | b'>' | b'-' | b'+' | b'*' | b'0'..=b'9' | b'.' | b')' => {}
+            _ => break,
         }
-        let mut end = text.len();
-        let mut suffix = end;
-        let mut count = (lines as usize).saturating_sub(before + 1 + usize::from(text.ends_with('\n')));
-        let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(4096))..];
-        for line in tail.split_inclusive('\n').rev() {
-            let start = end - line.len();
-            if text.as_bytes().get(start.wrapping_sub(1)) == Some(&b'\n') && line.trim().len() >= n && line.trim().bytes().all(|b| b == marker) {
-                suffix = end;
-                count = count.saturating_sub(text[start..].lines().count());
-                end = start;
+    }
+    if from == 0 {
+        return line;
+    }
+    expanded.push_str(&line[from..]);
+    expanded
+}
+
+fn list_marker(line: &str) -> Option<usize> {
+    let n = if line.starts_with(['-', '+', '*']) {
+        let marker = line.as_bytes()[0];
+        if marker != b'+' && line.bytes().all(|b| b == marker || b == b' ') && line.bytes().filter(|&b| b == marker).take(3).count() == 3 {
+            return None;
+        }
+        1
+    } else {
+        let digits = line.bytes().take(10).take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) || !line[digits..].starts_with(['.', ')']) {
+            return None;
+        }
+        digits + 1
+    };
+    let padding = line[n..].bytes().take(5).take_while(|&b| b == b' ').count();
+    match padding {
+        0 if line.len() != n => None,
+        0 | 5 => Some(n + 1),
+        _ => Some(n + padding),
+    }
+}
+
+fn quote_body(line: &str) -> Option<&str> {
+    let body = line.trim_start_matches(' ');
+    if line.len() - body.len() > 3 {
+        return None;
+    }
+    let rest = body.strip_prefix('>')?;
+    Some(rest.strip_prefix(' ').unwrap_or(rest))
+}
+
+fn closes_fence(line: &str, marker: u8, width: usize) -> bool {
+    let fence = line.trim_start_matches(' ');
+    if line.len() - fence.len() > 3 || !fence.starts_with(marker as char) {
+        return false;
+    }
+    let fence = fence.trim_end_matches([' ', '\t', '\r']);
+    fence.len() >= width && fence.bytes().all(|b| b == marker)
+}
+
+impl Fences {
+    pub fn bytes(&self) -> usize {
+        self.ranges.capacity() * size_of::<FenceRange>() + self.containers.capacity() * size_of::<Container>()
+    }
+
+    fn finish(&mut self, close: usize, end: usize) {
+        if let Some(range) = self.ranges.last_mut() {
+            range.close = close;
+            range.end = end;
+        }
+        self.open = None;
+    }
+
+    fn continuation_body<'a>(&self, mut line: &'a str) -> (usize, &'a str) {
+        for (i, container) in self.containers.iter().enumerate() {
+            let rest = match container {
+                Container::Quote => quote_body(line),
+                Container::Item(_) if line.trim_start_matches([' ', '\t', '\r']).is_empty() => Some(""),
+                Container::Item(indent) => line.as_bytes().get(..*indent).filter(|s| s.iter().all(|&b| b == b' ')).map(|_| &line[*indent..]),
+            };
+            let Some(rest) = rest else { return (i, line) };
+            line = rest;
+        }
+        (self.containers.len(), line)
+    }
+
+    fn body<'a>(&mut self, line: &'a str, start: usize) -> &'a str {
+        let (depth, mut line) = self.continuation_body(line);
+        if depth < self.containers.len() {
+            self.containers.truncate(depth);
+            if self.open.is_some() {
+                self.finish(start, start);
+            }
+        }
+        while self.open.is_none() && self.containers.len() < 64 {
+            let trimmed = line.trim_start_matches(' ');
+            let indent = line.len() - trimmed.len();
+            if indent > 3 {
                 break;
             }
-            end = start;
+            if let Some(rest) = quote_body(line) {
+                self.containers.push(Container::Quote);
+                line = rest;
+            } else if let Some(n) = list_marker(trimmed) {
+                self.containers.push(Container::Item(indent + n));
+                line = trimmed.get(n..).unwrap_or_default();
+            } else {
+                break;
+            }
         }
-        if suffix == text.len() && end == text.len() - tail.len() {
-            end = text.len()
-        }
-        return Some(LargeFence { prefix, suffix, content: prefix + head.len()..end, language: head[n..].trim().to_owned(), lines: count });
+        line
     }
-    None
+
+    pub fn scan(&mut self, text: &str) {
+        if self.length > text.len() {
+            *self = Self::default();
+        }
+        if self.length == text.len() {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.length, text.len());
+        let end = text[previous..].rfind('\n').map_or(self.scanned, |last| previous + last + 1);
+        let mut start = self.scanned;
+        self.scanned = end;
+        let mut expanded = String::new();
+        while start < end {
+            if let Some((marker, _)) = self.open.filter(|_| self.containers.is_empty()) {
+                let Some(i) = memchr::memchr(marker, &text.as_bytes()[start..end]) else { break };
+                if let Some(skip) = memchr::memrchr(b'\n', &text.as_bytes()[start..start + i]) {
+                    start += skip + 1;
+                }
+            }
+            let at = start;
+            let Some(length) = memchr::memchr(b'\n', &text.as_bytes()[start..end]) else { break };
+            start += length + 1;
+            let line = expand_indent(strip_newline(&text[at..start]), &mut expanded);
+            let body = self.body(line, at);
+            if let Some((marker, width)) = self.open {
+                if closes_fence(body, marker, width) {
+                    self.finish(at, start);
+                }
+                continue;
+            }
+            let line = body.trim_start_matches(' ');
+            if body.len() - line.len() > 3 || !line.starts_with("```") && !line.starts_with("~~~") {
+                continue;
+            }
+            let marker = line.as_bytes()[0];
+            let width = line.bytes().take_while(|&b| b == marker).count();
+            if marker != b'`' || !line[width..].contains('`') {
+                if self.ranges.len() >= 4096 {
+                    break;
+                }
+                self.ranges.push(FenceRange { start: at, close: usize::MAX, end: usize::MAX });
+                self.open = Some((marker, width));
+            }
+        }
+        if let Some((marker, width)) = self.open {
+            let rest = &text[end..];
+            let line = expand_indent(&rest[..rest.floor_char_boundary(4096.min(rest.len()))], &mut expanded);
+            let (depth, tail) = self.continuation_body(line);
+            let outside = depth < self.containers.len();
+            let closed = rest.len() <= 4096 && closes_fence(tail, marker, width);
+            if let Some(range) = self.ranges.last_mut() {
+                range.close = if outside || closed { end } else { usize::MAX };
+                range.end = if outside {
+                    end
+                } else if closed {
+                    text.len()
+                } else {
+                    usize::MAX
+                };
+            }
+        }
+    }
+
+    pub fn continuation(&self, at: usize) -> Option<Range<usize>> {
+        let i = self.ranges.partition_point(|r| r.end <= at);
+        self.ranges.get(i).filter(|r| r.start < at).map(|r| r.close..r.end)
+    }
+}
+
+pub(super) fn large_fence(text: &str, lines: u32, fences: &Fences) -> Option<LargeFence> {
+    let [single] = &fences.ranges[..] else { return None };
+    let prefix = single.start;
+    if prefix >= 4096 || single.end < text.len().saturating_sub(4096) {
+        return None;
+    }
+    let head = text[prefix..text.floor_char_boundary(4096.min(text.len()))].split_once('\n')?.0;
+    let marker = *head.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let n = head.bytes().take_while(|b| *b == marker).count();
+    let start = prefix + head.len() + 1;
+    let suffix = single.end.min(text.len());
+    let end = single.close.min(text.len());
+    let excluded = text[..start].lines().count() + text[end..].lines().count() + usize::from(text.ends_with('\n'));
+    Some(LargeFence { prefix, suffix, content: start..end, language: head[n..].trim().to_owned(), lines: (lines as usize).saturating_sub(excluded) })
 }
 
 #[derive(Default)]
@@ -130,7 +320,7 @@ struct Columns {
 }
 
 impl Columns {
-    fn page(&mut self, raw: &str, column: usize, width: usize, budget: &LayoutBudget) -> Option<(Range<usize>, usize)> {
+    fn page(&mut self, raw: &str, column: usize, width: usize, review: bool, budget: &LayoutBudget) -> Option<(Range<usize>, usize)> {
         if self.length != raw.len() {
             *self = Self { length: raw.len(), ..Self::default() }
         }
@@ -148,7 +338,11 @@ impl Columns {
                 break;
             }
             at += g.len();
-            x += if g == "\t" { 4 - x % 4 } else { 1 };
+            x += match g {
+                "\t" => 4 - x % 4,
+                _ if review && g.starts_with(cards::direction_control) => 8,
+                _ => 1,
+            };
             if at - checkpoint >= 512 {
                 if next == self.checkpoints.len() {
                     self.checkpoints.push((at, x))
@@ -323,15 +517,18 @@ impl Index {
         None
     }
 
-    fn numbers(&mut self, text: &str, at: usize) -> DiffLines {
+    fn numbers(&mut self, text: &str, at: usize, continued: bool) -> DiffLines {
         const PAGE: usize = 128;
+        if self.offsets.get(at).is_none() {
+            return DiffLines::default();
+        }
         if self.diff_lines.is_empty() {
-            self.diff_lines.push(DiffLines { old: 1, new: 1 });
+            self.diff_lines.push(DiffLines::start(continued));
         }
         let page = (at / PAGE).min(self.diff_lines.len() - 1);
         let mut numbers = self.diff_lines[page];
         for i in page * PAGE..at {
-            let Some(&offset) = self.offsets.get(i) else { return DiffLines { old: at as u64 + 1, new: at as u64 + 1 } };
+            let offset = self.offsets[i];
             let line = &text[offset as usize..];
             numbers.advance(line[..line.floor_char_boundary(line.len().min(96))].lines().next().unwrap_or_default());
             if (i + 1).is_multiple_of(PAGE) && self.offsets.get(i + 1).is_some() {
@@ -376,30 +573,48 @@ fn changed(a: &str, b: &str) -> Range<usize> {
     left..end
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct DiffLines {
     old: u64,
     new: u64,
+    remaining: (u64, u64),
+    known: bool,
 }
 
 impl DiffLines {
+    fn start(continued: bool) -> Self {
+        Self { old: 1, new: 1, known: !continued, ..Self::default() }
+    }
+
+    fn extent(value: &str) -> Option<(u64, u64)> {
+        let (start, count) = value.split_once(',').unwrap_or((value, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    }
+
     fn advance(&mut self, line: &str) -> Option<u64> {
         if let Some(header) = line.strip_prefix("@@ -") {
-            let number = |s: &str| s.split([',', ' ']).next()?.parse().ok();
+            *self = Self::default();
             if let Some((old, new)) = header.split_once(" +") {
-                self.old = number(old).unwrap_or(1);
-                self.new = number(new).unwrap_or(1);
+                (self.old, self.remaining.0) = Self::extent(old)?;
+                (self.new, self.remaining.1) = Self::extent(new.split_whitespace().next()?)?;
+                self.known = true;
             }
             return None;
         }
-        if line.starts_with('\\') || line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("Binary files ") || line.starts_with("diff --git ") || line.starts_with("index ") {
+        if line.starts_with("diff --git ") {
+            *self = Self::default();
+            return None;
+        }
+        if !self.known || line.starts_with('\\') || self.remaining == (0, 0) && (line.starts_with("--- ") || line.starts_with("+++ ")) || line.starts_with("Binary files ") || line.starts_with("index ") {
             return None;
         }
         let shown = if line.starts_with('-') { self.old } else { self.new };
         if !line.starts_with('+') {
+            self.remaining.0 = self.remaining.0.saturating_sub(1);
             self.old = self.old.saturating_add(1)
         }
         if !line.starts_with('-') {
+            self.remaining.1 = self.remaining.1.saturating_sub(1);
             self.new = self.new.saturating_add(1)
         }
         Some(shown)
@@ -425,7 +640,8 @@ pub(super) struct Listing<'a> {
 }
 
 impl<B: TextBackend> Builder<'_, '_, '_, B> {
-    pub fn fence(&mut self, text: &str, base: usize, lang: &str, lines: Option<usize>) {
+    pub fn fence(&mut self, text: &str, base: usize, lang: &str, lines: Option<usize>, mapping: Option<&Rich>) {
+        let end = mapping.map_or(base + text.len(), |r| r.source(text.len(), true));
         let p = self.ui.palette;
         let header = self.rect(28.);
         self.item(header, Draw::Fill(p.input, self.px(5.)), None);
@@ -440,7 +656,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 "mermaid" => icons::Glyph::ExpandDiagram,
                 _ => icons::Glyph::ExpandCode,
             };
-            self.expand_icon(Rect::new(right, self.y, w, w), icon, expanded::Source::Code(base..base + text.len(), lang.to_owned()));
+            self.expand_icon(Rect::new(right, self.y, w, w), icon, expanded::Source::Code(base..end, lang.to_owned()));
         }
         let mut wrap = false;
         let graph = if lang.eq_ignore_ascii_case("mermaid") && lines.is_none() { self.cache.diagram(self.ui, base, text) } else { None };
@@ -469,7 +685,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         self.label(Rect::new(self.px(9.), self.y, (right - self.px(12.)).max(0.), header.h), lang, TextRole::Caption, p.secondary);
         if inline {
             let at = |b| pos(self.block.id, Leaf::Text, b as u64);
-            self.icon(Rect::new(self.w - w, self.y, w, header.h), icons::Glyph::Copy, Action::Copy(at(base), at(base + text.len())));
+            self.icon(Rect::new(self.w - w, self.y, w, header.h), icons::Glyph::Copy, Action::Copy(at(base), at(end)));
         }
         self.y = header.bottom();
         if let Some(graph) = graph.filter(|_| !source) {
@@ -487,16 +703,16 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             return;
         }
         if wrap {
-            self.wrapped_code(text, base, lang, self.interact.code_options.contains(&(region, OptionKind::Numbers)));
+            self.wrapped_code(text, base, lang, self.interact.code_options.contains(&(region, OptionKind::Numbers)), mapping);
             return;
         }
-        self.listing(Listing { text, base, leaf: Leaf::Text, language: lang, file: None, lines, max_height: None, fold: true });
+        self.mapped_listing(Listing { text, base, leaf: Leaf::Text, language: lang, file: None, lines, max_height: None, fold: true }, mapping, false);
     }
 
-    pub(super) fn wrapped_code(&mut self, text: &str, base: usize, lang: &str, numbered: bool) {
+    pub(super) fn wrapped_code(&mut self, text: &str, base: usize, lang: &str, numbered: bool, mapping: Option<&Rich>) {
         let p = self.ui.palette;
         let text = text.strip_suffix('\n').unwrap_or(text);
-        let rich = LayoutText::Wrapped { text, base, language: lang };
+        let rich = LayoutText::Wrapped { text, base, language: lang, mapping };
         let pad = self.px(7.);
         let gutter = if numbered { self.px(41. * self.ui.text_scale) } else { 0. };
         let width = (self.w - 2. * pad - gutter).max(1.);
@@ -529,22 +745,33 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
     }
 
     pub fn listing(&mut self, list: Listing<'_>) {
+        self.mapped_listing(list, None, false)
+    }
+
+    pub(super) fn mapped_listing(&mut self, list: Listing<'_>, mapping: Option<&Rich>, continued: bool) {
         let Listing { text, base, leaf, language, file, lines, max_height, fold } = list;
+        let source_byte = |byte: usize, after| mapping.map_or(base + byte, |r| r.source(byte, after));
         let p = self.ui.palette;
-        let region = (self.block.id, leaf, base);
+        let tail = matches!(leaf, Leaf::Operation { field: OperationField::Output, .. }) && !self.interact.pages.contains_key(&(self.block.id, leaf));
+        let output = match (&self.block.body, leaf) {
+            (Body::Work(group), Leaf::Operation { index, .. }) if tail => group.operations.get(index as usize).map(|op| &op.output).filter(|output| output.dropped == base as u64),
+            _ => None,
+        };
+        let region = (self.block.id, leaf, if output.is_some() { 0 } else { base });
         let line_h = self.ui.line_height(TextRole::Code);
         let em = self.ui.gfx.measure("0", cache::code_font(self.ui)).max(1.);
         let pad = self.px(7.);
         let index = self.cache.lines.entry((leaf, base)).or_default();
         let count = index.update(text, lines);
         let diff = matches!(language, "diff" | "patch");
+        let review = diff || matches!(leaf, Leaf::Operation { field: OperationField::Input, .. });
         let numbered = self.interact.code_options.contains(&(region, OptionKind::Numbers));
         let fold = fold && diff && count > 10;
         let open = self.interact.diffs.contains(&region);
         let visible_count = if fold && !open { 8 } else { count };
         let anchor = match self.state.scroll {
-            Scroll::Reading { at, offset } if at.block == self.block.id && at.leaf == leaf && max_height.is_none() && (!fold || open) && (base..base + text.len()).contains(&(at.byte as usize)) => {
-                let row = index.row_at(text, count, at.byte as usize - base, self.context.budget);
+            Scroll::Reading { at, offset } if at.block == self.block.id && at.leaf == leaf && max_height.is_none() && (!fold || open) && (base..source_byte(text.len(), true)).contains(&(at.byte as usize)) => {
+                let row = index.row_at(text, count, mapping.map_or(at.byte as usize - base, |r| r.visible(at.byte as usize)), self.context.budget);
                 self.stats.pending |= row.is_none();
                 row.map(|row| (row, offset))
             }
@@ -553,9 +780,23 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let full_h = visible_count as f32 * line_h + pad * 2.;
         let height = full_h.min(max_height.unwrap_or(f32::MAX));
         let max_y = full_h - height;
-        let tail = matches!(leaf, Leaf::Operation { field: OperationField::Output, .. }) && !self.interact.pages.contains_key(&(self.block.id, leaf));
         let (sx, sy) = self.interact.pan.get(&region).copied().unwrap_or((0., if tail { max_y } else { 0. }));
-        let sy = sy.min(max_y);
+        let mut sy = sy.min(max_y);
+        if let Some(output) = output.filter(|_| self.interact.pan.contains_key(&region)) {
+            if let Some(old) = self.interact.outputs.get(&(self.block.id, leaf)).filter(|old| old.base != base && old.generation == output.generation) {
+                sy = if old.byte < base {
+                    0.
+                } else {
+                    let row = index.offsets.partition_point(|&offset| offset as usize <= old.byte - base).saturating_sub(1);
+                    (row as f32 * line_h + old.inset).clamp(0., max_y)
+                };
+            }
+            let row = ((sy - pad) / line_h) as usize;
+            if let Some(&offset) = index.offsets.get(row) {
+                let position = OutputPosition { generation: output.generation, base, byte: base + offset as usize, inset: sy - row as f32 * line_h };
+                self.scene.outputs.push((leaf, position, sy));
+            }
+        }
         let area = Rect::new(0., self.y, self.w, height);
         self.item(area, Draw::Fill(p.code, 0.), None);
         self.y += height;
@@ -593,10 +834,10 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let syntax = syntax::language(language.split_whitespace().next().unwrap_or_default());
         let source = file.and_then(|path| path.rsplit_once('.')).and_then(|(_, ext)| syntax::language(ext));
         b = b.min(visible_count);
-        let mut numbers = DiffLines { old: 1, new: 1 };
+        let mut numbers = DiffLines::start(continued);
         if diff && a > 0 && a < b {
             let idx = self.cache.lines.entry((leaf, base)).or_default();
-            numbers = idx.numbers(text, a);
+            numbers = idx.numbers(text, a, continued);
         }
         let mut tokens = Vec::new();
         let mut prev = None;
@@ -612,7 +853,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     idx.columns.pop_first();
                 }
                 let page = idx.columns.entry(i).or_default();
-                let result = page.page(raw, ((sx / em) as usize).saturating_sub(8), ((clip.w / em) as usize + 20).clamp(16, 2048), self.context.budget);
+                let result = page.page(raw, ((sx / em) as usize).saturating_sub(8), ((clip.w / em) as usize + 20).clamp(16, 2048), review, self.context.budget);
                 let Some(result) = result else {
                     self.stats.pending = true;
                     break;
@@ -651,24 +892,27 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 idx.states.clear()
             }
             idx.states.insert(i + 1, state);
-            let start = base + range.start + column;
+            let start = source_byte(range.start + column, false);
             let links = matches!(leaf, Leaf::Operation { field: OperationField::Output | OperationField::Error, .. });
-            let bounds = (base + range.start, base + range.start + raw.len());
-            let rich = LayoutText::Code { line, start, bounds, tokens: &tokens, links };
+            let bounds = (source_byte(range.start, false), source_byte(range.start + raw.len(), true).max(start));
+            let rich = LayoutText::Code { line, start, bounds, tokens: &tokens, links, review };
+            let format = cache::Format { role: TextRole::Code, width: clip.w, color: p.text, wrap: false };
+            let laid = self.cache.layout(self.ui, rich, format, None, self.stats);
             if diff {
                 let first = self.scene.items.len();
                 if raw.starts_with("@@ ") {
                     self.item(Rect::new(0., y, self.w, line_h), Draw::Fill(p.blue.alpha(15), 0.), None);
                     self.item(Rect::new(0., y, self.w, 1.), Draw::Fill(p.border, 0.), None);
                 }
-                if number.is_some() && raw.starts_with(['+', '-']) {
+                let change_line = number.is_some() || !before.known && !raw.starts_with("--- ") && !raw.starts_with("+++ ");
+                if change_line && raw.starts_with(['+', '-']) {
                     let bg = if raw.starts_with('+') { p.added } else { p.removed };
                     self.item(Rect::new(0., y, self.w, line_h), Draw::Fill(bg, 0.), None);
                     if let Some(old) = prev.take().filter(|_: &&str| line.starts_with('+') && column == 0) {
                         let change = changed(&line[1..], &old[1..]);
-                        let left = x + (1 + line[1..][..change.start].chars().count()) as f32 * em;
-                        let w = line[1..][change].chars().count() as f32 * em;
-                        self.scene.items.push(Item { rect: Rect::new(left, y, w, line_h), draw: Draw::Fill(bg.alpha(70), 0.), action: None, clip: Some(clip) });
+                        for rect in laid.layout.selection(1 + change.start..1 + change.end) {
+                            self.scene.items.push(Item { rect: Rect::new(x + rect.x, y + rect.y, rect.w, rect.h), draw: Draw::Fill(bg.alpha(70), 0.), action: None, clip: Some(clip) });
+                        }
                     }
                 }
                 if let Some(n) = number {
@@ -686,12 +930,10 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 for item in &mut self.scene.items[first..] {
                     item.clip.get_or_insert(area);
                 }
-                prev = (column == 0 && line.starts_with('-')).then_some(line);
+                prev = (change_line && column == 0 && line.starts_with('-')).then_some(line);
             } else if numbered {
                 self.line_number(i as u64 + 1, gutter, y, line_h);
             }
-            let format = cache::Format { role: TextRole::Code, width: clip.w, color: p.text, wrap: false };
-            let laid = self.cache.layout(self.ui, rich, format, None, self.stats);
             if raw.len() <= 4096 {
                 if let Some(line) = laid.layout.lines().first() {
                     if let Some(index) = self.cache.lines.get_mut(&(leaf, base)) {

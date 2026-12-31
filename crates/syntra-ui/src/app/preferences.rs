@@ -216,6 +216,7 @@ pub(super) enum Setting {
     NotifyWorker(WorkerKind),
     ModelTitles,
     ClaudeModelTitles,
+    DiscoverHistory,
     PromptSuggestions,
     Restore,
     Motion,
@@ -450,6 +451,11 @@ impl App {
             Pick(Select::Send, i) => v.enter_sends = i == 0,
             ModelTitles => v.model_titles = !v.model_titles,
             ClaudeModelTitles => v.claude_model_titles = !v.claude_model_titles,
+            DiscoverHistory => {
+                v.discover_cli_history = !v.discover_cli_history;
+                self.discovered = Default::default();
+                self.effects.retain(|e| !matches!(e, Effect::DiscoverHistory { .. }));
+            }
             PromptSuggestions => {
                 v.prompt_suggestions = !v.prompt_suggestions;
                 if !v.prompt_suggestions {

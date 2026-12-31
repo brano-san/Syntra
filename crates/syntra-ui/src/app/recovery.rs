@@ -56,9 +56,9 @@ pub(super) fn message(body: &Body, provider: ProviderKind, l: Lang) -> Option<(&
 
 impl App {
     pub(super) fn context_review(&self, panel: &Panel) -> Option<Review> {
-        let (id, recipient) = match *panel {
-            Panel::Context(id) => (id, None),
-            Panel::Transfer(id) => (id, Some(self.transfer_recipient(id)?)),
+        let (id, recipient) = match panel {
+            Panel::Context(id) => (*id, None),
+            Panel::Transfer(id, scope) => (*id, Some(self.transfer_recipient(*id, scope)?)),
             _ => return None,
         };
         let c = self.chats.get(&id)?;
@@ -82,8 +82,13 @@ impl App {
         let provider = recipient.map_or(chat.meta.provider, |r| r.provider).label();
         let model = recipient.map_or_else(|| self.model_names(chat).0, |r| r.name.clone());
         let project = self.work_project(chat);
-        let mut rows = vec![Item::new(format!("{provider} · {model}"), Action::Disabled).value(&format!("{} · {project}", l.target(&chat.meta.root.target))).help(if chat.meta.isolated_root() { l.t(L::Projectless) } else { chat.meta.root.path.as_ref() })];
+        let account = recipient.and_then(|r| r.account.as_deref());
+        let heading = account.map_or_else(|| format!("{provider} · {model}"), |account| format!("{provider} · {account} · {model}"));
+        let mut rows = vec![Item::new(heading, Action::Disabled).value(&format!("{} · {project}", l.target(&chat.meta.root.target))).help(if chat.meta.isolated_root() { l.t(L::Projectless) } else { chat.meta.root.path.as_ref() })];
         let (label, action) = if recipient.is_some() {
+            if account.is_some() {
+                rows.push(Item::new(say("The provider’s full context stays with the original account.", "Полный контекст провайдера останется в исходном аккаунте."), Action::Disabled).decor(Decor::Footnote));
+            }
             rows.push(Item::new(say("Check for secrets. Only this text goes into the new draft.", "Проверьте текст на секреты. В новый черновик попадёт только этот текст."), Action::Disabled).decor(Decor::Footnote));
             rows.push(
                 Item::new(
@@ -137,7 +142,7 @@ impl App {
         let l = self.lang();
         let say = |en, ru| if l.0 { ru } else { en };
         let Some(chat) = self.chats.get(&id) else { return vec![] };
-        if matches!(popup.kind, Panel::Context(_) | Panel::Transfer(_)) {
+        if matches!(popup.kind, Panel::Context(_) | Panel::Transfer(..)) {
             return self.context_rows(chat, popup);
         }
         let Some(issue) = chat.meta.history.issue else { return vec![] };
@@ -163,7 +168,7 @@ impl App {
 
     pub(super) fn include_in_summary(&mut self, field: u64, block: BlockId, revision: u32) {
         let Some(p) = self.popup.as_ref().filter(|p| p.field == field && p.entries.iter().any(|i| i.action == Action::Include(field, block, revision))) else { return };
-        let (Panel::Context(id) | Panel::Transfer(id)) = p.kind else { return };
+        let (Panel::Context(id) | Panel::Transfer(id, _)) = p.kind else { return };
         if p.context.is_none() || self.context_review(&p.kind) != p.context || !p.editor.preedit.text.is_empty() {
             return;
         }
@@ -187,7 +192,7 @@ impl App {
 
     pub(super) fn add_context(&mut self, field: u64, revision: u64) {
         let Some(p) = self.popup.as_ref().filter(|p| p.field == field && p.editor.draft.revision == revision && p.entries.iter().any(|i| i.action == Action::AddContext(field, revision))) else { return };
-        let (Panel::Context(id) | Panel::Transfer(id)) = p.kind else { return };
+        let (Panel::Context(id) | Panel::Transfer(id, _)) = p.kind else { return };
         let Some(review) = p.context.as_ref() else { return };
         if self.context_review(&p.kind) != p.context {
             self.error(self.lang().t(L::ContextChanged));
