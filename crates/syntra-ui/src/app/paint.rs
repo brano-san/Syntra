@@ -706,7 +706,13 @@ impl App {
             }
         }
         if self.popup.is_none() {
-            let reading = !self.stats.open && self.focus == Region::Document && matches!(self.focused, None | Some(Action::Doc(_)));
+            let reading = !self.stats.open
+                && self.focus == Region::Document
+                && match self.focused {
+                    None => true,
+                    Some(Action::Doc(id)) => self.current() == Some(id),
+                    _ => false,
+                };
             if let Some(node) = self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).and_then(|s| s.view.focused_prompt().or_else(|| s.view.focused_node().filter(|_| reading))) {
                 self.surface.tree.focus = Some(node);
             }

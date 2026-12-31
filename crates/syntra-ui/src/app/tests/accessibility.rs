@@ -395,14 +395,14 @@ fn work_filters_expose_checked_state_apart_from_the_cursor() {
     let of = |rows: &[(Action, State)], op: Op| rows.iter().find(|(act, _)| *act == Action::WorkerControl(op.clone())).unwrap().1;
     assert_eq!(of(&shown, Op::Type(None)), (Some(Mark::Choice(true)), Some(true)));
     assert_eq!(of(&shown, Op::Type(Some(WorkerKind::Agent))), (Some(Mark::Choice(false)), Some(false)));
-    assert_eq!(of(&shown, Op::Status(None)), (Some(Mark::Toggle(true)), Some(false)));
+    assert_eq!(of(&shown, Op::Status(None)), (Some(Mark::Choice(true)), Some(false)));
     assert_eq!(of(&shown, Op::Reset), (None, Some(false)));
     let Some(Action::WorkerControl(state)) = shown.iter().map(|(act, _)| act.clone()).find(|act| matches!(act, Action::WorkerControl(Op::Status(Some(_))))) else { panic!("{shown:?}") };
     assert_eq!(of(&shown, state.clone()).0, Some(Mark::Toggle(false)));
     a.run(Action::WorkerControl(state.clone()), Rect::default(), &mut cx);
     let shown = marks(&mut a);
     assert_eq!(of(&shown, state).0, Some(Mark::Toggle(true)));
-    assert_eq!(of(&shown, Op::Status(None)).0, Some(Mark::Toggle(false)));
+    assert_eq!(of(&shown, Op::Status(None)).0, Some(Mark::Choice(false)));
 }
 
 #[test]
@@ -450,4 +450,119 @@ fn a_save_button_of_a_finished_queue_edit_does_not_save_the_next_one() {
     a.run(first.1, Rect::default(), &mut cx);
     assert!(!finished(a.take_effects()));
     assert!(finished(invoke(&mut a, &mut cx, second.0)));
+}
+
+#[test]
+fn an_insert_button_from_before_a_clear_does_not_insert_the_next_answer() {
+    let mut a = scene(2);
+    let mut cx = Window::default();
+    let id = *a.chats.iter().find(|(_, c)| c.status.connection.is_some()).unwrap().0;
+    a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
+    let answered = |a: &mut App, answer: &str| {
+        a.take_effects();
+        assert!(a.open_side(id, "Question"));
+        let request = a.take_effects().iter().find_map(|e| if let Effect::SideAsk { request, .. } = e { Some(*request) } else { None }).unwrap();
+        a.side_reply(id, request, answer.into(), true, false);
+        frame(a, 1280.);
+        a.surface.actions.iter().find(|(_, act, _)| matches!(act, Action::Side(_, side::Op::Insert(_)))).unwrap().clone()
+    };
+    let old = answered(&mut a, "first answer");
+    a.side_action(id, side::Op::Clear);
+    let new = answered(&mut a, "second answer");
+    assert_ne!(old.0, new.0);
+    invoke(&mut a, &mut cx, old.0);
+    a.run(old.1, Rect::default(), &mut cx);
+    assert_eq!(a.chats[&id].editor.draft.text, "");
+    invoke(&mut a, &mut cx, new.0);
+    assert_eq!(a.chats[&id].editor.draft.text, "second answer");
+}
+
+fn with_prompts(a: &mut App) -> SessionId {
+    let id = a.current().unwrap();
+    let blocks: Vec<_> = (0..4)
+        .map(|i| {
+            let body = if i % 2 == 0 {
+                Body::User { key: format!("q{i}").as_str().into(), text: "Question".into(), attachments: vec![], steering: false, delivery: Delivery::Accepted }
+            } else {
+                Body::Assistant { key: format!("a{i}").as_str().into(), text: "Answer".into(), complete: true, summary: None, duration_ms: None }
+            };
+            Arc::new(syntra_core::transcript::Block { id: BlockId(i), at_ms: 0, revision: 1, body })
+        })
+        .collect();
+    let stream = a.chats.get_mut(&id).unwrap().current_mut().unwrap();
+    stream.document = Document::new(blocks.iter().map(|b| syntra_core::document::BlockMeta::of(b)).collect());
+    stream.document.supply(blocks);
+    a.refresh_docs = true;
+    frame(a, 1280.);
+    id
+}
+
+#[test]
+fn focus_on_the_feed_itself_leaves_the_message_button() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = with_prompts(&mut a);
+    let feed = action_id(&a, &Action::Doc(id));
+    let copy = named(&a, Role::Button, "Копировать сообщение").id;
+    let up = Mods { alt: true, ..Mods::NONE };
+    for inner in [Some(copy), None] {
+        match inner {
+            Some(copy) => a.event(Event::A11yFocus(copy), &mut cx),
+            None => key(&mut a, &mut cx, Key::Up, up),
+        }
+        frame(&mut a, 1280.);
+        assert_ne!(a.surface.tree.focus, Some(feed));
+        a.event(Event::A11yFocus(feed), &mut cx);
+        for _ in 0..2 {
+            frame(&mut a, 1280.);
+            assert_eq!(a.surface.tree.focus, Some(feed));
+        }
+    }
+    key(&mut a, &mut cx, Key::Up, up);
+    let composer = action_id(&a, &Action::Field(Field::Composer(id)));
+    a.event(Event::A11yFocus(composer), &mut cx);
+    frame(&mut a, 1280.);
+    assert_eq!(a.surface.tree.focus, Some(composer));
+}
+
+#[test]
+fn focus_on_the_feed_of_another_pane_is_reported_there() {
+    let mut a = scene(2);
+    let mut cx = Window::default();
+    let id = with_prompts(&mut a);
+    let copy = named(&a, Role::Button, "Копировать сообщение").id;
+    a.event(Event::A11yFocus(copy), &mut cx);
+    frame(&mut a, 1280.);
+    assert_eq!(a.surface.tree.focus, Some(copy));
+    let (feed, other) = a.surface.actions.iter().find_map(|(node, act, _)| if let Action::Doc(s) = act { (*s != id).then_some((*node, *s)) } else { None }).unwrap();
+    a.event(Event::A11yFocus(feed), &mut cx);
+    frame(&mut a, 1280.);
+    assert_eq!(a.surface.tree.focus, Some(feed));
+    assert_eq!(a.current(), Some(other));
+}
+
+#[test]
+fn focus_on_a_message_button_leaves_the_prompt_navigator() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = with_prompts(&mut a);
+    let feed = action_id(&a, &Action::Doc(id));
+    let copy = named(&a, Role::Button, "Копировать сообщение").id;
+    let up = Mods { alt: true, ..Mods::NONE };
+    key(&mut a, &mut cx, Key::Up, up);
+    frame(&mut a, 1280.);
+    let prompt = a.surface.tree.focus.unwrap();
+    assert!(![feed, copy].contains(&prompt));
+    a.event(Event::A11yReveal(copy), &mut cx);
+    frame(&mut a, 1280.);
+    assert_eq!(a.surface.tree.focus, Some(prompt));
+    a.event(Event::A11yFocus(copy), &mut cx);
+    frame(&mut a, 1280.);
+    assert_eq!(a.surface.tree.focus, Some(copy));
+    a.event(Event::A11yFocus(prompt), &mut cx);
+    frame(&mut a, 1280.);
+    assert_eq!(a.surface.tree.focus, Some(prompt));
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    frame(&mut a, 1280.);
+    assert_ne!(a.surface.tree.focus, Some(copy));
 }

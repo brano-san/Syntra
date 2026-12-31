@@ -141,8 +141,8 @@ impl List {
             if let Some(n) = sf.put(row, A::WorkerControl(op.clone()), Role::MenuItem, label) {
                 n.selected = Some(cursor == op);
                 n.mark = match op {
-                    Op::Type(_) => Some(Mark::Choice(on)),
-                    Op::Status(_) => Some(Mark::Toggle(on)),
+                    Op::Type(_) | Op::Status(None) => Some(Mark::Choice(on)),
+                    Op::Status(Some(_)) => Some(Mark::Toggle(on)),
                     _ => None,
                 };
                 n.value = count.map(|n| n.to_string());

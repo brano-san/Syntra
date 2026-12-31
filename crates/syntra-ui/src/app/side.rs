@@ -11,7 +11,7 @@ pub(super) enum Op {
     Send,
     Snapshot(u64),
     Stop(u64),
-    Insert(u32),
+    Insert(u64),
     Resize,
     Body,
 }
@@ -46,6 +46,7 @@ pub(super) struct Thread {
     height: f32,
     pub bounds: Rect,
     revision: u32,
+    answer: u64,
 }
 impl Thread {
     pub(super) fn link_at(&self, x: f32, y: f32) -> bool {
@@ -77,6 +78,7 @@ impl Thread {
             height: 0.,
             bounds: Rect::default(),
             revision: 0,
+            answer: 0,
         }
     }
     pub(super) fn valid(&self, c: &Chat) -> bool {
@@ -287,7 +289,7 @@ impl App {
                     Placement::Sheet => Placement::Auto,
                 };
             }
-            Op::Insert(revision) if revision != t.revision => {}
+            Op::Insert(answer) if answer != t.answer => {}
             Op::Insert(_) => {
                 if let Some((_, answer)) = t.history.back().filter(|_| t.valid(c) && t.source == c.scope && c.scope == Scope::Foreground) {
                     if t.stream.view.selection().is_some_and(|(a, b)| a != b) {
@@ -381,6 +383,7 @@ impl App {
                     t.editor.insert(&t.question, false);
                 }
             } else {
+                t.answer = request;
                 t.history.push_back((std::mem::take(&mut t.question), text));
                 while t.history.len() > 20 || t.history.iter().map(|(q, a)| q.len() + a.len()).sum::<usize>() > 262144 {
                     t.history.pop_front();
@@ -510,7 +513,7 @@ impl App {
             } else {
                 ui.say("Insert last answer into draft", "Вставить последний ответ в черновик")
             };
-            sf.button(ui, status, Action::Side(id, Op::Insert(t.revision)), insert, insert)
+            sf.button(ui, status, Action::Side(id, Op::Insert(t.answer)), insert, insert)
         }
         ui.gfx.dl.round_rect(input, p.input, 10. * k);
         ui.gfx.dl.outline(input, if focus { p.accent } else { p.border }, 10. * k, k);

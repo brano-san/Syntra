@@ -10,6 +10,11 @@ pub(super) enum Drag {
 }
 
 impl Interactions {
+    pub(super) fn release(&mut self) {
+        self.keyboard = None;
+        self.assisted = None;
+        self.questions.blur();
+    }
     pub fn bytes(&self) -> usize {
         self.hits.capacity() * size_of::<Hit>()
             + self.texts.capacity() * size_of::<TextHit>()

@@ -149,6 +149,14 @@ impl TranscriptView {
         self.navigator.close();
         self.idle = None;
     }
+    pub(crate) fn leave_prompts(&mut self) {
+        self.navigator.focus = None;
+        self.idle = None;
+    }
+    pub(crate) fn focus_feed(&mut self) {
+        self.leave_prompts();
+        self.interact.release();
+    }
     pub(crate) fn keyboard_preview(&self) -> bool {
         self.navigator.focus.is_some()
     }
@@ -179,8 +187,14 @@ impl TranscriptView {
                 if let Some(Action::Navigate(command)) = self.interact.hits.iter().find(|h| h.id == id).map(|h| &h.action) {
                     if let Command::Jump(prompt) = command {
                         nav.focus = Some(*prompt);
+                        if matches!(event, Event::A11yFocus(_)) {
+                            self.interact.release();
+                        }
                     }
                     return true;
+                }
+                if matches!(event, Event::A11yFocus(_)) && self.interact.nodes.iter().any(|n| n.id == id) {
+                    nav.focus = None;
                 }
             }
             Event::Key { key: Key::Escape, pressed: true, .. } if nav.previewing() => {
@@ -207,6 +221,7 @@ impl TranscriptView {
                 self.navigator.focus = Some(prompts[i]);
                 self.navigator.show(i, prompts.len());
                 self.interact.keyboard = None;
+                self.interact.assisted = None;
                 return true;
             }
             _ => {}

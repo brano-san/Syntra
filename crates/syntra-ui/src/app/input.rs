@@ -1714,6 +1714,17 @@ impl App {
                                 cx.request_frame();
                                 return;
                             }
+                            if matches!(e, Event::A11yFocus(_)) {
+                                if let Some(stream) = self.current().and_then(|id| self.chats.get_mut(&id)).and_then(Chat::current_mut) {
+                                    stream.view.leave_prompts();
+                                }
+                                if let Action::Doc(id) = a {
+                                    self.focus_session(id);
+                                    if let Some(stream) = self.chats.get_mut(&id).and_then(Chat::current_mut) {
+                                        stream.view.focus_feed();
+                                    }
+                                }
+                            }
                             self.focus = r;
                             self.focused = Some(a.clone());
                             if let Action::Field(f) = a {
