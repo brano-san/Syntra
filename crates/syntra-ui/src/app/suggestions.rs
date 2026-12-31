@@ -132,6 +132,10 @@ impl Suggestions {
 }
 
 impl App {
+    pub(super) fn typed_stop(&self, id: SessionId) -> bool {
+        let command = self.chats.get(&id).and_then(|c| slash::parse(&c.editor.draft.text));
+        command.is_some_and(|(word, args)| word.eq_ignore_ascii_case("stop") && args.trim().is_empty())
+    }
     pub(super) fn dispatch_slash(&mut self, id: SessionId, cx: &mut dyn WindowCx) -> bool {
         let Some(chat) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return true };
         let draft = &chat.editor.draft.text;
@@ -508,7 +512,8 @@ impl App {
         if self.suggestions.as_ref().is_none_or(|s| s.request != id || row >= s.rows.len()) {
             return;
         }
-        if self.suggestions.as_ref().is_some_and(|s| !s.commands.is_empty()) && self.refuse_paste_commit() {
+        let command = self.suggestions.as_ref().filter(|s| s.commands.get(row).is_some_and(|c| c.name() != "stop")).map(|s| s.session);
+        if command.is_some_and(|id| self.refuse_paste_commit(PasteTarget::Chat(id))) {
             return;
         }
         let Some(p) = self.suggestions.take() else { return };

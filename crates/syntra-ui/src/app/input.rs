@@ -127,40 +127,56 @@ impl App {
     }
     fn primary_selection(&mut self, target: PrimaryTarget, cx: &mut dyn WindowCx) -> bool {
         let request = token();
-        if !cx.paste_primary(request) {
+        self.primary_paste = cx.paste_primary(request).then_some((request, target));
+        self.primary_paste.is_some()
+    }
+
+    fn paste_blocks_commit(&self, target: PasteTarget) -> bool {
+        let primary = matches!(&self.primary_paste, Some((_, PrimaryTarget::Editor(f))) if f.paste_target() == target);
+        primary || self.requests.values().any(|r| matches!(r, Request::Clipboard(f) if f.paste_target() == target))
+    }
+
+    pub(super) fn refuse_paste_commit(&mut self, target: PasteTarget) -> bool {
+        if !self.paste_blocks_commit(target) {
             return false;
         }
-        self.primary_paste = Some((request, target));
+        self.error(self.lang().t(L::PastePending));
         true
     }
 
-    fn paste_blocks_commit(&self) -> bool {
-        self.primary_paste.is_some() || self.requests.values().any(|r| matches!(r, Request::Clipboard(_)))
-    }
-
-    pub(super) fn refuse_paste_commit(&mut self) -> bool {
-        if !self.paste_blocks_commit() {
-            return false;
+    fn pasting_answer(&self, id: SessionId) -> Option<BlockId> {
+        match &self.primary_paste {
+            Some((_, PrimaryTarget::Question(session, scope, (block, _)))) if *session == id && self.chats.get(&id).is_some_and(|c| c.scope == *scope) => Some(*block),
+            _ => None,
         }
-        self.error(self.lang().t(L::ClipboardRead));
-        true
     }
 
-    fn clipboard(&mut self, token: u64, c: ClipboardContent, cx: &mut dyn WindowCx) {
+    fn clipboard(&mut self, token: u64, c: ClipboardContent) {
         if self.primary_paste.as_ref().is_some_and(|(request, _)| *request == token) {
-            let (Some((_, target)), Some(text)) = (self.primary_paste.take(), c.text.filter(|text| !text.is_empty())) else { return };
+            let Some((_, target)) = self.primary_paste.take() else { return };
+            if c.failed {
+                self.error(self.lang().t(L::ClipboardRead));
+                return;
+            }
+            let Some(text) = c.text.filter(|text| !text.is_empty()) else { return };
             match target {
                 PrimaryTarget::Editor(f) if self.field() == Some(f) => self.insert(f, &text, false),
-                PrimaryTarget::Question(id, scope, node)
-                    if self.current() == Some(id) && self.popup.is_none() && self.focus == Region::Document && self.chats.get(&id).is_some_and(|chat| chat.scope == scope && chat.current().is_some_and(|s| s.view.editing_node(node))) =>
-                {
-                    self.doc_event(id, &Event::Text(text), cx);
+                PrimaryTarget::Question(id, scope, answer) if self.current() == Some(id) && self.popup.is_none() && self.focus == Region::Document => {
+                    let Some(chat) = self.chats.get_mut(&id).filter(|chat| chat.scope == scope) else { return };
+                    if let Some(s) = chat.streams.get_mut(&scope) {
+                        s.view.paste_answer(answer, text, &s.document, &chat.status);
+                        s.draw.clear();
+                    }
                 }
                 _ => {}
             }
             return;
         }
         let Some(Request::Clipboard(f)) = self.requests.remove(&token) else { return };
+        if c.failed {
+            self.error(self.lang().t(L::ClipboardRead));
+            return;
+        }
         if let Field::Composer(id) = f {
             if let Some(png) = c.png {
                 if self.can_attach(id, true) && self.persist(id) {
@@ -989,7 +1005,7 @@ impl App {
         cx.capture_pointer(false)
     }
     pub(super) fn doc_event(&mut self, id: SessionId, e: &Event, cx: &mut dyn WindowCx) -> bool {
-        let block_reply = self.paste_blocks_commit();
+        let pasting = self.pasting_answer(id);
         let Some(c) = self.chats.get_mut(&id) else { return false };
         let Some(s) = c.streams.get_mut(&c.scope) else { return false };
         let mut effects = vec![];
@@ -999,9 +1015,9 @@ impl App {
             rect.x += s.shift;
             (key, rect)
         });
-        let mut response = s.view.event_with_paste(local.as_ref().unwrap_or(e), s.bounds, &mut s.document, &context, &mut effects, block_reply);
+        let mut response = s.view.event_with_paste(local.as_ref().unwrap_or(e), s.bounds, &mut s.document, &context, &mut effects, pasting);
         if response.paste_refused {
-            self.error(self.lang().t(L::ClipboardRead));
+            self.error(self.lang().t(L::PastePending));
             return true;
         }
         let link = effects.iter().find_map(|effect| {
@@ -1227,8 +1243,8 @@ impl App {
                     }
                 }
                 Action::Doc(id) if self.popup.is_none() && self.capture.is_none() => {
-                    if let Some(node) = self.chats.get(&id).and_then(Chat::current).and_then(|s| s.view.edit_at(x - s.shift, y)) {
-                        if self.primary_selection(PrimaryTarget::Question(id, self.chats[&id].scope.clone(), node), cx) {
+                    if let Some((node, answer)) = self.chats.get(&id).and_then(Chat::current).and_then(|s| s.view.edit_at(x - s.shift, y)) {
+                        if self.primary_selection(PrimaryTarget::Question(id, self.chats[&id].scope.clone(), answer), cx) {
                             self.focus_session(id);
                             self.focus = Region::Document;
                             self.focused = None;
@@ -1535,7 +1551,7 @@ impl App {
         if self.closing {
             return;
         }
-        if matches!(e, Event::MouseDown { .. } | Event::Focus(false) | Event::Visible(false) | Event::Key { pressed: true, .. } | Event::Text(_)) {
+        if matches!(e, Event::Focus(false) | Event::Visible(false)) {
             self.primary_paste = None;
         }
         match &e {
@@ -1766,7 +1782,7 @@ impl App {
                     self.drop = None
                 }
             }
-            Event::Clipboard { token, content } => self.clipboard(token, content, cx),
+            Event::Clipboard { token, content } => self.clipboard(token, content),
             Event::Picked { token, paths } => {
                 if let Some(path) = paths.first() {
                     match self.requests.remove(&token) {

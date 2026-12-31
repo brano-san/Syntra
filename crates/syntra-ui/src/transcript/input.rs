@@ -128,13 +128,21 @@ impl Interactions {
     }
 }
 
+fn answers(action: &Action, block: BlockId, doc: &Document) -> bool {
+    match *action {
+        Action::DraftReply(id) => id == block,
+        Action::Reply(id, _, i) => id == block && doc.block(id).is_some_and(|b| matches!(&b.body, Body::Approval { request, .. } if request.options.get(i).is_some_and(|o| o.kind == ApprovalChoice::Answer))),
+        _ => false,
+    }
+}
+
 impl TranscriptView {
-    pub(crate) fn editing_node(&self, id: u64) -> bool {
-        self.interact.hits.iter().any(|h| h.id == id && matches!(h.action, Action::Edit(block, q) if self.interact.questions.is_editing(block, q)))
+    pub(crate) fn paste_answer(&mut self, answer: (BlockId, usize), text: String, doc: &Document, status: &SessionStatus) {
+        self.interact.questions.paste(answer, text, doc, status)
     }
 
-    pub(crate) fn edit_at(&self, x: f32, y: f32) -> Option<u64> {
-        self.interact.hit(x, y).filter(|h| matches!(h.action, Action::Edit(..))).map(|h| h.id)
+    pub(crate) fn edit_at(&self, x: f32, y: f32) -> Option<(u64, (BlockId, usize))> {
+        self.interact.hit(x, y).and_then(|h| if let Action::Edit(block, q) = h.action { Some((h.id, (block, q))) } else { None })
     }
 
     pub(crate) fn begin_autoscroll(&mut self, x: f32, y: f32) -> bool {
@@ -284,8 +292,8 @@ impl TranscriptView {
         }
     }
 
-    fn activate(&mut self, a: Action, doc: &Document, ctx: &DocContext, out: &mut Vec<Effect>, r: &mut Response, block_reply: bool) {
-        if block_reply && matches!(a, Action::DraftReply(_) | Action::Reply(..)) {
+    fn activate(&mut self, a: Action, doc: &Document, ctx: &DocContext, out: &mut Vec<Effect>, r: &mut Response, pasting: Option<BlockId>) {
+        if pasting.is_some_and(|block| answers(&a, block, doc)) {
             r.paste_refused = true;
             return;
         }
@@ -436,10 +444,10 @@ impl TranscriptView {
     }
 
     pub fn event(&mut self, event: &Event, area: Rect, doc: &mut Document, ctx: &DocContext, out: &mut Vec<Effect>) -> Response {
-        self.event_with_paste(event, area, doc, ctx, out, false)
+        self.event_with_paste(event, area, doc, ctx, out, None)
     }
 
-    pub(crate) fn event_with_paste(&mut self, event: &Event, area: Rect, doc: &mut Document, ctx: &DocContext, out: &mut Vec<Effect>, block_reply: bool) -> Response {
+    pub(crate) fn event_with_paste(&mut self, event: &Event, area: Rect, doc: &mut Document, ctx: &DocContext, out: &mut Vec<Effect>, pasting: Option<BlockId>) -> Response {
         self.idle = None;
         self.scroll.sequence = self.scroll.sequence.wrapping_add(1);
         let mut r = Response::default();
@@ -469,7 +477,7 @@ impl TranscriptView {
                     _ => None,
                 };
                 if let Some(action) = shortcut.filter(|a| self.interact.hits.iter().any(|h| &h.action == a && h.rect.h > 0.)) {
-                    self.activate(action, doc, ctx, out, &mut r, block_reply);
+                    self.activate(action, doc, ctx, out, &mut r, pasting);
                     return Response { handled: true, redraw: true, ..r };
                 }
             }
@@ -500,16 +508,12 @@ impl TranscriptView {
             }
             if matches!(key, Key::Enter | Key::Space) && !repeat && !mods.ctrl {
                 let action = match self.interact.questions.editing() {
-                    Some(block) if key == Key::Enter => self.interact.hits.iter().find_map(|h| match h.action {
-                        Action::DraftReply(id) if id == block => Some(h.action.clone()),
-                        Action::Reply(id, _, i) if id == block && doc.block(id).is_some_and(|b| matches!(&b.body,Body::Approval{request,..} if request.options.get(i).is_some_and(|o|o.kind==ApprovalChoice::Answer))) => Some(h.action.clone()),
-                        _ => None,
-                    }),
+                    Some(block) if key == Key::Enter => self.interact.hits.iter().find(|h| answers(&h.action, block, doc)).map(|h| h.action.clone()),
                     Some(_) => None,
                     None => self.interact.keyboard.clone().filter(|a| self.interact.hits.iter().any(|h| &h.action == a && h.rect.h > 0.)),
                 };
                 if let Some(action) = action {
-                    self.activate(action, doc, ctx, out, &mut r, block_reply);
+                    self.activate(action, doc, ctx, out, &mut r, pasting);
                     return Response { handled: true, redraw: true, ..r };
                 }
             }
@@ -541,7 +545,7 @@ impl TranscriptView {
                     },
                     _ => return r,
                 };
-                self.activate(action, doc, ctx, out, &mut r, block_reply);
+                self.activate(action, doc, ctx, out, &mut r, pasting);
             }
             Event::MouseDown { x, y, button: MouseButton::Left, clicks, mods } if area.contains(x, y) => {
                 self.scroll.horizontal = None;
@@ -598,7 +602,7 @@ impl TranscriptView {
                 }
                 if let Some((a, sx, sy)) = self.interact.pressed.take() {
                     if (x - sx).hypot(y - sy) <= 4. * self.metrics[1] && self.interact.hit(x, y).is_some_and(|hit| hit.action == a) {
-                        self.activate(a, doc, ctx, out, &mut r, block_reply)
+                        self.activate(a, doc, ctx, out, &mut r, pasting)
                     }
                 }
             }
@@ -650,7 +654,7 @@ impl TranscriptView {
             }
             Event::A11yInvoke(id) => {
                 let Some(a) = self.interact.hits.iter().find(|h| h.id == id).map(|h| h.action.clone()) else { return r };
-                self.activate(a, doc, ctx, out, &mut r, block_reply);
+                self.activate(a, doc, ctx, out, &mut r, pasting);
             }
             Event::A11yReveal(id) | Event::A11yFocus(id) => {
                 let Some(node) = self.interact.nodes.iter().find(|n| n.id == id) else { return r };

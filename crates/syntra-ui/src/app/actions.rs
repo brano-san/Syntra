@@ -307,14 +307,14 @@ impl App {
         }
     }
     fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>, cx: &mut dyn WindowCx) {
-        if self.refuse_paste_commit() {
+        if !self.typed_stop(id) && self.refuse_paste_commit(PasteTarget::Chat(id)) {
             return;
         }
         if self.chats.get(&id).is_some_and(|c| c.clear_failed) {
             self.show(Panel::Clear(id), Rect::default());
             return;
         }
-        if self.dispatch_slash(id, cx) {
+        if self.dispatch_slash(id, cx) || self.refuse_paste_commit(PasteTarget::Chat(id)) {
             return;
         }
         let Some(c) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return };
@@ -331,7 +331,7 @@ impl App {
             return;
         }
         if self.requests.values().any(|r| matches!(r, Request::Files(s) if *s == id)) {
-            self.error(if self.lang().0 { "Перед отправкой завершите выбор файлов или вставку из буфера обмена." } else { "Finish selecting files or pasting from the clipboard before sending." });
+            self.error(self.lang().t(L::PastePending));
             return;
         }
         if let Some(status) = self.folder_status(id) {
@@ -604,9 +604,13 @@ impl App {
     }
     pub(super) fn run(&mut self, a: Action, r: Rect, cx: &mut dyn WindowCx) {
         use Action as A;
-        if matches!(a, A::Save | A::AddContext(..) | A::CreateBranch(..) | A::Recover(_, true) | A::RunUtility(_) | A::RunRemote(_) | A::RunSlash(_) | A::RunCodex(..) | A::RunSeparateReview(..) | A::CodexExtra(..) | A::SendShared(_) | A::Answer(..) | A::Resend(..))
-            && self.refuse_paste_commit()
-        {
+        let commit = match &a {
+            A::RunCodex(id, _) | A::RunSeparateReview(id, _) | A::CodexExtra(id, ..) | A::Resend(id, ..) => Some(PasteTarget::Chat(*id)),
+            A::SendShared(review) => Some(PasteTarget::Chat(review.session)),
+            A::Save | A::AddContext(..) | A::CreateBranch(..) | A::Recover(_, true) | A::RunUtility(_) | A::RunRemote(_) | A::RunSlash(_) => self.popup.as_ref().map(|p| PasteTarget::Dialog(p.field)),
+            _ => None,
+        };
+        if commit.is_some_and(|target| self.refuse_paste_commit(target)) {
             return;
         }
         if self.stats.open && matches!(a, A::New(_) | A::NewIn(..) | A::Reveal(..) | A::Shortcut(..) | A::Archive | A::NextAttention | A::Back(_) | A::Reopen | A::Split(_) | A::Tab(_) | A::Working(_) | A::InspectWorker(..) | A::OpenBeside(..) | A::Close(_)) {

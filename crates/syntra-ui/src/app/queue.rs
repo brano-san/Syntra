@@ -229,7 +229,7 @@ fn merge_input(draft: &mut Draft, current: &Draft) {
 
 impl App {
     pub(super) fn queue_action(&mut self, id: SessionId, message: NativeId, action: QueueAction) {
-        if matches!(action, QueueAction::Steer(..) | QueueAction::Continue) && self.refuse_paste_commit() {
+        if matches!(action, QueueAction::Steer(..) | QueueAction::Continue) && self.refuse_paste_commit(PasteTarget::Chat(id)) {
             return;
         }
         if let QueueAction::Steer(conn, turn) = &action {
@@ -314,7 +314,7 @@ impl App {
     }
 
     pub(super) fn finish_queue_edit(&mut self, session: SessionId, save: bool) {
-        if save && self.refuse_paste_commit() {
+        if save && self.refuse_paste_commit(PasteTarget::Chat(session)) {
             return;
         }
         let Some((q, revision)) = self.chats.get_mut(&session).map(|c| (&mut c.outbox, c.editor.draft.revision)).filter(|(q, _)| !q.state.busy) else { return };

@@ -143,7 +143,7 @@ impl App {
             Some(l.t(L::SlashDenied))
         } else if let Some(reason) = utility::input_error(c, args) {
             Some(l.t(reason))
-        } else if self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == session)) {
+        } else if name != "stop" && self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == session)) {
             Some(say("Finish selecting files or pasting before running this command.", "Перед запуском команды завершите выбор файлов или вставку текста."))
         } else if c.fork_revision.is_some() {
             Some(say("Wait for the current fork to finish.", "Дождитесь создания предыдущей ветки чата."))

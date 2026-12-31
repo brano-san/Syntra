@@ -28,7 +28,7 @@ impl State {
 
 impl App {
     pub(super) fn repeat_prompt(&mut self, id: SessionId, block: BlockId, confirmed: Option<bool>) {
-        if self.refuse_paste_commit() {
+        if self.refuse_paste_commit(PasteTarget::Chat(id)) {
             return;
         }
         let Some(chat) = self.chats.get(&id) else { return };

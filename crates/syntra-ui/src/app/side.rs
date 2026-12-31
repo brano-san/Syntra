@@ -257,7 +257,7 @@ impl App {
         true
     }
     pub(super) fn side_action(&mut self, id: SessionId, op: Op) {
-        if matches!(op, Op::Send | Op::Snapshot(_)) && self.refuse_paste_commit() {
+        if matches!(op, Op::Send | Op::Snapshot(_)) && self.refuse_paste_commit(PasteTarget::Chat(id)) {
             return;
         }
         if op == Op::Open {

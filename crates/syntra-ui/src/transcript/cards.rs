@@ -57,8 +57,10 @@ impl Questions {
             self.input.insert((block, index), value.to_owned());
         }
     }
-    pub fn is_editing(&self, block: BlockId, index: usize) -> bool {
-        self.focus == Some((block, index))
+    pub fn paste(&mut self, answer: (BlockId, usize), text: String, doc: &Document, status: &SessionStatus) {
+        let focus = self.focus.replace(answer);
+        self.handle(&Event::Text(text), doc, status);
+        self.focus = focus;
     }
     pub fn editing(&self) -> Option<BlockId> {
         self.focus.map(|(b, _)| b)

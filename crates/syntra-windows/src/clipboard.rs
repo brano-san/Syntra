@@ -199,7 +199,7 @@ impl Snapshot {
         let text = decode_text(&self.text, TEXT_LIMIT);
         let files = paths(&self.files).unwrap_or_default();
         let png = if matches!(self.part, Part::Png) { Some(self.image) } else { encode_dib(&self.image) };
-        ClipboardContent { text, files, png }
+        ClipboardContent { text, files, png, failed: false }
     }
 }
 

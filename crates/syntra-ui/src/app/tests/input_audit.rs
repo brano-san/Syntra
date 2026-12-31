@@ -39,6 +39,57 @@ fn queue_text(a: &mut App, id: SessionId) -> String {
 fn saves(a: &mut App) -> Vec<String> {
     a.take_effects().into_iter().filter_map(|e| if let Effect::Queue { action: QueueAction::Finish(Some((text, _))), .. } = e { Some(text.to_string()) } else { None }).collect()
 }
+fn selected(a: &mut App, cx: &mut Window, text: &str) {
+    let token = a.primary_paste.as_ref().unwrap().0;
+    a.event(Event::Clipboard { token, content: ClipboardContent { text: Some(text.into()), ..Default::default() } }, cx);
+}
+fn refused(a: &mut App) -> bool {
+    let notice = a.lang().t(L::PastePending);
+    a.toast.take().is_some_and(|t| t.0 == notice)
+}
+fn answers(a: &mut App) -> Vec<Vec<String>> {
+    let resolved = |c: CommandEnvelope| if let AgentCommand::ResolveApproval { answers, .. } = c.command { Some(answers.0.into_values().flatten().collect()) } else { None };
+    interrupts(a).into_iter().filter_map(resolved).collect()
+}
+fn ask(a: &mut App, id: SessionId, texts: &[&str]) {
+    let mut state = SessionState::new(id, Resume { through: a.chats[&id].revision, next_block: a.chats[&id].blocks, ..Default::default() });
+    let connection = ConnectionId::fresh();
+    state.connecting(connection);
+    let questions = texts.iter().map(|t| Question { id: (*t).into(), header: String::new(), text: (*t).into(), choices: vec![], multiple: false, free_text: true, secret: false }).collect();
+    let request = ApprovalRequest {
+        id: ApprovalId { connection, serial: 7 },
+        operation: None,
+        blocking: true,
+        subject: ApprovalSubject::Questions(questions),
+        reason: None,
+        options: vec![ApprovalOption { id: "submit".into(), kind: ApprovalChoice::Answer, detail: None }, ApprovalOption { id: "skip".into(), kind: ApprovalChoice::Deny, detail: None }],
+    };
+    for event in [AgentEvent::TurnStarted { turn: "asking".into(), origin: TurnOrigin::Unknown }, AgentEvent::ApprovalRequested(request)] {
+        state.apply(SessionEvent { session: id, connection, at_ms: 1000, scope: Scope::Foreground, event });
+    }
+    a.update(Update::Session(state.take_batch().unwrap()));
+    while !a.queue.is_empty() {
+        a.drain();
+    }
+    for _ in 0..3 {
+        frame(a, 1280.);
+    }
+    a.take_effects();
+}
+fn answer_fields(a: &App, id: SessionId) -> Vec<(f32, f32)> {
+    let area = button(a, &Action::Doc(id));
+    let stream = a.chats[&id].current().unwrap();
+    let mut found: Vec<(u64, (f32, f32))> = vec![];
+    for y in 0..area.h as usize / 4 {
+        let at = (area.x + area.w / 2., area.y + y as f32 * 4. + 2.);
+        if let Some((node, _)) = stream.view.edit_at(at.0 - stream.shift, at.1) {
+            if found.iter().all(|(n, _)| *n != node) {
+                found.push((node, at));
+            }
+        }
+    }
+    found.into_iter().map(|(_, at)| at).collect()
+}
 fn side_ready(a: &mut App, id: SessionId) {
     let chat = a.chats.get_mut(&id).unwrap();
     chat.meta.provider = ProviderKind::Claude;
@@ -903,7 +954,7 @@ fn enter_during_a_paste_is_refused_and_nothing_is_sent_later() {
     write(&mut a, &mut cx, "see: ");
     key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
-    assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
+    assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::PastePending));
     assert_eq!(text(&a, id), "see: ");
     pasted(&mut a, &mut cx, Some("link"));
     assert!(sent(&mut a).is_empty());
@@ -918,15 +969,70 @@ fn a_command_waits_until_the_paste_is_finished() {
     let mut cx = Window::default();
     let id = a.current().unwrap();
     a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
-    write(&mut a, &mut cx, "/stop");
+    write(&mut a, &mut cx, "/rename");
     key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
-    a.take_effects();
     a.run(Action::Submit(id, None), Rect::default(), &mut cx);
-    assert!(a.suggestions.is_some());
+    assert!(refused(&mut a) && a.suggestions.is_some());
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
-    assert!(interrupts(&mut a).is_empty());
-    assert!(a.toast.is_some());
-    assert_eq!(text(&a, id), "/stop");
+    assert!(refused(&mut a) && a.popup.is_none());
+    assert_eq!(text(&a, id), "/rename");
+    pasted(&mut a, &mut cx, None);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(a.popup.as_ref().is_some_and(|p| p.kind == Panel::Rename(id)));
+}
+
+#[test]
+fn a_typed_stop_works_during_a_paste() {
+    for (draft, listed) in [("/stop", false), ("/stop", true), ("/sto", true)] {
+        let mut a = scene(1);
+        let mut cx = Window::default();
+        let id = a.current().unwrap();
+        a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
+        let (connection, turn) = a.chats[&id].live().unwrap();
+        write(&mut a, &mut cx, draft);
+        key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+        a.take_effects();
+        if listed {
+            key(&mut a, &mut cx, Key::Down, Mods::NONE);
+            assert!(a.suggestions.is_some());
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        } else {
+            a.suggestions = None;
+            a.run(Action::Submit(id, None), Rect::default(), &mut cx);
+        }
+        assert!(!refused(&mut a));
+        assert_eq!(interrupts(&mut a), [CommandEnvelope { session: id, connection, command: AgentCommand::Interrupt { turn } }]);
+        pasted(&mut a, &mut cx, Some("next"));
+        assert_eq!(text(&a, id), "next");
+        assert!(a.take_effects().iter().all(|e| !matches!(e, Effect::Submit(_) | Effect::Enqueue { .. })));
+    }
+}
+
+#[test]
+fn a_failed_paste_is_reported_and_keeps_the_text() {
+    for primary in [false, true] {
+        let mut a = scene(0);
+        let mut cx = Window::default();
+        let id = a.current().unwrap();
+        write(&mut a, &mut cx, "see");
+        frame(&mut a, 1280.);
+        let token = if primary {
+            let area = button(&a, &Action::Field(Field::Composer(id)));
+            press(&mut a, &mut cx, (area.right() - 2., area.y + 5.), MouseButton::Middle, 1);
+            a.primary_paste.as_ref().unwrap().0
+        } else {
+            key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+            cx.token
+        };
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        assert!(refused(&mut a));
+        a.event(Event::Clipboard { token, content: ClipboardContent { failed: true, ..Default::default() } }, &mut cx);
+        assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
+        assert!(sent(&mut a).is_empty());
+        assert_eq!(text(&a, id), "see");
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        assert_eq!(sent(&mut a), [(id, "see".into())]);
+    }
 }
 
 #[test]
@@ -1121,4 +1227,179 @@ fn escape_while_a_paste_is_pending_stops_the_current_turn_at_once() {
     pasted(&mut a, &mut cx, Some("p"));
     assert!(interrupts(&mut a).is_empty());
     assert_eq!(text(&a, id), "p");
+}
+
+#[test]
+fn a_paste_blocks_only_the_chat_it_goes_into() {
+    let mut a = scene(2);
+    let mut cx = Window::default();
+    frame(&mut a, 1600.);
+    let first = a.current().unwrap();
+    let second = a.visible_session_ids().find(|&id| id != first).unwrap();
+    for id in [first, second] {
+        let chat = a.chats.get_mut(&id).unwrap();
+        chat.status.turn = None;
+        chat.editor.insert("draft", false);
+    }
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    a.take_effects();
+    a.focus_field(Field::Composer(second));
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(!refused(&mut a));
+    assert_eq!(sent(&mut a), [(second, "draft".into())]);
+    a.focus_field(Field::Composer(first));
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(refused(&mut a));
+    assert!(sent(&mut a).is_empty());
+    pasted(&mut a, &mut cx, Some(" text"));
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(sent(&mut a), [(first, "draft text".into())]);
+}
+
+#[test]
+fn a_paste_in_a_chat_and_a_paste_in_a_dialog_do_not_block_each_other() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    write(&mut a, &mut cx, "draft");
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    a.show(Panel::Rename(id), Rect::default());
+    write(&mut a, &mut cx, "title");
+    frame(&mut a, 1280.);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(!refused(&mut a));
+    assert_eq!(a.chats[&id].meta.title, "title");
+    pasted(&mut a, &mut cx, None);
+    a.show(Panel::Rename(id), Rect::default());
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    a.run(Action::Save, Rect::default(), &mut cx);
+    assert!(refused(&mut a));
+    a.take_effects();
+    a.run(Action::Submit(id, None), Rect::default(), &mut cx);
+    assert_eq!(sent(&mut a), [(id, "draft".into())]);
+}
+
+#[test]
+fn a_paste_never_blocks_permission_answers_or_stop() {
+    let mut a = scene(3);
+    let mut cx = Window::default();
+    let id = a.chats.iter().find(|(_, c)| !c.status.approvals.is_empty()).map(|(id, _)| *id).unwrap();
+    let approval = a.chats[&id].status.approvals[0].request.id;
+    let (connection, turn) = a.chats[&id].live().unwrap();
+    a.focus_field(Field::Composer(id));
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    assert_eq!(a.requests.len(), 1);
+    a.take_effects();
+    a.run(Action::Answer(id, approval, "allow".into()), Rect::default(), &mut cx);
+    assert!(!refused(&mut a));
+    assert_eq!(answers(&mut a).len(), 1);
+    a.run(Action::Stop(id, connection, turn.clone()), Rect::default(), &mut cx);
+    assert!(!refused(&mut a));
+    assert_eq!(interrupts(&mut a), [CommandEnvelope { session: id, connection, command: AgentCommand::Interrupt { turn } }]);
+}
+
+#[test]
+fn a_paste_in_the_composer_does_not_block_the_answer_to_a_question() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    ask(&mut a, id, &["Name"]);
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    let field = answer_fields(&a, id)[0];
+    press(&mut a, &mut cx, field, MouseButton::Left, 1);
+    release(&mut a, &mut cx, field, MouseButton::Left);
+    write(&mut a, &mut cx, "Ada");
+    frame(&mut a, 1280.);
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(!refused(&mut a));
+    assert_eq!(answers(&mut a), [["Ada"]]);
+    pasted(&mut a, &mut cx, Some("p"));
+    assert_eq!(text(&a, id), "p");
+}
+
+#[test]
+fn an_answer_waits_for_a_middle_click_paste_into_its_own_field() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    ask(&mut a, id, &["First", "Second"]);
+    let fields = answer_fields(&a, id);
+    assert_eq!(fields.len(), 2);
+    press(&mut a, &mut cx, fields[0], MouseButton::Middle, 1);
+    assert!(a.primary_paste.is_some());
+    write(&mut a, &mut cx, "one ");
+    press(&mut a, &mut cx, fields[1], MouseButton::Left, 1);
+    release(&mut a, &mut cx, fields[1], MouseButton::Left);
+    write(&mut a, &mut cx, "two");
+    frame(&mut a, 1280.);
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(refused(&mut a));
+    assert!(answers(&mut a).is_empty());
+    a.run(Action::Submit(id, None), Rect::default(), &mut cx);
+    assert!(!refused(&mut a));
+    selected(&mut a, &mut cx, "picked");
+    assert!(answers(&mut a).is_empty());
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(answers(&mut a), [["one picked", "two"]]);
+}
+
+#[test]
+fn a_question_can_be_skipped_during_a_paste_into_its_field() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    ask(&mut a, id, &["Name"]);
+    let field = answer_fields(&a, id)[0];
+    press(&mut a, &mut cx, field, MouseButton::Middle, 1);
+    frame(&mut a, 1280.);
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Char('d'), Mods { alt: true, ..Mods::NONE });
+    assert!(!refused(&mut a));
+    assert_eq!(answers(&mut a), [Vec::<String>::new()]);
+}
+
+#[test]
+fn a_message_waits_for_a_middle_click_paste() {
+    for click in [false, true] {
+        let mut a = scene(0);
+        let mut cx = Window::default();
+        let id = a.current().unwrap();
+        write(&mut a, &mut cx, "see ");
+        frame(&mut a, 1280.);
+        let area = button(&a, &Action::Field(Field::Composer(id)));
+        press(&mut a, &mut cx, (area.right() - 2., area.y + 5.), MouseButton::Middle, 1);
+        assert!(a.primary_paste.is_some());
+        let send = middle(button(&a, &Action::Submit(id, None)));
+        a.take_effects();
+        if click {
+            press(&mut a, &mut cx, send, MouseButton::Left, 1);
+            release(&mut a, &mut cx, send, MouseButton::Left);
+        } else {
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        }
+        assert!(refused(&mut a));
+        selected(&mut a, &mut cx, "link");
+        assert!(sent(&mut a).is_empty());
+        assert_eq!(text(&a, id), "see link");
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        assert_eq!(sent(&mut a), [(id, "see link".into())]);
+    }
+}
+
+#[test]
+fn a_middle_click_paste_ends_when_the_window_loses_focus() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    write(&mut a, &mut cx, "see");
+    frame(&mut a, 1280.);
+    let area = button(&a, &Action::Field(Field::Composer(id)));
+    press(&mut a, &mut cx, (area.right() - 2., area.y + 5.), MouseButton::Middle, 1);
+    a.event(Event::Focus(false), &mut cx);
+    a.event(Event::Focus(true), &mut cx);
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(sent(&mut a), [(id, "see".into())]);
 }

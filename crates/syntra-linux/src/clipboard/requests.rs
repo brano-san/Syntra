@@ -1,8 +1,8 @@
 use crate::{atspi, uri};
-use super::{valid_png, Payload, PNG, MAX_BYTES};
+use super::{failed_read, valid_png, Payload, ANSWER_LIMIT, PNG, MAX_BYTES};
 use syntra_gfx::input::{ClipboardContent, Event};
 use std::sync::{Arc, Weak};
-use std::time::{Instant, Duration};
+use std::time::Instant;
 use winit::data_transfer::{TypeHint, TypedData};
 use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, EventLoopProxy};
 
@@ -44,7 +44,7 @@ pub struct Requests {
     unanswered: Vec<Event>,
 }
 
-fn empty_clipboard(token: u64) -> Event {
+fn nothing(token: u64) -> Event {
     Event::Clipboard { token, content: ClipboardContent::default() }
 }
 
@@ -78,7 +78,7 @@ impl Requests {
 
     pub fn request(&mut self, token: u64, el: &dyn ActiveEventLoop, clipboard: &super::Clipboard) {
         if self.pending.is_some() || self.converting.strong_count() != 0 {
-            self.answer(empty_clipboard(token));
+            self.answer(failed_read(token));
             return;
         }
         if let Some(data) = clipboard.owned.upgrade() {
@@ -94,20 +94,21 @@ impl Requests {
                 Event::Clipboard { token, content }
             });
             if !started {
-                self.answer(empty_clipboard(token));
+                self.answer(failed_read(token));
             }
             return;
         }
-        let Ok(Some(id)) = el.clipboard() else {
-            self.answer(empty_clipboard(token));
-            return;
+        let id = match el.clipboard() {
+            Ok(Some(id)) => id,
+            Ok(None) => return self.answer(nothing(token)),
+            Err(_) => return self.answer(failed_read(token)),
         };
         let waiting: Vec<_> = [TypeHint::UriList, PNG, TypeHint::Plaintext].into_iter().filter_map(|kind| el.fetch_data_transfer(id, &kind).ok().map(|s| (s, kind))).collect();
         if waiting.is_empty() {
-            self.answer(empty_clipboard(token));
+            self.answer(nothing(token));
             return;
         }
-        self.pending = Some(Pending { token, expires: Instant::now() + Duration::from_secs(3), waiting, parts: Vec::new() });
+        self.pending = Some(Pending { token, expires: Instant::now() + ANSWER_LIMIT, waiting, parts: Vec::new() });
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -141,10 +142,14 @@ impl Requests {
                     _ => {}
                 }
             }
+            content.failed = content.png.is_none() && content.files.is_empty() && content.text.is_none();
             Event::Clipboard { token, content }
         });
         if !started {
-            self.answer(empty_clipboard(token));
+            self.answer(failed_read(token));
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

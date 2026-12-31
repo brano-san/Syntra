@@ -124,6 +124,19 @@ enum Field {
     Dialog(u64),
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PasteTarget {
+    Chat(SessionId),
+    Dialog(u64),
+}
+impl Field {
+    fn paste_target(self) -> PasteTarget {
+        match self {
+            Self::Composer(id) | Self::Queue(id, _) | Self::Side(id) => PasteTarget::Chat(id),
+            Self::Dialog(field) => PasteTarget::Dialog(field),
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Selector {
     Composer,
     Project,
@@ -431,7 +444,7 @@ impl Popup {
 }
 enum PrimaryTarget {
     Editor(Field),
-    Question(SessionId, Scope, u64),
+    Question(SessionId, Scope, (BlockId, usize)),
 }
 
 enum Request {

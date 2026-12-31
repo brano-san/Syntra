@@ -843,13 +843,16 @@ impl<A: Application> ApplicationHandler for Runner<A> {
         if state.requests.deadline().is_some_and(|t| t <= now) {
             state.requests.finish();
         }
+        if let Some(event) = state.clipboard.expired(now) {
+            Cx { state, el }.emit(&mut self.app, event);
+        }
         if state.drawable() && state.next.is_some_and(|t| t <= now) {
             state.next = None;
             Cx { state, el }.emit(&mut self.app, Event::Timer);
             state.redraw();
         }
-        let deadline = state.requests.deadline();
-        let next = state.next.filter(|_| state.drawable()).into_iter().chain(deadline).min();
+        let answers = state.requests.deadline().into_iter().chain(state.clipboard.deadline());
+        let next = state.next.filter(|_| state.drawable()).into_iter().chain(answers).min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }

@@ -61,6 +61,7 @@ pub enum DropPhase {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClipboardContent {
+    pub failed: bool,
     pub text: Option<String>,
     pub png: Option<Vec<u8>>,
     pub files: Vec<PathBuf>,
