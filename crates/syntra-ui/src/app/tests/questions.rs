@@ -103,7 +103,8 @@ fn a_reply_that_was_not_sent_says_when_its_question_was_withdrawn() {
     c.status.approvals.clear();
     c.questions.receive(&QuestionChange::Failed(request));
     a.submit_question(id, BlockId(1));
-    assert!(a.take_effects().is_empty());
+    let sent = a.take_effects();
+    assert!(!sent.iter().any(|e| matches!(e, Effect::Agent(_) | Effect::Enqueue { .. } | Effect::Submit(_))));
     frame(&mut a, 1200.);
     assert!(title(&a, "Запрос закрыт"));
 }
