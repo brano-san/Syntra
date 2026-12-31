@@ -8,10 +8,20 @@ use syntra_host::{frame, proto::*};
 
 #[test]
 fn isolated_npm_installs_only_to_the_chosen_prefix_and_rechecks_the_real_launcher() {
+    install_with(".local", "$HOME/.local/bin");
+}
+
+#[test]
+fn the_only_nvm_version_is_offered_previewed_and_used_while_project_tools_are_ignored() {
+    install_with(".nvm/versions/node/v22.0.0", "$HOME/work/app/node_modules/.bin");
+}
+
+fn install_with(node_root: &str, login_path: &str) {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let root = std::env::temp_dir().join(format!("syntra-install-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-    let bin = root.join(".local/bin");
-    let npm = root.join(".local/lib/node_modules/npm");
+    let node_root = root.join(node_root);
+    let bin = node_root.join("bin");
+    let npm = node_root.join("lib/node_modules/npm");
     let script = npm.join("bin/npm-cli.js");
     fs::create_dir_all(&bin).unwrap();
     fs::create_dir_all(npm.join("bin")).unwrap();
@@ -32,20 +42,33 @@ if [ -f fail ]; then echo "secret-value network error" >&2; exit 17; fi
 [ "$2" = "install" ]
 [ "$3" = "--global" ]
 [ "$4" = "--prefix=$PWD/.local" ]
+/bin/mkdir -p .local/bin
 printf '#!/bin/sh\necho "codex-cli 1.2.3"\n' > .local/bin/codex
 /bin/chmod 700 .local/bin/codex
 "#,
     )
     .unwrap();
     fs::set_permissions(&node, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(root.join(".profile"), "export PATH=$HOME/.local/bin\n").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_syntra-hostd")).arg("serve").env_clear().env("SYNTRA_ISOLATED_DISCOVERY", "1").env("HOME", &root).env("PATH", &bin).current_dir(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let project = root.join("work/app/node_modules/.bin");
+    fs::create_dir_all(&project).unwrap();
+    fs::copy(&node, project.join("node")).unwrap();
+    symlink(&script, project.join("npm")).unwrap();
+    for profile in [".profile", ".bash_profile", ".zprofile"] {
+        fs::write(root.join(profile), format!("export PATH={login_path}\n")).unwrap();
+    }
+    let process_path = root.join("empty");
+    fs::create_dir(&process_path).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syntra-hostd")).arg("serve").env_clear().env("SYNTRA_ISOLATED_DISCOVERY", "1").env("HOME", &root).env("PATH", &process_path).current_dir(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut writer = child.stdin.take().unwrap();
     let mut reader = child.stdout.take().unwrap();
     frame::handshake_client(&mut reader, &mut writer).unwrap();
     let mut buf = Vec::new();
     let FromHost::Welcome { facts } = frame::read_frame(&mut reader, &mut buf).unwrap() else { panic!() };
     assert_eq!(facts.home, root.to_str().unwrap());
+    let plan = Launch { program: Program::Named("codex".into()), args: vec![], cwd: root.join("work").to_str().unwrap().into(), env: vec![] };
+    frame::write_frame(&mut writer, &ToHost::Spawn { process: ProcessId(1), launch: plan }, &mut buf).unwrap();
+    let FromHost::SpawnFailed { error, .. } = frame::read_frame(&mut reader, &mut buf).unwrap() else { panic!() };
+    assert_eq!(error.kind, HostErrorKind::CliMissing(syntra_core::maintenance::InstallTools { npm: true, winget: false }));
     let mut request = |n, request| {
         let id = RequestId(n);
         frame::write_frame(&mut writer, &ToHost::Request { id, request }, &mut buf).unwrap();
@@ -79,7 +102,7 @@ printf '#!/bin/sh\necho "codex-cli 1.2.3"\n' > .local/bin/codex
         let (reply, events) = request(4, install);
         assert_eq!(events, [InstallProgress::Started, InstallProgress::Exit(Some(0))]);
         let Reply::Maintenance(report) = reply else { panic!("{reply:?}") };
-        assert_eq!(report.executable, bin.join("codex").to_str().unwrap());
+        assert_eq!(report.executable, root.join(".local/bin/codex").to_str().unwrap());
         assert_eq!(report.installed.as_deref(), Some("1.2.3"));
     }
     frame::write_frame(&mut writer, &ToHost::Goodbye { grace_ms: 100 }, &mut buf).unwrap();

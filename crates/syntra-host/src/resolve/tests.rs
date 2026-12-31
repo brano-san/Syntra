@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
-use super::discovery::{places, Scope};
+use super::discovery::{places, program, Scope};
 use super::search::{prepare_with, SearchPaths};
 use std::fs;
 
@@ -40,13 +40,13 @@ fn refreshed_registry_path_preserves_process_precedence_and_filters_projects() {
     let cache = SearchPaths::default();
     let places = places(&root);
     assert_eq!(prepare_with(&mut launch.clone(), &cache, false, || Some(path(None)), &places).unwrap_err().kind, HostErrorKind::NotFound);
-    fs::write(installed.join("codex.exe"), []).unwrap();
+    fs::write(installed.join("codex.exe"), program(3)).unwrap();
     let refresh = || Some(path(Some(installed.to_str().unwrap().into())));
     let mut updated = launch.clone();
     assert_eq!(Path::new(&prepare_with(&mut updated, &cache, false, refresh, &places).unwrap()), installed.join("codex.exe"));
     let child_path = updated.env[0].1.as_ref().unwrap();
     assert_eq!(env::split_paths(child_path).collect::<Vec<_>>(), [first.clone(), installed.clone()]);
-    fs::write(first.join("codex.exe"), []).unwrap();
+    fs::write(first.join("codex.exe"), program(3)).unwrap();
     assert_eq!(Path::new(&prepare_with(&mut launch.clone(), &cache, true, refresh, &places).unwrap()), installed.join("codex.exe"));
     assert_eq!(Path::new(&prepare_with(&mut launch, &SearchPaths::default(), true, refresh, &places).unwrap()), first.join("codex.exe"));
     fs::remove_dir_all(root).unwrap();
@@ -58,7 +58,7 @@ fn native_claude_is_a_fallback_only_for_default_search() {
     let bin = home.join(".local/bin");
     fs::create_dir_all(&bin).unwrap();
     let exe = bin.join("claude.exe");
-    fs::write(&exe, []).unwrap();
+    fs::write(&exe, program(3)).unwrap();
     let mut launch = Launch { program: Program::Named("claude".into()), cwd: home.to_str().unwrap().into(), args: vec![], env: vec![] };
     let cache = SearchPaths::default();
     let prepare = |launch: &mut Launch| prepare_with(launch, &cache, false, || Some(String::new()), &places(&home));

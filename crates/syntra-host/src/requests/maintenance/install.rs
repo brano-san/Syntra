@@ -18,8 +18,7 @@ fn command(launch: &Launch, provider: ProviderKind, installer: Installer, stop: 
     #[cfg(windows)]
     {
         if installer == Installer::WinGet {
-            let path = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(missing)?).join("Microsoft/WindowsApps/winget.exe");
-            command.program = Program::Path(path.to_str().ok_or_else(missing)?.into());
+            command.program = Program::Named("winget.exe".into());
             command.args = text.split_whitespace().skip(1).map(str::to_owned).collect();
         } else {
             let path = PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(missing)?).join("System32/WindowsPowerShell/v1.0/powershell.exe");
@@ -80,11 +79,10 @@ pub(in crate::requests) fn inventory(provider: ProviderKind, stop: &AtomicBool) 
         ProviderKind::Codex => "codex",
         ProviderKind::Acp(agent) => agent.program(),
     };
-    let mut result = resolve::inventory(name);
+    let resolve::Installation { launch, inventory: mut result, .. } = resolve::Installation::new(name, None, true)?;
     if home.uid == Some(0) || provider.is_acp() {
         return Ok(result);
     }
-    let launch = Launch { program: Program::Named(name.into()), cwd: home.home, env: vec![("PATH".into(), Some(resolve::agent_path()))], args: vec![] };
     for installer in Installer::ALL {
         check(stop)?;
         if let Ok((exe, command)) = command(&launch, provider, installer, stop) {
@@ -109,9 +107,9 @@ pub(in crate::requests) fn install(provider: ProviderKind, installer: Installer,
         ProviderKind::Acp(_) => return Err(unavailable()),
     };
     let launch = Launch { program: Program::Named(name.into()), args: vec![], env: vec![], cwd: home.home };
-    let mut resolved = launch.clone();
-    absent(&mut resolved)?;
-    let (exe, operation) = command(&resolved, provider, installer, stop)?;
+    absent(&mut launch.clone())?;
+    let tools = resolve::Installation::new(name, None, false)?.launch;
+    let (exe, operation) = command(&tools, provider, installer, stop)?;
     check(stop)?;
     absent(&mut launch.clone())?;
     if expected.is_some_and(|text| text != preview(&exe, &operation)) {

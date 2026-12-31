@@ -163,11 +163,16 @@ fn read_pipe(mut stream: impl Read, process: ProcessId, pipe: Pipe, window: &Win
 }
 
 fn supervise(process: ProcessId, (mut launch, refresh_path): (Launch, bool), out: &Outbox, shared: Arc<Shared>, wake: Receiver<()>, kill: Receiver<()>, settled: &mut bool) -> Result<(), HostError> {
+    let own_path = resolve::own_path(&launch.env);
     let executable = resolve::prepare_default(&mut launch, refresh_path).map_err(|mut error| {
-        if out.version >= 11 && matches!(&launch.program, Program::Named(name) if matches!(name.as_str(), "claude" | "codex" | "claude.exe" | "codex.exe")) {
+        let provider = match &launch.program {
+            Program::Named(name) => Some(name.strip_suffix(".exe").unwrap_or(name)).filter(|name| matches!(*name, "claude" | "codex")),
+            Program::Path(_) => None,
+        };
+        if let Some(name) = provider.filter(|_| out.version >= 11) {
             error.kind = match error.kind {
-                HostErrorKind::NotFound if matches!(error.message.as_str(), "codex not found on PATH" | "claude not found on PATH") => HostErrorKind::CliMissing(resolve::install_tools(&launch)),
-                HostErrorKind::ForeignExecutable => HostErrorKind::CliForeign(resolve::install_tools(&launch)),
+                HostErrorKind::NotFound if matches!(error.message.as_str(), "codex not found on PATH" | "claude not found on PATH") => HostErrorKind::CliMissing(resolve::install_tools(name, own_path)),
+                HostErrorKind::ForeignExecutable => HostErrorKind::CliForeign(resolve::install_tools(name, own_path)),
                 kind => kind,
             };
         }

@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use super::discovery::places;
+#[cfg(windows)]
+use super::discovery::program;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -28,7 +30,7 @@ fn fake_cli(dir: &Path) -> PathBuf {
     #[cfg(unix)]
     fs::copy("/bin/echo", &file).unwrap();
     #[cfg(windows)]
-    fs::write(&file, []).unwrap();
+    fs::write(&file, program(3)).unwrap();
     file
 }
 
@@ -118,4 +120,96 @@ fn followup_home_node_modules_works_for_checks_and_projects_outside_git() {
     assert_eq!(check.unwrap(), expected);
     assert_eq!(chat.unwrap(), expected);
     assert_eq!(nested.unwrap(), expected);
+}
+
+fn link_folder(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([link, target].map(|path| path.components().collect::<PathBuf>())).output().unwrap().status.success());
+}
+
+#[test]
+fn a_personal_bin_linked_elsewhere_is_judged_by_its_real_folder() {
+    let home = env::temp_dir().join(format!("syntra-linked-bin-{}", std::process::id()));
+    let project = home.join("work/app");
+    let local = project.join("node_modules/.bin");
+    let tools = home.join("tools");
+    let link = home.join("node_modules/.bin");
+    fake_cli(&local);
+    fake_cli(&tools);
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let resolve = |cwd: &Path| prepare_with(&mut claude(cwd), &SearchPaths::default(), false, || Some(link.to_str().unwrap().into()), &places(&home)).map(PathBuf::from);
+    link_folder(&local, &link);
+    let linked = [&project, &home, &tools].map(|cwd| resolve(cwd));
+    #[cfg(unix)]
+    fs::remove_file(&link).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(&link).unwrap();
+    link_folder(&tools, &link);
+    let moved = resolve(&project);
+    fs::remove_dir_all(&home).unwrap();
+    for result in linked {
+        assert_eq!(result.unwrap_err().kind, HostErrorKind::NotFound);
+    }
+    assert!(moved.is_ok(), "{moved:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn npm_links_in_the_personal_bin_still_start_their_package() {
+    let home = env::temp_dir().join(format!("syntra-npm-links-{}", std::process::id()));
+    let project = home.join("work/app");
+    let bin = home.join("node_modules/.bin");
+    let package = fake_cli(&home.join("node_modules/tool"));
+    let foreign = fake_cli(&project.join("tool"));
+    fs::create_dir_all(&bin).unwrap();
+    let resolve = |cwd: &Path| prepare_with(&mut claude(cwd), &SearchPaths::default(), false, || Some(bin.to_str().unwrap().into()), &places(&home)).map(PathBuf::from);
+    std::os::unix::fs::symlink(&package, bin.join("claude")).unwrap();
+    let started = [&project, &home].map(|cwd| resolve(cwd));
+    fs::remove_file(bin.join("claude")).unwrap();
+    std::os::unix::fs::symlink(&foreign, bin.join("claude")).unwrap();
+    let rejected = resolve(&project);
+    fs::remove_dir_all(&home).unwrap();
+    for result in started {
+        assert_eq!(result.unwrap(), package);
+    }
+    assert!(rejected.is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_remembered_launcher_that_became_a_desktop_app_is_not_started() {
+    static PROBES: AtomicUsize = AtomicUsize::new(0);
+    let home = env::temp_dir().join(format!("syntra-became-desktop-{}", std::process::id()));
+    let [bin, old, desktop] = ["bin", "old", "Programs/Claude"].map(|folder| home.join(folder));
+    let file = fake_cli(&old);
+    link_folder(&old, &bin);
+    let mut places = places(&home);
+    places.usable = |_| {
+        PROBES.fetch_add(1, Ordering::SeqCst);
+        true
+    };
+    places.local = Some(home.clone());
+    let cache = SearchPaths::default();
+    let resolve = |refresh| prepare_with(&mut claude(&home), &cache, refresh, || Some(bin.to_str().unwrap().into()), &places).map(PathBuf::from);
+    let first = resolve(false);
+    let remembered = resolve(false);
+    let probes = PROBES.load(Ordering::SeqCst);
+    fs::write(&file, program(2)).unwrap();
+    let windowed = resolve(false);
+    let checked = resolve(true);
+    fs::write(&file, program(3)).unwrap();
+    let restored = resolve(false);
+    fake_cli(&desktop);
+    fs::remove_dir(&bin).unwrap();
+    link_folder(&desktop, &bin);
+    let application = resolve(false);
+    let total = PROBES.load(Ordering::SeqCst);
+    fs::remove_dir_all(&home).unwrap();
+    assert_eq!([first.unwrap(), remembered.unwrap(), restored.unwrap()], [(); 3].map(|_| bin.join("claude.exe")));
+    assert_eq!(windowed.unwrap_err().kind, HostErrorKind::Unsupported);
+    assert_eq!(checked.unwrap_err().kind, HostErrorKind::Unsupported);
+    assert_eq!(application.unwrap_err().message, "claude desktop only");
+    assert_eq!((probes, total), (1, 1));
 }

@@ -47,11 +47,40 @@ impl SearchPaths {
     }
 }
 
-pub(crate) fn agent_path() -> String {
-    let path = PATHS.get(true, search_path).0.value;
+pub(crate) struct Installation {
+    pub launch: Launch,
+    pub dirs: Vec<PathBuf>,
+    pub inventory: syntra_core::maintenance::Inventory,
+}
+
+impl Installation {
+    pub fn new(name: &str, path: Option<String>, refresh: bool) -> Result<Self, HostError> {
+        let places = Places::current();
+        let own = path.or_else(isolated_path);
+        let default_search = own.is_none();
+        let path = own.unwrap_or_else(|| default_path(&PATHS.get(refresh, search_path).0.value, &places));
+        let search = Search::new(name, &places.home, &path, default_search, &places)?;
+        let launch = Launch { program: Program::Named(name.into()), args: Vec::new(), cwd: facts().home, env: vec![("PATH".into(), Some(search.path.clone()))] };
+        Ok(Self { launch, dirs: search.dirs.clone(), inventory: discovery::inventory(search) })
+    }
+}
+
+fn default_path(path: &str, places: &Places) -> String {
     #[cfg(unix)]
-    let path = with_local(&path, &linux::home());
-    path
+    return with_local(path, &places.home);
+    #[cfg(windows)]
+    {
+        let _ = places;
+        path.into()
+    }
+}
+
+pub(crate) fn own_path(envs: &[(String, Option<String>)]) -> Option<String> {
+    envs.iter().rev().find(|(k, _)| is_path(k)).map(|(_, value)| value.clone().unwrap_or_default())
+}
+
+fn isolated_path() -> Option<String> {
+    env::var_os("SYNTRA_PATH_ONLY").map(|_| env::var("PATH").unwrap_or_default())
 }
 
 #[cfg(windows)]
@@ -125,9 +154,9 @@ fn is_path(key: &str) -> bool {
 }
 
 fn prepare_provider(name: &str, cwd: &Path, launch: &mut Launch, cache: &SearchPaths, refresh: bool, read: impl Fn() -> Option<String>, places: &Places) -> Result<String, HostError> {
-    let strict = env::var_os("SYNTRA_PATH_ONLY").is_some();
-    let override_path = launch.env.iter().rev().find(|(k, _)| is_path(k)).map(|(_, value)| value.clone().unwrap_or_default()).or_else(|| strict.then(|| env::var("PATH").unwrap_or_default()));
-    let explicit = discovery::explicit(name, &launch.env, places.system && !strict);
+    let isolated = isolated_path();
+    let explicit = discovery::explicit(name, &launch.env, places.system && isolated.is_none());
+    let override_path = own_path(&launch.env).or(isolated);
     let default_search = override_path.is_none() && explicit.is_none();
     let (mut path, mut fresh) = match override_path {
         Some(value) => (CachedPath { value, fallback: false }, true),
@@ -136,9 +165,8 @@ fn prepare_provider(name: &str, cwd: &Path, launch: &mut Launch, cache: &SearchP
     let previous = if default_search { cache.selected.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned() } else { None };
     let mut selected = previous.as_ref().filter(|s| !refresh || !s.fallback && s.launcher.is_file()).map(|s| s.launcher.clone());
     loop {
-        #[cfg(unix)]
         if default_search {
-            path.value = with_local(&path.value, &places.home);
+            path.value = default_path(&path.value, places);
         }
         let mut search = Search::new(name, cwd, &path.value, default_search, places)?;
         launch.env.retain(|(k, _)| !is_path(k));
