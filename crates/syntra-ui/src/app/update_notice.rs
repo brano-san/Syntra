@@ -176,7 +176,6 @@ impl App {
         let primary = match request {
             Some(Request::Install) => ui.say("Update and restart", "Обновить и перезапустить").to_owned(),
             Some(Request::Cancel) => ui.say("Cancel", "Отменить").to_owned(),
-            Some(Request::WhenSafe) => ui.say("Update when safe", "После завершения задач").to_owned(),
             Some(_) => self.update_primary().name,
             None => String::new(),
         };
