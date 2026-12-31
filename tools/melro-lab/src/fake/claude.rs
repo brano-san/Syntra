@@ -548,9 +548,9 @@ impl Claude {
                 }
                 self.answer("started")
             }
-            "slow" => {
+            "slow" | "stream" | "burst" => {
                 self.start(json!({"type":"text","text":""}))?;
-                self.slow = Some(Slow::new(arg));
+                self.slow = Some(Slow::paced(op, arg));
                 Ok(())
             }
             "long-line" => {
@@ -614,7 +614,7 @@ impl Driver for Claude {
     fn tick(&mut self) -> io::Result<Option<Instant>> {
         let now = Instant::now();
         if let Some(mut slow) = self.slow.take() {
-            if slow.end <= now {
+            if slow.finished(now) {
                 if let Some(key) = self.messages.last() {
                     self.end_text(key, &slow.text, false)?;
                 }

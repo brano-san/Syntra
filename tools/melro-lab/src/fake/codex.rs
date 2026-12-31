@@ -492,8 +492,8 @@ impl Chat {
                 self.late = Some((self.turn.clone(), self.command(COMMAND)?));
                 self.answer("started")
             }
-            "slow" => {
-                self.slow = Some((self.message("final_answer")?, Slow::new(arg)));
+            "slow" | "stream" | "burst" => {
+                self.slow = Some((self.message("final_answer")?, Slow::paced(op, arg)));
                 Ok(())
             }
             "agents" | "nested" | "tasks" => {
@@ -612,7 +612,7 @@ impl Chat {
     fn tick(&mut self, limits: &Value) -> io::Result<Option<Instant>> {
         let now = Instant::now();
         if let Some((item, slow)) = &mut self.slow {
-            if slow.end <= now {
+            if slow.finished(now) {
                 item["text"] = std::mem::take(&mut slow.text).into();
                 if let Some((item, _)) = self.slow.take() {
                     send(self.completed(&self.turn, item))?;

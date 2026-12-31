@@ -19,6 +19,9 @@ serde_json.workspace = true
 image-webp.workspace = true
 png.workspace = true
 
+[dev-dependencies]
+melro-lab = { path = "../../tools/melro-lab" }
+
 [lints]
 workspace = true
 
