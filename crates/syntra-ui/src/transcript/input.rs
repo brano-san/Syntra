@@ -174,6 +174,15 @@ impl TranscriptView {
         self.interact.questions.hides(answer, status)
     }
 
+    fn plain_answer(&self, id: u64, status: &SessionStatus) -> Option<(BlockId, usize)> {
+        let Action::Edit(block, q) = self.interact.hits.iter().find(|h| h.id == id)?.action else { return None };
+        Some((block, q)).filter(|answer| self.state.stream.is_none() && !self.interact.questions.hides(*answer, status))
+    }
+
+    pub(crate) fn editable_answer(&self, id: u64, status: &SessionStatus) -> bool {
+        self.plain_answer(id, status).is_some()
+    }
+
     fn answer_id(&self, (block, q): (BlockId, usize)) -> u64 {
         Action::Edit(block, q).key(cache::hash((self.id, block)), 0)
     }
@@ -862,6 +871,19 @@ impl TranscriptView {
                     self.interact.questions.choose(b, q, None, ctx.status);
                     self.interact.questions.replace(block, q, value);
                 }
+            }
+            Event::A11ySelect { id, start, end } => {
+                let Some((block, q)) = self.plain_answer(id, ctx.status) else { return r };
+                let Some(editor) = self.interact.questions.editor((block, q)).filter(|e| start <= end && end <= e.draft.text.len()) else { return r };
+                editor.select(start, false);
+                editor.select(end, true);
+                self.leave_prompts();
+                self.interact.questions.focus_edit(block, q);
+                self.interact.keyboard = Some(Action::Edit(block, q));
+            }
+            Event::A11yScrollText { id, at, top } => {
+                let Some(editor) = self.plain_answer(id, ctx.status).and_then(|answer| self.interact.questions.editor(answer)) else { return r };
+                editor.scroll_to(at, top);
             }
             Event::A11yInvoke(id) => {
                 let Some(a) = self.interact.hits.iter().find(|h| h.id == id).map(|h| h.action.clone()) else { return r };

@@ -100,7 +100,7 @@ fn side_requests(a: &mut App) -> usize {
 fn next_turn(a: &mut App, id: SessionId, turn: &str) {
     a.chats.get_mut(&id).unwrap().status.turn.as_mut().unwrap().id = turn.into();
 }
-fn compose(a: &mut App, cx: &mut Window, text: &str) {
+pub(super) fn compose(a: &mut App, cx: &mut Window, text: &str) {
     a.event(Event::CompositionStart, cx);
     a.event(Event::Preedit(Preedit { text: text.into(), cursor: None }), cx);
 }

@@ -668,6 +668,7 @@ impl App {
             A::RunCodex(id, _) | A::RunSeparateReview(id, _) | A::CodexExtra(id, ..) | A::Resend(id, ..) => Some(PasteTarget::Chat(*id)),
             A::SendShared(review) => Some(PasteTarget::Chat(review.session)),
             A::Save | A::AddContext(..) | A::CreateBranch(..) | A::Recover(_, true) | A::RunUtility(_) | A::RunRemote(_) | A::RunSlash(_) => self.popup.as_ref().map(|p| PasteTarget::Dialog(p.field)),
+            A::Stats(op) if !matches!(op, statistics::Op::Menu(_)) => self.popup.as_ref().filter(|p| matches!(&p.kind, Panel::Stats(menu) if menu.editable())).map(|p| PasteTarget::Dialog(p.field)),
             _ => None,
         };
         if commit.is_some_and(|target| self.refuse_paste_commit(target)) {

@@ -672,7 +672,7 @@ fn peer_review_opens_an_editable_request_and_never_sends_it() {
     }
 }
 
-fn import_listing_rows(dirs: &[&str]) -> Listing {
+pub(super) fn import_listing_rows(dirs: &[&str]) -> Listing {
     let mut listing = Listing::default();
     for (i, &directory) in dirs.iter().enumerate() {
         listing.rows.push(Arc::new(Preview {
@@ -692,7 +692,7 @@ fn import_listing_rows(dirs: &[&str]) -> Listing {
     }
     listing
 }
-fn browse_import(app: &mut App, listing: Listing) -> u64 {
+pub(super) fn browse_import(app: &mut App, listing: Listing) -> u64 {
     app.choose_import(Pick::Provider(ProviderKind::Codex));
     let request = app.take_effects().into_iter().rev().find_map(|e| if let Effect::BrowseImport { request, .. } = e { Some(request) } else { None }).unwrap();
     app.import_listing(request, listing);
@@ -733,6 +733,9 @@ fn import_exact_paths_manual_reset_refresh_and_removed_destination_retry() {
     changed.rows.reverse();
     let listed = browse_import(&mut app, changed);
     app.choose_import(Pick::Sort(true));
+    app.choose_import(Pick::Import);
+    assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::ImportOne { .. })));
+    app.choose_import(Pick::Set(Some(0), D::None));
     app.choose_import(Pick::Import);
     app.choose_import(Pick::Import);
     for (i, p) in [(7, 0), (6, 0), (5, 7), (4, 0), (3, 0), (2, 7), (1, 0)] {

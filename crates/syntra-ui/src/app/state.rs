@@ -1360,8 +1360,34 @@ fn statistics_weight(report: &syntra_core::statistics::Report) -> usize {
     size_of_val(report) + report.zone.capacity() + report.first.capacity() + report.from.capacity() + report.to.capacity() + groups.chain(chart).chain(choices).chain(history).chain(report.days.keys().map(series)).sum::<usize>()
 }
 
+fn target_weight(target: &Target) -> usize {
+    match target {
+        Target::Local => 0,
+        Target::Wsl(wsl) => wsl.registration.len() + wsl.user.len() + wsl.distro.len(),
+    }
+}
+
+fn interruption_weight(wait: &Interruption) -> usize {
+    let limit = &wait.limit;
+    let strings = [&limit.account, &wait.model, &wait.version, &wait.executable].into_iter().flatten().chain([&limit.limit_id]).chain(&limit.blocking_ids).chain(wait.mark.as_ref().map(|mark| &mark.relative));
+    let facts =
+        wait.facts.as_deref().map_or(0, |facts| size_of_val(facts) + facts.os.capacity() + facts.user.capacity() + facts.home.capacity() + facts.helper_version.capacity() + [&facts.registration, &facts.distro].into_iter().flatten().map(String::capacity).sum::<usize>());
+    size_of::<Interruption>()
+        + strings.map(String::capacity).sum::<usize>()
+        + limit.windows.capacity() * size_of::<u32>()
+        + limit.blocking_ids.capacity() * size_of::<String>()
+        + [&limit.turn, &wait.generation, &wait.external].into_iter().map(|id| id.as_str().len()).sum::<usize>()
+        + target_weight(&wait.scope.target)
+        + target_weight(&wait.root.target)
+        + wait.root.path.len()
+        + settings_weight(&wait.settings)
+        + settings_weight(&wait.applied)
+        + facts
+}
+
 fn quota_weight(quota: &QuotaCache) -> usize {
-    quota.entries().iter().map(|e| size_of::<QuotaEntry>() + e.buckets.capacity() * size_of::<Measured>() + e.account.as_ref().map_or(0, String::capacity) + e.plan.as_ref().map_or(0, String::capacity)).sum()
+    quota.continuations.iter().map(interruption_weight).sum::<usize>()
+        + quota.entries().iter().map(|e| size_of::<QuotaEntry>() + e.buckets.capacity() * size_of::<Measured>() + e.account.as_ref().map_or(0, String::capacity) + e.plan.as_ref().map_or(0, String::capacity)).sum::<usize>()
 }
 
 fn weight(u: &Update) -> usize {

@@ -32,13 +32,26 @@ fn bytes(size: u64, ru: bool) -> String {
 }
 impl App {
     pub(in crate::app) fn import_focus(&self) -> Option<Action> {
-        self.importing.focus.clone()
+        let s = &self.importing;
+        let row = s.menu.filter(|_| s.field().is_none()).and_then(|menu| self.import_options(menu).into_iter().nth(s.cursor));
+        row.map_or_else(|| s.focus.clone(), |row| Some(A::Import(row.2)))
+    }
+    pub(in crate::app) fn focus_import(&mut self, action: Action) {
+        if let Some(menu) = self.importing.menu {
+            match self.import_options(menu).iter().position(|row| matches!(&action, A::Import(choice) if *choice == row.2)) {
+                Some(row) => self.importing.cursor = row,
+                None if action == A::Import(C::Close) => return,
+                None => self.importing.menu = None,
+            }
+        }
+        self.importing.focus_control(action);
     }
     fn destination_label(&self, d: D) -> String {
         let l = self.lang();
         match d {
             D::Automatic => if l.0 { "Автоматически по папке" } else { "Automatic by folder" }.into(),
             D::None => l.t(L::NoProject).to_owned(),
+            D::Ambiguous => if l.0 { "Выберите проект" } else { "Choose a project" }.into(),
             D::Folder(id, _) => self.projects.iter().find(|p| p.id == id && !p.archived).map_or_else(|| if l.0 { "Замените проект" } else { "Replace project" }.into(), |p| if p.name.is_empty() { self.project_label(p) } else { p.name.clone() }),
         }
     }
@@ -164,6 +177,11 @@ impl App {
                 self.tabbed = true;
             }
             Key::Enter if field == Some(Field::Dialog(s.jump.id)) => {
+                let jump = s.jump.id;
+                if self.refuse_paste_commit(PasteTarget::Dialog(jump)) {
+                    return true;
+                }
+                let s = &mut self.importing;
                 if let Ok(n) = s.jump.text().parse::<usize>() {
                     s.position(n.saturating_sub(1));
                 }
@@ -700,12 +718,12 @@ impl App {
             let expanded = s.expanded == Some(i);
             let d = s.destination(i);
             let issue = !s.valid(d, &self.projects);
-            let hint = if issue {
+            let hint = if d == D::Ambiguous {
+                Some(say("Several matches · choose project", "Несколько совпадений · выберите проект").to_string())
+            } else if issue {
                 Some(say("Choose another project", "Выберите другой проект").to_string())
             } else if let Some(msg) = s.errors.get(&i) {
                 Some(l.pick(msg).into_owned())
-            } else if s.ambiguous.contains(&i) && !s.manual.contains_key(&i) && s.batch == D::Automatic {
-                Some(say("Several matches · choose project", "Несколько совпадений · выберите проект").into())
             } else if s.existing.contains_key(&i) || s.results.contains_key(&i) {
                 Some(say("Already present", "Уже есть").into())
             } else if e.lineage.forked_from.is_some() {

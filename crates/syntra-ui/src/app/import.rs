@@ -44,6 +44,7 @@ pub(super) enum Destination {
     Automatic,
     None,
     Folder(ProjectId, WorkspaceId),
+    Ambiguous,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Menu {
@@ -123,7 +124,6 @@ pub(super) struct State {
     manual: HashMap<usize, Destination>,
     frozen: HashMap<usize, Destination>,
     resolved: Vec<Destination>,
-    ambiguous: HashSet<usize>,
     hidden: usize,
 }
 
@@ -200,7 +200,7 @@ impl State {
     fn hidden(&mut self) {
         self.frozen.retain(|i, _| self.selected.contains(i));
         for &i in &self.selected {
-            if let Some(&d) = self.resolved.get(i) {
+            if let Some(&d) = self.resolved.get(i).filter(|d| **d != Destination::Ambiguous) {
                 self.frozen.entry(i).or_insert(d);
             }
         }
@@ -224,15 +224,11 @@ impl State {
         let query = self.search.text().to_lowercase();
         let names = projects.iter().filter(|p| !p.archived && !query.is_empty() && p.name.to_lowercase().contains(&query)).map(|p| p.id).collect::<HashSet<_>>();
         self.matches.clear();
-        self.ambiguous.clear();
         self.resolved.clear();
         for (i, e) in self.listing.rows.iter().enumerate() {
             let dest = match by_path.get(&normalized(&target, &e.source.directory)) {
                 Some(Some((p, w))) => Destination::Folder(*p, *w),
-                Some(None) => {
-                    self.ambiguous.insert(i);
-                    Destination::None
-                }
+                Some(None) => Destination::Ambiguous,
                 None => Destination::None,
             };
             self.resolved.push(dest);
@@ -263,7 +259,8 @@ impl State {
     fn valid(&self, d: Destination, projects: &[Project]) -> bool {
         match d {
             Destination::Folder(id, w) => projects.iter().any(|p| p.id == id && !p.archived && p.workspaces.iter().any(|ws| ws.id == w && &ws.root.target == self.target() && !ws.root.path.is_empty())),
-            _ => true,
+            Destination::Ambiguous => false,
+            Destination::Automatic | Destination::None => true,
         }
     }
     fn reset_batch(&mut self) {
@@ -344,7 +341,7 @@ impl App {
         let root = &group.workspace.root;
         let path = normalized(&root.target, &root.path);
         let owners = self.projects.iter().filter(|p| !p.archived && p.workspaces.iter().any(|w| w.root.target == root.target && normalized(&root.target, &w.root.path) == path)).count();
-        let batch = if owners == 1 { Destination::Folder(project, group.workspace.id) } else { Destination::Automatic };
+        let batch = if owners == 1 { Destination::Folder(project, group.workspace.id) } else { Destination::Ambiguous };
         self.importing = State { source: Some(root.target.clone()), batch, provider: Some(group.provider), request: Some(request), discovered: Some((group.provider, group.workspace.id)), ..Default::default() };
         let listing = group.listing.clone();
         self.import_listing(request, listing);
@@ -429,6 +426,15 @@ impl App {
         if running && !matches!(choice, Choice::Cancel | Choice::Expand(_) | Choice::Page(_) | Choice::Close) {
             return;
         }
+        let field = match choice {
+            Choice::SelectAll | Choice::SelectPage => Some(s.search.id),
+            Choice::Set(..) if s.menu.is_some() => Some(s.filter.id),
+            _ => None,
+        };
+        if field.is_some_and(|id| self.refuse_paste_commit(PasteTarget::Dialog(id))) {
+            return;
+        }
+        let s = &mut self.importing;
         self.preferences.query = false;
         let previous = s.menu.take();
         if !matches!(choice, Choice::Close) {
@@ -563,6 +569,21 @@ impl App {
                     return;
                 }
                 ids.sort_unstable();
+                let unclear = ids.iter().filter(|&&i| s.destination(i) == Destination::Ambiguous).count();
+                if unclear > 0 {
+                    if let Some(at) = s.matches.iter().position(|&i| ids.contains(&i) && s.destination(i) == Destination::Ambiguous) {
+                        s.position(at / PAGE);
+                        s.reveal = s.matches.get(at).copied();
+                        s.focus = s.reveal.map(|i| A::Import(Choice::Menu(Menu::Destination(Some(i)))));
+                    }
+                    let ru = self.lang().0;
+                    self.error(if ru {
+                        format!("Папка чата есть в нескольких проектах. Выберите проект или «Без проекта». Чатов без выбора: {unclear}.")
+                    } else {
+                        format!("The folder of a chat belongs to several projects. Choose a project or “No project”. Chats without a choice: {unclear}.")
+                    });
+                    return;
+                }
                 s.selected.extend(&ids);
                 s.remaining = ids.into();
                 s.clear_report();
@@ -582,6 +603,7 @@ impl App {
             let d = s.destination(i);
             let pair = match d {
                 Destination::Folder(p, w) => self.projects.iter().find(|it| it.id == p && !it.archived).and_then(|it| it.workspaces.iter().find(|ws| ws.id == w && &ws.root.target == s.target() && !ws.root.path.is_empty())).map(|ws| (p, ws.clone())),
+                Destination::Ambiguous => None,
                 _ => Some((ProjectId(0), Workspace { id: WorkspaceId::fresh(), root: TargetPath { target: s.target().clone(), path: "".into() } })),
             };
             let Some((project, workspace)) = pair else {

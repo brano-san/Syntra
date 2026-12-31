@@ -406,7 +406,7 @@ fn unavailable_settings_cannot_mutate_saved_preferences() {
     }
 }
 
-fn interruption(meta: &SessionMeta, phase: LimitPhase, resets_at_ms: Option<i64>, resumable: bool) -> Interruption {
+pub(super) fn interruption(meta: &SessionMeta, phase: LimitPhase, resets_at_ms: Option<i64>, resumable: bool) -> Interruption {
     Interruption {
         session: meta.id,
         generation: "wait".into(),

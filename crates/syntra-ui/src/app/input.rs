@@ -830,7 +830,7 @@ impl App {
             }
             self.focus_field(field);
         } else if matches!(a, Action::Import(_)) {
-            self.importing.focus_control(a);
+            self.focus_import(a);
             self.preferences.query = false;
         } else if let Some(index) = pop.entries.iter().position(|i| i.action == a && a != Action::Disabled) {
             pop.selected = index;
@@ -1184,8 +1184,13 @@ impl App {
                 }
             }
             if toggling {
+                let chosen = p.entries.get(p.selected).map(|i| i.action.clone()).filter(|_| !repeat);
+                let field = p.field;
                 self.spent_key = Some(Space);
-                if let Some(Action::Stats(op)) = p.entries.get(p.selected).map(|i| i.action.clone()).filter(|_| !repeat) {
+                if self.refuse_paste_commit(PasteTarget::Dialog(field)) {
+                    return;
+                }
+                if let Some(Action::Stats(op)) = chosen {
                     self.stats_action(op, Rect::default(), cx);
                 }
                 return;
@@ -2472,9 +2477,16 @@ impl App {
                         }
                     }
                 } else if let Some(session) = self.doc_nodes.get(&id).copied().filter(|_| self.popup.is_none()) {
-                    self.focus_session(session);
-                    self.focus = Region::Document;
-                    self.focused = None;
+                    if let Event::A11ySelect { .. } | Event::A11yScrollText { .. } = e {
+                        if self.chats.get(&session).is_none_or(|chat| chat.current().is_none_or(|s| !s.view.editable_answer(id, &chat.status))) {
+                            return;
+                        }
+                    }
+                    if !matches!(e, Event::A11yScrollText { .. }) {
+                        self.focus_session(session);
+                        self.focus = Region::Document;
+                        self.focused = None;
+                    }
                     self.doc_event(session, &e, cx);
                 }
             }
