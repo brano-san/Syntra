@@ -355,3 +355,47 @@ fn a_probe_gets_the_full_time_for_its_own_usage_read_within_an_overall_bound() {
         assert_eq!(usage(&log, new).len(), 1, "{case:?}");
     }
 }
+
+#[test]
+fn a_manual_refresh_does_not_cancel_the_read_of_a_new_process() {
+    let usage = |log: &Log, connection: ConnectionId| -> Vec<Value> { log.lines().iter().filter(|(id, _)| *id == connection).map(|(_, bytes)| serde_json::from_slice::<Value>(bytes).unwrap()).filter(|v| v["request"]["subtype"] == "get_usage").collect() };
+    for answered in [true, false] {
+        let (mut e, log) = engine();
+        e.ports.adapters = Box::new(crate::boot::Adapters);
+        e.settings.codex = false;
+        e.connect(Target::Local);
+        ready(&mut e);
+        e.effect(Effect::RecheckProvider { target: Target::Local, provider: ProviderKind::Claude });
+        let new = *e.processes.iter().find(|(_, p)| p.catalog_owner && p.probe_until.is_some()).unwrap().0;
+        e.host_event(HostEvent::Spawned { connection: new, executable: "new".into() });
+        advance(&mut e, 1000);
+        let scope = QuotaScope { provider: ProviderKind::Claude, target: Target::Local, login: None };
+        e.check_usage(scope.clone(), e.quota.profile(&scope), 77);
+        let checked = |log: &Log| log.ui.lock().unwrap().iter().find_map(|u| if let Update::QuotaChecked { request: 77, success } = u { Some(*success) } else { None });
+        for _ in 1..10 {
+            advance(&mut e, 1000);
+        }
+        e.written(new, None);
+        let init = json!({"account":{"apiProvider":"firstParty","tokenSource":"oauth"},"capabilities":["get_usage_detached_v1"]});
+        reply(&mut e, new, json!({"type":"control_response","response":{"request_id":"init","subtype":"success","response":init}}));
+        e.written(new, None);
+        let asked = usage(&log, new);
+        assert_eq!(asked.len(), 1);
+        for _ in 10..20 {
+            advance(&mut e, 1000);
+        }
+        assert_eq!(checked(&log), None);
+        if answered {
+            reply(&mut e, new, json!({"type":"control_response","response":{"request_id":asked[0]["request_id"],"subtype":"success","response":{"rate_limits_available":true}}}));
+            let status = last_status(&log, ProviderKind::Claude, &Target::Local);
+            assert!(matches!(&status, ProviderSetup::Ready { executable, .. } if executable == "new"), "{status:?}");
+        } else {
+            for _ in 20..25 {
+                advance(&mut e, 1000);
+            }
+            assert!(matches!(last_status(&log, ProviderKind::Claude, &Target::Local), ProviderSetup::Failed { .. }));
+        }
+        assert_eq!(checked(&log), Some(answered));
+        assert!(!e.processes.contains_key(&new) && e.checks.is_empty());
+    }
+}

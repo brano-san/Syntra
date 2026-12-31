@@ -1458,6 +1458,10 @@ fn a_refused_message_or_queue_keeps_the_plan() {
         let (mut e, log) = setup(ProviderKind::Claude, Policy::Automatic);
         interrupt(&mut e, A, "one", 100_000);
         e.effect(Effect::Submit(Submission { settings: settings.clone(), ..submit(A) }));
+        assert_eq!(phase(&e), Some(Phase::Automatic));
+        if !refused {
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        }
         assert_eq!(phase(&e), refused.then_some(Phase::Automatic), "submit refused={refused}");
 
         let (mut e, log) = {
@@ -1493,4 +1497,52 @@ fn a_turn_whose_stop_was_refused_plans_no_continuation() {
         stop_at_limit(&mut e, A, "one", 4000);
         assert_eq!(phase(&e), (!stopped).then_some(Phase::Automatic));
     }
+}
+
+#[test]
+fn a_command_that_leaves_the_catalogue_while_it_is_saved_keeps_the_plan() {
+    for withdrawn in [true, false] {
+        for due in [false, true] {
+            let (mut e, log, conn) = claude_slash::start_claude();
+            log.limit_account.store(123, Ordering::Release);
+            e.settings.limit_policy = Policy::Automatic;
+            e.quota.continuations.push(planned(ProviderKind::Claude, &e));
+            let submission = Submission { text: "/orchard:check".into(), ..submit(A) };
+            e.effect(Effect::ConfirmedSlash { revision: 0, connection: conn, submission });
+            assert_eq!(phase(&e), Some(Phase::Automatic));
+            if due {
+                advance(&mut e, 200_000);
+                assert_eq!(phase(&e), Some(Phase::Automatic));
+                assert!(e.looks().is_empty());
+            }
+            if withdrawn {
+                e.call(conn, |a, out| a.line(2, br#"{"type":"system","subtype":"commands_changed","commands":[]}"#, out));
+            }
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+            assert_eq!(log.lines().is_empty(), withdrawn);
+            assert_eq!(phase(&e), withdrawn.then_some(Phase::Automatic));
+        }
+    }
+}
+
+#[test]
+fn a_message_during_the_last_check_stops_the_check_and_sends_no_continuation() {
+    let (mut e, log) = stopped(ProviderKind::Claude, Policy::Automatic, Some(first(ProviderKind::Claude)), 0);
+    inspected(&mut e);
+    advance(&mut e, 1000);
+    until_reserved(&mut e, &log);
+    let reserve = log.ticket(|w| matches!(w, Write::Reserve(..)));
+    e.effect(Effect::Submit(submit(A)));
+    assert_eq!(phase(&e), Some(Phase::Automatic));
+    ack(&mut e, reserve);
+    assert!(e.looks().is_empty());
+    assert_eq!(sends(&log), 0);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!((sends(&log), phase(&e)), (1, None));
+}
+
+fn planned(provider: ProviderKind, target: &Engine) -> syntra_core::quota::Interruption {
+    let (mut e, _) = setup(provider, Policy::Automatic);
+    interrupt(&mut e, A, "one", 100_000);
+    syntra_core::quota::Interruption { interrupted_ms: target.ms, ..e.quota.continuations.remove(0) }
 }

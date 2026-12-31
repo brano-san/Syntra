@@ -242,7 +242,7 @@ impl Engine {
             s.state.question_message(&sub.message, answers.clone());
         }
         s.pending = Some(Pending { submission: sub, confirmed_slash, through, submitted: false, acknowledged: false, git: GitPreparation::Initial });
-        self.replace_wait(id);
+        self.suspend_check(id);
         self.publish_one(id);
     }
 
@@ -344,9 +344,14 @@ impl Engine {
         if !steering {
             s.unconfirmed = Some(queue::Unconfirmed::new(message.clone()));
         }
-        s.waiting = Some(message);
-        let now = self.ms;
-        self.call(conn, |a, out| a.command(now, id, command, out));
+        s.waiting = Some(message.clone());
+        let Some(p) = self.processes.get_mut(&conn) else { return };
+        let mut out = Outbox::default();
+        p.adapter.command(self.ms, id, command, &mut out);
+        if !out.events.iter().any(|r| r.session == id && matches!(&r.event, AgentEvent::CommandRejected { message: Some(key), .. } if *key == message)) {
+            self.replace_wait(id);
+        }
+        self.route(conn, out);
     }
 
     pub(super) fn command(&mut self, envelope: CommandEnvelope) {

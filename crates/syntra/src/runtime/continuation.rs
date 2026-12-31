@@ -235,6 +235,15 @@ impl Engine {
         }
     }
 
+    pub(super) fn suspend_check(&mut self, id: SessionId) {
+        self.continuation.checks.remove(&id);
+        if self.continuation.attempts.get(&id).is_some_and(|a| !a.sent) {
+            self.release_attempt(id);
+            self.save_limits();
+            self.reconcile_limits();
+        }
+    }
+
     pub(super) fn replace_wait(&mut self, id: SessionId) {
         if !self.continuation.attempts.get(&id).is_some_and(|a| a.sent) || self.wait(id).is_some_and(|w| w.phase == Phase::Review) {
             self.forget_wait(id);
@@ -451,7 +460,7 @@ impl Engine {
         if let Some(check) = self.continuation.checks.get(&w.session) {
             return Some(check.until);
         }
-        if !w.phase.scheduled() {
+        if !w.phase.scheduled() || self.sessions.get(&w.session).is_some_and(|s| s.pending.is_some()) {
             return None;
         }
         let retry = self.continuation.retries.get(&w.session).map(|retry| retry.after);

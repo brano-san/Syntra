@@ -268,8 +268,12 @@ impl Engine {
         self.usage_done(scope, false);
     }
 
+    fn check_deadline(&self, scope: &QuotaScope, asked_until: Instant) -> Instant {
+        self.refresh.get(scope).and_then(|state| state.flight).map_or(asked_until, |(_, _, read_until)| asked_until.max(read_until))
+    }
+
     pub(super) fn quota_deadline(&self) -> Option<Instant> {
-        self.timers().map(|(_, at)| at).chain(self.checks.values().map(|(_, at)| *at)).min()
+        self.timers().map(|(_, at)| at).chain(self.checks.iter().map(|(scope, (_, at))| self.check_deadline(scope, *at))).min()
     }
 
     pub(super) fn quotas(&mut self) {
@@ -288,7 +292,7 @@ impl Engine {
                 self.refresh_scope(scope);
             }
         }
-        let expired: Vec<_> = self.checks.iter().filter(|(_, (_, at))| self.now >= *at).map(|(s, _)| s.clone()).collect();
+        let expired: Vec<_> = self.checks.iter().filter(|(scope, (_, at))| self.now >= self.check_deadline(scope, *at)).map(|(s, _)| s.clone()).collect();
         for scope in expired {
             self.usage_timeout(&scope);
         }
