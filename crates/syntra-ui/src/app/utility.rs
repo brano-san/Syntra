@@ -282,7 +282,13 @@ impl App {
                     )
                 }
             }
-            Utility::Daemon(_) => (say("Change the local Codex daemon. Stopping or restarting it can interrupt other clients.", "Изменить состояние службы Codex. Остановка и перезапуск могут прервать работу других клиентов."), say("Apply", "Применить")),
+            Utility::Daemon(op) if matches!(op.as_str(), "start" | "restart") => {
+                lines(&mut rows, say("Run this in the environment’s terminal so the daemon stays running.", "Выполните команду в терминале этой среды, чтобы служба продолжала работать."));
+                let command = format!("codex app-server daemon {op}");
+                rows.push(Item::new(&command, Action::CopyCommand(command.clone())).value(l.t(L::Copy)).decor(Decor::Command));
+                return rows;
+            }
+            Utility::Daemon(_) => (say("Stopping the Codex daemon can interrupt other clients.", "Остановка службы Codex может прервать работу других клиентов."), say("Stop", "Остановить")),
             Utility::Worktree(name) => {
                 rows.push(Item::new(d.root.path.as_ref(), Action::Disabled));
                 if !self.copy_place(d, name, &mut rows) {
@@ -370,7 +376,7 @@ impl App {
         let valid = |s: &str| !s.is_empty() && s.len() <= 128 && !s.starts_with(['.', '-']) && !s.ends_with('.') && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
         let reason = match &d.operation {
-            Utility::Daemon(a) if !matches!(a.as_str(), "version" | "start" | "stop" | "restart") => Some(say("Use /daemon with version, start, stop or restart.", "После /daemon укажите version, start, stop или restart.")),
+            Utility::Daemon(a) if !matches!(a.as_str(), "version" | "stop") => Some(say("Use /daemon version or /daemon stop. Start or restart in the terminal.", "Используйте /daemon version или /daemon stop. Запуск и перезапуск доступны в терминале.")),
             Utility::Report { description, .. } if description.is_empty() || description.len() > 8192 => Some(say("Enter a report description of up to 8 KiB.", "Введите описание отчёта объёмом до 8 КиБ.")),
             Utility::Cloud { prompt, .. } if d.title == L::UtilityEnvironment => (!valid(prompt)).then_some(l.t(L::InvalidUtilityName)),
             Utility::Cloud { prompt, .. } if prompt.is_empty() || prompt.len() > 16384 => Some(say("Enter a Codex Cloud task of up to 16 KiB.", "Введите задачу для Codex Cloud объёмом до 16 КиБ.")),

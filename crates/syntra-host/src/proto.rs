@@ -54,6 +54,16 @@ pub enum ToHost {
     Cancel { id: RequestId },
     Ping { nonce: u64 },
     Goodbye { grace_ms: u32 },
+    Probe { process: ProcessId, launch: Launch },
+}
+
+impl ToHost {
+    pub(crate) fn spawning(&self) -> Option<ProcessId> {
+        match self {
+            Self::Spawn { process, .. } | Self::Probe { process, .. } => Some(*process),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -103,12 +113,17 @@ pub enum Request {
     Maintenance { launch: Launch, provider: syntra_core::event::ProviderKind, install: Option<Box<syntra_core::maintenance::Ticket>> },
     ProcessUsage,
     ReadProfileImage { root: String, path: String, live: (syntra_core::event::ProviderKind, Option<String>), login: u64, at_ms: i64, offset: u64, expected: Option<ImageStamp> },
+    NpmDownload { launch: Launch, ticket: Box<syntra_core::maintenance::Ticket> },
 }
 
 impl Request {
     pub(crate) fn needs_copies(&self) -> bool {
         use syntra_core::{command::Utility, git::GitQuery};
         matches!(self, Self::ReadGit { query: GitQuery::Copies, .. } | Self::Utility { operation: Utility::WorktreeBranch(_), .. })
+    }
+
+    pub fn requires_npm_protection(&self) -> bool {
+        matches!(self, Self::NpmDownload { .. }) || matches!(self, Self::Maintenance { install: Some(ticket), .. } if ticket.method == syntra_core::maintenance::Method::Npm)
     }
 }
 
@@ -128,16 +143,24 @@ pub enum Reply {
     ImageBytes { bytes: Payload, stamp: ImageStamp },
     Maintenance(Box<syntra_core::maintenance::Report>),
     ProcessUsage(crate::usage::Snapshot),
+    NpmDownloaded { prefix: String },
 }
 
 impl FromHost {
     pub(crate) fn for_version(mut self, version: u16) -> Self {
         use syntra_core::git::{GitCoverage, GitData, GitFileKind};
+        use syntra_core::maintenance::{Issue, Method};
         if version < 11 {
             if let Self::Reply { result, .. } = &mut self {
                 let stats = match result {
                     Ok(Reply::GitChanges { stats: Some(stats), .. }) => stats,
                     Ok(Reply::GitData(GitData::Files(stats))) => stats.as_mut(),
+                    Ok(Reply::Maintenance(report)) => {
+                        if report.method == Method::Npm && report.ticket.take().is_some() {
+                            report.issue = Some(Issue::Manual);
+                        }
+                        return self;
+                    }
                     Ok(Reply::GitData(GitData::Notice(_))) => {
                         *result = Err(HostError::new(HostErrorKind::Unsupported, "invalid or changed Git selection"));
                         return self;
@@ -216,4 +239,6 @@ pub enum HostErrorKind {
     OutcomeUnknown,
     Unsupported,
     Io,
+    CliMissing(syntra_core::maintenance::InstallTools),
+    CliForeign(syntra_core::maintenance::InstallTools),
 }

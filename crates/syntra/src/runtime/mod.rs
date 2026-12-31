@@ -639,7 +639,8 @@ impl Engine {
                 self.failure(Some(session), syntra_core::phrase!("The message queue cannot be changed here. Open the chat and use its queue controls.", "Очередь сообщений нельзя изменить здесь. Откройте очередь в самом чате."))
             }
             Effect::Agent(cmd) => self.command(cmd),
-            Effect::Maintain { .. } | Effect::Utility { .. } | Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } | Effect::ListFonts(_) => self.job(effect),
+            Effect::Maintain { .. } | Effect::DownloadNpm { .. } | Effect::Utility { .. } | Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } | Effect::ListFonts(_) => self.job(effect),
+            Effect::CancelNpmDownload(request) => self.pool.cancel_download(request),
             Effect::CancelGallery { key, close } => {
                 self.pool.cancel_gallery(key, close);
                 self.storage.cancel_gallery(close);

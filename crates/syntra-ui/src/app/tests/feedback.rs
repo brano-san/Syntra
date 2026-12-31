@@ -336,7 +336,7 @@ fn resend_revalidates_the_session_after_attachment_checks() {
                 a.setup.insert(scope, model_setup("Other"));
             }
             "setup" => {
-                a.setup.insert(scope, ProviderSetup::Missing { searched: "fixture".into() });
+                a.setup.insert(scope, ProviderSetup::Missing { searched: "fixture".into(), tools: None });
             }
             "permissions" => chat.meta.settings.permissions = PermissionMode::Full,
             _ => unreachable!(),

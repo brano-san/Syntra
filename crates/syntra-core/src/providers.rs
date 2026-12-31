@@ -109,11 +109,19 @@ impl ProviderKind {
         }
     }
 
-    pub fn install_command(self) -> &'static str {
+    pub fn install_command(self) -> Option<&'static str> {
         match self {
-            Self::Claude => "npm install -g @anthropic-ai/claude-code@latest",
-            Self::Codex => "npm install -g @openai/codex",
-            Self::Acp(_) => "",
+            Self::Claude => Some("npm install -g @anthropic-ai/claude-code@latest"),
+            Self::Codex => Some("npm install -g @openai/codex"),
+            Self::Acp(_) => None,
+        }
+    }
+
+    pub fn winget_command(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some("winget install --id Anthropic.ClaudeCode -e"),
+            Self::Codex => Some("winget install --id OpenAI.Codex -e"),
+            Self::Acp(_) => None,
         }
     }
 

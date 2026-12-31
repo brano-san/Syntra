@@ -322,8 +322,8 @@ impl App {
         match self.setup.get(&(provider, target.clone(), None)) {
             Some(ProviderSetup::Ready { version, executable, .. }) => (version.as_ref().map_or_else(|| t(L::Ready).into(), |v| format!("{} · {v}", t(L::Ready))), Some(executable.clone())),
             Some(ProviderSetup::SignedOut { executable, .. }) => (t(L::SignedOut).into(), Some(executable.clone())),
-            Some(ProviderSetup::Missing { searched }) => (t(L::Missing).into(), Some(l.pick(searched).into_owned())),
-            Some(ProviderSetup::Foreign { found }) => (t(L::Foreign).into(), Some(l.pick(found).into_owned())),
+            Some(ProviderSetup::Missing { searched, .. }) => (t(L::Missing).into(), Some(l.pick(searched).into_owned())),
+            Some(ProviderSetup::Foreign { found, .. }) => (t(L::Foreign).into(), Some(l.pick(found).into_owned())),
             Some(ProviderSetup::Failed { reason }) => (t(L::CheckFailed).into(), Some(l.pick(reason).into_owned())),
             Some(ProviderSetup::Checking) => (t(L::Checking).into(), None),
             _ => (t(L::NoData).into(), None),
@@ -361,10 +361,10 @@ impl App {
                         }
                         check = L::CheckLogin;
                     }
-                    Some(ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }) if open => {
-                        let cmd = provider.install_command();
-                        more.push(Item::new(cmd, A::CopyCommand(cmd.into())).value(t(L::Copy)).decor(Decor::Command));
+                    Some(ProviderSetup::Missing { tools, .. } | ProviderSetup::Foreign { tools, .. }) if open => {
+                        self.install_rows(&mut more, provider, target, *tools);
                     }
+                    _ if open => more.extend(self.npm_recovery(provider, target)),
                     _ => {}
                 }
             }

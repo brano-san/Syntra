@@ -342,7 +342,8 @@ impl App {
                 | Update::PromptSuggestion { .. }
         );
         match u {
-            Update::Maintenance { request, result } => self.maintenance.finished(request, result),
+            Update::Maintenance { request, result } => self.finish_maintenance(request, result),
+            Update::NpmDownloaded { request, prefix } => self.npm_downloaded(request, prefix),
             Update::Phone(state) => self.phone = state,
             Update::Exported { request, result } => self.finish_export(request, result),
             Update::Git { root, stats } => {
@@ -779,6 +780,9 @@ impl App {
                     self.installation.remove(&(provider, target.clone()));
                 }
                 let online = !matches!(self.hosts.get(&target), Some(HostStatus::Lost { .. } | HostStatus::Idle));
+                if online && matches!(setup, ProviderSetup::Ready { .. } | ProviderSetup::SignedOut { .. }) {
+                    self.clear_repair(provider, &target);
+                }
                 if online {
                     self.availability.setup_changed(&target, provider, login);
                 }

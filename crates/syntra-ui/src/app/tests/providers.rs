@@ -92,7 +92,7 @@ fn stable_model_tabs_scroll_and_async_status() {
         let setup = match i % 3 {
             0 => ProviderSetup::Checking,
             1 => ProviderSetup::Failed { reason: "fixture".into() },
-            _ => ProviderSetup::Missing { searched: "test".into() },
+            _ => ProviderSetup::Missing { searched: "test".into(), tools: None },
         };
         a.setup.insert((ProviderKind::Codex, Target::Local, None), setup);
         key(&mut a, &mut cx, if i % 2 == 0 { Key::Right } else { Key::Left }, Mods::NONE);
@@ -423,13 +423,10 @@ fn missing_project_model_or_effort_holds_the_draft_until_a_user_selection() {
     }
 }
 
-#[test]
-fn provider_install_requires_explicit_selection_and_blocks_ordinary_exit() {
+fn begin_npm_download() -> (App, u64, syntra_core::maintenance::Ticket) {
     use syntra_core::maintenance::{Method, Report, Ticket};
-    use crate::effect::MaintenanceFailure;
     let mut a = scene(0);
     let provider = ProviderKind::Codex;
-    let mut cx = Window::default();
     a.take_effects();
     a.setting(Setting::CheckVersion(provider));
     a.setting(Setting::CheckVersion(provider));
@@ -444,8 +441,26 @@ fn provider_install_requires_explicit_selection_and_blocks_ordinary_exit() {
     assert!(a.take_effects().is_empty());
     a.setting(Setting::Pick(field, 0));
     let effects = a.take_effects();
-    let [Effect::Maintain { request, install: Some(confirmed), .. }] = effects.as_slice() else { panic!("{effects:?}") };
+    let [Effect::DownloadNpm { request, ticket: confirmed, .. }] = effects.as_slice() else { panic!("{effects:?}") };
     assert_eq!(**confirmed, ticket);
+    assert!(!a.maintenance.installing());
+    (a, *request, ticket)
+}
+
+#[test]
+fn review_provider_install_requires_explicit_selection_and_blocks_only_during_install() {
+    use crate::effect::MaintenanceFailure;
+    let (mut a, download, ticket) = begin_npm_download();
+    let mut cx = Window::default();
+    a.update(Update::NpmDownloaded { request: download, prefix: "tools folder".into() });
+    a.drain();
+    let effects = a.take_effects();
+    let [Effect::SaveSettings(saved), Effect::Maintain { request, install: Some(confirmed), .. }] = effects.as_slice() else { panic!("{effects:?}") };
+    assert_eq!(saved.npm_repairs[0].prefix, "tools folder");
+    assert_eq!(**confirmed, ticket);
+    assert_ne!(*request, download);
+    a.setting(Setting::CancelDownload(download));
+    assert!(a.take_effects().is_empty());
     a.update(Update::Maintenance { request: request + 1, result: Err(MaintenanceFailure::Interrupted) });
     a.drain();
     assert!(a.maintenance.installing() && a.update_busy());
@@ -454,8 +469,82 @@ fn provider_install_requires_explicit_selection_and_blocks_ordinary_exit() {
     a.update(Update::Maintenance { request: *request, result: Err(MaintenanceFailure::InUse) });
     a.drain();
     assert!(!a.maintenance.installing());
+    assert!(a.settings.npm_repairs.is_empty());
     a.event(Event::CloseRequested, &mut cx);
     assert!(a.closing);
+}
+
+#[test]
+fn review_npm_cancel_close_and_download_error_never_start_install() {
+    use syntra_core::maintenance::{Issue, Method, Report};
+    for mode in ["cancel", "close", "failed"] {
+        let (mut a, request, ticket) = begin_npm_download();
+        a.show(Panel::Settings, Rect::default());
+        a.category(preferences::Page::Providers);
+        a.setting(Setting::Inspect(ticket.provider));
+        frame(&mut a, 1280.);
+        assert!(a.popup.as_ref().unwrap().entries.iter().any(|r| r.action == Action::Setting(Setting::CancelDownload(request))));
+        if mode == "cancel" {
+            a.setting(Setting::CancelDownload(request));
+            assert!(a.take_effects().contains(&Effect::CancelNpmDownload(request)));
+        } else if mode == "close" {
+            a.shutdown();
+            assert!(a.closing);
+        } else {
+            let report = Report { executable: ticket.executable, installed: Some(ticket.installed), latest: Some(ticket.latest), method: Method::Npm, channel: None, issue: Some(Issue::NpmDownload), ticket: None };
+            a.update(Update::Maintenance { request, result: Ok(Box::new(report)) });
+            a.drain();
+        }
+        a.update(Update::NpmDownloaded { request, prefix: "tools folder".into() });
+        a.drain();
+        assert!(a.settings.npm_repairs.is_empty());
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Maintain { .. })));
+    }
+}
+
+#[test]
+fn review_npm_repair_survives_missing_check_and_restart_until_cli_works() {
+    use syntra_core::maintenance::{Issue, Method, Report};
+    for language in [Language::English, Language::Russian] {
+        let mut a = scene(0);
+        a.settings.language = language;
+        let provider = ProviderKind::Codex;
+        a.take_effects();
+        a.setting(Setting::CheckVersion(provider));
+        let effects = a.take_effects();
+        let [Effect::Maintain { request, .. }] = effects.as_slice() else { panic!() };
+        let report = Report { executable: "cli".into(), installed: None, latest: Some("2.0.0".into()), method: Method::Npm, channel: None, issue: Some(Issue::NpmTimeout { prefix: "tools folder".into() }), ticket: None };
+        a.update(Update::Maintenance { request: *request, result: Ok(Box::new(report)) });
+        a.drain();
+        a.show(Panel::Settings, Rect::default());
+        a.category(preferences::Page::Providers);
+        a.setting(Setting::Inspect(provider));
+        frame(&mut a, 1280.);
+        let rows = &a.popup.as_ref().unwrap().entries;
+        assert!(rows.iter().any(|r| r.detail.contains(if a.lang().0 { "Время установки npm истекло" } else { "npm timed out" })));
+        let command = "npm install -g @openai/codex@2.0.0 --prefix 'tools folder'";
+        assert!(rows.iter().any(|row| row.action == Action::CopyCommand(command.into())));
+        assert!(!a.maintenance.installing());
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Maintain { .. })));
+        a.setting(Setting::CheckVersion(provider));
+        let effects = a.take_effects();
+        let [Effect::Maintain { request, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        a.update(Update::Maintenance { request: *request, result: Err(crate::effect::MaintenanceFailure::Missing) });
+        a.drain();
+        frame(&mut a, 1280.);
+        assert!(a.popup.as_ref().unwrap().entries.iter().any(|row| row.action == Action::CopyCommand(command.into())));
+        let mut restarted = scene(0);
+        restarted.settings = serde_json::from_slice(&serde_json::to_vec(&a.settings).unwrap()).unwrap();
+        restarted.show(Panel::Settings, Rect::default());
+        restarted.category(preferences::Page::Providers);
+        restarted.setting(Setting::Inspect(provider));
+        frame(&mut restarted, 1280.);
+        assert!(restarted.popup.as_ref().unwrap().entries.iter().any(|row| row.action == Action::CopyCommand(command.into())));
+        restarted.update(Update::Setup { login: None, provider, target: Target::Local, setup: model_setup("GPT") });
+        restarted.drain();
+        frame(&mut restarted, 1280.);
+        assert!(!restarted.popup.as_ref().unwrap().entries.iter().any(|row| row.action == Action::CopyCommand(command.into())));
+    }
 }
 
 #[test]

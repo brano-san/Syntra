@@ -31,9 +31,23 @@ fn only_newer_releases_on_the_same_channel_can_be_offered() {
 }
 
 #[test]
+fn review_external_npm_failure_with_missing_cli_offers_repair() {
+    let mut broken = report();
+    broken.installed = None;
+    let ticket = Ticket { provider: Codex, executable: broken.executable.clone(), installed: "0.9.9".into(), latest: "0.10.0".into(), method: Method::Npm, channel: "latest".into() };
+    for succeeded in [false, true] {
+        let after = verify(broken.clone(), &Installation::Npm("tools folder".into()), &Installation::Other, &ticket, succeeded);
+        assert_eq!(after.issue, Some(Issue::NpmInterrupted { prefix: "tools folder".into() }));
+        assert_eq!(after.latest, Some(ticket.latest.clone()));
+    }
+}
+
+#[test]
 fn zero_exit_still_requires_the_expected_version_installation_and_channel() {
     let mut report = report();
     let ticket = Ticket { provider: Codex, executable: report.executable.clone(), installed: "0.9.9".into(), latest: "0.10.0".into(), method: Method::Npm, channel: "latest".into() };
+    let original = Installation::Npm("tools".into());
+    let verify = |report, same: bool, ticket: &Ticket, succeeded| verify(report, &original, if same { &original } else { &Installation::Other }, ticket, succeeded);
     assert_eq!(verify(report.clone(), true, &ticket, true).issue, Some(Issue::Verification));
     report.installed = Some("0.10.0".into());
     assert_eq!(verify(report.clone(), true, &ticket, true).issue, None);
@@ -55,6 +69,73 @@ fn registry_must_publish_the_cli_for_this_platform() {
     assert_eq!(npm::published(Claude, &serde_json::to_vec(&pkg).unwrap()), None);
     pkg["optionalDependencies"] = serde_json::json!({});
     assert_eq!(npm::published(Codex, &serde_json::to_vec(&pkg).unwrap()), None);
+}
+
+#[test]
+fn cache_add_targets_the_confirmed_cli_and_platform_before_installation() {
+    let base = Launch { program: Program::Path("node".into()), args: vec!["npm-cli.js".into(), "--strict-ssl=true".into()], cwd: "/tmp".into(), env: vec![] };
+    for provider in [Claude, Codex] {
+        let ticket = Ticket { provider, executable: "cli".into(), method: Method::Npm, installed: "1.0.0".into(), latest: "2.0.0".into(), channel: "latest".into() };
+        let cache = npm::cache_command(&base, &ticket).unwrap();
+        let os = if cfg!(windows) { "win32" } else { "linux" };
+        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+        let suffix = if cfg!(target_env = "musl") { "-musl" } else { "" };
+        let (package, native) = if provider == Codex { ("@openai/codex@2.0.0", format!("@openai/codex@2.0.0-{os}-{arch}")) } else { ("@anthropic-ai/claude-code@2.0.0", format!("@anthropic-ai/claude-code-{os}-{arch}{suffix}@2.0.0")) };
+        assert_eq!(cache.args, ["npm-cli.js", "--strict-ssl=true", "cache", "add", package, &native]);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn interrupted_npm_reports_the_original_prefix_after_retiring_the_launcher() {
+    const MARKER: &str = "SYNTRA_TEST_NPM_RETIRE";
+    if let Some(prefix) = std::env::var_os(MARKER) {
+        let prefix = PathBuf::from(prefix);
+        assert_eq!(prefix.parent(), Some(std::env::temp_dir().as_path()));
+        let launcher = prefix.join("fake-cli.cmd");
+        fs::File::create_new(&launcher).unwrap();
+        fs::rename(launcher, prefix.join("retired.cmd")).unwrap();
+        if std::env::var_os("SYNTRA_TEST_NPM_EXIT").is_some() {
+            std::process::exit(19);
+        }
+        std::thread::sleep(Duration::from_secs(10));
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("syntra-npm-timeout-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir(&base).unwrap();
+    let exe = std::env::current_exe().unwrap().to_str().unwrap().to_owned();
+    let prefix = base.to_str().unwrap().to_string();
+    let mut launch = Launch { program: Program::Path(exe.clone()), args: vec!["interrupted_npm_reports_the_original_prefix_after_retiring_the_launcher".into()], cwd: std::env::temp_dir().to_str().unwrap().into(), env: vec![(MARKER.into(), Some(prefix.clone()))] };
+    launch.env.push(("SYNTRA_TEST_NPM_EXIT".into(), Some("1".into())));
+    let installation = Installation::Npm(base.clone());
+    let abrupt = install_command(&exe, &launch, &installation, &AtomicBool::new(false), Duration::from_secs(5));
+    assert_eq!(abrupt, Err(Issue::Update));
+    assert!(base.join("retired.cmd").is_file() && !base.join("fake-cli.cmd").exists());
+    let mut broken = report();
+    broken.installed = None;
+    let ticket = Ticket { provider: Codex, executable: broken.executable.clone(), installed: "0.9.9".into(), latest: "0.10.0".into(), method: Method::Npm, channel: "latest".into() };
+    assert_eq!(verify(broken, &installation, &Installation::Other, &ticket, abrupt.is_ok()).issue, Some(Issue::NpmInterrupted { prefix: prefix.clone() }));
+    launch.env.pop();
+    fs::remove_file(base.join("retired.cmd")).unwrap();
+    let result = install_command(&exe, &launch, &Installation::Npm(base.clone()), &AtomicBool::new(false), Duration::from_secs(2));
+    assert!(base.join("retired.cmd").is_file() && !base.join("fake-cli.cmd").exists());
+    assert_eq!(result, Err(Issue::NpmTimeout { prefix }));
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn review_npm_only_successful_cache_completion_allows_installation() {
+    let exe = std::env::current_exe().unwrap().to_str().unwrap().to_owned();
+    let home = std::env::temp_dir();
+    let prefix = home.to_str().unwrap().to_owned();
+    let mut command = Launch { program: Program::Path(exe.clone()), args: vec!["--invalid-flag".into()], cwd: prefix.clone(), env: vec![] };
+    let stop = AtomicBool::new(false);
+    let failed = download_command(&exe, &command, &home, report(), &stop).unwrap();
+    assert!(matches!(failed, Reply::Maintenance(r) if r.issue == Some(Issue::NpmDownload) && r.ticket.is_none()));
+    command.args = vec!["--list".into()];
+    assert_eq!(download_command(&exe, &command, &home, report(), &stop).unwrap(), Reply::NpmDownloaded { prefix });
+    assert_eq!(download_command(&exe, &command, &home, report(), &AtomicBool::new(true)).unwrap_err().kind, HostErrorKind::Cancelled);
 }
 
 #[test]

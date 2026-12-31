@@ -22,6 +22,8 @@ pub(super) enum Step {
     Connect,
     Check,
     Model,
+    Environments,
+    Switch(ProviderKind),
 }
 
 impl State {
@@ -139,11 +141,77 @@ impl App {
         }
         match step {
             Step::Connect => self.effects.push(Effect::ConnectTarget { target }),
-            Step::Check if review.scope.provider.is_acp() => self.check_login(review.scope.clone()),
+            Step::Check if review.scope.provider.is_acp() || review.scope.login.is_some() => self.check_login(review.scope.clone()),
             Step::Check => self.check_install(target),
             Step::Model => self.show(Panel::Select(id, Selector::Model), Rect::default()),
+            Step::Environments => {
+                self.show(Panel::Settings, Rect::default());
+                self.category(preferences::Page::Hosts);
+                if let Some(index) = self.targets.iter().position(|t| t == &target) {
+                    self.setting(Setting::Details(index));
+                    self.refresh_choices();
+                }
+            }
+            Step::Switch(provider) => {
+                if self.ready_alternative(review.scope.provider, &target) == Some(provider) {
+                    self.popup = None;
+                    self.choose(id, Choice::Model(provider, None));
+                    if let Some(current) = self.current() {
+                        self.focus_field(Field::Composer(current));
+                    }
+                }
+            }
             Step::Inspect => {}
         }
+    }
+
+    fn ready_alternative(&self, current: ProviderKind, target: &Target) -> Option<ProviderKind> {
+        self.settings.quota_providers().find(|&provider| {
+            let login = self.settings.default_login(provider, target);
+            let scope = QuotaScope { provider, login, target: target.clone() };
+            provider != current && !self.availability.stale.contains_key(&scope) && matches!(self.setup.get(&(provider, target.clone(), login)), Some(ProviderSetup::Ready { .. }))
+        })
+    }
+
+    pub(super) fn install_rows(&self, rows: &mut Vec<Item>, provider: ProviderKind, target: &Target, tools: Option<syntra_core::maintenance::InstallTools>) {
+        let l = self.lang();
+        let windows = target.is_local() && cfg!(windows);
+        if !windows {
+            let hint = if l.0 { "Для nvm добавьте папку Node в PATH оболочки входа или разместите CLI в ~/.local/bin." } else { "For nvm, add the Node directory to your login PATH or put the CLI in ~/.local/bin." };
+            rows.push(Item::new(hint, Action::Disabled).decor(Decor::Footnote));
+        }
+        let Some(npm) = provider.install_command() else { return };
+        let copy = |text: &str| Item::new(text, Action::CopyCommand(text.into())).value(l.t(L::Copy)).decor(Decor::Command);
+        let repair = self.npm_recovery(provider, target);
+        let recovering = repair.is_some();
+        rows.extend(repair);
+        if let Some(tools) = tools {
+            let winget = tools.winget && windows;
+            if !tools.npm {
+                rows.push(Item::new(if l.0 { "В этой среде не найден npm с Node.js." } else { "npm with Node.js was not found in this environment." }, Action::Disabled).decor(Decor::Footnote));
+            } else if winget && !recovering {
+                rows.push(Item::new(if l.0 { "Выберите один способ установки." } else { "Choose one installation method." }, Action::Disabled).decor(Decor::Footnote));
+            }
+            if winget {
+                if let Some(command) = provider.winget_command() {
+                    rows.push(copy(command));
+                }
+            }
+            if tools.npm && !recovering {
+                rows.push(copy(npm));
+            }
+            if winget || tools.npm {
+                return;
+            }
+        } else if recovering {
+            return;
+        }
+        let url = match provider {
+            ProviderKind::Claude => "https://code.claude.com/docs/en/setup",
+            ProviderKind::Codex => "https://github.com/openai/codex#quickstart",
+            ProviderKind::Acp(_) => return,
+        };
+        rows.push(copy(url).help(if l.0 { "Инструкция по установке" } else { "Installation guide" }));
     }
 
     pub(super) fn setup_items(&self, chat: &Chat) -> Vec<Item> {
@@ -183,13 +251,14 @@ impl App {
                 return rows;
             }
         }
-        if chat.meta.history.login.is_some() {
+        let setup = self.setup.get(&(provider, target.clone(), chat.meta.history.login));
+        if chat.meta.history.login.is_some() && !matches!(setup, Some(ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. })) {
             let scope = chat.meta.quota_scope();
             rows.push(Item::new(self.login_name(&scope), Action::Open(Panel::Login(scope.clone()))));
             rows.extend(self.login_rows(&scope).into_iter().filter(|row| matches!(row.action, Action::LoginRefresh(_) | Action::CopyCommand(_))));
             return rows;
         }
-        match self.setup.get(&(provider, target.clone(), None)) {
+        match setup {
             Some(ProviderSetup::SignedOut { executable, command }) => {
                 let login = self.login_item(target, provider, executable, command);
                 if target.is_local() {
@@ -200,8 +269,8 @@ impl App {
                 rows.push(login);
                 check = L::CheckLogin;
             }
-            Some(ProviderSetup::Missing { searched }) => rows.push(row(L::Install, Action::Disabled).help(l.pick(searched))),
-            Some(ProviderSetup::Foreign { found }) => rows.push(row(L::Foreign, Action::Disabled).help(l.pick(found))),
+            Some(ProviderSetup::Missing { searched, .. }) => rows.push(row(L::Install, Action::Disabled).help(l.pick(searched))),
+            Some(ProviderSetup::Foreign { found, .. }) => rows.push(row(L::Foreign, Action::Disabled).help(l.pick(found))),
             Some(ProviderSetup::Ready { .. }) => {
                 if let Some(r) = &review {
                     rows.push(row(r.reason, Action::Disabled).value(&self.model_names(chat).0));
@@ -215,8 +284,22 @@ impl App {
             Some(ProviderSetup::Failed { reason }) => rows.push(Item::new(l.pick(reason), Action::Disabled).decor(Decor::Footnote)),
             _ => rows.push(row(L::Checking, Action::Disabled)),
         }
-        rows.push(row(check, review.map_or_else(|| if provider.is_acp() { Action::LoginRefresh(chat.meta.quota_scope()) } else { Action::Check(target.clone()) }, |r| Action::Diagnose(r, Step::Check))));
-        rows.push(row(L::Settings, Action::Open(Panel::Settings)));
+        let mut settings = row(L::Settings, Action::Open(Panel::Settings));
+        if let Some(ProviderSetup::Missing { tools, .. } | ProviderSetup::Foreign { tools, .. }) = setup {
+            if let Some(repair) = self.npm_recovery(provider, target) {
+                rows.push(Item::new(repair.detail, Action::Disabled).decor(Decor::Footnote));
+            }
+            self.install_rows(&mut rows, provider, target, *tools);
+            if let Some(r) = &review {
+                if let Some(other) = self.ready_alternative(provider, target) {
+                    let label = if l.0 { "Перейти на" } else { "Switch to" };
+                    rows.push(Item::new(format!("{label} {}", other.display_name()), Action::Diagnose(r.clone(), Step::Switch(other))));
+                }
+                settings = Item::new(preferences::Page::Hosts.label(l), Action::Diagnose(r.clone(), Step::Environments));
+            }
+        }
+        rows.push(row(check, review.map_or_else(|| if provider.is_acp() || chat.meta.history.login.is_some() { Action::LoginRefresh(chat.meta.quota_scope()) } else { Action::Check(target.clone()) }, |r| Action::Diagnose(r, Step::Check))));
+        rows.push(settings);
         rows
     }
 }

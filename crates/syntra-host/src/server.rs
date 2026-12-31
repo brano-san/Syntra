@@ -39,7 +39,7 @@ pub fn serve(mut input: impl Read + Send + 'static, mut output: impl Write + Sen
         }
     })?;
     let mut buf = Vec::new();
-    dispatch(rx, move |msg, _| frame::write_frame(&mut output, &msg.for_version(version), &mut buf))?;
+    dispatch(rx, version, move |msg, _| frame::write_frame(&mut output, &msg.for_version(version), &mut buf))?;
     if let Ok(e) = failed.try_recv() {
         return Err(e);
     }
@@ -47,7 +47,7 @@ pub fn serve(mut input: impl Read + Send + 'static, mut output: impl Write + Sen
 }
 
 pub fn serve_channels(input: Receiver<ToHost>, output: Sender<FromHost>) -> Result<(), FrameError> {
-    dispatch(input, move |msg, abort| send_interruptible(&output, msg, abort))
+    dispatch(input, NEWEST_VERSION, move |msg, abort| send_interruptible(&output, msg, abort))
 }
 
 fn send_interruptible(output: &Sender<FromHost>, msg: FromHost, abort: &Receiver<()>) -> Result<(), FrameError> {
@@ -59,6 +59,7 @@ fn send_interruptible(output: &Sender<FromHost>, msg: FromHost, abort: &Receiver
 
 #[derive(Clone)]
 struct Outbox {
+    version: u16,
     usage: crate::usage::Registry,
     control: Sender<FromHost>,
     bulk: Sender<FromHost>,
@@ -77,12 +78,12 @@ enum Disconnect {
     Overflow,
 }
 
-fn dispatch(input: Receiver<ToHost>, mut send: impl FnMut(FromHost, &Receiver<()>) -> Result<(), FrameError> + Send + 'static) -> Result<(), FrameError> {
+fn dispatch(input: Receiver<ToHost>, version: u16, mut send: impl FnMut(FromHost, &Receiver<()>) -> Result<(), FrameError> + Send + 'static) -> Result<(), FrameError> {
     let mut pool = requests::Pool::new()?;
     let (control, high) = bounded(128);
     let (bulk, low) = bounded(0);
     let (cancel, abort) = bounded(0);
-    let out = Outbox { usage: pool.usage.clone(), control, bulk, abort: abort.clone() };
+    let out = Outbox { version, usage: pool.usage.clone(), control, bulk, abort: abort.clone() };
     let (closed, loss) = bounded::<()>(0);
     let mut cancel = Some(cancel);
     let writer = thread::Builder::new().name("host-writer".into()).spawn(move || {
@@ -164,13 +165,14 @@ fn dispatch(input: Receiver<ToHost>, mut send: impl FnMut(FromHost, &Receiver<()
             }
         };
         if let Some(msg) = command {
+            let refresh_path = matches!(msg, Ok(ToHost::Probe { .. }));
             match msg {
-                Ok(ToHost::Spawn { process, launch }) => {
+                Ok(ToHost::Spawn { process, launch } | ToHost::Probe { process, launch }) => {
                     if running.len() >= 64 || running.contains_key(&process) {
                         let error = HostError::new(HostErrorKind::TooLarge, "process limit or duplicate id");
                         reply = Some(FromHost::SpawnFailed { process, error });
                     } else {
-                        match Running::start(process, launch, out.clone(), done.clone()) {
+                        match Running::start(process, launch, refresh_path, out.clone(), done.clone()) {
                             Ok(child) => {
                                 running.insert(process, child);
                             }
@@ -199,6 +201,9 @@ fn dispatch(input: Receiver<ToHost>, mut send: impl FnMut(FromHost, &Receiver<()
                     }
                 }
                 Ok(ToHost::Ping { nonce }) => reply = Some(FromHost::Pong { nonce }),
+                Ok(ToHost::Request { id, request }) if version < 11 && request.requires_npm_protection() => {
+                    reply = Some(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) });
+                }
                 Ok(ToHost::Request { id, request }) => {
                     if let Err(error) = pool.submit(id, request) {
                         reply = Some(FromHost::Reply { id, result: Err(error) });

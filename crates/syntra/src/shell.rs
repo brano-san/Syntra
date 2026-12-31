@@ -319,6 +319,10 @@ impl Shell {
             if self.waiting.len() >= 256 && !closing {
                 let message = syntra_core::phrase::pick(&Error::Busy.to_string(), self.russian).into_owned();
                 let session = match &effect {
+                    Effect::Maintain { request, .. } | Effect::DownloadNpm { request, .. } => {
+                        self.app.update(Update::Maintenance { request: *request, result: Err(syntra_ui::effect::MaintenanceFailure::Busy) });
+                        None
+                    }
                     Effect::CheckAttachments { request, .. } => {
                         self.app.update(Update::AttachmentsChecked { request: *request, available: false });
                         None

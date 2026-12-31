@@ -34,7 +34,7 @@ pub(super) enum Page {
 }
 impl Page {
     const ALL: &'static [Self] = &[Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Accounts, Self::Permissions, Self::Hosts, Self::Usage, Self::Git, Self::Alerts, Self::Shortcuts, Self::Diagnostics, Self::About];
-    fn label(self, l: Lang) -> &'static str {
+    pub(super) fn label(self, l: Lang) -> &'static str {
         let (en, ru) = match self {
             Self::General => ("General", "Общие"),
             Self::Appearance => ("Appearance", "Внешний вид"),
@@ -225,6 +225,7 @@ pub(super) enum Setting {
     Inspect(ProviderKind),
     Return,
     CheckVersion(ProviderKind),
+    CancelDownload(u64),
     Transparent,
     Blur,
     ResetBlur,
@@ -481,6 +482,7 @@ impl App {
             Motion => v.reduce_motion = !v.reduce_motion,
             WindowAttention => v.window_attention = !v.window_attention,
             CheckVersion(provider) => return self.maintain_provider(provider, None),
+            CancelDownload(request) => return self.cancel_npm_download(request),
             Catalog => return self.settings_route(self::Page::Providers, Route::Catalog),
             Inspect(provider) => return self.settings_route(self::Page::Providers, Route::Provider(provider)),
             Return => {

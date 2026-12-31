@@ -49,6 +49,7 @@ enum Key {
     TurnGit(u64),
     Utility(u64),
     Maintenance(u64),
+    Download(u64),
     Fonts(u64),
     FileSuggestions(u64),
     Find(SessionId),
@@ -85,6 +86,7 @@ impl Key {
             Effect::LoadTurnGit { request, .. } => Key::TurnGit(*request),
             Effect::ImportOne { request, entry, .. } => Key::Import(*request, entry.provider),
             Effect::Maintain { request, .. } => Key::Maintenance(*request),
+            Effect::DownloadNpm { request, .. } => Key::Download(*request),
             Effect::Utility { request, .. } => Key::Utility(*request),
             Effect::ListFonts(request) => Key::Fonts(*request),
             Effect::FileSuggestions { request, .. } => Key::FileSuggestions(*request),
@@ -171,7 +173,7 @@ pub(super) struct Pool {
 impl Pool {
     pub(super) fn blocks_restart(&self) -> bool {
         self.pending.values().any(|(key, _, _)| matches!(key, Key::Capture(_) | Key::Import(..) | Key::Export(_) | Key::Edit(..) | Key::Utility(_) | Key::Maintenance(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other(_)))
-            || !self.deferred.is_empty()
+            || self.deferred.iter().any(|(_, effect, _)| !matches!(effect, Effect::DownloadNpm { .. }))
     }
 
     pub(super) fn depths(&self) -> [usize; 4] {
@@ -258,6 +260,11 @@ impl Pool {
     }
     pub(super) fn cancel_export(&self, request: u64) {
         self.cancel(Key::Export(request));
+    }
+
+    pub(super) fn cancel_download(&mut self, request: u64) {
+        self.deferred.retain(|(_, e, _)| !matches!(e, Effect::DownloadNpm { request: id, .. } if *id == request));
+        self.cancel(Key::Download(request));
     }
 
     pub(super) fn cancel_import(&mut self, request: Option<u64>) {
@@ -404,7 +411,7 @@ impl Engine {
                 self.emit(Update::ImportFailed { request, message });
                 return;
             }
-            Key::Maintenance(request) => {
+            Key::Maintenance(request) | Key::Download(request) => {
                 self.maintenance_error(request, error);
                 return;
             }
@@ -624,7 +631,7 @@ impl Engine {
             _ => None,
         };
         let needs_host = match &effect {
-            Effect::Maintain { target, .. } | Effect::CheckAttachments { target, .. } => Some(target),
+            Effect::Maintain { target, .. } | Effect::DownloadNpm { target, .. } | Effect::CheckAttachments { target, .. } => Some(target),
             Effect::BrowseImport { target, .. } => Some(target),
             Effect::ImportOne { entry, .. } => Some(&entry.file.target),
             Effect::Utility { root, .. } | Effect::FileSuggestions { root, .. } | Effect::ReadGit { root, .. } => Some(&root.target),
@@ -633,7 +640,7 @@ impl Engine {
             Effect::DecodeImage { target, source: ImageSource::Path(_), .. } => Some(target),
             _ => None,
         };
-        let offline = |target: &Target| (!target.is_local() || matches!(key, Key::Import(..) | Key::Maintenance(_))) && !self.hosts.get(target).is_some_and(|h| h.ready);
+        let offline = |target: &Target| (!target.is_local() || matches!(key, Key::Import(..) | Key::Maintenance(_) | Key::Download(_))) && !self.hosts.get(target).is_some_and(|h| h.ready);
         let source = match &effect {
             Effect::AttachFiles { paths, .. } => paths.iter().filter_map(|path| picked(&self.targets, Target::Local, path.to_str()?).ok()).map(|p| p.target).find(offline),
             _ => None,
@@ -651,8 +658,8 @@ impl Engine {
             self.connect(target);
             return;
         }
-        if let Effect::Maintain { request, target, provider, install } = effect {
-            if let Err(error) = self.maintain(request, QuotaScope { login: None, target, provider }, install) {
+        if matches!(key, Key::Maintenance(_) | Key::Download(_)) {
+            if let Err(error) = self.maintain(effect) {
                 self.work_failed(key, error);
             }
             return;
@@ -702,7 +709,9 @@ impl Engine {
         let Some((key, cancel, _)) = self.pool.pending.remove(&job.id) else { return };
         self.pool.utilities.remove(&job.id);
         if let Some((scope, install)) = self.pool.maintenance.remove(&job.id) {
-            self.finish_maintenance(key, scope, install, job.result);
+            if cancel.check().is_ok() {
+                self.finish_maintenance(key, scope, install, job.result);
+            }
             return;
         }
         if self.pool.capture_keys.remove(&job.id).is_some() {
@@ -784,7 +793,7 @@ impl Engine {
                             self.sign_out(id);
                             self.stop(id, DisconnectReason::SignedOut, String::new())
                         }
-                        self.setup(scope.target.clone());
+                        self.setup_providers(scope.target.clone(), false);
                     }
                     if matches!(&update,Update::Attached{session,..} if !self.sessions.contains_key(session)&&!self.saved.contains_key(session)) {
                         return;

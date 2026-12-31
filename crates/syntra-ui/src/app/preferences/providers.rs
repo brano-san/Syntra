@@ -284,6 +284,7 @@ impl App {
                 }
             } else {
                 rows.push(self.application_row(p, &target));
+                rows.extend(self.npm_recovery(p, &target));
             }
             let catalogue = self.settings_models(p);
             let current = self.settings.for_new_chat(p, catalogue);

@@ -120,7 +120,7 @@ pub(super) fn execute(cwd: &str, operation: Utility, stop: &AtomicBool) -> Resul
             String::new()
         }
         Utility::Daemon(action) => {
-            if !matches!(action.as_str(), "version" | "start" | "stop" | "restart") {
+            if !matches!(action.as_str(), "version" | "stop") {
                 return Err(invalid("invalid daemon command"));
             }
             let result = run(&home, "codex", &["app-server", "daemon", &action], None, stop)?;

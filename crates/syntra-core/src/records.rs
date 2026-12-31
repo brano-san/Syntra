@@ -316,6 +316,8 @@ pub struct Settings {
     pub logins: Vec<crate::quota::SavedLogin>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_logins: Vec<crate::quota::QuotaScope>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub npm_repairs: Vec<crate::maintenance::NpmRepair>,
     pub limit_policy: crate::quota::LimitPolicy,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub quota_pins: Vec<crate::quota::QuotaPin>,
@@ -412,6 +414,7 @@ impl Default for Settings {
             window: None,
             logins: Vec::new(),
             hidden_logins: Vec::new(),
+            npm_repairs: Vec::new(),
             limit_policy: Default::default(),
             quota_pins: Vec::new(),
             statistics_range: Default::default(),

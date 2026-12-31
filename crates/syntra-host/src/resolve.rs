@@ -1,8 +1,12 @@
 use crate::proto::*;
+use syntra_core::maintenance::InstallTools;
 use syntra_core::target::TargetFacts;
 use std::path::{Path, PathBuf};
 use std::io::{self, Read};
 use std::env;
+
+mod search;
+pub(crate) use search::{prepare, prepare_default};
 
 pub fn facts() -> TargetFacts {
     #[cfg(unix)]
@@ -12,60 +16,81 @@ pub fn facts() -> TargetFacts {
     TargetFacts { os: env::consts::OS.into(), registration: None, distro, user, uid, home, helper_version: env!("CARGO_PKG_VERSION").into() }
 }
 
-pub(crate) fn prepare(launch: &mut Launch) -> Result<String, HostError> {
-    let cwd = std::path::absolute(&launch.cwd)?;
-    if !cwd.is_dir() {
-        return Err(HostError::new(HostErrorKind::NotFound, "working folder unavailable"));
+fn trusted_directory(path: &Path, project: &Path, home: Option<&Path>) -> bool {
+    if !path.is_absolute() {
+        return false;
     }
-    launch.cwd = cwd.to_string_lossy().into_owned();
-    if launch.env.iter().any(|(k, _)| k.is_empty() || k.contains(['=', '\0'])) {
-        return Err(HostError::new(HostErrorKind::Io, "invalid environment key"));
+    let Ok(dir) = path.canonicalize() else { return false };
+    if dir == project {
+        return false;
     }
-    let override_path = launch.env.iter().rev().find(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case("PATH") } else { k == "PATH" });
+    for ancestor in dir.ancestors().filter(|p| p.file_name().is_some_and(|part| part.eq_ignore_ascii_case("node_modules"))) {
+        let Some(parent) = ancestor.parent().filter(|p| project.starts_with(p)) else { continue };
+        let repo = project.ancestors().find(|p| p.join(".git").exists());
+        if repo.is_some_and(|root| parent.starts_with(root)) {
+            return false;
+        }
+        if parent == project && !(dir == ancestor.join(".bin") && home.is_some_and(|p| p.canonicalize().is_ok_and(|p| p == project))) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn install_tools(launch: &Launch) -> InstallTools {
+    let Some((_, Some(path))) = launch.env.iter().rev().find(|(key, _)| key == "PATH") else { return InstallTools::default() };
+    let dirs: Vec<_> = env::split_paths(path).filter(|dir| dir.is_absolute()).collect();
     #[cfg(windows)]
-    let default_search = override_path.is_none();
-    let path = if let Some((_, value)) = override_path {
-        value.clone().unwrap_or_default()
-    } else {
-        #[cfg(unix)]
-        let path = linux::login_path();
-        #[cfg(windows)]
-        let path = env::var("PATH").unwrap_or_default();
-        launch.env.push(("PATH".into(), Some(path.clone())));
-        path
-    };
-    let trusted = matches!(&launch.program, Program::Named(name) if matches!(name.as_str(),"codex"|"codex.exe") || syntra_core::event::AcpAgent::ALL.iter().any(|a| a.program()==name));
-    let path = if trusted {
-        let project = std::fs::canonicalize(&cwd)?;
-        let paths = env::split_paths(&path).filter(|p| p.is_absolute() && std::fs::canonicalize(p).is_ok_and(|dir| dir != project && !dir.starts_with(project.join("node_modules"))));
-        let filtered = env::join_paths(paths).ok().and_then(|v| v.into_string().ok()).ok_or_else(|| HostError::new(HostErrorKind::Unsupported, "invalid agent path"))?;
-        launch.env.retain(|(k, _)| if cfg!(windows) { !k.eq_ignore_ascii_case("PATH") } else { k != "PATH" });
-        launch.env.push(("PATH".into(), Some(filtered.clone())));
-        filtered
-    } else {
-        path
-    };
-    let dirs = if path.is_empty() { Vec::new() } else { env::split_paths(&path).map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect() };
-    let file = match &launch.program {
-        Program::Path(p) => check(&cwd.join(p), &dirs, &cwd, 0)?,
-        #[cfg(windows)]
-        Program::Named(name) if matches!(name.as_str(), "qwen" | "kimi") => npm_cli(name, &dirs, &cwd, &mut launch.args)?,
-        #[cfg(windows)]
-        Program::Named(name) if default_search && name == "codex" => find(name, &dirs, &cwd, 0).or_else(|e| env::var_os("LOCALAPPDATA").and_then(|root| winget(&PathBuf::from(root), &cwd)).ok_or(e))?,
-        Program::Named(name) => find(name, &dirs, &cwd, 0)?,
-    };
-    file.into_os_string().into_string().map_err(|_| HostError::new(HostErrorKind::Unsupported, "non-Unicode executable path"))
+    {
+        let has = |name: &str| dirs.iter().any(|dir| dir.join(name).is_file());
+        InstallTools { npm: has("npm.exe") || has("npm.cmd") && has("node.exe"), winget: has("winget.exe") }
+    }
+    #[cfg(unix)]
+    {
+        InstallTools { npm: find("npm", &dirs, Path::new(&launch.cwd), 0).is_ok(), winget: false }
+    }
 }
 
 #[cfg(windows)]
-fn npm_cli(name: &str, dirs: &[PathBuf], cwd: &Path, args: &mut Vec<String>) -> Result<PathBuf, HostError> {
+fn windows_path() -> Option<String> {
+    use windows::Win32::System::Registry::*;
+    use windows::core::{w, PCWSTR};
+
+    fn read(root: HKEY, key: PCWSTR) -> Option<String> {
+        let mut value = vec![0u16; 32768];
+        let mut bytes = size_of_val(value.as_slice()) as u32;
+        let mut kind = REG_VALUE_TYPE::default();
+        // SAFETY: Both strings are null-terminated and the writable buffer size includes the terminator in bytes.
+        unsafe {
+            RegGetValueW(root, key, w!("Path"), RRF_RT_ANY, Some(&mut kind), Some(value.as_mut_ptr().cast()), Some(&mut bytes)).ok().ok()?;
+        }
+        if !matches!(kind, REG_SZ | REG_EXPAND_SZ) {
+            return None;
+        }
+        String::from_utf16(&value[..(bytes as usize / 2).saturating_sub(1)]).ok()
+    }
+    let process = env::var("PATH").unwrap_or_default();
+    let system = read(HKEY_LOCAL_MACHINE, w!("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"));
+    let user = read(HKEY_CURRENT_USER, w!("Environment"));
+    (system.is_some() || user.is_some()).then(|| merge_paths(process, [system, user]))
+}
+
+#[cfg(windows)]
+fn merge_paths(process: String, extra: [Option<String>; 2]) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let paths = std::iter::once(&process).chain(extra.iter().flatten()).flat_map(env::split_paths).filter(|p| p.is_absolute() && seen.insert(p.to_string_lossy().to_lowercase()));
+    env::join_paths(paths).ok().and_then(|p| p.into_string().ok()).unwrap_or(process)
+}
+
+#[cfg(windows)]
+fn npm_cli(name: &str, dirs: &[PathBuf], cwd: &Path, args: &mut Vec<String>, selected: Option<&Path>) -> Result<(PathBuf, PathBuf), HostError> {
     for dir in dirs {
         let exe = dir.join(format!("{name}.exe"));
-        if exe.is_file() {
-            return Ok(exe);
+        if selected.is_none_or(|p| p == exe) && exe.is_file() {
+            return Ok((exe.clone(), exe));
         }
         let shim = dir.join(format!("{name}.cmd"));
-        if !shim.is_file() {
+        if selected.is_some_and(|p| p != shim) || !shim.is_file() {
             continue;
         }
         let entry = if name == "kimi" { "node_modules/@moonshot-ai/kimi-code/dist/main.mjs" } else { "node_modules/@qwen-code/qwen-code/cli-entry.js" };
@@ -76,16 +101,21 @@ fn npm_cli(name: &str, dirs: &[PathBuf], cwd: &Path, args: &mut Vec<String>) -> 
             let node = dir.join("node.exe");
             let node = if node.is_file() { node } else { find("node.exe", dirs, cwd, 0)? };
             args.insert(0, script.into_os_string().into_string().map_err(|_| HostError::new(HostErrorKind::Unsupported, "invalid script path"))?);
-            return Ok(node);
+            return Ok((node, shim));
         }
-        return check(&shim, dirs, cwd, 0);
+        return check(&shim, dirs, cwd, 0).map(|file| (file, shim));
     }
-    find(name, dirs, cwd, 0)
+    find_entry(name, &[], cwd, 0)
 }
 
 fn find(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<PathBuf, HostError> {
+    find_entry(name, dirs, cwd, depth).map(|(file, _)| file)
+}
+
+fn find_entry(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<(PathBuf, PathBuf), HostError> {
     if name.contains(['/', '\\']) {
-        return check(&cwd.join(name), dirs, cwd, depth);
+        let path = cwd.join(name);
+        return check(&path, dirs, cwd, depth).map(|file| (file, path));
     }
     let mut error: Option<HostError> = None;
     #[cfg(windows)]
@@ -100,7 +130,7 @@ fn find(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<PathBuf, 
             let path = dir.join(file);
             if path.is_file() {
                 match check(&path, dirs, cwd, depth) {
-                    Ok(path) => return Ok(path),
+                    Ok(file) => return Ok((file, path)),
                     Err(e) if depth > 0 && e.kind == HostErrorKind::ForeignExecutable => return Err(e),
                     Err(e) => {
                         if error.as_ref().is_none_or(|old| old.kind == HostErrorKind::ForeignExecutable && e.kind != HostErrorKind::ForeignExecutable) {
@@ -200,7 +230,7 @@ mod linux {
         // SAFETY: geteuid has no arguments or preconditions.
         let uid = unsafe { libc::geteuid() };
         let mut entry = std::mem::MaybeUninit::uninit();
-        let mut buf = [0i8; 16384];
+        let mut buf = [0 as libc::c_char; 16384];
         let mut ptr = std::ptr::null_mut();
         // SAFETY: getpwuid_r fills entry and points its strings into the live caller-supplied buffer on success.
         unsafe {
@@ -218,26 +248,53 @@ mod linux {
         (user, Some(uid), env::var("HOME").unwrap_or(home), distro)
     }
 
-    pub(super) fn login_path() -> String {
-        static PATH: OnceLock<String> = OnceLock::new();
-        PATH.get_or_init(|| {
-            let (_, _, home, shell) = account();
-            let home = env::var("HOME").unwrap_or(home);
-            let launch = Launch { program: Program::Path(shell.clone()), args: vec!["-lc".into(), r#"printf '\n%s\n' "$PATH""#.into()], env: Vec::new(), cwd: home.clone() };
-            let path = crate::process::capture(&shell, &launch, MAX_CHUNK, Duration::from_secs(2), &AtomicBool::new(false))
-                .ok()
-                .filter(|(_, t)| !*t)
-                .and_then(|(b, _)| String::from_utf8(b).ok())
-                .and_then(|s| s.lines().next_back().filter(|s| !s.is_empty()).map(str::to_owned))
-                .unwrap_or_else(|| env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()));
-            let local = format!("{home}/.local/bin");
-            if path.split(':').any(|p| p == local) {
-                path
-            } else {
-                format!("{local}:{path}")
+    pub(super) fn login_path() -> Option<String> {
+        let (_, _, home, shell) = account();
+        let home = env::var("HOME").unwrap_or(home);
+        let launch = Launch { program: Program::Path(shell.clone()), args: vec!["-lc".into(), r#"printf '\n%s\n' "$PATH""#.into()], env: Vec::new(), cwd: home };
+        crate::process::capture(&shell, &launch, MAX_CHUNK, Duration::from_secs(2), &AtomicBool::new(false)).ok().filter(|(_, t)| !*t).and_then(|(b, _)| String::from_utf8(b).ok()).and_then(|s| s.lines().next_back().filter(|s| !s.is_empty()).map(str::to_owned))
+    }
+
+    pub(super) fn home() -> PathBuf {
+        env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| account().2.into())
+    }
+
+    pub(super) fn nvm_bin(home: &Path, name: &str) -> Option<PathBuf> {
+        let versions = std::fs::read_dir(home.join(".nvm/versions/node")).ok()?;
+        let mut only = None;
+        let mut found = None;
+        let mut count = 0;
+        for (index, version) in versions.enumerate() {
+            if index >= 128 {
+                return None;
             }
-        })
-        .clone()
+            let version = version.ok()?;
+            let bin = version.path().join("bin");
+            if !version.file_name().as_encoded_bytes().starts_with(b"v") || !bin.join("node").is_file() {
+                continue;
+            }
+            if bin.join(name).is_file() && found.replace(bin.clone()).is_some() {
+                return None;
+            }
+            only = Some(bin);
+            count += 1;
+        }
+        found.or(only.filter(|_| count == 1))
+    }
+
+    fn wsl() -> bool {
+        static WSL: OnceLock<bool> = OnceLock::new();
+        *WSL.get_or_init(|| env::var_os("WSL_DISTRO_NAME").is_some() || std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|s| s.to_ascii_lowercase().contains("microsoft")))
+    }
+
+    fn foreign(path: &Path, bytes: &[u8], wsl: bool) -> bool {
+        if bytes.starts_with(b"MZ") {
+            return true;
+        }
+        if !wsl || bytes.starts_with(b"\x7fELF") {
+            return false;
+        }
+        path.strip_prefix("/mnt").ok().and_then(|p| p.components().next()).is_some_and(|s| s.as_os_str().len() == 1) || bytes.starts_with(b"#!") && path.with_added_extension("cmd").is_file()
     }
 
     pub(super) fn check(file: &Path, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<PathBuf, HostError> {
@@ -251,45 +308,50 @@ mod linux {
         }
         let mut bytes = Vec::new();
         std::fs::File::open(&path)?.take(MAX_CHUNK as u64).read_to_end(&mut bytes)?;
-        let mounted = path.strip_prefix("/mnt").ok().and_then(|p| p.components().next()).is_some_and(|s| s.as_os_str().len() == 1);
-        if bytes.starts_with(b"MZ") || (mounted && !bytes.starts_with(b"\x7fELF")) {
+        if foreign(&path, &bytes, wsl()) {
             return Err(HostError::new(HostErrorKind::ForeignExecutable, "Windows executable in Linux"));
         }
         if let Some(script) = bytes.strip_prefix(b"#!") {
             let text = String::from_utf8_lossy(script);
             let mut lines = text.lines();
             let mut header = lines.next().unwrap_or_default().split_whitespace();
+            let mut shell = false;
             if let Some(interpreter) = header.next() {
                 check(&cwd.join(interpreter), dirs, cwd, depth + 1)?;
+                let mut program = interpreter;
                 if interpreter.ends_with("/env") {
                     if let Some(name) = header.find(|s| !s.starts_with('-') && !s.contains('=')) {
                         find(name, dirs, cwd, depth + 1)?;
+                        program = name;
                     }
                 }
+                shell = matches!(program.rsplit('/').next(), Some("sh" | "bash" | "dash" | "zsh" | "ksh"));
             }
-            let mut wrappers = 0;
-            for line in lines {
-                if line.trim_start().starts_with('#') {
-                    continue;
-                }
-                let Some(args) = line.trim_start().strip_prefix("exec ").or_else(|| line.split_once(" exec ").map(|(_, args)| args)) else { continue };
-                let arg = args.trim_start();
-                let name = match arg.chars().next() {
-                    Some(quote @ ('"' | '\'')) => arg[1..].split(quote).next().unwrap_or_default(),
-                    _ => arg.split([' ', ';', '\t']).next().unwrap_or_default(),
-                };
-                let lower = name.to_ascii_lowercase();
-                if [".exe", ".cmd", ".bat"].iter().any(|ext| lower.ends_with(ext)) {
-                    return Err(HostError::new(HostErrorKind::ForeignExecutable, "Windows executable in Linux"));
-                }
-                if !name.contains('$') && !name.is_empty() {
-                    wrappers += 1;
-                    if wrappers > 8 || depth > 3 && wrappers > 1 {
-                        return Err(HostError::new(HostErrorKind::Unsupported, "complex executable wrapper"));
+            if shell {
+                let mut wrappers = 0;
+                for line in lines {
+                    if line.trim_start().starts_with('#') {
+                        continue;
                     }
-                    if let Err(e) = find(name, dirs, cwd, depth + 1) {
-                        if matches!(e.kind, HostErrorKind::ForeignExecutable | HostErrorKind::Unsupported) {
-                            return Err(e);
+                    let Some(args) = line.trim_start().strip_prefix("exec ").or_else(|| line.split_once(" exec ").map(|(_, args)| args)) else { continue };
+                    let arg = args.trim_start();
+                    let name = match arg.chars().next() {
+                        Some(quote @ ('"' | '\'')) => arg[1..].split(quote).next().unwrap_or_default(),
+                        _ => arg.split([' ', ';', '\t']).next().unwrap_or_default(),
+                    };
+                    let lower = name.to_ascii_lowercase();
+                    if [".exe", ".cmd", ".bat"].iter().any(|ext| lower.ends_with(ext)) {
+                        return Err(HostError::new(HostErrorKind::ForeignExecutable, "Windows executable in Linux"));
+                    }
+                    if !name.contains('$') && !name.is_empty() {
+                        wrappers += 1;
+                        if wrappers > 8 || depth > 3 && wrappers > 1 {
+                            return Err(HostError::new(HostErrorKind::Unsupported, "complex executable wrapper"));
+                        }
+                        if let Err(e) = find(name, dirs, cwd, depth + 1) {
+                            if matches!(e.kind, HostErrorKind::ForeignExecutable | HostErrorKind::Unsupported) {
+                                return Err(e);
+                            }
                         }
                     }
                 }
@@ -302,6 +364,9 @@ mod linux {
         }
         Ok(path)
     }
+
+    #[cfg(test)]
+    mod tests;
 }
 
 #[cfg(windows)]
