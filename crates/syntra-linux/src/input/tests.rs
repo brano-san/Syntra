@@ -66,8 +66,8 @@ fn an_empty_preedit_ends_the_composition_and_the_next_one_starts_anew() {
     assert!(!composition.commit(after(30)));
     composition.preedit(false, after(40));
     composition.preedit(true, after(50));
-    composition.interrupted();
-    assert!(composition.commit(after(60)));
+    assert!(!composition.commit(after(60)));
+    assert!(composition.commit(after(65)));
     composition.preedit(false, after(70));
     composition.preedit(true, after(80));
     assert!(composition.commit(after(700)));

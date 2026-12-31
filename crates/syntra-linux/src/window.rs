@@ -666,9 +666,6 @@ impl Cx<'_> {
                 let pressed = event.state == ElementState::Pressed;
                 let key = input::key(event.physical_key, input::layout_key(event.location, &event.logical_key, &event.key_without_modifiers));
                 {
-                    if pressed && !event.repeat {
-                        self.state.composition.interrupted();
-                    }
                     self.emit(app, Event::Key { key, mods, pressed, repeat: event.repeat });
                     if pressed && !self.state.meta && mods.ctrl == mods.alt {
                         if let Some(t) = event.text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
@@ -715,9 +712,6 @@ impl Cx<'_> {
             WindowEvent::PointerButton { position, state, button, .. } => {
                 if let Some(button) = button.mouse_button().and_then(input::mouse_button) {
                     self.state.pointer = (position.x as f32, position.y as f32);
-                    if state == ElementState::Pressed {
-                        self.state.composition.interrupted();
-                    }
                     self.button(app, button, state == ElementState::Pressed);
                 }
             }
@@ -818,6 +812,9 @@ impl<A: Application> ApplicationHandler for Runner<A> {
             return;
         };
         let mut cx = Cx { state, el };
+        for event in cx.state.requests.answers() {
+            cx.emit(&mut self.app, event);
+        }
         for event in self.events.try_iter().take(128) {
             if matches!(event, Event::Wake) {
                 cx.request_frame();

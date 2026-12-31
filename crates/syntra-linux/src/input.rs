@@ -209,9 +209,6 @@ impl Composition {
         let late = self.finished.take().is_some_and(|at| now.duration_since(at) < LATE_COMMIT);
         !std::mem::take(&mut self.active) && !late
     }
-    pub(crate) fn interrupted(&mut self) {
-        self.finished = None;
-    }
 }
 
 pub(crate) fn set_double_click_time(ms: i64) {

@@ -12,18 +12,9 @@ struct Replies {
     sender: crossbeam_channel::Sender<Event>,
 }
 impl Replies {
-    fn post(&self, event: Event) {
-        match self.sender.try_send(event) {
-            Ok(()) => self.proxy.wake_up(),
-            Err(crossbeam_channel::TrySendError::Full(_)) => eprintln!("Desktop reply queue is full"),
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {}
-        }
-    }
-
-    fn task(&self, name: &str, slot: &mut Weak<()>, empty: Event, work: impl FnOnce() -> Event + Send + 'static) {
+    fn task(&self, name: &str, slot: &mut Weak<()>, work: impl FnOnce() -> Event + Send + 'static) -> bool {
         if slot.strong_count() != 0 {
-            self.post(empty);
-            return;
+            return false;
         }
         let busy = Arc::new(());
         *slot = Arc::downgrade(&busy);
@@ -31,12 +22,11 @@ impl Replies {
         let launch = std::thread::Builder::new().name(name.into()).spawn(move || {
             let event = work();
             drop(busy);
-            replies.post(event);
+            if replies.sender.send(event).is_ok() {
+                replies.proxy.wake_up();
+            }
         });
-        if let Err(e) = launch {
-            eprintln!("{name}: {e}");
-            self.post(empty);
-        }
+        launch.inspect_err(|e| eprintln!("{name}: {e}")).is_ok()
     }
 }
 
@@ -51,6 +41,7 @@ pub struct Requests {
     pending: Option<Pending>,
     converting: Weak<()>,
     chooser: Weak<()>,
+    unanswered: Vec<Event>,
 }
 
 fn empty_clipboard(token: u64) -> Event {
@@ -59,27 +50,39 @@ fn empty_clipboard(token: u64) -> Event {
 
 impl Requests {
     pub fn new(el: &dyn ActiveEventLoop, sender: crossbeam_channel::Sender<Event>) -> Self {
-        Self { replies: Replies { proxy: el.create_proxy(), sender }, pending: None, converting: Weak::new(), chooser: Weak::new() }
+        Self { replies: Replies { proxy: el.create_proxy(), sender }, pending: None, converting: Weak::new(), chooser: Weak::new(), unanswered: Vec::new() }
+    }
+
+    fn answer(&mut self, event: Event) {
+        self.unanswered.push(event);
+        self.replies.proxy.wake_up();
+    }
+
+    pub fn answers(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.unanswered)
     }
 
     pub fn pick(&mut self, token: u64, parent: &str, title: &str, folders: bool, name: Option<&str>, extensions: &'static [&'static str]) {
         let (parent, title, name) = (parent.to_owned(), title.to_owned(), name.map(str::to_owned));
-        self.replies.task("syntra-chooser", &mut self.chooser, Event::Picked { token, paths: Vec::new() }, move || {
+        let started = self.replies.task("syntra-chooser", &mut self.chooser, move || {
             let mut paths = atspi::pick(&parent, &title, folders, name.as_deref(), extensions).unwrap_or_default();
             if name.is_some() || !extensions.is_empty() {
                 paths.truncate(1);
             }
             Event::Picked { token, paths }
         });
+        if !started {
+            self.answer(Event::Picked { token, paths: Vec::new() });
+        }
     }
 
     pub fn request(&mut self, token: u64, el: &dyn ActiveEventLoop, clipboard: &super::Clipboard) {
         if self.pending.is_some() || self.converting.strong_count() != 0 {
-            self.replies.post(empty_clipboard(token));
+            self.answer(empty_clipboard(token));
             return;
         }
         if let Some(data) = clipboard.owned.upgrade() {
-            self.replies.task("syntra-clipboard", &mut self.converting, empty_clipboard(token), move || {
+            let started = self.replies.task("syntra-clipboard", &mut self.converting, move || {
                 let Payload { kind, bytes } = &*data;
                 let mut content = ClipboardContent::default();
                 if *kind == PNG && valid_png(bytes) {
@@ -90,15 +93,18 @@ impl Requests {
                 }
                 Event::Clipboard { token, content }
             });
+            if !started {
+                self.answer(empty_clipboard(token));
+            }
             return;
         }
         let Ok(Some(id)) = el.clipboard() else {
-            self.replies.post(empty_clipboard(token));
+            self.answer(empty_clipboard(token));
             return;
         };
         let waiting: Vec<_> = [TypeHint::UriList, PNG, TypeHint::Plaintext].into_iter().filter_map(|kind| el.fetch_data_transfer(id, &kind).ok().map(|s| (s, kind))).collect();
         if waiting.is_empty() {
-            self.replies.post(empty_clipboard(token));
+            self.answer(empty_clipboard(token));
             return;
         }
         self.pending = Some(Pending { token, expires: Instant::now() + Duration::from_secs(3), waiting, parts: Vec::new() });
@@ -125,7 +131,7 @@ impl Requests {
         let Some(Pending { token, parts, .. }) = self.pending.take() else {
             return;
         };
-        self.replies.task("syntra-clipboard", &mut self.converting, empty_clipboard(token), move || {
+        let started = self.replies.task("syntra-clipboard", &mut self.converting, move || {
             let mut content = ClipboardContent::default();
             for (kind, data) in parts {
                 match kind {
@@ -137,5 +143,8 @@ impl Requests {
             }
             Event::Clipboard { token, content }
         });
+        if !started {
+            self.answer(empty_clipboard(token));
+        }
     }
 }
