@@ -48,10 +48,14 @@ impl Repo {
         self.trees().into_iter().find(|tree| Path::new(&tree.path).file_name().unwrap() == folder).unwrap()
     }
 
-    fn copy(&self, folder: &str) -> WorkingCopy {
+    fn listed(&self, folder: &str) -> Option<WorkingCopy> {
         let Reply::GitData(GitData::Copies { root, copies }) = self.query(GitQuery::Copies).unwrap() else { panic!() };
         assert_eq!(Path::new(&root).canonicalize().unwrap(), self.root.canonicalize().unwrap());
-        copies.into_iter().find(|copy| Path::new(&copy.tree.path).file_name().unwrap() == folder).unwrap()
+        copies.into_iter().find(|copy| Path::new(&copy.tree.path).file_name().unwrap() == folder)
+    }
+
+    fn copy(&self, folder: &str) -> WorkingCopy {
+        self.listed(folder).unwrap()
     }
 
     fn branches(&self) -> String {
@@ -218,7 +222,10 @@ fn a_cancel_at_any_moment_reports_what_is_really_on_disk() {
         repo.host.send(ToHost::Cancel { id });
         let result = reply(&repo.rx, id);
         let branch = repo.branches().split(' ').any(|branch| branch == name);
-        let listed = copy.exists().then(|| repo.copy(&format!("main-{name}")).incomplete);
+        let unfinished = copy.exists().then(|| repo.listed(&format!("main-{name}")).is_none_or(|copy| copy.incomplete));
+        if copy.join(".git").exists() {
+            assert_eq!(Some(syntra_host::unfinished_copy(copy.to_str().unwrap())), unfinished, "{i}: {result:?}");
+        }
         let expected = match &result {
             Ok(_) => (Some(false), true),
             Err(error) if error.kind == HostErrorKind::Cancelled => (None, false),
@@ -227,7 +234,7 @@ fn a_cancel_at_any_moment_reports_what_is_really_on_disk() {
             Err(error) if error.to_string() == COPY_FAILED => (Some(false), true),
             Err(error) => panic!("{error:?}"),
         };
-        assert_eq!((listed, branch), expected, "{i}: {result:?}");
+        assert_eq!((unfinished, branch), expected, "{i}: {result:?}");
     }
     shutdown(&repo.host, &repo.rx);
 }

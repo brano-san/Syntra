@@ -19,7 +19,7 @@ fn entry(fields: &[&str], main: bool) -> Option<WorkingCopy> {
 }
 
 pub(super) fn unwritten(path: &Path) -> bool {
-    linked_git_dir(path).is_some_and(|dir| dir.join("commondir").is_file() && !dir.join("index").exists())
+    linked_git_dir(path).is_some_and(|dir| dir.is_dir() && dir.parent().is_some_and(|parent| parent.ends_with("worktrees")) && !dir.join("index").exists())
 }
 
 pub(super) fn list(git: &Git<'_>) -> Result<Vec<Worktree>, HostError> {

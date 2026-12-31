@@ -1744,12 +1744,11 @@ fn hidden_text_batches_flush_on_visibility_or_control_events() {
 #[test]
 fn an_unfinished_copy_is_not_added_as_an_ordinary_folder() {
     let folder = std::env::temp_dir().join(NativeId::unique().as_str());
-    let (copy, admin) = (folder.join("copy"), folder.join("admin"));
+    let (copy, admin) = (folder.join("copy"), folder.join("worktrees/copy"));
     std::fs::create_dir_all(copy.join("deep")).unwrap();
-    std::fs::create_dir(&admin).unwrap();
+    std::fs::create_dir_all(&admin).unwrap();
     std::fs::write(copy.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
-    std::fs::write(admin.join("commondir"), "../..\n").unwrap();
-    let db = Arc::new(syntra_store::Store::open(&folder.join("history.db")).unwrap());
+    let db = Arc::new(syntra_store::Store::open(folder.join("history.db")).unwrap());
     let (send, receive) = bounded(4);
     let mut library = crate::library::Library::new(db, &[], send).unwrap();
     let mut add = |path: &std::path::Path| {
