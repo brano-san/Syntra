@@ -154,10 +154,6 @@ impl DrawList {
         self.push(r, [0.0; 4], color, r.w.min(r.h) / 2.0, width, kind::SOLID);
     }
 
-    pub fn pop_in(&mut self, from: usize, t: f32, center: (f32, f32)) {
-        self.grow(from, t, center, 0.96);
-    }
-
     pub fn grow(&mut self, from: usize, t: f32, center: (f32, f32), start: f32) {
         self.grow_range(from..self.instances.len(), t, center, start);
     }
@@ -186,30 +182,6 @@ impl DrawList {
         for i in self.instances.iter_mut().skip(from) {
             i.color = times_alpha(i.color, k);
             grayscale(i);
-        }
-    }
-
-    pub fn nudge(&mut self, from: usize, dx: f32, dy: f32) {
-        let snapped = whole(dx) && whole(dy);
-        for i in self.instances.iter_mut().skip(from) {
-            i.rect[0] += dx;
-            i.rect[1] += dy;
-            if !snapped {
-                grayscale(i);
-            }
-        }
-    }
-
-    pub fn refit(&mut self, from: usize, was: Rect, to: Rect) {
-        let (left, top) = (to.x - was.x, to.y - was.y);
-        let (right, bottom) = (to.right() - was.right(), to.bottom() - was.bottom());
-        let snapped = whole(left) && whole(top) && right == left && bottom == top;
-        for i in self.instances.iter_mut().skip(from) {
-            let [x, y, w, h] = i.rect;
-            i.rect = [x + left, y + top, (w + right - left).max(0.0), (h + bottom - top).max(0.0)];
-            if !snapped {
-                grayscale(i);
-            }
         }
     }
 
@@ -246,10 +218,6 @@ impl DrawList {
     #[inline]
     pub fn lcd_glyph(&mut self, r: Rect, uv: [f32; 4], color: Color) {
         self.push(r, uv, color, 0.0, 0.0, kind::LCD_GLYPH);
-    }
-
-    pub fn has_lcd(&self) -> bool {
-        self.instances.iter().any(|i| i.kind == kind::LCD_GLYPH)
     }
 
     pub fn image(&mut self, r: Rect, uv: [f32; 4], alpha: u8) {

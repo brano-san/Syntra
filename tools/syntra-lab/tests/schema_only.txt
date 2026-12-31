@@ -1,0 +1,27 @@
+item/completed params/item contextCompaction type id startedAtMs completedAtMs
+item/completed params/item imageGeneration type id status revisedPrompt failure generationId result startedAtMs completedAtMs
+item/completed params/item plan type id text startedAtMs completedAtMs
+item/completed params/item subAgentActivity type model reasoningEffort id kind agentThreadId agentPath startedAtMs completedAtMs
+item/started params/item contextCompaction type id startedAtMs completedAtMs
+item/started params/item imageGeneration type id status revisedPrompt failure generationId result startedAtMs completedAtMs
+item/started params/item plan type id text startedAtMs completedAtMs
+item/tool/requestUserInput - - method id params
+item/tool/requestUserInput params - threadId turnId itemId questions isBlocking autoResolutionMs
+rpc - - id error
+rpc error - code message
+rpc result -
+rpc result data data nextCursor
+rpc result ordinaryUsageAllowed ordinaryUsageAllowed rateLimits rateLimitsByLimitId rateLimitResetCredits accountId rateLimitUpsell
+rpc result status status
+rpc result terminated terminated
+rpc result thread thread model modelProvider serviceTier disabledPluginIds cwd runtimeWorkspaceRoots instructionSources approvalPolicy approvalsReviewer sandbox activePermissionProfile reasoningEffort collaborationMode multiAgentMode initialTurnsPage turnsBackwardsCursor itemsBackwardsCursor
+rpc result turnId turnId
+system/compact_boundary - - type subtype compact_metadata uuid session_id written_at
+thread/settings/updated - - method params emittedAtMs
+thread/settings/updated params - threadId threadSettings
+turn/completed - - method params emittedAtMs
+turn/completed params - threadId turn
+turn/completed params/turn - id clientTurnId rootTurnId items itemsView status error startedAt completedAt durationMs
+turn/plan/updated - - method params emittedAtMs
+turn/plan/updated params - threadId turnId explanation plan
+user - - type message parent_tool_use_id session_id uuid timestamp isReplay

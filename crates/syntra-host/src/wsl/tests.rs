@@ -1,18 +1,20 @@
 use super::*;
 
 #[test]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 fn installer_verifies_before_publication() {
     use std::io::Write;
     use std::process::{Command, Stdio};
     use std::path::PathBuf;
     #[cfg(windows)]
-    let shell = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join("Git/usr/bin/sh.exe");
+    let shell = {
+        let installed = std::env::var_os("ProgramFiles").map(|folder| PathBuf::from(folder).join("Git"));
+        let on_path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).flat_map(|folder| folder.ancestors().take(3).map(PathBuf::from).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let found = installed.into_iter().chain(on_path).map(|folder| folder.join("usr/bin/sh.exe")).find(|shell| shell.is_file());
+        found.expect("install Git for Windows: this test runs the helper installer with its usr/bin/sh.exe")
+    };
     #[cfg(unix)]
     let shell = PathBuf::from("/bin/sh");
-    if !shell.is_file() {
-        return;
-    }
     let root = std::env::temp_dir().join(format!("syntra install {}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";

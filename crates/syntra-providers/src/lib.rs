@@ -145,6 +145,12 @@ impl Outbox {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unread {
+    pub unknown: u64,
+    pub malformed: u64,
+}
+
 pub trait Adapter: Send {
     fn history() -> history::Capability
     where
@@ -192,4 +198,7 @@ pub trait Adapter: Send {
     }
     fn expire_response(&mut self, _now: std::time::Instant, _out: &mut Outbox) {}
     fn is_idle(&self) -> bool;
+    fn unread(&self) -> Unread {
+        Unread::default()
+    }
 }

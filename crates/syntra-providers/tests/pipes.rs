@@ -6,6 +6,7 @@ use syntra_core::ids::{ConnectionId, SessionId};
 use syntra_core::target::{Target, TargetPath};
 use syntra_providers::{Adapter, Outbox, claude::ClaudeAdapter, codex::CodexAdapter};
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
@@ -19,10 +20,39 @@ impl Drop for Process {
     }
 }
 
+fn profile_folder(target: &Path, test: &Path) -> Option<PathBuf> {
+    let inside = test.strip_prefix(target).ok()?;
+    let parts: Vec<_> = inside.iter().map(|part| part.to_str()).collect::<Option<_>>()?;
+    let ([profile @ .., "deps", _] | [profile @ .., "build", _, _, "out", _]) = parts.as_slice() else { return None };
+    (1..=2).contains(&profile.len()).then(|| target.join(profile.iter().collect::<PathBuf>()))
+}
+
+fn lab() -> PathBuf {
+    std::env::var_os("SYNTRA_LAB").map(PathBuf::from).unwrap_or_else(|| {
+        let test = std::env::current_exe().unwrap();
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().and_then(|target| profile_folder(target, &test)).unwrap_or_else(|| panic!("set SYNTRA_LAB: {} is not where Cargo built it", test.display()));
+        let built = folder.join(format!("syntra-lab{}", std::env::consts::EXE_SUFFIX));
+        assert!(built.is_file(), "build syntra-lab first: cargo build -p syntra-lab --bins");
+        built
+    })
+}
+
 #[test]
-#[ignore = "Set SYNTRA_LAB to a built syntra-lab executable"]
+fn syntra_lab_is_taken_only_from_known_layouts_of_this_target_folder() {
+    let target = Path::new("/build/project/target");
+    let found = |test: &str| profile_folder(target, Path::new(test));
+    for test in ["debug/deps/pipes-1", "debug/build/syntra-providers/1/out/pipes-1"] {
+        assert_eq!(found(&format!("/build/project/target/{test}")), Some(target.join("debug")));
+        assert_eq!(found(&format!("/build/project/target/triple/{test}")), Some(target.join("triple/debug")));
+    }
+    for other in ["/build/project/target/debug/pipes", "/build/project/target/deps/pipes", "/build/project/target/debug/build/pipes", "/build/project/target/a/b/c/deps/pipes", "/build/other/target/debug/deps/pipes-1", "/deps/pipes"] {
+        assert_eq!(found(other), None, "{other}");
+    }
+}
+
+#[test]
 fn fake_cli_dialogs() {
-    let exe = std::env::var_os("SYNTRA_LAB").unwrap();
+    let exe = lab();
     let session = SessionId(1);
     for claude in [true, false] {
         let spec = SessionSpec { open: Open::New { wanted: "23fe110d-19b0-4632-98e7-91adae1bf650".into() }, settings: Default::default(), cwd: TargetPath { target: Target::Local, path: std::env::current_dir().unwrap().to_string_lossy().into_owned().into() } };

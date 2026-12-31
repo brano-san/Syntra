@@ -8,13 +8,16 @@ fn capture_is_opt_in_redacted_and_preserves_a_mark_across_stop_and_rotation() {
     scroll(9, 8, || panic!("inactive trace"));
     let folder = std::env::temp_dir().join(format!("syntra-trace-test-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
     fs::create_dir(&folder).unwrap();
-    fs::write(folder.join("warnings.jsonl"), vec![b' '; 256 * 1024]).unwrap();
+    for name in ["warnings.jsonl", "warnings.old.jsonl"] {
+        fs::write(folder.join(name), vec![b' '; 256 * 1024]).unwrap();
+    }
     fs::write(folder.join("trace-not-mine.jsonl"), "keep").unwrap();
     let recorder = Recorder::start(folder.clone()).unwrap();
     assert!(LOG.get().unwrap().writer.get().is_some());
     assert!(!command(Command::Incident));
     assert!(LOG.get().unwrap().writer.get().is_some());
     warn("offline");
+    count("provider.unknown", 7, 3);
     assert!(LOG.get().unwrap().writer.get().unwrap().is_some());
     assert!(!command(Command::Incident));
     assert!(command(Command::Start));
@@ -34,9 +37,10 @@ fn capture_is_opt_in_redacted_and_preserves_a_mark_across_stop_and_rotation() {
     scroll(9, 8, || panic!("stopped"));
     recorder.finish();
     assert_eq!(status(), Status::Saved);
-    assert_eq!(folder.join("warnings.jsonl").metadata().unwrap().len(), 256 * 1024);
+    assert!(!folder.join("warnings.jsonl").exists() && !folder.join("warnings.old.jsonl").exists());
     let path = fs::read_dir(&folder).unwrap().filter_map(Result::ok).find(|f| f.path().extension().is_some_and(|e| e == "log")).unwrap();
     let data = fs::read_to_string(path.path()).unwrap();
+    assert!(data.lines().any(|line| line.contains("INFO provider provider.unknown ") && line.ends_with("units_le=4")));
     assert!(data.contains("offline") && data.contains("app.start") && data.contains("app.shutdown") && !data.contains("private-payload"));
     let mut files = fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("trace-")).collect::<Vec<_>>();
     files.sort();

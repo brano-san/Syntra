@@ -550,6 +550,12 @@ impl Engine {
 
     fn remove(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
         let Some(process) = self.processes.remove(&conn) else { return };
+        let unread = process.adapter.unread();
+        for (code, amount) in [("provider.unknown", unread.unknown), ("provider.malformed", unread.malformed)] {
+            if amount > 0 {
+                syntra_gfx::diagnostics::count(code, conn.0, amount as usize);
+            }
+        }
         if process.catalog_owner && process.scope.provider.is_acp() && !process.initialized && !process.signed_out && process.executable.is_some() && process.probe_until.is_none() && self.closing.is_none() && reason != DisconnectReason::SignedOut {
             let reason = if detail.is_empty() { self.local(phrase!("The agent did not open the session. Check the CLI and sign-in.", "Агент не открыл сессию. Проверьте CLI и авторизацию.")) } else { detail.clone() };
             self.emit(Update::Setup { login: process.scope.login, provider: process.scope.provider, target: process.scope.target.clone(), setup: ProviderSetup::Failed { reason } });

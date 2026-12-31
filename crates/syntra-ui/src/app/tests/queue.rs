@@ -124,11 +124,11 @@ fn pending_take_ignores_unrelated_failures_and_unlocks_on_matching_refusal() {
     a.event(Event::Text("next".into()), &mut cx);
     a.update(Update::Failure { session: Some(id), message: "other error".into() });
     a.update(Update::SubmissionResult { session: id, message: "two".into(), stored: false });
-    a.drain();
+    apply_all(&mut a);
     assert!(a.chats[&id].outbox.taking.is_some());
     a.update(Update::Queue { session: id, state: QueueView { busy: true, items: vec![item.clone()], ..Default::default() } });
     a.update(Update::SubmissionResult { session: id, message: item.message.clone(), stored: false });
-    a.drain();
+    apply_all(&mut a);
     assert!(a.chats[&id].outbox.taking.is_none());
     assert_eq!(a.chats[&id].editor.draft.text, "next");
     assert!(matches!(a.chats[&id].save_draft(), Effect::SaveDraft { draft, .. } if draft.text == "next"));
@@ -260,7 +260,7 @@ fn review_late_title_ack_cannot_recreate_deleted_chat() {
     a.update(Update::DeleteResult { session: id, deleted: true });
     a.update(Update::SessionMeta(meta));
     a.update(Update::DeleteResult { session: id, deleted: false });
-    a.drain();
+    apply_all(&mut a);
     assert!(!a.chats.contains_key(&id));
     assert!(!a.deleting.contains_key(&id));
 }
@@ -286,7 +286,7 @@ fn failed_delete_restores_editor_and_accepts_late_queue_receipt_without_resendin
     a.update(Update::Queue { session: id, state: QueueView { items: vec![item], pause: Some(QueuePause::Connection), busy: false } });
     a.update(Update::Failure { session: Some(id), message: "SQLite abort".into() });
     a.update(Update::DeleteResult { session: id, deleted: false });
-    a.drain();
+    apply_all(&mut a);
     assert_eq!(a.current(), Some(id));
     assert_eq!(a.chats[&id].editor.draft.text, "next");
     assert_eq!(a.chats[&id].outbox.state.items[0].draft.text, "first");

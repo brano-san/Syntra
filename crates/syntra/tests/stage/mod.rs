@@ -305,6 +305,9 @@ impl Workshop {
         // SAFETY: Each integration binary runs one test and configures its environment before starting the shell.
         unsafe {
             std::env::set_var("PATH", &bin);
+            std::env::set_var("SYNTRA_PATH_ONLY", "1");
+            #[cfg(windows)]
+            std::env::set_var("USERPROFILE", &shop.0);
             std::env::set_var("HOME", &shop.0);
             std::env::set_var("SYNTRA_DATA", shop.0.join("data"));
             std::env::set_var("SYNTRA_HOST", env!("CARGO_BIN_EXE_syntra"));

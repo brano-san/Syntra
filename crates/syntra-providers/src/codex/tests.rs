@@ -683,6 +683,7 @@ fn unknown_request_malformed_lines_and_exit_mid_turn() {
     a.line(0, b"{", &mut o);
     a.line(0, b"{", &mut o);
     assert_eq!(a.diagnostics().malformed, 2);
+    assert_eq!(a.unread().malformed, 2);
     assert_eq!(o.events.iter().filter(|r| matches!(r.event, AgentEvent::Notice { .. })).count(), 1);
     a.exited(Some(2), "sensitive stderr", &mut o);
     assert!(!format!("{o:?}").contains("sensitive stderr"));
