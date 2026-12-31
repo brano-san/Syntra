@@ -244,6 +244,17 @@ impl Application for InputScene {
         // SAFETY: The hidden window belongs to this thread. The suggested rectangle lives through the synchronous call.
         unsafe {
             let hwnd = FindWindowW(PCWSTR(wide(&format!("Syntra-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();
+            let host = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Host<InputScene>);
+            host.state.queue.borrow_mut().clear();
+            for width in 1..=5000 {
+                SendMessageW(hwnd, WM_SIZE, Some(WPARAM(0)), Some(LPARAM(width | (100 << 16))));
+            }
+            assert!(!host.state.overflow.get());
+            assert_eq!(host.state.queue.borrow().back(), Some(&Event::Resized { width: 5000, height: 100 }));
+            assert_eq!(host.state.queue.borrow().iter().filter(|e| matches!(e, Event::Resized { .. })).count(), 1);
+            host.state.send(Event::ScaleChanged(1.));
+            SendMessageW(hwnd, WM_SIZE, Some(WPARAM(0)), Some(LPARAM(321)));
+            assert!(host.state.queue.borrow().iter().rev().take(3).eq([&Event::Resized { width: 321, height: 0 }, &Event::ScaleChanged(1.), &Event::Resized { width: 5000, height: 100 }]));
             for dpi in [144usize, 192, 96] {
                 let area = RECT { left: 20, top: 30, right: 20 + 300 * dpi as i32 / 96, bottom: 30 + 100 * dpi as i32 / 96 };
                 SendMessageW(hwnd, WM_DPICHANGED, Some(WPARAM(dpi | (dpi << 16))), Some(LPARAM(std::ptr::from_ref(&area) as isize)));
@@ -257,13 +268,15 @@ impl Application for InputScene {
             assert!(GetCapture().is_invalid());
             SendMessageW(hwnd, WM_MBUTTONDOWN, Some(WPARAM(16)), Some(LPARAM(5)));
             ReleaseCapture().unwrap();
-            for (msg, wp, lp) in [(WM_KEYDOWN, VK_LEFT.0 as usize, 1 << 30), (WM_CHAR, 0xd83d, 0), (WM_CHAR, 0xde42, 0), (WM_MOUSEWHEEL, 30 << 16, 0), (WM_LBUTTONDOWN, 1, 5)] {
+            for (msg, wp, lp) in [(WM_KEYDOWN, VK_LEFT.0 as usize, 1 << 30), (WM_CHAR, 0xd83d, 0), (WM_CHAR, 0xde42, 0), (WM_MOUSEWHEEL, 30 << 16, 0), (WM_IME_STARTCOMPOSITION, 0, 0), (WM_LBUTTONDOWN, 1, 5)] {
                 PostMessageW(Some(hwnd), msg, WPARAM(wp), LPARAM(lp)).unwrap();
             }
         }
     }
     fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
         if matches!(e, Event::MouseDown { button: MouseButton::Left, .. }) {
+            let layout = cx.text_layout("ab\ncd", syntra_gfx::text::FontStyle::new(syntra_gfx::text::FontFamily::Ui, 15., false), 300., 20., None).unwrap();
+            assert_eq!(layout.lines().len(), 2);
             cx.capture_pointer(true);
             cx.capture_pointer(true);
             // SAFETY: The test thread owns this window and its mouse capture.
@@ -295,6 +308,7 @@ impl Application for InputScene {
         assert!(scales.windows(3).any(|s| s == [1.5, 2., 1.]), "{scales:?}");
         assert!(self.events.iter().any(|e| matches!(e, Event::Key { key: Key::Left, repeat: true, .. })));
         assert!(self.events.contains(&Event::Text("🙂".into())));
+        assert!(self.events.contains(&Event::CompositionStart));
         assert!(self.events.iter().any(|e| matches!(e, Event::Wheel { dy: 0.25, precise: true, .. })));
         let at = |predicate: fn(&Event) -> bool| self.events.iter().position(predicate).unwrap();
         assert!(at(|e| matches!(e, Event::MouseDown { button: MouseButton::Left, .. })) < at(|e| matches!(e, Event::MouseUp { button: MouseButton::Left, .. })));
@@ -324,6 +338,7 @@ fn shell_file_drop_reports_all_phases() -> Result<()> {
             cursor: Cell::default(),
             queue: RefCell::default(),
             overflow: Cell::default(),
+            visible: Cell::default(),
             minimum: (1., 1.),
             surrogate: Cell::default(),
             caption_press: Cell::default(),
@@ -357,6 +372,150 @@ fn shell_file_drop_reports_all_phases() -> Result<()> {
 #[test]
 fn dispatches_input() {
     run(InputScene::default(), WindowOptions { title: "Input test".into(), width: 300., height: 100., min_width: 10., min_height: 10., placement: None, visible: false }).unwrap();
+}
+
+#[derive(Default)]
+struct ModalScene {
+    session_end: bool,
+    stalled: bool,
+    elapsed: Duration,
+    armed: bool,
+    modal_size: Option<(u32, u32)>,
+    observed: bool,
+    draft: String,
+    saved: Option<Receiver<String>>,
+    waker: Option<Arc<dyn Waker>>,
+    confirmed: bool,
+    before_return: bool,
+}
+
+unsafe extern "system" fn simulate_modal_loop(hwnd: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(Some(hwnd), id);
+    let host = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Host<ModalScene>);
+    SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None);
+    SendMessageW(hwnd, WM_ENTERMENULOOP, None, None);
+    SendMessageW(hwnd, WM_EXITMENULOOP, None, None);
+    for width in [340, 380, 420] {
+        let _ = SetWindowPos(hwnd, None, 0, 0, width, 240, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+    let size = client_size(hwnd).ok();
+    let until = Instant::now() + Duration::from_secs(2);
+    while host.app.borrow().modal_size != size && Instant::now() < until {
+        SendMessageW(hwnd, WM_TIMER, Some(WPARAM(FRAME_TIMER)), None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let observed = size.is_some() && host.app.borrow().modal_size == size;
+    host.app.borrow_mut().observed = observed;
+    SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
+    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+}
+
+unsafe extern "system" fn simulate_session_end(hwnd: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(Some(hwnd), id);
+    let host = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Host<ModalScene>);
+    SendMessageW(hwnd, WM_QUERYENDSESSION, None, None);
+    SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(0)), None);
+    SendMessageW(hwnd, WM_CHAR, Some(WPARAM('Я' as usize)), None);
+    let start = Instant::now();
+    SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(1)), None);
+    host.app.borrow_mut().elapsed = start.elapsed();
+    host.app.borrow_mut().before_return = host.state.quit.get();
+    syntra_gfx::diagnostics::event("window.after", 0);
+    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+}
+
+impl Application for ModalScene {
+    fn start(&mut self, waker: Arc<dyn Waker>, _: &mut dyn WindowCx) {
+        self.waker = Some(waker);
+    }
+    fn event(&mut self, event: Event, cx: &mut dyn WindowCx) {
+        match event {
+            Event::Text(text) => self.draft.push_str(&text),
+            Event::SessionEnding if self.stalled => {}
+            Event::SessionEnding => {
+                let draft = self.draft.clone();
+                let (tx, rx) = sync_channel(1);
+                self.saved = Some(rx);
+                let waker = self.waker.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(40));
+                    let _ = tx.send(draft);
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                });
+            }
+            Event::Wake => {
+                if let Some(saved) = self.saved.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                    self.confirmed = saved == "Я";
+                    cx.quit();
+                }
+            }
+            Event::CloseRequested => cx.quit(),
+            _ => {}
+        }
+    }
+    fn frame<B: syntra_gfx::text::TextBackend>(&mut self, _: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
+        if !self.armed {
+            self.armed = true;
+            // SAFETY: The one-shot callback runs on the thread that owns the test Host.
+            unsafe {
+                let hwnd = FindWindowW(PCWSTR(wide(&format!("Syntra-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();
+                assert_ne!(SetTimer(Some(hwnd), 97, 60, Some(if self.session_end { simulate_session_end } else { simulate_modal_loop })), 0);
+            }
+        } else {
+            self.modal_size = Some((info.width as u32, info.height as u32));
+        }
+        FrameOutcome::default()
+    }
+    fn hit_area(&self, _: f32, _: f32) -> HitArea {
+        HitArea::Client
+    }
+    fn accessibility(&mut self) -> Option<Tree> {
+        None
+    }
+    fn stop(&mut self) {
+        if self.stalled {
+            assert!(!self.before_return);
+            assert!((Duration::from_secs(2)..Duration::from_secs(3)).contains(&self.elapsed), "{:?}", self.elapsed);
+        } else if self.session_end {
+            assert!(self.confirmed && self.before_return);
+        } else {
+            assert!(self.observed);
+        }
+    }
+}
+
+#[test]
+fn nested_modal_loop_draws_final_size() {
+    run(ModalScene::default(), WindowOptions { title: "Modal test".into(), width: 300., height: 100., min_width: 10., min_height: 10., placement: None, visible: false }).unwrap();
+}
+
+#[test]
+fn review_session_end_saves_draft_and_marks_clean_before_recorder_finish() {
+    use std::fs;
+    use syntra_gfx::diagnostics::Recorder;
+    const MODE: &str = "SYNTRA_TEST_END_SESSION";
+    let Ok(mode) = std::env::var(MODE) else {
+        for scenario in ["saved", "timeout"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", std::thread::current().name().unwrap()]).env(MODE, scenario).output().unwrap();
+            assert!(result.status.success(), "{scenario}: {result:?}");
+        }
+        return;
+    };
+    let folder = std::env::temp_dir().join(format!("syntra-end-session-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let recorder = Recorder::start(folder.clone()).unwrap();
+    run(ModalScene { session_end: true, stalled: mode == "timeout", ..Default::default() }, WindowOptions { title: "Session test".into(), width: 300., height: 100., min_width: 10., min_height: 10., placement: None, visible: false }).unwrap();
+    let path = fs::read_dir(&folder).unwrap().flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|s| s == "log")).unwrap();
+    let before = fs::read_to_string(&path).unwrap();
+    recorder.finish();
+    let after = fs::read_to_string(path).unwrap();
+    fs::remove_dir_all(folder).unwrap();
+    assert!(before.lines().last().unwrap().contains(" app.shutdown "), "{before}");
+    assert!(!before.contains("window.after"));
+    assert_eq!(before.contains("session_ending_timeout"), mode == "timeout");
+    assert_eq!(before, after);
 }
 
 #[test]
@@ -503,7 +662,7 @@ unsafe extern "system" fn finish_idle(hwnd: HWND, _: u32, id: usize, _: u32) {
     let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
 }
 
-fn finish_after(milliseconds: u32, id: usize) {
+pub(super) fn finish_after(milliseconds: u32, id: usize) {
     // SAFETY: The one-shot timer belongs to the hidden window that this test thread owns.
     unsafe {
         let hwnd = FindWindowW(PCWSTR(wide(&format!("Syntra-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();

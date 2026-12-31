@@ -16,6 +16,34 @@ fn invoke_with(app: &mut App, command: &str, cx: &mut Window) {
 }
 
 #[test]
+fn slash_choices_open_the_requested_settings_page() {
+    use preferences::Page;
+    for language in [Language::Russian, Language::English] {
+        for (command, page) in [("/theme", Page::Appearance), ("/notifications", Page::Alerts), ("/doctor", Page::Hosts), ("/checkup", Page::Hosts), ("/config", Page::General)] {
+            let mut a = scene(1);
+            a.settings.language = language;
+            let mut cx = Window::default();
+            let id = a.current().unwrap();
+            a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
+            frame(&mut a, 1280.);
+            a.event(Event::Text(command.into()), &mut cx);
+            assert!(a.suggestions.is_some(), "{command}");
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+            frame(&mut a, 1280.);
+            assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Settings);
+            let tab = button(&a, &Action::Setting(Setting::Page(page)));
+            let selected = a.surface.tree.nodes.iter().find(|n| n.role == Role::Tab && n.bounds == tab).unwrap();
+            assert_eq!(selected.selected, Some(true), "{command}");
+            if page == Page::Hosts && language == Language::English {
+                let registry = include_str!("../../../../../docs/providers/slash-commands.tsv");
+                let row = registry.lines().map(|line| line.split('\t').collect::<Vec<_>>()).find(|r| r[0] == "claude" && r[5] == command).unwrap();
+                assert_eq!(row[6], selected.name, "{command}");
+            }
+        }
+    }
+}
+
+#[test]
 fn export_copies_only_dialogue_and_refuses_partial_history_or_clipboard_failure() {
     for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let mut a = scene(1);
@@ -43,6 +71,22 @@ fn export_copies_only_dialogue_and_refuses_partial_history_or_clipboard_failure(
             assert_eq!(cx.copied, "previous");
         }
     }
+}
+
+#[test]
+fn an_unavailable_file_dialog_is_reported_and_a_cancelled_one_is_not() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    a.run(Action::Add(None), Rect::default(), &mut cx);
+    a.event(Event::Picked { token: cx.token, paths: Vec::new() }, &mut cx);
+    assert!(a.toast.is_none() && a.requests.is_empty());
+    a.run(Action::Add(None), Rect::default(), &mut cx);
+    let token = cx.token;
+    a.event(Event::PickFailed { token: token + 1 }, &mut cx);
+    assert!(a.toast.is_none() && !a.requests.is_empty());
+    a.event(Event::PickFailed { token }, &mut cx);
+    assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::NoSystemDialog));
+    assert!(a.requests.is_empty());
 }
 
 #[test]
@@ -184,7 +228,8 @@ fn stop_and_clean_only_confirm_current_codex_terminals() {
         let runs = vec![WorkerRun { id: "test".into(), run: 1 }];
         let popup = a.popup.as_ref().unwrap();
         assert_eq!(popup.kind, Panel::Confirm(id, connection, WorkerKind::Task, runs.clone()));
-        let action = popup.entries[0].action.clone();
+        assert_eq!(popup.entries[popup.selected].action, Action::Dismiss);
+        let action = popup.entries[1].action.clone();
         assert_eq!(action, Action::StopGroup(id, connection, WorkerKind::Task, runs.clone()));
         a.run(action, Rect::default(), &mut Window::default());
         let effects = a.take_effects();

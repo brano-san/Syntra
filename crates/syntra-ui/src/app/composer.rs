@@ -6,6 +6,7 @@ mod attachments;
 pub(super) use attachments::{Preview, Strip};
 pub(super) use footer::{FooterMode, provider};
 pub(super) use prompt::PromptSuggestion;
+pub(super) const EXPOSED_DRAFT: usize = syntra_core::records::MAX_QUEUE_TEXT;
 fn dot_rise(elapsed: Duration, index: usize) -> f32 {
     let ms = (elapsed.as_micros() % 960_000) as f32 * 0.001 - index as f32 * 120.;
     if !(0.0..360.).contains(&ms) {
@@ -179,15 +180,24 @@ impl App {
             14. * k,
             k,
         );
-        let suggestion = c.prompt_suggestion.as_ref().filter(|_| show_prompt).and_then(|s| s.text.as_deref());
-        if let Some(node) = self.surface.put(input, Action::Field(Field::Composer(id)), Role::Edit, l.t(L::Prompt)) {
-            c.editor.describe(node, 4096);
-            if let Some(text) = suggestion {
+        let suggestion = c.prompt_suggestion.as_mut().filter(|_| show_prompt).and_then(|s| {
+            let width = prompt::badge_width(ui);
+            s.too_narrow = edit_width - width - 10. * k < 64. * k;
+            s.text.as_deref().filter(|_| !s.too_narrow).map(|text| (text, width))
+        });
+        let field_index = self.surface.tree.nodes.len();
+        let field = self.surface.put(input, Action::Field(Field::Composer(id)), Role::Edit, l.t(L::Prompt)).map(|node| {
+            if let Some((text, _)) = suggestion {
                 node.help = Some(format!("{text} · {}", ui.say("Tab to insert · Esc to dismiss", "Tab — вставить · Esc — скрыть")));
             } else if live.is_some() {
                 node.help = Some(ui.say("Messages wait for the next turn", "Сообщения ждут следующего хода").into());
             }
-        }
+            if c.editor.draft.text.len() > EXPOSED_DRAFT {
+                let cut = l.t(L::DraftTooLong);
+                node.help = Some(node.help.take().map_or_else(|| cut.into(), |help| format!("{help} · {cut}")));
+            }
+            field_index
+        });
         if chip > 0. || !c.editor.draft.attachments.is_empty() {
             let mut strip = attachments::Renderer { surface: &mut self.surface, thumbnails: &mut self.thumbnails, info: &self.image_info, effects: &mut self.effects };
             strip.draw(ui, &mut c.strip, &c.editor.draft, id, input, chip);
@@ -215,8 +225,8 @@ impl App {
         let lifting = ui.animate && c.streams.get(&Scope::Foreground).is_some_and(|s| s.view.flights.iter().any(|f| f.progress(ui.now, true) < 0.6));
         let hint = if lifting {
             ""
-        } else if let Some(text) = suggestion {
-            prompt::draw(ui, edit, text);
+        } else if let Some((text, width)) = suggestion {
+            prompt::draw(ui, edit, text, width);
             ""
         } else if let Some(status) = folder {
             l.t(status)
@@ -231,6 +241,12 @@ impl App {
             *ime = Some(caret)
         }
         self.surface.composer_paints.push((id, c.editor.draft.revision, c.editor.glyphs.clone()));
+        if focused {
+            self.surface.composer_metrics = c.editor.metrics();
+        }
+        if let Some(index) = field {
+            c.editor.describe(&mut self.surface.tree.nodes[index], EXPOSED_DRAFT);
+        }
         if let Some(layout) = measured.filter(|layout| layout.heap_bytes() <= 32 * 1024) {
             self.surface.composer_layout = Some(layout);
         }
@@ -675,7 +691,7 @@ impl App {
                 self.surface.feedback.thumb(ui, thumb);
             }
             for source in s.view.nodes() {
-                let mut node = Node { parent: source.parent.or(Some(doc_node)), name: self.surface.node_name(&source.name), value: source.value.clone(), help: source.help.clone(), ..*source };
+                let mut node = Node { parent: source.parent.or(Some(doc_node)), name: self.surface.node_name(&source.name), value: source.value.clone(), text_carets: source.text_carets.clone(), help: source.help.clone(), ..*source };
                 if viewport != doc {
                     node.bounds.x += shift;
                     node.bounds = overlap(node.bounds, viewport);

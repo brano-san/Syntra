@@ -259,8 +259,12 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
                 7. * k,
                 k,
             );
+            let hint = ui.say("Other", "Другое");
+            if let Some(caret) = field.editor.draw(ui, bounds.inset(9. * k, 5. * k), active, hint) {
+                *ime = Some(caret);
+            }
             if let Some(n) = sf.put(bounds, if sending { Action::Disabled } else { Action::Field(f) }, Role::Edit, ui.say("Your answer · Other", "Ваш ответ · Другое")) {
-                field.editor.describe(n, 4096);
+                field.editor.describe(n, composer::EXPOSED_DRAFT);
                 n.help = Some(
                     if last {
                         ui.say("Enter to submit · Shift+Enter for a new line", "Enter — отправить · Shift+Enter — новая строка")
@@ -269,10 +273,6 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
                     }
                     .into(),
                 );
-            }
-            let hint = ui.say("Other", "Другое");
-            if let Some(caret) = field.editor.draw(ui, bounds.inset(9. * k, 5. * k), active, hint) {
-                *ime = Some(caret);
             }
             continue;
         } else {

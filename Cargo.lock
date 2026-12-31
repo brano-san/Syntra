@@ -2083,6 +2083,8 @@ dependencies = [
  "swash",
  "syntra-gfx",
  "unicode-bidi",
+ "wayland-client",
+ "wayland-protocols",
  "winit",
 ]
 

@@ -158,7 +158,7 @@ impl App {
                 let n = s.order.len();
                 let at = s.order.iter().position(|a| Some(a) == s.focus.as_ref()).unwrap_or_default();
                 s.focus = Some(s.order[(at + if back { n - 1 } else { 1 }) % n].clone());
-                if let Some(A::Import(C::Expand(i) | C::Select(i) | C::Menu(Menu::Destination(Some(i))))) = s.focus {
+                if let Some(A::Import(C::Expand(i) | C::Select(_, i) | C::Menu(Menu::Destination(Some(i))))) = s.focus {
                     s.reveal = Some(i);
                 }
                 self.tabbed = true;
@@ -667,6 +667,7 @@ impl App {
         let px = r.right() - size - date - project;
         let tw = px - r.x - check - 8. * k;
         let bar = Rect { h: 30. * k, ..r };
+        let listed = self.importing.listed;
         let rows = self.importing.visible().to_vec();
         let all = rows.iter().all(|i| self.importing.selected.contains(i));
         self.import_check(ui, Rect { w: check, ..bar }, C::SelectPage, say("Select page", "Выбрать страницу"), all);
@@ -718,7 +719,7 @@ impl App {
             if selected || ui.hovered(row) {
                 ui.gfx.dl.round_rect(row, if selected { p.accent.alpha(32) } else { p.hover }, 6. * k);
             }
-            self.import_check(ui, Rect { w: check, ..row }, C::Select(i), &e.title, selected);
+            self.import_check(ui, Rect { w: check, ..row }, C::Select(listed, i), &e.title, selected);
             let title = Rect::new(r.x + check, y, tw, height);
             let multi = narrow || hint.is_some();
             ui.label(Rect { h: if multi { height * 0.56 } else { height }, ..title }, &e.title, Style::Control, p.text);
@@ -747,7 +748,13 @@ impl App {
                 }
                 if details.recover {
                     let on = self.importing.recovery.contains(&i);
-                    self.import_button(ui, Rect::new(title.x, y, (282. * k).min(r.right() - title.x), 32. * k), C::Recover(i), if on { say("Cancel recovery", "Отменить восстановление") } else { say("Recover a separate copy", "Восстановить отдельную копию") }, true);
+                    self.import_button(
+                        ui,
+                        Rect::new(title.x, y, (282. * k).min(r.right() - title.x), 32. * k),
+                        C::Recover(listed, i),
+                        if on { say("Cancel recovery", "Отменить восстановление") } else { say("Recover a separate copy", "Восстановить отдельную копию") },
+                        true,
+                    );
                     y += 36. * k;
                 }
                 y += 6. * k;

@@ -2,6 +2,7 @@ use super::*;
 
 pub(in crate::app) struct PromptSuggestion {
     revision: u64,
+    pub(super) too_narrow: bool,
     pub(super) text: Option<String>,
 }
 
@@ -36,7 +37,7 @@ impl App {
             && c.editor.preedit.text.is_empty()
             && !self.dictation.is_some_and(|(_, session, _)| session == id)
             && self.folder_status(id).is_none()
-            && !self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id))
+            && !self.requests.values().any(|r| matches!(r, Request::Clipboard(Recipient::Composer(s)) | Request::Files(s) if *s == id))
     }
 
     pub(in crate::app) fn prepare_prompt_suggestion(&mut self, id: SessionId) {
@@ -45,7 +46,7 @@ impl App {
         }
         let Some(c) = self.chats.get_mut(&id) else { return };
         let (Some(connection), Some(turn)) = (c.status.connection, &c.status.last_finished_turn) else { return };
-        c.prompt_suggestion = Some(PromptSuggestion { revision: c.editor.draft.revision, text: None });
+        c.prompt_suggestion = Some(PromptSuggestion { revision: c.editor.draft.revision, text: None, too_narrow: false });
         if c.meta.provider == ProviderKind::Codex {
             self.effects.push(Effect::SuggestPrompt { session: id, connection, turn: turn.clone() });
         }
@@ -80,7 +81,7 @@ impl App {
 
     pub(in crate::app) fn prompt_suggestion_key(&mut self, key: Key, repeat: bool) -> bool {
         let Some(Field::Composer(id)) = self.field() else { return false };
-        if self.suggestions.is_some() || self.capture.is_some() || !self.prompt_suggestion_visible(id) {
+        if self.suggestions.is_some() || self.capture.is_some() || !self.prompt_suggestion_visible(id) || self.chats[&id].prompt_suggestion.as_ref().is_some_and(|s| s.too_narrow) {
             return false;
         }
         if !repeat {
@@ -95,9 +96,12 @@ impl App {
     }
 }
 
-pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, area: Rect, text: &str) {
+pub(super) fn badge_width<B: TextBackend>(ui: &mut Ui<'_, B>) -> f32 {
+    ui.measure("Tab", Style::Caption) + 12. * ui.scale
+}
+
+pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, area: Rect, text: &str, width: f32) {
     let (p, k) = (ui.palette, ui.scale);
-    let width = (ui.measure("Tab", Style::Caption) + 12. * k).min(area.w);
     let height = ui.line_height(Style::Caption).min(area.h);
     let room = (area.w - width - 10. * k).max(0.);
     let hint = Rect::new(area.x + 2. * k, area.y, room, area.h);

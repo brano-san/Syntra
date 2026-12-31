@@ -10,8 +10,8 @@ pub(super) enum Op {
     Place,
     Send,
     Snapshot(u64),
-    Stop,
-    Insert,
+    Stop(u64),
+    Insert(u64),
     Resize,
     Body,
 }
@@ -46,6 +46,7 @@ pub(super) struct Thread {
     height: f32,
     pub bounds: Rect,
     revision: u32,
+    answer: u64,
 }
 impl Thread {
     pub(super) fn link_at(&self, x: f32, y: f32) -> bool {
@@ -81,6 +82,7 @@ impl Thread {
             height: 0.,
             bounds: Rect::default(),
             revision: 0,
+            answer: 0,
         }
     }
     pub(super) fn valid(&self, c: &Chat) -> bool {
@@ -117,7 +119,8 @@ impl Thread {
             _ => false,
         };
         self.bounds = if self.right {
-            let width = (self.width * k).max(360. * k).min(r.w - 420. * k);
+            let min = 360. * k;
+            let width = (self.width * k).clamp(min, (r.w - 420. * k).max(min));
             main.w -= width;
             Rect::new(main.right(), r.y, width, r.h)
         } else if self.placement == Placement::Sheet || r.h < 484. * k {
@@ -228,6 +231,7 @@ impl App {
                 self.parked.insert((id, t.source.clone()), t);
             }
         }
+        let Some(c) = self.chats.get(&id) else { return false };
         if let Some(mut t) = self.parked.remove(&(id, c.scope.clone())) {
             t.parent = c.status.connection;
             self.sides.insert(id, t);
@@ -261,6 +265,9 @@ impl App {
         true
     }
     pub(super) fn side_action(&mut self, id: SessionId, op: Op) {
+        if matches!(op, Op::Send | Op::Snapshot(_)) && self.refuse_paste_commit(PasteTarget::Chat(id)) {
+            return;
+        }
         if op == Op::Open {
             self.open_side(id, "");
             return;
@@ -272,7 +279,8 @@ impl App {
                 t.visible = false;
                 self.focus_field(Field::Composer(id));
             }
-            Op::Clear | Op::Stop => {
+            Op::Stop(request) if t.pending != Some(request) => {}
+            Op::Clear | Op::Stop(_) => {
                 if let Some(request) = t.pending.take() {
                     self.effects.push(Effect::SideCancel { session: id, request });
                     if t.editor.draft.text.is_empty() {
@@ -294,7 +302,8 @@ impl App {
                     Placement::Sheet => Placement::Auto,
                 };
             }
-            Op::Insert => {
+            Op::Insert(answer) if answer != t.answer => {}
+            Op::Insert(_) => {
                 if let Some((_, answer)) = t.history.back().filter(|_| t.valid(c) && t.source == c.scope && c.scope == Scope::Foreground) {
                     if t.stream.view.selection().is_some_and(|(a, b)| a != b) {
                         if let crate::transcript::CopyResult::Ready(selected) = t.stream.view.copy(&mut t.stream.document) {
@@ -378,7 +387,9 @@ impl App {
                 t.pending = Some(request);
                 t.failure = None;
                 t.watermark = source.document.len();
+                let editor = t.editor.id;
                 t.editor = Editor::default();
+                t.editor.id = editor;
                 t.rebuild("");
                 self.effects.push(Effect::SideAsk { codex: active, session: id, parent, request, prompt: prompt.into(), profile: t.profile });
                 self.focus_field(Field::Side(id));
@@ -396,6 +407,7 @@ impl App {
                     t.editor.insert(&t.question, false);
                 }
             } else {
+                t.answer = request;
                 t.history.push_back((std::mem::take(&mut t.question), text));
                 while t.history.len() > 20 || t.history.iter().map(|(q, a)| q.len() + a.len()).sum::<usize>() > 262144 {
                     t.history.pop_front();
@@ -464,7 +476,7 @@ impl App {
         }
         let source = match &t.source {
             Scope::Foreground => l.t(L::Main),
-            Scope::Worker(w) => c.workers.get(w).map_or(ui.say("Subagent", "Субагент"), |worker| worker.title.as_str()),
+            Scope::Worker(w) => c.workers.get(w).map_or(ui.say("Subagent", "Подагент"), |worker| worker.title.as_str()),
         };
         let codex = t.provider == ProviderKind::Codex;
         let mode = if codex { ui.say("Read only · snapshot", "Чтение · снимок") } else { ui.say("Read only · excerpt", "Чтение · фрагмент") };
@@ -525,7 +537,7 @@ impl App {
             } else {
                 ui.say("Insert last answer into draft", "Вставить последний ответ в черновик")
             };
-            sf.button(ui, status, Action::Side(id, Op::Insert), insert, insert)
+            sf.button(ui, status, Action::Side(id, Op::Insert(t.answer)), insert, insert)
         }
         ui.gfx.dl.round_rect(input, p.input, 10. * k);
         ui.gfx.dl.outline(input, if focus { p.accent } else { p.border }, 10. * k, k);
@@ -538,7 +550,8 @@ impl App {
         if let Some(node) = sf.put(field, Action::Field(Field::Side(id)), Role::Edit, hint) {
             t.editor.describe(node, usize::MAX);
         }
-        let (action, label, name) = if t.pending.is_some() { (Action::Side(id, Op::Stop), "■", l.t(L::Stop)) } else { (if available && !t.editor.draft.text.trim().is_empty() { Action::Side(id, Op::Send) } else { Action::Disabled }, "↑", l.t(L::Send)) };
+        let (action, label, name) =
+            if let Some(request) = t.pending { (Action::Side(id, Op::Stop(request)), "■", l.t(L::Stop)) } else { (if available && !t.editor.draft.text.trim().is_empty() { Action::Side(id, Op::Send) } else { Action::Disabled }, "↑", l.t(L::Send)) };
         sf.button(ui, Rect::new(input.right() - 37. * k, input.y + 5. * k, 32. * k, 32. * k), action, name, label);
         ui.gfx.dl.confine(first, r);
     }

@@ -66,9 +66,9 @@ pub(super) enum Choice {
     Refresh,
     Details,
     Sort(bool),
-    Select(usize),
+    Select(u64, usize),
     Expand(usize),
-    Recover(usize),
+    Recover(u64, usize),
     SelectPage,
     SelectAll,
     Clear,
@@ -89,6 +89,7 @@ pub(super) struct State {
     since: Option<Instant>,
     anchor: Option<Rect>,
     listing: Listing,
+    listed: u64,
     selected: HashSet<usize>,
     recovery: HashSet<usize>,
     existing: HashMap<usize, bool>,
@@ -164,6 +165,18 @@ impl State {
         } else {
             &mut self.search.editor
         }
+    }
+    pub(super) fn input(&self, id: u64) -> &Editor {
+        if self.jump.id == id {
+            &self.jump.editor
+        } else if self.filter.id == id {
+            &self.filter.editor
+        } else {
+            &self.search.editor
+        }
+    }
+    pub(super) fn focus_control(&mut self, action: Action) {
+        self.focus = Some(action);
     }
     pub(super) fn focus_field(&mut self, id: u64) {
         if self.filter.id != id {
@@ -497,8 +510,8 @@ impl App {
                     }
                 }
             }
-            Choice::Select(i) => {
-                if i >= s.listing.rows.len() {
+            Choice::Select(listed, i) => {
+                if listed != s.listed || i >= s.listing.rows.len() {
                     return;
                 }
                 if !s.selected.remove(&i) {
@@ -507,8 +520,8 @@ impl App {
                     s.recovery.remove(&i);
                 }
             }
-            Choice::Recover(i) => {
-                if s.existing.get(&i) != Some(&false) {
+            Choice::Recover(listed, i) => {
+                if listed != s.listed || s.existing.get(&i) != Some(&false) {
                     return;
                 }
                 if !s.recovery.remove(&i) {
@@ -602,6 +615,18 @@ impl App {
         s.selected = s.selected.drain().filter_map(remap).collect();
         s.recovery = s.recovery.drain().filter_map(remap).collect();
         s.expanded = s.expanded.and_then(remap);
+        let choice = |choice: Choice| {
+            Some(match choice {
+                Choice::Select(_, i) => Choice::Select(request, remap(i)?),
+                Choice::Recover(_, i) => Choice::Recover(request, remap(i)?),
+                Choice::Expand(i) => Choice::Expand(remap(i)?),
+                Choice::Menu(Menu::Destination(Some(i))) => Choice::Menu(Menu::Destination(Some(remap(i)?))),
+                Choice::Set(Some(i), to) => Choice::Set(Some(remap(i)?), to),
+                other => other,
+            })
+        };
+        s.menu = s.menu.and_then(|menu| if let Choice::Menu(menu) = choice(Choice::Menu(menu))? { Some(menu) } else { None });
+        s.focus = s.focus.take().and_then(|focus| if let A::Import(held) = focus { choice(held).map(A::Import) } else { Some(focus) });
         s.results = s.results.drain().filter_map(|(i, value)| Some((remap(i)?, value))).collect();
         s.errors = s.errors.drain().filter_map(|(i, value)| Some((remap(i)?, value))).collect();
         s.frozen = s.frozen.drain().filter_map(|(i, value)| Some((remap(i)?, value))).collect();
@@ -632,6 +657,7 @@ impl App {
             }
         }
         s.listing = listing;
+        s.listed = request;
         s.resolve(&self.projects);
     }
     pub(super) fn imported(&mut self, request: u64, id: Option<SessionId>, warnings: u32) {

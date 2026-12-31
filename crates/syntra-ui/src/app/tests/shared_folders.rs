@@ -233,6 +233,8 @@ fn compact_warning_stays_above_the_composer_and_opens_the_same_choices() {
         a.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
         a.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE }, &mut cx);
         a.frame(&mut gfx, info(w, h));
+        key(&mut a, &mut cx, Key::Down, Mods::NONE);
+        a.frame(&mut gfx, info(w, h));
         let confirm = button(&a, &send_action(&a));
         assert!(confirm.h >= 28. && confirm.bottom() <= h);
         no_send(&mut a);

@@ -90,8 +90,8 @@ impl OperationLine {
     fn draw<B: TextBackend>(&self, ui: &mut Ui<'_, B>, mut r: Rect, phase: f32, alpha: f32) {
         let p = ui.palette;
         let color = match self.state {
-            L::NeedsPermission | L::NeedsReply => p.amber,
-            L::ChatFailed => p.red,
+            L::NeedsPermission | L::NeedsReply => paint::tinted_text(p, p.amber),
+            L::ChatFailed => paint::tinted_text(p, p.red),
             _ => p.secondary,
         };
         let first = ui.gfx.dl.instances.len();

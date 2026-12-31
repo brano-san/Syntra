@@ -91,6 +91,26 @@ fn claude_suggestion_waits_for_the_turn_while_the_index_is_loading() {
 }
 
 #[test]
+fn narrow_prompt_keeps_the_placeholder_and_tab_navigation() {
+    let (mut a, id, connection) = running(ProviderKind::Codex);
+    let mut cx = Window::default();
+    a.settings.sidebar_open = false;
+    a.settings.reduce_motion = true;
+    finish(&mut a, id, "turn-1");
+    frame(&mut a, 160.);
+    let placeholder = frame(&mut a, 160.);
+    offer(&mut a, id, connection, "turn-1");
+    let narrow = frame(&mut a, 160.);
+    assert_eq!(narrow.dl.instances.len(), placeholder.dl.instances.len());
+    assert!(!shown(&a));
+    key(&mut a, &mut cx, Key::Tab, Mods::NONE);
+    assert!(a.chats[&id].editor.draft.text.is_empty());
+    a.focus_field(Field::Composer(id));
+    frame(&mut a, 640.);
+    assert!(shown(&a));
+}
+
+#[test]
 fn both_providers_offer_an_editable_draft_only_once_and_only_codex_needs_a_request() {
     for provider in ProviderKind::ALL {
         let (mut a, id, connection) = running(provider);

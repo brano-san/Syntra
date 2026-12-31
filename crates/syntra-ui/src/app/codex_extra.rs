@@ -91,12 +91,25 @@ impl App {
         true
     }
 
-    pub(super) fn vim_text(&mut self, text: &str) -> bool {
-        let Some(Field::Composer(id)) = self.field() else { return false };
+    pub(super) fn vim_text(&mut self, text: &str, cx: &mut dyn WindowCx) -> bool {
+        let Some(field @ Field::Composer(id)) = self.field() else { return false };
         if !self.settings.codex_ui.vim {
             return false;
         }
-        let Some(c) = self.chats.get_mut(&id).filter(|c| c.meta.provider == ProviderKind::Codex && c.vim_normal) else { return false };
+        if !self.chats.get(&id).is_some_and(|c| c.meta.provider == ProviderKind::Codex && c.vim_normal) {
+            return false;
+        }
+        let motion = match text {
+            "j" => Some(Key::Down),
+            "k" => Some(Key::Up),
+            "0" | "I" => Some(Key::Home),
+            "$" | "A" | "o" => Some(Key::End),
+            _ => None,
+        };
+        if let Some(key) = motion {
+            self.arrange_editor(field, key, Mods::NONE, cx);
+        }
+        let Some(c) = self.chats.get_mut(&id) else { return false };
         let editor = &mut c.editor;
         let (key, mods) = match text {
             "h" => (Key::Left, Mods::NONE),

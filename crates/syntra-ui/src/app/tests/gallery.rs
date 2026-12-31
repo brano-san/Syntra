@@ -372,6 +372,23 @@ fn preview_distinguishes_empty_binary_and_failed_reads_and_drops_stale_errors() 
 }
 
 #[test]
+fn attachment_size_in_preview_uses_the_selected_decimal_separator() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let source = TargetPath { target: Target::Local, path: "preview.png".into() };
+    a.chats.get_mut(&id).unwrap().editor.draft.attachments.push(Attachment { source: source.clone(), image: true, media_type: "image/png".into() });
+    let mut gfx = frame(&mut a, 1280.);
+    let key = a.thumbnails[&source];
+    a.update(Update::AttachmentPreview { key, bytes: 1536, image: Ok(original(32, 32)) });
+    a.focused = Some(Action::Inspect(id, 0, a.chats[&id].editor.draft.revision));
+    for (language, expected) in [(Language::Russian, "1,5 КиБ"), (Language::English, "1.5 KiB")] {
+        a.settings.language = language;
+        a.frame(&mut gfx, info(1280., 720.));
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Status && n.name.ends_with(expected)), "{expected}");
+    }
+}
+
+#[test]
 fn failed_thumbnails_keep_the_attachment_and_show_the_localized_reason_on_inspect() {
     let mut a = scene(1);
     let id = a.current().unwrap();
@@ -468,4 +485,30 @@ fn a_picture_finished_behind_an_expanded_pane_is_requested_again() {
     }
     assert!(app.visible_session_ids().any(|id| id == hidden));
     assert_eq!(again, keys);
+}
+
+#[test]
+fn enter_does_not_press_a_button_of_the_closed_gallery_menu() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    a.open_gallery(entry(0), None);
+    let image = take_original(&mut a);
+    a.update(Update::Image { key: image, image: Ok(original(200, 111)) });
+    frame(&mut a, 1300.);
+    let button = |a: &App, name: &str| a.surface.tree.nodes.iter().find(|n| n.name == name).map(|n| n.id);
+    let copy = |a: &App| button(a, "Копировать изображение");
+    let more = button(&a, "Другие действия").unwrap();
+    a.event(Event::A11yInvoke(more), &mut cx);
+    frame(&mut a, 1300.);
+    let id = copy(&a).unwrap();
+    a.event(Event::A11yFocus(id), &mut cx);
+    frame(&mut a, 1300.);
+    assert_eq!(a.surface.tree.focus, Some(id));
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    frame(&mut a, 1300.);
+    assert!(a.gallery.visible() && copy(&a).is_none());
+    assert_ne!(a.surface.tree.focus, Some(id));
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(a.take_effects().is_empty());
 }

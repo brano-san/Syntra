@@ -170,7 +170,7 @@ fn font_popup_only_fades_the_list_and_owns_its_scrollbar() {
     draw(&mut a, &mut gfx, 0);
     draw(&mut a, &mut gfx, 400);
     let panel = a.popup.as_ref().unwrap().field;
-    let background = gfx.dl.instances.iter().find(|i| i.rect[2] == 1160. && i.rect[3] == 688.).copied().unwrap();
+    let background = gfx.dl.instances.iter().find(|i| i.rect[2] == 1160. && i.rect[3] == 668.).copied().unwrap();
     for (index, kind) in [Select::Font, Select::Line, Select::Font].into_iter().enumerate() {
         let base = 450 + index as u64 * 300;
         a.setting(Setting::Menu(kind));

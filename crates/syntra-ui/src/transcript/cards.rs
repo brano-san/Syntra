@@ -49,6 +49,7 @@ pub(super) struct Questions {
     sent: HashMap<BlockId, Sent>,
     focus: Option<(BlockId, usize)>,
     review: Option<(BlockId, ApprovalId, usize, ApprovalOption)>,
+    last: Option<(BlockId, usize)>,
 }
 
 impl Questions {
@@ -60,9 +61,8 @@ impl Questions {
         if self.review.as_ref().is_some_and(|(b, ..)| *b == block) {
             self.review = None;
         }
-        if self.focus.is_some_and(|(b, _)| b == block) {
-            self.focus = None
-        }
+        self.focus = self.focus.filter(|(b, _)| *b != block);
+        self.last = self.last.filter(|(b, _)| *b != block);
     }
 
     pub fn update(&mut self, status: &SessionStatus) {
@@ -94,14 +94,49 @@ impl Questions {
             e.insert(value, false);
         }
     }
-    pub fn is_editing(&self, block: BlockId, index: usize) -> bool {
-        self.focus == Some((block, index))
+    pub fn pending<'a>(&self, (block, q): (BlockId, usize), status: &'a SessionStatus) -> Option<&'a Question> {
+        let waits = |a: &&syntra_core::session::PendingApproval| a.block == block && !a.answered && status.connection == Some(a.request.id.connection) && (a.worker.is_some() || !a.request.pinned_question());
+        let approval = status.approvals.iter().find(waits).filter(|_| !self.sent.contains_key(&block))?;
+        let ApprovalSubject::Questions(items) = &approval.request.subject else { return None };
+        items.get(q).filter(|q| q.free_text)
     }
-    pub fn editing(&self) -> Option<BlockId> {
-        self.focus.map(|(b, _)| b)
+    pub fn write(&mut self, answer: (BlockId, usize), text: &str, status: &SessionStatus) -> Option<bool> {
+        let multiple = self.pending(answer, status)?.multiple;
+        Some(self.append(answer, multiple, text, false))
+    }
+    fn append(&mut self, answer: (BlockId, usize), multiple: bool, text: &str, typing: bool) -> bool {
+        let editor = self.input.entry(answer).or_default();
+        editor.preedit = Default::default();
+        if editor.draft.text.len() - editor.selection().len() + text.len() > 16384 {
+            return false;
+        }
+        if !text.chars().all(char::is_control) {
+            editor.insert(text, typing);
+            if !multiple {
+                self.chosen.remove(&answer);
+            }
+        }
+        true
+    }
+    #[cfg(test)]
+    pub fn typed(&self) -> impl Iterator<Item = ((BlockId, usize), &str)> {
+        self.input.iter().map(|(key, editor)| (*key, editor.draft.text.as_str())).filter(|(_, text)| !text.is_empty())
+    }
+    pub(super) fn hides(&self, answer: (BlockId, usize)) -> bool {
+        self.secret.contains(&answer)
+    }
+    pub(super) fn editor(&mut self, answer: (BlockId, usize)) -> Option<&mut crate::editor::Editor> {
+        self.input.get_mut(&answer)
+    }
+    pub fn editing(&self) -> Option<(BlockId, usize)> {
+        self.focus
+    }
+    pub fn last_edited(&self) -> Option<(BlockId, usize)> {
+        self.last
     }
     pub fn focus_edit(&mut self, block: BlockId, q: usize) {
-        self.focus = Some((block, q))
+        self.focus = Some((block, q));
+        self.last = self.focus;
     }
     pub fn blur(&mut self) {
         if let Some(editor) = self.focus.and_then(|key| self.input.get_mut(&key)) {
@@ -153,13 +188,8 @@ impl Questions {
         let editor = self.input.entry(key).or_default();
         match e {
             Event::Text(s) => {
-                editor.preedit = Default::default();
-                if editor.draft.text.len() - editor.selection().len() + s.len() <= 16384 && !s.chars().all(char::is_control) {
-                    if !item.multiple {
-                        self.chosen.remove(&key);
-                    }
-                    editor.insert(s, true);
-                }
+                let multiple = item.multiple;
+                self.append(key, multiple, s, true);
             }
             Event::Preedit(preedit) if !item.secret => editor.preedit = preedit.clone(),
             Event::Key { key: Key::Escape, pressed: true, .. } if !editor.preedit.text.is_empty() => editor.preedit = Default::default(),
@@ -196,7 +226,7 @@ impl Questions {
             if !item.multiple {
                 chosen.clear()
             }
-            self.focus = Some(key);
+            self.focus_edit(key.0, key.1);
         }
     }
 
@@ -246,9 +276,8 @@ impl Questions {
             (ApprovalSubject::Questions(questions), ApprovalChoice::Answer) => self.answers(block.id, questions)?,
             _ => Answers::default(),
         };
-        if self.focus.is_some_and(|(focused, _)| focused == block.id) {
-            self.focus = None;
-        }
+        self.focus = self.focus.filter(|(focused, _)| *focused != block.id);
+        self.last = self.last.filter(|(edited, _)| *edited != block.id);
         if let ApprovalSubject::Questions(questions) = &request.subject {
             let secret = |(asked, index): &(BlockId, usize)| *asked == block.id && questions.get(*index).is_none_or(|question| question.secret);
             self.chosen.retain(|key, _| !secret(key));

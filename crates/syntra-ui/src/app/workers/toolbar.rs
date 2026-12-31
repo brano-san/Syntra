@@ -139,9 +139,12 @@ impl List {
                 ui.label(Rect::new(row.right() - w - 10. * k, row.y, w, row.h), &text, Style::Caption, p.secondary);
             }
             if let Some(n) = sf.put(row, A::WorkerControl(op.clone()), Role::MenuItem, label) {
-                if *op != Op::Reset {
-                    n.selected = Some(on);
-                }
+                n.selected = Some(cursor == op);
+                n.mark = match op {
+                    Op::Type(_) | Op::Status(None) => Some(Mark::Choice(on)),
+                    Op::Status(Some(_)) => Some(Mark::Toggle(on)),
+                    _ => None,
+                };
                 n.value = count.map(|n| n.to_string());
             }
         }

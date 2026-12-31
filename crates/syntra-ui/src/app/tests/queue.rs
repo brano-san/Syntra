@@ -1,6 +1,34 @@
 use super::*;
 
 #[test]
+fn altgr_characters_preserve_side_and_queue_text_without_clipboard_commands() {
+    for queue in [true, false] {
+        let mut a = scene(1);
+        let mut cx = Window::default();
+        let id = a.current().unwrap();
+        if queue {
+            let item = Arc::new(QueueItem { message: "one".into(), draft: Draft::default(), answers: None });
+            a.update(Update::QueueEditStarted { session: id, item });
+            a.drain();
+            assert!(matches!(a.field(), Some(Field::Queue(..))));
+        } else {
+            assert!(a.open_side(id, ""));
+            assert_eq!(a.field(), Some(Field::Side(id)));
+        }
+        a.event(Event::Text("zdanie s".into()), &mut cx);
+        for ch in ['a', 'z', 'y', 'x', 'v', 'c'] {
+            key(&mut a, &mut cx, Key::Char(ch), Mods { alt: true, ..Mods::CTRL });
+            if ch == 'a' {
+                a.event(Event::Text("ą".into()), &mut cx);
+            }
+        }
+        let draft = if let Some(Field::Queue(_, generation)) = a.field() { &a.chats.get_mut(&id).unwrap().outbox.editor(generation).unwrap().draft } else { &a.sides[&id].editor.draft };
+        assert_eq!(draft.text, "zdanie są");
+        assert_eq!(cx.token, 0);
+    }
+}
+
+#[test]
 fn normal_enter_keeps_text_until_the_matching_commit() {
     let mut a = scene(1);
     let id = a.current().unwrap();

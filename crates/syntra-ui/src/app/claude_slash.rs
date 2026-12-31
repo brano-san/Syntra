@@ -99,7 +99,7 @@ impl App {
             return Err(l.t(L::Choose));
         }
         match self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login)) {
-            Some(ProviderSetup::SignedOut { .. }) => return Err(l.t(L::Login)),
+            Some(ProviderSetup::SignedOut { .. }) => return Err(l.t(L::LoginRequired)),
             Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. }) => return Err(l.t(L::Install)),
             Some(ProviderSetup::Incompatible { .. }) => return Err(l.t(L::IncompatibleCli)),
             Some(ProviderSetup::Foreign { .. }) => return Err(l.t(L::Foreign)),
@@ -120,7 +120,7 @@ impl App {
         if c.outbox.adding.is_some() || c.outbox.taking.is_some() || c.outbox.state.busy || !c.outbox.state.items.is_empty() {
             return Err(phrase!("Wait for the message queue to clear before running an agent command.", "Перед запуском команды агента дождитесь, пока очередь сообщений опустеет."));
         }
-        if c.attaching > 0 || self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id)) {
+        if c.attaching > 0 || self.requests.values().any(|r| matches!(r, Request::Clipboard(Recipient::Composer(s)) | Request::Files(s) if *s == id)) {
             return Err(phrase!("Finish selecting or pasting files before running the command.", "Сначала завершите выбор или вставку файлов."));
         }
         let draft = &c.editor.draft;

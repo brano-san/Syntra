@@ -1,5 +1,5 @@
 use crate::dbus::{self, text, Api, Iter};
-use syntra_gfx::a11y::{Node, Role, Tree};
+use syntra_gfx::a11y::{Mark, Node, Role, Tree};
 use syntra_gfx::input::Event;
 
 type WindowId = u64;
@@ -316,6 +316,23 @@ fn edit_events(hub: &mut Hub, at: &Ref, before: &Node, after: &Node) {
     }
 }
 
+fn checked(n: &Node) -> Option<bool> {
+    match n.mark {
+        Some(Mark::Toggle(on) | Mark::Choice(on)) => Some(on),
+        None if n.role == Role::ToggleButton => n.selected,
+        None => None,
+    }
+}
+
+fn selection_state(n: &Node) -> Option<bool> {
+    n.selected.filter(|_| n.role != Role::ToggleButton)
+}
+
+fn description(n: &Node) -> String {
+    let value = n.value.as_deref().filter(|value| n.role != Role::Edit && !value.is_empty() && n.help.as_deref() != Some(value));
+    value.into_iter().chain(n.help.as_deref()).collect::<Vec<_>>().join(" · ")
+}
+
 fn children_changed(hub: &mut Hub, previous: &Win, next: &Win, before: usize, after: usize) {
     let parent = Ref::Node(previous.id, previous.tree.nodes[before].id);
     for (index, &k) in previous.children[before].iter().enumerate().rev() {
@@ -361,14 +378,16 @@ fn update(hub: &mut Hub, next: Option<Win>) {
             if was.name != n.name {
                 enqueue(hub, Ev::object(at.clone(), "PropertyChange", "accessible-name", 0, V::S(n.name.clone())));
             }
-            if n.role == Role::Edit {
-                if was.value != n.value || was.text_selection != n.text_selection {
-                    edit_events(hub, &at, was, n);
-                }
-            } else if was.value != n.value && n.help.is_none() {
-                enqueue(hub, Ev::object(at.clone(), "PropertyChange", "accessible-description", 0, V::S(n.value.clone().unwrap_or_default())));
+            if n.role == Role::Edit && (was.value != n.value || was.text_selection != n.text_selection) {
+                edit_events(hub, &at, was, n);
             }
-            for (name, old, new) in [("selected", was.selected, n.selected), ("expanded", was.expanded, n.expanded), ("enabled", Some(was.enabled), Some(n.enabled))] {
+            let spoken = description(n);
+            if description(was) != spoken {
+                enqueue(hub, Ev::object(at.clone(), "PropertyChange", "accessible-description", 0, V::S(spoken)));
+            }
+            for (name, old, new) in
+                [("selected", selection_state(was), selection_state(n)), ("checked", checked(was), checked(n)), ("expanded", was.expanded, n.expanded), ("enabled", Some(was.enabled), Some(n.enabled)), ("editable", Some(!was.read_only), Some(!n.read_only))]
+            {
                 if old != new {
                     enqueue(hub, state_event(at.clone(), name, new == Some(true)));
                 }
@@ -399,7 +418,11 @@ fn role(t: &Tree, k: usize) -> (u32, &'static str) {
         Role::Pane => (39, "panel"),
         Role::Heading => (83, "heading"),
         Role::Menu => (33, "menu"),
-        Role::MenuItem => (35, "menu item"),
+        Role::MenuItem => match n.mark {
+            Some(Mark::Toggle(_)) => (8, "check menu item"),
+            Some(Mark::Choice(_)) => (45, "radio menu item"),
+            None => (35, "menu item"),
+        },
         Role::ProgressBar => (42, "progress bar"),
         Role::Image => (27, "image"),
         Role::Splitter => (53, "split pane"),
@@ -415,6 +438,9 @@ fn role(t: &Tree, k: usize) -> (u32, &'static str) {
     }
 }
 
+fn writable(n: &Node) -> bool {
+    n.role == Role::Edit && n.enabled && !n.read_only
+}
 fn states(t: &Tree, k: usize, active: bool) -> [u32; 2] {
     let n = &t.nodes[k];
     let mut bits = 1u64 << 25 | 1 << 30;
@@ -430,20 +456,19 @@ fn states(t: &Tree, k: usize, active: bool) -> [u32; 2] {
     if t.focus == Some(n.id) {
         bits |= 1 << 12;
     }
-    if n.role == Role::Edit {
+    if n.role == Role::Edit && !n.read_only {
         bits |= 1 << 7;
     }
-    if let Some(on) = n.selected {
-        if n.role == Role::ToggleButton {
-            bits |= 1 << 41;
-            if on {
-                bits |= 1 << 4;
-            }
-        } else {
-            bits |= 1 << 22;
-            if on {
-                bits |= 1 << 23;
-            }
+    if let Some(on) = checked(n) {
+        bits |= 1 << 41;
+        if on {
+            bits |= 1 << 4;
+        }
+    }
+    if let Some(on) = selection_state(n) {
+        bits |= 1 << 22;
+        if on {
+            bits |= 1 << 23;
         }
     }
     if let Some(on) = n.expanded {
@@ -580,7 +605,7 @@ fn node_info(v: View) -> Info {
     }
     Info {
         name: n.name.clone(),
-        description: n.help.clone().or_else(|| n.value.clone()).unwrap_or_default(),
+        description: description(n),
         help: n.help.clone().unwrap_or_default(),
         id: format!("{:x}", n.id),
         parent: if v.k == 0 { Ref::App } else { v.at(v.win.parents[v.k]) },
@@ -715,7 +740,7 @@ fn node_call(v: View, iface: &str, member: &str, args: &[Arg], act: &dyn Fn(Wind
             vec![V::B(ok)]
         }
         (EDITABLE, "SetTextContents") if n.role == Role::Edit => {
-            let ok = n.enabled && matches!(args.first(), Some(Arg::S(_)));
+            let ok = writable(n) && matches!(args.first(), Some(Arg::S(_)));
             if ok {
                 act(v.win.id, Event::A11ySetValue { id: n.id, value: word(args.first()).into() });
             }
@@ -805,6 +830,12 @@ pub(crate) unsafe fn args(api: &Api, msg: *mut c_void) -> Vec<Arg> {
     read(api, &mut it)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    Missing,
+    Failed,
+}
+
 fn cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_default()
 }
@@ -859,22 +890,27 @@ impl<'a> Conn<'a> {
     }
 
     fn call(&self, dest: &str, path: &str, iface: &str, member: &str, values: &[V]) -> Option<Vec<Arg>> {
+        self.request(dest, path, iface, member, values).ok()
+    }
+
+    fn request(&self, dest: &str, path: &str, iface: &str, member: &str, values: &[V]) -> Result<Vec<Arg>, Refusal> {
         let api = self.api;
         // SAFETY: The private connection and its D-Bus objects remain live for these calls.
         unsafe {
             let msg = (api.new_method_call)(cstr(dest).as_ptr(), cstr(path).as_ptr(), cstr(iface).as_ptr(), cstr(member).as_ptr());
-            let msg = dbus::Message::encode(api, msg, &self.me, values)?;
+            let msg = dbus::Message::encode(api, msg, &self.me, values).ok_or(Refusal::Failed)?;
             let mut err = dbus::Error::new();
             (api.error_init)(&mut err);
             let reply = (api.call)(self.raw, msg.as_ptr(), CALL_TIMEOUT_MS, &mut err);
             drop(msg);
             if reply.is_null() {
+                let refusal = if err.service_missing() { Refusal::Missing } else { Refusal::Failed };
                 (api.error_free)(&mut err);
-                return None;
+                return Err(refusal);
             }
             let out = args(api, reply);
             (api.unref)(reply);
-            Some(out)
+            Ok(out)
         }
     }
 
@@ -1022,7 +1058,8 @@ pub(crate) fn run(address: &str, refresh: &dyn Fn(), act: &dyn Fn(WindowId, Even
     let Some(session) = Conn::open(api, address) else { return };
     session.add_match(STATUS_MATCH);
 
-    portal::settings(&session, &|event| act(1, event));
+    let mut motion = portal::Motion::default();
+    portal::settings(&session, &mut motion, &|event| act(1, event));
     let mut wanted = status(&session).unwrap_or(false);
     let mut pipe = [-1; 2];
     // SAFETY: The event descriptor and buffer remain valid during this system call.
@@ -1053,7 +1090,7 @@ pub(crate) fn run(address: &str, refresh: &dyn Fn(), act: &dyn Fn(WindowId, Even
             match text((api.member)(msg)).as_str() {
                 "PropertiesChanged" => changed = true,
                 "SettingChanged" => {
-                    if let Some(event) = portal::change(&args(api, msg)) {
+                    if let Some(event) = portal::change(&mut motion, &args(api, msg)) {
                         act(1, event)
                     }
                 }

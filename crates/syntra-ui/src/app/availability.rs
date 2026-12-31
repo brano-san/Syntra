@@ -300,7 +300,7 @@ impl App {
         }
         if self.checking_install(target) {
             rows.push(row(L::Checking, Action::Disabled));
-            rows.push(row(L::Settings, Action::Open(Panel::Settings)));
+            rows.push(row(L::Settings, Action::OpenSettings(preferences::Page::Hosts)));
             return rows;
         }
         let mut check = L::Setup;
@@ -315,7 +315,7 @@ impl App {
                     }
                     rows.push(row(L::Connect, Action::Diagnose(r.clone(), Step::Connect)));
                 }
-                rows.push(row(L::Settings, Action::Open(Panel::Settings)));
+                rows.push(row(L::Settings, Action::OpenSettings(preferences::Page::Hosts)));
                 return rows;
             }
         }
@@ -330,7 +330,7 @@ impl App {
             Some(ProviderSetup::SignedOut { executable, command }) => {
                 let login = self.login_item(target, provider, executable, command);
                 if target.is_local() {
-                    rows.push(row(L::Login, Action::Disabled));
+                    rows.push(row(L::LoginThenCheck, Action::Disabled));
                 } else if login.action != Action::Disabled {
                     rows.push(row(L::PowerShellLogin, Action::Disabled));
                 }
@@ -355,7 +355,7 @@ impl App {
             _ => rows.push(row(L::Checking, Action::Disabled)),
         }
         let help = self.install_help(provider, target, setup, review.as_ref());
-        let settings = help.is_empty().then(|| row(L::Settings, Action::Open(Panel::Settings)));
+        let settings = help.is_empty().then(|| row(L::Settings, Action::OpenSettings(preferences::Page::Hosts)));
         rows.extend(help);
         rows.push(row(check, review.map_or_else(|| if provider.is_acp() || chat.meta.history.login.is_some() { Action::LoginRefresh(chat.meta.quota_scope()) } else { Action::Check(target.clone()) }, |r| Action::Diagnose(r, Step::Check))));
         rows.extend(settings);

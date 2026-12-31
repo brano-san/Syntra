@@ -4,6 +4,8 @@ pub use boot::{data_folder, prepare_data_folder};
 #[cfg(windows)]
 pub use boot::activate_running;
 mod desktop;
+#[cfg(target_os = "linux")]
+pub mod startup;
 mod notifications;
 #[cfg(windows)]
 pub use notifications::identity as notification_identity;

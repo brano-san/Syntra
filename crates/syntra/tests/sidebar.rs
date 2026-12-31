@@ -88,7 +88,10 @@ fn projects_pins_history_and_section_preferences_survive_restart() {
         s.shot("sidebar-work-tooltip");
     }
     s.hit(card.bounds);
-    s.wait("approval in the reopened conversation", |t| has(t, Role::Button, "Разрешить"));
+    s.wait("approval in the reopened conversation", |t| has(t, Role::Button, "Разрешить один раз"));
+    s.resize(520, 900, 1.);
+    s.node(Role::Button, "Разрешить один раз");
+    s.shot("approval-narrow-ru");
     s.key(Key::Escape, Mods::NONE);
     s.close();
     for folder in ["Orchard", "Meadow"] {

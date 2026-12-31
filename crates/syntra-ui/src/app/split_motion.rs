@@ -46,6 +46,7 @@ pub(super) struct SplitMotion {
     exits: Vec<Exit>,
     clock: Option<(Instant, bool)>,
     pub(super) manual: bool,
+    pub(super) moved: bool,
     pub(super) column: Option<f32>,
 }
 
@@ -184,6 +185,7 @@ impl SplitMotion {
     }
 
     pub(super) fn advance(&mut self, solved: &mut Solved, space: Area, now: Instant, animate: bool) -> bool {
+        self.moved = self.clock.is_some();
         let resized = self.space != space;
         let same = self.panes.len() == solved.panes.len() && self.panes.iter().zip(&solved.panes).all(|(p, s)| p.id == s.0);
         let changed = !same || self.panes.iter().zip(&solved.panes).any(|(p, s)| p.end != s.1);
@@ -212,6 +214,7 @@ impl SplitMotion {
         }
         self.space = space;
         let Some((since, closing)) = self.clock else { return false };
+        self.moved = true;
         let elapsed = now.saturating_duration_since(since).as_secs_f32();
         let x = elapsed / if closing { CLOSE } else { OPEN };
         if x >= 1. {
@@ -248,6 +251,10 @@ impl SplitMotion {
             }
         }
         true
+    }
+
+    pub(super) fn entering(&self, index: usize) -> bool {
+        self.panes[index].start.alpha < 1.
     }
 
     pub(super) fn pane(&mut self, index: usize) -> (Area, f32) {

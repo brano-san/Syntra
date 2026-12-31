@@ -273,7 +273,7 @@ fn interactive_dashboard() {
                 scene.1 = Some(time + Duration::from_millis(i * 33));
                 if matches!(i, 4 | 25) {
                     let label = if i == 4 { "Объём" } else { "Сетка" };
-                    let id = scene.accessibility().unwrap().nodes.iter().find(|n| n.role == Role::Button && n.name.contains(label)).unwrap().id;
+                    let id = scene.accessibility().unwrap().nodes.iter().find(|n| n.role == Role::ToggleButton && n.name.contains(label)).unwrap().id;
                     scene.event(Event::A11yInvoke(id), &mut desk);
                 }
                 frame(&mut scene, &mut screen);
@@ -305,7 +305,7 @@ fn interactive_dashboard() {
             }
             let mut action = |label: &str| {
                 let tree = scene.accessibility().unwrap();
-                let rect = tree.nodes.iter().rev().find(|n| matches!(n.role, Role::Button | Role::MenuItem) && n.bounds.x > 300. && n.name.contains(label)).unwrap_or_else(|| panic!("missing {label}")).bounds;
+                let rect = tree.nodes.iter().rev().find(|n| matches!(n.role, Role::Button | Role::ToggleButton | Role::MenuItem) && n.bounds.x > 300. && n.name.contains(label)).unwrap_or_else(|| panic!("missing {label}")).bounds;
                 let x = rect.x + rect.w * 0.5;
                 let y = rect.y + rect.h * 0.5;
                 scene.event(Event::MouseMove { x, y, mods: Mods::NONE }, &mut desk);

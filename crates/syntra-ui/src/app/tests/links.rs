@@ -179,3 +179,36 @@ fn drive_link_decodes_markdown_escapes_once_with_line_and_column() {
     resolve(&mut a, 41, target, "/home/dev/a%20b");
     assert!(matches!(a.take_effects().as_slice(), [Effect::ResolveLink {link,..}] if link=="/home/dev/a%20b"));
 }
+
+#[test]
+fn open_is_offered_only_for_items_that_open_directly() {
+    let a = scene(0);
+    let offers = |path: &str, directory| {
+        let link = ResolvedLink::File { path: path.into(), line: None, column: None, directory, outside: false };
+        let rows = a.resource_entries(&Target::Local, &link, None);
+        assert!(rows.iter().any(|row| row.action == Action::Resource(OpenAction::Reveal)));
+        rows.iter().any(|row| row.action == Action::Resource(OpenAction::Open))
+    };
+    for path in ["D:/work/setup.py", "/work/app.ts", "/work/index.html", "/work/logo.svg", "/work/Makefile", "/work.d/run", "/work/.md"] {
+        assert!(!offers(path, false), "{path}");
+    }
+    for path in ["/work/lib.rs", "D:\\work\\README.MD", "/work/image.png"] {
+        assert!(offers(path, false), "{path}");
+    }
+    assert!(offers("/work/setup.py", true));
+}
+
+#[test]
+fn the_viewer_offers_the_system_application_only_when_it_would_open() {
+    for (path, offered) in [("/work/app.ts", false), ("/work/readme.md", true)] {
+        let mut a = scene(0);
+        a.show(Panel::Preview(71, TargetPath { target: Target::Local, path: path.into() }, None), Rect::default());
+        a.popup.as_mut().unwrap().viewer.as_mut().unwrap().loaded(71, FilePreview::Text { text: "text".into(), truncated: false });
+        a.run(Action::Viewer(71, viewer::Step::More), Rect::default(), &mut Window::default());
+        frame(&mut a, 1280.);
+        let l = a.lang();
+        let shown = |name: &str| a.surface.tree.nodes.iter().any(|node| node.name == name);
+        assert!(shown(l.t(L::Reveal)));
+        assert_eq!(shown(if l.0 { "Открыть в системе" } else { "Open externally" }), offered, "{path}");
+    }
+}

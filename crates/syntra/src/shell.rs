@@ -148,7 +148,7 @@ impl Shell {
         self
     }
 
-    fn reattach(&mut self, cx: &mut dyn WindowCx) {
+    fn reattach(&mut self, token: &str, cx: &mut dyn WindowCx) {
         if self.hidden || self.app.should_hide() {
             return;
         }
@@ -158,7 +158,11 @@ impl Shell {
             cx.background_indicator(None);
             self.app.event(Event::Visible(true), cx);
         }
-        cx.activate();
+        if token.is_empty() {
+            cx.activate();
+        } else {
+            cx.activate_with(token);
+        }
         cx.request_frame();
     }
 
@@ -293,8 +297,8 @@ impl Shell {
     }
 
     fn receive(&mut self, cx: &mut dyn WindowCx) {
-        if self.owner.as_ref().is_some_and(crate::owner::Owner::activated) {
-            self.reattach(cx);
+        if let Some(token) = self.owner.as_ref().and_then(crate::owner::Owner::activated) {
+            self.reattach(&token, cx);
         }
         if let Some(reading) = self.monitor.as_ref().and_then(Monitor::receive) {
             self.app.set_process_usage(Some(reading));
@@ -346,6 +350,10 @@ impl Shell {
         }
         while let Some(ask) = self.asks.as_ref().and_then(|asks| asks.try_recv().ok()) {
             match ask {
+                Ask::Failed(message) => {
+                    self.app.update(Update::Failure { session: None, message: message.into() });
+                    cx.request_frame();
+                }
                 Ask::CopyPng(png) => {
                     if !cx.set_clipboard_png(&png) {
                         let message = phrase!("Could not put the image on the clipboard. Close any clipboard dialog and try again.", "Не удалось поместить изображение в буфер обмена. Закройте окно буфера обмена и повторите попытку.");
@@ -555,15 +563,46 @@ impl Shell {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn open_diagnostics(&self, folder: &'static Path, _: &mut dyn WindowCx) {
+        let publish = self.runtime.as_ref().map(Runtime::publisher);
+        syntra_gfx::diagnostics::folder_opened(true);
+        let failed = move || {
+            syntra_gfx::diagnostics::folder_opened(false);
+            if let Some(publish) = &publish {
+                let message = phrase!("The log folder did not open. Check your file manager and install xdg-desktop-portal or xdg-utils.", "Папка журналов не открылась. Проверьте файловый менеджер и установите xdg-desktop-portal или xdg-utils.");
+                publish(Update::Failure { session: None, message: message.into() });
+            }
+        };
+        let late = failed.clone();
+        let started = thread::Builder::new().name("syntra-open-folder".into()).spawn(move || {
+            if !syntra_linux::open_path(folder, late.clone()) {
+                late();
+            }
+        });
+        if started.is_err() {
+            failed();
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn open_diagnostics(&self, folder: &'static Path, cx: &mut dyn WindowCx) {
+        syntra_gfx::diagnostics::folder_opened(cx.open_path(folder));
+    }
+
     fn settle(&mut self, cx: &mut dyn WindowCx) {
+        #[cfg(windows)]
+        if self.loaded && !self.hidden && syntra_gfx::diagnostics::take_interrupted() {
+            let message = phrase!("Syntra closed unexpectedly last time. Check your recent messages and drafts.", "В прошлый раз Syntra завершилась неожиданно. Проверьте последние сообщения и черновики.");
+            self.app.update(Update::Failure { session: None, message: message.into() });
+            cx.request_frame();
+        }
         if let Some(window) = self.pending_window.take() {
             cx.restore_placement(window);
             cx.request_frame();
         }
         if let Some(folder) = syntra_gfx::diagnostics::take_folder() {
-            if !cx.open_path(folder) {
-                syntra_gfx::diagnostics::folder_failed()
-            }
+            self.open_diagnostics(folder, cx);
         }
         if self.app.drain_background() || !self.shown && self.runtime.is_some() && self.updates.as_ref().is_some_and(|rx| !rx.is_empty()) {
             if let Some(waker) = &self.waker {
@@ -572,7 +611,7 @@ impl Shell {
         }
         if self.detached && !self.app.should_hide() {
             if self.runtime.is_none() || !self.owner.as_ref().is_some_and(crate::owner::Owner::ready) {
-                self.reattach(cx);
+                self.reattach("", cx);
             } else if !self.app.has_managed_work() && self.updates.as_ref().is_none_or(Receiver::is_empty) && self.waiting.is_empty() {
                 self.app.event(Event::CloseRequested, cx);
             }
@@ -591,8 +630,8 @@ impl Shell {
         self.follow_reminders();
         if let Some(desktop) = &mut self.desktop {
             desktop.post(&mut self.app, self.waker.as_ref());
-            if desktop.receive(&mut self.app, cx) {
-                self.reattach(cx);
+            if let Some(token) = desktop.receive(&mut self.app, cx) {
+                self.reattach(&token, cx);
             }
         }
         self.app.flush_window(cx);
@@ -636,7 +675,17 @@ impl Application for Shell {
         if !self.hidden
             && matches!(
                 event,
-                Event::MouseDown { .. } | Event::Key { pressed: true, .. } | Event::Text(_) | Event::Preedit(_) | Event::Clipboard { .. } | Event::Picked { .. } | Event::Files { .. } | Event::Dictated { .. } | Event::A11yInvoke(_) | Event::A11ySetValue { .. }
+                Event::MouseDown { .. }
+                    | Event::Key { pressed: true, .. }
+                    | Event::Text(_)
+                    | Event::Preedit(_)
+                    | Event::Commit(_)
+                    | Event::Clipboard { .. }
+                    | Event::Picked { .. }
+                    | Event::Files { .. }
+                    | Event::Dictated { .. }
+                    | Event::A11yInvoke(_)
+                    | Event::A11ySetValue { .. }
             )
         {
             if let Some(port) = &mut self.updater {
@@ -648,9 +697,14 @@ impl Application for Shell {
                 Some(path) => self.save(path),
                 None => self.saving = None,
             },
+            Event::PickFailed { token: SAVE_TOKEN } => {
+                self.saving = None;
+                self.app.dialog_unavailable();
+                cx.request_frame();
+            }
             Event::Wake => self.receive(cx),
             Event::CloseRequested => self.close_window(cx),
-            Event::Visible(true) if self.detached => self.reattach(cx),
+            Event::Visible(true) if self.detached => self.reattach("", cx),
             _ if !self.initialized && !self.startup_event(&event) => {}
             other => {
                 if matches!(other, Event::Focus(true) | Event::Visible(true)) {

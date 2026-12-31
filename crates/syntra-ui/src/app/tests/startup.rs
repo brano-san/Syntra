@@ -355,6 +355,8 @@ fn account_change_invalidates_model_actions_until_target_check() {
     a.update(setup(unknown));
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     inspect(&mut a, id, L::UnverifiedModel);
+    frame(&mut a, 1280.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Dialog && n.name == a.lang().t(L::Model)));
     a.run(action(&a, Step::Model), Rect::default(), &mut cx);
     assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Select(id, Selector::Model));
     assert!(a.take_effects().is_empty());

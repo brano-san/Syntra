@@ -220,7 +220,7 @@ impl App {
         let mut detail = format!("{} × {}  ·  {format}", info.width, info.height);
         if let Some((_, bytes)) = self.attachment_preview.sizes.iter().rev().find(|(k, _)| *k == key) {
             let (unit, divisor) = if *bytes >= 1 << 20 { (ui.say("MiB", "МиБ"), 1048576.) } else { (ui.say("KiB", "КиБ"), 1024.) };
-            detail.push_str(&format!("  ·  {:.1} {unit}", *bytes as f64 / divisor));
+            detail.push_str(&format!("  ·  {} {unit}", Lang(ui.russian).fixed_decimal(*bytes as f64 / divisor)));
         }
         Some(Card { key, name, detail, anchor, session: *id })
     }

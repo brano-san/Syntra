@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 mod queue;
+mod paste;
 mod prompt_navigation;
 mod submit_scroll;
 mod prompt_suggestions;
@@ -42,11 +43,17 @@ mod icons;
 mod providers;
 mod accounts;
 mod desktop;
+mod accessibility;
+mod focus;
 mod history;
 mod workload;
 mod first_run;
+mod input_audit;
+mod update_budget;
 use syntra_core::session::{SessionState, Resume};
+use syntra_gfx::paragraph::TextLayout;
 use syntra_gfx::testing::TestText;
+use syntra_gfx::text::FontStyle;
 use syntra_gfx::shell::Placement;
 use std::path::Path;
 #[derive(Default)]
@@ -60,18 +67,27 @@ pub(super) struct Window {
     token: u64,
     copied: String,
     clipboard_failed: bool,
+    held_after_failed_paste: bool,
     announcement: String,
+    compositions_cancelled: usize,
 }
 impl WindowCx for Window {
+    fn text_layout(&mut self, text: &str, style: FontStyle, width: f32, line_height: f32, cut: Option<(f32, f32, f32)>) -> Option<TextLayout> {
+        Some(TextLayout::plain(&mut Gfx::new(TestText, 1024), text, style, width, line_height, cut))
+    }
     fn hide(&mut self) {}
+    fn cancel_composition(&mut self) {
+        self.compositions_cancelled += 1
+    }
     fn request_frame(&mut self) {
         self.frames += 1
     }
     fn set_cursor(&mut self, cursor: CursorIcon) {
         self.cursor = cursor
     }
-    fn paste_primary(&mut self, _token: u64) -> bool {
+    fn paste_primary(&mut self, token: u64) -> bool {
         self.primary += 1;
+        self.token = token;
         true
     }
     fn capture_pointer(&mut self, v: bool) {
@@ -88,6 +104,9 @@ impl WindowCx for Window {
     }
     fn request_clipboard(&mut self, t: u64) {
         self.token = t
+    }
+    fn held_after_failed_paste(&self) -> bool {
+        self.held_after_failed_paste
     }
     fn set_clipboard_text(&mut self, text: &str) -> bool {
         if self.clipboard_failed {
@@ -182,7 +201,7 @@ fn quotas() -> QuotaCache {
 fn worker(id: &str, title: &str, kind: WorkerKind, parent: Option<&str>) -> Worker {
     Worker { id: id.into(), run: 1, kind, parent: parent.map(Into::into), operation: None, title: title.into(), role: None, status: WorkerStatus::Running, started_ms: None, ended_ms: None, summary: None, output_path: None, can_stop: true, can_message: false }
 }
-fn scene(index: usize) -> App {
+pub(super) fn scene(index: usize) -> App {
     let mut app = App::new(index != 0);
     let mut layout = Layout::new();
     let projects = vec![project(1, "Syntra"), project(2, "Atlas"), project(3, "Studio")];
@@ -661,7 +680,7 @@ fn approval_once_and_worker_snapshot() {
     a.show(Panel::Workers(main, None), Rect::default());
     let action = a.popup.as_ref().unwrap().entries.iter().find(|i| matches!(i.action, Action::Open(Panel::Confirm(_, _, WorkerKind::Agent, _)))).unwrap().action.clone();
     a.run(action, Rect::default(), &mut cx);
-    let confirm = a.popup.as_ref().unwrap().entries[0].action.clone();
+    let confirm = a.popup.as_ref().unwrap().entries[1].action.clone();
     assert!(a.effects.is_empty());
     a.chats.get_mut(&main).unwrap().workers.upsert(worker("late", "Late", WorkerKind::Agent, None));
     a.run(confirm.clone(), Rect::default(), &mut cx);
@@ -781,6 +800,10 @@ fn quota_only_frame_reuses_visible_glyphs() {
     let outcome = a.frame(&mut g, info(1280., 720.));
     assert!(outcome.next.is_none());
     assert!(g.dl.instances.windows(before.len()).any(|items| items.iter().zip(&before).all(|(a, b)| a.rect == b.rect && a.color == b.color && a.uv == b.uv)))
+}
+
+fn finish_edit(a: &App, id: SessionId, save: bool) -> Action {
+    Action::QueueFinish(id, a.chats[&id].outbox.generation(), save)
 }
 
 fn button(a: &App, action: &Action) -> Rect {

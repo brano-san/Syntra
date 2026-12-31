@@ -146,7 +146,7 @@ impl App {
             self.error(l.t(L::SlashExpired));
             return;
         }
-        if let Some(reason) = input_error(c, args) {
+        if let Some(reason) = input_error(c, args).filter(|_| name != "stop") {
             self.error(l.t(reason));
             return;
         }
@@ -295,8 +295,8 @@ impl App {
                     return rows;
                 }
                 (
-                    say("Create a sibling Git worktree at HEAD (detached) and register it in this project. Checkout can run repository hooks.", "Создать соседнюю рабочую папку Git на HEAD без ветки и добавить в проект. Возможен запуск хуков Git."),
-                    say("Create worktree", "Создать рабочее дерево"),
+                    say("Create a sibling Git worktree at HEAD (detached) and register it in this project. Checkout can run repository hooks.", "Создать соседнюю рабочую копию Git на HEAD без ветки и добавить в проект. Возможен запуск хуков Git."),
+                    say("Create worktree", "Создать рабочую копию"),
                 )
             }
             Utility::Prompt(_) | Utility::WorktreeBranch(_) => return rows,

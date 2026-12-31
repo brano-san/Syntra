@@ -1,6 +1,19 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use super::*;
 #[test]
+fn resume_and_continue_describe_global_search() {
+    for ru in [true, false] {
+        let mut app = App::new(ru);
+        let id = app.current().unwrap();
+        app.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
+        for name in ["resume", "continue"] {
+            let commands = slash::choices(&app.chats[&id], app.layout.focused(), Lang(ru), name);
+            assert!(commands.contains(&slash::Command::Local(name, L::Search, Action::Open(Panel::Palette))));
+        }
+    }
+}
+
+#[test]
 fn mention_uses_chat_target_and_rejects_stale_results() {
     let mut app = App::new(false);
     let session = app.current().unwrap();

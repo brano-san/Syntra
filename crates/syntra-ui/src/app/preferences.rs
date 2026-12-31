@@ -48,8 +48,8 @@ impl Page {
             Self::Hosts => ("Execution environments", "Среды выполнения"),
             Self::Usage => ("Usage and limits", "Лимиты"),
             Self::Git => ("Git", "Git"),
-            Self::Alerts => ("Notifications", "Уведомления"),
-            Self::Shortcuts => ("Keyboard shortcuts", "Горячие клавиши"),
+            Self::Alerts => return l.t(L::Notifications),
+            Self::Shortcuts => return l.t(L::Shortcuts),
             Self::Diagnostics => ("Diagnostics", "Диагностика"),
             Self::About => ("About Syntra", "О Syntra"),
         };
@@ -260,6 +260,7 @@ pub(super) enum Setting {
     FooterStatus,
     FooterPet,
     ProcessUsage,
+    KeepAwake,
     Shimmer,
     CollapsePrompts,
     Recent,
@@ -334,7 +335,7 @@ impl App {
         let (en, ru) = match s {
             Countdown if !v.show_limits => ("Available when Usage limits is on", "Доступно, когда включены «Лимиты провайдеров»"),
             Menu(Select::RefreshInterval) | Pick(Select::RefreshInterval, _) if !v.auto_refresh => ("Turn on automatic refresh to change the interval", "Доступно, когда включено автообновление лимитов"),
-            Menu(Select::WorkLimit) | Pick(Select::WorkLimit, _) if !v.working => ("Turn on Working chats in the sidebar", "Включите раздел «В работе» в боковой панели"),
+            Menu(Select::WorkLimit) | Pick(Select::WorkLimit, _) if !v.working => ("Turn on the Working section in the sidebar", "Включите раздел «В работе» в боковой панели"),
             Shimmer if v.reduce_motion || !self.motion => ("Unavailable while motion is reduced in the app or system", "Недоступно при уменьшении движения в приложении или системе"),
             Blur if !self.preferences.blur => ("Requires a compatible compositor with system transparency enabled", "Нужна поддержка размытия в системе и включённая прозрачность"),
             Blur if !v.appearance.transparent => ("Turn on transparent backgrounds", "Включите прозрачный фон"),
@@ -562,6 +563,7 @@ impl App {
             GitTurns => v.git_turns = !v.git_turns,
             Limits => v.show_limits = !v.show_limits,
             ProcessUsage => v.show_process_usage = !v.show_process_usage,
+            KeepAwake => v.keep_awake = !v.keep_awake,
             AutoRefresh => v.auto_refresh = !v.auto_refresh,
             Notes(offset) => {
                 state.notes = offset;

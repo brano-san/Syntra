@@ -809,6 +809,9 @@ fn questions_mask_secret_and_use_only_offered_option() {
     t.view.accessibility(33, &mut nodes);
     assert!(!format!("{nodes:?}").contains("sample-answer"));
     let send = t.action(|a| matches!(a, Action::Reply(..)));
+    let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: &t.find, images: &[], leaves: &[] };
+    let refused = t.view.event_with_paste(&Event::A11yInvoke(send), t.area, &mut t.doc, &ctx, &mut t.out, &[BlockId(0)]);
+    assert!(refused.refused == Some(BlockId(0)) && t.out.is_empty());
     t.event(Event::A11yInvoke(send));
     let Effect::Agent(cmd) = &t.out[0] else { panic!() };
     let syntra_core::command::AgentCommand::ResolveApproval { answers, option, .. } = &cmd.command else { panic!() };
@@ -1144,11 +1147,11 @@ fn progress_uses_turn_clock_reuses_layout_and_stops_when_hidden() {
     let turn = syntra_core::session::Turn { id: "t".into(), origin: TurnOrigin::Unknown, started_ms: 2000, interrupting: false };
     t.status.turn = Some(turn.clone());
     let (stats, next) = t.render_at(1., true, 14300, false, &[]);
-    assert!(stats.measured > 0 && t.contains("Working · 12s"));
+    assert!(stats.measured > 0 && t.contains("Working") && t.contains("12s"));
     assert_eq!(next, Some(Duration::from_millis(700)));
     let last_y = t.view.interact.texts.last().unwrap().rect.y;
     let (stats, _) = t.render_at(1., true, 15000, false, &[]);
-    assert!(t.contains("Working · 13s"));
+    assert!(t.contains("13s"));
     assert_eq!(stats.measured, 0);
     t.status.turn = None;
     assert_eq!(t.render_at(1., true, 15001, true, &[]).1, None);
@@ -1166,7 +1169,7 @@ fn progress_uses_turn_clock_reuses_layout_and_stops_when_hidden() {
     let mut t = Test::new(vec![stream]);
     t.status.turn = Some(turn);
     assert!(t.render_at(1., true, 16000, true, &[]).1.is_some());
-    assert!(t.contains("Working · 14s · Writing a reply"));
+    assert!(t.contains("Working · Writing a reply") && t.contains("14s"));
 }
 
 #[test]
@@ -1288,7 +1291,7 @@ fn approval_buttons_say_what_is_allowed_and_for_how_long() {
     assert_eq!(name(rule.clone(), "Bash(git status:*) (localSettings)", false), "Allow Bash(git status:*) always in this project");
     assert_eq!(name(rule, "", false), "Allow rule Bash(git status:*)");
     assert_eq!(name(ApprovalChoice::AllowSession, "Bash (session)", true), "Разрешить Bash в этом чате");
-    assert_eq!(name(ApprovalChoice::AllowOnce, "", true), "Разрешить");
+    assert_eq!(name(ApprovalChoice::AllowOnce, "", true), "Разрешить один раз");
 }
 
 #[test]
@@ -1671,6 +1674,18 @@ fn repeated_permission_labels_map_to_their_own_description() {
 }
 
 #[test]
+fn turn_duration_and_timestamps_localize_milliseconds() {
+    for (ru, duration, start) in [(true, "1,005 с", ":00,123"), (false, "1.005 s", ":00.123")] {
+        let summary = syntra_core::transcript::TurnSummary { started_ms: 123, ended_ms: 1128, ..Default::default() };
+        let mut t = Test::new(vec![block(0, Body::Assistant { key: "test".into(), text: "Result".into(), complete: true, duration_ms: Some(1005), summary: Some(Arc::new(summary)) })]);
+        t.ru = ru;
+        t.view.interact.turn_details = Some(BlockId(0));
+        t.frame();
+        assert!(t.contains(duration) && t.contains(start));
+    }
+}
+
+#[test]
 fn compact_approval_actions_and_environment() {
     let mut req = pending();
     req.options.insert(1, ApprovalOption { id: "session".into(), kind: ApprovalChoice::AllowSession, detail: None });
@@ -1682,6 +1697,8 @@ fn compact_approval_actions_and_environment() {
         t.frame();
         let actions = t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::Reply(..))).map(|h| h.rect).collect::<Vec<_>>();
         assert_eq!(actions.len(), 3);
+        assert!(t.contains(if ru { "Разрешить один раз" } else { "Allow once" }));
+        assert!(actions.iter().all(|r| r.x >= 0. && r.right() <= t.area.w));
         assert!(actions.windows(2).all(|w| w[0].x == w[1].x && w[0].w == w[1].w && w[0].bottom() < w[1].y));
         assert!(t.contains("WSL · demo@Ubuntu") && t.contains("/work/syntra"));
     }
@@ -2445,4 +2462,100 @@ fn answered_question_preserves_context_selection_and_unrelated_legacy_bubbles() 
     copy.clear();
     copy::copy_text(&[regular], copy::first(BlockId(2)), copy::last(BlockId(2)), &mut copy, true, "", None);
     assert_eq!(copy, text.as_ref());
+}
+
+#[test]
+fn messages_name_their_author_and_position() {
+    let user = Body::User { key: "u".into(), answers: None, text: "Question".into(), attachments: vec![], steering: false, delivery: syntra_core::transcript::Delivery::Accepted };
+    for (ru, provider, names) in [(true, ProviderKind::Claude, ["Вы", "Claude", "Действия агента"]), (false, ProviderKind::Codex, ["You", "Codex", "Agent actions"])] {
+        let mut t = Test::new(vec![block(0, user.clone()), prose(1, "Answer"), block(2, Body::Work(group(1)))]);
+        t.ru = ru;
+        t.view.set_provider(provider);
+        t.frame();
+        let items: Vec<_> = t.view.nodes().iter().filter(|n| n.role == Role::ListItem).map(|n| (n.name.as_str(), n.position.map(|p| (p.index, p.size)))).collect();
+        assert_eq!(items, [(names[0], Some((0, 3))), (names[1], Some((1, 3))), (names[2], Some((2, 3)))]);
+    }
+}
+
+#[test]
+fn accessibility_focus_scrolls_only_to_reach_hidden_nodes() {
+    let find = |t: &Test, block: u32| t.view.nodes().iter().find(|n| n.id == cache::hash((t.view.id, BlockId(block)))).unwrap().clone();
+    let mut t = Test::new((0..60).map(|i| prose(i, "One line of text")).collect());
+    t.frame();
+    let visible = t.view.nodes().iter().rev().find(|n| n.focusable && n.bounds.y > 40. && n.bounds.bottom() <= t.area.bottom()).unwrap().clone();
+    for event in [Event::A11yFocus(visible.id), Event::A11yReveal(visible.id)] {
+        t.event(event);
+        t.frame();
+        assert_eq!(t.view.state.scroll, Scroll::Follow);
+        assert_eq!(t.view.nodes().iter().find(|n| n.id == visible.id).unwrap().bounds, visible.bounds);
+    }
+    t.view.reveal(BlockId(20));
+    t.frame();
+    let top = t.view.scroll.top;
+    let inside = (20..30).map(|i| (i, find(&t, i))).take_while(|(_, n)| n.bounds.bottom() <= t.area.bottom()).last().unwrap();
+    t.event(Event::A11yFocus(inside.1.id));
+    t.frame();
+    assert_eq!((t.view.scroll.top, find(&t, inside.0).bounds), (top, inside.1.bounds));
+    let below = find(&t, inside.0 + 2);
+    assert!(below.bounds.bottom() > t.area.bottom());
+    t.event(Event::A11yFocus(below.id));
+    t.frame();
+    assert!((find(&t, inside.0 + 2).bounds.bottom() - t.area.bottom()).abs() < 1.);
+    let above = find(&t, 18);
+    assert!(above.bounds.y < 0.);
+    t.event(Event::A11yFocus(above.id));
+    t.frame();
+    assert!((find(&t, 18).bounds.y - t.area.y).abs() < 1.);
+}
+
+#[test]
+fn accessibility_focus_scrolls_a_partly_hidden_button_into_full_view() {
+    let mut t = Test::new((0..60).map(|i| prose(i, "One line of text")).collect());
+    t.view.reveal(BlockId(20));
+    t.frame();
+    let buttons = |t: &Test| t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::CopyMessage(_)) && h.rect.h > 0.).map(|h| (h.id, h.rect)).collect::<Vec<_>>();
+    for below in [true, false] {
+        t.view.reveal(BlockId(20));
+        t.frame();
+        let whole: Vec<_> = buttons(&t).into_iter().filter(|(_, r)| r.y > t.area.y && r.bottom() < t.area.bottom()).collect();
+        let (id, now) = if below { whole[whole.len() - 1] } else { whole[0] };
+        let half = now.h / 2.;
+        let shift = if below { now.bottom() - t.area.bottom() - half } else { now.y - t.area.y + half };
+        t.event(Event::Wheel { x: 300., y: 200., dx: 0., dy: -shift / 66., precise: true, mods: Mods::NONE });
+        t.frame();
+        let cut = t.view.nodes().iter().find(|n| n.id == id).unwrap().bounds;
+        assert!((cut.h - half).abs() < 1., "{cut:?} of {now:?}");
+        t.event(Event::A11yFocus(id));
+        t.frame();
+        let shown = t.view.nodes().iter().find(|n| n.id == id).unwrap().bounds;
+        assert!((shown.h - now.h).abs() < 0.1, "{shown:?} of {now:?}");
+        assert!((if below { shown.bottom() - t.area.bottom() } else { shown.y - t.area.y }).abs() < 1.);
+    }
+}
+
+#[test]
+fn a_reply_id_never_reaches_another_reply_that_took_its_place() {
+    let mut t = Test::new(vec![]);
+    let show = |t: &mut Test, serial: u32, kinds: [ApprovalChoice; 2]| {
+        let mut request = pending();
+        request.id.serial = serial;
+        request.options = kinds.into_iter().map(|kind| ApprovalOption { id: format!("{kind:?}"), kind, detail: None }).collect();
+        let shown = block(0, Body::Approval { request: request.clone(), answers: None, worker: None, resolution: None });
+        t.doc = Document::new(vec![BlockMeta::of(&shown)]);
+        t.doc.supply([shown]);
+        t.view.sync(Applied::Changed(BlockId(0)), &t.doc);
+        t.status.connection = Some(request.id.connection);
+        t.status.approvals = vec![syntra_core::session::PendingApproval { request, worker: None, block: BlockId(0), answered: false, failures: 0 }];
+        t.frame();
+        t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::Reply(..))).map(|h| h.id).collect::<Vec<_>>()
+    };
+    let old = show(&mut t, 1, [ApprovalChoice::Deny, ApprovalChoice::AllowOnce]);
+    let new = show(&mut t, 2, [ApprovalChoice::AllowOnce, ApprovalChoice::Deny]);
+    assert_eq!((old.len(), new.len()), (2, 2));
+    for id in old {
+        t.event(Event::A11yInvoke(id));
+        assert!(t.out.is_empty());
+    }
+    t.event(Event::A11yInvoke(new[0]));
+    assert_eq!(t.out.len(), 1);
 }

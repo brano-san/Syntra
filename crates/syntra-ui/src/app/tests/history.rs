@@ -519,13 +519,14 @@ fn feedback35_source_scoped_listing_mapping_and_projectless_retry() {
         }
         app.update(Update::ImportListing { request, listing });
         frame(app, 1100.);
-        assert!(has(app, Pick::Select(0)));
-        assert!(!has(app, Pick::Select(1)));
-        choose(app, Pick::Select(0));
+        assert!(has(app, Pick::Select(request, 0)));
+        assert!(!has(app, Pick::Select(request, 1)));
+        choose(app, Pick::Select(request, 0));
+        request
     };
     choose(&mut a, Pick::Source(linux.clone()));
     assert!(a.take_effects().iter().any(|e| matches!(e,Effect::BrowseImport{target,..} if target==&linux)));
-    browse(&mut a, &linux);
+    let earlier = browse(&mut a, &linux);
     assert!(!has(&a, Pick::Import));
     let p = project(7, "Пример");
     let w = p.workspaces[1].clone();
@@ -540,9 +541,12 @@ fn feedback35_source_scoped_listing_mapping_and_projectless_retry() {
     assert!(a.take_effects().into_iter().any(|e| matches!(e,Effect::ImportOne { workspace,entry,.. } if entry.file.target==linux && workspace.id==w.id)));
     choose(&mut a, Pick::Cancel);
     choose(&mut a, Pick::Source(Target::Local));
-    assert!(!has(&a, Pick::Select(0)));
+    assert!(!a.popup.as_ref().unwrap().entries.iter().any(|item| matches!(item.action, Action::Import(Pick::Select(..)))));
     a.projects.clear();
-    browse(&mut a, &Target::Local);
+    let current = browse(&mut a, &Target::Local);
+    assert_ne!(earlier, current);
+    a.choose_import(Pick::Select(earlier, 0));
+    frame(&mut a, 1100.);
     assert!(has(&a, Pick::Import));
     let import = |app: &mut App| {
         choose(app, Pick::Import);
@@ -650,10 +654,11 @@ fn import_listing_rows(dirs: &[&str]) -> Listing {
     }
     listing
 }
-fn browse_import(app: &mut App, listing: Listing) {
+fn browse_import(app: &mut App, listing: Listing) -> u64 {
     app.choose_import(Pick::Provider(ProviderKind::Codex));
     let request = app.take_effects().into_iter().rev().find_map(|e| if let Effect::BrowseImport { request, .. } = e { Some(request) } else { None }).unwrap();
     app.import_listing(request, listing);
+    request
 }
 fn next_archive(app: &mut App, source: &str, project: u64) -> u64 {
     let (request, id, entry) = app
@@ -688,7 +693,7 @@ fn import_exact_paths_manual_reset_refresh_and_removed_destination_retry() {
     app.projects.retain(|p| p.id != ProjectId(1));
     let mut changed = listing;
     changed.rows.reverse();
-    browse_import(&mut app, changed);
+    let listed = browse_import(&mut app, changed);
     app.choose_import(Pick::Sort(true));
     app.choose_import(Pick::Import);
     app.choose_import(Pick::Import);
@@ -707,7 +712,7 @@ fn import_exact_paths_manual_reset_refresh_and_removed_destination_retry() {
     app.imported(request, None, 0);
     let request = next_archive(&mut app, "key-0", 2);
     app.imported(request, Some(SessionId(201)), 0);
-    app.choose_import(Pick::Select(2));
+    app.choose_import(Pick::Select(listed, 2));
     app.choose_import(Pick::Import);
     next_archive(&mut app, "key-5", 0);
 }
@@ -719,11 +724,11 @@ fn import_large_source_selection_survives_back_forward_and_late_results() {
     let stale = app.take_effects().into_iter().find_map(|e| if let Effect::BrowseImport { request, .. } = e { Some(request) } else { None }).unwrap();
     let mut listing = import_listing_rows(&vec!["D:/Projects/Atlas"; 8192]);
     listing.unreadable = 2;
-    browse_import(&mut app, listing);
+    let listed = browse_import(&mut app, listing);
     app.import_listing(stale, Listing::default());
     app.choose_import(Pick::Page(407));
     app.choose_import(Pick::SelectPage);
-    app.choose_import(Pick::Select(0));
+    app.choose_import(Pick::Select(listed, 0));
     app.category(preferences::Page::General);
     assert!(app.settings_history(true));
     assert!(app.import_active());

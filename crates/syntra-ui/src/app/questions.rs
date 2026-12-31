@@ -347,6 +347,16 @@ impl Panel {
         Some(&mut card.fields.get_mut(i)?.editor)
     }
 
+    fn owner(&mut self, block: BlockId, i: usize) -> Option<&mut Card> {
+        let fits = |c: &Card| c.data.block == block && c.sending.is_none() && c.fields.len() > i;
+        let index = Some(self.current).filter(|at| self.cards.get(*at).is_some_and(fits)).or_else(|| self.cards.iter().position(fits))?;
+        self.cards.get_mut(index)
+    }
+
+    pub(super) fn recipient(&mut self, block: BlockId, i: usize) -> Option<&mut Editor> {
+        self.owner(block, i).map(|card| &mut card.fields[i].editor)
+    }
+
     pub(super) fn focus_editor(&mut self, block: BlockId, i: usize) {
         if let Some(card) = self.cards.get_mut(self.current).filter(|c| c.data.block == block && c.sending.is_none()) {
             if let Some(field) = card.fields.get_mut(i) {
@@ -360,7 +370,7 @@ impl Panel {
     }
 
     pub(super) fn edited(&mut self, block: BlockId, i: usize) {
-        if let Some(field) = self.cards.get_mut(self.current).filter(|c| c.data.block == block && c.sending.is_none()).and_then(|c| c.fields.get_mut(i)) {
+        if let Some(field) = self.owner(block, i).and_then(|c| c.fields.get_mut(i)) {
             field.choice = None;
             self.incomplete = None;
             self.dirty = true;
@@ -469,6 +479,9 @@ impl App {
     }
 
     pub(super) fn question_action(&mut self, id: SessionId, block: BlockId, op: Op) {
+        if matches!(op, Op::Send(_) | Op::Insert | Op::Queue) && self.refuse_paste_commit(PasteTarget::Question(id)) {
+            return;
+        }
         let Some(chat) = self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground && c.clearing.is_none()) else { return };
         let panel = &mut chat.questions;
         let index = panel.current;

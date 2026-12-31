@@ -153,6 +153,26 @@ fn install_provider(provider: ProviderKind, request: u64) -> Effect {
 }
 
 #[test]
+fn sleep_inhibition_tracks_all_active_turns_and_stops_on_error_or_shutdown() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "a".into(), origin: TurnOrigin::Unknown });
+    assert!(!e.keep_awake());
+    e.effect(Effect::SaveSettings(Box::new(Settings { keep_awake: true, ..e.settings.clone() })));
+    assert!(e.keep_awake());
+    event(&mut e, B, AgentEvent::TurnStarted { turn: "b".into(), origin: TurnOrigin::Unknown });
+    event(&mut e, A, AgentEvent::TurnEnded { turn: "a".into(), outcome: TurnOutcome::Completed });
+    assert!(e.keep_awake());
+    event(&mut e, B, AgentEvent::TurnEnded { turn: "b".into(), outcome: TurnOutcome::Failed { message: "failed".into() } });
+    assert!(!e.keep_awake());
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "c".into(), origin: TurnOrigin::Unknown });
+    assert!(e.keep_awake());
+    e.shutdown();
+    assert!(!e.keep_awake());
+}
+
+#[test]
 fn shared_installation_cannot_be_updated_while_in_use_and_does_not_interrupt_work() {
     use syntra_ui::effect::MaintenanceFailure;
     for provider in ProviderKind::ALL {

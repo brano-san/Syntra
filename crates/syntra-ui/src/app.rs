@@ -1,5 +1,5 @@
 use crate::doc::{self, TranscriptView};
-use crate::editor::Editor;
+use crate::editor::{Editor, EditorId};
 use crate::effect::*;
 use crate::hit::HitMap;
 use crate::model::*;
@@ -17,7 +17,7 @@ use syntra_core::session::{Activity, Batch, Change, Link, SessionStatus};
 use syntra_core::target::{Target, TargetPath};
 use syntra_core::transcript::{BlockId, Body, Delivery, Patch};
 use syntra_core::workers::{Workers, Indicator};
-use syntra_gfx::a11y::{Node, Role, Tree};
+use syntra_gfx::a11y::{Mark, Node, Role, Tree};
 use syntra_gfx::input::*;
 use syntra_gfx::render::{Color, Rect};
 use syntra_gfx::shell::{WindowCx, FrameInfo, FrameOutcome};
@@ -68,6 +68,7 @@ mod preferences;
 use preferences::Setting;
 mod menus;
 mod viewer;
+mod edit_menu;
 mod confirmation;
 mod quota;
 mod continuation;
@@ -117,6 +118,17 @@ enum Region {
     Composer,
     Menu,
 }
+#[derive(Clone, PartialEq, Debug)]
+enum Holder {
+    Field(Field),
+    Feed(SessionId),
+    Control(Action),
+}
+#[derive(Clone, PartialEq, Debug)]
+enum Typing {
+    Field(Field),
+    Answer(SessionId),
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Field {
     Composer(SessionId),
@@ -124,6 +136,31 @@ enum Field {
     Queue(SessionId, u64),
     Side(SessionId),
     Dialog(u64),
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PasteTarget {
+    Chat(SessionId),
+    Question(SessionId),
+    Dialog(u64),
+}
+#[derive(Clone, PartialEq, Debug)]
+enum Recipient {
+    Composer(SessionId),
+    Question(SessionId, BlockId, usize),
+    Queue(SessionId, u64),
+    Side(SessionId, EditorId),
+    Dialog(u64, EditorId),
+    Answer(SessionId, Scope, (BlockId, usize)),
+}
+impl Recipient {
+    fn paste_target(&self) -> Option<PasteTarget> {
+        match *self {
+            Self::Composer(id) | Self::Queue(id, _) | Self::Side(id, _) => Some(PasteTarget::Chat(id)),
+            Self::Question(id, ..) => Some(PasteTarget::Question(id)),
+            Self::Dialog(field, _) => Some(PasteTarget::Dialog(field)),
+            Self::Answer(..) => None,
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Selector {
@@ -293,6 +330,7 @@ enum Action {
     LiveMode(SessionId, ConnectionId, NativeId, PermissionMode),
     Provider(SessionId, ProviderKind),
     Setting(Setting),
+    OpenSettings(preferences::Page),
     ManageProviders,
     ConfirmDefaultAccess,
     Connect(Target),
@@ -326,7 +364,7 @@ enum Action {
     QueueFold(SessionId),
     QueueUndo(SessionId, NativeId),
     Question(SessionId, BlockId, questions::Op),
-    QueueFinish(SessionId, bool),
+    QueueFinish(SessionId, u64, bool),
     ScrollQueue(SessionId, bool),
     Field(Field),
     Complete(u64, usize),
@@ -431,6 +469,8 @@ struct Popup {
     link_text: Option<String>,
     viewer: Option<Box<viewer::Viewer>>,
     icon_choices: Option<Vec<(IconInfo, resources::ProjectIcon)>>,
+    readable: bool,
+    arrowed: Option<u64>,
     kind: Panel,
     anchor: Rect,
     field: u64,
@@ -441,12 +481,22 @@ struct Popup {
     selected: usize,
     scroll: f32,
     reveal: bool,
+    shown: Option<usize>,
+    drawn: Range<usize>,
+    fixed_rows: usize,
     follow_check: bool,
     workers_changed: bool,
     worker_list: workers::List,
     provider_scroll: HashMap<ProviderKind, f32>,
 }
 impl Popup {
+    fn note_drawn(drawn: &mut Range<usize>, row: usize) {
+        *drawn = if drawn.start == drawn.end { row } else { drawn.start }..row + 1;
+    }
+    fn row_to_show(&mut self) -> Option<usize> {
+        let selected = std::mem::take(&mut self.reveal).then_some(self.selected);
+        self.shown.take().or(selected)
+    }
     fn editable(&self) -> bool {
         self.worker_list.editing()
             || matches!(&self.kind, Panel::Stats(m) if m.editable())
@@ -456,16 +506,11 @@ impl Popup {
             || matches!(self.kind, Panel::Context(_) | Panel::Transfer(..) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
     }
 }
-enum PrimaryTarget {
-    Editor(Field),
-    Question(SessionId, Scope, u64),
-}
-
 enum Request {
     Program(ProviderKind, Target),
     Stats(syntra_core::statistics::Dataset),
     Export(ExportChat),
-    Clipboard(Field),
+    Clipboard(Recipient),
     Files(SessionId),
     LocateImage(SessionId, NativeId),
     Folder(Option<ProjectId>, Option<SessionId>),
@@ -483,6 +528,13 @@ struct Drag {
     line: Option<Tween>,
     last_frame: Option<Instant>,
 }
+struct DividerDrag {
+    divider: Divider,
+    start: Point,
+    initial: Layout,
+    animation_frame: Option<Layout>,
+    last: Layout,
+}
 enum Capture {
     Confirm(u64, Box<Action>),
     WorkerStop(u64, Box<Action>),
@@ -492,11 +544,11 @@ enum Capture {
     Scroll { owner: Option<u64>, start: f32, offset: f32, ratio: f32 },
     SideResize(SessionId),
     SideDoc(SessionId),
-    Drag(Drag),
+    Drag(Box<Drag>),
     Slider(preferences::RangeKind, Rect),
     Effort(SessionId),
     Resize { width: f32, open: bool },
-    Divider(Divider),
+    Divider(Box<DividerDrag>),
     Text(Field),
     Doc(SessionId),
 }
@@ -521,16 +573,24 @@ struct Surface {
     tree: Tree,
     node_names: Vec<String>,
     composer_paints: Vec<(SessionId, u64, Range<usize>)>,
+    repeated_names: HashMap<u64, u32>,
     composer_layout: Option<syntra_gfx::paragraph::TextLayout>,
+    composer_metrics: Option<crate::editor::Metrics>,
     parent: u64,
     region: Option<Region>,
     pane_clip: Option<Rect>,
+    hit_clip: Option<Rect>,
     clip: Option<Rect>,
 }
 impl Surface {
     fn at(&self, x: f32, y: f32) -> Option<(Action, Rect, CursorIcon)> {
         let hit = self.hits.at(x, y)?;
         Some((self.actions.get(hit.action)?.1.clone(), hit.area, hit.cursor))
+    }
+    fn beneath_menu(&self, x: f32, y: f32) -> Option<(Action, Rect, CursorIcon)> {
+        let hits = self.hits.iter().filter(|hit| hit.area.contains(x, y));
+        let (hit, action) = hits.filter_map(|hit| self.actions.get(hit.action).filter(|(_, _, region)| *region != Region::Menu).map(|(_, action, _)| (hit, action))).max_by_key(|(hit, _)| hit.layer)?;
+        Some((action.clone(), hit.area, hit.cursor))
     }
 }
 struct Stream {
@@ -583,6 +643,7 @@ struct Chat {
     command_result: Option<suggestions::CodexResult>,
     remote_command: Option<claude_extra::RemoteResult>,
     vim_normal: bool,
+    commands_closed: bool,
     effort_before_persistent: Option<(String, String)>,
     commands: Option<(ConnectionId, Vec<String>)>,
     command_revision: u64,
@@ -755,14 +816,18 @@ pub struct App {
     utilities: utility::State,
     sides: HashMap<SessionId, side::Thread>,
     suggestions: Option<suggestions::Suggestions>,
+    composing: Option<Option<Recipient>>,
+    composition_home: Option<Option<Recipient>>,
+    edit_menu: Option<edit_menu::EditMenu>,
     prepare_composer: bool,
     prepared_codex: Option<(Target, Instant)>,
     pointer: Option<(f32, f32)>,
     capture: Option<Capture>,
     autoscroll: Option<autoscroll::AutoScroll>,
     reset_scroll_cursor: bool,
-    menu_space: bool,
-    primary_paste: Option<(u64, PrimaryTarget)>,
+    spent_key: Option<Key>,
+    held_after_failed_paste: bool,
+    failed_pastes: Vec<Recipient>,
     effort_motion: tuning::EffortMotion,
     hover: Option<Action>,
     hover_id: Option<u64>,
@@ -883,14 +948,18 @@ impl App {
             utilities: utility::State::default(),
             sides: HashMap::new(),
             suggestions: None,
+            composing: None,
+            composition_home: None,
+            edit_menu: None,
             prepare_composer: false,
             prepared_codex: None,
             pointer: None,
             capture: None,
             autoscroll: None,
             reset_scroll_cursor: false,
-            menu_space: false,
-            primary_paste: None,
+            spent_key: None,
+            held_after_failed_paste: false,
+            failed_pastes: Vec::new(),
             effort_motion: Default::default(),
             hover: None,
             hover_id: None,

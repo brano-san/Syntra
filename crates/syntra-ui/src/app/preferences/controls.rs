@@ -2,6 +2,13 @@ use super::*;
 use crate::app::paint::wrap_line;
 use syntra_core::update::{Phase, Request as UpdateRequest};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cursor {
+    Away,
+    Pointer,
+    Keyboard,
+}
+
 struct Card<'a> {
     name: Vec<&'a str>,
     hint: Vec<&'a str>,
@@ -125,8 +132,9 @@ impl App {
     pub(in crate::app) fn draw_settings<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, pop: &mut Popup, ime: &mut Option<Rect>) {
         let (k, p, l) = (ui.scale, ui.palette, self.lang());
         let w = (1160. * k).min(self.size.w - 24. * k).max(1.);
-        let h = (864. * k).min(self.size.h - 32. * k).max(1.);
-        let r = Rect::new(((self.size.w - w) * 0.5).round(), ((self.size.h - h) * 0.5).round(), w, h);
+        let bar = 36. * k;
+        let h = (864. * k).min(self.size.h - bar - 16. * k).max(1.);
+        let r = Rect::new(((self.size.w - w) * 0.5).round(), ((self.size.h - h) * 0.5).round().max(bar), w, h);
         let large = ui.text_scale.max(1.);
         let importing = self.preferences.page == Page::Import && pop.editor.draft.text.trim().is_empty();
         let compact_sidebar = importing && w >= 620. * k && h >= (115. + 24. * Page::ALL.len() as f32 * large) * k;
@@ -233,6 +241,7 @@ impl App {
             self.draw_import(ui, view, ime);
             return;
         }
+        let shown = pop.row_to_show();
         let mut total = 0.;
         let mut cards = Vec::with_capacity(pop.entries.len());
         for item in &pop.entries {
@@ -240,22 +249,25 @@ impl App {
             total += card.height + (4. * k).round();
             cards.push(card)
         }
-        if pop.reveal {
-            if let Some(c) = cards.get(pop.selected) {
-                pop.scroll = pop.scroll.min(c.top).max(c.top + c.height - view.h)
-            }
-            pop.reveal = false;
+        if let Some(card) = shown.and_then(|row| cards.get(row)) {
+            pop.scroll = pop.scroll.min(card.top).max(card.top + card.height - view.h)
         }
         pop.scroll = pop.scroll.clamp(0., (total - view.h).max(0.));
         sf.clip(Some(view));
         let start = ui.gfx.dl.instances.len();
+        let mut drawn = 0..0;
         for (i, (card, item)) in cards.iter().zip(&pop.entries).enumerate() {
             let row = Rect::new(view.x, view.y + card.top - pop.scroll, view.w, card.height);
             if row.bottom() <= view.y || row.y >= view.bottom() {
                 continue;
             }
-            let active = i == pop.selected && !page_search;
-            let anchor = draw_card(ui, sf, row, card, item, active, &self.settings, &mut pop.provider_text, view);
+            Popup::note_drawn(&mut drawn, i);
+            let cursor = match i == pop.selected && !page_search {
+                true if self.tabbed => Cursor::Keyboard,
+                true => Cursor::Pointer,
+                false => Cursor::Away,
+            };
+            let anchor = draw_card(ui, sf, row, card, item, cursor, &self.settings, &mut pop.provider_text, view);
             if let (A::Setting(Setting::Update(UpdateRequest::Cancel)), Phase::Downloading { received, total }) = (&item.action, self.updates.phase) {
                 let bar = Rect::new(row.x + 16. * k, row.bottom() - 7. * k, (row.w - 32. * k).max(0.), 3. * k);
                 ui.gfx.dl.round_rect(bar, p.track, 1.5 * k);
@@ -273,6 +285,7 @@ impl App {
                 }
             }
         }
+        pop.drawn = drawn;
         if !filter {
             sf.feedback.page(ui, field_id, page, start);
         }
@@ -419,8 +432,14 @@ impl App {
                 ui.gfx.dl.check(Rect::new(row.right() - 21. * k, row.y + step / 2. - 7. * k, 14. * k, 14. * k), p.accent)
             }
             if let Some(n) = sf.put(row, A::Setting(Setting::Pick(kind, i)), Role::MenuItem, value) {
-                n.selected = Some(i == index);
-                if ui.hovered(row) && ui.measure(value, Style::Control) > label.w {
+                n.selected = Some(i == selected);
+                n.mark = Some(Mark::Choice(i == index));
+                if kind == Select::Provider(FieldKind::Access) {
+                    if let Some((_, Value::Access(mode))) = self.preferences.choices.get(i) {
+                        n.show_help = true;
+                        n.help = Some(Lang(ui.russian).permission_help((*mode).into()).into());
+                    }
+                } else if ui.hovered(row) && ui.measure(value, Style::Control) > label.w {
                     n.show_help = true;
                     n.help = Some(value.to_owned());
                 }
@@ -442,8 +461,9 @@ fn draw_combo<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, value: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, card: &Card<'_>, item: &Item, active: bool, v: &Settings, text: &mut availability::ProviderText, clip: Rect) -> Rect {
+fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, card: &Card<'_>, item: &Item, cursor: Cursor, v: &Settings, text: &mut availability::ProviderText, clip: Rect) -> Rect {
     let (k, p) = (ui.scale, ui.palette);
+    let active = cursor != Cursor::Away;
     if matches!(item.decor, Decor::Heading) {
         ui.label(row, &item.name, Style::Heading(3), p.text);
         sf.put(row, A::Disabled, Role::Heading, &item.name);
@@ -510,7 +530,8 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
         ui.gfx.dl.circle(spot, if ready { p.accent } else { p.secondary });
     }
     if active && enabled {
-        ui.gfx.dl.outline(row, p.outline, 7. * k, k);
+        let (color, width) = if cursor == Cursor::Keyboard { (p.focus, 1.5 * k) } else { (p.outline, k) };
+        ui.gfx.dl.outline(row, color, 7. * k, width);
     }
     for label in &card.name {
         ui.label(Rect::new(at.x, y, width, heading), label, Style::Control, p.text);
@@ -528,7 +549,8 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     if !slider {
         let hit = if matches!(item.decor, Decor::InstallCommand) { button } else { row };
         if let Some(n) = sf.put(hit, if enabled { item.action.clone() } else { A::Disabled }, if enabled { Role::MenuItem } else { Role::Text }, &item.name) {
-            n.selected = item.checked.or(Some(active));
+            n.selected = Some(active);
+            n.mark = item.checked.map(Mark::Toggle);
             n.value.clone_from(&item.value);
             if !item.detail.is_empty() {
                 n.help = Some(item.detail.clone());

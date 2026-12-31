@@ -14,6 +14,12 @@ impl Error {
     pub(crate) fn new() -> Self {
         Error { name: std::ptr::null(), message: std::ptr::null(), flags: 0, padding: std::ptr::null_mut() }
     }
+
+    pub(crate) unsafe fn service_missing(&self) -> bool {
+        // SAFETY: Libdbus keeps the terminated error name alive until the error is released.
+        let name = unsafe { text(self.name) };
+        name.strip_prefix("org.freedesktop.DBus.Error.").is_some_and(|kind| kind.starts_with("Spawn.") || matches!(kind, "ServiceUnknown" | "NameHasNoOwner" | "UnknownMethod" | "UnknownInterface" | "UnknownObject"))
+    }
 }
 #[repr(C, align(8))]
 pub(crate) struct Iter([u8; 128]);

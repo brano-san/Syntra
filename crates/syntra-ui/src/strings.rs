@@ -115,8 +115,8 @@ UtilityReport:"Save feedback locally [description]","Сохранить отзы
 UtilityCloud:"Run a separate cloud task [prompt]","Запустить отдельную облачную задачу [запрос]";
 UtilityEnvironment:"Cloud environment [ID | default]","Облачная среда [ID | default]";
 UtilityDaemon:"Codex daemon [version | stop]","Служба Codex [version | stop]";
-UtilityTree:"Create a Git worktree [name]","Создать рабочее дерево Git [имя]";
-UtilityPrompt:"Expand a saved prompt","Развернуть сохранённый промпт";
+UtilityTree:"Create a Git worktree [name]","Создать рабочую копию Git [имя]";
+UtilityPrompt:"Expand a saved prompt","Развернуть сохранённый шаблон";
 UtilityLogout:"Sign out on this host","Выйти из аккаунта в этой среде";
 UtilityExit:"Close this tab","Закрыть текущую вкладку";
 ClaudeAccess:"Account verification","Верификация аккаунта";
@@ -265,7 +265,7 @@ RefreshIcon:"Refresh icon","Обновить значок";
 ResetIcon:"Reset icon","Сбросить значок";
 IconError:"Could not display the project icon. Try a smaller image.","Не удалось отобразить значок проекта. Выберите изображение поменьше.";
 ImageDisplayFailed:"Could not display the image. Try opening a smaller copy.","Не удалось отобразить изображение. Откройте копию меньшего размера.";
-IconMissing:"The saved project icon is missing. Choose Change icon in the project menu.","Сохранённый значок проекта не найден. Выберите «Сменить значок» в меню проекта.";
+IconMissing:"The saved project icon is missing. Use “Choose icon” in the project menu.","Сохранённый значок проекта не найден. В меню проекта нажмите «Выбрать значок».";
 Tabs:"Tabs","Вкладки";
 Pane:"Chat pane","Панель чата";
 Resize:"Resize","Изменить размер";
@@ -291,11 +291,13 @@ Model:"Model","Модель";
 Effort:"Effort","Усилие";
 Permissions:"Permissions","Разрешения";
 Ask:"Ask","Спрашивать";
-Accept:"Accept edits","Правки";
+Accept:"Accept edits","Принимать правки";
 Plan:"Plan","План";
+DraftTooLong:"The draft is larger than 1 MiB. Assistive tools see only its beginning and cannot replace it.","Черновик больше 1 МиБ. Средствам доступности видно только начало, заменить текст через них нельзя.";
 Read:"Read only","Только чтение";
 Default:"Default","По умолчанию";
 ProviderDefault:"Provider default","По умолчанию у провайдера";
+DefaultModelValue:"Provider default","Автоматически";
 EnableProvider:"Enable a provider","Включить провайдера";
 ModelUnavailable:"Model or effort unavailable","Модель или усилие недоступны";
 ChooseModel:"Choose an available model or effort","Выберите доступную модель или усилие";
@@ -400,6 +402,8 @@ CheckFailed:"CLI check failed","Сбой проверки CLI";
 UnavailableModel:"Model unavailable","Модель недоступна";
 UnverifiedModel:"Model not verified","Модель не проверена";
 Login:"Sign in on this target, then reconnect","Войдите в этой среде и переподключитесь";
+LoginThenCheck:"Sign in on this target, then check sign-in","Войдите в этой среде и проверьте вход";
+Notifications:"Notifications","Уведомления";
 SignIn:"Sign in","Войти";
 CheckLogin:"Check sign-in","Проверить вход";
 PowerShellLogin:"Run the command in PowerShell, then check sign-in","Выполните команду в PowerShell и проверьте вход";
@@ -410,8 +414,13 @@ Install:"The program is not installed here, or its folder is not in PATH","Пр�
 Foreign:"Install the Linux CLI inside WSL. Windows executable found","Установите Linux-версию CLI в WSL. Найден файл Windows";
 Missing:"Not found","Не найдено";
 Clipboard:"Could not write to the clipboard. Try copying again.","Не удалось записать данные в буфер обмена. Повторите копирование.";
+ClipboardRead:"Could not read the clipboard. Try pasting again.","Не удалось прочитать буфер обмена. Повторите вставку.";
 ClipboardNull:"Cannot copy text containing a null character. Select a different passage.","В тексте есть нулевой символ. Выберите другой фрагмент для копирования.";
+NoSystemDialog:"The system file dialog did not open or stopped responding. Check that xdg-desktop-portal and a file chooser for your desktop, such as xdg-desktop-portal-gtk, are installed, then try again.","Системный диалог выбора файлов не открылся или перестал отвечать. Проверьте, что установлены xdg-desktop-portal и модуль выбора файлов для вашей среды, например xdg-desktop-portal-gtk, затем повторите попытку.";
 FolderBusy:"64 folder requests pending. Wait for a folder to open.","Уже открываются 64 папки. Дождитесь открытия одной из них.";
+PasteLost:"The field you pasted into was closed. Nothing was pasted.","Поле, в которое вы вставляли данные, закрыто. Ничего не вставлено.";
+Composing:"Finish composing the text first.","Сначала завершите ввод текста.";
+PastePending:"Finish selecting files or pasting from the clipboard before sending.","Перед отправкой завершите выбор файлов или вставку из буфера обмена.";
 ChatLocked:"After the first message, start a new chat to change the project, environment or provider.","После первого сообщения сменить проект, среду или провайдера можно в новом чате.";
 WaitAttachments:"Wait for the attachments to finish loading.","Дождитесь подготовки вложений.";
 ResendChanged:"Chat state changed. Nothing sent. Review the chat before resending.","Состояние чата изменилось. Ничего не отправлено. Проверьте чат перед повторной отправкой.";
@@ -492,14 +501,29 @@ impl Lang {
         out
     }
 
-    pub fn decimal(self, value: f64) -> String {
-        let number = format!("{value:.1}");
-        let digits = number.strip_suffix(".0").unwrap_or(&number);
+    pub fn decimal_separator(self) -> char {
         if self.0 {
-            digits.replace('.', ",")
+            ','
         } else {
-            digits.to_owned()
+            '.'
         }
+    }
+
+    pub fn fixed_decimal(self, value: f64) -> String {
+        let number = format!("{value:.1}");
+        if self.0 {
+            number.replace('.', ",")
+        } else {
+            number
+        }
+    }
+
+    pub fn decimal(self, value: f64) -> String {
+        let mut number = self.fixed_decimal(value);
+        if number.ends_with(".0") || number.ends_with(",0") {
+            number.truncate(number.len() - 2);
+        }
+        number
     }
 
     pub fn date(self, local: i64, year: bool, out: &mut String) {
@@ -607,6 +631,20 @@ impl Lang {
         self.pick(label).into_owned()
     }
 
+    pub fn permission_help(self, mode: PermissionMode) -> &'static str {
+        let (en, ru) = match mode {
+            PermissionMode::Ask => ("The provider may ask before editing files or running commands.", "Провайдер может запросить разрешение на правку файлов или запуск команд."),
+            PermissionMode::AcceptEdits => ("Accept file edits automatically. Commands may still need approval.", "Принимать правки файлов автоматически. Для команд может понадобиться разрешение."),
+            PermissionMode::Plan => ("Explore the project and propose a plan before editing.", "Изучить проект и предложить план до внесения правок."),
+            PermissionMode::ReadOnly => ("Read files without changing them.", "Читать файлы без внесения изменений."),
+            PermissionMode::Full => return self.t(FullWarning),
+        };
+        if self.0 {
+            ru
+        } else {
+            en
+        }
+    }
     pub fn option(self, option: &ApprovalOption) -> String {
         let say = |text: &str| self.pick(text).into_owned();
         let detail = option.detail.as_deref();
@@ -621,7 +659,7 @@ impl Lang {
                 };
             }
             (ApprovalChoice::AllowSession | ApprovalChoice::AllowRule { .. }, Some((what, place))) => return format!("{} {} {}", say(phrase!("Allow", "Разрешить")), say(what), say(place)),
-            (ApprovalChoice::AllowOnce, _) => say(phrase!("Allow once", "Разрешить")),
+            (ApprovalChoice::AllowOnce, _) => say(phrase!("Allow once", "Разрешить один раз")),
             (ApprovalChoice::AllowSession, _) => say(phrase!("Allow in this chat", "Разрешить в этом чате")),
             (ApprovalChoice::AllowRule { rule }, _) => format!("{} {}", say(phrase!("Allow rule", "Разрешить правило")), say(rule)),
             (ApprovalChoice::Grant { access, whole_session }, _) => format!("{} · {}", say(access), say(if *whole_session { phrase!("For this chat", "Для этого чата") } else { phrase!("Once", "Один раз") })),

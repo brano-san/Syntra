@@ -228,9 +228,7 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
             let usage = c.context_usage(models::catalogue(&app.setup, &c.meta));
             rows.push(context_row(usage, l));
             if let Some((left, percent)) = usage.and_then(ContextUsage::remaining) {
-                let percent = format!("{percent:.1}%");
-                let percent = if l.0 { percent.replace('.', ",") } else { percent };
-                rows.push(Item::new(t(L::Left), Action::Disabled).value(&format!("{} · {percent}", l.token_count(left))));
+                rows.push(Item::new(t(L::Left), Action::Disabled).value(&format!("{} · {}%", l.token_count(left), l.fixed_decimal(percent))));
             } else {
                 rows.push(Item::new(t(L::Refresh), Action::RefreshContext(id, c.status.connection)));
             }

@@ -186,7 +186,9 @@ impl App {
                     return true;
                 }
                 Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat: false, .. } if !v.find => {
-                    if let Some(step) = expanded.focused {
+                    let inner = v.rich.as_ref().is_some_and(|rich| rich.view.focused_node().is_some());
+                    let step = expanded.focused.or((!inner).then_some(Step::Content(content::Command::Close)));
+                    if let Some(step) = step.filter(|step| self.surface.actions.iter().any(|(_, action, _)| *action == Action::Viewer(key, *step))) {
                         self.run(Action::Viewer(key, step), Rect::default(), cx);
                         return true;
                     }
@@ -288,6 +290,9 @@ impl App {
         let response = rich.event(wheel.as_ref().unwrap_or(e), v.body, &context, &mut effects);
         if matches!(e, Event::MouseDown { .. } | Event::MouseMove { .. }) {
             cx.set_cursor(response.cursor);
+        }
+        if let Some(content) = v.content.as_mut().filter(|_| response.handled && matches!(e, Event::A11yFocus(_))) {
+            content.focused = None;
         }
         if response.capture {
             cx.capture_pointer(true);

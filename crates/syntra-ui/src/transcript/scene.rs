@@ -40,6 +40,43 @@ pub(super) enum Action {
     EditPrompt(BlockId),
 }
 
+impl Action {
+    pub fn key(&self, parent: u64, index: usize) -> u64 {
+        let place = (parent, index, std::mem::discriminant(self));
+        match self {
+            Self::CopyTable(block, _, range, tsv) => cache::hash((place, block, range.start, tsv)),
+            Self::Enlarge(block, _, source) => {
+                let start = match source {
+                    expanded::Source::Table(range) | expanded::Source::Formula(range) | expanded::Source::Code(range, _) => Some(range.start),
+                    expanded::Source::Field(_, range) => range.as_ref().map(|r| r.start),
+                };
+                cache::hash((place, block, start))
+            }
+            Self::Navigate(command) => cache::hash((place, command)),
+            Self::Expand(e) => cache::hash((place, e.block, e.operation, e.section)),
+            Self::Agent(id) | Self::LocateImage(id) => cache::hash((place, id)),
+            Self::More(block, index) | Self::RawInput(block, index) => cache::hash((place, block, index)),
+            Self::Diff(region) => cache::hash((place, region)),
+            Self::FoldFile(block, leaf) => cache::hash((place, block, leaf)),
+            Self::CodeOption(region, option) => cache::hash((place, region, option)),
+            Self::Page(block, leaf, from) => cache::hash((place, block, leaf, from)),
+            Self::Link(url, cwd) => cache::hash((place, url, cwd)),
+            Self::Picture(picture) | Self::RetryImage(picture) => cache::hash((place, picture.key)),
+            Self::ImageDetails(image) => cache::hash((place, image)),
+            Self::Reply(block, approval, option) | Self::ConfirmRule(block, approval, option) => cache::hash((parent, std::mem::discriminant(self), block, approval, option)),
+            Self::BackToOptions(block, approval) => cache::hash((parent, std::mem::discriminant(self), block, approval)),
+            Self::CopyPreview(region, at) => cache::hash((place, region, at)),
+            Self::ApprovalMode(approval) | Self::Grant(approval) => cache::hash((place, approval)),
+            Self::Choice(block, question, option) => cache::hash((place, block, question, option)),
+            Self::Edit(block, question) => cache::hash((parent, std::mem::discriminant(self), block, question)),
+            Self::CopyPath(path) => cache::hash((place, path)),
+            Self::Copy(from, _) => cache::hash((place, from.block, from.leaf, from.byte)),
+            Self::EditPrompt(block) | Self::RetryLoad(block) | Self::CopyMessage(block) | Self::Timestamp(block) | Self::TurnDetails(block) | Self::Metrics(block) | Self::Retry(block) => cache::hash((place, block)),
+            Self::Quota => cache::hash(place),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct Picture {
     pub key: u64,
@@ -58,6 +95,7 @@ pub(super) struct TextHit {
 
 pub(super) struct Hit {
     pub rect: Rect,
+    pub reach: Rect,
     pub action: Action,
     pub id: u64,
 }

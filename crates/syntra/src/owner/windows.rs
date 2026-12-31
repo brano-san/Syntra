@@ -32,10 +32,10 @@ impl Channel {
             }
         }
     }
-    pub(super) fn wait(&self) -> io::Result<bool> {
+    pub(super) fn wait(&self) -> io::Result<Option<String>> {
         // SAFETY: The worker holds an Arc to this event throughout the wait.
         if unsafe { WaitForSingleObject(self.handle(), INFINITE) } == WAIT_OBJECT_0 {
-            Ok(true)
+            Ok(Some(String::new()))
         } else {
             Err(io::Error::last_os_error())
         }

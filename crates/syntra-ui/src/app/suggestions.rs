@@ -142,6 +142,10 @@ impl Suggestions {
 }
 
 impl App {
+    pub(super) fn typed_stop(&self, id: SessionId) -> bool {
+        let command = self.chats.get(&id).and_then(|c| slash::parse(&c.editor.draft.text));
+        command.is_some_and(|(word, args)| word.eq_ignore_ascii_case("stop") && args.trim().is_empty())
+    }
     pub(super) fn dispatch_slash(&mut self, id: SessionId, cx: &mut dyn WindowCx) -> bool {
         let Some(chat) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return true };
         let draft = &chat.editor.draft.text;
@@ -307,12 +311,6 @@ impl App {
             c.editor.insert("", false);
         }
         self.run(action, Rect::default(), cx);
-        match lower.as_str() {
-            "theme" => self.start_category(preferences::Page::Appearance),
-            "notifications" => self.start_category(preferences::Page::Alerts),
-            "doctor" | "checkup" => self.start_category(preferences::Page::Diagnostics),
-            _ => {}
-        }
         if lower == "rename" && !args.trim().is_empty() {
             if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Rename(id)) {
                 p.editor.select_all();
@@ -324,7 +322,7 @@ impl App {
 
     pub(super) fn validate_suggestions(&mut self) {
         if let Some(s) = &self.suggestions {
-            if self.field() != Some(Field::Composer(s.session)) || !self.chats.get(&s.session).is_some_and(|c| s.valid(c)) {
+            if self.holder() != Some(Holder::Field(Field::Composer(s.session))) || !self.chats.get(&s.session).is_some_and(|c| s.valid(c)) {
                 self.suggestions = None;
             }
         }
@@ -333,6 +331,11 @@ impl App {
     pub(super) fn suggest(&mut self, session: SessionId, inserted: usize) {
         if self.field() != Some(Field::Composer(session)) {
             return;
+        }
+        let Some(chat) = self.chats.get_mut(&session) else { return };
+        let draft = &chat.editor.draft;
+        if inserted >= draft.cursor || !draft.text.starts_with(['/', '$']) {
+            chat.commands_closed = false;
         }
         let Some(chat) = self.chats.get(&session) else { return };
         let draft = &chat.editor.draft;
@@ -352,6 +355,9 @@ impl App {
         let prefix = &draft.text[..end];
         let skill = prefix.starts_with('$') && chat.meta.provider == ProviderKind::Codex;
         if end == draft.text.len() && end <= 97 && (skill || prefix.starts_with('/')) && !prefix.contains(char::is_whitespace) {
+            if chat.commands_closed {
+                return;
+            }
             let mut menu = Suggestions::new(session, chat, 0);
             menu.query = prefix[usize::from(!skill)..].to_lowercase();
             let l = self.lang();
@@ -460,7 +466,14 @@ impl App {
             return false;
         }
         match key {
-            Key::Escape => self.suggestions = None,
+            Key::Escape => {
+                if !p.commands.is_empty() {
+                    if let Some(chat) = self.chats.get_mut(&p.session) {
+                        chat.commands_closed = true;
+                    }
+                }
+                self.suggestions = None;
+            }
             Key::Down | Key::Up => {
                 p.step(if key == Key::Down { 1 } else { -1 });
                 if let Some(text) = p.rows.get(p.selected) {
@@ -503,6 +516,10 @@ impl App {
                         return true;
                     }
                 }
+                if key == Key::Enter && !p.pending && p.rows.is_empty() {
+                    self.suggestions = None;
+                    return false;
+                }
                 if key == Key::Enter && !p.navigated && p.commands.get(p.selected).is_some_and(|c| !c.name().eq_ignore_ascii_case(&p.query)) {
                     self.suggestions = None;
                     return false;
@@ -534,6 +551,10 @@ impl App {
     pub(super) fn complete(&mut self, id: u64, row: usize, cx: &mut dyn WindowCx) {
         self.validate_suggestions();
         if self.suggestions.as_ref().is_none_or(|s| s.request != id || row >= s.rows.len()) {
+            return;
+        }
+        let command = self.suggestions.as_ref().filter(|s| s.commands.get(row).is_some_and(|c| c.name() != "stop")).map(|s| s.session);
+        if command.is_some_and(|id| self.refuse_paste_commit(PasteTarget::Chat(id))) {
             return;
         }
         let Some(p) = self.suggestions.take() else { return };

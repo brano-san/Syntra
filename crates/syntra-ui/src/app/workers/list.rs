@@ -128,7 +128,7 @@ pub(in crate::app) struct List {
     pub(super) has_stop: bool,
     pub(super) by_id: HashMap<NativeId, usize>,
     pub(super) stopping: Option<ConnectionId>,
-    pub(super) parent: Option<Box<Popup>>,
+    pub(in crate::app) parent: Option<Box<Popup>>,
     pub(super) counts: [usize; STATES.len()],
     pub(super) total: usize,
 }

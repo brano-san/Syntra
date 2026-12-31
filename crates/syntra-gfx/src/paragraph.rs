@@ -127,6 +127,14 @@ impl TextLayout {
         self.exclusion = (y, y + height, width);
     }
 
+    pub fn plain<B: TextBackend>(gfx: &mut Gfx<B>, text: &str, style: FontStyle, width: f32, line_height: f32, cut: Option<(f32, f32, f32)>) -> Self {
+        let mut layout = Self::new(width.max(1.), line_height, line_height * 2., true);
+        if let Some((top, height, width)) = cut {
+            layout.exclude_right(top, height, width);
+        }
+        layout.step(gfx, text, &[Span::new(0..text.len(), style, Color::default())], usize::MAX);
+        layout
+    }
     pub fn restart(mut self, width: f32, line_height: f32, tab_width: f32, wrap: bool) -> Self {
         self.lines.clear();
         self.runs.clear();

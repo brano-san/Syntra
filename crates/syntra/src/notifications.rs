@@ -18,6 +18,7 @@ pub use platform::identity;
 pub enum Response {
     Access(Access),
     Activate(Option<Destination>),
+    ActivateWith(Option<Destination>, String),
 }
 
 #[derive(Clone)]
@@ -76,18 +77,23 @@ impl Desktop {
         }
     }
 
-    pub(super) fn receive(&self, app: &mut App, cx: &mut dyn WindowCx) -> bool {
-        let Some(service) = &self.0 else { return false };
-        let mut activated = false;
+    pub(super) fn receive(&self, app: &mut App, cx: &mut dyn WindowCx) -> Option<String> {
+        let service = self.0.as_ref()?;
+        let mut activated = None;
         for response in service.responses.try_iter() {
-            match response {
-                Response::Access(access) => app.notification_access(access),
-                Response::Activate(dest) => {
-                    activated = true;
-                    if let Some(dest) = dest {
-                        app.activate_notification(dest, cx);
-                    }
+            let (dest, token) = match response {
+                Response::Access(access) => {
+                    app.notification_access(access);
+                    cx.request_frame();
+                    continue;
                 }
+                Response::Activate(_) | Response::ActivateWith(..) if app.should_hide() => continue,
+                Response::Activate(dest) => (dest, String::new()),
+                Response::ActivateWith(dest, token) => (dest, token),
+            };
+            activated = Some(token);
+            if let Some(dest) = dest {
+                app.activate_notification(dest, cx);
             }
             cx.request_frame();
         }

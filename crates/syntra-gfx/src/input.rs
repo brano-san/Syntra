@@ -61,6 +61,7 @@ pub enum DropPhase {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClipboardContent {
+    pub failed: bool,
     pub text: Option<String>,
     pub png: Option<Vec<u8>>,
     pub files: Vec<PathBuf>,
@@ -78,7 +79,9 @@ pub enum Event {
     CaptureLost,
     Key { key: Key, mods: Mods, pressed: bool, repeat: bool },
     Text(String),
+    CompositionStart,
     Preedit(Preedit),
+    Commit(String),
     Files { x: f32, y: f32, phase: DropPhase, paths: Vec<PathBuf> },
     Focus(bool),
     Visible(bool),
@@ -88,10 +91,13 @@ pub enum Event {
     A11yInvoke(u64),
     A11yFocus(u64),
     A11ySetValue { id: u64, value: String },
+    A11ySelect { id: u64, start: usize, end: usize },
+    A11yScrollText { id: u64, at: usize, top: bool },
     A11yReveal(u64),
     Dictated { token: u64, text: Option<String> },
     Clipboard { token: u64, content: ClipboardContent },
     Picked { token: u64, paths: Vec<PathBuf> },
+    PickFailed { token: u64 },
     DeviceLost,
     CloseRequested,
     SessionEnding,

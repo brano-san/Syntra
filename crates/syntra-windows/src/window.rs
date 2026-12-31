@@ -55,6 +55,7 @@ pub struct Shared {
     pub cursor: Cell<CursorIcon>,
     queue: RefCell<VecDeque<Event>>,
     overflow: Cell<bool>,
+    visible: Cell<Option<bool>>,
     pub(crate) minimum: (f32, f32),
     pub(crate) start_maximized: Cell<bool>,
     surrogate: Cell<Option<u16>>,
@@ -131,8 +132,13 @@ impl Shared {
     }
 
     pub(crate) fn send(&self, event: Event) {
+        if let Event::Visible(visible) = event {
+            if self.visible.replace(Some(visible)) == Some(visible) {
+                return;
+            }
+        }
         let mut q = self.queue.borrow_mut();
-        if (matches!(event, Event::MouseMove { .. }) && matches!(q.back(), Some(Event::MouseMove { .. }))) || (matches!(event, Event::Files { phase: DropPhase::Over, .. }) && matches!(q.back(), Some(Event::Files { phase: DropPhase::Over, .. }))) {
+        if matches!((&event, q.back()), (Event::MouseMove { .. }, Some(Event::MouseMove { .. })) | (Event::Resized { .. }, Some(Event::Resized { .. })) | (Event::Files { phase: DropPhase::Over, .. }, Some(Event::Files { phase: DropPhase::Over, .. }))) {
             q.pop_back();
         }
         if q.len() >= 4096 {
@@ -145,6 +151,11 @@ impl Shared {
 struct Host<A> {
     state: Rc<Shared>,
     app: RefCell<A>,
+    waker: Arc<Wake>,
+    frames: RefCell<Option<Frames<A>>>,
+    modal: Cell<u32>,
+    failure: Cell<Option<WindowsError>>,
+    ending: Cell<bool>,
 }
 
 fn frame_thickness(dpi: u32) -> i32 {
@@ -255,9 +266,27 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
             return LRESULT(0);
         }
         WM_ERASEBKGND => return LRESULT(1),
+        WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => {
+            if host.modal.get() == 0 && SetTimer(Some(hwnd), FRAME_TIMER, 16, None) == 0 {
+                syntra_gfx::diagnostics::warn("window_timer_failed");
+            }
+            host.modal.set(host.modal.get().saturating_add(1));
+        }
+        WM_EXITSIZEMOVE | WM_EXITMENULOOP => {
+            host.modal.set(host.modal.get().saturating_sub(1));
+            if host.modal.get() == 0 {
+                let _ = KillTimer(Some(hwnd), FRAME_TIMER);
+                s.dirty.set(true);
+            }
+        }
+        WM_TIMER if wp.0 == FRAME_TIMER => {
+            host.modal_frame();
+            return LRESULT(0);
+        }
         WM_SIZE => {
             s.send(Event::Visible(wp.0 as u32 != SIZE_MINIMIZED));
             s.send(Event::Resized { width: lp.0 as u32 & 65535, height: lp.0 as u32 >> 16 });
+            host.modal_frame();
         }
         WM_SETCURSOR if lp.0 as u32 & 65535 == HTCLIENT => {
             SetCursor(Some(cursor(s.cursor.get())));
@@ -287,7 +316,11 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
             s.send(Event::CloseRequested);
             return LRESULT(0);
         }
-        WM_ENDSESSION if wp.0 != 0 => s.send(Event::SessionEnding),
+        WM_QUERYENDSESSION => return LRESULT(1),
+        WM_ENDSESSION if wp.0 != 0 => {
+            host.end_session();
+            return LRESULT(0);
+        }
         WM_GETOBJECT if lp.0 as i32 == windows::Win32::UI::Accessibility::UiaRootObjectId => {
             if s.access.borrow().is_none() {
                 if let Ok(mut app) = host.app.try_borrow_mut() {
@@ -393,7 +426,7 @@ impl Acceleration {
 }
 
 fn interactive(event: &Event) -> bool {
-    matches!(event, Event::MouseDown { .. } | Event::Wheel { .. } | Event::Key { pressed: true, .. } | Event::Text(_) | Event::Files { .. } | Event::A11yInvoke(_) | Event::A11ySetValue { .. })
+    matches!(event, Event::MouseDown { .. } | Event::Wheel { .. } | Event::Key { pressed: true, .. } | Event::Text(_) | Event::Commit(_) | Event::Files { .. } | Event::A11yInvoke(_) | Event::A11ySetValue { .. })
 }
 
 pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<()> {
@@ -409,6 +442,7 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
         OleInitialize(None)?;
         let _apartment = Apartment;
         let jobs = jobs::Jobs::new()?;
+        let waker = Wake::new()?;
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = wide(&format!("Syntra-{}", GetCurrentThreadId()));
         let icon = |width, height| LoadImageW(Some(instance), PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(width), GetSystemMetrics(height), LR_SHARED).map(|handle| HICON(handle.0)).unwrap_or_default();
@@ -450,6 +484,11 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
         };
         let host = Host {
             app: RefCell::new(app),
+            waker: waker.clone(),
+            frames: RefCell::default(),
+            modal: Cell::default(),
+            failure: Cell::default(),
+            ending: Cell::default(),
             state: Rc::new(Shared {
                 jobs,
                 preferences: Cell::default(),
@@ -466,6 +505,7 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
                 cursor: Cell::default(),
                 queue: RefCell::default(),
                 overflow: Cell::new(false),
+                visible: Cell::default(),
                 minimum: (options.min_width, options.min_height),
                 start_maximized: Cell::new(p.is_some_and(|p| p.maximized)),
             }),
@@ -475,16 +515,20 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
         let _drop = crate::dragdrop::Registration::new(&host.state)?;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&host as *const Host<A>) as isize);
         SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)?;
-        let waker = Wake::new()?;
-        host.app.borrow_mut().start(waker.clone(), &mut Context(&host.state));
+        host.app.borrow_mut().start(waker, &mut Context(&host.state, None));
         for event in host.state.settings() {
-            host.app.borrow_mut().event(event, &mut Context(&host.state));
+            host.app.borrow_mut().event(event, &mut Context(&host.state, None));
         }
         let text = match fonts {
             Ok(worker) => worker.join().map_err(|_| WindowsError::from_hresult(E_FAIL)).and_then(|result| result).map(DWriteText::with_fonts),
             Err(_) => DWriteText::new(),
         };
-        let result = text.and_then(|text| message_loop(&host, &mut Gfx::with_mask_atlas(text, INITIAL_ATLAS), device.ok(), &waker, options, ready_to_show));
+        let result = text.and_then(|text| {
+            host.frames.replace(Some(Frames::new(hwnd, text, device.ok(), options.visible, ready_to_show)));
+            let result = host.message_loop();
+            host.frames.take();
+            result
+        });
         host.state.jobs.close();
         host.state.access.take();
         host.app.borrow_mut().stop();
@@ -501,83 +545,209 @@ unsafe fn client_size(hwnd: HWND) -> Result<(u32, u32)> {
 fn needs_frame(event: &Event) -> bool {
     matches!(
         event,
-        Event::Resized { .. } | Event::ScaleChanged(_) | Event::ThemeChanged { .. } | Event::Contrast(_) | Event::DeviceLost | Event::Visible(true) | Event::Focus(_) | Event::A11yFocus(_) | Event::A11yReveal(_) | Event::A11yInvoke(_) | Event::A11ySetValue { .. }
+        Event::Resized { .. }
+            | Event::ScaleChanged(_)
+            | Event::ThemeChanged { .. }
+            | Event::Contrast(_)
+            | Event::DeviceLost
+            | Event::Visible(true)
+            | Event::Focus(_)
+            | Event::A11yFocus(_)
+            | Event::A11yReveal(_)
+            | Event::A11yInvoke(_)
+            | Event::A11ySetValue { .. }
+            | Event::A11ySelect { .. }
+            | Event::A11yScrollText { .. }
     )
 }
 
-unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>, mut device: Option<std::thread::JoinHandle<Result<D3dDevice>>>, waker: &Arc<Wake>, options: WindowOptions, ready_to_show: fn(&A) -> bool) -> Result<()> {
-    let state = &host.state;
-    let hwnd = state.hwnd;
-    let mut deadline: Option<Instant> = None;
-    let mut shown = false;
-    let mut blurred = false;
-    let mut native_blur = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_NONE as *const _ as _, size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32).is_ok();
-    let mut regional_blur = blur::supported(hwnd);
-    let mut backdrop = None;
-    let mut gpu: Option<D3dRenderer> = None;
-    let mut acceleration = Acceleration::Idle;
-    let mut interacted = false;
-    let mut prepared = None;
-    let mut ready = false;
-    let mut recoveries = 0;
-    let mut retry_atlas = false;
-    let mut display = None;
-    let mut release_at = None;
-    while !state.quit.get() {
-        let mut msg = MSG::default();
-        for _ in 0..256 {
-            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+const FRAME_TIMER: usize = 0x5359;
+
+struct Frames<A> {
+    gfx: Gfx<DWriteText>,
+    device: Option<std::thread::JoinHandle<Result<D3dDevice>>>,
+    visible: bool,
+    ready_to_show: fn(&A) -> bool,
+    deadline: Option<Instant>,
+    shown: bool,
+    blurred: bool,
+    native_blur: bool,
+    regional_blur: bool,
+    backdrop: Option<blur::BackgroundBlur>,
+    gpu: Option<D3dRenderer>,
+    acceleration: Acceleration,
+    interacted: bool,
+    prepared: Option<(u32, u32)>,
+    ready: bool,
+    recoveries: u8,
+    retry_atlas: bool,
+    display: Option<(HMONITOR, Instant, f64)>,
+    release_at: Option<Instant>,
+}
+
+impl<A: Application> Host<A> {
+    unsafe fn message_loop(&self) -> Result<()> {
+        while !self.state.quit.get() {
+            let mut msg = MSG::default();
+            for _ in 0..256 {
+                if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    break;
+                }
+                if msg.message == WM_QUIT {
+                    return Ok(());
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if self.state.quit.get() {
+                    break;
+                }
+            }
+            if !self.state.quit.get() {
+                self.frames.borrow_mut().as_mut().ok_or(E_POINTER)?.step(self, false)?;
+            }
+        }
+        self.failure.take().map_or(Ok(()), Err)
+    }
+
+    unsafe fn modal_frame(&self) {
+        if self.modal.get() == 0 || self.state.quit.get() || self.ending.get() {
+            return;
+        }
+        let Ok(mut slot) = self.frames.try_borrow_mut() else { return };
+        let Some(frames) = slot.as_mut().filter(|f| f.gpu.is_some()) else { return };
+        if WaitForSingleObject(*self.waker.0, 0) == WAIT_OBJECT_0 {
+            self.state.send(Event::Wake);
+        }
+        self.state.jobs.receive(&self.state);
+        if let Err(error) = frames.step(self, true) {
+            self.failure.set(Some(error));
+            self.state.quit.set(true);
+        }
+        if self.state.quit.get() {
+            let _ = PostMessageW(Some(self.state.hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    unsafe fn end_session(&self) {
+        if self.ending.replace(true) {
+            return;
+        }
+        let save_until = Instant::now() + SHUTDOWN_GRACE + Duration::from_millis(100);
+        if !self.state.quit.get() {
+            self.save_session(save_until);
+        }
+        syntra_gfx::diagnostics::session_ending(save_until + Duration::from_millis(200));
+    }
+
+    unsafe fn save_session(&self, until: Instant) {
+        self.state.send(Event::SessionEnding);
+        let Ok(mut app) = self.app.try_borrow_mut() else {
+            syntra_gfx::diagnostics::warn("session_ending_reentrant");
+            return;
+        };
+        loop {
+            let event = self.state.jobs.next_event(&mut self.state.queue.borrow_mut());
+            let Some(event) = event else { break };
+            let ending = event == Event::SessionEnding;
+            app.event(event, &mut Context(&self.state, None));
+            if ending || self.state.quit.get() {
                 break;
             }
-            if msg.message == WM_QUIT {
-                return Ok(());
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
         }
-        state.jobs.step(state);
+        while !self.state.quit.get() && Instant::now() < until {
+            let remaining = until.saturating_duration_since(Instant::now()).as_millis() as u32;
+            let answer = MsgWaitForMultipleObjectsEx(Some(&[*self.waker.0]), remaining, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
+            if answer == WAIT_OBJECT_0 {
+                app.event(Event::Wake, &mut Context(&self.state, None));
+            } else if answer.0 == WAIT_OBJECT_0.0 + 1 {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+            } else {
+                break;
+            }
+        }
+        if !self.state.quit.get() {
+            syntra_gfx::diagnostics::warn("session_ending_timeout");
+        }
+    }
+}
+
+impl<A: Application> Frames<A> {
+    unsafe fn new(hwnd: HWND, text: DWriteText, device: Option<std::thread::JoinHandle<Result<D3dDevice>>>, visible: bool, ready_to_show: fn(&A) -> bool) -> Self {
+        Self {
+            gfx: Gfx::with_mask_atlas(text, INITIAL_ATLAS),
+            device,
+            visible,
+            ready_to_show,
+            deadline: None,
+            shown: false,
+            blurred: false,
+            native_blur: DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_NONE as *const _ as _, size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32).is_ok(),
+            regional_blur: blur::supported(hwnd),
+            backdrop: None,
+            gpu: None,
+            acceleration: Acceleration::Idle,
+            interacted: false,
+            prepared: None,
+            ready: false,
+            recoveries: 0,
+            retry_atlas: false,
+            display: None,
+            release_at: None,
+        }
+    }
+
+    unsafe fn step(&mut self, host: &Host<A>, modal: bool) -> Result<()> {
+        let state = &host.state;
+        let hwnd = state.hwnd;
+        let gfx = &mut self.gfx;
+        let waker = &host.waker;
         if state.overflow.get() {
             return Err(E_OUTOFMEMORY.into());
         }
-        let active = !IsIconic(hwnd).as_bool() && (!shown || IsWindowVisible(hwnd).as_bool());
-        if active && deadline.is_some_and(|t| t <= Instant::now()) {
-            deadline = None;
+        let active = !IsIconic(hwnd).as_bool() && (!self.shown || IsWindowVisible(hwnd).as_bool());
+        if active && self.deadline.is_some_and(|t| t <= Instant::now()) {
+            self.deadline = None;
             state.dirty.set(true);
             state.send(Event::Timer);
         }
-        let mut paste = None;
+
         loop {
-            let event = paste.take().or_else(|| state.queue.borrow_mut().pop_front());
+            let event = state.jobs.next_event(&mut state.queue.borrow_mut());
             let Some(event) = event else {
                 break;
             };
             if needs_frame(&event) {
                 state.dirty.set(true);
             }
-            interacted |= interactive(&event);
+            self.interacted |= interactive(&event);
             syntra_gfx::diagnostics::input(&event, state.queue.borrow().len());
-            host.app.borrow_mut().event(event, &mut Context(state));
+            host.app.borrow_mut().event(event, &mut Context(state, Some(&mut *gfx)));
             if state.quit.get() {
                 return Ok(());
             }
-            paste = state.jobs.immediate_paste(|| crate::clipboard::Snapshot::short_text(hwnd));
         }
         if state.quit.get() {
-            break;
+            return Ok(());
         }
-        let active = !IsIconic(hwnd).as_bool() && (!shown || IsWindowVisible(hwnd).as_bool());
-        if active && shown && !retry_atlas && prepared.is_none() {
-            if matches!(acceleration, Acceleration::Idle) && (interacted || host.app.borrow().prefers_hardware()) {
-                release_at = None;
-                syntra_gfx::diagnostics::event("window.accelerating", hwnd.0 as u64);
-                acceleration.start(waker.clone());
+        if modal && !self.ready {
+            if let Some(handle) = self.gpu.as_ref().and_then(D3dRenderer::waitable) {
+                self.ready = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
             }
-            if let Some(result) = acceleration.take_device() {
-                let renderer = gpu.as_mut().ok_or(E_POINTER)?;
+        }
+        let active = !IsIconic(hwnd).as_bool() && (!self.shown || IsWindowVisible(hwnd).as_bool());
+        if !modal && active && self.shown && !self.retry_atlas && self.prepared.is_none() {
+            if matches!(self.acceleration, Acceleration::Idle) && (self.interacted || host.app.borrow().prefers_hardware()) {
+                self.release_at = None;
+                syntra_gfx::diagnostics::event("window.accelerating", hwnd.0 as u64);
+                self.acceleration.start(waker.clone());
+            }
+            if let Some(result) = self.acceleration.take_device() {
+                let renderer = self.gpu.as_mut().ok_or(E_POINTER)?;
                 match result.and_then(|device| renderer.accelerate(device, gfx)) {
                     Ok(()) => {
                         syntra_gfx::diagnostics::event("window.accelerated", hwnd.0 as u64);
-                        ready = false;
+                        self.ready = false;
                     }
                     Err(error) => {
                         state.dirty.set(true);
@@ -587,81 +757,81 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                 }
             }
         }
-        if (gpu.is_none() || ready) && active && state.dirty.replace(false) {
-            prepared = None;
+        if (self.gpu.is_none() || self.ready) && active && state.dirty.replace(false) {
+            self.prepared = None;
             let (width, height) = client_size(hwnd)?;
             let info = FrameInfo { width: width as f32, height: height as f32, scale: GetDpiForWindow(hwnd) as f32 / 96., now: Instant::now(), maximized: IsZoomed(hwnd).as_bool(), focused: GetFocus() == hwnd };
             if syntra_gfx::diagnostics::active() {
                 let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                if display.is_none_or(|(last, updated, _): (HMONITOR, Instant, f64)| last != monitor || info.now.saturating_duration_since(updated).as_secs() >= 2) {
+                if self.display.is_none_or(|(last, updated, _): (HMONITOR, Instant, f64)| last != monitor || info.now.saturating_duration_since(updated).as_secs() >= 2) {
                     let mut details = MONITORINFOEXW::default();
                     details.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
                     let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
                     let hz = if GetMonitorInfoW(monitor, &mut details.monitorInfo).as_bool() && EnumDisplaySettingsW(PCWSTR(details.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool() { mode.dmDisplayFrequency as f64 } else { 0. };
-                    display = Some((monitor, info.now, hz));
+                    self.display = Some((monitor, info.now, hz));
                 }
-                syntra_gfx::diagnostics::frame(info.scale, display.map_or(0., |(_, _, hz)| hz), gpu.as_ref().map_or("d3d11", D3dRenderer::renderer_name));
+                syntra_gfx::diagnostics::frame(info.scale, self.display.map_or(0., |(_, _, hz)| hz), self.gpu.as_ref().map_or("d3d11", D3dRenderer::renderer_name));
             }
-            gfx.renderer = gpu.as_ref().map_or("Direct3D 11", D3dRenderer::renderer_name);
-            composition(gfx, state.preferences.get(), gpu.as_ref().is_none_or(D3dRenderer::supports_transparency), native_blur, regional_blur);
+            gfx.renderer = self.gpu.as_ref().map_or("Direct3D 11", D3dRenderer::renderer_name);
+            composition(gfx, state.preferences.get(), self.gpu.as_ref().is_none_or(D3dRenderer::supports_transparency), self.native_blur, self.regional_blur);
             gfx.request_blur = false;
             let prep = syntra_gfx::diagnostics::span("prepare");
             let outcome = host.app.borrow_mut().render_frame(gfx, info);
             drop(prep);
-            deadline = outcome.next.and_then(|d| info.now.checked_add(d));
-            if gfx.atlas_full() && (!retry_atlas || gfx.atlas_size() < ATLAS) {
+            self.deadline = outcome.next.and_then(|d| info.now.checked_add(d));
+            if gfx.atlas_full() && (!self.retry_atlas || gfx.atlas_size() < ATLAS) {
                 if gfx.atlas_size() < ATLAS {
                     let size = (gfx.atlas_size() * 2).min(ATLAS);
                     gfx.resize_atlas(size);
                 }
-                retry_atlas = true;
+                self.retry_atlas = true;
                 state.dirty.set(true);
-                continue;
+                return Ok(());
             }
-            retry_atlas = false;
-            if gpu.is_none() {
-                if !ready_to_show(&host.app.borrow()) {
-                    continue;
+            self.retry_atlas = false;
+            if self.gpu.is_none() {
+                if !(self.ready_to_show)(&host.app.borrow()) {
+                    return Ok(());
                 }
-                let initial = match device.take() {
+                let initial = match self.device.take() {
                     Some(worker) => worker.join().map_err(|_| WindowsError::from_hresult(E_FAIL))?,
                     None => D3dDevice::new(true),
                 };
                 let create = |dev: D3dDevice| D3dRenderer::new(&dev, hwnd, (width, height), gfx.atlas_size());
                 let initial = initial.and_then(create).or_else(|_| {
-                    acceleration = Acceleration::Done;
+                    self.acceleration = Acceleration::Done;
                     D3dDevice::new(false).and_then(create)
                 })?;
                 let composite = initial.supports_transparency();
                 syntra_gfx::diagnostics::event(if composite { "window.composite" } else { "window.opaque" }, hwnd.0 as u64);
-                gpu = Some(initial);
+                self.gpu = Some(initial);
                 if !composite {
-                    acceleration = Acceleration::Done;
+                    self.acceleration = Acceleration::Done;
                     state.dirty.set(true);
-                    continue;
+                    return Ok(());
                 }
             }
             let blur = gfx.supports_blur && gfx.request_blur && gfx.blur_regions.is_empty();
-            if blurred != blur {
+            if self.blurred != blur {
                 let mode = if blur { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE };
                 if DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &mode as *const _ as _, size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32).is_ok() {
-                    blurred = blur;
+                    self.blurred = blur;
                     syntra_gfx::diagnostics::event(if blur { "window.blur_on" } else { "window.blur_off" }, hwnd.0 as u64);
                 } else {
-                    native_blur = false;
-                    blurred = false;
+                    self.native_blur = false;
+                    self.blurred = false;
                     state.dirty.set(true);
                 }
             }
-            if regional_blur {
-                let active = backdrop.is_some();
-                if let Err(error) = blur::BackgroundBlur::update(&mut backdrop, hwnd, &gfx.blur_regions) {
-                    backdrop = None;
-                    regional_blur = false;
+            if self.regional_blur {
+                let active = self.backdrop.is_some();
+                if let Err(error) = blur::BackgroundBlur::update(&mut self.backdrop, hwnd, &gfx.blur_regions) {
+                    self.backdrop = None;
+                    self.regional_blur = false;
                     state.dirty.set(true);
                     syntra_gfx::diagnostics::warn("regional_blur_unavailable");
                     eprintln!("Syntra: regional blur unavailable: {error}");
-                } else if active != backdrop.is_some() {
+                } else if active != self.backdrop.is_some() {
                     syntra_gfx::diagnostics::event(if active { "window.regions_off" } else { "window.regions_on" }, hwnd.0 as u64);
                 }
             }
@@ -674,53 +844,56 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                     messages::position(hwnd, a);
                 }
             }
-            prepared = Some((width, height));
+            self.prepared = Some((width, height));
         }
-        if let Some((width, height)) = prepared.filter(|_| ready && active) {
-            prepared = None;
-            let gpu = gpu.as_mut().ok_or(E_POINTER)?;
-            if deadline.is_none_or(|d| d > Instant::now()) && gpu.unchanged((width, height), gfx) {
-                continue;
+        if let Some((width, height)) = self.prepared.filter(|_| self.ready && active) {
+            self.prepared = None;
+            let gpu = self.gpu.as_mut().ok_or(E_POINTER)?;
+            if self.deadline.is_none_or(|d| d > Instant::now()) && gpu.unchanged((width, height), gfx) {
+                return Ok(());
             }
-            ready = false;
+            self.ready = false;
             match gpu.resize(width, height).and_then(|_| gpu.draw(gfx)) {
-                Ok(()) => recoveries = 0,
-                Err(e) if gpu.lost(&e) && recoveries < 3 => {
+                Ok(()) => self.recoveries = 0,
+                Err(e) if gpu.lost(&e) && self.recoveries < 3 => {
                     syntra_gfx::diagnostics::warn("device_lost");
-                    recoveries += 1;
-                    acceleration = Acceleration::Done;
+                    self.recoveries += 1;
+                    self.acceleration = Acceleration::Done;
                     gpu.detach();
                     *gpu = renderer(hwnd, (width, height), D3dDevice::new(false), gfx.atlas_size())?;
                     gfx.device_lost();
                     state.send(Event::DeviceLost);
-                    continue;
+                    return Ok(());
                 }
                 Err(e) => return Err(e),
             }
-            release_at = (matches!(acceleration, Acceleration::Idle) && !interacted).then(|| Instant::now() + IDLE_BUFFER_DELAY);
-            if !shown && options.visible {
+            self.release_at = (matches!(self.acceleration, Acceleration::Idle) && !self.interacted).then(|| Instant::now() + IDLE_BUFFER_DELAY);
+            if !self.shown && self.visible {
                 syntra_gfx::diagnostics::event("window.presented", hwnd.0 as u64);
-                shown = true;
+                self.shown = true;
                 let _ = ShowWindow(hwnd, if state.start_maximized.get() { SW_MAXIMIZE } else { SW_SHOW });
                 syntra_gfx::diagnostics::event(if IsWindowVisible(hwnd).as_bool() { "window.visible" } else { "window.hidden" }, hwnd.0 as u64);
             }
-            continue;
+            return Ok(());
         }
-        let release_due = release_at.is_some_and(|d| d <= Instant::now());
-        if release_due && ready {
-            release_at = None;
-            if let Some(gpu) = &mut gpu {
+        let release_due = self.release_at.is_some_and(|d| d <= Instant::now());
+        if release_due && self.ready {
+            self.release_at = None;
+            if let Some(gpu) = &mut self.gpu {
                 gpu.release_idle_buffers();
             }
         }
+        if modal {
+            return Ok(());
+        }
         let mut handles = [*waker.0, state.jobs.handle(), HANDLE::default()];
         let mut count = 2;
-        if let Some(gpu) = gpu.as_ref().filter(|_| (release_due || active && (state.dirty.get() || prepared.is_some())) && !ready) {
+        if let Some(gpu) = self.gpu.as_ref().filter(|_| (release_due || active && (state.dirty.get() || self.prepared.is_some())) && !self.ready) {
             handles[2] = gpu.waitable().ok_or(E_POINTER)?;
             count = 3;
         }
-        let next = deadline.filter(|_| active).into_iter().chain(release_at.filter(|_| !release_due)).min();
-        let timeout = if state.jobs.copying() { 0 } else { next.map_or(INFINITE, |d| d.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min((INFINITE - 1) as u128) as u32) };
+        let next = self.deadline.filter(|_| active).into_iter().chain(self.release_at.filter(|_| !release_due)).chain(state.jobs.deadline()).min();
+        let timeout = next.map_or(INFINITE, |d| d.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min((INFINITE - 1) as u128) as u32);
         let r = MsgWaitForMultipleObjectsEx(Some(&handles[..count]), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if r == WAIT_FAILED {
             return Err(WindowsError::from_thread());
@@ -732,10 +905,10 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             state.jobs.receive(state);
         }
         if count == 3 && r.0 == WAIT_OBJECT_0.0 + 2 {
-            ready = true;
+            self.ready = true;
         }
+        Ok(())
     }
-    Ok(())
 }
 #[cfg(test)]
 mod tests;

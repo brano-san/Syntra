@@ -97,6 +97,12 @@ impl App {
                 Item::new(say("Stop all and quit…", "Остановить всё и выйти…"), A::Setting(Setting::QuitAll)).value(say("Confirm…", "Подтвердить…")),
                 Item::new(t(L::Phone), A::Open(Panel::Phone)).value(self.phone_label()).help(say("Read-only status on Android over a private network", "Только чтение статусов на Android по локальной сети")),
                 Item::new(Page::Shortcuts.label(l), A::Setting(Setting::Page(Page::Shortcuts))).value(say("Customize", "Настроить")).help(say("Change key bindings or restore the defaults", "Изменить сочетания или вернуть исходные")),
+                switch(
+                    say("Keep computer awake during turns", "Не давать компьютеру уснуть во время хода"),
+                    say("Prevent automatic sleep while an agent is working. Uses more battery.", "Пока агент работает, отключать автоматический переход в сон. Батарея будет разряжаться быстрее."),
+                    v.keep_awake,
+                    Setting::KeepAwake,
+                ),
             ],
             Page::Appearance => {
                 let mut rows = vec![
@@ -200,8 +206,8 @@ impl App {
             Page::Workspace => vec![
                 switch(say("Project icons", "Значки проектов"), say("Use custom icons in the sidebar and tabs", "Значки проектов на панели и вкладках"), v.project_icons, Setting::Icons),
                 switch(say("Keep close buttons visible", "Всегда показывать кнопку закрытия"), say("Show a close button on every tab", "Кнопка закрытия на каждой вкладке"), v.always_close, Setting::AlwaysClose),
-                switch(say("Working chats", "В работе"), say("Show active chats and unread results below projects", "Показывать активные чаты и непросмотренные результаты под списком проектов"), v.working, Setting::Working),
-                menu(say("Visible chats in the Active section", "Количество чатов в разделе «В работе»"), say("Maximum number of active chats shown in the sidebar", "Максимальное количество одновременно отображаемых чатов в боковой панели"), Select::WorkLimit),
+                switch(say("Working", "В работе"), say("Show active chats and unread results below projects", "Показывать активные чаты и непросмотренные результаты под списком проектов"), v.working, Setting::Working),
+                menu(say("Visible chats in the Working section", "Количество чатов в разделе «В работе»"), say("Maximum number of active chats shown in the sidebar", "Максимальное количество одновременно отображаемых чатов в боковой панели"), Select::WorkLimit),
                 switch(say("Recent chats", "Недавние чаты"), say("Show recently opened conversations in the sidebar", "Показать недавно открытые чаты в боковой панели"), v.sidebar.recent, Setting::Recent),
             ],
             Page::Providers => self.provider_rows(),
@@ -229,7 +235,7 @@ impl App {
                 menu(say("Refresh interval", "Интервал обновления"), say("New readings from the provider postpone the next check", "Новые данные провайдера откладывают следующую проверку"), Select::RefreshInterval),
             ],
             Page::Git => vec![
-                switch(say("Project changes", "Изменения проектов"), say("Lines added and removed since HEAD in the active worktree", "Добавленные и удалённые строки относительно HEAD в текущем рабочем дереве"), v.git_stats, Setting::Stats),
+                switch(say("Project changes", "Изменения проектов"), say("Lines added and removed since HEAD in the active worktree", "Добавленные и удалённые строки относительно HEAD в текущей рабочей копии"), v.git_stats, Setting::Stats),
                 switch(
                     say("Include untracked files", "Учитывать неотслеживаемые файлы"),
                     say("Applies to the changes list and project counts. Git exclusions still apply.", "Для списка изменений и счётчиков проектов. Исключения Git сохраняются."),
@@ -257,8 +263,18 @@ impl App {
                 switch(say("Only in the background", "Только в фоновом режиме"), say("When the window is minimized or out of focus", "Когда окно свёрнуто или не в фокусе"), v.notifications.background_only, Setting::NotifyBackground),
                 switch(say("Other chats", "Другие чаты"), say("When Syntra is focused and the chat is hidden, unless background only", "Если Syntra в фокусе и чат скрыт, кроме режима «Только в фоне»"), v.notifications.other_chats, Setting::NotifyOthers),
                 switch(say("Sounds", "Звуки"), say("Use the system notification sound", "Системный звук уведомления"), v.notifications.sounds, Setting::NotifySounds),
-                switch(say("Chat titles", "Названия чатов"), say("Show the chat title in desktop notifications", "Показывать название чата в системных уведомлениях"), v.notifications.show_titles(), Setting::NotifyTitles),
-                switch(say("Message previews", "Предпросмотр сообщений"), say("Show status and duration, never message or command text", "Статус и время работы без текста сообщений и команд"), v.notifications.previews, Setting::NotifyPreviews),
+                switch(
+                    say("Chat titles", "Названия чатов"),
+                    say("System notifications show the title. Until renamed, it may repeat your first message.", "Название видно в уведомлениях ОС. До переименования оно может повторять первый запрос."),
+                    v.notifications.show_titles(),
+                    Setting::NotifyTitles,
+                ),
+                switch(
+                    say("Details and duration", "Подробности и время работы"),
+                    say("Explain the event or show the duration, never agent replies or commands", "Пояснение к событию или время работы без ответов агента и команд"),
+                    v.notifications.previews,
+                    Setting::NotifyPreviews,
+                ),
                 switch(say("Respect Do Not Disturb", "Учитывать режим «Не беспокоить»"), say("Skip delivery if detectable. System restrictions always apply.", "Пропускать при обнаружении. Ограничения ОС действуют всегда."), v.notifications.quiet, Setting::NotifyQuiet),
                 switch(say("Reply finished", "Ответ готов"), say("The main conversation has finished a turn", "Завершён ход в основном чате"), v.notifications.replies, Setting::NotifyReplies),
                 switch(say("Errors", "Ошибки"), say("Failed replies, delivery issues and lost connections", "Сбой ответа, отправки или соединения"), v.notifications.errors, Setting::NotifyErrors),
@@ -272,14 +288,18 @@ impl App {
                 use syntra_gfx::diagnostics::{self, Command, Status};
                 let active = diagnostics::active();
                 let action = |cmd| A::Setting(Setting::Diagnostics(cmd));
-                let state = match diagnostics::status() {
-                    Status::Idle => say("Local only", "Только здесь"),
-                    Status::Saving => say("Saving…", "Запись…"),
-                    Status::Saved => say("Saved", "Сохранено"),
-                    Status::Error => say("Check log folder", "Проверьте папку журналов"),
+                let check_folder = say("Check log folder", "Проверьте папку журналов");
+                let journal = if diagnostics::journal_failed() { check_folder } else { say("Local only", "Только здесь") };
+                let mut export = Item::new(say("Export recent trace", "Экспортировать трассировку"), action(Command::Export))
+                    .help(say("Export the latest capture, even after stopping. Keeps five reports.", "Последнюю запись можно сохранить и после остановки. Хранятся пять отчётов."));
+                export.value = match diagnostics::status() {
+                    Status::Idle => None,
+                    Status::Saving => Some(say("Saving…", "Запись…").into()),
+                    Status::Saved => Some(say("Saved", "Сохранено").into()),
+                    Status::Error => Some(check_folder.into()),
                 };
                 let mut rows = vec![
-                    Item::new(say("Application log", "Журнал приложения"), A::Disabled).help(say("Up to five 10 MB files. No messages, paths or account data.", "До пяти файлов по 10 МБ. Без сообщений, путей и данных учётных записей.")).value(state),
+                    Item::new(say("Application log", "Журнал приложения"), A::Disabled).help(say("Up to five 10 MB files. No messages, paths or account data.", "До пяти файлов по 10 МБ. Без сообщений, путей и данных учётных записей.")).value(journal),
                     switch(
                         say("Performance trace", "Трассировка производительности"),
                         if active { say("Stop capture", "Остановить запись") } else { say("Start capture · keep up to 15 seconds in memory", "Начать запись · до 15 секунд в памяти") },
@@ -287,9 +307,12 @@ impl App {
                         Setting::Diagnostics(if active { Command::Stop } else { Command::Start }),
                     ),
                     Item::new(say("Mark incident", "Отметить сбой"), action(Command::Incident)).help(say("Save recent events and the next 3 seconds.", "Сохранить предыдущие события и следующие 3 секунды.")),
-                    Item::new(say("Export recent trace", "Экспортировать трассировку"), action(Command::Export))
-                        .help(say("Export the latest capture, even after stopping. Keeps five reports.", "Последнюю запись можно сохранить и после остановки. Хранятся пять отчётов.")),
-                    Item::new(say("Open log folder", "Открыть папку журналов"), action(Command::Folder)).help(format!("{} {}", say("Dropped events", "Пропущено событий"), diagnostics::dropped())).value(l.t(L::Open)),
+                    export,
+                    Item::new(say("Open log folder", "Открыть папку журналов"), action(Command::Folder)).help(format!("{} {}", say("Dropped events", "Пропущено событий"), diagnostics::dropped())).value(if diagnostics::folder_failed() {
+                        check_folder
+                    } else {
+                        l.t(L::Open)
+                    }),
                 ];
                 if !self.history_backups.is_empty() {
                     rows.push(Item::new(say("History files at startup", "Файлы истории при запуске"), A::Disabled).decor(Decor::Heading));

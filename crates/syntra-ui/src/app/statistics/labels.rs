@@ -30,6 +30,29 @@ pub(super) fn metric(m: Metric, ru: bool) -> &'static str {
         a
     }
 }
+pub(in crate::app) fn menu_title(menu: &Menu, ru: bool) -> &'static str {
+    let (a, b) = match menu {
+        Menu::Dates | Menu::Custom => ("Period", "Период"),
+        Menu::Filters => ("Filters", "Фильтры"),
+        Menu::Values(dim) => return dimension(*dim, ru),
+        Menu::Metric => ("Metric", "Показатель"),
+        Menu::Group => ("Group by", "Группировка"),
+        Menu::Interval => ("Interval", "Интервал"),
+        Menu::Chart => ("Chart type", "Вид графика"),
+        Menu::Export => ("Export", "Экспорт"),
+        Menu::Clear => ("Clear statistics", "Очистить статистику"),
+        Menu::Columns => ("Columns", "Столбцы"),
+        Menu::Search => ("Search", "Поиск"),
+        Menu::Lines => ("Line style", "Вид линий"),
+        Menu::Page => ("Page", "Страница"),
+        Menu::Size => ("Rows per page", "Строк на странице"),
+    };
+    if ru {
+        b
+    } else {
+        a
+    }
+}
 pub(super) fn dimension(d: Dim, ru: bool) -> &'static str {
     let (a, b) = match d {
         Dim::Origin => ("Initiator", "Инициатор"),
@@ -143,7 +166,14 @@ impl App {
                 _ => "Agent",
             }
             .into(),
-            Dim::Fast => if key == "true" { "Fast" } else { "Standard" }.into(),
+            Dim::Fast => if key == "true" {
+                "Fast"
+            } else if ru {
+                "Стандартный режим"
+            } else {
+                "Standard"
+            }
+            .into(),
             Dim::Environment if ru && key == "Local" => "Локально".into(),
             Dim::Status if ru => match key {
                 "completed" => "Завершено",

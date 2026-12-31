@@ -213,6 +213,13 @@ pub enum OpenAction {
     Preview(u64),
 }
 
+const DOCUMENTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "pdf", "txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "rs", "c", "cpp", "h", "css"];
+
+pub fn opens_directly(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(stem, extension)| !stem.is_empty() && DOCUMENTS.iter().any(|known| known.eq_ignore_ascii_case(extension)))
+}
+
 #[derive(Clone, Debug)]
 pub enum FilePreview {
     Text { text: Arc<str>, truncated: bool },

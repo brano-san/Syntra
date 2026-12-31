@@ -152,6 +152,14 @@ impl TranscriptView {
         self.navigator.close();
         self.idle = None;
     }
+    pub(crate) fn leave_prompts(&mut self) {
+        self.navigator.focus = None;
+        self.idle = None;
+    }
+    pub(crate) fn focus_feed(&mut self) {
+        self.leave_prompts();
+        self.interact.release();
+    }
     pub(crate) fn keyboard_preview(&self) -> bool {
         self.navigator.focus.is_some()
     }
@@ -178,12 +186,17 @@ impl TranscriptView {
             Event::Wheel { .. } => nav.close(),
             Event::MouseDown { x, y, .. } if !nav.card.contains(x, y) && !nav.bounds.contains(x, y) => nav.close(),
             Event::Focus(false) | Event::Visible(false) => nav.close(),
-            Event::A11yFocus(id) | Event::A11yReveal(id) => {
+            Event::A11yReveal(id) => return self.interact.hits.iter().any(|h| h.id == id && matches!(h.action, Action::Navigate(_))),
+            Event::A11yFocus(id) => {
                 if let Some(Action::Navigate(command)) = self.interact.hits.iter().find(|h| h.id == id).map(|h| &h.action) {
                     if let Command::Jump(prompt) = command {
                         nav.focus = Some(*prompt);
+                        self.interact.release();
                     }
                     return true;
+                }
+                if self.interact.nodes.iter().any(|n| n.id == id) {
+                    nav.focus = None;
                 }
             }
             Event::Key { key: Key::Escape, pressed: true, .. } if nav.previewing() => {
@@ -209,7 +222,7 @@ impl TranscriptView {
                 };
                 self.navigator.focus = Some(prompts[i]);
                 self.navigator.show(i, prompts.len());
-                self.interact.keyboard = None;
+                self.interact.release();
                 return true;
             }
             _ => {}
@@ -340,7 +353,7 @@ impl TranscriptView {
         node.focusable = true;
         node.selected = selected;
         self.interact.write_node(node);
-        self.interact.hits.push(Hit { rect, action: Action::Navigate(command), id });
+        self.interact.hits.push(Hit { rect, reach: rect, action: Action::Navigate(command), id });
     }
 
     fn excerpt(&mut self, doc: &Document, i: usize, out: &mut Vec<Effect>, russian: bool, status: &SessionStatus) -> (String, String) {

@@ -244,6 +244,21 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         list
     }
 
+    fn author(&self, provider: Option<ProviderKind>, id: BlockId) -> &'static str {
+        let ui = &self.ui;
+        match self.doc.metas().get(id.0 as usize).map(|meta| meta.kind) {
+            Some(BlockKind::User) => ui.say("You", "Вы"),
+            Some(BlockKind::Assistant) => provider.map_or(ui.say("Agent", "Агент"), ProviderKind::label),
+            Some(BlockKind::Work) => ui.say("Agent actions", "Действия агента"),
+            Some(BlockKind::Plan) => ui.say("Plan", "План"),
+            Some(BlockKind::Approval) => ui.say("Permission request", "Запрос разрешения"),
+            Some(BlockKind::Image) => ui.say("Image", "Изображение"),
+            Some(BlockKind::Notice) => ui.say("Notice", "Уведомление"),
+            Some(BlockKind::Boundary) => ui.say("History boundary", "Граница истории"),
+            None => ui.say("Loading", "Загрузка"),
+        }
+    }
+
     fn paint(&mut self, view: &mut TranscriptView, mut b: Positioned) {
         let id = BlockId(b.index as u32);
         if b.scene.expand_prompt {
@@ -255,9 +270,10 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         let parent = cache::hash((view.id, id));
         let p = self.ui.palette;
         let mut label = view.interact.node_name(parent);
-        let _ = write!(label, "{} / {}", id.0 + 1, self.doc.len());
+        label.push_str(if view.file { self.ui.say("Document", "Документ") } else { self.author(view.provider, id) });
         let mut node = Node::new(parent, None, Role::ListItem, label, bounds);
         node.focusable = true;
+        node.position = Some(SetPosition { index: id.0, size: self.doc.len() as u32 });
         view.interact.write_node(node);
         let missing = self.doc.block(id).is_none();
         let failed = view.failed_blocks.contains(&id.0);
@@ -325,12 +341,8 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             let rect = shift(item.rect, x, y);
             let clip = item.clip.map_or(self.column, |c| intersect(self.column, shift(c, x, y)));
             let visible = intersect(rect, clip);
-            let key = match &item.action {
-                Some(Action::Reply(_, id, index)) => cache::hash((parent, id, index, "reply")),
-                Some(Action::ConfirmRule(_, id, index)) => cache::hash((parent, id, index, "confirm")),
-                Some(Action::BackToOptions(_, id)) => cache::hash((parent, id, "back")),
-                _ => cache::hash((parent, i)),
-            };
+            let reach = |r: Rect| item.clip.map_or(r, |c| intersect(r, shift(c, x, y)));
+            let key = item.action.as_ref().map_or_else(|| cache::hash((parent, i)), |action| action.key(parent, i));
             let first = self.ui.gfx.dl.instances.len();
             let ui = &mut self.ui;
             let mut action = item.action;
@@ -339,6 +351,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             let mut expanded = None;
             let mut help = None;
             let mut selected_choice = None;
+            let mut answer = None;
             let on = visible.w > 0. && visible.h > 0.;
             let shape = matches!(item.draw, Draw::Fill(..) | Draw::Border(..));
             let summary_area = matches!(item.draw, Draw::Area) && matches!(action, Some(Action::Expand(Expanded { operation: None, .. })));
@@ -504,6 +517,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                             let secret = self.doc.block(id).is_some_and(|block| matches!(&block.body, Body::Approval { request, .. } if matches!(&request.subject, ApprovalSubject::Questions(items) if items.get(q).is_some_and(|item| item.secret))));
                             if on && !secret {
                                 view.interact.questions.draw(ui, id, q, rect, &name);
+                                answer = Some((id, q));
                             }
                             Role::Edit
                         }
@@ -613,15 +627,16 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                                 let segments = l.layout.selection(run.shown.start.max(bytes.start)..run.shown.end.min(bytes.end));
                                 let hovered = segments.iter().any(|cell| ui.hovered(intersect(shift(*cell, rect.x, rect.y), clip)));
                                 for (k, cell) in segments.into_iter().enumerate() {
-                                    let cell = intersect(shift(cell, rect.x, rect.y), clip);
+                                    let whole = shift(cell, rect.x, rect.y);
+                                    let cell = intersect(whole, clip);
                                     if cell.w <= 0. || cell.h <= 0. {
                                         continue;
                                     }
-                                    let link_id = cache::hash((key, run.shown.start, k));
+                                    let link_id = cache::hash((key, run.shown.start, k, url));
                                     if hovered {
                                         ui.gfx.dl.rect(Rect::new(cell.x, cell.bottom() - ui.px(2.), cell.w, ui.px(1.)), p.blue);
                                     }
-                                    view.interact.hits.push(Hit { rect: cell, action: Action::Link(url.to_string(), cwd(leaf)), id: link_id });
+                                    view.interact.hits.push(Hit { rect: cell, reach: reach(whole), action: Action::Link(url.to_string(), cwd(leaf)), id: link_id });
                                     let mut node = Node::new(link_id, Some(parent), Role::Link, &rich.text[run.shown.clone()], cell);
                                     node.focusable = first_visible;
                                     first_visible = false;
@@ -669,6 +684,9 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                 node.selected = selected_choice;
                 node.enabled = action.is_some() || !matches!(role, Role::Button);
                 node.expanded = expanded;
+                if let Some(editor) = answer.and_then(|answer| view.interact.questions.editor(answer)) {
+                    editor.describe(&mut node, 16384);
+                }
                 node.focusable = on && action.is_some() && !summary_area && !matches!(action, Some(Action::Timestamp(_)));
                 view.interact.write_node(node);
             }
@@ -677,7 +695,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     ui.gfx.dl.outline(rect.inset(0.5, 0.5), p.focus, ui.px(5.), 1.);
                     ui.gfx.dl.confine(first, clip);
                 }
-                view.interact.hits.push(Hit { rect: visible, action, id: key })
+                view.interact.hits.push(Hit { rect: visible, reach: reach(rect), action, id: key })
             }
         }
         for (leaf, position, sy) in b.scene.outputs {
@@ -954,6 +972,9 @@ impl TranscriptView {
             }
         }
         self.interact.draw_metrics(ui, doc, area);
+        if self.approach_answer(area) {
+            ui.animate()
+        }
         if stats.pending {
             ui.wake_in(Duration::ZERO)
         }
