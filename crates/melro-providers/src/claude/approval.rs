@@ -216,7 +216,7 @@ impl ClaudeAdapter {
             self.request_error(rpc, out);
             return;
         }
-        let operation = request["tool_use_id"].as_str().map(|id| operation_key(self.connection, id));
+        let operation = request["tool_use_id"].as_str().map(|id| self.workers.operation(self.connection, id));
         let call = operation.as_ref().and_then(|op| self.calls.get(op));
         if call.is_some_and(|c| c.ended) {
             out.write_urgent(self.session, None, encode(json!({"type":"control_response","response":{"request_id":rpc,"subtype":"error","error":"Turn ended"}})));
@@ -228,6 +228,7 @@ impl ClaudeAdapter {
             None => scope,
         };
         self.begin(&scope, out);
+        let operation = request["tool_use_id"].as_str().map(|id| self.turn_operation(&scope, id));
         self.approvals.serial += 1;
         let id = ApprovalId { connection: self.connection, serial: self.approvals.serial };
         let input = request["input"].take();

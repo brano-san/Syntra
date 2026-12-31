@@ -231,3 +231,151 @@ fn review_reconnected_operations_can_still_be_corrected_after_eviction() {
     send(&mut s, AgentEvent::OperationFinished { key: "op".into(), result: OperationResult { status: OperationStatus::Succeeded, ..OperationResult::running() } });
     assert!(s.take_batch().is_some());
 }
+
+#[test]
+fn replacing_a_turn_retires_its_work_and_questions() {
+    let mut s = state();
+    turn(&mut s, "first");
+    feed(&mut s, AgentEvent::OperationStarted { key: "op".into(), operation: command(false) });
+    feed(&mut s, AgentEvent::ApprovalRequested(request(1)));
+    turn(&mut s, "second");
+    assert!(s.during(&Scope::Foreground, &"second".into()));
+    assert!(!s.answered(request(1).id));
+    assert!(matches!(&s.transcript().block(BlockId(0)).unwrap().body, Body::Work(g) if g.operations[0].result.status == OperationStatus::Unknown));
+    assert_eq!(s.status().last_outcome, Some(TurnOutcome::Unknown));
+}
+
+#[test]
+fn embedded_approval_identity_must_match_the_connection() {
+    let mut s = state();
+    turn(&mut s, "first");
+    let mut old = request(1);
+    old.id.connection = ConnectionId(5);
+    feed(&mut s, AgentEvent::ApprovalRequested(old));
+    assert!(s.status().approvals.is_empty());
+    assert!(s.transcript().is_empty());
+}
+
+#[test]
+fn unmatched_worker_ends_do_not_create_streams() {
+    let mut s = state();
+    s.apply(event_on(LINK, Scope::Worker("absent".into()), AgentEvent::TurnEnded { turn: "old".into(), outcome: TurnOutcome::Unknown }));
+    assert!(s.streams.is_empty());
+}
+
+#[derive(Default)]
+struct Invariants {
+    lengths: HashMap<Scope, usize>,
+    ended: HashMap<(NativeId, u32), WorkerStatus>,
+    through: u64,
+}
+
+impl Invariants {
+    fn check(&mut self, s: &mut SessionState) {
+        let status = s.status();
+        assert_eq!(s.main.turn.as_ref(), status.turn.as_ref().map(|t| &t.id));
+        let mut live = HashSet::new();
+        for p in &status.approvals {
+            assert_eq!(Some(p.request.id.connection), status.connection);
+            assert!(live.insert(p.request.id) && !s.closed_approvals.contains(&p.request.id));
+            assert!(matches!(&s.transcript().block(p.block).unwrap().body, Body::Approval { request, worker, resolution: None } if request == &p.request && worker == &p.worker));
+        }
+        for w in s.workers().all() {
+            let key = (w.id.clone(), w.run);
+            if let Some(previous) = self.ended.get(&key) {
+                assert_eq!(*previous, w.status);
+            } else if matches!(w.status, WorkerStatus::Completed | WorkerStatus::Failed | WorkerStatus::Stopped) {
+                self.ended.insert(key, w.status);
+            }
+            assert!(status.connection.is_some() || w.status != WorkerStatus::Running);
+        }
+        let children = s.streams.iter().map(|(id, stream)| (Scope::Worker(id.clone()), stream));
+        for (scope, stream) in children.chain([(Scope::Foreground, &s.main)]) {
+            assert!(status.connection.is_some() || stream.turn.is_none());
+            let transcript = &stream.transcript;
+            let previous = self.lengths.entry(scope).or_default();
+            assert!(transcript.len() >= *previous);
+            for index in *previous..transcript.len() {
+                let id = BlockId(index as u32);
+                assert_eq!(transcript.block(id).unwrap().id, id);
+            }
+            *previous = transcript.len();
+            for block in transcript.live() {
+                match &block.body {
+                    Body::Approval { request, resolution: None, .. } => assert!(live.contains(&request.id)),
+                    Body::Work(group) => {
+                        for record in &group.operations {
+                            if record.result.status == OperationStatus::Running {
+                                assert!(status.connection.is_some() && (stream.turn.is_some() || record.operation.background));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(batch) = s.take_batch() {
+            assert_eq!(batch.from, self.through);
+            assert!(batch.through > batch.from);
+            self.through = batch.through;
+        }
+    }
+}
+
+#[test]
+fn seeded_turn_lifecycles() {
+    let mut seed = 0x1675_9a41u32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let rounds = std::env::var("MELRO_TEST_ROUNDS").map_or(24, |n| n.parse::<u32>().unwrap());
+    for _ in 0..rounds {
+        let mut s = state();
+        let mut checker = Invariants::default();
+        for n in 1..=16 {
+            let scope = if next() & 1 == 0 { Scope::Foreground } else { Scope::Worker("agent".into()) };
+            let mut emit = |event| {
+                assert!(s.apply(event_on(LINK, scope.clone(), event)));
+                checker.check(&mut s);
+            };
+            let turn: NativeId = format!("t{n}").into();
+            let key: NativeId = format!("op{n}").into();
+            let start = AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::Unknown };
+            emit(start.clone());
+            let mut w = worker("task", WorkerStatus::Running);
+            w.run = n;
+            emit(AgentEvent::WorkerUpserted(w.clone()));
+            let finish = AgentEvent::OperationFinished { key: key.clone(), result: OperationResult { status: OperationStatus::Succeeded, ..OperationResult::running() } };
+            let order = next() % 3;
+            if order == 0 {
+                emit(finish.clone());
+            }
+            emit(AgentEvent::OperationStarted { key, operation: command(false) });
+            emit(AgentEvent::ApprovalRequested(request(n)));
+            if next() & 1 == 1 {
+                emit(start);
+                emit(AgentEvent::ApprovalResolved { id: request(n).id, resolution: ApprovalResolution::Denied });
+            }
+            if order == 1 {
+                emit(finish);
+            }
+            let mut done = w.clone();
+            done.status = if next() & 1 == 1 { WorkerStatus::Stopped } else { WorkerStatus::Completed };
+            emit(AgentEvent::WorkerUpserted(done));
+            emit(AgentEvent::WorkerUpserted(w));
+            let end = AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed };
+            emit(end.clone());
+            emit(end);
+            assert!(!s.answered(request(n).id));
+        }
+        assert_eq!(checker.ended.len(), 16);
+        turn(&mut s, "last");
+        feed(&mut s, AgentEvent::ApprovalRequested(request(99)));
+        feed(&mut s, AgentEvent::OperationStarted { key: "background".into(), operation: command(true) });
+        feed(&mut s, AgentEvent::Disconnected { reason: DisconnectReason::TargetLost, detail: String::new(), resumable: true });
+        checker.check(&mut s);
+    }
+}

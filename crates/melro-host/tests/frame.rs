@@ -52,3 +52,93 @@ fn mismatch_refused_before_codec() {
     assert!(matches!(handshake_client(&response[..], &mut hello), Err(FrameError::Version)));
     assert_eq!(hello, b"MLRO\x01\0\x01\0");
 }
+
+#[test]
+fn seeded_multiplexed_output_and_eof_at_every_offset() {
+    let rounds = std::env::var("MELRO_TEST_ROUNDS").map_or(8, |n| n.parse::<u32>().unwrap());
+    let mut seed = 0x857a_619du32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for _ in 0..rounds {
+        let mut bytes = Vec::new();
+        let mut frames = Vec::new();
+        let mut boundaries = vec![0];
+        for i in 0..8 {
+            let process = ProcessId(1 + next() % 3);
+            let pipe = if next() & 1 == 0 { Pipe::Stderr } else { Pipe::Stdout };
+            let msg = FromHost::Output { process, pipe, bytes: Payload(vec![i; (1 + next() % 32) as usize]) };
+            write_frame(&mut bytes, &msg, &mut Vec::new()).unwrap();
+            frames.push(msg);
+            boundaries.push(bytes.len());
+        }
+        for end in 0..=bytes.len() {
+            let mut decoder = Decoder::default();
+            let mut actual = Vec::<FromHost>::new();
+            let mut pos = 0;
+            while pos < end {
+                let to = end.min(pos + (next() as usize % 41) + 1);
+                decoder.feed(&bytes[pos..to], |v| actual.push(v)).unwrap();
+                pos = to;
+            }
+            let complete = boundaries.partition_point(|&offset| offset <= end) - 1;
+            assert_eq!(actual, frames[..complete]);
+            if end == boundaries[complete] {
+                decoder.finish().unwrap();
+            } else {
+                assert!(matches!(decoder.finish(), Err(FrameError::Truncated)));
+            }
+        }
+    }
+}
+
+#[test]
+fn bad_prefix_or_suffix_stops_at_the_first_invalid_frame() {
+    let mut frame = Vec::new();
+    write_frame(&mut frame, &ToHost::Ping { nonce: 3 }, &mut Vec::new()).unwrap();
+    let garbage = [255; 4];
+    for (bytes, count) in [([&garbage[..], &frame].concat(), 0), ([&frame[..], &garbage].concat(), 1)] {
+        let mut decoder = Decoder::default();
+        let mut seen = 0;
+        assert!(matches!(decoder.feed::<ToHost>(&bytes, |_| seen += 1), Err(FrameError::Length(_))));
+        assert_eq!(seen, count);
+        assert!(matches!(decoder.finish(), Err(FrameError::Poisoned)));
+    }
+    for end in 0..8 {
+        assert!(matches!(handshake_server(&b"MLRO\x01\0\x01\0"[..end], Vec::new()), Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+    }
+    assert!(matches!(handshake_server(&b"nope\x01\0\x01\0"[..], Vec::new()), Err(FrameError::Magic)));
+}
+
+#[test]
+fn server_reports_interrupted_input_before_and_during_goodbye() {
+    let mut bytes = b"MLRO\x01\0\x01\0".to_vec();
+    write_frame(&mut bytes, &ToHost::Ping { nonce: 42 }, &mut Vec::new()).unwrap();
+    write_frame(&mut bytes, &ToHost::Goodbye { grace_ms: 0 }, &mut Vec::new()).unwrap();
+    for end in 0..bytes.len() {
+        let input = std::io::Cursor::new(bytes[..end].to_vec());
+        assert!(matches!(melro_host::server::serve(input, std::io::sink()), Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+    }
+    melro_host::server::serve(std::io::Cursor::new(bytes), std::io::sink()).unwrap();
+}
+
+#[test]
+fn slow_consumer_drains_all_pending_control_frames_in_order() {
+    let (to_host, input) = crossbeam_channel::bounded(32);
+    let (output, from_host) = crossbeam_channel::bounded(0);
+    let server = std::thread::spawn(move || melro_host::server::serve_channels(input, output));
+    for nonce in 0..30 {
+        to_host.send(ToHost::Ping { nonce }).unwrap();
+    }
+    to_host.send(ToHost::Goodbye { grace_ms: 0 }).unwrap();
+    let next = || from_host.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert!(matches!(next(), FromHost::Welcome { .. }));
+    for nonce in 0..30 {
+        assert_eq!(next(), FromHost::Pong { nonce });
+    }
+    assert_eq!(next(), FromHost::Drained { cleanup: Cleanup::Complete });
+    server.join().unwrap().unwrap();
+}

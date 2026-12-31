@@ -460,3 +460,50 @@ fn killed_helper_closes_tree_and_fresh_helper_accepts_requests() {
     assert!(reply(&rx, id).is_ok());
     shutdown(&host, &rx);
 }
+
+#[test]
+fn unread_host_output_ends_the_process_tree() {
+    let (to_host, input) = bounded(4);
+    let (output, from_host) = bounded(0);
+    let (finished, result) = bounded(1);
+    std::thread::spawn(move || {
+        let _ = finished.send(melro_host::server::serve_channels(input, output));
+    });
+    let limit = Duration::from_secs(2);
+    assert!(matches!(from_host.recv_timeout(limit).unwrap(), FromHost::Welcome { .. }));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, accepted) = bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(listener.accept());
+    });
+    to_host.send(ToHost::Spawn { process: ProcessId(1), launch: launch(&["tree", &address.to_string()]) }).unwrap();
+    assert!(matches!(from_host.recv_timeout(limit).unwrap(), FromHost::Spawned { .. }));
+    let (mut socket, _) = accepted.recv_timeout(limit).unwrap().unwrap();
+    socket.set_read_timeout(Some(limit)).unwrap();
+    socket.read_exact(&mut [0]).unwrap();
+    to_host.send(ToHost::Ping { nonce: 1 }).unwrap();
+    assert!(matches!(result.recv_timeout(limit).unwrap(), Err(frame::FrameError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut));
+    disconnected(socket);
+}
+
+#[test]
+fn hostd_stalled_pipe_does_not_hold_goodbye() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_melro-hostd")).arg("serve").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut writer = child.stdin.take().unwrap();
+    let mut reader = child.stdout.take().unwrap();
+    frame::handshake_client(&mut reader, &mut writer).unwrap();
+    let mut buf = Vec::new();
+    assert!(matches!(frame::read_frame::<FromHost>(&mut reader, &mut buf).unwrap(), FromHost::Welcome { .. }));
+    frame::write_frame(&mut writer, &ToHost::Spawn { process: ProcessId(1), launch: launch(&["flood"]) }, &mut buf).unwrap();
+    assert!(matches!(frame::read_frame::<FromHost>(&mut reader, &mut buf).unwrap(), FromHost::Spawned { .. }));
+    assert!(matches!(frame::read_frame::<FromHost>(&mut reader, &mut buf).unwrap(), FromHost::Output { .. }));
+    frame::write_frame(&mut writer, &ToHost::Goodbye { grace_ms: 0 }, &mut buf).unwrap();
+    let (tx, rx) = bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait());
+    });
+    let exit = rx.recv_timeout(Duration::from_millis(2400));
+    drop(reader);
+    assert!(!exit.unwrap().unwrap().success());
+}

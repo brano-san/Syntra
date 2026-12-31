@@ -54,3 +54,21 @@ fn nested_ignore_fuzzy_refresh_and_limits() {
     assert!(search("", false).is_err());
     assert!(cache.search(r"\\wsl$\test".to_owned(), String::new(), true, &stop).is_err());
 }
+
+#[test]
+fn mention_queries_filter_only_the_index_and_never_change_root() {
+    let dir = std::env::temp_dir().join(format!("melro-mentions-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    let root = dir.join("project");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src").join("local.rs"), "").unwrap();
+    fs::write(dir.join("outside.rs"), "").unwrap();
+    let cache = Cache::default();
+    let stop = AtomicBool::new(false);
+    let search = |q: &str| cache.search(root.to_str().unwrap().into(), q.into(), false, &stop);
+    for query in ["../outside.rs", r"..\outside.rs", r"\\server\share", r"\\?\C:\", r"src/..\outside.rs", "src%2flocal.rs", "local.rs:stream", "local\u{202e}.rs", "CON", "NUL", "a\0b"] {
+        assert!(matches!(search(query), Ok(Reply::FileSuggestions {paths, ..}) if paths.is_empty()));
+    }
+    assert!(matches!(search(&"x".repeat(513)), Err(e) if e.kind == HostErrorKind::Unsupported));
+    assert!(matches!(search("rs"), Ok(Reply::FileSuggestions {paths, ..}) if paths == ["src/local.rs"]));
+    fs::remove_dir_all(dir).unwrap();
+}

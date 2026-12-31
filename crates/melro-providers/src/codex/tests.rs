@@ -1025,3 +1025,91 @@ fn review_incomplete_cached_edit_cannot_grant_root_or_erase_known_history() {
     feed(&mut a, &mut o, item("main", "t", true, json!({"type":"fileChange","id":"i","changes":changes})));
     assert!(o.events.iter().any(|e| matches!(&e.event,AgentEvent::OperationFinished{result,..} if result.changes.len()==1 && result.changes[0].path=="one")));
 }
+
+#[test]
+fn abandoned_items_leave_room_for_the_next_turn_and_accept_late_snapshots() {
+    let (mut a, mut o) = ready();
+    for n in 0..3 {
+        let t = n.to_string();
+        feed(&mut a, &mut o, turn("main", &t, "inProgress"));
+        for i in 0..800 {
+            a.item(0, "main", &t, &json!({"id":i.to_string(),"type":"agentMessage"}), false, &mut o);
+        }
+        feed(&mut a, &mut o, turn("main", &t, "completed"));
+    }
+    feed(&mut a, &mut o, item("main", "2", true, json!({"id":"799","type":"agentMessage","text":"late"})));
+    feed(&mut a, &mut o, turn("main", "next", "inProgress"));
+    feed(&mut a, &mut o, item("main", "next", true, json!({"id":"799","type":"agentMessage","text":"new"})));
+    assert_eq!(a.diagnostics().dropped, 0);
+    let texts: Vec<_> = o
+        .events
+        .iter()
+        .filter_map(|r| match &r.event {
+            AgentEvent::TextFinished { text, .. } => Some(text.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["late", "new"]);
+}
+
+#[test]
+fn closed_turn_rejects_late_starts_but_keeps_background_output() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+    feed(&mut a, &mut o, item("main", "t", false, json!({"type":"commandExecution","id":"bg","command":"date"})));
+    feed(&mut a, &mut o, turn("main", "t", "completed"));
+    o.events.clear();
+    feed(&mut a, &mut o, item("main", "t", false, json!({"type":"fileChange","id":"late"})));
+    for id in ["late", "bg"] {
+        feed(&mut a, &mut o, json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"main","turnId":"t","itemId":id,"delta":"ok"}}));
+    }
+    assert!(matches!(&o.events[..], [crate::Routed { event: AgentEvent::OperationOutput { key, .. }, .. }] if key.as_str().ends_with("/bg")));
+}
+
+#[test]
+fn conflicting_rpc_does_not_suppress_the_invalid_line_notice() {
+    let (mut a, mut o) = ready();
+    for command in ["first", "second"] {
+        feed(&mut a, &mut o, json!({"id":"same","method":"item/commandExecution/requestApproval","params":{"threadId":"main","turnId":"t","itemId":"i","command":command}}));
+    }
+    o.events.clear();
+    for _ in 0..3 {
+        a.line(1, b"{", &mut o);
+    }
+    assert_eq!(o.events.iter().filter(|r| matches!(r.event, AgentEvent::Notice { .. })).count(), 1);
+}
+
+#[test]
+fn observed_work_is_settled_when_the_turn_start_was_missing() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, item("main", "lost", false, json!({"type":"fileChange","id":"i"})));
+    feed(&mut a, &mut o, turn("main", "lost", "interrupted"));
+    feed(&mut a, &mut o, turn("main", "lost", "interrupted"));
+    let state = apply(o);
+    assert_eq!(state.status().finished_turns, 1);
+    assert!(matches!(&state.transcript().live().next().unwrap().body, Body::Work(g) if g.operations[0].result.status == OperationStatus::Cancelled));
+}
+
+#[test]
+fn shared_item_ids_and_turn_ids_keep_commands_on_the_selected_chat() {
+    let (mut a, mut o) = ready();
+    a.attach(SessionId(2), new_chat(), &mut o);
+    feed(&mut a, &mut o, json!({"id":6,"result":{"thread":{"id":"other"}}}));
+    for thread in ["main", "other"] {
+        feed(&mut a, &mut o, turn(thread, "same", "inProgress"));
+        feed(&mut a, &mut o, item(thread, "same", true, json!({"type":"agentMessage","id":"i","text":thread})));
+    }
+    feed(&mut a, &mut o, turn("main", "same", "completed"));
+    feed(&mut a, &mut o, turn("main", "next", "inProgress"));
+    o.lines.clear();
+    for session in [SID, SessionId(2), SessionId(99)] {
+        a.command(1, session, AgentCommand::Interrupt { turn: "same".into() }, &mut o);
+    }
+    assert_eq!(o.lines.len(), 1);
+    let line = &o.lines[0];
+    assert_eq!(line.session, Some(SessionId(2)));
+    assert_eq!(line.only_during, Some("same".into()));
+    assert_eq!(parse(line)["params"], json!({"threadId":"other","turnId":"same"}));
+    assert!(o.events.iter().any(|r| r.session == SID && matches!(r.event, AgentEvent::CommandRejected { reason: RejectReason::StaleTurn, .. })));
+    assert!(o.events.iter().any(|r| r.session == SessionId(99) && matches!(r.event, AgentEvent::CommandRejected { reason: RejectReason::StaleConnection, .. })));
+}

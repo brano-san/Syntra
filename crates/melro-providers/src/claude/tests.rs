@@ -984,3 +984,53 @@ fn commands_come_only_from_the_provider_and_only_for_the_main_chat() {
     let out = input(&mut a, json!({"type":"assistant","slash_commands":["bad"],"message":{"id":"m","content":[]}}));
     assert!(listed(&out).is_empty());
 }
+
+#[test]
+fn reused_tool_ids_do_not_replace_the_previous_turn() {
+    let mut a = initialized();
+    let mut state = SessionState::new(SESSION, Default::default());
+    state.connecting(CONNECTION);
+    for command in ["first", "second"] {
+        for line in [assistant("m", json!([tool("op", "Bash", json!({"command":command}))])), result("op", json!(command), Value::Null), json!({"type":"result","subtype":"success"})] {
+            for event in input(&mut a, line).events {
+                assert!(state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: 2, scope: event.scope, event: event.event }));
+            }
+        }
+    }
+    let records: Vec<_> = state
+        .transcript()
+        .live()
+        .filter_map(|block| match &block.body {
+            Body::Work(group) => Some(group.operations.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_ne!(records[0].key, records[1].key);
+    for (record, name) in records.iter().zip(["first", "second"]) {
+        assert_eq!(record.operation.title, name);
+        assert_eq!(record.output.text, name);
+    }
+}
+
+#[test]
+fn early_tool_result_and_reuse_after_a_missing_result() {
+    let mut a = initialized();
+    let first = input(&mut a, assistant("m", json!([tool("op", "Bash", json!({"command":"date"}))])));
+    input(&mut a, json!({"type":"result","subtype":"success"}));
+    let second = input(&mut a, assistant("m", json!([tool("op", "Bash", json!({"command":"pwd"}))])));
+    let keys: Vec<_> = [first, second]
+        .into_iter()
+        .flat_map(|out| out.events)
+        .filter_map(|r| match r.event {
+            AgentEvent::OperationStarted { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
+    let early = input(&mut a, result("another", json!("ok"), Value::Null));
+    let start = input(&mut a, assistant("n", json!([tool("another", "Bash", json!({"command":"date"}))])));
+    assert!(matches!((&early.events[0].event, &start.events[0].event), (AgentEvent::OperationFinished {key: a, ..},AgentEvent::OperationStarted {key: b,..}) if a == b));
+}

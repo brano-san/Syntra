@@ -71,6 +71,7 @@ impl Stream {
     }
 
     fn remember_end(&mut self, turn: NativeId) {
+        self.items.retire_turn(&turn);
         if self.closed.len() >= 256 {
             self.closed.pop_front();
         }
@@ -290,7 +291,7 @@ impl CodexAdapter {
             return;
         }
         let Some(stream) = self.streams.get_mut(thread) else { return };
-        if stream.unknown_turn && !stream.closed.iter().any(|v| v.as_str() == id) {
+        if stream.active.is_none() && (stream.unknown_turn || stream.items.observed(id)) && !stream.closed.iter().any(|v| v.as_str() == id) {
             self.begin(now, thread, id, TurnOrigin::Unknown, out);
         }
         let Some(stream) = self.streams.get_mut(thread) else { return };
@@ -310,8 +311,8 @@ impl CodexAdapter {
             }
             _ => TurnOutcome::Unknown,
         };
-        stream.remember_end(turn.clone());
         stream.background(now, &turn, out);
+        stream.remember_end(turn.clone());
         self.approvals.end(thread, &turn, out);
         stream.agent_ended(now, &outcome, out);
         stream.route.emit(out, AgentEvent::TurnEnded { turn, outcome });
@@ -402,6 +403,10 @@ impl CodexAdapter {
         };
         let route = stream.route.clone();
         let turn = string(&params, "turnId").unwrap_or_default();
+        if matches!(method, "item/started" | "item/fileChange/patchUpdated" | "turn/plan/updated") && stream.closed.iter().any(|old| old.as_str() == turn) {
+            self.diagnostics.dropped += 1;
+            return;
+        }
         match method {
             "thread/started" if parent.is_some() => self.child_started(now, thread, thread_data, out),
             "thread/started" => {}

@@ -13,6 +13,12 @@ pub use crate::resolve::facts;
 #[cfg(unix)]
 pub use crate::process::reap;
 
+const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn write_error(timeout: bool) -> FrameError {
+    io::Error::from(if timeout { io::ErrorKind::TimedOut } else { io::ErrorKind::BrokenPipe }).into()
+}
+
 pub fn serve(mut input: impl Read + Send + 'static, mut output: impl Write + Send + 'static) -> Result<(), FrameError> {
     frame::handshake_server(&mut input, &mut output)?;
     let (tx, rx) = bounded(32);
@@ -34,8 +40,22 @@ pub fn serve(mut input: impl Read + Send + 'static, mut output: impl Write + Sen
             }
         }
     })?;
-    let mut buf = Vec::new();
-    dispatch(rx, move |msg| frame::write_frame(&mut output, &msg, &mut buf))?;
+    let (write, frames) = bounded::<FromHost>(1);
+    let (ack, written) = bounded(1);
+    thread::Builder::new().name("host-output-frames".into()).spawn(move || {
+        let mut buf = Vec::new();
+        for msg in frames {
+            let result = frame::write_frame(&mut output, &msg, &mut buf);
+            let failed = result.is_err();
+            if ack.send(result).is_err() || failed {
+                break;
+            }
+        }
+    })?;
+    dispatch(rx, move |msg| {
+        write.send(msg).map_err(|_| write_error(false))?;
+        written.recv_timeout(WRITE_TIMEOUT).map_err(|e| write_error(e.is_timeout()))?
+    })?;
     if let Ok(e) = failed.try_recv() {
         return Err(e);
     }
@@ -43,7 +63,7 @@ pub fn serve(mut input: impl Read + Send + 'static, mut output: impl Write + Sen
 }
 
 pub fn serve_channels(input: Receiver<ToHost>, output: Sender<FromHost>) -> Result<(), FrameError> {
-    dispatch(input, move |msg| output.send(msg).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe).into()))
+    dispatch(input, move |msg| output.send_timeout(msg, WRITE_TIMEOUT).map_err(|e| write_error(e.is_timeout())))
 }
 
 #[derive(Clone)]
@@ -80,6 +100,7 @@ fn dispatch(input: Receiver<ToHost>, mut send: impl FnMut(FromHost) -> Result<()
     let mut cleanup = Cleanup::Complete;
     let mut shutdown = None;
     let mut lost = false;
+    let mut writer_failed = false;
     let mut timeout = never();
     let mut input = input;
     let mut loss = loss;
@@ -115,7 +136,7 @@ fn dispatch(input: Receiver<ToHost>, mut send: impl FnMut(FromHost) -> Result<()
                 Ok(ToHost::Goodbye{grace_ms})=>end=Some(deadline(grace_ms.saturating_sub(950))),
                 Err(_)=>{lost=true;end=Some(Instant::now());}
             },
-            recv(loss)->_=>{lost=true;loss=never();end=Some(Instant::now());},
+            recv(loss)->_=>{lost=true;writer_failed=true;loss=never();end=Some(Instant::now());},
             recv(completed)->result=>if let Ok((id,state))=result{
                 running.remove(&id);
                 cleanup=combine(cleanup,state);
@@ -140,7 +161,7 @@ fn dispatch(input: Receiver<ToHost>, mut send: impl FnMut(FromHost) -> Result<()
         }
     }
     drop(out);
-    if lost {
+    if lost && !writer_failed {
         return Ok(());
     }
     writer.join().map_err(|_| io::Error::other("writer stopped"))?

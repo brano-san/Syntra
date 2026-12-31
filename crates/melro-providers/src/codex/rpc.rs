@@ -152,7 +152,8 @@ impl CodexAdapter {
 
     fn malformed(&mut self, out: &mut Outbox) {
         self.diagnostics.malformed += 1;
-        if self.diagnostics.malformed == 1 {
+        if !self.warned_invalid_response {
+            self.warned_invalid_response = true;
             self.broadcast(notice(Severity::Warning, phrase!("Invalid Codex response", "Повреждён ответ Codex")), out);
         }
     }

@@ -62,6 +62,7 @@ pub struct CodexAdapter {
     account: account::Account,
     terminals_unavailable: bool,
     diagnostics: Diagnostics,
+    warned_invalid_response: bool,
 }
 
 fn string<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
@@ -108,6 +109,7 @@ impl CodexAdapter {
             account: Default::default(),
             terminals_unavailable: false,
             diagnostics: Default::default(),
+            warned_invalid_response: false,
         }
     }
 
