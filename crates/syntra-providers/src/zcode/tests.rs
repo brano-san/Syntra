@@ -459,6 +459,197 @@ fn edit_without_display_uses_turn_summary_once_for_the_correct_file() {
     }
 }
 
+fn refusal(out: &Outbox) -> &str {
+    let notices: Vec<_> = out.events.iter().filter_map(|r| if let AgentEvent::Notice { severity: Severity::Warning, text, .. } = &r.event { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(notices.len(), 1, "{out:?}");
+    notices[0]
+}
+
+fn write_request(content: &str) -> Value {
+    let mut v = permission(json!("server-8"));
+    v["params"]["input"]["content"] = json!(content);
+    v
+}
+
+#[test]
+fn permission_for_ordinary_auth_code_reaches_the_user() {
+    for content in ["const greeting = 1;", "const password = readPassword();", "headers: { Authorization: header }", "res.cookie = session", "api_key = os.environ['KEY']", "password: ''"] {
+        let mut a = active();
+        let out = receive(&mut a, write_request(content));
+        assert!(out.lines.is_empty(), "{content}");
+        let request = approval(&out);
+        assert!(matches!(&request.subject, ApprovalSubject::Edit { changes } if changes[0].path == "proof.txt" && changes[0].diff.is_some()), "{content}");
+        assert_eq!(frame(&command(&mut a, resolve(request.id, "allow_once")))["result"]["decision"], "allow");
+    }
+}
+
+#[test]
+fn approval_hides_secret_values_and_marks_them() {
+    let content = "port = 80\npassword = \"hunter2-value\"\napi_key: abc123secret\n-----BEGIN PRIVATE KEY-----\nMIIBody\n-----END PRIVATE KEY-----\nthe password is swordfish\ndone";
+    let mut a = active();
+    let out = receive(&mut a, write_request(content));
+    let request = approval(&out);
+    let shown = format!("{request:?}");
+    for secret in ["hunter2-value", "abc123secret", "MIIBody", "swordfish"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+    let ApprovalSubject::Edit { changes } = &request.subject else { panic!("edit expected") };
+    let diff = changes[0].diff.as_deref().unwrap();
+    assert!(diff.contains("+port = 80\n") && diff.contains("+done\n") && diff.contains("•••"));
+    assert_eq!(changes[0].added, 8);
+    assert!(request.reason.as_deref().unwrap().contains("credentials are hidden"));
+}
+
+#[test]
+fn oversized_approval_is_shown_in_part() {
+    let mut a = active();
+    let out = receive(&mut a, write_request(&"line of text\n".repeat(20_000)));
+    let request = approval(&out);
+    let ApprovalSubject::Edit { changes } = &request.subject else { panic!("edit expected") };
+    assert_eq!(changes[0].added, 20_000);
+    assert!((1..=256 << 10).contains(&changes[0].diff.as_ref().unwrap().len()));
+    assert!(request.reason.as_deref().unwrap().contains("only in part"));
+}
+
+#[test]
+fn hidden_characters_and_unknown_forms_are_refused_with_a_reason() {
+    let mut malformed = permission(json!(1));
+    malformed["params"]["options"] = json!([]);
+    let mut key = permission(json!(1));
+    key["params"]["toolName"] = json!("Bash");
+    key["params"]["input"] = json!({"command":"echo '-----BEGIN PRIVATE KEY-----\nMIIBody' > key.pem"});
+    let mut texts = HashSet::new();
+    for request in [write_request("visible\u{1e}first\u{1f}second\u{1e}"), malformed, key] {
+        let mut a = active();
+        let out = receive(&mut a, request);
+        assert_eq!(frame(&out)["result"]["decision"], "deny");
+        assert!(!format!("{:?}", out.events).contains("MIIBody"));
+        assert!(texts.insert(refusal(&out).to_owned()));
+    }
+}
+
+#[test]
+fn write_edit_and_plan_approvals_are_readable() {
+    let mut a = active();
+    let out = receive(&mut a, write_request("one\ntwo"));
+    assert!(matches!(&approval(&out).subject, ApprovalSubject::Edit { changes } if changes[0].kind == ChangeKind::Add && changes[0].diff.as_deref().unwrap().ends_with("+one\n+two\n")));
+
+    let mut a = active();
+    let mut edit = permission(json!(1));
+    edit["params"]["toolName"] = json!("Edit");
+    edit["params"]["input"] = json!({"file_path":"proof.txt","old_string":"old","new_string":"new","replace_all":true});
+    let out = receive(&mut a, edit.clone());
+    let request = approval(&out);
+    assert!(matches!(&request.subject, ApprovalSubject::Edit { changes } if (changes[0].added, changes[0].removed) == (1, 1) && changes[0].diff.as_deref().unwrap().ends_with("-old\n+new\n")));
+    assert!(request.reason.as_deref().unwrap().contains("Replace all occurrences"));
+
+    let mut a = active();
+    edit["params"]["input"]["mystery"] = json!("value");
+    assert!(matches!(&approval(&receive(&mut a, edit)).subject, ApprovalSubject::Tool { name, input } if name == "Edit" && input.contains("mystery")));
+
+    let mut a = active();
+    let plan = "# Plan\n\n1. Store the password: field\n2. Test";
+    let out = receive(
+        &mut a,
+        json!({"method":"interaction/requestUserInput","id":"plan","params":{
+            "sessionId":"session","turnId":"turn","toolCallId":"call3","toolName":"ExitPlanMode","requestId":"approval","schema":{"interaction":"plan_approval","toolName":"ExitPlanMode"},
+            "questions":[{"header":"Plan","question":"Review this implementation plan.","options":[{"label":"Approve","value":"approve"}]}],"input":{"plan":plan}
+        }}),
+    );
+    assert!(matches!(&approval(&out).subject, ApprovalSubject::Tool { input, .. } if input.starts_with("# Plan\n\n1. Store") && input.ends_with("\n2. Test")));
+}
+
+#[test]
+fn masked_commands_never_hide_what_else_they_run() {
+    for (tool, text, shown) in [
+        ("Bash", r#"curl -H "Authorization: Bearer abc123" https://example.com && rm -rf build"#, r#"curl -H "Authorization: •••" https://example.com && rm -rf build"#),
+        ("Bash", r#"echo "password: "; rm -rf build; echo "x""#, r#"echo "password: "; rm -rf build; echo "x""#),
+        ("Bash", "password=hunter2; rm -rf build", "password=•••; rm -rf build"),
+        ("Bash", r#"bash -c "curl -H Authorization:abc -o out; rm -rf build""#, r#"bash -c "curl -H Authorization:••• -o out; rm -rf build""#),
+        ("Bash", r#"curl -b x -H 'Cookie: a=1; b=2' host"#, r#"curl -b x -H 'Cookie: •••' host"#),
+        ("Bash", r#"curl -d '{"password":"hunter2"}' host"#, r#"curl -d '{"password":"•••"}' host"#),
+        ("Bash", r#"password="$(rm -rf build)" run"#, r#"password="$(rm -rf build)" run"#),
+        ("Bash", "password='a; b' run", "password='•••' run"),
+        ("Bash", "echo the password is hunter2 | tee log", "echo the password is ••• | tee log"),
+        ("PowerShell", r#"cd "C:\dir\"; $password = "hunter2"; del build"#, r#"cd "C:\dir\"; $password = "•••"; del build"#),
+    ] {
+        let mut a = active();
+        let mut v = permission(json!(1));
+        v["params"]["toolName"] = json!(tool);
+        v["params"]["input"] = json!({"command":text,"description":"run"});
+        let out = receive(&mut a, v);
+        let request = approval(&out);
+        let ApprovalSubject::Command { command, extra, .. } = &request.subject else { panic!("command expected") };
+        assert_eq!(command, shown);
+        assert_eq!(extra, &["description = \"run\""]);
+        assert_eq!(request.reason.as_deref().unwrap().contains("credentials are hidden"), text != shown);
+    }
+}
+
+#[test]
+fn unknown_tool_input_keeps_its_shape_without_secret_values() {
+    let mut a = active();
+    let mut v = permission(json!(1));
+    v["params"]["toolName"] = json!("mcp__server__login");
+    v["params"]["input"] = json!({"user":"dev","password":"hunter2","note":"the password is hunter2"});
+    let out = receive(&mut a, v);
+    let ApprovalSubject::Tool { input, .. } = &approval(&out).subject else { panic!("tool expected") };
+    assert!(input.contains(r#""user":"dev""#) && input.contains(r#""password":"•••""#) && !input.contains("hunter2"), "{input}");
+}
+
+fn ask(questions: Value) -> Value {
+    json!({"method":"interaction/requestUserInput","id":"server-9","params":{"sessionId":"session","turnId":"turn","toolCallId":"call2","toolName":"AskUserQuestion","requestId":"ask","questions":questions}})
+}
+
+#[test]
+fn ordinary_questions_reach_the_user_and_are_answered_exactly() {
+    for text in ["Proceed?".to_owned(), "Two options:\nproceed now?".to_owned(), "Вопрос ".repeat(300), "Keep the label \"password:\" here?".to_owned()] {
+        let mut a = active();
+        let out = receive(&mut a, ask(json!([{"header":"Pick","question":text,"options":[{"label":"Use password: field","value":"first"}]}])));
+        let request = approval(&out);
+        assert!(request.pinned_question());
+        assert!(matches!(&request.subject, ApprovalSubject::Questions(items) if items[0].text == text));
+        let answers = Answers(BTreeMap::from([("0".into(), vec!["Use password: field".into()])]));
+        let out = command(&mut a, AgentCommand::ResolveApproval { id: request.id, option: "zcode-input".into(), answers, note: None });
+        assert_eq!(frame(&out)["result"]["content"]["answers"][&text], "first");
+    }
+}
+
+#[test]
+fn recognizable_keys_in_questions_are_masked_but_answered_with_the_original() {
+    let key = "sk-abcdefghijklmnopqrstuvwx";
+    let mut a = active();
+    let out = receive(&mut a, ask(json!([{"header":"Key","question":format!("Use {key}, or another?"),"options":[{"label":key,"value":key}]}])));
+    let request = approval(&out);
+    assert!(!format!("{request:?}").contains(key));
+    let answers = Answers(BTreeMap::from([("0".into(), vec!["•••".into()])]));
+    let out = command(&mut a, AgentCommand::ResolveApproval { id: request.id, option: "zcode-input".into(), answers, note: None });
+    assert_eq!(frame(&out)["result"]["content"]["answer"], key);
+}
+
+#[test]
+fn unsupported_questions_are_cancelled_with_a_reason() {
+    let question = json!({"header":"Pick","question":"Same?","options":[{"label":"Yes","value":"Yes"}]});
+    let mut a = active();
+    let out = receive(&mut a, ask(json!([question, question])));
+    assert_eq!(frame(&out)["result"]["action"], "cancel");
+    assert!(refusal(&out).contains("question"));
+}
+
+#[test]
+fn mcp_elicitation_is_shown_as_a_question() {
+    let mut a = active();
+    let mut v = ask(json!([{"header":"Region","question":"Which region?","options":[{"label":"Type your answer","value":"__zcode_free_text__"}]}]));
+    v["params"]["toolName"] = json!("McpElicitation");
+    v["params"]["schema"] = json!({"interaction":"mcp_elicitation","serverName":"deploy"});
+    let out = receive(&mut a, v);
+    let request = approval(&out);
+    assert!(matches!(&request.subject, ApprovalSubject::Questions(items) if items[0].header == "deploy · Region" && items[0].choices.is_empty() && items[0].free_text));
+    let answers = Answers(BTreeMap::from([("0".into(), vec!["eu".into()])]));
+    let out = command(&mut a, AgentCommand::ResolveApproval { id: request.id, option: "zcode-input".into(), answers, note: None });
+    assert_eq!(frame(&out)["result"]["content"]["answer_0"], "eu");
+}
+
 #[test]
 fn failed_commands_report_their_exit_code() {
     for (report, status, code) in [

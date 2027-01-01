@@ -378,7 +378,7 @@ fn change(data: &Value, path: Option<&str>) -> Option<FileChange> {
     Some(diff.finish(path, kind))
 }
 
-pub(super) fn proposed(path: &str, old: &str, new: &str, kind: ChangeKind) -> FileChange {
+pub(crate) fn proposed(path: &str, old: &str, new: &str, kind: ChangeKind) -> FileChange {
     let mut diff = Diff::new(path);
     diff.header(1, old.lines().count() as u64, 1, new.lines().count() as u64);
     for line in old.lines() {
