@@ -283,7 +283,7 @@ impl App {
             };
             let name = p.display_name();
             let integration = match p {
-                ProviderKind::ANTIGRAVITY => format!("agy · ACP · {}", say("Preview", "Пробная версия")),
+                ProviderKind::ANTIGRAVITY => format!("ACP · {}", say("Preview", "Пробная версия")),
                 ProviderKind::Acp(a) => format!("ACP · {} · {}", say("Preview", "Пробная версия"), a.program()),
                 ProviderKind::ZCode => format!("{} · {}", say("Native CLI", "Встроенная поддержка CLI"), say("Preview", "Пробная версия")),
                 _ => say("Native CLI", "Встроенная поддержка CLI").to_string(),
@@ -304,7 +304,7 @@ impl App {
                 if p == ProviderKind::ZCode {
                     rows.push(Item::new(integration, A::Disabled).help(say("Enable to check the ZCode Agent CLI and its app-server. Desktop alone is insufficient.", "Включите для проверки ZCode Agent CLI и его app-server. Одной установки Desktop недостаточно.")));
                 } else if p == ProviderKind::ANTIGRAVITY {
-                    rows.push(Item::new(integration, A::Disabled).help(say("Enable to check the official agy CLI. The app and IDE alone do not provide ACP.", "Включите для проверки официального CLI agy. Для ACP недостаточно приложения или IDE.")));
+                    rows.push(Item::new(integration, A::Disabled).help(say("Enable to check the Antigravity CLI (agy). The app and IDE alone do not provide ACP.", "Включите для проверки Antigravity CLI (agy). Для ACP недостаточно приложения или IDE.")));
                 } else if p.is_acp() {
                     rows.push(Item::new(integration, A::Disabled).help(say("Enable to check this CLI. Its provider settings and billing apply.", "Включите для проверки CLI. Действуют настройки и тарифы поставщика.")));
                 }

@@ -207,7 +207,7 @@ impl App {
     pub(super) fn install_rows(&self, rows: &mut Vec<Item>, provider: ProviderKind, target: &Target, tools: Option<syntra_core::maintenance::InstallTools>) {
         let l = self.lang();
         if provider == ProviderKind::ANTIGRAVITY {
-            let hint = if l.0 { "Установите CLI agy или выберите его файл в настройках Google Antigravity." } else { "Install agy or select its executable in Google Antigravity settings." };
+            let hint = if l.0 { "Установите Antigravity CLI или выберите файл agy в настройках Antigravity." } else { "Install the Antigravity CLI or select the agy executable in Antigravity settings." };
             rows.push(Item::new(hint, Action::Setting(Setting::Inspect(provider))).decor(Decor::Footnote));
             return;
         }

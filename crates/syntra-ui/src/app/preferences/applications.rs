@@ -560,7 +560,7 @@ impl App {
         if provider == ProviderKind::ANTIGRAVITY && !busy {
             if let Some(status) = self.sign_in.status(&QuotaScope { provider, target: target.clone(), login }, l) {
                 title = status;
-                reason = "Antigravity CLI · ACP · Preview".into();
+                reason = say("Antigravity CLI · ACP · Preview", "Antigravity CLI · ACP · Пробная версия").into();
             }
         }
         if let Some(ProviderSetup::Ready { version, executable, .. }) = result.filter(|_| entry.updated && entry.installer.is_some() && !busy) {
@@ -576,7 +576,7 @@ impl App {
         let heading = match (provider, result) {
             (ProviderKind::ANTIGRAVITY, None | Some(ProviderSetup::Unknown)) if self.settings.enabled(provider) => {
                 reason = say("Checks the CLI, ACP, sign-in and usage without sending a prompt.", "Проверка CLI, ACP, входа и лимитов без отправки сообщения.").into();
-                format!("{} · agy", l.t(L::Setup))
+                format!("{} · Antigravity CLI", l.t(L::Setup))
             }
             (ProviderKind::Acp(agent), None | Some(ProviderSetup::Unknown)) if self.settings.enabled(provider) => {
                 reason = say("Checks CLI and models. May create an empty session.", "Проверка CLI и моделей может создать пустую сессию.").into();
@@ -701,7 +701,7 @@ impl App {
                     continue;
                 }
                 let (name, requirement) = match method {
-                    Installer::Official if provider == ProviderKind::ANTIGRAVITY => (say("Official agy installer", "Официальный установщик agy"), if windows { r"PowerShell · %LOCALAPPDATA%\agy\bin\agy.exe" } else { "bash + curl · ~/.local/bin/agy" }),
+                    Installer::Official if provider == ProviderKind::ANTIGRAVITY => (say("Official installer", "Официальный установщик"), if windows { r"PowerShell · %LOCALAPPDATA%\agy\bin\agy.exe" } else { "bash + curl · ~/.local/bin/agy" }),
                     Installer::Official if windows => (say("Official installer", "Официальный установщик"), say("PowerShell · Download and run the vendor’s CLI installer", "PowerShell · Загрузить и запустить установщик CLI разработчика")),
                     Installer::Official => (say("Official installer", "Официальный установщик"), say("bash + curl · Install the vendor’s CLI for this user", "bash и curl · Установить CLI разработчика для текущего пользователя")),
                     Installer::WinGet => ("WinGet", say("App Installer · Install the CLI package from WinGet", "Установщик приложений · Получить пакет CLI из WinGet")),

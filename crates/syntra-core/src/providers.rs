@@ -102,7 +102,6 @@ impl ProviderKind {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
             Self::ZCode => self.label(),
-            Self::ANTIGRAVITY => "Google Antigravity",
             Self::Acp(a) => a.label(),
         }
     }
