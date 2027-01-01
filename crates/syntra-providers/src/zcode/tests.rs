@@ -438,7 +438,7 @@ fn edit_without_display_uses_turn_summary_once_for_the_correct_file() {
             let call = format!("call-{index}");
             event(&mut a, seq, "tool.updated", json!({"kind":"scheduled","toolName":"Write","toolCallId":call,"input":{"file_path":path}}));
             let out = event(&mut a, seq + 1, "tool.updated", json!({"kind":"result","toolCallId":call,"duration":13,"result":{"success":true,"content":"File created"}}));
-            assert!(out.events.is_empty());
+            assert!(matches!(&out.events[0].event, AgentEvent::EditFinished { result, .. } if result.duration_ms == Some(13) && result.changes.is_empty()));
         }
         let summary = json!({"messageId":"msg","version":1,"files":1,"additions":2,"deletions":1,"items":[{"path":r"C:\Work\proof.txt","additions":2,"deletions":1,"writeCount":2,"toolNames":["Write"]}]});
         if !standalone {
@@ -452,10 +452,40 @@ fn edit_without_display_uses_turn_summary_once_for_the_correct_file() {
         foreign["items"][0]["additions"] = json!(100);
         event(&mut a, 12, "session.updated", foreign);
         let out = receive(&mut a, json!({"method":"state.updated","params":{"sessionId":"session","scope":"session","reason":"prompt_completed"}}));
-        let results: Vec<_> = out.events.iter().filter_map(|r| if let AgentEvent::OperationFinished { result, .. } = &r.event { Some(result) } else { None }).collect();
+        let results: Vec<_> = out.events.iter().filter_map(|r| if let AgentEvent::EditChanges { changes, .. } = &r.event { Some(changes) } else { None }).collect();
         assert_eq!(results.len(), 3);
-        assert!(results[0].changes.is_empty() && results[1].changes.is_empty());
-        assert_eq!(results[2].duration_ms, Some(13));
-        assert_eq!(results[2].changes, [FileChange { path: r"C:\Work\proof.txt".into(), kind: ChangeKind::Modify, moved_to: None, added: 2, removed: 1, diff: None }]);
+        assert!(results[0].is_empty() && results[1].is_empty());
+        assert_eq!(*results[2], [FileChange { path: r"C:\Work\proof.txt".into(), kind: ChangeKind::Modify, moved_to: None, added: 2, removed: 1, diff: None }]);
     }
+}
+
+#[test]
+fn failed_commands_report_their_exit_code() {
+    for (report, status, code) in [
+        (json!({"exitCode":7,"status":"failed"}), OperationStatus::Failed, Some(7)),
+        (json!({"status":"timed_out","timedOut":true}), OperationStatus::Failed, None),
+        (json!({"exitCode":137,"status":"cancelled"}), OperationStatus::Cancelled, Some(137)),
+        (json!({"exitCode":0,"status":"completed"}), OperationStatus::Succeeded, Some(0)),
+        (json!({"status":"backgrounded"}), OperationStatus::Succeeded, None),
+    ] {
+        let mut a = active();
+        event(&mut a, 3, "tool.updated", json!({"kind":"started","toolCallId":"c","toolName":"Bash","input":{"command":"exit 7"}}));
+        let out = event(&mut a, 4, "tool.updated", json!({"kind":"result","toolCallId":"c","duration":94,"result":{"success":true,"content":"Exit code 7\nout\nerr","perf":{"totalMs":94,"detail":{"kind":"command","command":report}}}}));
+        let AgentEvent::OperationFinished { result, .. } = &out.events[0].event else { panic!("missing result") };
+        assert_eq!((result.status, result.exit_code), (status, code));
+        assert_eq!(result.error.is_some(), status == OperationStatus::Failed && code.is_none());
+    }
+}
+
+#[test]
+fn finished_edit_closes_its_card_before_the_turn_ends() {
+    let mut a = active();
+    event(&mut a, 3, "tool.updated", json!({"kind":"started","toolCallId":"call1","toolName":"Write","input":{"file_path":"proof.txt","content":"x"}}));
+    let out = event(&mut a, 4, "tool.updated", json!({"kind":"result","toolCallId":"call1","toolName":"Write","duration":4,"result":{"success":true,"content":"File written"}}));
+    assert!(matches!(&out.events[0].event, AgentEvent::EditFinished { result, .. } if result.status == OperationStatus::Succeeded && result.duration_ms == Some(4)));
+    let display = json!({"kind":"file_diff","filePath":"proof.txt","additions":1,"deletions":0,"structuredPatch":[{"oldStart":0,"oldLines":0,"newStart":1,"newLines":1,"lines":["+x"]}]});
+    let part = json!({"part":{"type":"tool","callId":"call1","state":{"status":"completed","output":"ok"},"metadata":{"display":display}}});
+    let out = event(&mut a, 5, "part.upserted", part.clone());
+    assert!(matches!(&out.events[0].event, AgentEvent::EditChanges { changes, .. } if changes[0].diff.as_deref() == Some("@@ -0,0 +1,1 @@\n+x\n")));
+    assert!(event(&mut a, 6, "part.upserted", part).events.is_empty());
 }

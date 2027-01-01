@@ -595,6 +595,12 @@ impl TurnActivity {
                 _ => {}
             }
         }
+        self.changed(record);
+    }
+
+    fn changed(&mut self, record: &OperationRecord) {
+        let op = &record.operation;
+        let result = &record.result;
         if !op.background && result.status == OperationStatus::Succeeded && matches!(op.kind, OperationKind::Edit | OperationKind::Create | OperationKind::Delete) {
             for change in &result.changes {
                 let path = activity_path(op.cwd.as_deref().unwrap_or(&self.cwd), change.moved_to.as_deref().unwrap_or(&change.path));
@@ -1181,10 +1187,18 @@ impl Transcript {
     }
 
     pub(crate) fn active_edit(&self, key: &NativeId) -> Option<(BlockId, Option<&str>)> {
+        self.edit(key, OperationStatus::Running)
+    }
+
+    pub(crate) fn undescribed_edit(&self, key: &NativeId) -> Option<(BlockId, Option<&str>)> {
+        self.edit(key, OperationStatus::Succeeded)
+    }
+
+    fn edit(&self, key: &NativeId, status: OperationStatus) -> Option<(BlockId, Option<&str>)> {
         let id = self.known(Domain::Operation, key)?;
         let Body::Work(group) = &self.block(id)?.body else { return None };
         let record = group.operations.iter().rev().find(|r| r.key == *key)?;
-        (record.result.status == OperationStatus::Running && !record.operation.background && matches!(record.operation.kind, OperationKind::Edit | OperationKind::Create | OperationKind::Delete)).then_some((id, record.operation.cwd.as_deref()))
+        (record.result.status == status && record.result.changes.is_empty() && !record.operation.background && matches!(record.operation.kind, OperationKind::Edit | OperationKind::Create | OperationKind::Delete)).then_some((id, record.operation.cwd.as_deref()))
     }
 
     pub(crate) fn foreground_operation(&self, key: &NativeId) -> bool {
@@ -1231,6 +1245,21 @@ impl Transcript {
         if let (true, Some((at, generation)), Some(full)) = (changed, replaced, snapshot) {
             self.dirty.entry(id.0).or_default().spool(at, key, (generation, 0), &full);
             self.spooled += full.len();
+        }
+    }
+
+    pub fn edit_changes(&mut self, key: &NativeId, changes: Vec<FileChange>) {
+        let Some((id, _)) = self.undescribed_edit(key).filter(|_| !changes.is_empty()) else { return };
+        let mut described = None;
+        self.change(id, |body| {
+            let Body::Work(group) = body else { return false };
+            let Some(record) = group.operations.iter_mut().rfind(|record| record.key == *key) else { return false };
+            Arc::make_mut(record).result.changes = changes;
+            described = Some(record.clone());
+            true
+        });
+        if let Some(record) = described.filter(|_| id.0 >= self.activity.start) {
+            self.activity.changed(&record);
         }
     }
 
