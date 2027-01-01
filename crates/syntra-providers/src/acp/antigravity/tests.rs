@@ -211,7 +211,8 @@ fn steering_is_turn_bound_and_has_independent_request_ids() {
     assert!(frame(&mut a, ack).events.is_empty());
     let end = reply(&mut a, json!({"stopReason":"end_turn","usage":{"inputTokens":7,"outputTokens":5,"totalTokens":12}}));
     assert_eq!(end.events.iter().filter(|e| matches!(e.event, AgentEvent::TurnEnded { .. })).count(), 1);
-    assert!(end.events.iter().any(|e| matches!(&e.event,AgentEvent::MessageUnconfirmed {key} if key.as_str()=="clarify")));
+    assert!(!end.events.iter().any(|e| matches!(e.event, AgentEvent::MessageUnconfirmed { .. })));
+    assert!(matches!(&expire(&mut a).events[0].event,AgentEvent::MessageUnconfirmed {key} if key.as_str()=="clarify"));
     assert!(end.events.iter().any(|e| matches!(&e.event,AgentEvent::TurnUsage {usage,..} if usage.total==Some(12))));
     assert!(frame(&mut a, json!({"id":wire(&first)["id"],"result":{}})).events.is_empty());
     assert!(a.is_idle());
@@ -335,4 +336,281 @@ fn attachment_media_matches_exact_message_path_and_capabilities() {
     assert_eq!(parts[3]["resource"]["blob"], "AQID");
     assert_eq!(parts[4]["resource"]["mimeType"], "video/mp4");
     assert_eq!(parts[5]["type"], "resource_link");
+}
+
+fn session_update(a: &mut AntigravityAdapter, update: Value) -> Outbox {
+    frame(a, json!({"method":"session/update","params":{"sessionId":"upstream","update":update}}))
+}
+
+fn say(a: &mut AntigravityAdapter, message: Option<&str>, text: &str) -> Outbox {
+    let mut update = json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
+    if let Some(id) = message {
+        update["messageId"] = json!(id);
+    }
+    session_update(a, update)
+}
+
+fn command_request(id: u64, tool: &str) -> Value {
+    json!({"id":id,"method":"session/request_permission","params":{"sessionId":"upstream","toolCall":{"toolCallId":tool,"kind":"execute","title":"run","rawInput":{"command":"echo"}},"options":[{"optionId":"y","kind":"allow_once","name":"Allow"},{"optionId":"n","kind":"reject_once","name":"Deny"}]}})
+}
+
+fn requested(out: &Outbox) -> Option<&ApprovalRequest> {
+    out.events.iter().find_map(|e| if let AgentEvent::ApprovalRequested(request) = &e.event { Some(request) } else { None })
+}
+
+fn finished(mode: PermissionMode) -> AntigravityAdapter {
+    let (mut a, _) = open(init(), options("alpha", "low", Modes::wire(mode).unwrap()));
+    command(&mut a, send(mode));
+    a.written(&NativeId::from("first"), &mut Outbox::default());
+    assert!(!a.is_idle());
+    reply(&mut a, json!({"stopReason":"end_turn"}));
+    assert!(a.is_idle() && a.response_deadline().is_none());
+    a
+}
+
+fn expire(a: &mut AntigravityAdapter) -> Outbox {
+    let mut out = Outbox::default();
+    let end = a.response_deadline().unwrap();
+    a.expire_response(end, &mut out);
+    out
+}
+
+#[test]
+fn work_after_a_turn_opens_an_agent_turn_and_asks_the_user() {
+    let mut a = finished(PermissionMode::Ask);
+    let late = say(&mut a, None, "background task finished");
+    assert!(matches!(&late.events[0].event, AgentEvent::TurnStarted { origin: TurnOrigin::Worker { .. }, .. }));
+    assert!(!late.events.iter().any(|e| matches!(e.event, AgentEvent::MessageAccepted { .. })));
+    assert!(late.events.iter().any(|e| matches!(&e.event, AgentEvent::TextDelta { text, .. } if &**text == "background task finished")));
+    let quiet = a.response_deadline().unwrap();
+    assert!(quiet <= Instant::now() + Duration::from_secs(10));
+    let tool = session_update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"bg","kind":"execute","title":"run","rawInput":{"command":"echo"},"status":"in_progress"}));
+    assert!(tool.events.iter().any(|e| matches!(e.event, AgentEvent::OperationStarted { .. })));
+    assert!(a.response_deadline().unwrap() > quiet + Duration::from_secs(60));
+    let ask = frame(&mut a, command_request(77, "bg"));
+    assert!(ask.lines.is_empty());
+    let id = requested(&ask).unwrap().id;
+    assert!(a.response_deadline().is_none() && !a.is_idle());
+    let allow = command(&mut a, AgentCommand::ResolveApproval { id, option: "y".into(), answers: Answers::default(), note: None });
+    assert_eq!(wire(&allow)["result"]["outcome"]["optionId"], "y");
+    let busy = command(&mut a, send(PermissionMode::Ask));
+    assert!(matches!(busy.events[0].event, AgentEvent::CommandRejected { reason: RejectReason::Busy, .. }));
+    assert!(steer(&mut a, "second", "clarify").lines.is_empty());
+    session_update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"bg","status":"completed"}));
+    let end = expire(&mut a);
+    assert!(matches!(end.events.last().unwrap().event, AgentEvent::TurnEnded { outcome: TurnOutcome::Completed, .. }));
+    assert!(a.is_idle() && a.response_deadline().is_none());
+    assert_eq!(wire(&command(&mut a, send(PermissionMode::Ask)))["method"], "session/prompt");
+}
+
+#[test]
+fn a_permission_alone_opens_an_agent_turn_even_for_a_tool_left_running() {
+    let mut a = active();
+    session_update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"left","kind":"execute","title":"run","rawInput":{"command":"echo"},"status":"in_progress"}));
+    session_update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"done","kind":"execute","title":"run","rawInput":{"command":"echo"},"status":"completed"}));
+    reply(&mut a, json!({"stopReason":"end_turn"}));
+    let ask = frame(&mut a, command_request(5, "left"));
+    assert!(matches!(ask.events[0].event, AgentEvent::TurnStarted { .. }));
+    let id = requested(&ask).unwrap().id;
+    let turn = a.acp.turn.as_ref().unwrap().id.clone();
+    let stop = command(&mut a, AgentCommand::Interrupt { turn });
+    let lines = stop.lines.iter().map(|line| serde_json::from_slice::<Value>(&line.bytes).unwrap()).collect::<Vec<_>>();
+    assert_eq!(lines[0]["method"], "session/cancel");
+    assert_eq!(lines[1]["result"]["outcome"]["outcome"], "cancelled");
+    assert!(stop.events.iter().any(|e| matches!(&e.event, AgentEvent::ApprovalResolved { id: closed, resolution: ApprovalResolution::Withdrawn } if *closed == id)));
+    assert!(a.response_deadline().unwrap() <= Instant::now() + Duration::from_secs(2));
+    let end = expire(&mut a);
+    assert!(matches!(end.events.last().unwrap().event, AgentEvent::TurnEnded { outcome: TurnOutcome::Interrupted, .. }));
+    assert!(requested(&frame(&mut a, command_request(6, "done"))).is_none());
+}
+
+#[test]
+fn trailing_bookkeeping_after_a_turn_opens_nothing() {
+    let mut a = active();
+    session_update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"left","kind":"execute","title":"run","rawInput":{"command":"echo"},"status":"in_progress"}));
+    reply(&mut a, json!({"stopReason":"end_turn"}));
+    for update in [
+        json!({"sessionUpdate":"plan","entries":[{"content":"Done","status":"completed"}]}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"left","status":"completed"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"left","title":"run","status":"completed"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"unknown","status":"completed"}),
+        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n"}}),
+        json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"echo"}}),
+    ] {
+        assert!(session_update(&mut a, update.clone()).events.is_empty(), "{update}");
+    }
+    assert!(a.is_idle());
+}
+
+#[test]
+fn background_work_during_settings_is_kept_until_the_prompt_is_written() {
+    for accepted in [true, false] {
+        let mut a = finished(PermissionMode::Ask);
+        let setting = command(&mut a, send(PermissionMode::Plan));
+        assert_eq!(wire(&setting)["params"]["value"], "plan");
+        assert!(say(&mut a, None, "late").events.is_empty());
+        let held = frame(&mut a, command_request(8, "bg"));
+        assert!(held.events.is_empty() && held.lines.is_empty());
+        let answered = reply(&mut a, options("alpha", "low", if accepted { "plan" } else { "default" }));
+        let mut shown = Outbox::default();
+        if accepted {
+            assert_eq!(wire(&answered)["method"], "session/prompt");
+            a.written(&NativeId::from("first"), &mut shown);
+        } else {
+            assert!(answered.events.iter().any(|e| matches!(e.event, AgentEvent::CommandRejected { .. })));
+            shown = answered;
+        }
+        assert!(shown.events.iter().any(|e| matches!(&e.event, AgentEvent::TextDelta { text, .. } if &**text == "late")));
+        assert!(requested(&shown).is_some());
+        let agent = shown.events.iter().any(|e| matches!(e.event, AgentEvent::TurnStarted { origin: TurnOrigin::Worker { .. }, .. }));
+        assert_eq!(agent, !accepted);
+    }
+}
+
+#[test]
+fn late_steering_reply_is_accepted_within_a_bounded_wait() {
+    let mut a = active();
+    let sent = steer(&mut a, "clarify", "clarify");
+    let end = reply(&mut a, json!({"stopReason":"end_turn"}));
+    assert!(!end.events.iter().any(|e| matches!(e.event, AgentEvent::MessageUnconfirmed { .. })));
+    assert!(!a.is_idle() && a.response_deadline().unwrap() <= Instant::now() + Duration::from_secs(5));
+    let late = frame(&mut a, json!({"id":wire(&sent)["id"],"result":{"stopReason":"end_turn"}}));
+    assert!(matches!(&late.events[0].event, AgentEvent::MessageAccepted { key } if key.as_str() == "clarify"));
+    assert!(a.is_idle() && a.response_deadline().is_none());
+    let mut a = active();
+    let sent = steer(&mut a, "clarify", "clarify");
+    reply(&mut a, json!({"stopReason":"end_turn"}));
+    let expired = expire(&mut a);
+    assert!(expired.lines.is_empty());
+    assert!(matches!(&expired.events[0].event, AgentEvent::MessageUnconfirmed { key } if key.as_str() == "clarify"));
+    assert!(frame(&mut a, json!({"id":wire(&sent)["id"],"result":{"stopReason":"end_turn"}})).events.is_empty());
+    assert!(a.is_idle());
+    let mut a = active();
+    steer(&mut a, "clarify", "clarify");
+    reply(&mut a, json!({"stopReason":"end_turn"}));
+    let mut lost = Outbox::default();
+    a.exited(Some(1), "", &mut lost);
+    assert!(lost.events.iter().any(|e| matches!(e.event, AgentEvent::MessageUnconfirmed { .. })));
+}
+
+#[test]
+fn steering_follows_the_verified_version_and_newer() {
+    for (version, expected) in [
+        ("1.6.7", true),
+        ("1.6.8", true),
+        ("1.6.10", true),
+        ("1.10.0", true),
+        ("2.0.0", true),
+        ("v1.7.0", true),
+        ("1.6.8-rc.1", true),
+        ("1.6.7+build", true),
+        ("1.6.7-rc.1", false),
+        ("1.6.6", false),
+        ("1.5.99", false),
+        ("0.9.9", false),
+        ("1.6", false),
+        ("latest", false),
+    ] {
+        let mut hello = init();
+        hello["agentInfo"]["version"] = json!(version);
+        let (_, ready) = open(hello, json!({}));
+        assert!(ready.events.iter().any(|e| matches!(&e.event, AgentEvent::Ready(ready) if ready.capabilities.steer == expected)), "{version}");
+    }
+}
+
+#[test]
+fn a_stricter_mode_keeps_the_turn_and_a_looser_one_ends_it() {
+    let notice = |mode: &str| json!({"sessionUpdate":"current_mode_update","currentModeId":mode});
+    let config = |mode: &str| {
+        let mut update = options("alpha", "low", mode);
+        update["sessionUpdate"] = json!("config_option_update");
+        update
+    };
+    for (granted, modes, kept) in [
+        (PermissionMode::Auto, vec!["default"], true),
+        (PermissionMode::Auto, vec!["accept-edits", "plan", "auto"], true),
+        (PermissionMode::Ask, vec!["plan", "default"], true),
+        (PermissionMode::Plan, vec!["default"], false),
+        (PermissionMode::Ask, vec!["plan", "accept-edits"], false),
+        (PermissionMode::AcceptEdits, vec!["auto"], false),
+        (PermissionMode::Auto, vec!["unknown"], false),
+        (PermissionMode::Auto, vec!["full"], false),
+    ] {
+        for update in [&notice as &dyn Fn(&str) -> Value, &config] {
+            let (mut a, _) = open(init(), options("alpha", "low", Modes::wire(granted).unwrap()));
+            command(&mut a, send(granted));
+            a.written(&NativeId::from("first"), &mut Outbox::default());
+            let out = modes.iter().map(|mode| session_update(&mut a, update(mode))).last().unwrap();
+            assert_eq!(!a.acp.closed, kept, "{granted:?} {modes:?}");
+            assert_eq!(out.events.iter().any(|e| matches!(e.event, AgentEvent::SettingsApplied(_))), kept);
+        }
+    }
+}
+
+#[test]
+fn a_mode_the_cli_lacks_stops_the_first_message() {
+    let (mut a, _) = open(init(), options("alpha", "low", "default"));
+    assert_eq!(wire(&command(&mut a, send(PermissionMode::Plan)))["params"]["value"], "plan");
+    assert_eq!(wire(&reply(&mut a, options("alpha", "low", "plan")))["method"], "session/prompt");
+    for state in [json!({}), json!({"modes":{"currentModeId":"default","availableModes":[{"id":"default"}]}})] {
+        let (mut a, _) = open(init(), state);
+        let out = command(&mut a, send(PermissionMode::Plan));
+        assert!(out.lines.is_empty());
+        assert!(matches!(&out.events[0].event, AgentEvent::CommandRejected { message: Some(_), detail: Some(text), .. } if text.contains("does not offer")));
+    }
+}
+
+#[test]
+fn a_new_message_id_starts_a_new_block() {
+    let mut a = active();
+    let key = |out: &Outbox| out.events.iter().find_map(|e| if let AgentEvent::TextDelta { key, .. } = &e.event { Some(key.clone()) } else { None }).unwrap();
+    let first = key(&say(&mut a, Some("m1"), "Looking"));
+    assert_eq!(key(&say(&mut a, Some("m1"), ".")), first);
+    assert_eq!(key(&say(&mut a, None, " ")), first);
+    let next = say(&mut a, Some("m2"), "Done.");
+    assert!(matches!(&next.events[0].event, AgentEvent::TextClosed { key } if *key == first));
+    assert_ne!(key(&next), first);
+}
+
+fn ask_form(message: &str, properties: Value) -> (AntigravityAdapter, Outbox) {
+    let mut a = active();
+    let required = properties.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    let out = frame(&mut a, json!({"method":"elicitation/create","id":9,"params":{"sessionId":"upstream","mode":"form","message":message,"requestedSchema":{"type":"object","properties":properties,"required":required}}}));
+    (a, out)
+}
+
+#[test]
+fn closed_questions_may_mention_secrets_but_free_fields_may_not_ask_for_them() {
+    let closed = json!({"q0":{"type":"string","enum":["API key","Password hash"]},"q1":{"type":"array","items":{"type":"string","enum":["A","B"]}},"q2":{"type":"boolean"}});
+    for message in ["Which password hashing algorithm should I use?", "Where should the secret rotation job run?", "Use the API from https://example.com/docs?", "Какой токен использовать?"] {
+        let (mut a, out) = ask_form(message, closed.clone());
+        let id = requested(&out).unwrap().id;
+        let answers = Answers([("q0".into(), vec!["API key".into()]), ("q1".into(), vec!["A".into()]), ("q2".into(), vec!["true".into()])].into());
+        let sent = command(&mut a, AgentCommand::ResolveApproval { id, option: "accept".into(), answers, note: None });
+        assert_eq!(wire(&sent)["result"]["content"]["q0"], "API key", "{message}");
+        for open in [json!({"q0":{"type":"string"}}), json!({"q0":{"type":"integer"}}), json!({"q0":{"type":"string","enum":["A"]},"q1":{"type":"string"}})] {
+            let (_, out) = ask_form(message, open);
+            assert!(requested(&out).is_none(), "{message}");
+        }
+    }
+    let (_, out) = ask_form("Continue?", json!({"q0":{"type":"string","description":"Enter the recovery code"}}));
+    assert!(requested(&out).is_none());
+    let (_, out) = ask_form("Found password=synthetic-value. Keep it?", closed);
+    assert!(requested(&out).is_none());
+}
+
+#[test]
+fn number_and_length_limits_read_as_a_sentence() {
+    for (property, en, ru) in [
+        (json!({"type":"integer","minimum":1,"maximum":8}), "Integer from 1 to 8", "Целое от 1 до 8"),
+        (json!({"type":"number","minimum":0.5}), "Number at least 0.5", "Число не меньше 0.5"),
+        (json!({"type":"integer"}), "Integer", "Целое"),
+        (json!({"type":"string","maxLength":20}), "Number of characters: at most 20", "Символов: не больше 20"),
+        (json!({"type":"array","minItems":1,"maxItems":2,"items":{"type":"string","enum":["A","B"]}}), "Number of choices: from 1 to 2", "Вариантов: от 1 до 2"),
+    ] {
+        let (_, out) = ask_form("Set it", json!({"q0":property}));
+        let ApprovalSubject::Questions(questions) = &requested(&out).unwrap().subject else { panic!() };
+        assert_eq!(syntra_core::phrase::pick(&questions[0].text, false), format!("Set it\n{en}"));
+        assert_eq!(syntra_core::phrase::pick(&questions[0].text, true), format!("Set it\n{ru}"));
+    }
 }

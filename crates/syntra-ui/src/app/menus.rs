@@ -813,11 +813,21 @@ impl App {
                                 rows.push(Item::new(format!("{} · {}", t(L::Applied), l.provider_permission(m.provider.is_acp(), applied)), A::Disabled).decor(Decor::Diagnostic));
                             }
                             if m.provider == ProviderKind::ANTIGRAVITY && c.status.acp_modes.is_empty() {
-                                let hint = if l.0 { "Действует политика CLI. Доступные режимы появятся после подключения." } else { "CLI policy applies. Available modes appear after connecting." };
+                                let hint = if m.settings.permissions != PermissionMode::Ask {
+                                    if l.0 {
+                                        "Режим включится до первого сообщения. Остальные режимы появятся после подключения."
+                                    } else {
+                                        "The mode is set before the first message. Other modes appear after connecting."
+                                    }
+                                } else if l.0 {
+                                    "Действует политика CLI. Доступные режимы появятся после подключения."
+                                } else {
+                                    "CLI policy applies. Available modes appear after connecting."
+                                };
                                 rows.push(Item::new(hint, A::Disabled).decor(Decor::Footnote));
                             }
                             for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Auto, PermissionMode::Plan, PermissionMode::ReadOnly, PermissionMode::Full] {
-                                if !m.provider.supports_permission(mode) || m.provider == ProviderKind::ANTIGRAVITY && !c.status.acp_modes.contains(&mode) {
+                                if !m.provider.supports_permission(mode) || m.provider == ProviderKind::ANTIGRAVITY && mode != PermissionMode::Ask && mode != m.settings.permissions && !c.status.acp_modes.contains(&mode) {
                                     continue;
                                 }
                                 let active = mode == effective;

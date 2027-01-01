@@ -116,8 +116,10 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
     let missing = panel.incomplete == Some((block, card.data.page));
     let closed = live.is_none() && card.data.structured && !card.data.form;
     card.closure_shown |= closed && !missing && !sending;
-    let empty_other = card.fields.get(card.data.page).is_some_and(|f| f.other && f.editor.draft.text.trim().is_empty());
-    let title = if empty_other && (!closed || missing) {
+    let empty_other = card.empty_answer();
+    let title = if empty_other && card.plain(card.data.page) {
+        ui.say("Type an answer", "Введите ответ")
+    } else if empty_other && (!closed || missing) {
         ui.say("Type an answer or choose an option", "Введите ответ или выберите вариант")
     } else if missing {
         ui.say("Answer required", "Заполните ответ")
@@ -214,6 +216,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
     for row in rows {
         let r = Rect::new(body.x, y, w, row.h);
         y += row.h;
+        let plain = card.plain(row.index);
         let field = &mut card.fields[row.index];
         if r.bottom() <= body.y || r.y >= body.bottom() {
             if row.text.is_empty() {
@@ -247,9 +250,11 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
             let active = focus == Some(&Action::Field(f)) && !sending;
             let multiple = card.data.items[row.index].multiple;
             let toggle = action(Op::ToggleOther(row.index));
-            answer_row(ui, bounds, field.other, active || focus == Some(&toggle), ui.hovered(bounds) && ui.hovered(body) && !sending);
+            answer_row(ui, bounds, field.other && !plain, active || focus == Some(&toggle), ui.hovered(bounds) && ui.hovered(body) && !sending);
             let mark = Rect::new(bounds.x + 7. * k, bounds.y + bounds.h / 2. - 8. * k, 16. * k, 16. * k);
-            crate::transcript::icons::Glyph::Choice { multiple: card.data.items[row.index].multiple, selected: field.other }.draw(ui, mark, if field.other { p.accent } else { p.secondary }, false);
+            if !plain {
+                crate::transcript::icons::Glyph::Choice { multiple: card.data.items[row.index].multiple, selected: field.other }.draw(ui, mark, if field.other { p.accent } else { p.secondary }, false);
+            }
             let mut input = bounds;
             if multiple {
                 let w = 29. * k;
@@ -259,13 +264,18 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
                 input.x += w;
                 input.w = (input.w - w).max(k);
             }
-            let hint = ui.say("Other", "Другое");
-            if let Some(caret) = field.editor.draw(ui, Rect::new(bounds.x + 29. * k, bounds.y + 5. * k, (bounds.w - 38. * k).max(1.), bounds.h - 10. * k), active, hint) {
+            let (hint, name, left) = if plain {
+                let answer = ui.say("Your answer", "Ваш ответ");
+                (answer, answer, 9. * k)
+            } else {
+                (ui.say("Other", "Другое"), ui.say("Your answer · Other", "Ваш ответ · Другое"), 29. * k)
+            };
+            if let Some(caret) = field.editor.draw(ui, Rect::new(bounds.x + left, bounds.y + 5. * k, (bounds.w - left - 9. * k).max(1.), bounds.h - 10. * k), active, hint) {
                 *ime = Some(caret);
             }
-            if let Some(n) = sf.put(input, if sending { Action::Disabled } else { Action::Field(f) }, Role::Edit, ui.say("Your answer · Other", "Ваш ответ · Другое")) {
+            if let Some(n) = sf.put(input, if sending { Action::Disabled } else { Action::Field(f) }, Role::Edit, name) {
                 field.editor.describe(n, composer::EXPOSED_DRAFT);
-                n.selected = Some(field.other);
+                n.selected = (!plain).then_some(field.other);
                 n.help = Some(
                     if last {
                         ui.say("Enter to submit · Shift+Enter for a new line", "Enter — отправить · Shift+Enter — новая строка")

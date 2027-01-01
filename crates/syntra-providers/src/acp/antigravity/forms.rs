@@ -52,37 +52,36 @@ pub(in crate::acp) fn hint(property: &Value) -> Option<String> {
     if ["format", "const", "pattern", "multipleOf", "exclusiveMinimum", "exclusiveMaximum", "allOf", "not"].iter().any(|key| property.get(key).is_some()) {
         return None;
     }
-    let kind = match field(property, "type") {
+    let (label, min, max) = match field(property, "type") {
         "integer" | "number" => {
             if ["enum", "oneOf", "anyOf"].iter().any(|key| property.get(key).is_some()) {
                 return None;
             }
             limits(property)?;
-            let label = if property["type"] == "integer" { phrase!("Integer", "Целое число") } else { phrase!("Number", "Число") };
-            (label, "minimum", "maximum")
+            (if property["type"] == "integer" { phrase!("Integer", "Целое") } else { phrase!("Number", "Число") }, "minimum", "maximum")
         }
         "array" => {
             range(property, "minItems", "maxItems", 32)?;
-            (phrase!("Choices", "Варианты"), "minItems", "maxItems")
+            (phrase!("Number of choices:", "Вариантов:"), "minItems", "maxItems")
         }
         "string" => {
             range(property, "minLength", "maxLength", 16 << 10)?;
             if property.get("minLength").is_none() && property.get("maxLength").is_none() {
                 return Some(String::new());
             }
-            (phrase!("Characters", "Символы"), "minLength", "maxLength")
+            (phrase!("Number of characters:", "Символов:"), "minLength", "maxLength")
         }
         "boolean" => return Some(String::new()),
         _ => return None,
     };
-    let mut text = format!("\n{}", kind.0);
-    if let Some(min) = property.get(kind.1) {
-        text.push_str(&format!(" ≥ {min}"));
-    }
-    if let Some(max) = property.get(kind.2) {
-        text.push_str(&format!(" ≤ {max}"));
-    }
-    Some(text)
+    let limits = match (property.get(min), property.get(max)) {
+        (Some(min), Some(max)) => format!(" {} {min} {} {max}", phrase!("from", "от"), phrase!("to", "до")),
+        (Some(min), None) => format!(" {} {min}", phrase!("at least", "не меньше")),
+        (None, Some(max)) => format!(" {} {max}", phrase!("at most", "не больше")),
+        (None, None) if property["type"] == "array" => return Some(String::new()),
+        (None, None) => String::new(),
+    };
+    Some(format!("\n{label}{limits}"))
 }
 
 pub(in crate::acp) fn number(property: &Value, text: &str) -> Option<Value> {

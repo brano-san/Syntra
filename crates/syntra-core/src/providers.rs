@@ -3,6 +3,9 @@ use crate::event::{ModelInfo, ProviderKind};
 use crate::records::{ProjectModel, SessionMeta, Settings};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DefaultAccess {
@@ -153,7 +156,8 @@ impl ProviderKind {
     }
 
     pub fn switched_access(self, current: PermissionMode, inherited_full: bool) -> PermissionMode {
-        if self.is_acp() || current == PermissionMode::Full && !inherited_full {
+        let negotiated = self == Self::ANTIGRAVITY && current != PermissionMode::Full;
+        if self.is_acp() && !negotiated || current == PermissionMode::Full && !inherited_full {
             PermissionMode::Ask
         } else if self.supports_permission(current) {
             current
@@ -246,7 +250,7 @@ impl Settings {
                 _ => None,
             },
             effort: profile.effort,
-            permissions: if provider.is_acp() { PermissionMode::Ask } else { self.default_access.into() },
+            permissions: provider.switched_access(self.default_access.into(), true),
             fast: false,
         };
         settings.resolve_model(provider, models);

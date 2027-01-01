@@ -37,7 +37,7 @@ pub(super) fn full(path: &str, base: &str) -> String {
 
 pub(crate) fn input<'a>(op: &'a Operation, root: &str, ru: bool) -> std::borrow::Cow<'a, str> {
     let raw = op.input.as_deref().unwrap_or_default();
-    if op.invocation == Some(Invocation::CommandLine) {
+    if op.invocation == Some(Invocation::CommandLine) && !(op.kind == OperationKind::Command && raw.starts_with('{')) {
         return raw.into();
     }
     if raw.len() <= 65536 && raw.trim_start().starts_with('{') {
@@ -526,7 +526,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             self.button(self.rect(24.), format!("{} {}", self.say("Show more", "Показать ещё"), changes.len() - limit), Action::More(block, index));
             self.y += self.px(24.);
         }
-        if has_diff && op.input.is_some() {
+        let wrapped = is_command(op) && op.invocation == Some(Invocation::CommandLine) && op.input.as_deref().is_some_and(|raw| raw.starts_with('{') && raw != input(op, &self.context.root.path, self.ui.russian));
+        if (has_diff || wrapped) && op.input.is_some() {
             let name = self.say("Copy tool input", "Копировать входные данные");
             let width = (self.ui.measure(name, TextRole::Caption) + self.px(16.)).min(self.w);
             self.button(Rect::new(0., self.y, width, self.px(24.)), name, Action::RawInput(block, index));

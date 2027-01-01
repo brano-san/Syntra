@@ -361,12 +361,18 @@ fn every_agent_uses_isolated_stdio_and_survives_two_turns_in_session_state() {
             }
             apply(result(&mut a, json!({"stopReason":"end_turn"})));
             assert!(result(&mut a, json!({"stopReason":"end_turn"})).events.is_empty());
-            assert!(update(&mut a, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"late"}})).events.is_empty());
+            assert!(a.is_idle());
+            apply(update(&mut a, told("late")));
+            assert!(!a.is_idle());
+            let mut settled = Outbox::default();
+            let end = a.response_deadline().unwrap();
+            a.expire_response(end, &mut settled);
+            apply(settled);
             assert!(a.is_idle());
         }
-        assert_eq!(state.status().finished_turns, 2);
+        assert_eq!(state.status().finished_turns, 4);
         let answers = state.transcript().live().filter_map(|b| if let Body::Assistant { text, complete: true, .. } = &b.body { Some(text.as_str()) } else { None }).collect::<Vec<_>>();
-        assert_eq!(answers, ["ok0", "ok1"]);
+        assert_eq!(answers, ["ok0", "late", "ok1", "late"]);
     }
 }
 
@@ -677,7 +683,10 @@ fn elicitation_validates_and_maps_display_labels_to_enum_values() {
     assert!(command(&mut a, submit("unlisted")).lines.is_empty());
     assert_eq!(wire(&command(&mut a, submit("Cargo")))["result"], json!({"action":"accept","content":{"pm":"cargo"}}));
     req["id"] = json!("unsafe");
-    req["params"]["message"] = json!("What is the password?");
+    req["params"]["message"] = json!("Which password manager?");
+    assert!(frame(&mut a, req.clone()).lines.is_empty());
+    req["id"] = json!("free");
+    req["params"]["requestedSchema"]["properties"]["pm"] = json!({"type":"string"});
     assert_eq!(wire(&frame(&mut a, req))["result"]["action"], "cancel");
 }
 
@@ -1867,5 +1876,125 @@ fn exit_during_a_turn_leaves_one_unknown_record() {
         let mut exited = Outbox::default();
         a.exited(Some(1), "", &mut exited);
         crate::tests::assert_exit_closes_the_turn_once(SID, LINK, vec![open, sent, began, exited]);
+    }
+}
+
+fn told(text: &str) -> Value {
+    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}})
+}
+
+#[test]
+fn every_agent_shows_work_that_arrives_after_its_turn() {
+    for &agent in AcpAgent::ALL {
+        let (mut a, _) = ready(agent, config("ollama/qwen:14b"));
+        let sent = command(&mut a, send(Some("ollama/qwen:14b")));
+        a.written(sent.lines[0].message.as_ref().unwrap(), &mut Outbox::default());
+        update(&mut a, told("first"));
+        result_frame(&mut a);
+        let mut state = SessionState::new(SID, Default::default());
+        state.connecting(LINK);
+        for event in update(&mut a, told("later")).events.into_iter().chain(frame(&mut a, permission(json!(3))).events) {
+            assert!(state.apply(SessionEvent { session: event.session, scope: event.scope, event: event.event, connection: LINK, at_ms: 1 }));
+        }
+        assert_eq!(state.status().approvals.len(), 1, "{agent:?}");
+        assert!(matches!(state.status().turn.as_ref().unwrap().origin, TurnOrigin::Worker { .. }));
+        assert!(a.response_deadline().is_none());
+        assert!(command(&mut a, send(None)).lines.is_empty());
+    }
+}
+
+#[test]
+fn replay_that_trails_a_loaded_session_is_not_output() {
+    let mut a = AcpAdapter::new(AcpAgent::Kimi, LINK, SID, SessionSpec { open: Open::Resume("chat".into()), ..spec() });
+    assert_eq!(wire(&initialize(&mut a, json!({"loadSession":true})))["method"], "session/load");
+    assert!(update(&mut a, told("history")).events.is_empty());
+    result(&mut a, json!({}));
+    assert!(update(&mut a, told("history")).events.is_empty());
+    assert!(a.is_idle());
+    let sent = command(&mut a, send(None));
+    a.written(sent.lines[0].message.as_ref().unwrap(), &mut Outbox::default());
+    result_frame(&mut a);
+    assert!(!update(&mut a, told("new")).events.is_empty());
+}
+
+#[test]
+fn late_subagent_output_of_a_finished_parent_opens_no_turn() {
+    let mut a = active();
+    result_frame(&mut a);
+    let mut child = told("child");
+    child["_meta"] = json!({"parentToolCallId":"gone","agent":{"kind":"subagent"}});
+    assert!(update(&mut a, child).events.is_empty());
+    assert!(a.is_idle());
+}
+
+#[test]
+fn text_fast_path_matches_the_full_parser() {
+    let base = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":told("plain")}});
+    let with = |path: &str, value: Value| {
+        let mut frame = base.clone();
+        *frame.pointer_mut(path).unwrap() = value;
+        frame
+    };
+    let mut meta = base.clone();
+    meta["params"]["update"]["_meta"] = json!({"agent":{"kind":"subagent"}});
+    let mut named = base.clone();
+    named["params"]["update"]["messageId"] = json!("m1");
+    let mut odd = base.clone();
+    odd["params"]["update"]["messageId"] = json!(7);
+    let frames = [
+        (base.clone(), true),
+        (named, true),
+        (with("/params/update/content/text", json!("quote \" slash \\ line\nпривет 🙂")), true),
+        (with("/params/update/content/text", json!("")), true),
+        (with("/params/update/content/text", json!("a\u{1e}b\u{1f}c")), false),
+        (with("/params/sessionId", json!("other")), false),
+        (with("/params/update/content", json!({"type":"image"})), false),
+        (with("/params/update/sessionUpdate", json!("agent_thought_chunk")), false),
+        (with("/jsonrpc", json!("1.0")), false),
+        (meta, false),
+        (odd, false),
+    ];
+    let seen = |out: &Outbox| out.events.iter().map(|e| if let AgentEvent::TextDelta { text, .. } = &e.event { format!("{:?} {text}", e.scope) } else { format!("{:?}", std::mem::discriminant(&e.event)) }).collect::<Vec<_>>();
+    for (frame, quick) in frames {
+        let line = encode(frame.clone());
+        let (mut fast, mut full, mut whole) = (active(), active(), active());
+        let (mut a, mut b, mut c) = (Outbox::default(), Outbox::default(), Outbox::default());
+        assert_eq!(fast.text_delta(&line, &mut a), quick, "{frame}");
+        let parsed = full.decode(&line, &mut b).unwrap();
+        full.receive(parsed, &mut b);
+        whole.line(1, &line, &mut c);
+        assert_eq!(seen(&b), seen(&c), "{frame}");
+        if quick {
+            assert_eq!(seen(&a), seen(&b), "{frame}");
+        }
+        assert_eq!(full.closed, whole.closed);
+    }
+    let mut broken = encode(base);
+    broken.extend_from_slice(b"}");
+    let mut a = active();
+    a.line(1, &broken, &mut Outbox::default());
+    assert!(a.closed);
+}
+
+#[test]
+fn approval_labels_repeat_only_when_they_add_information() {
+    for (kind, name, shown) in [
+        ("allow_once", "Allow once", false),
+        ("allow_once", "Allow", false),
+        ("allow_once", "Allow once for src/", true),
+        ("reject_once", "Deny once", false),
+        ("reject_once", "Reject", false),
+        ("reject_once", "Reject and explain", true),
+        ("reject_always", "Always deny", false),
+    ] {
+        let mut a = active();
+        let mut req = permission(json!(1));
+        let mut choices = vec![json!({"optionId":"x","kind":kind,"name":name})];
+        if kind == "allow_once" {
+            choices.push(json!({"optionId":"no","kind":"reject_once","name":"Reject"}));
+        }
+        req["params"]["options"] = json!(choices);
+        let out = frame(&mut a, req);
+        assert_eq!(question(&out).options[0].detail.as_deref(), shown.then_some(name), "{name}");
     }
 }
