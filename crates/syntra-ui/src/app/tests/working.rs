@@ -726,3 +726,71 @@ fn chats_interrupted_by_a_shutdown_are_listed_directly_until_viewed() {
     assert!(!a.chats[&first].interrupted);
     let _ = draft;
 }
+
+fn permission(serial: u32, questions: bool) -> PendingApproval {
+    let subject = if questions { ApprovalSubject::Questions(vec![]) } else { ApprovalSubject::Command { command: "cargo test".into(), cwd: None, kind: CommandRequest::Run, extra: vec![] } };
+    let request = ApprovalRequest { id: ApprovalId { connection: ConnectionId(12), serial }, operation: None, blocking: true, subject, reason: None, options: vec![ApprovalOption { id: "allow".into(), kind: ApprovalChoice::AllowOnce, detail: None }] };
+    PendingApproval { request, block: BlockId(1), worker: None, answered: false, failures: 0 }
+}
+
+fn ask(a: &mut App, session: SessionId, questions: bool) {
+    update(a, session, vec![Change::Status(Box::new(SessionStatus { connection: Some(ConnectionId(12)), approvals: vec![permission(1, questions)], ..Default::default() }))]);
+}
+
+#[test]
+fn chats_waiting_for_the_user_come_first_among_kept_results() {
+    use navigation::WorkRow::{Chat as Row, More};
+    use syntra_core::records::WorkResult;
+    for interrupted in [true, false] {
+        let (mut a, [_, first, second, waiting]) = panes();
+        for id in [first, second] {
+            let view = ViewState { interrupted, work_result: Some(if interrupted { WorkResult::Dismissed } else { WorkResult::Done }), ..Default::default() };
+            let chat = Chat::stored(StoredSession { meta: a.chats[&id].meta.clone(), revision: 3, blocks: 0, workers: Default::default(), draft: Default::default(), view });
+            a.chats.insert(id, chat);
+        }
+        a.rebuild_sidebar();
+        let kept = a.navigation.work_preview(620., 26., 65., None);
+        assert_eq!(kept.len(), 2);
+        ask(&mut a, waiting, false);
+        a.rebuild_sidebar();
+        let nav = &a.navigation;
+        assert_eq!(nav.work_preview(620., 26., 65., None).as_slice(), [Row(waiting), kept[0], kept[1]]);
+        assert_eq!(nav.work_preview(620., 26., 65., Some(2)).as_slice(), [Row(waiting), kept[0], More(1)]);
+        assert_eq!(nav.work_preview(91., 26., 65., None).as_slice(), [Row(waiting), More(2)]);
+        update(&mut a, waiting, vec![Change::Status(Box::default())]);
+        a.rebuild_sidebar();
+        assert_eq!(a.navigation.work_preview(620., 26., 65., Some(2)), kept);
+    }
+}
+
+#[test]
+fn the_remainder_names_requests_that_do_not_fit() {
+    for (language, approval, both) in [(Language::English, "2 more · 1 needs approval", "3 more · 2 waiting for you"), (Language::Russian, "Ещё 2 · 1 ждёт разрешения", "Ещё 3 · 2 ждут вас")] {
+        let (mut a, [_, first, second, third]) = panes();
+        a.settings.language = language;
+        a.settings.working_limit = WorkingLimit::Count(1);
+        for id in [first, second] {
+            ask(&mut a, id, false);
+        }
+        update(&mut a, third, vec![result(TurnOutcome::Completed)]);
+        frame(&mut a, 1280.);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.name == approval), "{:?}", a.navigation.work_rows);
+        let shown = a.navigation.work_lines[0];
+        let card = button(&a, &Action::Working(shown));
+        a.pointer = Some((card.x + 10., card.y + 10.));
+        ask(&mut a, third, true);
+        let fourth = a.current().unwrap();
+        update(&mut a, fourth, vec![Change::Workers(Workers::restore(vec![worker("agent", "Build", WorkerKind::Agent, None)]))]);
+        a.pointer = None;
+        frame(&mut a, 1280.);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.name == both), "{:?}", a.navigation.working);
+    }
+    let text = |russian, n, requests| navigation::more_work(Lang(russian), n, requests);
+    assert_eq!(text(false, 3, [0, 0]), "3 more chats");
+    assert_eq!(text(true, 3, [0, 0]), "Ещё 3 чата");
+    assert_eq!(text(false, 9, [2, 0]), "9 more · 2 need approval");
+    assert_eq!(text(false, 9, [0, 1]), "9 more · 1 needs input");
+    assert_eq!(text(true, 9, [5, 0]), "Ещё 9 · 5 ждут разрешения");
+    assert_eq!(text(true, 30, [21, 0]), "Ещё 30 · 21 ждёт разрешения");
+    assert_eq!(text(true, 9, [0, 3]), "Ещё 9 · 3 ждут ответа");
+}

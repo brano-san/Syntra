@@ -335,10 +335,12 @@ impl App {
             }
             match row {
                 WorkRow::More(count) => {
-                    let label = navigation::more_chats(self.lang(), count);
+                    let requests = self.navigation.hidden_requests(&self.chats);
+                    let label = navigation::more_work(self.lang(), count, requests);
+                    let ink = if requests == [0; 2] { p.accent } else { p.amber };
                     let text = Rect::new(r.x + 34. * k, r.y, r.w - 56. * k, r.h);
-                    let width = ui.label(text, &label, Style::Caption, tinted_text(p, p.accent));
-                    ui.gfx.dl.chevron((text.x + width.min(text.w) + 10. * k, r.y + r.h / 2.), 7. * k, 0., 1.3 * k, p.accent);
+                    let width = ui.label(text, &label, Style::Caption, tinted_text(p, ink));
+                    ui.gfx.dl.chevron((text.x + width.min(text.w) + 10. * k, r.y + r.h / 2.), 7. * k, 0., 1.3 * k, ink);
                     self.surface.put(r, Action::Open(Panel::Working(0)), Role::Button, &label);
                 }
                 WorkRow::Chat(id) => self.working_card(ui, r, id, enabled),
