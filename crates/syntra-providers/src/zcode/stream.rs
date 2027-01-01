@@ -184,8 +184,8 @@ impl ZCode {
                 cache_write: usage["cacheWriteTokens"].as_u64(),
                 total: usage["totalTokens"].as_u64(),
                 reasoning: usage["reasoningTokens"].as_u64(),
-                usage_source: Some(UsageSource::ModelTotals),
-                partial: !usage["inputTokens"].is_u64() || !usage["outputTokens"].is_u64(),
+                usage_source: Some(UsageSource::MainAgent),
+                partial: !usage["inputTokens"].is_u64() || !usage["outputTokens"].is_u64() || turn.tools.values().any(|operation| operation.kind == OperationKind::SpawnAgent),
                 ..Default::default()
             };
             out.emit(self.session, Scope::Foreground, AgentEvent::TurnUsage { turn: id.clone(), usage });

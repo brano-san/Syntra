@@ -598,6 +598,20 @@ fn model_retries_are_shown_once_per_streak() {
 }
 
 #[test]
+fn turn_usage_counts_the_main_agent_and_is_partial_with_subagents() {
+    for agents in [false, true] {
+        let mut a = active();
+        if agents {
+            event(&mut a, 3, "tool.updated", json!({"kind":"started","toolCallId":"c","toolName":"Agent","input":{"prompt":"x"}}));
+        }
+        let out = event(&mut a, 4, "turn.completed", json!({"resultType":"success","usage":{"source":"provider","inputTokens":2,"outputTokens":1,"totalTokens":3}}));
+        let usage = out.events.iter().find_map(|r| if let AgentEvent::TurnUsage { usage, .. } = &r.event { Some(*usage) } else { None }).unwrap();
+        assert_eq!(usage.usage_source, Some(UsageSource::MainAgent));
+        assert_eq!((usage.total, usage.partial), (Some(3), agents));
+    }
+}
+
+#[test]
 fn stop_that_loses_the_race_with_completion_is_silent() {
     let noop = || json!({"status":"noop","reasonCode":"guard.stopTargetChanged"});
     let stop = || AgentCommand::Interrupt { turn: "turn".into() };
