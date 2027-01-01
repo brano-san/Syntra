@@ -733,6 +733,28 @@ fn turn_files_require_matching_successful_writes_and_ignore_background_operation
 }
 
 #[test]
+fn a_finished_edit_closes_at_once_and_accepts_its_changes_later_only_once() {
+    let change = |path: &str| FileChange { path: path.into(), moved_to: None, kind: ChangeKind::Modify, added: 2, removed: 1, diff: Some("@@ -1 +1 @@\n-a\n+b\n".into()) };
+    let edit = |s: &SessionState| {
+        let Body::Work(group) = &s.transcript().block(BlockId(0)).unwrap().body else { unreachable!() };
+        group.operations[0].result.clone()
+    };
+    let mut s = state();
+    turn(&mut s, "turn");
+    feed(&mut s, edit_start("edit", OperationKind::Edit, false));
+    feed(&mut s, AgentEvent::EditChanges { key: "edit".into(), changes: vec![change("early")] });
+    assert!(edit(&s).changes.is_empty() && s.status().turn_files.is_none());
+    feed(&mut s, AgentEvent::EditFinished { key: "edit".into(), result: OperationResult { status: OperationStatus::Succeeded, duration_ms: Some(4), ..OperationResult::running() } });
+    assert_eq!(edit(&s).status, OperationStatus::Succeeded);
+    assert!(s.status().turn_files.is_none());
+    feed(&mut s, AgentEvent::EditChanges { key: "edit".into(), changes: vec![change("file")] });
+    feed(&mut s, AgentEvent::EditChanges { key: "edit".into(), changes: vec![change("again")] });
+    assert_eq!((edit(&s).changes, edit(&s).duration_ms), (vec![change("file")], Some(4)));
+    let files = s.status().turn_files.as_ref().unwrap();
+    assert!(!files.partial && files.files.keys().map(AsRef::as_ref).eq(["file"]));
+}
+
+#[test]
 fn turn_files_are_bounded_and_do_not_hold_diffs_or_accept_empty_paths() {
     let mut s = state();
     turn(&mut s, "turn");

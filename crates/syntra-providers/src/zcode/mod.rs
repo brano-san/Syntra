@@ -10,6 +10,7 @@ use syntra_core::phrase;
 use syntra_core::target::{Target, TargetPath};
 
 mod interactions;
+mod shown;
 mod stream;
 mod tools;
 #[cfg(test)]

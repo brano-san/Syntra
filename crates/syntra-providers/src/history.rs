@@ -14,7 +14,7 @@ mod activity;
 pub use activity::{Activity, Entry, EntryKind, Turn};
 mod agents;
 mod chain;
-mod redaction;
+pub(crate) mod redaction;
 pub mod antigravity;
 pub mod zcode;
 use redaction::visible;

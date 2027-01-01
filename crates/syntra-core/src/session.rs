@@ -620,6 +620,16 @@ impl SessionState {
                 }
                 self.main.transcript.operation_finished(at_ms, &key, result);
             }
+            AgentEvent::EditChanges { key, changes } if foreground && self.main.turn.is_some() => {
+                if let Some((block, cwd)) = self.main.transcript.undescribed_edit(&key).filter(|(id, _)| id.0 as usize >= self.first_turn_block) {
+                    let files = self.status.turn_files.get_or_insert_with(Arc::default);
+                    let files = Arc::make_mut(files);
+                    files.record(&changes, block);
+                    self.edits.record(files, &changes, cwd);
+                    self.status_dirty = true;
+                }
+                self.main.transcript.edit_changes(&key, changes);
+            }
             AgentEvent::TurnUsage { turn, usage } => {
                 if foreground && self.main.turn.as_ref() == Some(&turn) {
                     self.usage = Some(usage);
@@ -1250,7 +1260,8 @@ fn transcribe(stream: &mut Transcript, at_ms: i64, event: AgentEvent) {
         AgentEvent::ReasoningSummary { key, text } => stream.reasoning(at_ms, &key, text),
         AgentEvent::OperationStarted { key, operation } | AgentEvent::OperationUpdated { key, operation } => stream.operation_started(at_ms, &key, operation),
         AgentEvent::OperationOutput { key, chunk } => stream.operation_output(&key, &chunk),
-        AgentEvent::OperationFinished { key, result } => stream.operation_finished(at_ms, &key, result),
+        AgentEvent::OperationFinished { key, result } | AgentEvent::EditFinished { key, result } => stream.operation_finished(at_ms, &key, result),
+        AgentEvent::EditChanges { key, changes } => stream.edit_changes(&key, changes),
         AgentEvent::Plan { key, steps } => stream.plan(at_ms, key, steps),
         AgentEvent::PlanProposed { key, text } => stream.plan_proposed(at_ms, key, text),
         AgentEvent::ImageViewed { key, image, alt, operation } => stream.viewed(at_ms, key, image, alt, operation),

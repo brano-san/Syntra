@@ -54,6 +54,7 @@ const AFTER: &str = "2026-01-01T10:00:01Z";
 
 #[derive(Default)]
 struct Files {
+    zcode_reads: std::sync::atomic::AtomicUsize,
     files: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     late: std::sync::Mutex<std::collections::VecDeque<String>>,
     identities: std::sync::Mutex<std::collections::VecDeque<Option<u64>>>,
@@ -87,6 +88,7 @@ impl WorkPort for Files {
             }
             Request::ZCodeHistory { launcher, query } => {
                 use syntra_host::proto::ZCodeHistory;
+                self.zcode_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 assert_eq!(launcher.as_deref(), Some("/opt/zcode.cjs"));
                 let key = match query {
                     ZCodeHistory::List { id } => {
@@ -376,6 +378,22 @@ fn antigravity_import_follows_pages_and_rechecks_the_exact_environment_and_sourc
     assert!(matches!(roots.load(&files, &cancel, row), Err(Error::Busy)));
     files.files.lock().unwrap().insert("next".into(), first.to_string());
     assert!(matches!(roots.scan(&files, &cancel), Err(Error::InvalidData)));
+}
+
+#[test]
+fn a_long_zcode_conversation_is_imported_with_one_read_and_one_recheck() {
+    let home = TargetPath { target: Target::wsl("isolated", "Example", "dev"), path: "/home/dev".into() };
+    let files = Files::default();
+    let cancel = Cancellation::default();
+    let listing = json!({"sessions":[{"sessionId":SESSION,"createdAt":1,"updatedAt":2,"workspace":{"workspacePath":"/test"},"title":"Test"}]});
+    let messages: Vec<_> = (0..200).map(|n| json!({"info":{"sessionId":SESSION,"messageId":format!("m{n}"),"time":{"created":1},"role":"user"},"parts":[{"sessionId":SESSION,"messageId":format!("m{n}"),"partId":"p","type":"text","text":"Hello"}]})).collect();
+    files.files.lock().unwrap().extend([("/home/dev/.zcode/cli".into(), String::new()), ("listing".into(), listing.to_string()), ("messages".into(), json!({"messages":messages}).to_string())]);
+    let roots = Roots::new(home, ProviderKind::ZCode, &files, &cancel).unwrap().with_launcher(Some("/opt/zcode.cjs".into()));
+    let row = roots.scan(&files, &cancel).unwrap().rows.remove(0);
+    files.zcode_reads.store(0, std::sync::atomic::Ordering::Relaxed);
+    let (archive, _) = roots.load(&files, &cancel, &row).unwrap();
+    assert_eq!(archive.preview.count, Some(200));
+    assert_eq!(files.zcode_reads.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
 #[test]
