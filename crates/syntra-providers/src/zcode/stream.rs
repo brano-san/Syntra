@@ -8,6 +8,11 @@ pub(super) enum Kind {
     Compaction,
 }
 
+pub(super) struct Agent {
+    pub turn: String,
+    pub child: String,
+}
+
 pub(super) struct Turn {
     pub id: NativeId,
     pub kind: Kind,
@@ -203,7 +208,7 @@ impl ZCode {
         };
         let grace = if turn.kind == Kind::Background { Duration::from_millis(500) } else { Duration::from_secs(3) };
         turn.terminal = Some((outcome, Instant::now() + grace));
-        self.clear_requests(out);
+        self.clear_requests(|agent| agent.is_none(), out);
     }
 
     pub(super) fn settle(&mut self, out: &mut Outbox) -> bool {
@@ -213,7 +218,7 @@ impl ZCode {
     }
 
     pub(super) fn finish(&mut self, outcome: TurnOutcome, out: &mut Outbox) {
-        self.clear_requests(out);
+        self.clear_requests(|agent| agent.is_none(), out);
         let Some(mut turn) = self.turn.take() else {
             return;
         };
@@ -249,6 +254,17 @@ impl ZCode {
         self.turn.as_ref().is_some_and(|active| active.id.as_str() == turn && active.terminal.is_none())
     }
 
+    fn agent(&mut self, turn: &str, payload: &Value, out: &mut Outbox) {
+        let Some(id) = payload["taskId"].as_str().filter(|id| valid(id)).map(NativeId::from) else { return };
+        let child = field(payload, "childSessionId");
+        if payload["status"] != "running" {
+            self.agents.remove(&id);
+            self.clear_requests(|agent| agent == Some(&id), out);
+        } else if valid(turn) && valid(child) && (self.agents.len() < 256 || self.agents.contains_key(&id)) {
+            self.agents.insert(id, Agent { turn: turn.into(), child: child.into() });
+        }
+    }
+
     fn retry(&mut self, payload: &Value, out: &mut Outbox) {
         let reason = field(payload, "reason");
         if payload["modelRequestSessionType"] != "main" || matches!(reason, "reasoning_signature_repair" | "auth_refresh") {
@@ -282,6 +298,9 @@ impl ZCode {
         if kind == "session.closed" {
             return self.disconnect(DisconnectReason::ProcessExited, LOST, out);
         }
+        if kind == "session.updated" && payload["taskKind"] == "subagent" {
+            return self.agent(turn_id, payload, out);
+        }
         if kind == "session.updated" && self.turn.as_ref().is_some_and(|t| t.id.as_str() == turn_id) {
             if payload["type"] == "model_retry_scheduled" {
                 self.retry(payload, out);
@@ -291,6 +310,9 @@ impl ZCode {
             return;
         }
         if !self.streaming(turn_id) {
+            if matches!(kind, "permission.resolved" | "userInput.resolved") {
+                self.withdraw(field(payload, "requestId"), out);
+            }
             return;
         }
         match kind {

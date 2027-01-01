@@ -5,6 +5,7 @@ struct Pending {
     rpc: Value,
     params: Value,
     options: Vec<ApprovalOption>,
+    agent: Option<NativeId>,
 }
 
 #[derive(Default)]
@@ -12,7 +13,7 @@ pub(super) struct Approvals {
     serial: u32,
     active: HashMap<ApprovalId, Pending>,
     closed: HashSet<String>,
-    queued: HashMap<String, Value>,
+    queued: HashMap<String, (Value, Option<NativeId>)>,
 }
 
 fn question_form(params: &Value) -> Option<Vec<Question>> {
@@ -163,6 +164,10 @@ impl ZCode {
         let request = field(params, "requestId");
         let operation = field(params, "toolCallId");
         let origin = params.get("origin");
+        let agent = origin.filter(|child| child["kind"] == "subagent" && child["parentSessionId"] == params["sessionId"] && valid(field(child, "childTurnId")) && child["childTurnId"] == params["turnId"]).and_then(|child| {
+            let (id, known) = self.agents.get_key_value(&NativeId::from(field(child, "agentId")))?;
+            (child["parentTurnId"] == known.turn && child["childSessionId"] == known.child).then(|| id.clone())
+        });
         let turn = self.turn.as_ref().is_some_and(|t| {
             t.terminal.is_none()
                 && match origin {
@@ -181,7 +186,7 @@ impl ZCode {
         if self.approvals.closed.contains(request) {
             return;
         }
-        if !turn || !self.same_session(params) || !valid(request) || !valid(operation) {
+        if !turn && agent.is_none() || !self.same_session(params) || !valid(request) || !valid(operation) {
             return self.host_reply(rpc, Some(deny), out);
         }
         if let Some(pending) = self.approvals.active.values_mut().find(|p| p.request == request || p.rpc == rpc) {
@@ -215,16 +220,20 @@ impl ZCode {
         } else {
             permission(params, &self.spec.cwd.path)
         };
-        let Some((subject, options)) = fields else { return self.host_reply(rpc, Some(deny), out) };
+        let Some((subject, mut options)) = fields else { return self.host_reply(rpc, Some(deny), out) };
+        if agent.is_some() {
+            options.retain(|option| option.kind != ApprovalChoice::DenyAndStop);
+        }
         self.approvals.serial += 1;
         let id = ApprovalId { connection: self.connection, serial: self.approvals.serial };
-        self.approvals.active.insert(id, Pending { request: request.into(), rpc, params: params.clone(), options: options.clone() });
+        self.approvals.active.insert(id, Pending { request: request.into(), rpc, params: params.clone(), options: options.clone(), agent: agent.clone() });
         let reason = params["reason"].as_str().filter(|s| valid(s)).map(str::to_owned);
-        let operation = self.turn.as_ref().map(|turn| match origin {
+        let operation = self.turn.as_ref().filter(|_| agent.is_none()).map(|turn| match origin {
             Some(child) => turn.tool_key(&format!("tool_subagent_{}_{operation}", field(child, "agentId"))),
             None => turn.tool_key(operation),
         });
-        self.emit(out, AgentEvent::ApprovalRequested(ApprovalRequest { id, operation, subject, options, reason, blocking: true }));
+        let scope = agent.map_or(Scope::Foreground, Scope::Worker);
+        out.emit(self.session, scope, AgentEvent::ApprovalRequested(ApprovalRequest { id, operation, subject, options, reason, blocking: true }));
     }
 
     pub(super) fn resolve(&mut self, now: i64, id: ApprovalId, option: &str, answers: Answers, out: &mut Outbox) {
@@ -251,21 +260,23 @@ impl ZCode {
         let Some(pending) = self.approvals.active.remove(&id) else {
             return;
         };
-        let Some(turn) = self.turn.as_ref().map(|t| t.id.clone()) else {
+        let turn = self.turn.as_ref().filter(|_| pending.agent.is_none()).map(|t| t.id.clone());
+        if turn.is_none() && pending.agent.is_none() {
             return;
-        };
+        }
+        let scope = pending.agent.clone().map_or(Scope::Foreground, Scope::Worker);
         let bytes = encode(json!({"id":pending.rpc,"result":result}));
         self.approvals.closed.insert(pending.request.clone());
-        self.approvals.queued.insert(pending.request, pending.rpc.clone());
+        self.approvals.queued.insert(pending.request, (pending.rpc.clone(), pending.agent));
         self.emit(out, AgentEvent::ApprovalResolved { id, resolution });
-        out.write_scoped(self.session, Scope::Foreground, Some(turn.clone()), Some((id, ReplyKey::ZCode(pending.rpc))), bytes);
-        if stop {
+        out.write_scoped(self.session, scope, turn.clone(), Some((id, ReplyKey::ZCode(pending.rpc))), bytes);
+        if let Some(turn) = turn.filter(|_| stop) {
             self.interrupt(now, turn, out);
         }
     }
 
     pub(super) fn withdraw(&mut self, request: &str, out: &mut Outbox) {
-        if let Some(rpc) = self.approvals.queued.remove(request) {
+        if let Some((rpc, _)) = self.approvals.queued.remove(request) {
             out.withdrawn.push(ReplyKey::ZCode(rpc));
         }
         if let Some(id) = self.approvals.active.iter().find_map(|(&id, p)| (p.request == request).then_some(id)) {
@@ -275,11 +286,11 @@ impl ZCode {
         }
     }
 
-    pub(super) fn clear_requests(&mut self, out: &mut Outbox) {
-        for (id, pending) in self.approvals.active.drain() {
+    pub(super) fn clear_requests(&mut self, owned: impl Fn(Option<&NativeId>) -> bool, out: &mut Outbox) {
+        for (id, pending) in self.approvals.active.extract_if(|_, pending| owned(pending.agent.as_ref())) {
             self.approvals.closed.insert(pending.request);
             out.emit(self.session, Scope::Foreground, AgentEvent::ApprovalResolved { id, resolution: ApprovalResolution::Withdrawn });
         }
-        out.withdrawn.extend(self.approvals.queued.drain().map(|(_, rpc)| ReplyKey::ZCode(rpc)));
+        out.withdrawn.extend(self.approvals.queued.extract_if(|_, (_, agent)| owned(agent.as_ref())).map(|(_, (rpc, _))| ReplyKey::ZCode(rpc)));
     }
 }

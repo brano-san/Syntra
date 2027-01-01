@@ -567,6 +567,72 @@ fn acknowledged_message_may_start_late_but_not_never() {
     assert!(out.lines.is_empty());
 }
 
+fn background_agent(a: &mut ZCode, seq: u64, status: &str) -> Outbox {
+    event(a, seq, "session.updated", json!({"taskId":"worker","toolCallId":"call","toolName":"Agent","taskKind":"subagent","childSessionId":"sub","status":status}))
+}
+
+fn child_permission() -> Value {
+    let mut v = permission(json!("server-9"));
+    v["params"]["turnId"] = json!("child");
+    v["params"]["origin"] = json!({"kind":"subagent","agentId":"worker","childSessionId":"sub","childTurnId":"child","parentTurnId":"turn","parentSessionId":"session"});
+    v
+}
+
+#[test]
+fn background_agent_can_ask_after_its_parent_turn_ended() {
+    for asked_during_turn in [false, true] {
+        let mut a = active();
+        background_agent(&mut a, 3, "running");
+        let mut asked = asked_during_turn.then(|| receive(&mut a, child_permission()));
+        event(&mut a, 4, "turn.completed", json!({"resultType":"success"}));
+        let ended = state(&mut a, "prompt_completed");
+        assert!(!ended.events.iter().any(|r| matches!(r.event, AgentEvent::ApprovalResolved { .. })));
+        assert!(a.is_idle());
+        let asked = asked.take().unwrap_or_else(|| receive(&mut a, child_permission()));
+        assert_eq!(asked.events[0].scope, Scope::Worker("worker".into()));
+        let request = approval(&asked);
+        assert!(request.operation.is_none());
+        assert!(!request.options.iter().any(|o| o.kind == ApprovalChoice::DenyAndStop));
+        let answer = command(&mut a, resolve(request.id, "allow_once"));
+        assert_eq!(answer.lines[0].only_during, None);
+        assert_eq!(frame(&answer)["id"], "server-9");
+        assert_eq!(frame(&answer)["result"]["decision"], "allow");
+    }
+}
+
+#[test]
+fn only_a_known_running_background_agent_can_ask_after_the_turn() {
+    for change in ["finished", "agent", "child", "turn", "session"] {
+        let mut a = active();
+        background_agent(&mut a, 3, "running");
+        event(&mut a, 4, "turn.completed", json!({"resultType":"success"}));
+        state(&mut a, "prompt_completed");
+        let mut v = child_permission();
+        match change {
+            "finished" => drop(background_agent(&mut a, 5, "completed")),
+            "agent" => v["params"]["origin"]["agentId"] = json!("stranger"),
+            "child" => v["params"]["origin"]["childSessionId"] = json!("other"),
+            "turn" => v["params"]["origin"]["parentTurnId"] = json!("old"),
+            _ => v["params"]["origin"]["parentSessionId"] = json!("other"),
+        }
+        assert_eq!(frame(&receive(&mut a, v))["result"]["decision"], "deny", "{change}");
+    }
+}
+
+#[test]
+fn late_agent_request_closes_when_answered_elsewhere_or_when_the_agent_ends() {
+    for resolved in [true, false] {
+        let mut a = active();
+        background_agent(&mut a, 3, "running");
+        event(&mut a, 4, "turn.completed", json!({"resultType":"success"}));
+        state(&mut a, "prompt_completed");
+        let id = approval(&receive(&mut a, child_permission())).id;
+        let out = if resolved { event(&mut a, 5, "permission.resolved", json!({"requestId":"perm","decision":"allow"})) } else { background_agent(&mut a, 5, "cancelled") };
+        assert!(matches!(kinds(&out)[..], [AgentEvent::ApprovalResolved { id: closed, resolution: ApprovalResolution::Withdrawn }] if *closed == id));
+        assert!(command(&mut a, resolve(id, "allow_once")).lines.is_empty());
+    }
+}
+
 #[test]
 fn optional_context_read_timeout_keeps_the_turn() {
     let mut a = active();

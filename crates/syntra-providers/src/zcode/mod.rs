@@ -85,6 +85,7 @@ pub struct ZCode {
     compaction: Option<(NativeId, Instant)>,
     last_seq: u64,
     workers: tools::Workers,
+    agents: HashMap<NativeId, stream::Agent>,
     approvals: interactions::Approvals,
     unread: Unread,
 }
@@ -215,6 +216,7 @@ impl ZCode {
             compaction: None,
             last_seq: 0,
             workers: Default::default(),
+            agents: HashMap::new(),
             approvals: Default::default(),
             unread: Unread::default(),
         }
@@ -250,6 +252,8 @@ impl ZCode {
             self.emit(out, AgentEvent::MessageUnconfirmed { key: waiting.key });
         }
         self.finish(TurnOutcome::Unknown, out);
+        self.agents.clear();
+        self.clear_requests(|_| true, out);
         self.emit(
             out,
             AgentEvent::Disconnected { reason, detail: detail.into(), resumable: !self.probe && (self.external.is_some() || matches!(self.spec.open, Open::Resume(_))) && !matches!(reason, DisconnectReason::MissingHistory | DisconnectReason::TargetMismatch) },
