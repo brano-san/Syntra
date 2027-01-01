@@ -132,7 +132,7 @@ impl Engine {
         let Some(q) = self.queues.get_mut(&id) else { return };
         q.waiting = waiting;
         let pause = match q.gate {
-            Gate::Paused(reason) => Some(reason).filter(|_| q.resume.is_none()),
+            Gate::Paused(reason) => q.resume.is_none().then_some(reason),
             Gate::Unconfirmed(..) => Some(QueuePause::ChangedTurn),
             _ => None,
         };
