@@ -19,7 +19,7 @@ fn hover(t: &mut Test, x: f32, y: f32) {
 fn draw(t: &mut Test, pointer: Option<(f32, f32)>, now: Instant, animate: bool, reading_width: f32) -> Option<Duration> {
     t.gfx.begin(DARK.background);
     let mut ui = Ui { reading_width, activity_detail: Default::default(), gfx: &mut t.gfx, palette: DARK, scale: 1., text_scale: 1., now, now_ms: 0, pointer, russian: t.ru, animate, next_frame: None };
-    let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: &t.find, images: &[], leaves: &[] };
+    let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: &t.find, images: &[], leaves: &[], wheel: Default::default() };
     t.view.frame(&mut ui, t.area, &mut t.doc, &ctx, &mut t.out);
     ui.next_frame
 }
@@ -226,7 +226,7 @@ fn scrolling_ticks_and_previewing_an_error_preserves_the_reader() {
     assert!(t.view.interact.hits.iter().any(|h| h.action == Action::Navigate(Command::Page(true))));
     assert!(!t.view.interact.hits.iter().any(|h| h.action == Action::Navigate(Command::Jump(BlockId(198)))));
     assert_eq!(t.view.state().scroll, before);
-    assert_eq!(t.view.scroll.motion, 0.);
+    assert_eq!(t.view.scroll.glide.rest(), 0.);
 }
 
 #[test]

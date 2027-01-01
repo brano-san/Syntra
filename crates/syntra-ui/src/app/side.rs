@@ -422,7 +422,7 @@ impl App {
         let Some(c) = self.chats.get(&id) else { return };
         let Some(t) = self.sides.get_mut(&id).filter(|t| t.visible) else { return };
         let s = &mut t.stream;
-        let context = doc::DocContext { root: &t.root, status: &c.status, find: "", budget: &self.layout_budget, leaves: &[], images: &self.image_info };
+        let context = doc::DocContext { root: &t.root, status: &c.status, find: "", budget: &self.layout_budget, leaves: &[], images: &self.image_info, wheel: self.wheel_step };
         let hit = s.view.invocation(e);
         let mut effects = vec![];
         let response = s.view.event(e, s.bounds, &mut s.document, &context, &mut effects);
@@ -516,7 +516,7 @@ impl App {
             let s = &mut t.stream;
             s.bounds = body;
             let side_status = syntra_core::session::SessionStatus::default();
-            let context = doc::DocContext { root: &t.root, status: &side_status, find: "", budget: &self.layout_budget, leaves: &[], images: &self.image_info };
+            let context = doc::DocContext { root: &t.root, status: &side_status, find: "", budget: &self.layout_budget, leaves: &[], images: &self.image_info, wheel: self.wheel_step };
             let idx = ui.gfx.dl.instances.len();
             s.view.set_provider(t.provider);
             s.view.frame(ui, body, &mut s.document, &context, &mut vec![]);

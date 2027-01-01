@@ -101,6 +101,7 @@ pub struct DocContext<'a> {
     pub budget: &'a LayoutBudget,
     pub leaves: &'a [LeafPage],
     pub images: &'a [ImageInfo],
+    pub wheel: syntra_gfx::input::WheelStep,
 }
 
 impl DocContext<'_> {
@@ -459,7 +460,7 @@ impl TranscriptView {
     }
 
     pub fn sync(&mut self, applied: Applied, document: &Document) {
-        if self.scroll.returned_to_end && self.scroll.motion >= 0. && !matches!(applied, Applied::Nothing | Applied::Missing(_)) {
+        if self.scroll.returned_to_end && self.scroll.glide.rest() >= 0. && !matches!(applied, Applied::Nothing | Applied::Missing(_)) {
             self.jump_to_latest();
         }
         self.idle = None;

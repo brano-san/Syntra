@@ -26,15 +26,23 @@ fn decode_path(raw: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+fn encoded(raw: &str) -> bool {
+    raw.contains('%') && raw.is_ascii() && !raw.contains([' ', '?', '#']) && decode_path(raw).is_some()
+}
+
 fn resource_path(uri: &str, style: PathStyle, name: Option<&str>) -> Option<String> {
     let raw = uri.strip_prefix("file://")?;
-    if raw.len() > 3 * 4096 || raw.starts_with("//") || raw.contains(['?', '#']) {
+    if raw.len() > 3 * 4096 || raw.starts_with("//") {
         return None;
     }
+    let named = name.filter(|name| raw.rsplit('/').next() == Some(*name));
     let literal = match style {
         PathStyle::Windows => !raw.starts_with('/'),
-        PathStyle::Posix => name.is_some_and(|name| raw.rsplit('/').next() == Some(name)),
+        PathStyle::Posix => named.is_some_and(|name| name.contains('%') || !encoded(raw)),
     };
+    if raw.contains('?') && !(literal && style == PathStyle::Posix) || raw.contains('#') && !(literal && named.is_some()) {
+        return None;
+    }
     let path = if literal { raw.to_owned() } else { decode_path(raw)? };
     if path.len() > 4096 || path.ends_with(['/', '\\']) || path.chars().any(char::is_control) || path.split(['/', '\\']).any(|s| matches!(s, "." | "..")) || visible(&path, &mut 0) != path || crate::acp::credentials(&path) {
         return None;

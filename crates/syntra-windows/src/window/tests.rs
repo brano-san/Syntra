@@ -309,7 +309,7 @@ impl Application for InputScene {
         assert!(self.events.iter().any(|e| matches!(e, Event::Key { key: Key::Left, repeat: true, .. })));
         assert!(self.events.contains(&Event::Text("🙂".into())));
         assert!(self.events.contains(&Event::CompositionStart));
-        assert!(self.events.iter().any(|e| matches!(e, Event::Wheel { dy: 0.25, precise: true, .. })));
+        assert!(self.events.iter().any(|e| matches!(e, Event::Wheel { dy: 0.25, precise: false, .. })));
         let at = |predicate: fn(&Event) -> bool| self.events.iter().position(predicate).unwrap();
         assert!(at(|e| matches!(e, Event::MouseDown { button: MouseButton::Left, .. })) < at(|e| matches!(e, Event::MouseUp { button: MouseButton::Left, .. })));
         assert!(self.events.windows(3).any(|events| matches!(events, [Event::MouseUp { button: MouseButton::Middle, .. }, Event::MouseDown { button: MouseButton::Middle, .. }, Event::CaptureLost])), "{:?}", self.events);
@@ -685,7 +685,7 @@ impl Application for Idle {
         self.waker = Some(waker);
     }
     fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
-        if self.settings.len() < 3 {
+        if self.settings.len() < 4 {
             self.settings.push(e.clone());
         }
         match e {
@@ -708,7 +708,7 @@ impl Application for Idle {
     fn frame<B: syntra_gfx::text::TextBackend>(&mut self, _: &mut Gfx<B>, _: FrameInfo) -> FrameOutcome {
         if !self.started {
             self.started = true;
-            assert!(matches!(self.settings.as_slice(), [Event::ThemeChanged { .. }, Event::Contrast(_), Event::ReducedMotion(_)]));
+            assert!(matches!(self.settings.as_slice(), [Event::ThemeChanged { .. }, Event::Contrast(_), Event::ReducedMotion(_), Event::WheelStep(_)]));
             finish_after(5000, 32);
         }
         if !self.measuring {

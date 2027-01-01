@@ -312,6 +312,9 @@ impl QwenAdapter {
         let Some(p) = self.prompt.take() else {
             return;
         };
+        if media::linked(&p.content) {
+            self.emit(out, AgentEvent::Notice { severity: Severity::Info, text: media::LINKED.into(), detail: None });
+        }
         let id = if uuid4(p.message.as_str()) { p.message.clone() } else { NativeId::unique() };
         let mut body = json!({"blocking":false,"promptId":id,"_meta":{"qwen.daemon.followupSuggestionCount":0}});
         if p.slash.is_none() && self.has("session_async_user_questions") {

@@ -88,13 +88,13 @@ fn stable_model_tabs_scroll_and_async_status() {
     };
     frame(&mut a, 1280.);
     let original = bounds(&a);
-    a.popup.as_mut().unwrap().scroll = 66.;
+    a.popup.as_mut().unwrap().scroll.jump(66.);
     a.update(Update::Setup { login: None, provider: ProviderKind::Claude, target: Target::Local, setup: ProviderSetup::Checking });
     frame(&mut a, 1280.);
     assert_eq!(bounds(&a), original);
     a.update(Update::Setup { login: None, provider: ProviderKind::Claude, target: Target::Local, setup: model_setup("Opus") });
     frame(&mut a, 1280.);
-    assert_eq!(a.popup.as_ref().unwrap().scroll, 66.);
+    assert_eq!(a.popup.as_ref().unwrap().scroll.offset(), 66.);
     for i in 0..20 {
         let setup = match i % 3 {
             0 => ProviderSetup::Checking,
@@ -105,7 +105,7 @@ fn stable_model_tabs_scroll_and_async_status() {
         key(&mut a, &mut cx, if i % 2 == 0 { Key::Right } else { Key::Left }, Mods::NONE);
         frame(&mut a, 1280.);
         assert_eq!(bounds(&a), original);
-        assert_eq!(a.popup.as_ref().unwrap().scroll, if i % 2 == 0 { 0. } else { 66. });
+        assert_eq!(a.popup.as_ref().unwrap().scroll.offset(), if i % 2 == 0 { 0. } else { 66. });
     }
 }
 

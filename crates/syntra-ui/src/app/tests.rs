@@ -5,6 +5,7 @@ mod queue;
 mod paste;
 mod prompt_navigation;
 mod submit_scroll;
+mod scrolling;
 mod prompt_suggestions;
 mod editor_feedback;
 mod login;
@@ -888,7 +889,7 @@ fn model_header_survives_scroll_switches_only_enabled_and_locks_at_submit() {
     assert_eq!(rows[0].checked, Some(true));
     assert_eq!(rows.iter().filter(|i| i.name.contains("Provider default")).count(), 1);
     assert!(rows.iter().all(|i| !i.name.contains("Claude") && !i.name.contains("GPT")));
-    a.popup.as_mut().unwrap().scroll = 200.;
+    a.popup.as_mut().unwrap().scroll.jump(200.);
     a.popup.as_mut().unwrap().reveal = false;
     frame(&mut a, 1200.);
     let codex = Action::Provider(id, ProviderKind::Codex);

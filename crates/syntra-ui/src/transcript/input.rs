@@ -1,4 +1,5 @@
 use super::*;
+use crate::scroll::{Feel, Wheel, PAGE};
 use syntra_gfx::input::{Key, MouseButton};
 use scene::Bar;
 use scroll::{BarDrag, Input};
@@ -266,8 +267,7 @@ impl TranscriptView {
         if self.autoscroll_area().is_none_or(|area| !area.contains(x, y)) || self.interact.drag.is_some() || self.interact.hit(x, y).is_some() || self.interact.bar(x, y).is_some() {
             return false;
         }
-        self.scroll.motion = 0.;
-        self.scroll.horizontal = None;
+        self.scroll.halt();
         self.scroll.settling = None;
         self.interact.hover = None;
         self.interact.hint = None;
@@ -349,20 +349,8 @@ impl TranscriptView {
     }
 
     pub(super) fn tick<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect) -> Option<selection::Drag<TextPosition>> {
-        self.advance_pan(ui);
+        self.advance(ui);
         let dt = self.scroll.last_tick.replace(ui.now).map_or(0.016, |last| ui.now.saturating_duration_since(last).as_secs_f64().clamp(0.001, 0.04));
-        if self.scroll.motion != 0. {
-            let dy = if !ui.animate || self.scroll.motion.abs() < 0.5 { self.scroll.motion } else { self.scroll.motion * (1. - (-dt * 22.).exp()) };
-            self.scroll.motion -= dy;
-            let target = self.scroll.top + dy;
-            self.seek(target, dy > 0., Input::new("wheel", "tick.wheel", dy));
-            if target <= 0. {
-                self.scroll.motion = 0.
-            }
-            if self.scroll.motion != 0. {
-                ui.animate()
-            }
-        }
         if let Some(Drag::Text(drag)) = self.interact.drag {
             if self.pan_selection(drag, ui.scale, dt) {
                 ui.animate();
@@ -614,7 +602,8 @@ impl TranscriptView {
         self.idle = None;
         self.scroll.sequence = self.scroll.sequence.wrapping_add(1);
         let mut r = Response::default();
-        if self.navigator_event(event, doc) {
+        let previewing = self.navigator.previewing();
+        if self.navigator_event(event, doc, ctx.wheel) {
             return Response { handled: true, redraw: true, cursor: CursorIcon::Hand, ..r };
         }
         if matches!(self.interact.drag, Some(Drag::Bar(_))) && matches!(event, Event::Wheel { .. } | Event::Key { key: Key::PageDown | Key::PageUp | Key::Home | Key::End, .. }) {
@@ -666,17 +655,18 @@ impl TranscriptView {
                 let horizontal = matches!(key, Key::Left | Key::Right);
                 if let Some(bar) = self.interact.bars.iter().find(|b| b.region == Some(region) && b.horizontal == horizontal).copied() {
                     let line = f64::from(self.metrics[1] * 20.);
-                    let target = match key {
-                        Key::Up | Key::Left => Some(bar.position - line),
-                        Key::Down | Key::Right => Some(bar.position + line),
-                        Key::PageDown => Some(bar.position + 0.85 * f64::from(bar.area.h)),
-                        Key::PageUp => Some(bar.position - 0.85 * f64::from(bar.area.h)),
-                        Key::Home => Some(0.),
-                        Key::End => Some(bar.max),
+                    let page = f64::from(bar.area.h * PAGE);
+                    let travel = match key {
+                        Key::Up | Key::Left => Some((-line, Feel::Notch)),
+                        Key::Down | Key::Right => Some((line, Feel::Notch)),
+                        Key::PageDown => Some((page, Feel::Notch)),
+                        Key::PageUp => Some((-page, Feel::Notch)),
+                        Key::Home => Some((-bar.max, Feel::Direct)),
+                        Key::End => Some((bar.max, Feel::Direct)),
                         _ => None,
                     };
-                    if let Some(y) = target.filter(|_| !mods.ctrl && !mods.alt) {
-                        self.pan(bar, y, Input::new("keyboard", "approval.preview", y - bar.position));
+                    if let Some((travel, feel)) = travel.filter(|_| !mods.ctrl && !mods.alt) {
+                        self.glide_pan(bar, travel, feel, Input::new("keyboard", "approval.preview", travel));
                         return Response { handled: true, redraw: true, ..r };
                     }
                 }
@@ -775,8 +765,7 @@ impl TranscriptView {
                 if r.refused.is_some() {
                     return r;
                 }
-                self.scroll.horizontal = None;
-                self.scroll.motion = 0.;
+                self.scroll.halt();
                 self.interact.hint = None;
                 self.interact.keyboard = None;
                 self.interact.assisted = None;
@@ -864,25 +853,28 @@ impl TranscriptView {
                 }
             }
             Event::Wheel { x, y, dx, dy, mods, precise } if area.contains(x, y) => {
-                let (dx, dy) = if mods.shift && dx == 0. { (-dy, 0.) } else { (dx, dy) };
-                self.wheel(x, y, dx, dy, precise)
+                let Some(wheel) = Wheel::new((dx, dy), precise, mods, ctx.wheel, self.metrics[1]) else { return r };
+                let moved = self.wheel(x, y, wheel);
+                return Response { handled: true, redraw: moved || previewing, ..r };
             }
-            Event::Key { key, mods, pressed: true, .. } => {
-                self.scroll.horizontal = None;
-                self.scroll.motion = 0.;
-                match key {
-                    Key::Home => self.seek(0., false, Input::new("keyboard", "home", -self.scroll.top)),
-                    Key::End => self.seek(self.scroll.max, true, Input::new("keyboard", "end", self.scroll.max - self.scroll.top)),
-                    Key::PageUp | Key::PageDown => {
-                        let dy = area.h as f64 / self.metrics[1].max(0.1) as f64 * 0.9 * if key == Key::PageUp { -1. } else { 1. };
-                        self.seek(self.scroll.top + dy, dy > 0., Input::new("keyboard", "page", dy));
-                    }
-                    Key::Char('A' | 'a') if mods.ctrl => return self.text_command(TextCommand::SelectAll, doc, out),
-                    Key::Char('C' | 'c') | Key::Insert if mods.ctrl => return self.text_command(TextCommand::Copy, doc, out),
-                    Key::Escape => self.state.selection = None,
-                    _ => return r,
+            Event::Key { key, mods, pressed: true, .. } => match key {
+                Key::Home => {
+                    self.scroll.halt();
+                    self.seek(0., false, Input::new("keyboard", "home", -self.scroll.top))
                 }
-            }
+                Key::End => {
+                    self.scroll.halt();
+                    self.seek(self.scroll.max, true, Input::new("keyboard", "end", self.scroll.max - self.scroll.top))
+                }
+                Key::PageUp | Key::PageDown => {
+                    let page = f64::from(area.h / self.metrics[1].max(0.1) * PAGE);
+                    self.glide(if key == Key::PageUp { -page } else { page }, Feel::Notch);
+                }
+                Key::Char('A' | 'a') if mods.ctrl => return self.text_command(TextCommand::SelectAll, doc, out),
+                Key::Char('C' | 'c') | Key::Insert if mods.ctrl => return self.text_command(TextCommand::Copy, doc, out),
+                Key::Escape => self.state.selection = None,
+                _ => return r,
+            },
             Event::A11ySetValue { id, ref value } => {
                 let Some(Action::Edit(block, q)) = self.interact.hits.iter().find(|h| h.id == id).map(|h| h.action.clone()) else { return r };
                 if let Some(b) = doc.block(block) {

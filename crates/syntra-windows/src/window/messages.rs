@@ -1,4 +1,5 @@
 use super::*;
+use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMDT_TOUCHPAD, INPUT_MESSAGE_SOURCE};
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use syntra_gfx::render::Rect;
@@ -6,6 +7,12 @@ fn mods() -> Mods {
     // SAFETY: Keyboard state is read on the window thread for a system virtual key.
     let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
     Mods { ctrl: down(VK_CONTROL), shift: down(VK_SHIFT), alt: down(VK_MENU) }
+}
+
+fn from_touchpad() -> bool {
+    let mut source = INPUT_MESSAGE_SOURCE::default();
+    // SAFETY: The query writes one local structure describing the message being handled.
+    unsafe { GetCurrentInputMessageSource(&mut source) }.is_ok() && source.deviceType == IMDT_TOUCHPAD
 }
 
 pub(super) fn map_key(vk: u16) -> Key {
@@ -159,7 +166,7 @@ pub(super) unsafe fn handle(s: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let (x, y) = screen_xy();
             let delta = (wp.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
             let (dx, dy) = if msg == WM_MOUSEWHEEL { (0., delta) } else { (delta, 0.) };
-            s.send(Event::Wheel { x, y, dx, dy, precise: delta.fract() != 0., mods: mods() });
+            s.send(Event::Wheel { x, y, dx, dy, precise: from_touchpad(), mods: mods() });
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             let vk = wp.0 as u16;

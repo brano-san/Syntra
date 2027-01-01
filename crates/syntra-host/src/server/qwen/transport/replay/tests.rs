@@ -94,3 +94,69 @@ fn multiple_pages_keep_order_and_select_the_exact_legacy_tail_and_branch_record(
     assert!(http.transcript("s").is_err());
     worker.join().unwrap();
 }
+
+fn fixture(replies: Vec<(u16, String)>) -> (Http, Sender<()>, std::thread::JoinHandle<()>) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Endpoint { port: server.local_addr().unwrap().port(), generation: "g".into(), token: "local-fixture".into() };
+    let worker = std::thread::spawn(move || {
+        for (status, body) in replies {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+            }
+            write!(socket, "HTTP/1.1 {status} Result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let (keep, stop) = bounded(1);
+    let mut http = Http::new(&endpoint, stop).unwrap();
+    http.workspace = "w".into();
+    http.session = "s".into();
+    http.features = vec!["workspace_persisted_transcript".into(), "session_transcript_pagination".into()];
+    (http, keep, worker)
+}
+
+fn long_history() -> Vec<(u16, String)> {
+    (0..4)
+        .map(|n| {
+            let mut events = chat(&format!("t{n}"), &format!("q{n}"), &format!("a{n}")).to_vec();
+            events.insert(1, json!({"type":"session_update","data":{"sessionUpdate":"tool_call_update","output":"x".repeat(5 << 20)}}));
+            (200, json!({"v":1,"sessionId":"s","events":events,"nextCursor":format!("c{n}"),"hasMore":n < 3}).to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn long_history_keeps_a_bounded_recent_window_for_resume_and_sync() {
+    let (http, _keep, worker) = fixture(long_history());
+    let recent = http.recent("s").unwrap();
+    worker.join().unwrap();
+    assert!(serde_json::to_vec(&recent).unwrap().len() <= MAX_BODY);
+    assert_eq!(recent["events"].as_array().unwrap().len(), 6);
+    assert!(verify(&recent, Some(&["q3".into(), "a3".into()])).is_ok());
+    assert!(verify(&recent, Some(&["q0".into(), "a0".into()])).is_err());
+    let (http, _keep, worker) = fixture(long_history().into_iter().take(3).collect());
+    assert_eq!(http.transcript("s").unwrap_err(), "history_limit");
+    worker.join().unwrap();
+    let page = |cursor: &str| (200, json!({"v":1,"sessionId":"s","events":chat("t", "q", "a"),"nextCursor":cursor,"hasMore":true}).to_string());
+    let (http, _keep, worker) = fixture(vec![page("a"), page("a")]);
+    assert_eq!(http.recent("s").unwrap_err(), INVALID);
+    worker.join().unwrap();
+}
+
+#[test]
+fn unavailable_transcript_does_not_fail_a_sync_but_a_foreign_one_does() {
+    let snapshot = || vec![(200, r#"{"sessionId":"s","hasActivePrompt":true,"pendingInteractions":[]}"#.to_owned()), (200, r#"{"tasks":[]}"#.to_owned()), (200, r#"{"pendingPrompts":[]}"#.to_owned())];
+    for status in [429, 500, 503] {
+        let (http, _keep, worker) = fixture(snapshot().into_iter().chain([(status, "{}".to_owned())]).collect());
+        let frame = http.sync().unwrap();
+        worker.join().unwrap();
+        assert_eq!(frame["transcript"], json!({"sessionId":"s","events":[]}));
+        assert_eq!(frame["status"]["hasActivePrompt"], true);
+    }
+    let foreign = json!({"v":1,"sessionId":"other","events":[],"hasMore":false}).to_string();
+    let (http, _keep, worker) = fixture(snapshot().into_iter().chain([(200, foreign)]).collect());
+    assert_eq!(http.sync().unwrap_err(), INVALID);
+    worker.join().unwrap();
+}

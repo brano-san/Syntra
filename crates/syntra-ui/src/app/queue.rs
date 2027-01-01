@@ -17,7 +17,7 @@ pub(super) struct PanelState {
     pub state: QueueView,
     pub adding: Option<Arc<QueueItem>>,
     pub taking: Option<(Arc<QueueItem>, u64)>,
-    offset: usize,
+    pub(super) scroll: Scroller,
     reveal: Option<NativeId>,
     visible: usize,
     area: Rect,
@@ -146,16 +146,23 @@ impl PanelState {
         if !self.area.contains(x, y) || self.visible == 0 || self.collapsed || self.state.busy || self.editing.is_some() {
             return None;
         }
-        let relative = ((y - self.area.y) * self.visible as f32 / self.area.h) as usize;
-        Some(self.offset + relative.min(self.visible - 1))
+        let row = (y - self.area.y + self.scroll.offset()) * self.visible as f32 / self.area.h;
+        Some((row as usize).min(self.state.items.len().saturating_sub(1)))
     }
 
     pub fn contains(&self, x: f32, y: f32) -> bool {
         self.state.items.len() > self.visible && x >= self.area.x && y >= self.area.y && x < self.area.right() && y < self.area.bottom()
     }
 
-    pub fn scroll(&mut self, down: bool) {
-        self.offset = if down { (self.offset + 1).min(self.state.items.len().saturating_sub(self.visible)) } else { self.offset.saturating_sub(1) };
+    pub fn step(&mut self, down: bool) {
+        let row = self.area.h / self.visible.max(1) as f32;
+        self.scroll.nudge(if down { row } else { -row });
+    }
+
+    fn shows(&self, index: usize) -> bool {
+        let row = self.area.h / self.visible.max(1) as f32;
+        let top = index as f32 * row - self.scroll.offset();
+        top > -0.5 && top + row < self.area.h + 0.5
     }
 }
 
@@ -466,8 +473,8 @@ impl App {
                 if (k == Up && i > 0) || (k == Down && i + 1 < q.state.items.len()) {
                     if let Some(c) = self.chats.get_mut(&id) {
                         let q = &mut c.outbox;
-                        if k == Up && i == q.offset || k == Down && i + 1 == q.offset + q.visible {
-                            q.scroll(k == Down)
+                        if !q.shows(if k == Up { i - 1 } else { i + 1 }) {
+                            q.step(k == Down)
                         }
                     }
                     self.queue_action(id, key, if k == Up { QueueAction::Up } else { QueueAction::Down });

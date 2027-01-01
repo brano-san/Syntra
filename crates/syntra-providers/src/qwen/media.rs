@@ -3,6 +3,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 
 pub(super) const FILE: &str =
     phrase!("Check the file size and model capabilities. Use project files for references and queue them instead of sending immediately.", "Проверьте размер файла и возможности модели. Для ссылок выбирайте файлы проекта и отправляйте их через очередь.");
+pub(super) const LINKED: &str = phrase!("The model cannot take some attached files directly. Qwen Code received links and can open them from the project.", "Модель не принимает часть вложений напрямую. Qwen Code получил ссылки и может открыть эти файлы из проекта.");
+const MEDIA_BUDGET: usize = 6 << 20;
 const BODY_BUDGET: usize = (10 << 20) - 1024;
 
 #[derive(Default, Clone, Copy)]
@@ -38,6 +40,14 @@ impl Modalities {
     }
 }
 
+fn reference(mime: &str) -> bool {
+    matches!(mime, "application/octet-stream" | "text/plain" | "text/markdown" | "application/json")
+}
+
+pub(super) fn linked(parts: &[Value]) -> bool {
+    parts.iter().any(|part| part["type"] == "resource_link" && !reference(field(part, "mimeType")))
+}
+
 fn project_uri(root: &str, path: &str) -> Option<String> {
     let win = root.as_bytes().get(1) == Some(&b':');
     let slash = |s: &str| if win { s.replace('\\', "/") } else { s.to_owned() };
@@ -69,22 +79,16 @@ impl QwenAdapter {
                 return None;
             }
             let mut resource = crate::acp::resource(file, &self.spec)?;
-            if matches!(mime, "application/octet-stream" | "text/plain" | "text/markdown" | "application/json") {
-                if steering {
+            let bytes = media.iter().find(|(source, data)| formats.accepts(mime) && source == &file.source && !data.is_empty() && data.len() <= MEDIA_BUDGET.saturating_sub(size));
+            let Some((_, bytes)) = bytes else {
+                if steering || file.image {
                     return None;
                 }
                 resource["uri"] = Value::String(project_uri(&self.spec.cwd.path, path)?);
                 parts.push(resource);
                 continue;
-            }
-            if !formats.accepts(mime) {
-                return None;
-            }
-            let (_, bytes) = media.iter().find(|(source, data)| source == &file.source && !data.is_empty())?;
-            size = size.checked_add(bytes.len())?;
-            if size > 6 << 20 {
-                return None;
-            }
+            };
+            size += bytes.len();
             let data = STANDARD.encode(bytes);
             let block = if file.image || !steering && mime.starts_with("audio/") {
                 let kind = if file.image { "image" } else { "audio" };

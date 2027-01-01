@@ -74,6 +74,7 @@ struct Preferences {
     contrast: bool,
     reduced_motion: bool,
     system_effects: bool,
+    wheel: WheelStep,
 }
 impl Preferences {
     fn read() -> Self {
@@ -91,12 +92,22 @@ impl Preferences {
             let contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, Some((&mut contrast as *mut HIGHCONTRASTW).cast()), Default::default()).is_ok() && contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0;
             let mut transparency = 1u32;
             let _ = RegGetValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("EnableTransparency"), RRF_RT_REG_DWORD, None, Some((&mut transparency as *mut u32).cast()), Some(&mut bytes));
-            Self { dark, contrast, reduced_motion, system_effects: transparency != 0 }
+            let wheel_step = |query, default: f32, page: f32| {
+                let mut amount = 0u32;
+                match SystemParametersInfoW(query, 0, Some((&mut amount as *mut u32).cast()), Default::default()) {
+                    Ok(()) if amount == u32::MAX => page,
+                    Ok(()) => amount.min(100) as f32,
+                    Err(_) => default,
+                }
+            };
+            let WheelStep { lines, chars } = WheelStep::default();
+            let wheel = WheelStep { lines: wheel_step(SPI_GETWHEELSCROLLLINES, lines, WheelStep::PAGE), chars: wheel_step(SPI_GETWHEELSCROLLCHARS, chars, chars) };
+            Self { dark, contrast, reduced_motion, system_effects: transparency != 0, wheel }
         }
     }
 
-    fn events(self) -> [Event; 3] {
-        [Event::ThemeChanged { dark: self.dark }, Event::Contrast(self.contrast), Event::ReducedMotion(self.reduced_motion)]
+    fn events(self) -> [Event; 4] {
+        [Event::ThemeChanged { dark: self.dark }, Event::Contrast(self.contrast), Event::ReducedMotion(self.reduced_motion), Event::WheelStep(self.wheel)]
     }
 }
 
@@ -114,7 +125,7 @@ impl Shared {
         self.modal.get() != 0 || self.caption_press.get().is_some()
     }
 
-    fn settings(&self) -> [Event; 3] {
+    fn settings(&self) -> [Event; 4] {
         let p = Preferences::read();
         let old = self.preferences.replace(Some(p));
         if old.is_none_or(|o| o.dark != p.dark) {

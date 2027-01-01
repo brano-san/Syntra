@@ -3,6 +3,7 @@ use crate::editor::{Editor, EditorId};
 use crate::effect::*;
 use crate::hit::HitMap;
 use crate::model::*;
+use crate::scroll::{Feel, Scroller, Wheel};
 use crate::strings::{Label as L, Lang};
 use crate::transcript::TextCommand;
 use crate::theme::{DARK, LIGHT};
@@ -497,7 +498,7 @@ struct Popup {
     editor: Editor,
     entries: Vec<Item>,
     selected: usize,
-    scroll: f32,
+    scroll: Scroller,
     reveal: bool,
     shown: Option<usize>,
     drawn: Range<usize>,
@@ -574,8 +575,7 @@ enum Capture {
 #[derive(Default)]
 struct Rail {
     motion: motion::StripMotion,
-    offset: f32,
-    max: f32,
+    scroll: Scroller,
     shown: Option<TabId>,
     tabs: Vec<Area>,
     strip: Area,
@@ -755,6 +755,7 @@ pub struct App {
     dictation: Option<(u64, SessionId, u64)>,
     dark: bool,
     motion: bool,
+    wheel_step: WheelStep,
     splits: split_motion::SplitMotion,
     transitions: motion::Transitions,
     settings: Settings,
@@ -857,8 +858,7 @@ pub struct App {
     hover_id: Option<u64>,
     hover_since: Instant,
     rails: HashMap<PaneId, Rail>,
-    side_scroll: f32,
-    side_max: f32,
+    side_scroll: Scroller,
     overlay: bool,
     crowded: bool,
     drawer: bool,
@@ -890,6 +890,7 @@ impl App {
             dictation: None,
             dark: true,
             motion: true,
+            wheel_step: WheelStep::default(),
             splits: Default::default(),
             transitions: Default::default(),
             settings: Settings::default(),
@@ -993,8 +994,7 @@ impl App {
             hover_id: None,
             hover_since: Instant::now(),
             rails: HashMap::new(),
-            side_scroll: 0.,
-            side_max: 0.,
+            side_scroll: Scroller::default(),
             overlay: false,
             crowded: false,
             drawer: false,

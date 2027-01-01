@@ -41,7 +41,7 @@ struct Card {
     fields: Vec<Input>,
     sending: Option<Sending>,
     uncertain_message: Option<NativeId>,
-    scroll: f32,
+    scroll: Scroller,
     focus: Option<usize>,
     failed: bool,
     closure_shown: bool,
@@ -64,7 +64,7 @@ impl Card {
                 Input { other: choice.is_none() && value.other.unwrap_or(!text.is_empty()), editor: Editor::from_draft(Draft { text, cursor: value.cursor, ..Default::default() }), choice, choices }
             })
             .collect();
-        Self { data, request, fields, sending: None, uncertain_message: None, scroll: 0., focus: None, failed: false, closure_shown: false }
+        Self { data, request, fields, sending: None, uncertain_message: None, scroll: Scroller::default(), focus: None, failed: false, closure_shown: false }
     }
 
     fn snapshot(&self) -> QuestionGroup {
@@ -159,7 +159,6 @@ pub(super) struct Panel {
     dismissed: Vec<BlockId>,
     current: usize,
     area: Rect,
-    max_scroll: f32,
     active_field: Option<(BlockId, usize, usize, f32, f32, f32)>,
     step: f32,
     overflow: bool,
@@ -234,7 +233,7 @@ impl Panel {
             if old.fields.get(old.data.page).is_some_and(|f| !f.editor.preedit.text.is_empty()) {
                 return false;
             }
-            old.scroll = 0.;
+            old.scroll.jump(0.);
         }
         self.current = i;
         self.cards[i].data.page = j;
@@ -418,16 +417,14 @@ impl Panel {
         }
     }
 
-    pub(super) fn wheel(&mut self, x: f32, y: f32, by: f32) -> bool {
-        let Some(card) = self.cards.get_mut(self.current).filter(|_| self.area.contains(x, y)) else { return false };
+    pub(super) fn wheel(&mut self, x: f32, y: f32, wheel: Wheel) -> Option<bool> {
+        let card = self.cards.get_mut(self.current).filter(|_| self.area.contains(x, y))?;
         if let Some(field) = card.fields.get_mut(card.data.page) {
-            if field.editor.viewport.contains(x, y) && field.editor.can_scroll(by) {
-                field.editor.scroll(by);
-                return true;
+            if !card.scroll.moving() && field.editor.viewport.contains(x, y) && field.editor.wheel(wheel) {
+                return Some(true);
             }
         }
-        card.scroll = (card.scroll + by).clamp(0., self.max_scroll);
-        true
+        Some(card.scroll.wheel(wheel))
     }
 }
 
@@ -575,7 +572,7 @@ impl App {
                 self.focus = Region::Composer;
             }
             Op::Scroll(down) => {
-                card.scroll = (card.scroll + if down { panel.step } else { -panel.step }).clamp(0., panel.max_scroll);
+                card.scroll.nudge(if down { panel.step } else { -panel.step });
                 self.focus = Region::Composer;
                 self.focused = Some(Action::Question(id, block, op));
             }

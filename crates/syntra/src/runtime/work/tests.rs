@@ -100,7 +100,7 @@ fn antigravity_rechecks_type_environment_and_size_before_every_send() {
     let source = TargetPath { target: Target::Local, path: path.to_str().unwrap().into() };
     let attachment = Attachment { source: source.clone(), media_type: "application/pdf".into(), image: false };
     let cancel = Cancellation::default();
-    let load = |target: &Target, file| antigravity::read_media(&Disk, &cancel, target, vec![file]);
+    let load = |target: &Target, file| antigravity::read_media(&Disk, &cancel, target, vec![file], Oversized::Reject);
     std::fs::write(&path, b"%PDF-1.6").unwrap();
     assert_eq!(load(&Target::Local, attachment.clone()).unwrap(), [(source, b"%PDF-1.6".to_vec())]);
     assert!(matches!(load(&Target::wsl("r", "d", "u"), attachment.clone()), Err(Error::TargetMismatch)));
@@ -109,6 +109,11 @@ fn antigravity_rechecks_type_environment_and_size_before_every_send() {
     assert!(matches!(load(&Target::Local, relative), Err(Error::TargetMismatch)));
     std::fs::write(&path, b"not a PDF").unwrap();
     assert!(matches!(load(&Target::Local, attachment.clone()), Err(Error::InvalidData)));
+    let link = |image| antigravity::read_media(&Disk, &cancel, &Target::Local, vec![Attachment { image, ..attachment.clone() }], Oversized::Link);
+    assert!(link(false).unwrap().is_empty());
+    std::fs::File::create(&path).unwrap().set_len((6 << 20) + 1).unwrap();
+    assert!(link(false).unwrap().is_empty());
+    assert!(matches!(link(true), Err(Error::TooLarge)));
     std::fs::File::create(&path).unwrap().set_len((20 << 20) + 1).unwrap();
     assert!(matches!(load(&Target::Local, attachment.clone()), Err(Error::TooLarge)));
     cancel.cancel();

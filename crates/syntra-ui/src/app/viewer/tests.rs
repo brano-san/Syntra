@@ -24,11 +24,11 @@ fn formats_position_and_bounded_source_fallback() {
     assert!(!v.page.rendered && v.rich.is_some());
     assert_eq!(v.lines, [0, 3, 6]);
     assert_eq!(v.reveal, Some(1));
-    v.page.offset = 2.;
+    v.page.scroll.carry(2.);
     v.mode(true);
     assert_eq!(v.page.position, at(6));
     v.mode(false);
-    assert_eq!(v.page.offset, 2.);
+    assert_eq!(v.page.scroll.offset(), 2.);
     v.loaded(1, FilePreview::Text { text: "# A".into(), truncated: true });
     assert!(v.rich.is_none());
 }
@@ -112,7 +112,7 @@ fn copying_the_largest_preview_uses_only_the_open_document() {
     let mut v = file("/project/readme.md", None, &source);
     let rich = v.rich.as_mut().unwrap();
     let mut effects = vec![];
-    let ctx = doc::DocContext { root: &v.page.source, status: &SessionStatus::default(), budget: &doc::LayoutBudget::default(), find: "", images: &[], leaves: &[] };
+    let ctx = doc::DocContext { root: &v.page.source, status: &SessionStatus::default(), budget: &doc::LayoutBudget::default(), find: "", images: &[], leaves: &[], wheel: Default::default() };
     let mut key = |c| rich.event(&Event::Key { key: Key::Char(c), mods: Mods::CTRL, pressed: true, repeat: false }, Rect::default(), &ctx, &mut effects);
     key('a');
     let copy = key('c');

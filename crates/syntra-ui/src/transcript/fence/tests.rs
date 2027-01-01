@@ -26,8 +26,9 @@ fn replay_fence_anchor_survives_tab_restore_and_fractional_dpi() {
         let verify = |t: &Test, scale: f32| {
             let hit = t.view.interact.texts.iter().find(|h| h.laid.rich.origin() == Some(at.byte as usize));
             let hit = hit.unwrap_or_else(|| panic!("missing visible source byte {} at scale {scale} in {} lines", at.byte, n * 2));
-            let y = (hit.rect.y - t.area.y) as f64 / scale as f64;
-            assert!((y + offset).abs() < 0.05, "source byte {} at {y}, expected {}", at.byte, -offset);
+            let y = (hit.rect.y - t.area.y) as f64;
+            let expected = -offset * scale as f64;
+            assert!((y - expected).abs() <= 0.55, "source byte {} at {y}, expected {expected}", at.byte);
         };
         verify(&t, 1.);
         t.view = TranscriptView::new(t.view.session, saved);

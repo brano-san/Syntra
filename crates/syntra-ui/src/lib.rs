@@ -11,6 +11,7 @@ mod strings;
 mod duration;
 mod icon;
 mod editor;
+mod scroll;
 mod doc;
 pub use app::App;
 pub use icon::{prepare_icon, resize_rgba};

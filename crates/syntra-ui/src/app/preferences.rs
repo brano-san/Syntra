@@ -37,7 +37,8 @@ pub(super) enum Page {
     About,
 }
 impl Page {
-    const ALL: &'static [Self] = &[Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Import, Self::Accounts, Self::Permissions, Self::Hosts, Self::Usage, Self::Git, Self::Alerts, Self::Shortcuts, Self::Diagnostics, Self::About];
+    pub(super) const ALL: &'static [Self] =
+        &[Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Import, Self::Accounts, Self::Permissions, Self::Hosts, Self::Usage, Self::Git, Self::Alerts, Self::Shortcuts, Self::Diagnostics, Self::About];
     pub(super) fn label(self, l: Lang) -> &'static str {
         let (en, ru) = match self {
             Self::General => ("General", "Общие"),
@@ -690,7 +691,7 @@ impl App {
             }
             if k == Key::Escape && !p.editor.draft.text.is_empty() {
                 p.editor = Editor::from_draft(Draft::default());
-                p.scroll = 0.;
+                p.scroll.jump(0.);
                 p.selected = 0;
                 self.preferences.query = false;
                 self.refresh_choices();

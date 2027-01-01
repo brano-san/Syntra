@@ -77,7 +77,7 @@ impl App {
     pub(super) fn stats_history<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: &Report, area: Rect, mut y: f32) -> f32 {
         let (p, k, ru) = (ui.palette, ui.scale, ui.russian);
         let (x, w) = (area.x, area.w);
-        self.stats.history_top = (y + self.stats.scroll - area.y - 16. * k).max(0.);
+        self.stats.history_top = (y + self.stats.scroll.offset() - area.y - 16. * k).max(0.);
         let chat = self.stats.query.history_chat;
         if let Some(id) = chat {
             self.stats_button(ui, Rect::new(x, y, 104. * k, 28. * k), Op::History(None), ui.say("‹   Chats", "‹   Чаты"));
@@ -89,7 +89,7 @@ impl App {
         y += 34. * k;
         if self.stats.loading && !self.stats.busy {
             ui.label(Rect::new(x, y, w, 28. * k), ui.say("Updating…", "Обновление…"), Style::Control, p.secondary);
-            return (y + 30. * k).max(area.bottom() + self.stats.max - self.stats.scroll - 32. * k);
+            return (y + 30. * k).max(area.bottom() + self.stats.scroll.max() - self.stats.scroll.offset() - 32. * k);
         }
         if r.history_count == 0 {
             ui.label(Rect::new(x, y, w, 28. * k), ui.say("No matching turns", "Нет подходящих ходов"), Style::Control, p.secondary);

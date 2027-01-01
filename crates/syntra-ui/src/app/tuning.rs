@@ -178,13 +178,13 @@ impl App {
         let Some(c) = self.chats.get(&id) else { return };
         let provider = c.meta.provider;
         if selector == Selector::Effort {
-            pop.provider_scroll.entry(provider).or_insert(pop.scroll);
+            pop.provider_scroll.entry(provider).or_insert(pop.scroll.offset());
         }
         pop.kind = Panel::Select(id, selector);
         pop.entries = self.entries(&pop);
         pop.selected = pop.entries.iter().position(|v| matches!(v.action, A::Open(Panel::Select(_, Selector::Model))) || v.checked == Some(true)).unwrap_or_default();
         let saved = pop.provider_scroll.get(&provider).copied();
-        pop.scroll = if selector == Selector::Model { saved.unwrap_or_default() } else { 0. };
+        pop.scroll.jump(if selector == Selector::Model { saved.unwrap_or_default() } else { 0. });
         pop.reveal = saved.is_none();
         self.popup = Some(pop);
     }

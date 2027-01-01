@@ -12,6 +12,7 @@ pub(in crate::app) struct Context<'a> {
 pub(super) struct Motion {
     height: Tween,
     rows: Vec<Row>,
+    scrolled: f32,
     initialized: bool,
 }
 
@@ -29,14 +30,19 @@ impl Motion {
         self.rows.iter().any(|r| r.message == *key && r.truncated)
     }
 
-    fn sync(&mut self, items: &[Arc<QueueItem>]) {
-        for item in items {
+    fn sync(&mut self, shown: &[Arc<QueueItem>], all: &[Arc<QueueItem>], scrolled: bool) {
+        for item in shown {
             if !self.rows.iter().any(|r| r.message == item.message) {
-                self.rows.push(Row { message: item.message.clone(), position: Tween::default(), opacity: Tween::default(), line: String::new(), truncated: false, last: 0. });
+                let opacity = if scrolled { Tween::at(1.) } else { Tween::default() };
+                self.rows.push(Row { message: item.message.clone(), position: Tween::default(), opacity, line: String::new(), truncated: false, last: 0. });
             }
         }
+        let listed = |items: &[Arc<QueueItem>], row: &Row| items.iter().any(|i| i.message == row.message);
+        if scrolled {
+            self.rows.retain(|r| listed(shown, r) || !listed(all, r));
+        }
         if self.rows.len() > 8 {
-            self.rows.retain(|r| items.iter().any(|i| i.message == r.message));
+            self.rows.retain(|r| listed(shown, r));
         }
     }
 }
@@ -168,7 +174,7 @@ fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Ch
         surface.button(ui, b, Action::Queue(id, q.state.items[0].message.clone(), QueueAction::Continue), name, if compact { "▶" } else { name });
     }
     if !q.collapsed {
-        for (down, visible, label, glyph) in [(true, q.offset + q.visible < count, L::QueueLater, "⌄"), (false, q.offset > 0, L::QueueEarlier, "⌃")] {
+        for (down, visible, label, glyph) in [(true, !q.scroll.at_end(), L::QueueLater, "⌄"), (false, q.scroll.offset() > 0., L::QueueEarlier, "⌃")] {
             if visible {
                 end -= 24. * k;
                 surface.button(ui, Rect::new(end, r.y, 24. * k, r.h), Action::ScrollQueue(id, down), l.t(label), glyph);
@@ -356,14 +362,16 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
     let previous = q.visible;
     let reserve = if c.editor.expanded { 24. } else { 94. } * k;
     q.visible = if q.collapsed { 0 } else { (((r.h - header - reserve) / h).round() as usize).clamp(1, 3).min(count) };
-    let previous_offset = q.offset;
+    q.scroll.layout(count as f32 * h, q.visible.max(1) as f32 * h);
     if let Some(position) = q.reveal.as_ref().and_then(|key| q.state.items.iter().position(|i| &i.message == key)) {
         if q.visible > 0 {
-            q.offset = q.offset.min(position).max((position + 1).saturating_sub(q.visible));
+            q.scroll.reveal(position as f32 * h, (position + 1) as f32 * h);
         }
         q.reveal = None;
     }
-    q.offset = q.offset.min(count.saturating_sub(q.visible.max(1)));
+    let scrolling = q.scroll.moving();
+    q.scroll.advance(ui);
+    let scrolled = q.scroll.offset();
     let dragging = match ctx.capture {
         Some(Capture::Queue(s, key)) if *s == id => Some(key),
         _ => None,
@@ -373,7 +381,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
             let deadline = q.drag_scroll.get_or_insert(ui.now + Duration::from_millis(330));
             if ui.now >= *deadline {
                 *deadline = ui.now + Duration::from_millis(220);
-                q.scroll(y > q.area.bottom() - 8. * k);
+                q.step(y > q.area.bottom() - 8. * k);
             }
             if let Some(deadline) = q.drag_scroll {
                 ui.wake_in(deadline.saturating_duration_since(ui.now))
@@ -419,17 +427,23 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
     }
     let q = &mut c.outbox;
     let drop = ui.pointer.and_then(|(x, y)| q.drop_index(x, y)).filter(|_| dragging.is_some());
-    let items = &q.state.items[q.offset..q.offset + q.visible];
-    q.motion.sync(items);
+    let first = (scrolled / h) as usize;
+    let last = if q.visible == 0 { first } else { (((scrolled + q.area.h) / h).ceil() as usize).min(count) };
+    let items = &q.state.items[first..last];
+    q.motion.sync(items, &q.state.items, scrolling || previous == q.visible && scrolled != q.motion.scrolled);
+    q.motion.scrolled = scrolled;
+    let list = ui.gfx.dl.instances.len();
+    let clip = surface.clip;
+    surface.clip(Some(clip.map_or(q.area, |clip| overlap(clip, q.area))));
     for track in &mut q.motion.rows {
         let pos = items.iter().position(|i| i.message == track.message);
         let opacity = track.opacity.step(ui, if pos.is_some() { 1. } else { 0. }, 130, animate);
         if let Some(i) = pos {
-            track.last = i as f32;
+            track.last = (first + i) as f32;
         }
-        let at = track.position.step(ui, track.last, 160, opacity > 0. && pos.is_some() && previous > 0 && previous_offset == q.offset);
-        let sy = q.area.y + at * h;
-        let first = ui.gfx.dl.instances.len();
+        let at = track.position.step(ui, track.last, 160, opacity > 0. && pos.is_some() && previous > 0);
+        let sy = q.area.y + at * h - scrolled;
+        let start = ui.gfx.dl.instances.len();
         if let Some(i) = pos {
             let item = &items[i];
             track.line = line(&item.draft, l);
@@ -440,7 +454,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
                 ui.gfx.dl.round_rect(bounds.inset(k, k), p.drop, 6. * k)
             }
             let flight = c.streams.get(&Scope::Foreground).and_then(|s| s.view.flights.iter().find(|f| f.queued && f.message == item.message));
-            let flying = row(ui, surface, bounds, Item { controls, truncated: &mut track.truncated, flight, id, item, index: q.offset + i, busy: q.state.busy, hot, steer: ctx.steer.as_ref(), text: &track.line });
+            let flying = row(ui, surface, bounds, Item { controls, truncated: &mut track.truncated, flight, id, item, index: first + i, busy: q.state.busy, hot, steer: ctx.steer.as_ref(), text: &track.line });
             if let Some(first) = flying {
                 if let Some(s) = c.streams.get_mut(&Scope::Foreground) {
                     s.view.airborne.extend(ui.gfx.dl.instances.drain(first..));
@@ -448,13 +462,15 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
             }
         }
         if opacity < 1. {
-            ui.gfx.dl.shift(first, (1. - opacity) * 7. * k, 0.);
-            ui.gfx.dl.fade(first, opacity);
+            ui.gfx.dl.shift(start, (1. - opacity) * 7. * k, 0.);
+            ui.gfx.dl.fade(start, opacity);
         }
     }
+    surface.clip(clip);
+    ui.gfx.dl.confine(list, q.area);
     if let Some(index) = drop {
         let after = dragging.and_then(|key| q.state.items.iter().position(|i| i.message == *key)).is_some_and(|i| i < index);
-        let y = q.area.y + (index - q.offset + usize::from(after)) as f32 * h;
+        let y = q.area.y + (index + usize::from(after)) as f32 * h - scrolled;
         ui.gfx.dl.round_rect(Rect::new(r.x, y - k, r.w, 2. * k), p.accent, k);
     }
     ui.gfx.dl.confine(start, visible);

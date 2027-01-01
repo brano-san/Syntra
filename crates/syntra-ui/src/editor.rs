@@ -1,4 +1,5 @@
 use crate::model::Draft;
+use crate::scroll::{Feel, Glide, Wheel};
 use crate::ui::{TextRole, Ui};
 use syntra_gfx::input::{Key, Mods, Preedit};
 use smallvec::SmallVec;
@@ -38,6 +39,15 @@ impl Default for EditorId {
         Self(syntra_core::ids::WindowId::fresh().0)
     }
 }
+#[derive(PartialEq)]
+struct Wrap {
+    revision: u64,
+    window: Range<usize>,
+    style: FontStyle,
+    line: f32,
+    area: Rect,
+    corner: Option<Rect>,
+}
 #[derive(Default)]
 pub(crate) struct Editor {
     pub id: EditorId,
@@ -57,12 +67,14 @@ pub(crate) struct Editor {
     font: Option<(FontStyle, f32)>,
     scroll: f32,
     maximum: f32,
+    glide: Glide,
     reveal: bool,
     page: Option<usize>,
     far: Vec<(usize, Rect)>,
     page_height: f32,
     page_rows: usize,
-    scroll_target: Option<(usize, bool)>,
+    scroll_target: Option<(usize, bool, f32)>,
+    kept: Option<(Wrap, TextLayout)>,
 }
 fn floor(s: &str, at: usize) -> usize {
     if at >= s.len() {
@@ -103,6 +115,7 @@ impl Editor {
         if self.expanded {
             self.original_position = Some((self.draft.revision, self.draft.cursor, self.scroll, self.page));
         } else if let Some((_, _, scroll, page)) = self.original_position.take().filter(|(rev, pos, ..)| (*rev, *pos) == (self.draft.revision, self.draft.cursor)) {
+            self.glide.stop();
             self.scroll = scroll;
             self.page = page;
             self.reveal = false;
@@ -194,9 +207,7 @@ impl Editor {
         let window = self.window(self.draft.cursor);
         (self.reveal, self.page) = (true, None);
         let cursor = self.draft.cursor - window.start;
-        let built = self.settle(area, line, window.clone(), cursor, false, |cut| cx.text_layout(&self.draft.text[window.clone()], style, area.w, line, cut));
-        let Some((layout, scroll)) = built else { return };
-        self.scroll = scroll;
+        let Some(layout) = self.wrapped(area, |cut| cx.text_layout(&self.draft.text[window.clone()], style, area.w, line, cut)) else { return };
         self.place(&layout, area, line, window, cursor, false);
     }
     fn window(&self, origin: usize) -> Range<usize> {
@@ -207,37 +218,23 @@ impl Editor {
             floor(full, origin.saturating_sub(8192))..floor(full, origin.saturating_add(8192))
         }
     }
-    fn settle(&self, area: Rect, h: f32, window: Range<usize>, cursor: usize, composing: bool, mut build: impl FnMut(Option<(f32, f32, f32)>) -> Option<TextLayout>) -> Option<(TextLayout, f32)> {
-        let mut scroll = self.scroll;
-        let Some(corner) = self.corner else { return Some((build(None)?, scroll)) };
-        let cut = |scroll: f32| Some((corner.y - area.y + scroll, corner.h, (area.right() - corner.x).max(0.)));
-        let mut layout = build(cut(scroll))?;
-        for _ in 0..3 {
-            let next = self.target_scroll(&layout, area, &window, cursor, composing, scroll);
-            if (next - scroll).abs() < h * 0.01 {
-                break;
-            }
-            scroll = next;
-            layout = build(cut(scroll))?;
+    fn wrapped(&self, area: Rect, mut build: impl FnMut(Option<(f32, f32, f32)>) -> Option<TextLayout>) -> Option<TextLayout> {
+        let Some(corner) = self.corner else { return build(None) };
+        let width = (area.right() - corner.x).max(0.);
+        let column = build(Some((0., f32::INFINITY, width)))?;
+        if column.height() > area.h {
+            return Some(column);
         }
-        Some((layout, scroll))
+        build(Some((corner.y - area.y, corner.h, width)))
     }
     fn target_scroll(&self, p: &TextLayout, area: Rect, window: &Range<usize>, cursor: usize, composing: bool, scroll: f32) -> f32 {
         let maximum = (p.height() - area.h).max(0.);
         let point = |at: usize| p.caret(at.clamp(window.start, window.end) - window.start, false);
-        let target = if let Some((at, top)) = self.scroll_target {
+        let target = if let Some((at, top, shift)) = self.scroll_target {
             let point = point(at);
-            if top {
-                point.y
-            } else {
-                point.bottom() - area.h
-            }
-        } else if let Some(at) = self.page {
-            if (scroll == 0. && window.start != 0) || (scroll >= maximum && window.end < self.draft.text.len()) {
-                point(at).y - area.h * 0.5
-            } else {
-                scroll
-            }
+            shift + if top { point.y } else { point.bottom() - area.h }
+        } else if self.page.is_some() {
+            scroll
         } else if self.viewport != area || self.reveal || composing {
             let caret = p.caret(cursor, false);
             scroll.min(caret.y).max(caret.bottom() - area.h)
@@ -255,8 +252,8 @@ impl Editor {
             self.reveal = false;
         }
         self.viewport = area;
-        let absolute = |r: Rect| Rect::new(area.x + r.x, area.y - self.scroll + r.y, r.w, r.h);
-        let top = (self.scroll / h) as usize;
+        let absolute = |r: Rect| Rect::new(area.x + r.x, area.y - self.scroll.round() + r.y, r.w, r.h);
+        let top = (self.scroll.round() / h) as usize;
         self.stops.clear();
         self.far.clear();
         let cached = top.saturating_sub(1)..(top + (area.h / h).ceil() as usize + 2).min(p.lines().len());
@@ -459,25 +456,71 @@ impl Editor {
         }
         true
     }
-    pub fn can_scroll(&self, by: f32) -> bool {
-        (self.scroll + by).clamp(0., self.maximum) != self.scroll
+    pub fn wheel(&mut self, wheel: Wheel) -> bool {
+        self.push(wheel.vertical(self.viewport.h), wheel.feel)
     }
-    pub fn scroll(&mut self, by: f32) {
-        self.scroll_target = None;
-        if self.draft.text.len() > 32768 && (self.scroll + by < 0. || self.scroll + by > self.maximum) {
-            let edge = if by < 0. { self.stops.first() } else { self.stops.last() };
-            if let Some((at, _)) = edge {
-                self.page = Some(*at)
+    pub fn nudge(&mut self, delta: f32) -> bool {
+        self.push(f64::from(delta), Feel::Notch)
+    }
+    pub fn push(&mut self, delta: f64, feel: Feel) -> bool {
+        let (before, after) = self.room();
+        if delta == 0. || (if delta < 0. { before } else { after }) <= 0. {
+            return self.glide.oppose(delta);
+        }
+        self.reveal = false;
+        if feel == Feel::Direct {
+            self.glide.oppose(delta);
+            self.shift(delta as f32);
+        } else {
+            self.glide.push(delta, feel);
+        }
+        true
+    }
+    fn room(&self) -> (f64, f64) {
+        let Range { start, end } = self.window(self.page.unwrap_or(self.draft.cursor));
+        let before = if start > 0 { f64::INFINITY } else { f64::from(self.scroll) };
+        let after = if end < self.draft.text.len() { f64::INFINITY } else { f64::from(self.maximum - self.scroll) };
+        (before, after)
+    }
+    fn shift(&mut self, by: f32) {
+        if let Some((_, _, offset)) = &mut self.scroll_target {
+            *offset += by;
+            return;
+        }
+        let (before, after) = self.room();
+        let next = self.scroll + by;
+        if (next <= 0. && before.is_infinite()) || (next >= self.maximum && after.is_infinite()) {
+            let top = self.viewport.y;
+            if let Some((at, row)) = self.stops.iter().find(|(_, row)| row.bottom() > top) {
+                self.page = Some(*at);
+                self.scroll_target = Some((*at, true, top - row.y + by));
+                return;
             }
         }
-        self.scroll = (self.scroll + by).clamp(0., self.maximum);
-        self.reveal = false
+        self.scroll = next.clamp(0., self.maximum);
+    }
+    fn advance<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, held: bool) {
+        if held {
+            self.glide.stop();
+        }
+        if !self.glide.moving() {
+            return;
+        }
+        let (before, after) = self.room();
+        let travel = self.glide.step(ui.now, ui.animate, before, after);
+        self.shift(travel as f32);
+        if self.glide.moving() {
+            ui.animate();
+        } else if self.scroll_target.is_none() {
+            self.scroll = self.scroll.round();
+        }
     }
     pub fn scroll_to(&mut self, at: usize, top: bool) {
         let at = floor(&self.draft.text, at);
+        self.glide.stop();
         self.page = Some(at);
         self.reveal = false;
-        self.scroll_target = Some((at, top));
+        self.scroll_target = Some((at, top, 0.));
     }
     fn layout<B: TextBackend>(ui: &mut Ui<'_, B>, text: &str, spans: &[Span], width: f32, line: f32, spare: Option<TextLayout>) -> TextLayout {
         let mut layout = match spare {
@@ -517,6 +560,7 @@ impl Editor {
             self.scroll_target = None;
             self.page = None
         }
+        self.advance(ui, self.reveal || composing);
         let origin = self.page.unwrap_or(self.draft.cursor);
         let window = self.window(origin);
         let Range { start: base, end } = window;
@@ -551,6 +595,7 @@ impl Editor {
             self.viewport = area;
             self.maximum = 0.;
             self.scroll = 0.;
+            self.glide.stop();
             self.reveal = false;
             self.page = None;
             let caret = Rect::new(area.x, area.y, 1., h);
@@ -565,26 +610,26 @@ impl Editor {
             ui.gfx.dl.confine(first, area);
             return focus.then_some(caret);
         }
-        let layout;
-        let p = if let Some(measured) = measured.filter(|_| self.preedit.text.is_empty()) {
-            measured
+        let measured = measured.filter(|_| self.preedit.text.is_empty());
+        let key = Wrap { revision: self.draft.revision, window: window.clone(), style, line: h, area, corner: self.corner };
+        let built = if measured.is_some() {
+            None
+        } else if let Some((_, layout)) = self.kept.take().filter(|(kept, _)| !composing && *kept == key) {
+            Some(layout)
         } else {
             let text = composed.as_deref().unwrap_or(&self.draft.text[window.clone()]);
-            let built = self.settle(area, h, window.clone(), cursor, composing, |cut| {
+            Some(self.wrapped(area, |cut| {
                 let mut layout = TextLayout::new(area.w.max(1.), h, h * 2., true);
                 if let Some((top, height, width)) = cut {
                     layout.exclude_right(top, height, width);
                 }
                 layout.step(ui.gfx, text, &spans, usize::MAX);
                 Some(layout)
-            });
-            let (built, scroll) = built?;
-            self.scroll = scroll;
-            layout = built;
-            &layout
+            })?)
         };
+        let p = measured.or(built.as_ref())?;
         let caret = self.place(p, area, h, window.clone(), cursor, composing);
-        let y = area.y - self.scroll;
+        let y = area.y - self.scroll.round();
         let absolute = |r: Rect| Rect::new(area.x + r.x, y + r.y, r.w, r.h);
         let first = ui.gfx.dl.instances.len();
         if focus && !composing {
@@ -592,7 +637,7 @@ impl Editor {
                 ui.gfx.dl.rect(absolute(r), ui.palette.selection)
             }
         }
-        let top = (self.scroll / h) as usize;
+        let top = (self.scroll.round() / h) as usize;
         let bottom = ((area.bottom() - y) / h).ceil() as usize;
         let text = composed.as_deref().unwrap_or(&self.draft.text[window.clone()]);
         let start = ui.gfx.dl.instances.len();
@@ -604,6 +649,7 @@ impl Editor {
             ui.gfx.dl.rect(caret, ui.palette.text)
         }
         ui.gfx.dl.confine(first, area);
+        self.kept = built.filter(|_| self.glide.moving()).map(|layout| (key, layout));
         focus.then_some(caret)
     }
 }

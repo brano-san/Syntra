@@ -2554,3 +2554,72 @@ fn membership_migration_preserves_related_records_and_search_index() {
     assert_eq!(after.draft, before.draft);
     assert!(!run(db.search("migratedhistory", 10)).is_empty());
 }
+
+#[test]
+fn qwen_rewind_refuses_to_skip_messages_of_a_lost_turn_and_finds_the_latest_turn() {
+    let build = |lost: Option<usize>, rejected: bool| {
+        let tmp = Temp::new();
+        let db = tmp.open();
+        run(db.create_project(project()));
+        run(db.create_session(SessionMeta { provider: ProviderKind::Qwen, ..meta() }));
+        run(db.bind_external(S, "origin".into(), None));
+        let mut s = state();
+        let ready = || AgentEvent::Ready(SessionReady { external_id: "origin".into(), settings: Default::default(), cwd: "/".into(), executable: None, provider_version: None, capabilities: Default::default() });
+        event(&mut s, MAIN, ready());
+        for n in 0..3 {
+            let key: NativeId = format!("u-{n}").into();
+            let turn: NativeId = format!("turn-{n}").into();
+            s.queue_message(3, key.clone(), format!("question {n}").into(), vec![], false);
+            event(&mut s, MAIN, AgentEvent::MessageSent { key: key.clone() });
+            if rejected && n == 1 {
+                event(&mut s, MAIN, AgentEvent::CommandRejected { message: Some(key), reason: syntra_core::command::RejectReason::Refused, detail: None });
+                continue;
+            }
+            event(&mut s, MAIN, AgentEvent::MessageAccepted { key: key.clone() });
+            event(&mut s, MAIN, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message: key } });
+            event(&mut s, MAIN, AgentEvent::TextFinished { key: format!("a-{n}").into(), text: format!("answer {n}").into() });
+            if lost == Some(n) {
+                event(&mut s, MAIN, AgentEvent::Disconnected { reason: DisconnectReason::ProcessExited, detail: "lost".into(), resumable: true });
+                s.connecting(C);
+                event(&mut s, MAIN, ready());
+            } else {
+                event(&mut s, MAIN, AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed });
+            }
+        }
+        event(&mut s, MAIN, AgentEvent::Notice { severity: Severity::Warning, text: "could not switch".into(), detail: None });
+        commit(&db, &mut s);
+        let blocks = run(db.load(S)).blocks;
+        let page = run(db.blocks(S, MAIN, 0..blocks));
+        let found: Vec<_> = (0..3)
+            .map(|n| {
+                let block = page.blocks.iter().find(|b| matches!(&b.body, Body::User { text, .. } if text.as_ref() == format!("question {n}"))).unwrap().id;
+                run(db.rewind_preview(S, block)).map(|p| (p.point.through, p.point.messages))
+            })
+            .collect();
+        let latest = run(db.latest_turn(S)).map(|block| {
+            assert!(run(db.rewind_preview(S, BlockId(blocks - 1))).is_none());
+            run(db.turn(S, block, true, false)).unwrap().ordinal
+        });
+        (found, latest)
+    };
+    assert_eq!(build(None, false), (vec![Some((0, 0)), Some((2, 2)), Some((4, 4))], Some(3)));
+    assert_eq!(build(Some(0), false), (vec![None, None, Some((5, 4))], Some(2)));
+    assert_eq!(build(Some(1), false), (vec![Some((0, 0)), None, None], Some(2)));
+    assert_eq!(build(Some(2), false), (vec![Some((0, 0)), Some((2, 2)), None], None));
+    let (found, latest) = build(None, true);
+    assert!(found[0].is_some() && found[2].is_some() && latest == Some(2));
+}
+
+#[test]
+fn continued_qwen_import_records_its_own_native_thread() {
+    let tmp = Temp::new();
+    let db = tmp.open();
+    run(db.create_project(project()));
+    let source = HistorySource { session: "archive".into(), directory: "/".into(), profile: 1, agent: None };
+    run(db.create_session(SessionMeta { provider: ProviderKind::Qwen, history: Arc::new(SessionHistory { source: Some(source), ..Default::default() }), ..meta() }));
+    assert!(!run(db.load(S)).meta.history.qwen_native);
+    run(db.bind_external(S, "fresh".into(), None));
+    drop(db);
+    let saved = run(tmp.open().load(S)).meta;
+    assert!(saved.history.qwen_native && saved.history.source.is_some() && saved.external_id == Some("fresh".into()));
+}

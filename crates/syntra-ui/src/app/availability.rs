@@ -568,15 +568,16 @@ impl App {
         sf.put(heading, Action::Disabled, Role::Heading, &title.name);
         sf.button(ui, Rect::new(r.right() - 42. * k, heading.y + (head - 32. * k) * 0.5, 32. * k, 32. * k), Action::Dismiss, l.t(L::Close), "×");
         let body = Rect::new(heading.x, heading.bottom() + 6. * k, width, (h - head - footer - 20. * k).max(k));
+        popup.scroll.layout(amount, body.h);
         if std::mem::take(&mut popup.reveal) {
             if let Some(index) = popup.selected.checked_sub(4).filter(|i| *i < more.len()) {
                 let at = text + gap + option * index as f32;
-                popup.scroll = popup.scroll.min(at).max(at + option - body.h);
+                popup.scroll.reveal(at, at + option);
             }
         }
-        popup.scroll = popup.scroll.min((amount - body.h).max(0.)).max(0.);
+        popup.scroll.advance(ui);
         let first = ui.gfx.dl.instances.len();
-        let row = Rect::new(body.x, body.y - popup.scroll, width, line);
+        let row = Rect::new(body.x, body.y - popup.scroll.offset(), width, line);
         popup.provider_text.draw(ui, row, body, &reason.name, &lines, Style::Control);
         for (i, part) in lines.iter().enumerate() {
             ui.label(Rect { y: row.y + i as f32 * line, ..row }, part, Style::Control, p.secondary);

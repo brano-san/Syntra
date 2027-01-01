@@ -3,9 +3,9 @@ use super::*;
 impl Dashboard {
     fn bar(&self, index: usize) -> (Rect, f32, f32) {
         if index == 0 {
-            (self.track, self.scroll, self.max)
+            (self.track, self.scroll.offset(), self.scroll.max())
         } else {
-            (self.tracks[index - 1], self.pan[index - 1], self.pan_max[index - 1])
+            (self.tracks[index - 1], self.pan[index - 1].offset(), self.pan[index - 1].max())
         }
     }
     pub(super) fn thumb(&self, index: usize, k: f32) -> Rect {
@@ -32,9 +32,9 @@ impl Dashboard {
         }
         let offset = (at / travel).clamp(0., 1.) * max;
         if index == 0 {
-            self.scroll = offset;
+            self.scroll.jump(offset);
         } else {
-            self.pan[index - 1] = offset;
+            self.pan[index - 1].jump(offset);
         }
     }
     pub(super) fn paint_bar<B: TextBackend>(&self, ui: &mut Ui<'_, B>, index: usize) {
@@ -102,11 +102,11 @@ impl App {
                 false
             }
             Event::Wheel { x, y, dx, dy, mods, precise } if d.area.contains(x, y) => {
-                let amount = if precise { 1. } else { 62. * k };
-                if let Some(i) = d.tables.iter().position(|t| t.contains(x, y)).filter(|&i| y >= d.track.y && d.pan_max[i] > 0. && (mods.shift || dx.abs() > dy.abs())) {
-                    d.pan[i] = (d.pan[i] + if dx != 0. { dx } else { -dy } * amount).clamp(0., d.pan_max[i]);
+                let Some(wheel) = Wheel::new((dx, dy), precise, mods, self.wheel_step, k) else { return true };
+                if let Some(i) = d.tables.iter().position(|t| t.contains(x, y)).filter(|&i| y >= d.track.y && d.pan[i].max() > 0. && wheel.sideways()) {
+                    d.pan[i].wheel_across(wheel);
                 } else {
-                    d.scroll = (d.scroll - dy * amount).clamp(0., d.max);
+                    d.scroll.wheel(wheel);
                 }
                 self.focused = None;
                 true
@@ -130,11 +130,13 @@ impl App {
                     Key::Char('k' | 'K') if mods.ctrl && !mods.alt => return false,
                     Key::Home | Key::End | Key::PageDown | Key::PageUp => {
                         self.focused = None;
-                        d.scroll = match key {
-                            Key::Home => 0.,
-                            Key::End => d.max,
-                            _ => (d.scroll + d.track.h * if key == Key::PageDown { 0.8 } else { -0.8 }).clamp(0., d.max),
-                        };
+                        match key {
+                            Key::Home => d.scroll.jump(0.),
+                            Key::End => d.scroll.jump_to_end(),
+                            _ => {
+                                d.scroll.page(key == Key::PageDown);
+                            }
+                        }
                     }
                     Key::Enter | Key::Space => {
                         if let Some((id, a, _)) = self.surface.actions.iter().find(|(_, a, r)| *r == Region::Document && self.focused.as_ref() == Some(a)) {
@@ -154,7 +156,7 @@ impl App {
                                 self.focused = Some(Action::Stats(Op::Day(next)));
                                 if let Some(bounds) = d.calendar.bounds(next) {
                                     let offset = (bounds.y - d.track.y).min(0.) + (bounds.bottom() - d.track.bottom()).max(0.);
-                                    d.scroll = (d.scroll + offset).clamp(0., d.max);
+                                    d.scroll.jump(d.scroll.offset() + offset);
                                 }
                                 return true;
                             }

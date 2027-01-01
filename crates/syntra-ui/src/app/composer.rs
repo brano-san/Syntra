@@ -605,7 +605,7 @@ impl App {
                 ui.gfx.dl.instances.extend_from_slice(&s.draw);
             } else {
                 let find = self.popup.as_ref().filter(|p| p.kind == Panel::Find(id)).map_or("", |p| p.editor.draft.text.as_str());
-                let context = doc::DocContext { root: &c.meta.root, status: &c.status, find, budget: &self.layout_budget, leaves: &s.leaves, images: &self.image_info };
+                let context = doc::DocContext { root: &c.meta.root, status: &c.status, find, budget: &self.layout_budget, leaves: &s.leaves, images: &self.image_info, wheel: self.wheel_step };
                 let previous = ui.next_frame.take();
                 let pointer = ui.pointer;
                 ui.pointer = pointer.filter(|&(x, y)| viewport.contains(x, y)).map(|(x, y)| (x - shift, y));

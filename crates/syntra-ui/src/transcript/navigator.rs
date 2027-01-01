@@ -1,8 +1,9 @@
 use super::*;
 use crate::app::Tween;
+use crate::scroll::{Scroller, Wheel};
 use syntra_core::ids::NativeId;
 use syntra_core::transcript::{BlockKind, Delivery};
-use syntra_gfx::input::Key;
+use syntra_gfx::input::{Key, WheelStep};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Hash)]
@@ -28,7 +29,9 @@ pub(super) struct Navigator {
     opacity: Tween,
     preview: Option<BlockId>,
     contracting: bool,
+    scroll: Scroller,
     window: Range<usize>,
+    pitch: f32,
     bounds: Rect,
     card: Rect,
     hover: Option<BlockId>,
@@ -44,7 +47,7 @@ impl Navigator {
         (self.past.capacity() + self.future.capacity()) * size_of::<Scroll>() + self.strokes.capacity() * size_of::<Tween>() + self.excerpt.as_ref().map_or(0, |e| e.title.capacity() + e.answer.capacity())
     }
     pub fn changing(&self) -> bool {
-        self.previewing() || self.contracting
+        self.previewing() || self.contracting || self.scroll.moving()
     }
     pub fn invalidate(&mut self, id: BlockId) {
         if self.excerpt.as_ref().is_some_and(|e| (e.prompt.0 as usize..e.end).contains(&(id.0 as usize))) {
@@ -66,19 +69,10 @@ impl Navigator {
         self.card = Rect::default();
         self.dismissed = true;
     }
-    fn show(&mut self, i: usize, total: usize) {
-        let n = self.window.len();
+    fn show(&mut self, i: usize) {
         if !self.window.contains(&i) {
-            let from = i.saturating_sub(n / 2).min(total.saturating_sub(n));
-            self.window = from..from + n;
+            self.scroll.jump(i.saturating_sub(self.window.len() / 2) as f32 * self.pitch);
         }
-    }
-    fn page(&mut self, delta: isize, total: usize) {
-        let n = self.window.len();
-        let from = self.window.start.saturating_add_signed(delta).min(total.saturating_sub(n));
-        self.window = from..from + n;
-        self.hover = None;
-        self.focus = None;
     }
 }
 
@@ -96,7 +90,7 @@ impl TranscriptView {
         let Some(anchor) = source.pop() else { return false };
         target.push(self.state.scroll);
         nav.close();
-        self.scroll.motion = 0.;
+        self.scroll.halt();
         self.scroll.pinned = matches!(anchor, Scroll::Reading { at, offset: 0. } if at == first(at.block));
         nav.anchored = match anchor {
             Scroll::Reading { at, .. } => Some(at.block),
@@ -132,8 +126,7 @@ impl TranscriptView {
                 }
             }
             Command::Page(down) => {
-                let step = self.navigator.window.len().saturating_sub(1).max(1) as isize;
-                self.navigator.page(if down { step } else { -step }, doc.prompts().len());
+                self.navigator.scroll.page(down);
             }
             _ => {}
         }
@@ -166,7 +159,7 @@ impl TranscriptView {
     pub(crate) fn has_preview(&self) -> bool {
         self.navigator.previewing()
     }
-    pub(super) fn navigator_event(&mut self, event: &Event, doc: &Document) -> bool {
+    pub(super) fn navigator_event(&mut self, event: &Event, doc: &Document, step: WheelStep) -> bool {
         let prompts = doc.prompts();
         if prompts.len() < 2 || self.interact.drag.is_some() {
             return false;
@@ -179,8 +172,10 @@ impl TranscriptView {
                     nav.focus = None;
                 }
             }
-            Event::Wheel { x, y, dy, .. } if dy != 0. && prompts.len() > nav.window.len() && (nav.bounds.contains(x, y) || nav.card.contains(x, y)) => {
-                nav.page(if dy > 0. { -3 } else { 3 }, prompts.len());
+            Event::Wheel { x, y, dx, dy, precise, mods } if dy != 0. && nav.scroll.max() > 0. && (nav.bounds.contains(x, y) || nav.card.contains(x, y)) => {
+                if let Some(wheel) = Wheel::new((dx, dy), precise, mods, step, self.metrics[1]) {
+                    nav.scroll.wheel(wheel);
+                }
                 return true;
             }
             Event::Wheel { .. } => nav.close(),
@@ -221,7 +216,7 @@ impl TranscriptView {
                     _ => return false,
                 };
                 self.navigator.focus = Some(prompts[i]);
-                self.navigator.show(i, prompts.len());
+                self.navigator.show(i);
                 self.interact.release();
                 return true;
             }
@@ -263,20 +258,26 @@ impl TranscriptView {
         if focused.is_none() {
             nav.focus = None;
         }
-        if nav.window.len() != count || nav.window.end > prompts.len() {
-            nav.window = 0..count;
-            nav.show(focused.unwrap_or(current), prompts.len());
-        } else if !hovering && !over_card {
-            nav.show(focused.unwrap_or(current), prompts.len());
+        let list = Rect::new(left - 4. * k, top, w + 4. * k, count as f32 * pitch);
+        let resized = nav.scroll.view() != list.h || nav.pitch != pitch;
+        nav.pitch = pitch;
+        nav.scroll.layout(prompts.len() as f32 * pitch, list.h);
+        nav.window = nav.scroll.rows(pitch, prompts.len());
+        if resized || !hovering && !over_card && !nav.scroll.moving() {
+            nav.show(focused.unwrap_or(current));
+            nav.scroll.layout(prompts.len() as f32 * pitch, list.h);
         }
+        nav.scroll.advance(ui);
+        nav.window = nav.scroll.rows(pitch, prompts.len());
+        let scrolled = nav.scroll.offset();
+        let (earlier, later) = (scrolled > 0., !nav.scroll.at_end());
         let window = nav.window.clone();
-        let pos = ui.pointer.filter(|_| hovering).map(|(_, y)| (y - top) / pitch);
-        let selected = pos.filter(|&y| y >= 0. && y < count as f32).map(|v| window.start + v as usize);
+        let selected = ui.pointer.filter(|&(_, y)| hovering && y >= list.y && y < list.bottom()).map(|(_, y)| (((y - top + scrolled) / pitch) as usize).min(prompts.len() - 1));
         nav.hover = if over_card { nav.hover } else { selected.map(|i| prompts[i]) };
         let active = focused.or_else(|| nav.hover.and_then(|id| prompts.binary_search(&id).ok())).filter(|i| window.contains(i));
         nav.card = Rect::default();
         for down in [false, true] {
-            if (down && window.end == prompts.len()) || (!down && window.start == 0) {
+            if !(if down { later } else { earlier }) {
                 continue;
             }
             let y = if down { top + pitch * count as f32 } else { top - pitch };
@@ -285,16 +286,19 @@ impl TranscriptView {
             ui.gfx.dl.chevron((x + 3. * k, y + pitch * 0.5), 7. * k, if down { 90. } else { -90. }, 1.3 * k, if ui.hovered(rect) { p.text } else { p.decoration });
             self.nav_button(Command::Page(down), rect, format_args!("{name}"), None);
         }
-        let center = |i: usize| top + (i - window.start) as f32 * pitch + pitch * 0.5;
+        let center = |i: usize| top + i as f32 * pitch + pitch * 0.5 - scrolled;
         let opacity = self.navigator.opacity.step(ui, f32::from(active.is_some()), if active.is_some() { 130 } else { 95 }, true);
         self.navigator.contracting = active.is_none() && opacity > 0.;
-        self.navigator.strokes.resize_with(count, Tween::default);
+        self.navigator.strokes.resize_with(count + 1, Tween::default);
+        let hits = self.interact.hits.len();
+        let strokes = ui.gfx.dl.instances.len();
         for i in window.clone() {
             let id = prompts[i];
             let y = center(i);
             let booked = self.state.bookmarks.contains(&(self.state.stream.clone(), id));
             let target = active.map_or(0., |selected| [1., 0.62, 0.32, 0.12, 0.][selected.abs_diff(i).min(4)]);
-            let reach = self.navigator.strokes[i - window.start].follow(ui, target, 110);
+            let Some(stroke) = self.navigator.strokes.get_mut(i - window.start) else { break };
+            let reach = stroke.follow(ui, target, 110);
             self.navigator.contracting |= reach != target;
             let color = if booked {
                 p.accent
@@ -315,6 +319,13 @@ impl TranscriptView {
                 ui.gfx.dl.outline(rect, p.focus, 3. * k, k);
             }
             self.nav_button(Command::Jump(id), rect, format_args!("{} {} / {}", ui.say("Prompt", "Запрос"), i + 1, prompts.len()), Some(booked));
+        }
+        if earlier || later {
+            ui.gfx.dl.confine(strokes, list);
+            for hit in &mut self.interact.hits[hits..] {
+                hit.rect = frame::intersect(hit.rect, list);
+                hit.reach = frame::intersect(hit.reach, list);
+            }
         }
         let (i, title, answer) = if let Some(i) = active {
             self.navigator.preview = Some(prompts[i]);

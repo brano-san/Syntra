@@ -181,7 +181,7 @@ impl App {
             }
             pop.entries = self.entries(&pop);
             pop.selected = pop.entries.iter().position(|row| row.checked == Some(true)).unwrap_or_default();
-            pop.scroll = 0.;
+            pop.scroll.jump(0.);
             pop.reveal = true;
         }
         self.popup = Some(pop);

@@ -926,12 +926,12 @@ fn revealing_any_node_changes_nothing_that_enter_acts_on() {
 fn revealing_a_worker_scrolls_to_it_and_keeps_the_search_focused() {
     let mut desk = arrive(&[Workers, WorkerSearch]);
     let row = desk.last_entry().unwrap();
-    let scroll = desk.a.popup.as_ref().unwrap().scroll;
+    let scroll = desk.a.popup.as_ref().unwrap().scroll.offset();
     let full = desk.action(|act| matches!(act, Action::Stream(_, Some(_)))).unwrap().bounds.h;
     assert!(row.bounds.h < full, "{} {full}", row.bounds.h);
     desk.a.event(Event::A11yReveal(row.id), &mut desk.cx);
     desk.settle();
-    assert!(desk.a.popup.as_ref().unwrap().scroll > scroll);
+    assert!(desk.a.popup.as_ref().unwrap().scroll.offset() > scroll);
     desk.a.event(Event::Text("part 7".into()), &mut desk.cx);
     assert_eq!(desk.a.popup.as_ref().unwrap().editor.draft.text, "part 7");
 }
@@ -1068,6 +1068,7 @@ fn editing_keys_on_the_answer_button_leave_the_answer_alone() {
 fn an_account_scrolled_away_in_the_limits_window_is_not_pinned() {
     for code in [Key::Enter, Key::Space] {
         let mut a = scene(1);
+        a.motion = false;
         let mut cx = Window::default();
         let mut gfx = Gfx::new(TestText, 1024);
         let size = info(1100., 260.);
@@ -1118,7 +1119,7 @@ fn a_stop_button_cut_off_by_the_edge_of_the_workers_window_stops_nothing() {
     let focus = a.surface.tree.focus;
     let button = a.surface.tree.nodes.iter().find(|n| Some(n.id) == focus).unwrap().bounds;
     for _ in 0..400 {
-        a.event(Event::Wheel { x: button.x + 5., y: button.y + 200., dx: 0., dy: -1., mods: PLAIN, precise: true }, &mut cx);
+        a.event(Event::Wheel { x: button.x + 5., y: button.y + 200., dx: 0., dy: -1. / 66., mods: PLAIN, precise: true }, &mut cx);
         a.frame(&mut gfx, size);
         if a.surface.tree.focus.is_none() {
             break;

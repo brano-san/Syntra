@@ -6,6 +6,7 @@ pub(super) struct Review {
     pub(super) block: BlockId,
     pub(super) native: bool,
     pub(super) rewind: bool,
+    pub(super) latest: bool,
     connection: Option<ConnectionId>,
     source: NativeId,
     root: TargetPath,
@@ -18,6 +19,11 @@ pub(super) struct Review {
 impl Review {
     pub(super) fn before(mut self) -> Self {
         self.rewind = true;
+        self
+    }
+
+    pub(super) fn latest(mut self) -> Self {
+        self.latest = true;
         self
     }
 
@@ -39,7 +45,7 @@ impl App {
         let source = c.meta.external_id.clone()?;
         let native = c.status.connection.is_some() && c.status.link == Link::Ready && c.status.ready.as_ref().is_some_and(|r| r.capabilities.fork_at_turn && r.external_id == source);
         let profile = self.quota.profile(&QuotaScope { login: c.meta.history.login, provider: c.meta.provider, target: c.meta.root.target.clone() });
-        Some(Review { id, block, native, rewind: false, source, connection: c.status.connection, root: c.meta.root.clone(), settings: c.meta.settings.clone(), profile, loading: true, preview: None })
+        Some(Review { id, block, native, rewind: false, latest: false, source, connection: c.status.connection, root: c.meta.root.clone(), settings: c.meta.settings.clone(), profile, loading: true, preview: None })
     }
 
     pub(super) fn can_rewind(&self, review: &Review) -> bool {
@@ -56,7 +62,8 @@ impl App {
         let review = Arc::make_mut(r);
         review.loading = false;
         if let Some(info) = &mut preview {
-            if info.point.parent != review.id || (info.point.through <= review.block.0) != review.rewind || info.point.native && !review.native || review.rewind && (!review.native || info.point.native != (info.point.through != 0)) {
+            let in_range = if review.rewind { info.point.through <= review.block.0 } else { review.latest || info.point.through > review.block.0 };
+            if info.point.parent != review.id || !in_range || info.point.native && !review.native || review.rewind && (!review.native || info.point.native != (info.point.through != 0)) {
                 return;
             }
             let text = std::mem::take(&mut info.context);

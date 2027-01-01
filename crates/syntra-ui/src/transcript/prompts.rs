@@ -78,7 +78,7 @@ impl TranscriptView {
             self.interact.prompt_search = Some(search);
             return;
         }
-        if !matches!(self.state.scroll, Scroll::Reading { at, .. } if at.block == block && at.byte == 0) || self.scroll.motion != 0. {
+        if !matches!(self.state.scroll, Scroll::Reading { at, .. } if at.block == block && at.byte == 0) || self.scroll.glide.moving() {
             return;
         }
         let Some(record) = doc.block(block) else {

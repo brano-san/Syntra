@@ -2,6 +2,10 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod stage;
+#[path = "perf/heap.rs"]
+mod heap;
+#[path = "redesign_perf/wheel.rs"]
+mod wheel;
 #[path = "redesign_perf/cards.rs"]
 mod cards;
 #[path = "redesign_perf/fixture.rs"]
@@ -115,7 +119,7 @@ fn forced_frames(scene: &mut Scene, screen: &mut Offscreen, scroll_at: Option<(f
             scene.1 = Some(start + Duration::from_millis(25 * i as u64));
         }
         if let Some((x, y)) = scroll_at {
-            scene.event(Event::Wheel { x, y, dx: 0., dy: -3., precise: true, mods: Mods::NONE }, &mut stage::Desk::default());
+            scene.event(Event::Wheel { x, y, dx: 0., dy: -3. / 66., precise: true, mods: Mods::NONE }, &mut stage::Desk::default());
         }
         let (_, times) = frame(scene, screen);
         for (row, t) in samples.iter_mut().zip(times) {

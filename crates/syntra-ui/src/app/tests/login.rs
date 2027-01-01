@@ -114,12 +114,12 @@ fn settings_follow_the_active_wsl_check_until_the_user_scrolls() {
     let row = a.surface.tree.nodes.iter().find(|n| n.name == "Check sign-in").unwrap();
     assert_eq!(row.selected, Some(true));
     assert!(row.bounds.h >= 32.);
-    assert!(a.popup.as_ref().unwrap().scroll > 0.);
+    assert!(a.popup.as_ref().unwrap().scroll.offset() > 0.);
     a.event(Event::Wheel { x: 600., y: 680., dx: 0., dy: 20., precise: false, mods: Mods::NONE }, &mut cx);
     for setup in [ProviderSetup::Checking, ProviderSetup::SignedOut { version: None, executable: "/bin/codex".into(), command: "codex login".into() }] {
         a.update(Update::Setup { login: None, provider: ProviderKind::Codex, target: target.clone(), setup });
         draw(&mut a, &mut gfx);
-        assert_eq!(a.popup.as_ref().unwrap().scroll, 0.);
+        assert_eq!(a.popup.as_ref().unwrap().scroll.offset(), 0.);
     }
 }
 

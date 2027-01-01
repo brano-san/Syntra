@@ -472,7 +472,7 @@ impl QwenAdapter {
 
     pub(super) fn event(&mut self, now: i64, name: &str, envelope: &Value, out: &mut Outbox) {
         let v = if envelope["type"] == name { &envelope["data"] } else { envelope };
-        if !self.same(v) || crate::hidden_text(v) {
+        if !self.same(v) || name != "permission_request" && crate::hidden_text(v) {
             return;
         }
         let update = v.get("update").unwrap_or(v);
@@ -485,7 +485,7 @@ impl QwenAdapter {
         match name {
             "session_died" | "session_closed" => return self.fail("session_died", out),
             "permission_resolved" | "permission_already_resolved" => {
-                self.resolved(v, out);
+                self.resolved(v, name == "permission_resolved", out);
                 self.finish_after_vote(out);
                 return;
             }

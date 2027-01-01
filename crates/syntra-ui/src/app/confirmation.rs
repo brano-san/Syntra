@@ -102,11 +102,11 @@ impl App {
         ui.label(head, title, Style::Heading(2), p.text);
         sf.button(ui, Rect::new(r.right() - 42. * k, head.y + (heading - 32. * k) * 0.5, 32. * k, 32. * k), Action::Dismiss, l.t(L::Close), "×");
         let view = Rect::new(left, head.bottom() + 4. * k, width, h - fixed);
-        pop.scroll = pop.scroll.clamp(0., (total - view.h).max(0.));
+        let scrolled = pop.scroll.frame(ui, total, view.h);
         sf.clip(Some(view));
         let start = ui.gfx.dl.instances.len();
         for (text, top, i) in lines {
-            let at = Rect::new(left, view.y + top - pop.scroll, width, line);
+            let at = Rect::new(left, view.y + top - scrolled, width, line);
             let (style, ink, role) = if i == 0 { (Style::Strong, p.text, Role::Heading) } else { (Style::Control, if i == 2 && matches!(pop.kind, Panel::Delete(_)) { p.text } else { p.secondary }, Role::Text) };
             ui.label(at, text, style, ink);
             sf.put(at, Action::Disabled, role, text);
@@ -114,7 +114,7 @@ impl App {
         ui.gfx.dl.confine(start, view);
         sf.clip(None);
         if total > view.h + 0.5 {
-            let thumb_bounds = Rect::new(view.right() + 5. * k, view.y + view.h * pop.scroll / total, 3. * k, view.h * view.h / total);
+            let thumb_bounds = Rect::new(view.right() + 5. * k, view.y + view.h * scrolled / total, 3. * k, view.h * view.h / total);
             ui.gfx.dl.round_rect(thumb_bounds, p.track, 2. * k);
             sf.feedback.thumb(ui, thumb_bounds);
         }

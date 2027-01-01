@@ -124,15 +124,16 @@ impl App {
         let grid = Rect::new(x + 32. * k * (1. - t), y, (w - 32. * k * (1. - t)).max(k), grid_h);
         let focused = if let Some(Action::Stats(Op::Day(i))) = self.focused { Some(i) } else { None };
         if t == 0. {
-            if d.pan[2] >= d.pan_max[2] {
-                d.pan[2] = overflow;
+            let latest = d.pan[2].at_end();
+            d.pan[2].layout(grid.w + overflow, grid.w);
+            if latest {
+                d.pan[2].jump_to_end();
             }
-            d.pan_max[2] = overflow;
-            d.pan[2] = d.pan[2].min(overflow);
+            d.pan[2].advance(ui);
             if overflow > 0. {
                 if let Some(i) = focused {
                     let pos = ((i + r.weekday) / 7) as f32 * flat_pitch;
-                    d.pan[2] = d.pan[2].min(pos).max(pos + flat_pitch - grid.w).clamp(0., overflow);
+                    d.pan[2].reveal(pos, pos + flat_pitch);
                 }
                 d.tables[2] = grid;
                 d.tracks[2] = Rect::new(grid.x, grid.bottom() + 3. * k, grid.w, 14. * k);
@@ -218,7 +219,7 @@ impl App {
         if clip.w <= 0. || clip.h <= 0. {
             return bottom;
         }
-        let pan = d.pan[2];
+        let pan = d.pan[2].offset();
         let cache = &mut d.calendar;
         cache.clip = clip;
         cache.project(r, projection::Layout { origin: (x, y), width: w, scale: k, flat_pitch, pan, t });

@@ -166,7 +166,9 @@ impl App {
         self.surface.clip(Some(content));
         ui.gfx.dl.set_clip(Some(content));
         if let Some(r) = &report {
-            let mut pos = y - self.stats.scroll;
+            self.stats.scroll.advance(ui);
+            let scrolled = self.stats.scroll.offset();
+            let mut pos = y - scrolled;
             if r.total.turns == 0 {
                 ui.label(Rect::new(x, pos + 15. * k, width, 32. * k), ui.say("No statistics for this period", "За этот период данных нет"), Style::Heading(2), p.text);
                 ui.label(Rect::new(x, pos + 52. * k, width, 24. * k), ui.say("Change filters or complete a turn to see usage.", "Измените фильтры или завершите первый ход."), Style::Control, p.secondary);
@@ -236,13 +238,11 @@ impl App {
                 pos = self.stats_section(ui, content, pos, |app, ui, inner, pos| app.stats_calendar(ui, r, inner, pos));
             }
             pos = self.stats_section(ui, content, pos, |app, ui, inner, pos| app.stats_history(ui, r, inner, pos));
-            self.stats.max = (pos + self.stats.scroll - area.bottom()).max(0.);
-            let old = self.stats.scroll;
             if !self.stats.loading && std::mem::take(&mut self.stats.reveal_page) {
-                self.stats.scroll = self.stats.history_top;
+                self.stats.scroll.jump(self.stats.history_top);
             }
-            self.stats.scroll = self.stats.scroll.clamp(0., self.stats.max);
-            if old != self.stats.scroll {
+            self.stats.scroll.layout(pos + scrolled - y, area.bottom() - y);
+            if scrolled != self.stats.scroll.offset() {
                 ui.animate();
             }
             ui.gfx.dl.set_clip(Some(area));

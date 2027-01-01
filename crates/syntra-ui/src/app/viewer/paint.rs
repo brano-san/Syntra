@@ -90,13 +90,14 @@ impl Viewer {
         let lines = self.lines.len();
         let count = lines + usize::from(truncated);
         if let Some(index) = self.reveal.take() {
-            self.page.offset = (index as f32 - (body.h * 0.4 / h).floor()).max(0.) * h;
+            self.page.scroll.jump((index as f32 - (body.h * 0.4 / h).floor()).max(0.) * h);
         }
         let total = count as f32 * h;
-        self.page.offset = self.page.offset.clamp(0., (total - body.h).max(0.));
-        self.source.scroll(ui, body, &mut self.page.offset, (total - body.h).max(0.));
+        self.page.scroll.layout(total, body.h);
+        self.source.scroll(ui, body, &mut self.page.scroll);
         self.source.rows.clear();
-        let offset = self.page.offset;
+        self.page.scroll.advance(ui);
+        let offset = self.page.scroll.offset();
         if total > body.h {
             let thumb = (body.h * body.h / total).max(24. * k).min(body.h);
             let y = body.y + offset / (total - body.h) * (body.h - thumb);
@@ -235,7 +236,7 @@ impl App {
         v.body = body;
         let step = ui.line_height(Style::Code).max(1.);
         if v.step != step {
-            v.page.offset = (v.page.offset / v.step) * step;
+            v.page.scroll.carry(v.page.scroll.offset() / v.step * step);
             v.step = step;
         }
         if let Some(size) = fit(&self.image_info, key, body) {
@@ -247,7 +248,7 @@ impl App {
         let message = match &v.page.result {
             Some(FilePreview::Text { text, truncated }) => {
                 if let Some(rich) = v.rich.as_mut().filter(|_| v.page.rendered) {
-                    let context = doc::DocContext { root: &v.page.source, status: &SessionStatus::default(), budget: &self.layout_budget, find: &v.matches.query, images: &self.image_info, leaves: &[] };
+                    let context = doc::DocContext { root: &v.page.source, status: &SessionStatus::default(), budget: &self.layout_budget, find: &v.matches.query, images: &self.image_info, wheel: self.wheel_step, leaves: &[] };
                     let mut effects = vec![];
                     let column = body.inset(10. * k, 0.);
                     ui.palette.background = p.input;

@@ -238,8 +238,12 @@ impl Http {
                 return Err("history_unverified");
             }
             if child.is_none() {
-                let transcript = self.transcript(id)?;
-                replay::verify(&transcript, opening.legacy.as_ref())?;
+                match self.recent(id) {
+                    Ok(transcript) => replay::verify(&transcript, opening.legacy.as_ref())?,
+                    Err("history_limit") if opening.legacy.is_none() => {}
+                    Err("history_limit") => return Err("history_unverified"),
+                    Err(code) => return Err(code),
+                }
             }
             format!("/session/{id}/resume")
         } else {
@@ -302,7 +306,11 @@ impl Http {
         if self.has("session_mid_turn_message_query") {
             queue["midTurn"] = self.scoped("/mid-turn-messages")?;
         }
-        let transcript = if self.has("workspace_persisted_transcript") && self.has("session_transcript_pagination") { self.transcript(&self.session)? } else { self.scoped("/transcript")? };
+        let transcript = if self.has("workspace_persisted_transcript") && self.has("session_transcript_pagination") { self.recent(&self.session) } else { self.scoped("/transcript") };
+        let transcript = match transcript {
+            Err("history_limit" | "capacity" | "rate_limit_exceeded" | "unsupported") => json!({"sessionId":self.session,"events":[]}),
+            result => result?,
+        };
         Ok(json!({"type":"resync","pending":status["pendingInteractions"],"status":status,"tasks":tasks,"queue":queue,"transcript":transcript}))
     }
 }

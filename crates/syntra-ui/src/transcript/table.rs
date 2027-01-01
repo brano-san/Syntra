@@ -223,7 +223,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         }
         let region = (self.block.id, Leaf::Text, table);
         let max = (geo.widths.iter().sum::<f32>() - area).max(0.);
-        let scroll = self.interact.pan.get(&region).map_or(0., |p| p.0.min(max));
+        let scroll = self.interact.pan.get(&region).map_or(0., |p| p.0.min(max).round());
         if !expanded {
             let size = self.px(27.).min(self.w / 3.);
             let slot = |i: f32| Rect::new(self.w - size * i, self.y, size, size);

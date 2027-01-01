@@ -83,9 +83,16 @@ struct Principal {
 }
 
 struct Registration {
-    writer: Mutex<Option<Sender<()>>>,
-    settled: Receiver<()>,
-    id: OnceLock<String>,
+    turn: (Sender<()>, Receiver<()>),
+    outcome: OnceLock<Result<String, &'static str>>,
+}
+
+struct Turn<'a>(&'a Sender<()>);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
 }
 
 #[derive(Clone)]
@@ -97,8 +104,9 @@ pub(super) struct WorkspaceRoute {
 
 impl From<&str> for WorkspaceRoute {
     fn from(cwd: &str) -> Self {
-        let (writer, settled) = bounded(0);
-        Self { cwd: cwd.to_owned(), primary: false, registration: Arc::new(Registration { writer: Mutex::new(Some(writer)), settled, id: OnceLock::new() }) }
+        let turn = bounded(1);
+        drop(Turn(&turn.0));
+        Self { cwd: cwd.to_owned(), primary: false, registration: Arc::new(Registration { turn, outcome: OnceLock::new() }) }
     }
 }
 
@@ -108,25 +116,32 @@ impl WorkspaceRoute {
     }
 
     fn confirmed(&self) -> Option<&str> {
-        self.registration.id.get().map(String::as_str)
+        self.registration.outcome.get()?.as_deref().ok()
+    }
+
+    fn failed(&self) -> bool {
+        self.registration.outcome.get().is_some_and(Result::is_err)
     }
 
     fn verify(&self, stop: &Receiver<()>, check: impl FnOnce(bool) -> Result<String, &'static str>) -> Result<String, &'static str> {
-        let writer = self.registration.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(writer) = writer {
-            let id = check(!self.primary)?;
-            self.registration.id.set(id.clone()).map_err(|_| "workspace_mismatch")?;
-            drop(writer);
-            return Ok(id);
-        }
+        let Registration { turn: (release, ready), outcome } = &*self.registration;
         crossbeam_channel::select_biased! {
             recv(stop) -> _ => return Err("closed"),
-            recv(self.registration.settled) -> _ => {},
+            recv(ready) -> _ => {},
             default(STARTUP) => return Err("init_timeout"),
         }
-        let expected = self.confirmed().ok_or("workspace_mismatch")?;
+        let turn = Turn(release);
+        let Some(settled) = outcome.get() else {
+            let result = check(!self.primary);
+            if result != Err("closed") {
+                let _ = outcome.set(result.clone());
+            }
+            return result;
+        };
+        drop(turn);
+        let expected = settled.as_ref().map_err(|code| *code)?;
         let current = check(false)?;
-        if current != expected {
+        if current != *expected {
             return Err("workspace_mismatch");
         }
         Ok(current)
@@ -225,7 +240,7 @@ fn can_add_workspace(workspaces: &[WorkspaceRoute], cwd: &Path) -> bool {
 
 fn prune_unconfirmed(workspaces: &mut Vec<WorkspaceRoute>) {
     workspaces.retain_mut(|route| {
-        if route.confirmed().is_some() || Arc::strong_count(&route.registration) > 1 {
+        if route.confirmed().is_some() || !route.failed() && Arc::strong_count(&route.registration) > 1 {
             return true;
         }
         if route.primary {

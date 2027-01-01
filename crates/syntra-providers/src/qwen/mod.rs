@@ -281,7 +281,7 @@ impl QwenAdapter {
             "session_not_found" | "session_archived" | "history_unverified" | "missing_history" => (DisconnectReason::MissingHistory, HISTORY),
             "session_limit_exceeded" | "capacity" | "restore_in_progress" => (DisconnectReason::ProtocolError, CAPACITY),
             "workspace_mismatch" | "untrusted_workspace" | "session_workspace_conflict" => (DisconnectReason::TargetMismatch, WORKSPACE),
-            "history_limit" => (DisconnectReason::HistoryUnverified, LIMIT),
+            "history_limit" => (DisconnectReason::ProtocolError, LIMIT),
             "rate_limit_exceeded" => (DisconnectReason::ProtocolError, RATE),
             "init_timeout" | "session_restore_timeout" | "timeout" => (DisconnectReason::ProtocolError, TIMEOUT),
             "session_died" | "daemon_restarted" | "daemon_lost" => (DisconnectReason::ProcessExited, phrase!("Qwen Code stopped. Reopen this session to continue.", "Qwen Code остановлен. Откройте сессию заново, чтобы продолжить.")),
@@ -350,7 +350,7 @@ impl QwenAdapter {
                 self.respond(request, status, &body, out);
             }
             Frame::Event { event, id, data, generation, workspace, epoch } if self.external.is_some() && !self.probe => {
-                if !self.same(&data) || !self.same(&data["data"]) || crate::hidden_text(&data) {
+                if !self.same(&data) || !self.same(&data["data"]) || event != "permission_request" && crate::hidden_text(&data) {
                     return;
                 }
                 if self.generation.is_some() && self.generation != generation || self.epoch.is_some() && self.epoch != epoch {
@@ -558,6 +558,14 @@ impl Adapter for QwenAdapter {
                 self.outstanding.remove(&id);
             }
         }
+        if let Some((attempt, ReplyKey::Qwen(key))) = &line.approval {
+            if let Some(p) = self.decisions.pending.get_mut(key).filter(|p| p.attempt == *attempt) {
+                p.discarded = true;
+            }
+        }
+    }
+    fn reopen_discarded(&mut self, out: &mut Outbox) {
+        self.reopen_votes(out);
     }
     fn stage_media(&mut self, message: NativeId, media: Vec<(TargetPath, Vec<u8>)>) {
         self.media = Some((message, media));
