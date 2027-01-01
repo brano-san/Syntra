@@ -74,3 +74,16 @@ fn edit_linux_pins_directory_and_file_and_refuses_competing_writers() {
     fs::remove_file(dir.join("old")).unwrap();
     fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn edits_and_images_protect_the_same_names() {
+    let root = std::env::temp_dir();
+    assert!(relative(&root, &root, "src/settings.json").is_some());
+    for name in PROTECTED_NAMES {
+        for name in [name.to_owned(), name.to_ascii_uppercase(), format!("nested/{name}")] {
+            assert!(relative(&root, &root, &name).is_none(), "{name}");
+            assert!(relative(&root, &root, &format!("{name}/settings.json")).is_none(), "{name}");
+        }
+    }
+    assert!([".codex", ".claude", ".zcode", ".gemini"].iter().all(|folder| PROTECTED_NAMES.contains(folder)));
+}

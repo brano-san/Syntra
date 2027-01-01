@@ -15,13 +15,7 @@ fn safe(path: &Path) -> bool {
     path.components().all(|component| match component {
         Component::Normal(name) => {
             let name = name.to_string_lossy().to_ascii_lowercase();
-            !name.contains([':', '\\'])
-                && !name.ends_with(['.', ' '])
-                && !name.contains("credential")
-                && !name.starts_with(".env")
-                && !matches!(name.as_str(), ".git" | ".ssh" | ".aws" | ".gnupg" | ".netrc" | ".npmrc" | ".pypirc" | ".codex" | ".claude" | ".zcode" | ".gemini" | "auth.json")
-                && !name.starts_with("id_rsa")
-                && !name.starts_with("id_ed25519")
+            !name.contains([':', '\\']) && !name.ends_with(['.', ' ']) && !name.contains("credential") && !name.starts_with(".env") && !PROTECTED_NAMES.contains(&name.as_str()) && !name.starts_with("id_rsa") && !name.starts_with("id_ed25519")
         }
         Component::Prefix(prefix) => matches!(prefix.kind(), std::path::Prefix::Disk(_)),
         Component::ParentDir => false,
