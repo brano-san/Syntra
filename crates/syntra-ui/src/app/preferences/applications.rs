@@ -713,7 +713,8 @@ impl App {
                     selected = preview;
                 }
                 let action = if preview.is_some() && !busy && !entry.inspecting { A::Setting(Setting::SelectInstaller(Some(method))) } else { A::Disabled };
-                let description = if preview.is_none() { format!("{} · {requirement}", say("Unavailable", "Недоступно")) } else { requirement.to_owned() };
+                let state = if entry.inventory.is_none() && entry.failure.is_none() { l.t(L::Checking) } else { say("Unavailable", "Недоступно") };
+                let description = if preview.is_none() { format!("{state} · {requirement}") } else { requirement.to_owned() };
                 let mut row = Item::new(name, action).help(description).decor(Decor::InstallRadio);
                 row.checked = Some(checked);
                 rows.push(row);

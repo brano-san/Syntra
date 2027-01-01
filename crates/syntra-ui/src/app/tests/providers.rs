@@ -938,6 +938,58 @@ fn the_official_site_opens_in_the_background_and_a_return_checks_the_cli() {
 }
 
 #[test]
+fn enabling_a_provider_inspects_its_installers_and_reads_checking_until_they_answer() {
+    use syntra_core::maintenance::{Installer, Inventory, Operation};
+    for (language, checking, unavailable) in [(Language::Russian, "Проверка…", "Недоступно"), (Language::English, "Checking…", "Unavailable")] {
+        let mut a = scene(0);
+        a.settings.language = language;
+        let provider = ProviderKind::ANTIGRAVITY;
+        a.show(Panel::Settings, Rect::default());
+        a.category(Page::Providers);
+        a.setting(Setting::Inspect(provider));
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Maintain { .. })));
+        a.setting(Setting::Provider(provider));
+        let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, provider: ProviderKind::ANTIGRAVITY, install: Some(Operation::Inspect), .. } = e { Some(request) } else { None }).unwrap();
+        a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into(), tools: None } });
+        a.setting(Setting::ExpandInstall);
+        frame(&mut a, 1120.);
+        let detail = |a: &App| a.popup.as_ref().unwrap().entries.iter().find(|r| matches!(r.decor, Decor::InstallRadio)).unwrap().detail.clone();
+        assert!(detail(&a).starts_with(checking) && !detail(&a).contains(unavailable));
+        a.update(Update::Inventory { request, inventory: Inventory { commands: vec![(Installer::Npm, "npm".into())], ..Default::default() } });
+        frame(&mut a, 1120.);
+        assert!(detail(&a).starts_with(unavailable));
+    }
+}
+
+#[test]
+fn an_old_antigravity_page_offers_a_version_check_and_an_update() {
+    use syntra_core::maintenance::{Method, Report, Ticket};
+    let mut a = scene(0);
+    a.settings.language = Language::English;
+    let provider = ProviderKind::ANTIGRAVITY;
+    a.settings.acp.insert(AcpAgent::Antigravity);
+    a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Incompatible { reason: "Antigravity CLI 1.0.3 has no ACP mode".into() } });
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Providers);
+    a.setting(Setting::Inspect(provider));
+    let inspect = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, .. } = e { Some(request) } else { None }).unwrap();
+    a.update(Update::Inventory { request: inspect, inventory: Default::default() });
+    frame(&mut a, 1120.);
+    let rows = &a.popup.as_ref().unwrap().entries;
+    assert!(rows.iter().any(|r| r.detail.contains("1.0.3 has no ACP mode")));
+    let check = Action::Setting(Setting::CheckVersion(provider));
+    assert!(rows.iter().any(|r| r.action == check));
+    a.setting(Setting::CheckVersion(provider));
+    let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, install: None, .. } = e { Some(request) } else { None }).unwrap();
+    let ticket = Ticket { executable: "agy".into(), provider, method: Method::Native, installed: "1.0.3".into(), latest: "1.6.7".into(), channel: "latest".into() };
+    let report = Report { executable: "agy".into(), installed: Some("1.0.3".into()), latest: Some("1.6.7".into()), method: Method::Native, channel: Some("latest".into()), ticket: Some(ticket), issue: None };
+    a.update(Update::Maintenance { request, result: Ok(Box::new(report)) });
+    frame(&mut a, 1120.);
+    let rows = &a.popup.as_ref().unwrap().entries;
+    assert!(rows.iter().any(|r| r.detail.contains("1.0.3") && r.value.as_deref().is_some_and(|v| v.starts_with("Update"))), "{:?}", rows.iter().map(|r| (&r.name, &r.detail, &r.value)).collect::<Vec<_>>());
+}
+
+#[test]
 fn a_reopened_antigravity_chat_shows_its_last_known_model_and_context() {
     use syntra_core::event::ContextUsage;
     use syntra_core::records::SavedContext;

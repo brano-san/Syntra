@@ -193,6 +193,7 @@ impl App {
             for target in self.targets.iter().filter(|t| t.is_local() || matches!(self.hosts.get(t), Some(HostStatus::Ready(_)))) {
                 self.effects.push(Effect::RefreshSetup { target: target.clone() });
             }
+            self.inspect_installers();
         } else {
             for chat in self.chats.values_mut().filter(|chat| chat.meta.provider == provider) {
                 chat.prompt_suggestion = None;
