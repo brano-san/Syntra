@@ -285,9 +285,18 @@ fn quota_settings_keep_cached_detail_but_remove_the_strip_and_countdowns() {
 
 #[test]
 fn layout_uses_display_names_but_preserves_original_model_ids() {
-    for (model, expected) in [("claude-sonnet-4-5-20250929", "Sonnet 4.5"), ("claude-3-5-haiku-20241022", "Haiku 3.5"), ("gpt-5.3-codex", "GPT-5.3 Codex"), ("acme-test-3", "acme-test-3")] {
+    let cases = [
+        (ProviderKind::Claude, "claude-sonnet-4-5-20250929", "Sonnet 4.5"),
+        (ProviderKind::Claude, "claude-3-5-haiku-20241022", "Haiku 3.5"),
+        (ProviderKind::Claude, "Claude Opus 4.5", "Opus 4.5"),
+        (ProviderKind::ANTIGRAVITY, "Claude Opus 4.5", "Claude Opus 4.5"),
+        (ProviderKind::ANTIGRAVITY, "claude-sonnet-4-5", "Claude Sonnet 4.5"),
+        (ProviderKind::Codex, "gpt-5.3-codex", "GPT-5.3 Codex"),
+        (ProviderKind::Claude, "acme-test-3", "acme-test-3"),
+    ];
+    for (provider, model, expected) in cases {
         let settings = ProviderSettings { model: Some(model.into()), ..Default::default() };
-        assert_eq!(models::names(Lang(false), &[], &settings).0, expected);
+        assert_eq!(models::names(Lang(false), provider, &[], &settings).0, expected);
         assert_eq!(settings.model.as_deref(), Some(model));
     }
 }

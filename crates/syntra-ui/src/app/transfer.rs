@@ -98,7 +98,7 @@ impl App {
         Arc::make_mut(&mut binding.history).login = scope.login;
         let mut settings = self.settings.for_project(&binding, models);
         settings.permissions = PermissionMode::Ask;
-        let mut name = models::names(self.lang(), models, &settings).0;
+        let mut name = models::names(self.lang(), provider, models, &settings).0;
         if provider == ProviderKind::ZCode && settings.model.is_none() {
             name = self.lang().t(L::ChooseModel).into();
         } else if provider == ProviderKind::ZCode {

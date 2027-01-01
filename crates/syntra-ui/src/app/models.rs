@@ -22,8 +22,9 @@ pub(super) fn selection<'a>(models: &'a [ModelInfo], id: Option<&str>) -> Option
     ModelInfo::lookup(models, id).filter(|m| !m.unavailable)
 }
 
-fn display_name(name: &str) -> String {
-    let name = name.strip_prefix("Claude · ").or_else(|| name.strip_prefix("Codex · ")).or_else(|| name.strip_prefix("Claude ")).unwrap_or(name);
+fn display_name(provider: ProviderKind, name: &str) -> String {
+    let native = provider == ProviderKind::Claude;
+    let name = name.strip_prefix("Claude · ").or_else(|| name.strip_prefix("Codex · ")).or_else(|| name.strip_prefix("Claude ").filter(|_| native)).unwrap_or(name);
     if let Some(id) = name.strip_prefix("claude-") {
         let mut terms: Vec<_> = id.split('-').collect();
         if terms.last().is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit())) {
@@ -44,7 +45,8 @@ fn display_name(name: &str) -> String {
         };
         if let Some((family_id, major, minor)) = model {
             if let Some(family) = family(family_id).filter(|_| major.parse::<u8>().is_ok() && minor.is_none_or(|m| m.parse::<u8>().is_ok())) {
-                return format!("{family} {major}{}", minor.map(|m| format!(".{m}")).unwrap_or_default());
+                let maker = if native { "" } else { "Claude " };
+                return format!("{maker}{family} {major}{}", minor.map(|m| format!(".{m}")).unwrap_or_default());
             }
         }
     }
@@ -62,22 +64,22 @@ fn display_name(name: &str) -> String {
     name.to_owned()
 }
 
-pub(super) fn label(l: Lang, model: &ModelInfo) -> String {
+pub(super) fn label(l: Lang, provider: ProviderKind, model: &ModelInfo) -> String {
     let raw = l.pick(&model.label);
     let name = raw.trim().strip_prefix("Default (").and_then(|s| s.strip_suffix(')')).or_else(|| raw.strip_prefix("Default · ")).unwrap_or(raw.trim());
     if name.eq_ignore_ascii_case("default") || name.is_empty() {
         if model.id == "default" {
             String::new()
         } else {
-            display_name(&model.id)
+            display_name(provider, &model.id)
         }
     } else {
-        display_name(name)
+        display_name(provider, name)
     }
 }
 
 pub(super) fn choice_label(l: Lang, provider: ProviderKind, model: &ModelInfo) -> String {
-    let name = label(l, model);
+    let name = label(l, provider, model);
     if provider == ProviderKind::ZCode && name != model.id {
         if let Some((source, _)) = model.id.split_once('/') {
             return format!("{name} · {source}");
@@ -103,9 +105,9 @@ pub(super) fn effort(l: Lang, id: &str) -> String {
     }
 }
 
-pub(super) fn names(l: Lang, models: &[ModelInfo], settings: &ProviderSettings) -> (String, String) {
+pub(super) fn names(l: Lang, provider: ProviderKind, models: &[ModelInfo], settings: &ProviderSettings) -> (String, String) {
     let model = selection(models, settings.model.as_deref());
-    let name = model.map(|m| label(l, m)).or_else(|| settings.model.as_deref().map(|s| display_name(&l.pick(s)))).filter(|s| !s.is_empty() && s != "default").unwrap_or_else(|| l.t(L::DefaultModel).into());
+    let name = model.map(|m| label(l, provider, m)).or_else(|| settings.model.as_deref().map(|s| display_name(provider, &l.pick(s)))).filter(|s| !s.is_empty() && s != "default").unwrap_or_else(|| l.t(L::DefaultModel).into());
     let level = settings.effort.as_deref().filter(|s| *s != "default").or_else(|| model?.default_effort.as_deref()).filter(|s| *s != "default").map_or_else(|| l.t(L::DefaultEffort).into(), |s| effort(l, s));
     let name = if settings.fast { format!("{name} · Fast") } else { name };
     (name, level)
@@ -186,7 +188,7 @@ impl App {
     }
 
     pub(super) fn model_names_for(&self, c: &Chat, models: &[ModelInfo], next: &ProviderSettings) -> (String, String) {
-        let (mut name, level) = names(self.lang(), models, next);
+        let (mut name, mut level) = names(self.lang(), c.meta.provider, models, next);
         if c.meta.provider == ProviderKind::ZCode && next.model.is_none() {
             name = self.lang().t(L::ChooseModel).into();
         } else if c.meta.provider == ProviderKind::ZCode {
@@ -262,7 +264,7 @@ impl App {
         let separate_default = m.provider == ProviderKind::Claude && first.is_some_and(|v| v.id != "default");
         let automatic = current.is_none() || current == Some("default") || !separate_default && find(models, current).is_some_and(is_default);
         if !m.provider.requires_model() {
-            add(default(first.filter(|_| !separate_default).map(|v| label(l, v)).unwrap_or_default()), Choice::Model(m.provider, None), !next.awaiting_catalog && automatic, description);
+            add(default(first.filter(|_| !separate_default).map(|v| label(l, m.provider, v)).unwrap_or_default()), Choice::Model(m.provider, None), !next.awaiting_catalog && automatic, description);
         }
         for model in models.iter().filter(|v| !v.unavailable && (m.provider.requires_model() || !is_default(v) || separate_default && v.id != "default")) {
             add(choice_label(l, m.provider, model), Choice::Model(m.provider, Some(model.id.clone())), current == Some(&model.id), &model.description)
@@ -331,7 +333,7 @@ impl App {
             let rule = ProjectModel { project: m.project, target: m.root.target.clone(), provider: m.provider, model: model.id.clone(), effort: next.effort.clone() };
             if saved != Some(&rule) {
                 let title = if l.0 { "Для новых чатов проекта" } else { "Use for new project chats" };
-                let (_, level) = names(l, models, &next);
+                let (_, level) = names(l, m.provider, models, &next);
                 rows.push(Item::new(title, Action::ProjectModel(m.id, Arc::new(rule), true)).help(format!("{} · {level}", choice_label(l, m.provider, model))));
             }
         }

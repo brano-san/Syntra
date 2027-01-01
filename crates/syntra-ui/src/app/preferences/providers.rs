@@ -90,7 +90,7 @@ impl App {
                 let current = self.settings.for_new_chat(p, catalogue);
                 let missing = self.settings.suggestion_missing(p, catalogue);
                 let selected = if current.awaiting_catalog || missing {
-                    let name = current.model.as_deref().filter(|_| !missing).map_or_else(|| p.suggested_model().into(), |id| models::names(l, catalogue, &ProviderSettings { model: Some(id.to_owned()), ..Default::default() }).0);
+                    let name = current.model.as_deref().filter(|_| !missing).map_or_else(|| p.suggested_model().into(), |id| models::names(l, p, catalogue, &ProviderSettings { model: Some(id.to_owned()), ..Default::default() }).0);
                     let status = models::catalogue_status(l, catalogue, current.model.as_deref().filter(|_| !missing));
                     choices.push((format!("{name} · {status}"), Value::Retry(p)));
                     Value::Retry(p)
@@ -326,7 +326,7 @@ impl App {
             rows.push(Item::new(say("Model and effort", "Модель и усилие"), A::Disabled).decor(Decor::Heading));
             let catalogue = self.settings_models(p);
             let current = self.settings.for_new_chat(p, catalogue);
-            let (mut model, level) = models::names(l, catalogue, &current);
+            let (mut model, level) = models::names(l, p, catalogue, &current);
             if let Some(selected) = models::selection(catalogue, current.model.as_deref()).filter(|_| p == ProviderKind::ZCode && current.model.is_some()) {
                 model = models::choice_label(l, p, selected);
             } else if current.model.is_none() {
