@@ -7,7 +7,7 @@ pub(super) fn tint(r: &Report, dim: Dim, key: &str, p: crate::theme::Palette) ->
             return match index % 4 {
                 1 => navigation::mix(base, Color::rgb(0xffffff), 0.38),
                 2 => navigation::mix(base, Color::rgb(0), 0.28),
-                3 => navigation::mix(base, p.green, 0.3),
+                3 => navigation::mix(base, if base == p.green { p.blue } else { p.green }, 0.3),
                 _ => base,
             };
         }
@@ -19,6 +19,7 @@ fn series_color(key: &str, p: crate::theme::Palette) -> Color {
         "Codex" => p.blue,
         "Claude" => p.accent,
         "ZCode (GLM)" => p.green,
+        "Antigravity" => Color::rgb(if p.dark { 0xb59adf } else { 0x8155bf }),
         _ => {
             let h = key.bytes().fold(0usize, |x, b| x.wrapping_mul(31).wrapping_add(b as usize));
             [p.blue, p.green, p.amber, p.accent, Color::rgb(if p.dark { 0xb59adf } else { 0x8155bf }), Color::rgb(if p.dark { 0x6bbeba } else { 0x258280 })][h % 6]
