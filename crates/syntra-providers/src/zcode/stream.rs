@@ -1,4 +1,5 @@
 use super::*;
+use crate::diagnostic::warnings;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -19,6 +20,7 @@ pub(super) struct Turn {
     pub message_id: Option<String>,
     text: Option<NativeId>,
     emitted: bool,
+    retrying: bool,
     input: Option<NativeId>,
 }
 
@@ -122,6 +124,7 @@ impl ZCode {
             message_id: payload["messageId"].as_str().filter(|s| valid(s)).map(str::to_owned),
             text: None,
             emitted: false,
+            retrying: false,
             input: input.clone(),
         });
         if let Some(message) = message {
@@ -142,12 +145,16 @@ impl ZCode {
         let Some(turn) = self.turn.as_mut().filter(|turn| !delta.is_empty() && turn.kind != Kind::Compaction) else {
             return;
         };
+        turn.retrying = false;
         let key = turn.text.get_or_insert_with(NativeId::unique).clone();
         turn.emitted = true;
         self.emit(out, AgentEvent::TextDelta { key, text: display_text(delta) });
     }
 
     fn model_stream(&mut self, payload: &Value, out: &mut Outbox) {
+        if let Some(turn) = &mut self.turn {
+            turn.retrying = false;
+        }
         match field(payload, "kind") {
             "text_delta" => self.text_delta(field(payload, "delta"), out),
             "tool_call" => self.tool(payload, out),
@@ -242,6 +249,19 @@ impl ZCode {
         self.turn.as_ref().is_some_and(|active| active.id.as_str() == turn && active.terminal.is_none())
     }
 
+    fn retry(&mut self, payload: &Value, out: &mut Outbox) {
+        let reason = field(payload, "reason");
+        if payload["modelRequestSessionType"] != "main" || matches!(reason, "reasoning_signature_repair" | "auth_refresh") {
+            return;
+        }
+        let Some(turn) = self.turn.as_mut().filter(|turn| turn.terminal.is_none() && !turn.retrying) else { return };
+        if self.pending.values().any(|(request, _)| matches!(request, Request::Stop(id) if *id == turn.id)) {
+            return;
+        }
+        turn.retrying = true;
+        self.emit(out, warnings::retry("ZCode", payload["statusCode"].as_u64(), Some(reason), payload["attempt"].as_u64(), payload["delayMs"].as_u64()));
+    }
+
     pub(super) fn event(&mut self, event: &Value, out: &mut Outbox) {
         if !self.ready || !self.same_session(event) {
             return;
@@ -263,7 +283,11 @@ impl ZCode {
             return self.disconnect(DisconnectReason::ProcessExited, LOST, out);
         }
         if kind == "session.updated" && self.turn.as_ref().is_some_and(|t| t.id.as_str() == turn_id) {
-            self.file_changes(payload);
+            if payload["type"] == "model_retry_scheduled" {
+                self.retry(payload, out);
+            } else {
+                self.file_changes(payload);
+            }
             return;
         }
         if !self.streaming(turn_id) {

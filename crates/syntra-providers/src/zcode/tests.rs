@@ -583,6 +583,21 @@ fn optional_context_read_timeout_keeps_the_turn() {
 }
 
 #[test]
+fn model_retries_are_shown_once_per_streak() {
+    let mut a = active();
+    let retry = |attempt: u64| json!({"type":"model_retry_scheduled","modelRequestSessionType":"main","attempt":attempt,"delayMs":2000,"reason":"rate_limited","statusCode":429,"message":"private-text"});
+    let first = event(&mut a, 3, "session.updated", retry(1));
+    assert!(matches!(kinds(&first)[..], [AgentEvent::Notice { severity: Severity::Warning, text, detail: Some(detail) }] if text.contains("ZCode") && text.contains("429") && !detail.contains("private-text")));
+    assert!(event(&mut a, 4, "session.updated", retry(2)).events.is_empty());
+    event(&mut a, 5, "model.streaming", json!({"kind":"text_delta","delta":"x"}));
+    assert_eq!(event(&mut a, 6, "session.updated", retry(1)).events.len(), 1);
+    event(&mut a, 7, "model.streaming", json!({"kind":"reasoning_delta","delta":"x"}));
+    let mut child = retry(1);
+    child["modelRequestSessionType"] = json!("subagent");
+    assert!(event(&mut a, 8, "session.updated", child).events.is_empty());
+}
+
+#[test]
 fn stop_that_loses_the_race_with_completion_is_silent() {
     let noop = || json!({"status":"noop","reasonCode":"guard.stopTargetChanged"});
     let stop = || AgentCommand::Interrupt { turn: "turn".into() };
