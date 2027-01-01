@@ -641,3 +641,17 @@ fn compaction_reports_success_and_its_own_failure() {
     let out = state(&mut a, "session_compact_failed");
     assert!(matches!(kinds(&out)[..], [AgentEvent::Compacting(false), AgentEvent::CommandRejected { detail: Some(detail), .. }] if detail == COMPACT));
 }
+
+#[test]
+fn outgoing_frames_are_ascii_with_exact_text() {
+    let mut a = ready();
+    let original = "Привет 🙂 \u{2028} \"quoted\" \\ é\n";
+    let mut input = send(settings());
+    if let AgentCommand::Send { text, .. } = &mut input {
+        *text = original.into();
+    }
+    let out = command(&mut a, input);
+    assert!(out.lines[0].bytes.is_ascii());
+    assert_eq!(frame(&out)["params"]["payload"]["text"], original);
+    assert!(String::from_utf8_lossy(&out.lines[0].bytes).contains("\\ud83d\\ude42"));
+}

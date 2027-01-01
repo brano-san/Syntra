@@ -106,7 +106,17 @@ fn valid(value: &str) -> bool {
 }
 
 fn encode(v: Value) -> Vec<u8> {
-    let mut bytes = v.to_string().into_bytes();
+    let text = v.to_string();
+    let mut bytes = Vec::with_capacity(text.len() + 1);
+    for c in text.chars() {
+        if c.is_ascii() {
+            bytes.push(c as u8);
+            continue;
+        }
+        for unit in c.encode_utf16(&mut [0; 2]) {
+            bytes.extend_from_slice(format!("\\u{unit:04x}").as_bytes());
+        }
+    }
     bytes.push(b'\n');
     bytes
 }
