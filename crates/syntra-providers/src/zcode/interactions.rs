@@ -6,6 +6,8 @@ const UNSHOWN: &str = phrase!("ZCode asked for approval in a form that Syntra ca
 const UNSEEN: &str = phrase!("A ZCode request contains hidden control characters, so Syntra cannot show it faithfully. The request was declined.", "Запрос ZCode содержит скрытые управляющие символы, поэтому Syntra не может показать его точно. Запрос отклонён.");
 const KEY: &str = phrase!("A ZCode command contains a private key, so Syntra cannot show it in full. The request was declined.", "Команда ZCode содержит закрытый ключ, поэтому Syntra не может показать её полностью. Запрос отклонён.");
 const UNASKED: &str = phrase!("ZCode asked a question in a form that Syntra cannot show. The question was cancelled.", "ZCode задал вопрос в форме, которую Syntra не может показать. Вопрос отменён.");
+const OUTSIDE: &str = phrase!("ZCode asked for approval outside the current turn. The request was declined.", "ZCode запросил разрешение вне текущего хода. Запрос отклонён.");
+const OUTSIDE_QUESTION: &str = phrase!("ZCode asked a question outside the current turn. The question was cancelled.", "ZCode задал вопрос вне текущего хода. Вопрос отменён.");
 
 struct Pending {
     request: String,
@@ -34,11 +36,16 @@ pub(super) struct Approvals {
     serial: u32,
     active: HashMap<ApprovalId, Pending>,
     closed: HashSet<String>,
+    declined: HashSet<String>,
     queued: HashMap<String, (Value, Option<NativeId>)>,
 }
 
+fn elicitation(params: &Value) -> bool {
+    params["toolName"] == ELICITATION && params["schema"]["interaction"] == "mcp_elicitation"
+}
+
 fn question_form(params: &Value) -> Option<Form> {
-    let mcp = params["toolName"] == ELICITATION && params["schema"]["interaction"] == "mcp_elicitation";
+    let mcp = elicitation(params);
     if !mcp && params["toolName"] != "AskUserQuestion" {
         return None;
     }
@@ -232,7 +239,7 @@ impl ZCode {
         let turn = self.turn.as_ref().is_some_and(|t| {
             t.terminal.is_none()
                 && match origin {
-                    None => params["turnId"] == t.id.as_str(),
+                    None => params["turnId"] == t.id.as_str() || question && params["turnId"].is_null() && elicitation(params),
                     Some(child) => {
                         child["kind"] == "subagent"
                             && valid(field(child, "agentId"))
@@ -248,7 +255,25 @@ impl ZCode {
             return;
         }
         if !turn && agent.is_none() || !self.same_session(params) || !valid(request) || !valid(operation) {
-            return self.host_reply(rpc, Some(deny), out);
+            let current = self.turn.as_ref().map(|t| t.id.as_str());
+            let owner = origin.map_or(&params["turnId"], |child| &child["parentTurnId"]).as_str().or(current);
+            let stopped = owner.is_some_and(|owner| self.stopped.iter().any(|turn| turn.as_str() == owner));
+            if !self.same_session(params) || stopped || self.approvals.declined.contains(request) {
+                return self.host_reply(rpc, Some(deny), out);
+            }
+            if self.approvals.declined.len() >= 256 {
+                self.approvals.declined.clear();
+            }
+            if valid(request) {
+                self.approvals.declined.insert(request.into());
+            }
+            let text = match (turn || agent.is_some(), question) {
+                (false, false) => OUTSIDE,
+                (false, true) => OUTSIDE_QUESTION,
+                (true, false) => UNSHOWN,
+                (true, true) => UNASKED,
+            };
+            return self.refuse(rpc, question, field(params, "toolName"), text, out);
         }
         if let Some(pending) = self.approvals.active.values_mut().find(|p| p.request == request || p.rpc == rpc) {
             if fingerprint(params) != pending.fingerprint {

@@ -1,7 +1,7 @@
 use crate::{Adapter, LaunchPlan, Outbox, ReplyKey, Sharing, Unread};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use syntra_core::command::*;
 use syntra_core::event::*;
@@ -108,6 +108,7 @@ pub struct ZCode {
     started_ms: i64,
     waiting: Option<Waiting>,
     turn: Option<stream::Turn>,
+    stopped: VecDeque<NativeId>,
     supports_compact: bool,
     compaction: Option<(NativeId, Instant)>,
     last_seq: u64,
@@ -239,6 +240,7 @@ impl ZCode {
             started_ms: 0,
             waiting: None,
             turn: None,
+            stopped: VecDeque::new(),
             supports_compact: false,
             compaction: None,
             last_seq: 0,
@@ -456,6 +458,10 @@ impl ZCode {
                 return;
             }
         };
+        if self.stopped.len() == 32 {
+            self.stopped.pop_front();
+        }
+        self.stopped.push_back(turn.clone());
         self.submit(now, NativeId::unique(), Request::Stop(turn), "stop", payload, out);
     }
 

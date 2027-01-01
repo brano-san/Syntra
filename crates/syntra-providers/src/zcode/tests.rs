@@ -992,3 +992,67 @@ fn finished_edit_closes_its_card_before_the_turn_ends() {
     assert!(matches!(&out.events[0].event, AgentEvent::EditChanges { changes, .. } if changes[0].diff.as_deref() == Some("@@ -0,0 +1,1 @@\n+x\n")));
     assert!(event(&mut a, 6, "part.upserted", part).events.is_empty());
 }
+
+fn elicitation() -> Value {
+    json!({"method":"interaction/requestUserInput","id":"server-7","params":{
+        "sessionId":"session","toolCallId":"mcp-elicit-1","toolName":"McpElicitation","requestId":"mcp-elicit-1",
+        "schema":{"interaction":"mcp_elicitation","serverName":"tracker"},
+        "questions":[{"header":"Issue","question":"Which project?","options":[{"label":"A","value":"a"}]}]
+    }})
+}
+
+#[test]
+fn mcp_question_without_a_turn_belongs_to_the_running_turn_of_this_session() {
+    let mut a = active();
+    let asked = receive(&mut a, elicitation());
+    let id = approval(&asked).id;
+    let answers = Answers(BTreeMap::from([("0".into(), vec!["A".into()])]));
+    let answer = command(&mut a, AgentCommand::ResolveApproval { id, option: "zcode-input".into(), answers, note: None });
+    assert_eq!(answer.lines[0].only_during, Some("turn".into()));
+    assert_eq!(frame(&answer)["result"]["content"]["answers"]["Which project?"], "a");
+
+    let mut idle = ready();
+    let out = receive(&mut idle, elicitation());
+    assert_eq!(frame(&out)["result"]["action"], "cancel");
+    assert!(refusal(&out).contains("outside the current turn"));
+
+    let mut foreign = elicitation();
+    foreign["params"]["sessionId"] = json!("foreign");
+    let out = receive(&mut active(), foreign);
+    assert_eq!(frame(&out)["result"]["action"], "cancel");
+    assert!(out.events.is_empty());
+
+    let mut ordinary = elicitation();
+    ordinary["params"]["toolName"] = json!("AskUserQuestion");
+    assert!(refusal(&receive(&mut active(), ordinary)).contains("outside the current turn"));
+}
+
+#[test]
+fn stale_request_is_declined_with_one_visible_reason() {
+    let mut a = active();
+    let mut stale = permission(json!("server-8"));
+    stale["params"]["turnId"] = json!("old");
+    let out = receive(&mut a, stale.clone());
+    assert_eq!(frame(&out)["result"]["decision"], "deny");
+    assert!(refusal(&out).contains("outside the current turn"));
+    stale["id"] = json!("server-9");
+    let again = receive(&mut a, stale);
+    assert_eq!(frame(&again)["id"], "server-9");
+    assert!(again.events.is_empty());
+}
+
+#[test]
+fn requests_from_a_turn_the_user_stopped_are_declined_quietly() {
+    for child in [false, true] {
+        let mut a = active();
+        command(&mut a, AgentCommand::Interrupt { turn: "turn".into() });
+        event(&mut a, 3, "turn.completed", json!({"resultType":"cancelled"}));
+        let request = if child { child_permission() } else { permission(json!("server-8")) };
+        let early = receive(&mut a, request.clone());
+        state(&mut a, "prompt_completed");
+        for out in [early, receive(&mut a, request)] {
+            assert_eq!(frame(&out)["result"]["decision"], "deny");
+            assert!(out.events.is_empty());
+        }
+    }
+}
