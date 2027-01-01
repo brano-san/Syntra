@@ -282,6 +282,7 @@ pub enum Update {
     Authentication { request: u64, result: AuthResult },
     AccountRequired { scope: syntra_core::quota::QuotaScope, required: bool },
     CodexDeprecation { scope: syntra_core::quota::QuotaScope, summary: String, detail: Option<String> },
+    AntigravityHealth { scope: syntra_core::quota::QuotaScope, health: syntra_core::maintenance::AntigravityHealth },
     AuthMethods { scope: syntra_core::quota::QuotaScope, executable: String, methods: Vec<(String, String)> },
     Inventory { request: u64, inventory: syntra_core::maintenance::Inventory },
     Installing { request: u64, event: syntra_core::maintenance::InstallProgress },

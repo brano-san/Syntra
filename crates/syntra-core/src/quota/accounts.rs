@@ -18,7 +18,7 @@ impl QuotaPin {
 impl QuotaEntry {
     pub fn pin(&self) -> Option<QuotaPin> {
         use std::hash::{DefaultHasher, Hash, Hasher};
-        if self.availability == QuotaAvailability::SignedOut || self.scope.provider.is_acp() {
+        if self.availability == QuotaAvailability::SignedOut || !self.scope.provider.managed_cli() {
             return None;
         }
         let account = self.account.as_deref().filter(|s| !s.is_empty())?;
@@ -64,6 +64,7 @@ impl QuotaScope {
         let id = self.login?;
         let name = match self.provider {
             ProviderKind::Acp(_) => return None,
+            ProviderKind::ZCode => "zcode",
             ProviderKind::Codex => "codex",
             ProviderKind::Claude => "claude",
         };
@@ -73,6 +74,7 @@ impl QuotaScope {
     pub fn home_var(&self) -> &'static str {
         match self.provider {
             ProviderKind::Acp(_) => "",
+            ProviderKind::ZCode => "ZCODE_DATA_BASE_DIR",
             ProviderKind::Codex => "CODEX_HOME",
             ProviderKind::Claude => "CLAUDE_CONFIG_DIR",
         }
@@ -84,13 +86,20 @@ impl QuotaScope {
             return None;
         }
         let mut env: Vec<_> = self.overrides().iter().map(|name| (name.to_string(), None)).collect();
-        env.push((self.home_var().to_string(), Some(format!("{}/{dir}", home.trim_end_matches(['/', '\\'])))));
+        let base = format!("{}/{dir}", home.trim_end_matches(['/', '\\']));
+        if self.provider == ProviderKind::ZCode {
+            env.push(("ZCODE_STORAGE_DIR".into(), Some(format!("{base}/.zcode"))));
+        }
+        env.push((self.home_var().to_string(), Some(base)));
         Some(env)
     }
 
     fn overrides(&self) -> &'static [&'static str] {
         match self.provider {
             ProviderKind::Acp(_) => &[],
+            ProviderKind::ZCode => {
+                &["ZCODE_CREDENTIALS_FILE", "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE", "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", "ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE", "ZCODE_HOME", "ZAI_API_KEY", "ZHIPUAI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
+            }
             ProviderKind::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_AUTH_JSON", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "CODEX_AMAZON_BEDROCK", "CODEX_GCP"],
             ProviderKind::Claude => &[
                 "ANTHROPIC_API_KEY",
@@ -112,6 +121,7 @@ impl QuotaScope {
     pub fn sign_in_command(&self, powershell: bool) -> String {
         let login = match self.provider {
             ProviderKind::Acp(a) => return a.login_command(),
+            ProviderKind::ZCode => "zcode login",
             ProviderKind::Codex => "codex login",
             ProviderKind::Claude => "claude auth login",
         };

@@ -6,15 +6,22 @@ pub enum ProviderKind {
     Claude,
     Codex,
     Acp(AcpAgent),
+    ZCode,
 }
 
 impl ProviderKind {
+    pub const ANTIGRAVITY: Self = Self::Acp(AcpAgent::Antigravity);
+
+    pub fn managed_cli(self) -> bool {
+        !self.is_acp() || self == Self::ANTIGRAVITY
+    }
+
     pub fn requires_model(self) -> bool {
-        matches!(self, Self::Acp(AcpAgent::OpenCode))
+        matches!(self, Self::ZCode | Self::Acp(AcpAgent::OpenCode))
     }
 
     pub fn supports_file_references(self) -> bool {
-        !self.is_acp() || self == Self::Acp(AcpAgent::OpenCode)
+        self.managed_cli() || self == Self::Acp(AcpAgent::OpenCode)
     }
 
     pub fn is_acp(self) -> bool {
@@ -30,13 +37,14 @@ macro_rules! agents {
 
         #[derive(Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
-        enum StoredProvider { Claude, Codex, $($agent),+ }
+        enum StoredProvider { Claude, Codex, $($agent),+, #[serde(rename = "zcode")] ZCode }
 
         impl From<StoredProvider> for ProviderKind {
             fn from(provider: StoredProvider) -> Self {
                 match provider {
                     StoredProvider::Claude => Self::Claude,
                     StoredProvider::Codex => Self::Codex,
+                    StoredProvider::ZCode => Self::ZCode,
                     $(StoredProvider::$agent => Self::Acp(AcpAgent::$agent)),+
                 }
             }
@@ -47,6 +55,7 @@ macro_rules! agents {
                 match provider {
                     ProviderKind::Claude => Self::Claude,
                     ProviderKind::Codex => Self::Codex,
+                    ProviderKind::ZCode => Self::ZCode,
                     $(ProviderKind::Acp(AcpAgent::$agent) => Self::$agent),+
                 }
             }
@@ -75,7 +84,7 @@ agents! {
     Qwen => ("Qwen Code", "qwen", ["--acp"]),
     Kimi => ("Kimi Code", "kimi", ["acp"]),
     Vibe => ("Mistral Vibe", "vibe-acp", []),
-    Antigravity => ("Antigravity CLI", "agy", ["acp"]),
+    Antigravity => ("Antigravity", "agy", ["acp"]),
     Devin => ("Devin CLI", "devin", ["acp"]),
     Grok => ("Grok Build", "grok", ["agent", "stdio"]),
     Mimo => ("MiMo Code", "mimo", ["acp"]),

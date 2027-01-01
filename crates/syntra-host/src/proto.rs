@@ -6,7 +6,9 @@ use std::sync::Arc;
 pub const MAGIC: [u8; 4] = *b"SYNT";
 pub const OLDEST_VERSION: u16 = 1;
 pub const COPIES_VERSION: u16 = 11;
-pub const NEWEST_VERSION: u16 = COPIES_VERSION;
+pub const ZCODE_VERSION: u16 = 12;
+pub const ANTIGRAVITY_VERSION: u16 = 13;
+pub const NEWEST_VERSION: u16 = ANTIGRAVITY_VERSION;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const STDOUT_WINDOW: u32 = 960 << 10;
@@ -117,9 +119,69 @@ pub enum Request {
     ReviewedInstall { provider: syntra_core::event::ProviderKind, installer: syntra_core::maintenance::Installer, preview: String },
     ReadProfileImage { root: String, path: String, live: (syntra_core::event::ProviderKind, Option<String>), login: u64, at_ms: i64, offset: u64, expected: Option<ImageStamp> },
     NpmDownload { launch: Launch, ticket: Box<syntra_core::maintenance::Ticket> },
+    PrepareZCodeLogin(Launch),
+    ZCodeHistory { launcher: Option<String>, query: ZCodeHistory },
+    AntigravityProbe { launch: Launch, executable: String, asked_ms: i64 },
+    AntigravityHistory { launcher: Option<String>, query: AntigravityHistory },
+    AntigravityIdentity { launch: Launch, executable: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AntigravityHistory {
+    List { cursor: Option<String> },
+    Load { id: String, cwd: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ZCodeHistory {
+    List { id: Option<String> },
+    Messages { id: String, after: Option<String>, limit: u16 },
+}
+
+impl Launch {
+    pub(crate) fn antigravity(&self) -> bool {
+        matches!(&self.program, Program::Named(name) if name == "agy" || name == "agy.exe")
+    }
+
+    pub(crate) fn zcode(&self) -> bool {
+        matches!(&self.program, Program::Named(name) if name == "zcode" || name == "zcode.exe")
+    }
 }
 
 impl Request {
+    pub(crate) fn needs_antigravity(&self) -> bool {
+        use syntra_core::event::{AcpAgent::Antigravity, ProviderKind::Acp};
+        match self {
+            Self::AntigravityProbe { .. }
+            | Self::AntigravityIdentity { .. }
+            | Self::AntigravityHistory { .. }
+            | Self::Install { provider: Acp(Antigravity), .. }
+            | Self::ReviewedInstall { provider: Acp(Antigravity), .. }
+            | Self::Maintenance { provider: Acp(Antigravity), .. }
+            | Self::InspectInstall(Acp(Antigravity)) => true,
+            Self::Resolve { launch } => launch.antigravity(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn needs_zcode(&self) -> bool {
+        use syntra_core::event::ProviderKind::ZCode;
+        match self {
+            Self::ZCodeHistory { .. }
+            | Self::PrepareZCodeLogin(_)
+            | Self::Install { provider: ZCode, .. }
+            | Self::ReviewedInstall { provider: ZCode, .. }
+            | Self::Maintenance { provider: ZCode, .. }
+            | Self::InspectInstall(ZCode)
+            | Self::ReadImage { live: Some((ZCode, _)), .. }
+            | Self::ReadProfileImage { live: (ZCode, _), .. }
+            | Self::Utility { operation: syntra_core::command::Utility::Report { provider: ZCode, .. } | syntra_core::command::Utility::Logout(ZCode), .. } => true,
+            Self::Resolve { launch } => launch.zcode(),
+            Self::NpmDownload { ticket, .. } => ticket.provider == ZCode,
+            _ => false,
+        }
+    }
+
     pub(crate) fn needs_copies(&self) -> bool {
         use syntra_core::{command::Utility, git::GitQuery};
         matches!(self, Self::ReadGit { query: GitQuery::Copies, .. } | Self::Utility { operation: Utility::WorktreeBranch(_), .. })
@@ -150,6 +212,9 @@ pub enum Reply {
     InstallFailed(syntra_core::maintenance::InstallError),
     InstallProgress(syntra_core::maintenance::InstallProgress),
     NpmDownloaded { prefix: String },
+    ZCodeLogin { launcher: String, executable: String, launch: Launch },
+    AntigravityProbe(Box<syntra_core::maintenance::AntigravityProbe>),
+    AntigravityIdentity(Option<u64>),
 }
 
 impl FromHost {

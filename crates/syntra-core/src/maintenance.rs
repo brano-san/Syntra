@@ -1,7 +1,28 @@
-use crate::event::ProviderKind;
+use crate::event::{AcpAgent, ModelInfo, ProviderKind, QuotaObservation};
 use serde::{Deserialize, Serialize};
 
 pub const NPM_STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AntigravityHealth {
+    Ready,
+    SignedOut,
+    Expired,
+    Offline,
+    AccessDenied,
+    QuotaExhausted,
+    Unknown,
+    AccountChanged,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AntigravityProbe {
+    pub version: String,
+    pub process_per_session: bool,
+    pub health: AntigravityHealth,
+    pub models: Vec<ModelInfo>,
+    pub quota: QuotaObservation,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InstallTools {
@@ -104,6 +125,8 @@ impl Installer {
 
     pub fn command(self, provider: ProviderKind, windows: bool) -> Option<&'static str> {
         match (self, provider, windows) {
+            (Self::Official, ProviderKind::Acp(AcpAgent::Antigravity), true) => Some("irm https://antigravity.google/cli/install.ps1 | iex"),
+            (Self::Official, ProviderKind::Acp(AcpAgent::Antigravity), false) => Some("curl -q -fsSL --proto =https https://antigravity.google/cli/install.sh | bash"),
             (Self::Official, ProviderKind::Codex, true) => Some("irm https://chatgpt.com/codex/install.ps1 | iex"),
             (Self::Official, ProviderKind::Claude, true) => Some("irm https://claude.ai/install.ps1 | iex"),
             (Self::Official, ProviderKind::Codex, false) => Some("curl -q -fsSL --proto =https https://chatgpt.com/codex/install.sh | sh"),
@@ -120,6 +143,7 @@ pub fn desktop_url(provider: ProviderKind) -> Option<&'static str> {
     match provider {
         ProviderKind::Claude => Some("https://claude.com/download"),
         ProviderKind::Codex => Some("https://developers.openai.com/codex/app/"),
+        ProviderKind::ZCode => Some("https://zcode.z.ai/en/docs/install"),
         ProviderKind::Acp(_) => None,
     }
 }
@@ -163,4 +187,42 @@ pub enum InstallCause {
     Elevation,
     Cancelled,
     Tool,
+}
+
+pub fn timestamp(s: &str) -> Option<i64> {
+    let n = |start, end| s.get(start..end)?.parse::<i64>().ok();
+    let (year, month, day, h, m, sec) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !s.is_ascii() || !matches!(s.as_bytes().get(10), Some(b'T')) || !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=days[month as usize - 1]).contains(&day) || !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&sec) {
+        return None;
+    }
+    let leap_days = |y: i64| y / 4 - y / 100 + y / 400;
+    let d = (year - 1970) * 365 + leap_days(year - 1) - leap_days(1969) + days[..month as usize - 1].iter().sum::<i64>() + day - 1;
+    let suffix = s.get(19..)?;
+    let (fraction, offset) = if let Some(f) = suffix.strip_suffix('Z') {
+        (f, 0)
+    } else {
+        let pos = s.len().checked_sub(6)?;
+        let sign = match s.as_bytes()[pos] {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let (oh, om) = (n(pos + 1, pos + 3)?, n(pos + 4, pos + 6)?);
+        if oh >= 24 || om >= 60 || s.as_bytes()[pos + 3] != b':' {
+            return None;
+        }
+        (s.get(19..pos)?, sign * (oh * 60 + om))
+    };
+    let ms = if fraction.is_empty() {
+        0
+    } else {
+        let digits = fraction.strip_prefix('.')?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.bytes().take(3).zip([100, 10, 1]).map(|(b, k)| (b - b'0') as i64 * k).sum()
+    };
+    Some((((d * 24 + h) * 60 + m - offset) * 60 + sec) * 1000 + ms)
 }

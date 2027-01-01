@@ -18,6 +18,11 @@ pub(super) struct Monitor {
 
 impl Pool {
     pub(in crate::runtime) fn cancel_turn_git(&self, pending: &Pending) {
+        if let MediaPreparation::Reading(job) = pending.media {
+            if let Some((_, cancel, _)) = self.pending.get(&job) {
+                cancel.cancel();
+            }
+        }
         if let GitPreparation::Reading { job, .. } = pending.git {
             if let Some((_, cancel, _)) = self.pending.get(&job) {
                 cancel.cancel();

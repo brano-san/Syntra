@@ -356,7 +356,12 @@ impl App {
             Some(HostStatus::Connecting) => return (t(L::Connecting).into(), None),
             _ => {}
         }
-        match self.setup.get(&(provider, target.clone(), None)) {
+        if provider == ProviderKind::ANTIGRAVITY {
+            if let Some(status) = self.sign_in.status(&QuotaScope { provider, target: target.clone(), login: None }, l) {
+                return (status.into(), None);
+            }
+        }
+        match self.setup.get(&(provider, target.clone(), self.provider_login(provider, target))) {
             Some(ProviderSetup::Ready { version, executable, .. }) => (version.as_ref().map_or_else(|| t(L::Ready).into(), |v| format!("{} · {v}", t(L::Ready))), Some(executable.clone())),
             Some(ProviderSetup::SignedOut { executable, .. }) => (t(L::SignedOut).into(), Some(executable.clone())),
             Some(ProviderSetup::Desktop { reason }) => (t(L::DesktopDetected).into(), Some(l.pick(reason).into_owned())),
@@ -393,7 +398,7 @@ impl App {
                 if let Some(diag) = diag.filter(|_| open) {
                     more.push(Item::new(provider.label(), A::Setting(Setting::InspectHost(provider, i))).help(diag).value(&summary));
                 }
-                match self.setup.get(&(provider, target.clone(), None)) {
+                match self.setup.get(&(provider, target.clone(), self.provider_login(provider, target))) {
                     Some(ProviderSetup::SignedOut { executable, command, .. }) => {
                         if open {
                             more.push(self.login_item(target, provider, executable, command));

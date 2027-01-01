@@ -8,8 +8,11 @@ pub fn interactive_login(target: &Target, expected: &str, mut launch: Launch, ca
     let mut command;
     if target.is_local() {
         let path = crate::resolve::prepare(&mut launch).map_err(|_| io::Error::other("CLI unavailable"))?;
-        if expected != path {
+        if expected != crate::resolve::launcher(&launch, &path) {
             return Err(io::Error::other("CLI changed"));
+        }
+        if matches!(&launch.program, crate::proto::Program::Named(name) if name == "zcode") {
+            crate::resolve::prepare_profile(&launch).map_err(|_| io::Error::other("Profile unavailable"))?;
         }
         #[cfg(windows)]
         {

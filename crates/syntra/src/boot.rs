@@ -72,9 +72,17 @@ pub(crate) struct Adapters;
 impl AdapterFactory for Adapters {
     fn create(&self, connection: ConnectionId, scope: &QuotaScope, session: Option<(SessionId, SessionSpec)>) -> Result<Box<dyn Adapter>> {
         Ok(match scope.provider {
+            ProviderKind::ANTIGRAVITY => Box::new(match session {
+                Some((id, spec)) => syntra_providers::antigravity::AntigravityAdapter::new(connection, id, spec),
+                None => syntra_providers::antigravity::AntigravityAdapter::probe(connection, SessionId::fresh(), probe(&scope.target)),
+            }),
             ProviderKind::Acp(agent) => Box::new(match session {
                 Some((id, spec)) => syntra_providers::acp::AcpAdapter::new(agent, connection, id, spec),
                 None => syntra_providers::acp::AcpAdapter::probe(agent, connection, SessionId::fresh(), probe(&scope.target)),
+            }),
+            ProviderKind::ZCode => Box::new(match session {
+                Some((id, spec)) => syntra_providers::zcode::ZCode::session(connection, id, spec),
+                None => syntra_providers::zcode::ZCode::new(connection),
             }),
             ProviderKind::Codex => Box::new(CodexAdapter::new(connection, scope.target.clone())),
             ProviderKind::Claude => Box::new(match session {

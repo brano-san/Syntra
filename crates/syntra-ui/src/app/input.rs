@@ -104,7 +104,9 @@ impl App {
             return false;
         };
         let m = &c.meta;
-        if m.provider.supports_file_references() && (!image || !m.provider.is_acp() || matches!(self.setup.get(&(m.provider,m.root.target.clone(),None)),Some(ProviderSetup::Ready{capabilities,..}) if capabilities.images)) {
+        if m.provider.supports_file_references()
+            && (!image || matches!(m.provider, ProviderKind::Claude | ProviderKind::Codex) || matches!(self.setup.get(&(m.provider,m.root.target.clone(),m.history.login)),Some(ProviderSetup::Ready{capabilities,..}) if capabilities.images))
+        {
             return true;
         }
         self.error(if self.lang().0 { "Поддержка этого вложения агентом не подтверждена." } else { "This agent has not confirmed support for this attachment." });

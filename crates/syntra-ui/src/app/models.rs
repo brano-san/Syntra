@@ -76,6 +76,16 @@ pub(super) fn label(l: Lang, model: &ModelInfo) -> String {
     }
 }
 
+pub(super) fn choice_label(l: Lang, provider: ProviderKind, model: &ModelInfo) -> String {
+    let name = label(l, model);
+    if provider == ProviderKind::ZCode && name != model.id {
+        if let Some((source, _)) = model.id.split_once('/') {
+            return format!("{name} · {source}");
+        }
+    }
+    name
+}
+
 pub(super) fn effort(l: Lang, id: &str) -> String {
     let s = l.pick(id);
     match s.as_ref() {
@@ -177,7 +187,13 @@ impl App {
 
     pub(super) fn model_names_for(&self, c: &Chat, models: &[ModelInfo], next: &ProviderSettings) -> (String, String) {
         let (mut name, level) = names(self.lang(), models, next);
-        if next.awaiting_catalog && next.model.is_none() {
+        if c.meta.provider == ProviderKind::ZCode && next.model.is_none() {
+            name = self.lang().t(L::ChooseModel).into();
+        } else if c.meta.provider == ProviderKind::ZCode {
+            if let Some(model) = selection(models, next.model.as_deref()) {
+                name = choice_label(self.lang(), c.meta.provider, model);
+            }
+        } else if next.awaiting_catalog && next.model.is_none() {
             name = c.meta.provider.suggested_model().into();
         }
         if next.awaiting_catalog || next.model.is_some() && models.is_empty() || !models.is_empty() && !next.available(models) {
@@ -207,7 +223,7 @@ impl App {
             self.error(self.lang().t(L::ModelsLoading));
             return false;
         }
-        if settings.awaiting_catalog || !models.is_empty() && !settings.available(models) {
+        if settings.awaiting_catalog || !models.is_empty() && !settings.available(models) || c.meta.provider == ProviderKind::ZCode && (settings.model.is_none() || models.is_empty()) {
             self.show(Panel::Select(id, Selector::Effort), Rect::default());
             return false;
         }
@@ -249,7 +265,7 @@ impl App {
             add(default(first.filter(|_| !separate_default).map(|v| label(l, v)).unwrap_or_default()), Choice::Model(m.provider, None), !next.awaiting_catalog && automatic, description);
         }
         for model in models.iter().filter(|v| !v.unavailable && (m.provider.requires_model() || !is_default(v) || separate_default && v.id != "default")) {
-            add(label(l, model), Choice::Model(m.provider, Some(model.id.clone())), current == Some(&model.id), &model.description)
+            add(choice_label(l, m.provider, model), Choice::Model(m.provider, Some(model.id.clone())), current == Some(&model.id), &model.description)
         }
         if models.is_empty() {
             let status = match self.setup.get(&(m.provider, m.root.target.clone(), m.history.login)) {
@@ -266,13 +282,32 @@ impl App {
             let check = if m.provider.is_acp() || m.history.login.is_some() { Action::LoginRefresh(m.quota_scope()) } else { Action::Check(m.root.target.clone()) };
             rows.push(Item::new(l.t(L::Setup), check));
         }
-        if next.awaiting_catalog || next.model.is_some() && models.is_empty() || !models.is_empty() && !next.available(models) {
+        if m.provider == ProviderKind::ZCode && !models.is_empty() {
+            let hint = if l.0 { "Проверьте источник оплаты в ZCode перед отправкой." } else { "Check the billing source in ZCode before sending." };
+            rows.push(Item::new(hint, Action::Disabled).decor(Decor::Footnote));
+        }
+        if m.provider == ProviderKind::ZCode && next.model.is_none() {
+            rows.insert(0, Item::new(l.t(L::ChooseModel), Action::Disabled).decor(Decor::Diagnostic));
+        } else if next.awaiting_catalog || next.model.is_some() && models.is_empty() || !models.is_empty() && !next.available(models) {
             let (name, level) = self.model_names(c);
             rows.insert(0, Item::new(l.t(L::ChooseModel), Action::Disabled).decor(Decor::Diagnostic));
             let diagnosis = if next.awaiting_catalog || selection(models, current).is_none() { catalogue_status(l, models, current) } else { l.t(L::ModelUnavailable) };
             rows.insert(0, Item::new(format!("{name} · {level} · {diagnosis}"), Action::Disabled).decor(Decor::Heading));
         }
         rows.extend(self.project_model_items(c));
+        if m.provider == ProviderKind::ANTIGRAVITY {
+            if let Some(index) = self.targets.iter().position(|t| t == &m.root.target) {
+                let scope = m.quota_scope();
+                let status = self.sign_in.status(&scope, l).unwrap_or_else(|| match self.setup.get(&(m.provider, scope.target.clone(), scope.login)) {
+                    Some(ProviderSetup::SignedOut { .. }) => l.t(L::LoginRequired),
+                    Some(ProviderSetup::Ready { .. }) => l.t(L::Ready),
+                    _ => l.t(L::Setup),
+                });
+                rows.push(Item::new(format!("{} · {}", l.t(L::Accounts), l.target(&scope.target)), Action::Setting(Setting::InspectHost(m.provider, index))).value(status));
+            } else {
+                rows.push(self.account_link());
+            }
+        }
         if m.provider.is_acp() {
             return rows;
         }
@@ -297,7 +332,7 @@ impl App {
             if saved != Some(&rule) {
                 let title = if l.0 { "Для новых чатов проекта" } else { "Use for new project chats" };
                 let (_, level) = names(l, models, &next);
-                rows.push(Item::new(title, Action::ProjectModel(m.id, Arc::new(rule), true)).help(format!("{} · {level}", label(l, model))));
+                rows.push(Item::new(title, Action::ProjectModel(m.id, Arc::new(rule), true)).help(format!("{} · {level}", choice_label(l, m.provider, model))));
             }
         }
         if let Some(rule) = saved {

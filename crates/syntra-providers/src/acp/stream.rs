@@ -178,12 +178,7 @@ impl AcpAdapter {
                     return;
                 }
                 "current_mode_update" => {
-                    let mode = field(v, "currentModeId");
-                    if config::unsafe_mode(mode) {
-                        self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
-                    } else {
-                        self.emit(out, AgentEvent::AcpMode(identifier(mode).map(str::to_owned)));
-                    }
+                    self.changed_mode(field(v, "currentModeId"), out);
                     return;
                 }
                 _ => {}

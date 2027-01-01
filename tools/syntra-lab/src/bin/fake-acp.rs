@@ -1,7 +1,14 @@
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
+#[path = "fake-acp/antigravity.rs"]
+mod antigravity;
+
 fn main() -> io::Result<()> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if std::env::current_exe()?.file_stem().is_some_and(|stem| stem == "agy") || args.iter().any(|arg| matches!(arg.as_str(), "--version" | "--help" | "--process-per-session" | "usage" | "login" | "models")) {
+        return antigravity::run(&args);
+    }
     let mut output = io::stdout().lock();
     let mut turns = 0;
     let mut session = String::new();

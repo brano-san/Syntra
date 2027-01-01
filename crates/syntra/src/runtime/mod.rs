@@ -231,7 +231,16 @@ enum GitPreparation {
     Done(Option<Arc<syntra_core::git::GitStats>>),
 }
 
+#[derive(Default)]
+enum MediaPreparation {
+    #[default]
+    Initial,
+    Reading(u64),
+    Ready(Vec<(TargetPath, Vec<u8>)>),
+}
+
 struct Pending {
+    media: MediaPreparation,
     git: GitPreparation,
     submission: Submission,
     confirmed_slash: Option<(ConnectionId, u64)>,

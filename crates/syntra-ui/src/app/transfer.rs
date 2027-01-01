@@ -14,14 +14,6 @@ pub(super) struct Recipient {
     profile: QuotaProfile,
 }
 
-fn other(provider: ProviderKind) -> Option<ProviderKind> {
-    Some(match provider {
-        ProviderKind::Acp(_) => return None,
-        ProviderKind::Claude => ProviderKind::Codex,
-        ProviderKind::Codex => ProviderKind::Claude,
-    })
-}
-
 fn review_request(l: Lang, author: &str, base: &ReviewBase) -> String {
     let ReviewBase { commit, against } = base;
     if l.0 {
@@ -36,16 +28,31 @@ fn review_request(l: Lang, author: &str, base: &ReviewBase) -> String {
 }
 
 impl App {
+    fn transfer_scope(&self, provider: ProviderKind, target: &Target) -> QuotaScope {
+        let mut scope = QuotaScope { login: None, provider, target: target.clone() };
+        if provider == ProviderKind::ZCode || self.settings.hidden_logins.contains(&scope) {
+            scope.login = self.settings.default_login(provider, target);
+        }
+        scope
+    }
+
     pub(super) fn transfer_items(&self, id: SessionId) -> Vec<Item> {
         let Some(c) = self.chats.get(&id).filter(|c| self.current() == Some(id) && c.started && c.scope == Scope::Foreground && !c.meta.archived) else { return Vec::new() };
-        let Some(provider) = other(c.meta.provider) else { return Vec::new() };
+        if !c.meta.provider.managed_cli() {
+            return Vec::new();
+        }
         let row = |dest: String, scope: QuotaScope| {
             let name = if self.lang().0 { format!("Черновик для {dest}…") } else { format!("Draft for {dest}…") };
             let action = if self.transfer_recipient(id, &scope).is_some() { Action::Open(Panel::Transfer(id, scope)) } else { Action::Disabled };
             Item::new(name, action)
         };
         let target = &c.meta.root.target;
-        let mut rows = vec![row(provider.label().into(), QuotaScope { login: None, provider, target: target.clone() })];
+        let mut rows: Vec<_> = ProviderKind::ALL
+            .into_iter()
+            .chain([ProviderKind::ANTIGRAVITY])
+            .filter(|&p| p != c.meta.provider && (!matches!(p, ProviderKind::ZCode | ProviderKind::ANTIGRAVITY) || self.settings.enabled(p)))
+            .map(|provider| row(provider.label().into(), self.transfer_scope(provider, target)))
+            .collect();
         let accounts = self.login_scopes(c.meta.provider, target).into_iter().map(|scope| row(format!("{} · {}", scope.provider.label(), self.login_name(&scope)), scope));
         rows.extend(accounts.filter(|item| item.action != Action::Disabled));
         rows
@@ -67,7 +74,13 @@ impl App {
         let provider = scope.provider;
         let target = &c.meta.root.target;
         let same = provider == c.meta.provider;
-        if &scope.target != target || if same { *scope == c.meta.quota_scope() || !self.account_ready(scope) } else { scope.login.is_some() || other(c.meta.provider) != Some(provider) } {
+        if &scope.target != target
+            || if same {
+                *scope == c.meta.quota_scope() || !self.account_ready(scope)
+            } else {
+                *scope != self.transfer_scope(provider, target) || !self.settings.accepts_login(scope) || self.settings.hidden_logins.contains(scope) || !c.meta.provider.managed_cli() || !provider.managed_cli()
+            }
+        {
             return None;
         }
         if self.current() != Some(id) || !c.started || c.scope != Scope::Foreground || c.meta.archived || c.meta.history.issue == Some(DisconnectReason::AccountMismatch) || !self.settings.enabled(provider) || !self.targets.contains(target) {
@@ -86,42 +99,63 @@ impl App {
         let mut settings = self.settings.for_project(&binding, models);
         settings.permissions = PermissionMode::Ask;
         let mut name = models::names(self.lang(), models, &settings).0;
-        if settings.awaiting_catalog && settings.model.is_none() {
+        if provider == ProviderKind::ZCode && settings.model.is_none() {
+            name = self.lang().t(L::ChooseModel).into();
+        } else if provider == ProviderKind::ZCode {
+            if let Some(model) = ModelInfo::lookup(models, settings.model.as_deref()) {
+                name = models::choice_label(self.lang(), provider, model);
+            }
+        } else if settings.awaiting_catalog && settings.model.is_none() {
             name = provider.suggested_model().into();
         }
         if settings.awaiting_catalog || !models.is_empty() && !settings.available(models) {
             name = format!("⚠ {name}");
         }
-        Some(Recipient { provider, name, account: same.then(|| self.login_name(scope)), login: scope.login, project: c.meta.project, workspace: c.meta.workspace, root: c.meta.root.clone(), settings, profile: self.quota.profile(scope) })
+        Some(Recipient {
+            provider,
+            name,
+            account: (same || provider == ProviderKind::ZCode || scope.login.is_some()).then(|| self.login_name(scope)),
+            login: scope.login,
+            project: c.meta.project,
+            workspace: c.meta.workspace,
+            root: c.meta.root.clone(),
+            settings,
+            profile: self.quota.profile(scope),
+        })
     }
 
-    fn peer_scope(&self, id: SessionId) -> Option<QuotaScope> {
-        let meta = &self.chats.get(&id)?.meta;
-        Some(QuotaScope { login: None, provider: other(meta.provider)?, target: meta.root.target.clone() })
+    pub(super) fn peer_review_items(&self, id: SessionId) -> Vec<Item> {
+        let Some(chat) = self.chats.get(&id) else { return Vec::new() };
+        self.transfer_items(id)
+            .into_iter()
+            .filter_map(|item| {
+                let Action::Open(Panel::Transfer(_, scope)) = item.action else { return None };
+                if chat.meta.provider == scope.provider {
+                    return None;
+                }
+                let dest = scope.provider.label();
+                let name = if self.lang().0 { format!("Проверить другим агентом: {dest}…") } else { format!("Check with another agent: {dest}…") };
+                Some(Item::new(name, Action::PeerReview(id, scope.provider)))
+            })
+            .collect()
     }
 
-    pub(super) fn peer_review_item(&self, id: SessionId) -> Option<Item> {
-        let action = self.transfer_items(id).first()?.action.clone();
-        let dest = self.peer_scope(id)?.provider.label();
-        let name = if self.lang().0 { format!("Проверить другим агентом: {dest}…") } else { format!("Check with another agent: {dest}…") };
-        Some(Item::new(name, if action == Action::Disabled { Action::Disabled } else { Action::PeerReview(id) }))
-    }
-
-    pub(super) fn start_peer_review(&mut self, id: SessionId) {
-        let Some(recipient) = self.peer_scope(id).and_then(|scope| self.transfer_recipient(id, &scope)) else { return };
+    pub(super) fn start_peer_review(&mut self, id: SessionId, provider: ProviderKind) {
+        let Some(chat) = self.chats.get(&id).filter(|c| c.meta.provider != provider) else { return };
+        let scope = self.transfer_scope(provider, &chat.meta.root.target);
+        let Some(recipient) = self.transfer_recipient(id, &scope) else { return };
         let request = token();
-        self.peer_review = Some((id, request));
+        self.peer_review = Some((id, scope, request));
         self.popup = None;
         self.effects.push(Effect::ReadGit { request, root: recipient.root, query: GitQuery::ReviewBase });
     }
 
     pub(super) fn peer_review_base(&mut self, request: u64, data: Result<GitData, String>) -> Option<Result<GitData, String>> {
-        let Some((id, _)) = self.peer_review.take_if(|(_, waiting)| *waiting == request) else { return Some(data) };
+        let Some((id, scope, _)) = self.peer_review.take_if(|(_, _, waiting)| *waiting == request) else { return Some(data) };
         if self.popup.is_some() || self.current() != Some(id) {
             return None;
         }
         let l = self.lang();
-        let scope = self.peer_scope(id)?;
         match data {
             Ok(GitData::ReviewBase(base)) if self.transfer_recipient(id, &scope).is_some() => {
                 let author = self.chats.get(&id).map(|c| c.meta.provider.label())?;

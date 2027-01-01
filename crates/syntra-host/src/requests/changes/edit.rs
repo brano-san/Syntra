@@ -21,7 +21,7 @@ fn safe_component(name: &str) -> bool {
         && !name.is_empty()
         && !name.contains(['\\', ':', '\t'])
         && !name.ends_with(['.', ' '])
-        && !matches!(lower.as_str(), ".git" | ".ssh" | ".aws" | ".gnupg" | ".codex" | ".claude" | ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "auth.json" | "id_rsa" | "id_ed25519")
+        && !matches!(lower.as_str(), ".git" | ".ssh" | ".aws" | ".gnupg" | ".codex" | ".claude" | ".zcode" | ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "auth.json" | "id_rsa" | "id_ed25519")
         && !lower.starts_with(".env")
         && !lower.contains("credential")
         && !lower.ends_with(".pem")

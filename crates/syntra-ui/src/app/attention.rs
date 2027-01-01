@@ -57,10 +57,10 @@ impl Notice {
     }
 
     pub(super) fn status(&mut self, before: &SessionStatus, after: &SessionStatus, prefs: Notifications) -> bool {
-        self.session(before, after, &Workers::default(), prefs, after.finished_turns > before.finished_turns)
+        self.session(before, after, &Workers::default(), prefs, false)
     }
 
-    pub(super) fn session(&mut self, before: &SessionStatus, after: &SessionStatus, workers: &Workers, prefs: Notifications, finished: bool) -> bool {
+    pub(super) fn session(&mut self, before: &SessionStatus, after: &SessionStatus, workers: &Workers, prefs: Notifications, replay: bool) -> bool {
         let mut new = false;
         let mut answer = None;
         for a in after.approvals.iter().filter(|a| !a.answered) {
@@ -78,6 +78,10 @@ impl Notice {
             }
         }
         self.answer = answer;
+        if replay {
+            return new;
+        }
+        let finished = after.finished_turns > before.finished_turns;
         if after.turn.is_some() && after.turn_id() != before.turn_id() || finished {
             self.result = None;
             self.waiting_for_agents = false;
@@ -198,20 +202,18 @@ impl Window {
 
 impl Chat {
     pub(super) fn replays_completion(&self, status: &SessionStatus) -> bool {
-        status.turn.is_none()
-            && status.last_outcome == Some(TurnOutcome::Completed)
-            && self.work_result == Some(WorkResult::Dismissed)
-            && self.completed_turn.as_ref().is_some_and(|(turn, blocks)| status.last_finished_turn.as_ref() == Some(turn) && self.blocks == *blocks)
+        status.turn.is_none() && status.last_outcome.is_some() && self.work_result == Some(WorkResult::Dismissed) && self.completed_turn.as_ref().is_some_and(|(turn, blocks)| status.last_finished_turn.as_ref() == Some(turn) && self.blocks == *blocks)
     }
 
-    pub(super) fn dismiss_completion(&mut self) -> bool {
-        if self.work_activity() != Activity::Quiet || self.status.failure.is_some() || self.notice.result == Some(Mark::Failed) || self.limit_phase.is_some() {
+    pub(super) fn dismiss_work(&mut self, closing: bool) -> bool {
+        if self.work_activity() != Activity::Quiet || self.limit_phase.is_some() {
             return false;
         }
-        if self.work_result != Some(WorkResult::Done) && self.notice.result != Some(Mark::Finished) {
-            return false;
+        let unread = closing && self.notice.result.take().is_some();
+        let terminal = matches!(self.work_result, Some(WorkResult::Done | WorkResult::Failed)) || self.status.failure.is_some();
+        if self.work_result == Some(WorkResult::Dismissed) || !terminal && !unread {
+            return unread;
         }
-        self.notice.result = None;
         self.work_result = Some(WorkResult::Dismissed);
         true
     }
@@ -278,12 +280,13 @@ impl App {
     pub(super) fn closing_completion(&self, t: TabId) -> Option<(SessionId, u64)> {
         let id = self.session(t)?;
         let chat = self.chats.get(&id)?;
-        if chat.work_activity() == Activity::Quiet && (chat.work_result.is_some() || chat.notice.result.is_some()) {
+        if chat.work_activity() == Activity::Quiet && (chat.work_result.is_some() || chat.notice.result.is_some() || chat.status.failure.is_some()) {
             return Some((id, chat.revision));
         }
         let (through, status) = self.pending_status(chat);
         let matches_turn = chat.status.turn.as_ref().is_none_or(|turn| status.last_finished_turn.as_ref() == Some(&turn.id));
-        (matches_turn && status.turn.is_none() && status.failure.is_none() && status.last_outcome == Some(TurnOutcome::Completed)).then_some((id, through))
+        let terminal = status.failure.is_some() || matches!(status.last_outcome, Some(TurnOutcome::Completed | TurnOutcome::Failed { .. } | TurnOutcome::Unknown));
+        (matches_turn && status.turn.is_none() && terminal).then_some((id, through))
     }
 
     pub(super) fn inherited_completion(&self) -> Option<(SessionId, u32)> {
@@ -296,7 +299,7 @@ impl App {
         let Some(chat) = self.chats.get_mut(&id) else { return };
         if through > chat.revision {
             chat.close_through = Some(through);
-        } else if through == chat.revision && chat.dismiss_completion() {
+        } else if through == chat.revision && chat.dismiss_work(true) {
             chat.save_view(&mut self.effects);
             self.sidebar_dirty = true;
         }
@@ -349,13 +352,12 @@ impl App {
                 c.notice = next;
                 self.sidebar_dirty |= before != next;
             }
-            if c.interrupted && c.current().is_some_and(|s| !s.loading && s.view.following()) {
-                c.interrupted = false;
+            if c.dismiss_work(false) {
                 c.save_view(&mut self.effects);
                 self.sidebar_dirty = true;
             }
-            if c.work_result == Some(WorkResult::Done) && c.work_activity() == Activity::Quiet && c.status.failure.is_none() {
-                c.work_result = Some(WorkResult::Dismissed);
+            if c.interrupted && c.current().is_some_and(|s| !s.loading && s.view.following()) {
+                c.interrupted = false;
                 c.save_view(&mut self.effects);
                 self.sidebar_dirty = true;
             }

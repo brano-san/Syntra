@@ -16,31 +16,8 @@ pub(super) enum WorkGroup {
     Finished,
 }
 
-impl WorkGroup {
-    const ALL: [Self; 7] = [Self::Permission, Self::Answer, Self::Limit, Self::Interrupted, Self::Failed, Self::Running, Self::Finished];
-
-    pub(super) fn label(self, lang: Lang, count: usize) -> String {
-        let title = match (self, lang.0) {
-            (Self::Permission, _) => lang.t(L::NeedsPermission),
-            (Self::Answer, _) => lang.t(L::NeedsReply),
-            (Self::Limit, true) => "Лимиты",
-            (Self::Limit, false) => "Usage limits",
-            (Self::Interrupted, true) => "Прерваны",
-            (Self::Interrupted, false) => "Interrupted",
-            (Self::Failed, true) => "Ошибки",
-            (Self::Failed, false) => "Errors",
-            (Self::Finished, true) => "Готово",
-            (Self::Finished, false) => "Done",
-            (Self::Running, true) => "Выполняются",
-            (Self::Running, false) => "Running",
-        };
-        format!("{title} · {count}")
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum WorkRow {
-    Heading(WorkGroup, usize),
     Chat(SessionId),
     More(usize),
 }
@@ -63,13 +40,10 @@ pub(super) struct Navigation {
     pub badges: HashMap<TabId, Badge>,
     pub sections: [Option<Tween>; 3],
     pub unassigned: Option<Tween>,
-    pub groups: [Option<Tween>; WorkGroup::ALL.len()],
     pub hidden: bool,
     pub working: Vec<SessionId>,
     order: Vec<SessionId>,
     retained: bool,
-    work_counts: [usize; WorkGroup::ALL.len()],
-    folded: [bool; WorkGroup::ALL.len()],
     pub stats: HashMap<TargetPath, Arc<GitStats>>,
     pub counts: HashMap<ProjectId, usize>,
     pub title_numbers: HashMap<SessionId, usize>,
@@ -173,10 +147,8 @@ impl Navigation {
 
     pub fn refresh(&mut self, chats: &HashMap<SessionId, Chat>) {
         let previous = self.working.len();
-        let groups = self.work_counts;
         self.working.clear();
         self.counts.clear();
-        self.work_counts.fill(0);
         self.retained = false;
         for c in chats.values().filter(|c| c.persisted) {
             if c.work_activity() != Activity::Quiet || c.limit_phase.is_some() && !c.meta.archived {
@@ -192,9 +164,8 @@ impl Navigation {
                 continue;
             }
             self.working.push(c.meta.id);
-            self.work_counts[c.work_group() as usize] += 1;
         }
-        if groups != self.work_counts && self.work_rows.iter().any(|r| matches!(r, WorkRow::Heading(..))) || previous != self.working.len() || !self.work_lines.iter().all(|id| self.working.contains(id)) {
+        if previous != self.working.len() || !self.work_lines.iter().all(|id| self.working.contains(id)) {
             self.work_rows.clear();
         }
         self.working.sort_unstable_by_key(|s| (chats[s].work_group(), *s));
@@ -203,76 +174,21 @@ impl Navigation {
         self.order.extend(self.working.iter().copied().filter(|id| current.contains(id)));
     }
 
-    pub(super) fn work_groups(&self) -> impl Iterator<Item = (WorkGroup, &[SessionId])> {
-        let mut start = 0;
-        WorkGroup::ALL.into_iter().filter_map(move |group| {
-            let count = self.work_counts[group as usize];
-            let ids = &self.working[start..start + count];
-            start += count;
-            (count > 0).then_some((group, ids))
-        })
-    }
-
     pub(super) fn work_preview(&self, height: f32, heading: f32, card: f32, maximum: Option<usize>) -> smallvec::SmallVec<[WorkRow; 8]> {
         let mut rows = smallvec::SmallVec::new();
         let total = self.working.len();
         if total == 0 || height < heading {
             return rows;
         }
-        let groups = self.work_groups().count();
-        let expanded = self.work_groups().filter(|(group, _)| !self.folded(*group)).count();
-        let folded = groups - expanded;
         let limit = maximum.unwrap_or(total).min(total);
-        let interrupted = self.work_counts[WorkGroup::Interrupted as usize] > 0;
-        if self.retained && total > 1 && folded == 0 && !interrupted {
-            let more = total > limit || total as f32 * card > height;
-            let visible = limit.min(((height - if more { heading } else { 0. }) / card) as usize);
-            rows.extend(self.order.iter().copied().take(visible).map(WorkRow::Chat));
-            if total > visible {
-                rows.push(WorkRow::More(total - visible))
-            }
-            return rows;
-        }
-        let show_groups = folded > 0 || interrupted || (total > 4 || total == 1) && self.work_counts[WorkGroup::Running as usize] != total;
-        let representatives = expanded.min(limit);
-        let includes_finished = self.work_counts[WorkGroup::Finished as usize] > 0 && representatives == expanded;
-        let headings = (folded + representatives - usize::from(includes_finished)) as f32 * heading;
-        let grouped_min = headings + representatives as f32 * card + if representatives < total { heading } else { 0. };
-        let grouped = show_groups && height >= grouped_min;
-        let room = height - if grouped { headings } else { 0. };
-        let overflow = folded > 0 || limit < total || total as f32 * card > room;
-        let space = if overflow { room - heading } else { room };
-        let mut remaining = limit.min((space / card) as usize);
-        let mut reserved = if grouped { representatives } else { 0 };
-        let mut hidden = total;
-        for (group, ids) in self.work_groups() {
-            if grouped && group != WorkGroup::Finished && (remaining > 0 || self.folded(group)) {
-                rows.push(WorkRow::Heading(group, ids.len()));
-            }
-            if !self.folded(group) {
-                reserved = reserved.saturating_sub(1);
-                let visible = ids.len().min(remaining - reserved);
-                rows.extend(ids[..visible].iter().copied().map(WorkRow::Chat));
-                remaining -= visible;
-                hidden -= visible;
-            }
-        }
-        if hidden > 0 {
-            rows.push(WorkRow::More(hidden));
+        let more = total > limit || total as f32 * card > height;
+        let visible = limit.min(((height - if more { heading } else { 0. }) / card) as usize);
+        let chats = if self.retained { &self.order } else { &self.working };
+        rows.extend(chats.iter().copied().take(visible).map(WorkRow::Chat));
+        if total > visible {
+            rows.push(WorkRow::More(total - visible));
         }
         rows
-    }
-
-    pub(super) fn folded(&self, group: WorkGroup) -> bool {
-        self.folded[group as usize]
-    }
-
-    pub(super) fn toggle_group(&mut self, group: WorkGroup) {
-        if group == WorkGroup::Finished {
-            return;
-        }
-        self.work_rows.clear();
-        self.folded[group as usize] ^= true;
     }
 }
 
@@ -445,23 +361,10 @@ impl App {
         if page > 0 {
             rows.push(Item::new(if self.lang().0 { "Предыдущая страница" } else { "Previous page" }, Action::Open(Panel::Working(page - 1))));
         }
-        let mut skip = page * WORK_PAGE;
-        let mut remaining = WORK_PAGE;
-        for (group, ids) in self.navigation.work_groups() {
-            if skip >= ids.len() {
-                skip -= ids.len();
-                continue;
-            }
-            if remaining == 0 {
-                break;
-            }
-            rows.push(Item::new(group.label(self.lang(), ids.len()), Action::Disabled).decor(Decor::Heading));
-            for id in ids[std::mem::take(&mut skip)..].iter().take(remaining) {
-                let Some(chat) = self.chats.get(id) else { continue };
-                let detail = self.working_detail(chat, &self.working_location(chat), now);
-                rows.push(Item::new(self.navigation_title(chat), Action::Working(*id)).help(detail));
-                remaining -= 1;
-            }
+        for id in self.navigation.working.iter().skip(page * WORK_PAGE).take(WORK_PAGE) {
+            let Some(chat) = self.chats.get(id) else { continue };
+            let detail = self.working_detail(chat, &self.working_location(chat), now);
+            rows.push(Item::new(self.navigation_title(chat), Action::Working(*id)).help(detail));
         }
         if (page + 1) * WORK_PAGE < total {
             rows.push(Item::new(if self.lang().0 { "Следующая страница" } else { "Next page" }, Action::Open(Panel::Working(page + 1))));

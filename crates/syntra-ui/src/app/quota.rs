@@ -58,6 +58,9 @@ pub(super) fn usage_status(app: &App, scope: &QuotaScope, q: Option<&QuotaEntry>
     if matches!(availability, Some(QuotaAvailability::Unlimited)) {
         return l.t(L::Unlimited);
     }
+    if scope.provider == ProviderKind::ZCode && matches!(setup, Some(ProviderSetup::Ready { .. })) {
+        return say("Protocol ready", "Протокол готов");
+    }
     if q.is_none() {
         return say("Never checked", "Ещё не проверяли");
     }
@@ -95,6 +98,7 @@ pub(super) fn window(l: Lang, m: &Measured) -> String {
 }
 pub(super) fn percent(l: Lang, reading: Reading) -> String {
     match reading {
+        Reading::Remaining { count, stale } => format!("{}{} {count}", if stale { "◷ " } else { "" }, l.t(L::Left)),
         Reading::Percent { used, stale } => format!("{}{used:.0}%", if stale { "◷ " } else { "" }),
         Reading::AwaitingReset => l.t(L::Reset).into(),
         Reading::Threshold(BucketStatus::Exhausted) => l.t(L::Blocked).into(),
@@ -150,6 +154,22 @@ pub(super) fn still_blocked(q: &QuotaEntry, now: i64) -> bool {
     q.blocked == Some(true) && !q.block_lapsed(now)
 }
 
+fn antigravity_group(app: &App, scope: &QuotaScope) -> Option<&'static str> {
+    if scope.provider != ProviderKind::ANTIGRAVITY {
+        return None;
+    }
+    let chat = app.chats.get(&app.current()?).filter(|c| c.meta.quota_scope() == *scope)?;
+    let model = chat.status.effective_model.as_deref().or(chat.meta.settings.model.as_deref())?.to_ascii_lowercase();
+    let prefix = if model.starts_with("gemini-") {
+        "gemini-"
+    } else if model.starts_with("claude-") || model.starts_with("gpt-") {
+        "3p-"
+    } else {
+        return None;
+    };
+    app.quota.entry(scope)?.buckets.iter().any(|m| m.bucket.id.starts_with(prefix)).then_some(prefix)
+}
+
 fn leading(q: &QuotaEntry, shown: impl Fn(&Measured) -> bool) -> Vec<&Measured> {
     let mut windows: Vec<_> = q.ordered().into_iter().filter(|m| shown(m)).enumerate().collect();
     windows.sort_by_key(|(_, m)| !m.exhausted());
@@ -160,6 +180,7 @@ fn leading(q: &QuotaEntry, shown: impl Fn(&Measured) -> bool) -> Vec<&Measured> 
 
 fn effective_reading(reading: Reading, unavailable: bool) -> Reading {
     match reading {
+        Reading::Remaining { count, .. } if unavailable => Reading::Remaining { count, stale: true },
         Reading::Percent { used, .. } if unavailable => Reading::Percent { used, stale: true },
         r => r,
     }
@@ -230,7 +251,7 @@ impl Toolbar {
         }
         self.groups.iter().all(|g| {
             let (scope, available) = app.bar_scope(g.provider, g.pin.as_ref());
-            if g.scope != scope || g.available != available || g.setup != Self::setup(app, &scope) || g.offline != app.quota_offline(&scope) || g.failed != app.quota_failed(&scope) {
+            if g.scope != scope || g.agy_group != antigravity_group(app, &scope) || g.available != available || g.setup != Self::setup(app, &scope) || g.offline != app.quota_offline(&scope) || g.failed != app.quota_failed(&scope) {
                 return false;
             }
             let Some(q) = app.quota.entry(&g.scope) else { return true };
@@ -272,22 +293,24 @@ impl Toolbar {
             if failed && q.is_some() {
                 help.push_str(if l.0 { "Проверка не удалась · данные устарели\n" } else { "Check failed · stale data\n" });
             }
+            let agy_group = antigravity_group(app, &scope);
+            let applicable = |m: &Measured| agy_group.is_none_or(|prefix| m.bucket.id.starts_with(prefix));
             let mut gauges = vec![];
             if !available {
                 help.push_str(if l.0 { "Аккаунт недоступен" } else { "Account unavailable" });
             } else if let Some(q) = q.filter(|e| still_blocked(e, now)) {
                 help.push_str(&format!("{} · {}", provider.label(), l.t(L::Blocked)));
-                for m in leading(q, |m| m.bucket.resets_at_ms.map_or(m.exhausted(), |at| at > now)) {
+                for m in leading(q, |m| applicable(m) && m.bucket.resets_at_ms.map_or(m.exhausted(), |at| at > now)) {
                     ticking |= m.bucket.resets_at_ms.is_some();
                     help.push('\n');
                     help.push_str(&details(l, q, m, now, &app.zone));
                 }
                 gauges.push(Gauge { window: String::new(), reading: Reading::Threshold(BucketStatus::Exhausted), value: "!".into(), reset: String::new() });
             } else if let Some(q) = q.filter(|q| !q.buckets.is_empty()) {
-                for m in leading(q, |_| true) {
+                for m in leading(q, applicable) {
                     let reading = effective_reading(q.reading(m, now), offline || failed);
                     let reset = m.bucket.resets_at_ms.filter(|t| *t > now).map(|t| countdown(l, t, now)).unwrap_or_default();
-                    if !reset.is_empty() || matches!(reading, Reading::Percent { stale: false, .. }) {
+                    if !reset.is_empty() || matches!(reading, Reading::Percent { stale: false, .. } | Reading::Remaining { stale: false, .. }) {
                         ticking = true;
                     }
                     let detail = details(l, q, m, now, &app.zone);
@@ -306,7 +329,7 @@ impl Toolbar {
                 let state = setup.filter(|s| *s != L::Checking || q.is_none()).map_or_else(|| reason(l, q), |s| l.t(s));
                 help.push_str(&format!("{} · {} · {}", provider.label(), l.target(target), l.pick(state)));
             }
-            groups.push(Group { scope, provider, gauges, setup, pin: pin.cloned(), available, offline, failed, alias })
+            groups.push(Group { agy_group, scope, provider, gauges, setup, pin: pin.cloned(), available, offline, failed, alias })
         }
         Self { pins: pins.clone(), at: now, zone: app.zone.clone(), russian: l.0, groups, help, ticking }
     }
@@ -320,6 +343,7 @@ struct Gauge {
 }
 
 struct Group {
+    agy_group: Option<&'static str>,
     pin: Option<QuotaPin>,
     available: bool,
     offline: bool,
@@ -469,9 +493,8 @@ impl App {
     }
 
     pub(super) fn can_check_usage(&self, scope: &QuotaScope) -> bool {
-        !scope.provider.is_acp()
+        self.settings.quota_providers().any(|p| p == scope.provider)
             && !self.settings.hidden_logins.contains(scope)
-            && self.settings.enabled(scope.provider)
             && !matches!(self.checks.get(scope), Some(Check::Cooldown(_)))
             && (scope.target.is_local() || matches!(self.hosts.get(&scope.target), Some(HostStatus::Ready(_))))
             && !matches!(self.setup.get(&(scope.provider, scope.target.clone(), scope.login)), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Incompatible { .. } | ProviderSetup::Foreign { .. }))
@@ -512,7 +535,7 @@ impl App {
 
     pub(super) fn refresh_group(&mut self, filter: Option<ProviderKind>) {
         let mut progress = Progress::default();
-        for provider in ProviderKind::ALL.into_iter().filter(|&p| filter.is_none_or(|f| f == p)) {
+        for provider in ProviderKind::ALL.into_iter().chain([ProviderKind::ANTIGRAVITY]).filter(|&p| filter.is_none_or(|f| f == p)) {
             for group in self.usage_groups(provider) {
                 let scope = group[0].clone();
                 if !self.can_check_usage(&scope) {
@@ -818,6 +841,14 @@ impl App {
                     Action::Refresh(provider, target.clone())
                 };
                 rows.push(Item::new(l.t(L::Refresh), action.clone()).tip(format!("{label} · {title}")).decor(Decor::Usage(provider, title)));
+                if provider == ProviderKind::ANTIGRAVITY {
+                    let manual = if l.0 {
+                        "После сброса продолжите вручную. CLI не связывает лимит с конкретным запросом."
+                    } else {
+                        "Continue manually after reset. The CLI does not link a limit to an individual turn."
+                    };
+                    rows.push(Item::new(manual, Action::Disabled).decor(Decor::Footnote));
+                }
                 if q.is_some_and(|e| still_blocked(e, now)) {
                     rows.push(Item::new(l.t(L::Blocked), Action::Disabled));
                 }
@@ -833,7 +864,7 @@ impl App {
                         rows.push(item.decor(Decor::Meter { window: window(l, m), reading: read, reset }));
                     }
                     let mut foot = updated(l, e.observed_at_ms, now);
-                    let stale = failed || self.quota_offline(&scope) || e.buckets.iter().any(|m| matches!(e.reading(m, now), Reading::Percent { stale: true, .. }));
+                    let stale = failed || self.quota_offline(&scope) || e.buckets.iter().any(|m| matches!(e.reading(m, now), Reading::Percent { stale: true, .. } | Reading::Remaining { stale: true, .. }));
                     let prefix = if matches!(check, Some(Check::Cooldown(_))) {
                         if l.0 {
                             "Данные устарели. Повторите позже"

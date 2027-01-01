@@ -46,6 +46,9 @@ fn draw_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: Icon, x: f32, y: f32, col
             dl.chevron((x - 2. * k, y), 4.5 * k, 0., stroke, color);
             dl.rect(rect(0., 1.5, 3.5, 1.25), color)
         }
+        Icon::Model(ProviderKind::ZCode) => {
+            dl.polyline(&[(-5., -5.5), (5., -5.5), (-5., 5.5), (5., 5.5)].map(pt), 1.8 * k, color);
+        }
         Icon::Model(ProviderKind::Acp(_)) => {
             dl.polyline(&[(-3., -4.), (-7., 0.), (-3., 4.)].map(pt), stroke, color);
             dl.polyline(&[(3., -4.), (7., 0.), (3., 4.)].map(pt), stroke, color);
@@ -325,7 +328,7 @@ impl<'a> Footer<'a> {
         let applied = c.applied();
         let next = c.next_settings(models);
         let (model, effort) = app.model_names_for(c, models, &next);
-        let running = c.status.turn.as_ref().map(|_| models::names(l, models, applied));
+        let running = c.status.turn.as_ref().map(|_| if c.meta.provider == ProviderKind::ZCode { app.model_names_for(c, models, applied) } else { models::names(l, models, applied) });
         let target = match &c.meta.root.target {
             Target::Local => Cow::Borrowed(l.t(L::Local)),
             t => Cow::Owned(l.target(t)),

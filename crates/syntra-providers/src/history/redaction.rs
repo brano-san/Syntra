@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-const HIDDEN: &str = syntra_core::phrase!("[Sensitive field omitted]", "[Конфиденциальное поле скрыто]");
+pub(super) const HIDDEN: &str = syntra_core::phrase!("[Sensitive field omitted]", "[Конфиденциальное поле скрыто]");
 
 fn quoted_end(s: &str, quote: u8) -> usize {
     let mut escaped = false;

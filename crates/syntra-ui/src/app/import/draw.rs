@@ -449,7 +449,12 @@ impl App {
         if let Some(label) = &found {
             self.import_dropdown(ui, Rect::new(panel.right() - found_width - 4. * k, y, found_width, 28. * k), Menu::Discovered, label, None);
         }
-        let info = if self.importing.provider.is_some_and(ProviderKind::is_acp) {
+        let info = if self.importing.provider == Some(ProviderKind::ANTIGRAVITY) {
+            say(
+                "Read-only copies of CLI sessions listed by agy. App and IDE history is unavailable. Loading a legacy CLI session may migrate it in agy.",
+                "Копии сеансов CLI из списка agy доступны для чтения. История App и IDE недоступна. При загрузке старого сеанса agy может перенести его в новый формат.",
+            )
+        } else if self.importing.provider.is_some_and(ProviderKind::is_acp) {
             say("Only local CLI messages are available, without tools or attachments.", "Только локальные реплики CLI, без инструментов и вложений.")
         } else {
             say("Cloud chats without local CLI history are unavailable.", "Облачные чаты без локальной истории CLI недоступны.")

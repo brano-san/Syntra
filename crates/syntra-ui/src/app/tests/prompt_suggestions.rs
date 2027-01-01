@@ -4,6 +4,7 @@ const TEXT: &str = "Проверь восстановление после по�
 
 fn running(provider: ProviderKind) -> (App, SessionId, ConnectionId) {
     let mut a = scene(1);
+    a.settings.zcode = provider == ProviderKind::ZCode;
     let id = a.current().unwrap();
     let chat = a.chats.get_mut(&id).unwrap();
     chat.meta.provider = provider;

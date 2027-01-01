@@ -19,11 +19,21 @@ pub fn facts() -> TargetFacts {
     TargetFacts { os: env::consts::OS.into(), registration: None, distro, user, uid, home, helper_version: env!("CARGO_PKG_VERSION").into() }
 }
 
+pub(crate) fn launcher<'a>(launch: &'a Launch, executable: &'a str) -> &'a str {
+    if matches!(&launch.program, Program::Named(name) if name == "zcode" || name == "zcode.exe") {
+        if let Some(script) = launch.args.first().filter(|arg| Path::new(arg).is_absolute() && discovery::zcode_script(Path::new(arg))) {
+            return script;
+        }
+    }
+    executable
+}
+
 pub(crate) fn prepare_profile(launch: &Launch) -> Result<(), HostError> {
     let Program::Named(name) = &launch.program else { return Ok(()) };
     let variable = match name.as_str() {
         "codex" => "CODEX_HOME",
         "claude" => "CLAUDE_CONFIG_DIR",
+        "zcode" => "ZCODE_DATA_BASE_DIR",
         _ => return Ok(()),
     };
     let Some((_, Some(folder))) = launch.env.iter().rev().find(|(k, _)| k == variable) else { return Ok(()) };
@@ -127,6 +137,7 @@ fn find(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<PathBuf, 
     }
     let reason = match name {
         "git" | "git.exe" => "git not found on PATH",
+        "zcode" | "zcode.exe" => "zcode not found on PATH",
         "codex" | "codex.exe" => "codex not found on PATH",
         "claude" | "claude.exe" => "claude not found on PATH",
         "node" | "node.exe" => "node not found on PATH",
@@ -250,6 +261,10 @@ mod linux {
     fn wsl() -> bool {
         static WSL: OnceLock<bool> = OnceLock::new();
         *WSL.get_or_init(|| env::var_os("WSL_DISTRO_NAME").is_some() || std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|s| s.to_ascii_lowercase().contains("microsoft")))
+    }
+
+    pub(super) fn foreign_script(path: &Path) -> bool {
+        wsl() && path.canonicalize().is_ok_and(|p| foreign(&p, &[], true))
     }
 
     fn foreign(path: &Path, bytes: &[u8], wsl: bool) -> bool {

@@ -13,6 +13,7 @@ fn discovery(kind: ProviderKind) -> ProviderSetup {
 
 fn new_chat(a: &mut App, cx: &mut Window, p: ProviderKind) -> SessionId {
     a.settings.provider_defaults.clear();
+    a.settings.zcode |= p == ProviderKind::ZCode;
     a.settings.preferred = p;
     key(a, cx, Key::Char('t'), Mods::CTRL);
     a.current().unwrap()
@@ -20,7 +21,7 @@ fn new_chat(a: &mut App, cx: &mut Window, p: ProviderKind) -> SessionId {
 
 #[test]
 fn unavailable_suggestions_hold_drafts_until_explicit_choice_or_real_discovery() {
-    for kind in ProviderKind::ALL {
+    for kind in ProviderKind::ALL.into_iter().filter(|p| !p.suggested_model().is_empty()) {
         let mut a = scene(0);
         let mut cx = Window::default();
         let id = new_chat(&mut a, &mut cx, kind);
@@ -58,7 +59,7 @@ fn unavailable_suggestions_hold_drafts_until_explicit_choice_or_real_discovery()
 
 #[test]
 fn discovery_rejects_lookalikes_ambiguous_names_and_unsupported_effort() {
-    for kind in ProviderKind::ALL {
+    for kind in ProviderKind::ALL.into_iter().filter(|p| !p.suggested_model().is_empty()) {
         let ProviderSetup::Ready { mut models, .. } = discovery(kind) else { panic!() };
         models[2].label = format!("{} Mini", kind.suggested_model());
         assert_eq!(kind.suggestion(&models), Some(&models[1]));
@@ -431,7 +432,7 @@ fn project_model_only_affects_new_chats_for_the_same_provider_project_and_target
         assert!(!remote.applies_to(&changed));
         a.choose(new, Choice::Workspace(ProjectId(1), WorkspaceId(11)));
         assert_ne!(a.chats[&new].meta.settings.model.as_deref(), Some("id2"));
-        assert_eq!(a.chats[&new].meta.settings.effort.as_deref(), Some("high"));
+        assert_eq!(a.chats[&new].meta.settings.effort, a.settings.defaults(provider).effort);
         a.choose(new, Choice::Workspace(ProjectId(2), WorkspaceId(2)));
         assert_ne!(a.chats[&new].meta.settings.model.as_deref(), Some("id2"));
         a.choose(new, Choice::Workspace(ProjectId(1), WorkspaceId(1)));
@@ -666,7 +667,7 @@ fn acp_opt_in_keeps_stored_effort_and_uses_conservative_access() {
         s.preferred = p;
         let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(restored.preferred_provider(), Some(p));
-        assert!(!restored.quota_providers().any(|q| q == p));
+        assert_eq!(restored.quota_providers().any(|q| q == p), p == ProviderKind::ANTIGRAVITY);
         assert_eq!(restored.for_new_chat(p, &[]).effort.as_deref(), Some("medium"));
         assert_eq!(p.switched_access(PermissionMode::Full, true), PermissionMode::Ask);
     }
@@ -719,9 +720,10 @@ fn review_acp_popup_separates_command_details() {
 fn acp_permissions_explain_cli_policy_before_and_during_turns() {
     let agent = syntra_core::event::AcpAgent::Qwen;
     for (language, label, warning) in [(Language::Russian, "По правилам CLI", "CLI может действовать без запроса"), (Language::English, "CLI policy", "The CLI may act without asking")] {
-        for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Acp(agent)] {
+        for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::ZCode, ProviderKind::Acp(agent)] {
             for (scene_id, width) in [(0, 360.), (1, 960.)] {
                 let mut a = scene(scene_id);
+                a.settings.zcode = provider == ProviderKind::ZCode;
                 a.settings.language = language;
                 a.settings.sidebar_open = false;
                 a.settings.acp.insert(agent);

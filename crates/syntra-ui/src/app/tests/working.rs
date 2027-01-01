@@ -17,7 +17,7 @@ fn result(outcome: TurnOutcome) -> Change {
 }
 
 #[test]
-fn selected_failure_remains_red_until_restarted_and_only_live_workers_count() {
+fn selected_failure_is_acknowledged_only_after_the_last_live_agent_finishes() {
     use syntra_core::failure::FailureKind;
     let (mut a, [id, ..]) = panes();
     let mut children = vec![worker("a", "Review", WorkerKind::Agent, None), worker("b", "Check", WorkerKind::Agent, None)];
@@ -27,10 +27,12 @@ fn selected_failure_remains_red_until_restarted_and_only_live_workers_count() {
         frame(&mut a, 1280.);
         let c = &a.chats[&id];
         assert_eq!(a.current(), Some(id));
-        assert_eq!(c.work_group(), WorkGroup::Failed);
+        if remaining > 0 {
+            assert_eq!(c.work_group(), WorkGroup::Failed);
+        }
         assert!(c.failure_label(Lang(true)).unwrap().contains("Лимит использования"));
         assert_eq!(c.workers.active().agents, remaining);
-        assert!(a.navigation.working.contains(&id));
+        assert_eq!(a.navigation.working.contains(&id), remaining > 0);
         assert_eq!(a.navigation.counts.values().sum::<usize>(), usize::from(remaining > 0));
         if remaining > 0 {
             children[remaining - 1].status = WorkerStatus::Failed;
@@ -45,7 +47,7 @@ fn selected_failure_remains_red_until_restarted_and_only_live_workers_count() {
     update(&mut a, id, vec![Change::Status(Box::new(SessionStatus { turn: Some(turn), failure: None, ..status }))]);
     frame(&mut a, 1280.);
     assert_eq!(a.chats[&id].work_group(), WorkGroup::Running);
-    assert!(!a.navigation.work_rows.iter().any(|r| matches!(r, navigation::WorkRow::Heading(WorkGroup::Failed, _))));
+    assert_eq!(a.navigation.work_rows.as_slice(), [navigation::WorkRow::Chat(id)]);
     assert_eq!(a.navigation.working, vec![id]);
 }
 
@@ -112,10 +114,10 @@ fn panes_reveal_the_request_and_unread_result_without_consuming_a_draft() {
     assert_eq!(a.navigation.working, vec![waiting, error, done]);
     assert_eq!(a.next_attention(), Some((waiting, Some(BlockId(1)))));
     let items = a.working_items(0);
-    assert_eq!(items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["Нужно разрешение · 1", "Сборка Linux", "Ошибки · 1", "Метрики проекта", "Готово · 1", "История сообщений"]);
+    assert_eq!(items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["Сборка Linux", "Метрики проекта", "История сообщений"]);
     assert!(items.iter().all(|i| !i.detail.contains("private error") && !i.detail.contains("cargo test")));
-    assert!(items[5].detail.contains("Syntra · WSL · dev@Ubuntu · Завершено"));
-    assert!(!items[5].detail.contains("мин"));
+    assert!(items[2].detail.contains("Syntra · WSL · dev@Ubuntu · Завершено"));
+    assert!(!items[2].detail.contains("мин"));
     let right = a.layout.session_tab(waiting).unwrap();
     click(&mut a, &mut cx, Action::Working(waiting));
     assert_eq!(a.active(), Some(right));
@@ -152,7 +154,7 @@ fn panes_reveal_the_request_and_unread_result_without_consuming_a_draft() {
     frame(&mut a, 1280.);
     assert_eq!(a.current(), Some(error));
     assert!(a.navigation.counts.is_empty());
-    assert_eq!(a.navigation.working, vec![error]);
+    assert!(a.navigation.working.is_empty());
     assert_eq!(a.chats[&draft].editor.draft, original);
 }
 
@@ -165,7 +167,7 @@ fn completed_chats_are_direct_rows_and_the_popup_tracks_the_selected_session_acr
     update(&mut a, done, vec![Change::Workers(Workers::restore(vec![task.clone()])), result(TurnOutcome::Completed)]);
     frame(&mut a, 1280.);
     assert_eq!(a.navigation.working, vec![done]);
-    assert_eq!(a.navigation.work_groups().next().unwrap().0, WorkGroup::Finished);
+    assert_eq!(a.chats[&done].work_group(), WorkGroup::Finished);
     assert_eq!(a.navigation.work_rows.as_slice(), [navigation::WorkRow::Chat(done)]);
     assert!(a.surface.tree.nodes.iter().any(|n| n.name == "Working  0"));
     assert!(!a.surface.tree.nodes.iter().any(|n| n.name == "Done · 1"));
@@ -181,7 +183,7 @@ fn completed_chats_are_direct_rows_and_the_popup_tracks_the_selected_session_acr
     assert_eq!(a.current(), Some(done));
     assert_eq!(a.navigation.working, vec![error]);
     assert!(a.chats[&done].notice.mark().is_none());
-    assert_eq!(a.navigation.work_groups().next().unwrap().0, WorkGroup::Failed);
+    assert_eq!(a.chats[&error].work_group(), WorkGroup::Failed);
     assert!(a.navigation.counts.is_empty());
     assert_eq!(a.chats[&done].workers.active().tasks, 1);
     assert_eq!(a.chats[&done].work_start(), None);
@@ -446,16 +448,44 @@ fn closing_a_rendered_result_does_not_acknowledge_a_newer_queued_turn() {
 }
 
 #[test]
-fn failure_without_terminal_result_is_visible_until_dismissed() {
+fn closing_a_failed_chat_dismisses_its_saved_result_but_not_a_later_failure() {
+    use syntra_core::failure::FailureKind;
+    use syntra_core::records::WorkResult;
+    let (mut a, [_, inactive, ..]) = panes();
+    let failure = |turn: &str, finished_turns| {
+        Change::Status(Box::new(SessionStatus { last_finished_turn: Some(turn.into()), finished_turns, failure: Some(FailureKind::Provider), last_outcome: Some(TurnOutcome::Failed { message: "provider failure".into() }), ..Default::default() }))
+    };
+    update(&mut a, inactive, vec![failure("first", 1)]);
+    frame(&mut a, 1280.);
+    assert_eq!(a.navigation.work_rows.as_slice(), [navigation::WorkRow::Chat(inactive)]);
+    let tab = a.layout.session_tab(inactive).unwrap();
+    click(&mut a, &mut Window::default(), Action::Close(tab));
+    frame(&mut a, 1280.);
+    assert!(a.navigation.working.is_empty());
+    let chat = &a.chats[&inactive];
+    assert_eq!(chat.saved.work_result, Some(WorkResult::Dismissed));
+    assert!(chat.saved.unread_result.is_none());
+    let stored = StoredSession { meta: chat.meta.clone(), revision: chat.revision, blocks: chat.blocks, workers: Default::default(), draft: Default::default(), view: chat.saved.clone() };
+    a.chats.insert(inactive, Chat::stored(stored));
+    update(&mut a, inactive, vec![failure("first", 1)]);
+    frame(&mut a, 1280.);
+    assert!(a.navigation.working.is_empty());
+    assert_eq!(a.next_attention(), None);
+    update(&mut a, inactive, vec![failure("next", 2)]);
+    frame(&mut a, 1280.);
+    assert_eq!(a.navigation.working, vec![inactive]);
+    assert_eq!(a.next_attention(), Some((inactive, None)));
+}
+
+#[test]
+fn failure_without_terminal_result_is_acknowledged_when_viewed() {
     let (mut a, [active, ..]) = panes();
     let status = SessionStatus { failure: Some(syntra_core::failure::FailureKind::Quota), ..Default::default() };
     update(&mut a, active, vec![Change::Status(Box::new(status))]);
     frame(&mut a, 1280.);
-    assert_eq!(a.navigation.working, vec![active]);
-    a.run(Action::ClearFinished, Rect::default(), &mut Window::default());
-    frame(&mut a, 1280.);
     assert!(a.navigation.working.is_empty());
     assert!(a.chats[&active].status.failure.is_some());
+    assert!(a.chats[&active].notice.mark().is_none());
 }
 
 #[test]
@@ -653,7 +683,7 @@ fn restored_projectless_chat_has_the_same_bubble_in_tabs_recent_and_working() {
 }
 
 #[test]
-fn chats_interrupted_by_a_shutdown_form_one_group_until_they_are_viewed() {
+fn chats_interrupted_by_a_shutdown_are_listed_directly_until_viewed() {
     let (mut a, [draft, first, second, done]) = panes();
     let mut cx = Window::default();
     a.settings.language = Language::English;
@@ -668,11 +698,12 @@ fn chats_interrupted_by_a_shutdown_form_one_group_until_they_are_viewed() {
     a.rebuild_sidebar();
     let mut expected = vec![first, second];
     expected.sort();
-    let groups: Vec<_> = a.navigation.work_groups().map(|(group, ids)| (group, ids.to_vec())).collect();
-    assert_eq!(groups, [(WorkGroup::Interrupted, expected.clone()), (WorkGroup::Finished, vec![done])]);
+    expected.push(done);
+    assert_eq!(a.navigation.working, expected);
     let rows = a.navigation.work_preview(620., 26., 65., None);
-    assert!(rows.contains(&navigation::WorkRow::Heading(WorkGroup::Interrupted, 2)));
-    assert_eq!(a.working_items(0)[0].name, "Interrupted · 2");
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| matches!(row, navigation::WorkRow::Chat(_))));
+    assert_eq!(a.working_items(0)[0].action, Action::Working(expected[0]));
     a.take_effects();
     a.event(Event::Focus(false), &mut cx);
     frame(&mut a, 1280.);
@@ -689,7 +720,7 @@ fn chats_interrupted_by_a_shutdown_form_one_group_until_they_are_viewed() {
     let saved = a.chats[&second].saved.clone();
     restore(&mut a, second, saved);
     a.rebuild_sidebar();
-    assert_eq!(a.navigation.work_groups().next().map(|(group, ids)| (group, ids.to_vec())), Some((WorkGroup::Interrupted, vec![first])));
+    assert_eq!(a.navigation.working, vec![first, done]);
     let started = SessionStatus { turn: Some(syntra_core::session::Turn { id: "next".into(), started_ms: 1, origin: TurnOrigin::Unknown, interrupting: false }), ..Default::default() };
     update(&mut a, first, vec![Change::Status(Box::new(started))]);
     assert!(!a.chats[&first].interrupted);

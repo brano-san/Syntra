@@ -63,7 +63,7 @@ fn observation(e: &mut Engine, id: SessionId, reset: Option<i64>) {
 fn ask_on_upgrade_and_each_interruption_without_retroactive_consent() {
     assert_eq!(Settings::default().limit_policy, Policy::Ask);
     assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().limit_policy, Policy::Ask);
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         for policy in [Policy::Nothing, Policy::Ask, Policy::Automatic] {
             let (mut e, log) = setup(provider, policy);
             let before = log.refresh.load(Ordering::Acquire);
@@ -95,7 +95,7 @@ fn ask_on_upgrade_and_each_interruption_without_retroactive_consent() {
 
 #[test]
 fn a_new_reset_moves_the_deadline_and_duplicate_acknowledgements_are_safe() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let (mut e, log) = setup(provider, Policy::Ask);
         let before = log.refresh.load(Ordering::Acquire);
         interrupt(&mut e, A, "one", 4000);
@@ -401,7 +401,7 @@ fn restored(from: &Engine, policy: Policy) -> (Engine, Arc<Log>) {
 #[test]
 fn a_failed_or_unanswered_check_keeps_the_plan_and_continues_once_later() {
     for silent in [false, true] {
-        for provider in ProviderKind::ALL {
+        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
             let (mut e, log) = setup(provider, Policy::Automatic);
             interrupt(&mut e, A, "one", 100_000);
             failed(&mut e, A);
@@ -580,7 +580,7 @@ fn continued(e: &mut Engine, log: &Log, conn: ConnectionId, sent: &mut usize) ->
 
 #[test]
 fn a_silent_provider_is_asked_again_and_its_late_answer_is_ignored() {
-    for (provider, answers_late) in ProviderKind::ALL.into_iter().flat_map(|provider| [(provider, true), (provider, false)]) {
+    for (provider, answers_late) in [ProviderKind::Claude, ProviderKind::Codex].into_iter().flat_map(|provider| [(provider, true), (provider, false)]) {
         let (mut e, log, conn, mut sent) = live(provider);
         advance(&mut e, 100_000);
         let silent = exchange(&mut e, &log, conn, &mut sent, |_| None);
@@ -918,7 +918,7 @@ fn a_reset_continues_shows_or_waits_without_a_question() {
         ("turn is open", 0, |p, old| Some(old.to_owned() + &prompt(p, "From the terminal", LATER)), Waiting),
         ("too long to show", 0, |p, old| Some(old.to_owned() + &exchanged(p) + &answer(p, &"long ".repeat(20_000), LATER)), Paused),
     ];
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         for (name, copies, change, expected) in &table {
             for restart in [false, true] {
                 let case = format!("{provider:?} {name} restart={restart}");
@@ -957,7 +957,7 @@ fn a_reset_continues_shows_or_waits_without_a_question() {
 
 #[test]
 fn a_busy_session_is_checked_again_until_its_turn_ends() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let (mut e, log) = stopped(provider, Policy::Automatic, Some(first(provider)), 0);
         inspected(&mut e);
         append(&log, &prompt(provider, "From the terminal", LATER));
@@ -986,7 +986,7 @@ fn a_busy_session_is_checked_again_until_its_turn_ends() {
 
 #[test]
 fn an_abandoned_turn_or_torn_line_does_not_block_the_chat_forever() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         for (torn, quiet_ms, waits) in [(true, 60_000, true), (true, 180_000, false), (false, 60_000, true), (false, 1_860_000, false)] {
             let (mut e, log) = stopped(provider, Policy::Automatic, Some(first(provider)), 0);
             inspected(&mut e);
@@ -1003,7 +1003,7 @@ fn an_abandoned_turn_or_torn_line_does_not_block_the_chat_forever() {
 
 #[test]
 fn a_prompt_between_the_check_and_the_send_is_caught() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         for finished in [true, false] {
             let (mut e, log) = stopped(provider, Policy::Automatic, Some(first(provider)), 0);
             inspected(&mut e);
@@ -1024,7 +1024,7 @@ fn a_prompt_between_the_check_and_the_send_is_caught() {
 
 #[test]
 fn a_change_without_a_prompt_before_the_send_is_checked_again_a_few_times() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         for changes in [1, 5] {
             let (mut e, log) = stopped(provider, Policy::Automatic, Some(first(provider)), 0);
             inspected(&mut e);
@@ -1077,7 +1077,7 @@ fn a_check_without_an_answer_continues_once_after_a_fresh_resume() {
 
 #[test]
 fn the_next_message_after_a_continued_session_uses_a_new_process() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let (mut e, log) = stopped(provider, Policy::Automatic, Some(first(provider)), 0);
         inspected(&mut e);
         let old = e.sessions[&A].connection().unwrap();
@@ -1101,7 +1101,7 @@ fn the_next_message_after_a_continued_session_uses_a_new_process() {
 
 #[test]
 fn continue_now_uses_the_same_check() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let stopped = || {
             let (mut e, log) = stopped(provider, Policy::Ask, Some(first(provider)), 0);
             inspected(&mut e);
@@ -1217,7 +1217,7 @@ fn an_unconfirmed_continuation_asks_for_review_and_is_never_sent_again() {
 
 #[test]
 fn a_prompt_before_the_first_read_of_the_session_is_not_missed() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let cases = [
             (exchanged(provider), Outcome::Shown),
             (answer(provider, "late", LATER) + &exchanged(provider), Outcome::Shown),
@@ -1348,7 +1348,7 @@ fn a_session_changed_elsewhere_drops_the_measured_context() {
 
 #[test]
 fn a_session_that_cannot_be_checked_continues_once_over_a_fresh_connection() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let missing = || Some("missing".to_owned());
         for (before, found, expected) in [(missing(), missing(), 1), (Some(first(provider)), missing(), 1), (None, None, 4), (Some(first(provider)), Some("denied".repeat(200)), 4)] {
             let (mut e, log) = stopped(provider, Policy::Automatic, before, 0);
@@ -1376,7 +1376,7 @@ fn a_session_that_cannot_be_checked_continues_once_over_a_fresh_connection() {
 
 #[test]
 fn a_history_that_disappears_before_every_send_still_continues_once() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         for (found, pause) in [(Some("missing".to_owned()), 0), (Some("denied".repeat(200)), 40_000)] {
             let (mut e, log) = stopped(provider, Policy::Automatic, Some(first(provider)), 0);
             inspected(&mut e);
@@ -1406,7 +1406,7 @@ fn a_history_that_disappears_before_every_send_still_continues_once() {
 #[test]
 fn a_history_that_became_unreadable_before_the_send_postpones_it() {
     for manual in [false, true] {
-        for provider in ProviderKind::ALL {
+        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
             let policy = if manual { Policy::Ask } else { Policy::Automatic };
             let (mut e, log) = stopped(provider, policy, Some(first(provider)), 0);
             inspected(&mut e);

@@ -1,9 +1,12 @@
 pub mod acp;
+pub use acp::antigravity;
 pub mod claude;
 pub mod codex;
 mod diagnostic;
 mod images;
+mod instant;
 pub mod history;
+pub mod zcode;
 
 use syntra_core::command::{AgentCommand, SessionSpec, WorkerRun};
 use syntra_core::event::{AgentEvent, DisconnectReason, ProviderKind, Scope, TurnOutcome};
@@ -70,6 +73,7 @@ pub struct Outbox {
     pub version: Option<String>,
     pub title: Option<(SessionId, String)>,
     pub confirmed_input: Vec<(SessionId, ApprovalId)>,
+    pub unmaterialized_session: Option<(SessionId, NativeId)>,
     pub events: Vec<Routed>,
     pub account: Vec<AgentEvent>,
     pub account_check: Option<AccountCheck>,
@@ -94,6 +98,7 @@ pub struct Routed {
 
 #[derive(PartialEq, Eq)]
 pub enum ReplyKey {
+    ZCode(serde_json::Value),
     Acp(serde_json::Value),
     Claude(serde_json::Value),
     Codex { thread: String, rpc: serde_json::Value },
@@ -192,6 +197,7 @@ pub trait Adapter: Send {
     fn supports_slash(&self, _name: &str) -> bool {
         false
     }
+    fn stage_media(&mut self, _message: NativeId, _media: Vec<(syntra_core::target::TargetPath, Vec<u8>)>) {}
     fn command(&mut self, now_ms: i64, session: SessionId, command: AgentCommand, out: &mut Outbox);
     fn refresh_models(&mut self, _out: &mut Outbox) {}
     fn refresh_context(&mut self, _session: SessionId, _out: &mut Outbox) -> bool {

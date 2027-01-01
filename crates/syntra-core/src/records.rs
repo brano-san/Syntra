@@ -56,8 +56,8 @@ pub struct HistoryBackup {
 
 impl SessionMeta {
     pub fn bind_external(&mut self, external: NativeId) {
-        if self.external_id.is_none() && self.provider == ProviderKind::Claude && self.history.source.is_none() && (self.history.forked_from.is_none() || self.history.branch.as_ref().is_some_and(|point| !point.native)) {
-            Arc::make_mut(&mut self.history).claude_unwritten = true;
+        if self.external_id.is_none() && matches!(self.provider, ProviderKind::Claude | ProviderKind::ZCode) && self.history.source.is_none() && (self.history.forked_from.is_none() || self.history.branch.as_ref().is_some_and(|point| !point.native)) {
+            Arc::make_mut(&mut self.history).deferred_creation = true;
         }
         self.external_id = Some(external);
     }
@@ -497,6 +497,7 @@ pub struct Settings {
     pub claude: bool,
     pub acp: std::collections::BTreeSet<crate::event::AcpAgent>,
     pub codex: bool,
+    pub zcode: bool,
     pub codex_ui: CodexUi,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_import_provider: Option<ProviderKind>,
@@ -604,6 +605,7 @@ impl Default for Settings {
             claude: true,
             acp: Default::default(),
             codex: true,
+            zcode: false,
             codex_ui: CodexUi::default(),
             last_import_provider: None,
             preferred: ProviderKind::Claude,
@@ -743,6 +745,7 @@ impl Settings {
         match provider {
             ProviderKind::Claude => self.claude,
             ProviderKind::Codex => self.codex,
+            ProviderKind::ZCode => self.zcode,
             ProviderKind::Acp(agent) => self.acp.contains(&agent),
         }
     }
@@ -796,8 +799,10 @@ pub struct SavedContext {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionHistory {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub claude_unwritten: bool,
+    #[serde(rename = "claude_unwritten", skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_creation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zcode_turn: Option<NativeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<u64>,
     pub review: Option<ReviewOrigin>,

@@ -301,7 +301,7 @@ impl App {
         let clear = Rect::new(r.right() - 42. * k, top, 32. * k, 32. * k).snap();
         let row = Rect::new(r.x + 10. * k, r.y + 42. * k, w - 20. * k, 30. * k);
         for (i, (rect, item)) in [(b, fast), (clear, reset), (row, model)].into_iter().enumerate() {
-            if i == 0 && !enabled && c.meta.provider.is_acp() {
+            if i == 0 && !enabled && !matches!(c.meta.provider, ProviderKind::Claude | ProviderKind::Codex) {
                 continue;
             }
             let hot = item.action != A::Disabled && ui.hovered(rect) && motion.gesture.is_none();
@@ -418,7 +418,7 @@ impl App {
             l.t(L::Checking)
         } else if c.meta.settings.awaiting_catalog || !models::catalogue(&self.setup, &c.meta).is_empty() && !c.meta.settings.available(models::catalogue(&self.setup, &c.meta)) {
             l.t(L::ChooseModel)
-        } else if !enabled && c.meta.provider.is_acp() {
+        } else if !enabled && !matches!(c.meta.provider, ProviderKind::Claude | ProviderKind::Codex) {
             c.meta.provider.display_name()
         } else if !enabled {
             ui.say("Fast unavailable", "Fast недоступен")

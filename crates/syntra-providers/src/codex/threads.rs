@@ -200,7 +200,7 @@ impl Stream {
 
 fn policies(mode: PermissionMode) -> (&'static str, &'static str) {
     match mode {
-        PermissionMode::Ask => ("untrusted", "workspace-write"),
+        PermissionMode::Ask | PermissionMode::Auto => ("untrusted", "workspace-write"),
         PermissionMode::AcceptEdits => ("on-request", "workspace-write"),
         PermissionMode::Plan | PermissionMode::ReadOnly => ("never", "read-only"),
         PermissionMode::Full => ("never", "danger-full-access"),

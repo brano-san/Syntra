@@ -152,7 +152,9 @@ pub fn confirmed_slash_invocation(provider: crate::event::ProviderKind, text: &s
     use crate::event::ProviderKind;
     match provider {
         ProviderKind::Claude => claude_slash_invocation(text),
+        ProviderKind::ANTIGRAVITY if claude_slash_name(text) == Some("usage") => (text.trim() == "/usage").then_some("usage"),
         ProviderKind::Acp(_) => claude_slash_name(text).filter(|name| acp_slash_allowed(name) && !text.contains(['\0', '\u{1e}', '\u{1f}'])),
+        ProviderKind::ZCode => claude_slash_name(text).filter(|name| matches!(*name, "compact" | "clear") && text.trim() == format!("/{name}")),
         ProviderKind::Codex => None,
     }
 }
@@ -286,6 +288,7 @@ pub enum PermissionMode {
     Plan,
     ReadOnly,
     Full,
+    Auto,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

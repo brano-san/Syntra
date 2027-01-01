@@ -61,6 +61,17 @@ impl fmt::Display for HostError {
             "non-Unicode path" | "non-Unicode executable path" => phrase!("The path is not valid Unicode. Rename the file or folder.", "Путь не представим в Юникоде. Переименуйте файл или папку."),
             "git not found on PATH" | "git.exe not found on PATH" => phrase!("Git was not found. Install Git in the selected environment and check PATH.", "Git не найден. Установите Git в выбранной среде и проверьте PATH."),
             "node not found on PATH" => phrase!("The launcher needs Node.js. Install it in the selected environment and check PATH.", "Для запуска нужен Node.js. Установите его в выбранной среде и проверьте PATH."),
+            "agy desktop only" => phrase!("Antigravity was detected without its CLI. Install agy in this environment, then check again.", "Обнаружено приложение Antigravity без CLI. Установите agy в этой среде и повторите проверку."),
+            "agy not found on PATH" => phrase!("Antigravity CLI was not found. Install agy or select its executable.", "Antigravity CLI не найден. Установите agy или укажите путь к исполняемому файлу."),
+            "agy history unavailable" => phrase!("Antigravity CLI did not provide session history. Check its ACP support.", "Antigravity CLI не предоставил историю чатов. Проверьте поддержку ACP."),
+            "agy history sign in" => phrase!("Sign in to Antigravity CLI in this environment, then refresh the list.", "Войдите в Antigravity CLI в этой среде и обновите список."),
+            "zcode desktop only" => phrase!(
+                "ZCode Desktop was found without a usable Agent CLI. Select a compatible zcode.cjs and install Node.js 24 in this environment.",
+                "Обнаружен ZCode Desktop без подходящего Agent CLI. Укажите совместимый zcode.cjs и установите Node.js 24 в этой среде."
+            ),
+            "zcode not found on PATH" => phrase!("ZCode Agent CLI was not found. Select a compatible ZCode launcher or zcode.cjs.", "ZCode Agent CLI не найден. Укажите совместимую программу запуска ZCode или zcode.cjs."),
+            "zcode incompatible" => phrase!("ZCode Agent CLI could not start. Check its runtime files and Node.js 24, then check again.", "Не удалось запустить ZCode Agent CLI. Проверьте файлы среды выполнения и Node.js 24, затем повторите проверку."),
+            "zcode history unavailable" => phrase!("ZCode did not provide read-only session history. Check the Agent CLI version.", "ZCode не предоставил историю для чтения. Проверьте версию Agent CLI."),
             "claude desktop only" => {
                 phrase!("Claude Desktop detected. Install Claude Code CLI with stream-json support in this environment, then check again.", "Обнаружен Claude Desktop. Установите Claude Code CLI с поддержкой stream-json в этой среде и повторите проверку.")
             }

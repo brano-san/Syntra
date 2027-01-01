@@ -7,7 +7,11 @@ fn ready_host(app: &mut App, target: &Target, distro: &str) {
 }
 
 fn signed_out(app: &mut App, target: &Target, provider: ProviderKind, executable: &str) {
-    let command = if provider == ProviderKind::Claude { "claude auth login" } else { "codex login" };
+    let command = match provider {
+        ProviderKind::Claude => "claude auth login",
+        ProviderKind::ZCode => "zcode login",
+        _ => "codex login",
+    };
     app.update(Update::Setup { login: None, provider, target: target.clone(), setup: ProviderSetup::SignedOut { version: None, executable: executable.into(), command: command.into() } });
 }
 
@@ -155,8 +159,9 @@ fn wsl_sign_in_rejects_stale_destinations_and_unsafe_powershell_fragments() {
 
 #[test]
 fn providers_and_accounts_share_one_pending_sign_in_across_navigation() {
-    for (provider, method) in [(ProviderKind::Claude, AuthMethod::Terminal), (ProviderKind::Codex, AuthMethod::Browser), (ProviderKind::Codex, AuthMethod::Device)] {
+    for (provider, method) in [(ProviderKind::Claude, AuthMethod::Terminal), (ProviderKind::Codex, AuthMethod::Browser), (ProviderKind::Codex, AuthMethod::Device), (ProviderKind::ZCode, AuthMethod::Terminal)] {
         let mut a = scene(0);
+        a.settings.zcode = provider == ProviderKind::ZCode;
         let scope = QuotaScope { provider, login: None, target: Target::Local };
         signed_out(&mut a, &Target::Local, provider, "fixture");
         a.drain();

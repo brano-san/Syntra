@@ -18,6 +18,12 @@ pub(super) struct Approvals {
     queued: HashMap<Value, Option<NativeId>>,
 }
 
+impl Approvals {
+    pub(super) fn waiting(&self) -> bool {
+        !self.active.is_empty()
+    }
+}
+
 fn invalid(id: &Value, code: i64) -> Vec<u8> {
     let message = match code {
         -32601 => "Method not found",
@@ -188,10 +194,13 @@ fn choices(schema: &Value) -> Option<Vec<(String, String)>> {
 
 const OMIT_OPTIONAL: &str = phrase!("Continue without optional fields", "Продолжить без необязательных полей");
 
-fn form(params: &Value) -> Option<ApprovalSubject> {
+fn form(params: &Value, extended: bool) -> Option<ApprovalSubject> {
     let message = params["message"].as_str()?;
     let schema = &params["requestedSchema"];
     if params["mode"] != "form" || schema["type"] != "object" || message.trim().is_empty() || sensitive(message) || sensitive(&schema.to_string()) {
+        return None;
+    }
+    if extended && (antigravity::forms::sensitive(&params.to_string()) || params.get("requestId").is_some()) {
         return None;
     }
     let properties = schema["properties"].as_object()?;
@@ -201,8 +210,13 @@ fn form(params: &Value) -> Option<ApprovalSubject> {
     }
     let mut fields = HashSet::new();
     let mut questions = vec![];
-    for name in required {
-        let name = identifier(name.as_str()?)?;
+    let names = required.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+    let extra = properties.keys().map(String::as_str).filter(|name| extended && !names.contains(name));
+    for (i, name) in names.iter().copied().chain(extra).enumerate() {
+        let name = identifier(name)?;
+        if i >= 12 {
+            return None;
+        }
         if !fields.insert(name) {
             return None;
         }
@@ -210,7 +224,9 @@ fn form(params: &Value) -> Option<ApprovalSubject> {
         let multiple = property["type"] == "array";
         let value = if multiple { &property["items"] } else { property };
         let boolean = !multiple && value["type"] == "boolean";
-        if !boolean && value["type"] != "string" || ["format", "pattern", "const", "minLength", "maxLength"].iter().any(|k| value.get(k).is_some()) || property.get("maxItems").is_some() || property.get("minItems").is_some() {
+        let constrained = ["format", "pattern", "const", "minLength", "maxLength"].iter().any(|k| value.get(k).is_some());
+        let numeric = extended && !multiple && matches!(field(value, "type"), "integer" | "number");
+        if !boolean && !numeric && value["type"] != "string" || (!extended || multiple) && constrained || !extended && (property.get("maxItems").is_some() || property.get("minItems").is_some()) {
             return None;
         }
         let choices = if boolean {
@@ -226,8 +242,11 @@ fn form(params: &Value) -> Option<ApprovalSubject> {
             return None;
         }
         let header = identifier(field(property, "title")).unwrap_or(name);
-        let text = identifier(field(property, "description")).unwrap_or(message);
-        questions.push(Question { id: name.into(), header: header.into(), text: text.into(), choices, multiple, free_text, secret: false, optional: false });
+        let mut text = identifier(field(property, "description")).unwrap_or(message).to_owned();
+        if extended {
+            text.push_str(&antigravity::forms::hint(property)?);
+        }
+        questions.push(Question { id: name.into(), header: header.into(), text, choices, multiple, free_text, secret: false, optional: i >= required.len() });
     }
     let mut optional = vec![];
     for (name, property) in properties.iter().filter(|(name, _)| !fields.contains(name.as_str())) {
@@ -262,23 +281,33 @@ fn form(params: &Value) -> Option<ApprovalSubject> {
     Some(ApprovalSubject::Questions(questions))
 }
 
-fn form_result(params: &Value, answers: Answers) -> Option<Value> {
+fn form_result(params: &Value, answers: Answers, extended: bool) -> Option<Value> {
     let schema = &params["requestedSchema"];
-    if items(&schema["required"]).is_empty() {
+    if !extended && items(&schema["required"]).is_empty() {
         return (answers.0.len() == 1 && answers.0.get("confirm")?.as_slice() == [OMIT_OPTIONAL]).then(|| json!({"action":"accept","content":{}}));
     }
-    if answers.0.len() != items(&schema["required"]).len() {
+    if !extended && answers.0.len() != items(&schema["required"]).len() || items(&schema["required"]).iter().any(|field| !answers.0.contains_key(field.as_str().unwrap_or_default())) {
         return None;
     }
     let mut values = json!({});
-    for field in items(&schema["required"]) {
-        let id = field.as_str()?;
-        let property = &schema["properties"][id];
+    for (id, selected) in &answers.0 {
+        let property = schema["properties"].get(id)?;
         let multiple = property["type"] == "array";
         let choices = choices(if multiple { &property["items"] } else { property })?;
-        let selected = answers.0.get(id)?;
         if selected.is_empty() || !multiple && selected.len() != 1 {
             return None;
+        }
+        if extended {
+            if selected.iter().any(|text| antigravity::forms::sensitive(text) || text.len() > 16 << 10) {
+                return None;
+            }
+            if matches!(field(property, "type"), "number" | "integer") {
+                values[id] = antigravity::forms::number(property, selected.first()?)?;
+                continue;
+            }
+            if multiple {
+                antigravity::forms::validate(property, selected.len())?;
+            }
         }
         if property["type"] == "boolean" {
             values[id] = json!(selected.first()?.parse::<bool>().ok()?);
@@ -295,6 +324,9 @@ fn form_result(params: &Value, answers: Answers) -> Option<Value> {
             } else {
                 result.push(&choices.iter().find(|(label, _)| label == s)?.1)
             }
+        }
+        if extended && !multiple {
+            antigravity::forms::validate(property, result.first()?.chars().count())?;
         }
         values[id] = if multiple { json!(result) } else { json!(result.first()?) };
     }
@@ -395,7 +427,7 @@ impl AcpAdapter {
         if is_form {
             let operation = self.turn.as_ref()?.tools.get(field(params, "toolCallId")).map(|t| t.key.clone());
             let choices = vec![ApprovalOption { id: "accept".into(), kind: ApprovalChoice::Answer, detail: None }, ApprovalOption { id: "decline".into(), kind: ApprovalChoice::Deny, detail: None }];
-            return Some((form(params)?, choices, operation));
+            return Some((form(params, self.google.is_some())?, choices, operation));
         }
         let options = options(params)?;
         let tool = &params["toolCall"];
@@ -426,7 +458,7 @@ impl AcpAdapter {
         };
         let (resolution, result) = match &choice.kind {
             ApprovalChoice::Answer => {
-                let Some(content) = form_result(&p.params, answers) else {
+                let Some(content) = form_result(&p.params, answers, self.google.is_some()) else {
                     self.reject(out, None, RejectReason::Refused, Some(phrase!("Check the answers. Do not send secrets.", "Проверьте ответы. Не отправляйте секреты.")));
                     self.emit(out, AgentEvent::ApprovalReplyFailed { id, retryable: true });
                     return;

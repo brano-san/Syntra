@@ -45,7 +45,7 @@ fn first_spawn_failure_reuses_reserved_uuid_until_stdin_delivery() {
     e.written(next, Some("resend".into()));
     exit(&mut e, next);
     assert_eq!(e.sessions[&A].open, Open::Resume("wanted-1".into()));
-    assert!(!e.sessions[&A].meta.history.claude_unwritten);
+    assert!(!e.sessions[&A].meta.history.deferred_creation);
 }
 
 #[test]
@@ -467,7 +467,7 @@ fn review_lost_during_first_write_resumes_without_replay() {
     e.host_event(HostEvent::Lost { generation: e.hosts[&Target::Local].generation, reason: "lost".into() });
     assert_eq!(sent(&e, A), Delivery::Unconfirmed);
     assert_eq!(e.sessions[&A].open, Open::Resume("wanted-1".into()));
-    assert!(log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::History { meta, .. } if meta.id == A && !meta.history.claude_unwritten)));
+    assert!(log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::History { meta, .. } if meta.id == A && !meta.history.deferred_creation)));
     e.release(A);
     open(&mut e, A, ProviderKind::Claude);
     e.reconnect(A);
@@ -541,20 +541,20 @@ fn reload_after_failed_first_write_marker_preserves_uncertain_delivery() {
     let (mut e, log) = engine();
     start(&mut e, &log, A, ProviderKind::Claude);
     let meta = e.sessions[&A].meta.clone();
-    assert!(meta.history.claude_unwritten);
+    assert!(meta.history.deferred_creation);
     e.submit(submit(A));
     ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
     e.sessions.get_mut(&A).unwrap().state.note(1, "pending");
     e.publish(true);
     e.commit();
     e.ack(Ack { ticket: log.ticket(|w| matches!(w, Write::Commit(_))), result: Err(Error::Busy) });
-    let marker = log.ticket(|w| matches!(w, Write::History { meta, .. } if !meta.history.claude_unwritten));
+    let marker = log.ticket(|w| matches!(w, Write::History { meta, .. } if !meta.history.deferred_creation));
     e.ack(Ack { ticket: marker, result: Err(Error::Busy) });
     e.reconnect(A);
     let stored = StoredSession { meta, revision: 1, blocks: 1, workers: Default::default(), draft: Default::default(), view: Default::default() };
     e.ack(Ack { ticket: log.ticket(|w| matches!(w, Write::Reload(A))), result: Ok(vec![Update::HistoryReloaded { stored: Box::new(stored), streams: Vec::new(), failure: None }]) });
     assert_eq!(e.sessions[&A].open, Open::Resume("wanted-1".into()));
-    assert!(log.ticket(|w| matches!(w, Write::History { meta, .. } if !meta.history.claude_unwritten)) > marker);
+    assert!(log.ticket(|w| matches!(w, Write::History { meta, .. } if !meta.history.deferred_creation)) > marker);
     assert_eq!(log.lines().len(), 1);
 }
 

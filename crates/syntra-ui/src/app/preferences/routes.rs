@@ -187,7 +187,7 @@ impl App {
                     self.edit_account(edit.clone());
                 }
             }
-            A::Open(Panel::RenameLogin(_) | Panel::Phone) if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) => {
+            A::Open(Panel::RenameLogin(_) | Panel::Phone | Panel::WslProgram(..)) if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) => {
                 self.preferences.suspended = self.popup.take().map(Box::new);
                 return false;
             }

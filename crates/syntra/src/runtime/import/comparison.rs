@@ -16,6 +16,7 @@ pub(crate) struct Check {
     project: Option<TargetPath>,
     provider: ProviderKind,
     history: Arc<SessionHistory>,
+    launcher: Option<String>,
 }
 
 fn read_problem(error: Error) -> Problem {
@@ -63,14 +64,15 @@ impl Engine {
         if self.quota.profile(&scope) != profile || meta.history.issue == Some(DisconnectReason::AccountMismatch) {
             return Err(Problem::AccountChanged);
         }
-        if let Some(known) = meta.history.import_stamp.as_ref().and_then(|s| s.account) {
+        if let Some(known) = meta.history.import_stamp.as_ref().and_then(|s| s.account).filter(|_| provider != ProviderKind::ANTIGRAVITY) {
             if self.history_account(&scope).ok_or(Problem::UnverifiedAccount)? != known {
                 return Err(Problem::AccountChanged);
             }
         }
         let home = TargetPath { target: target.clone(), path: facts.home.as_str().into() };
         let project = (!meta.projectless()).then(|| meta.root.clone());
-        Ok(Box::new(Check { request, session, profile, generation: host.generation, home, project, provider, history: meta.history.clone() }))
+        let launcher = self.settings.provider_path(provider, target).map(str::to_owned);
+        Ok(Box::new(Check { request, session, profile, generation: host.generation, home, project, provider, history: meta.history.clone(), launcher }))
     }
 
     pub(crate) fn finish_comparison(&mut self, check: Check, result: ComparisonResult) {
@@ -86,7 +88,7 @@ impl Engine {
 
 impl Check {
     pub(crate) fn compare(&self, port: &dyn WorkPort, cancel: &Cancellation) -> ComparisonResult {
-        let roots = Roots::new(self.home.clone(), self.provider, port, cancel).map_err(read_problem)?.for_project(self.project.as_ref());
+        let roots = Roots::new(self.home.clone(), self.provider, port, cancel).map_err(read_problem)?.with_launcher(self.launcher.clone()).for_project(self.project.as_ref());
         let source = self.history.source.as_ref().ok_or(Problem::IdentityChanged)?;
         roots.compare(port, cancel, self.session, source, self.history.import_stamp.as_ref())
     }
@@ -147,6 +149,30 @@ impl Roots {
         if self.profile != source.profile && !self.legacy.contains(&source.profile) {
             return Err(Problem::ProfileChanged);
         }
+        if matches!(self.format, Format::ZCode | Format::Antigravity) {
+            let listing = match self.format {
+                Format::ZCode => self.zcode_listing(port, cancel, Some(source.session.as_str())),
+                _ => self.antigravity_pages(port, cancel, &mut ScanBudget::default(), Some(source.session.as_str())),
+            }
+            .map_err(read_problem)?;
+            let missing = if self.format == Format::Antigravity && (listing.truncated || listing.unreadable > 0) { Problem::Incomplete } else { Problem::Missing };
+            let row = listing.rows.iter().find(|r| r.source.session == source.session).ok_or(missing)?;
+            if row.source.directory != source.directory {
+                return Err(Problem::IdentityChanged);
+            }
+            let (archive, current) = if self.format == Format::Antigravity {
+                let (exe, account) = self.antigravity_identity(port, cancel, None).map_err(read_problem)?;
+                if let Some(known) = stamp.and_then(|s| s.account) {
+                    if account.ok_or(Problem::UnverifiedAccount)? != known {
+                        return Err(Problem::AccountChanged);
+                    }
+                }
+                self.antigravity_replay(port, cancel, row, exe, account).map_err(read_problem)?
+            } else {
+                self.load(port, cancel, row).map_err(read_problem)?
+            };
+            return comparison(port, cancel, session, stamp, (archive, current.size, current.modified_ms, current.digest));
+        }
         let relative = match stamp {
             Some(info) => info.relative.clone(),
             None => self.locate(port, cancel, source)?,
@@ -176,41 +202,55 @@ impl Roots {
             self.filter_attachments(port, cancel, &mut archive, &mut 0).map_err(read_problem)?;
             (archive, stat.size, stat.modified_ms, digest)
         };
-        let (difference, first) = match stamp {
-            None => legacy_messages(port, cancel, session, &archive),
-            Some(s) if s.size > size || s.digest != digest => (Difference::Diverged, 0),
-            Some(s) if s.size == size => (Difference::Identical, archive.records.len()),
-            Some(s) if s.record_digest.is_none() && matches!(self.format, Format::Claude | Format::Codex) => legacy_messages(port, cancel, session, &archive),
-            Some(s) if s.records > archive.records.len() || s.record_digest.is_some_and(|expected| lineage::record_digest(&archive.records[..s.records]) != expected) => (Difference::Diverged, 0),
-            Some(s) => (Difference::Appended, s.records),
-        };
-        let mut messages = Vec::new();
-        let mut left = MESSAGE_BYTES;
-        let mut truncated = false;
-        for (_, record) in archive.records[first..].iter().rev() {
-            let (user, text) = match record {
-                Record::Assistant { text, .. } => (false, text.as_str()),
-                Record::User { text, .. } => (true, text.as_ref()),
-                _ => continue,
-            };
-            if text.trim().is_empty() {
-                continue;
-            }
-            if messages.len() == MESSAGE_COUNT || left == 0 {
-                truncated = true;
-                break;
-            }
-            let take = syntra_core::phrase::prefix(text, left).len();
-            truncated |= take != text.len();
-            if take > 0 {
-                messages.push(ComparedMessage { user, text: text[..take].to_owned() });
-                left -= take;
-            }
-            if truncated {
-                break;
-            }
-        }
-        messages.reverse();
-        Ok(Comparison { difference, size, modified_ms, account_verified: stamp.is_some_and(|s| s.account.is_some()), messages, warnings: archive.warnings, truncated })
+        comparison(port, cancel, session, stamp, (archive, size, modified_ms, digest))
     }
+}
+
+fn comparison(port: &dyn WorkPort, cancel: &Cancellation, session: SessionId, stamp: Option<&ImportStamp>, (archive, size, modified_ms, digest): (Archive, u64, i64, [u8; 32])) -> ComparisonResult {
+    let (difference, first) = match stamp {
+        None => legacy_messages(port, cancel, session, &archive),
+        Some(s) if archive.preview.provider == ProviderKind::ANTIGRAVITY => match archive.records.get(..s.records) {
+            Some(prefix) if Some(antigravity::record_digest(prefix).map_err(read_problem)?) == s.record_digest => {
+                if s.records == archive.records.len() {
+                    (Difference::Identical, s.records)
+                } else {
+                    (Difference::Appended, s.records)
+                }
+            }
+            _ => (Difference::Diverged, 0),
+        },
+        Some(s) if s.size > size || s.digest != digest => (Difference::Diverged, 0),
+        Some(s) if s.size == size => (Difference::Identical, archive.records.len()),
+        Some(s) if s.record_digest.is_none() && matches!(archive.preview.provider, ProviderKind::Claude | ProviderKind::Codex) => legacy_messages(port, cancel, session, &archive),
+        Some(s) if s.records > archive.records.len() || s.record_digest.is_some_and(|expected| lineage::record_digest(&archive.records[..s.records]) != expected) => (Difference::Diverged, 0),
+        Some(s) => (Difference::Appended, s.records),
+    };
+    let mut messages = Vec::new();
+    let mut left = MESSAGE_BYTES;
+    let mut truncated = false;
+    for (_, record) in archive.records[first..].iter().rev() {
+        let (user, text) = match record {
+            Record::Assistant { text, .. } => (false, text.as_str()),
+            Record::User { text, .. } => (true, text.as_ref()),
+            _ => continue,
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        if messages.len() == MESSAGE_COUNT || left == 0 {
+            truncated = true;
+            break;
+        }
+        let take = syntra_core::phrase::prefix(text, left).len();
+        truncated |= take != text.len();
+        if take > 0 {
+            messages.push(ComparedMessage { user, text: text[..take].to_owned() });
+            left -= take;
+        }
+        if truncated {
+            break;
+        }
+    }
+    messages.reverse();
+    Ok(Comparison { difference, size, modified_ms, account_verified: stamp.is_some_and(|s| s.account.is_some()), messages, warnings: archive.warnings, truncated })
 }

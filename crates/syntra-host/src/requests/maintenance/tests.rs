@@ -8,6 +8,11 @@ fn report() -> Report {
 
 #[test]
 fn accepts_only_identifiable_versions_without_command_output() {
+    assert_eq!(parse_version(ANTIGRAVITY, b"1.6.7\n").as_deref(), Some("1.6.7"));
+    assert_eq!(parse_version(ANTIGRAVITY, b"1.6.7\nadditional output"), None);
+    assert_eq!(parse_version(ProviderKind::ZCode, b"0.18.4\n").as_deref(), Some("0.18.4"));
+    assert_eq!(parse_version(ProviderKind::ZCode, b"v24.19.0\n"), None);
+    assert_eq!(parse_version(ProviderKind::ZCode, b"0.18.4\nprivate\n"), None);
     assert_eq!(parse_version(Codex, b"codex-cli 0.177.4\r\n").as_deref(), Some("0.177.4"));
     assert_eq!(parse_version(Claude, b"2.1.347 (Claude Code)\n").as_deref(), Some("2.1.347"));
     assert_eq!(parse_version(Codex, b"codex-cli 0.178.0-alpha.7").as_deref(), Some("0.178.0-alpha.7"));

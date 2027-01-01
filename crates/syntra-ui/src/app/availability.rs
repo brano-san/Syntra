@@ -129,11 +129,11 @@ impl App {
         let until = Instant::now() + Duration::from_secs(45);
         for provider in self.settings.enabled_providers() {
             self.installation.insert((provider, target.clone()), Some(until));
-            if provider.is_acp() {
+            if !provider.managed_cli() {
                 self.effects.push(Effect::CheckProfile(QuotaScope { provider, target: target.clone(), login: None }));
             }
         }
-        if self.settings.quota_providers().next().is_some() {
+        if self.settings.enabled_providers().any(|p| p.managed_cli()) {
             self.effects.push(Effect::RefreshSetup { target });
         }
     }
@@ -183,7 +183,7 @@ impl App {
     }
 
     fn ready_alternative(&self, current: ProviderKind, target: &Target) -> Option<ProviderKind> {
-        self.settings.quota_providers().find(|&provider| {
+        self.settings.enabled_providers().filter(|p| p.managed_cli()).find(|&provider| {
             let login = self.settings.default_login(provider, target);
             let scope = QuotaScope { provider, login, target: target.clone() };
             provider != current && !self.availability.stale.contains_key(&scope) && matches!(self.setup.get(&(provider, target.clone(), login)), Some(ProviderSetup::Ready { .. }))
@@ -192,6 +192,16 @@ impl App {
 
     pub(super) fn install_rows(&self, rows: &mut Vec<Item>, provider: ProviderKind, target: &Target, tools: Option<syntra_core::maintenance::InstallTools>) {
         let l = self.lang();
+        if provider == ProviderKind::ANTIGRAVITY {
+            let hint = if l.0 { "Установите CLI agy или выберите его файл в настройках Google Antigravity." } else { "Install agy or select its executable in Google Antigravity settings." };
+            rows.push(Item::new(hint, Action::Setting(Setting::Inspect(provider))).decor(Decor::Footnote));
+            return;
+        }
+        if provider == ProviderKind::ZCode {
+            let hint = if l.0 { "Укажите путь к ZCode Agent CLI с поддержкой app-server в настройках провайдера." } else { "Choose a ZCode Agent CLI with app-server support in provider settings." };
+            rows.push(Item::new(hint, Action::Disabled).decor(Decor::Footnote));
+            return;
+        }
         let windows = target.is_local() && cfg!(windows);
         if !windows {
             let hint = if l.0 { "Для nvm добавьте папку Node в PATH оболочки входа или разместите CLI в ~/.local/bin." } else { "For nvm, add the Node directory to your login PATH or put the CLI in ~/.local/bin." };
@@ -226,7 +236,7 @@ impl App {
         let url = match provider {
             ProviderKind::Claude => "https://code.claude.com/docs/en/setup",
             ProviderKind::Codex => "https://github.com/openai/codex#quickstart",
-            ProviderKind::Acp(_) => return,
+            ProviderKind::Acp(_) | ProviderKind::ZCode => return,
         };
         rows.push(copy(url).help(if l.0 { "Инструкция по установке" } else { "Installation guide" }));
     }
@@ -330,7 +340,7 @@ impl App {
             Some(ProviderSetup::SignedOut { executable, command, .. }) => {
                 rows.extend(self.sign_in_rows(&chat.meta.quota_scope()));
                 let login = self.login_item(target, provider, executable, command);
-                if target.is_local() {
+                if target.is_local() && provider != ProviderKind::ZCode {
                     rows.push(row(L::LoginThenCheck, Action::Disabled));
                 } else if login.action != Action::Disabled {
                     rows.push(row(L::PowerShellLogin, Action::Disabled));

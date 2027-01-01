@@ -4,6 +4,7 @@ use syntra_core::target::TargetFacts;
 
 fn fresh(provider: ProviderKind, target: &Target) -> (App, SessionId) {
     let mut a = scene(0);
+    a.settings.zcode = provider == ProviderKind::ZCode;
     let id = a.current().unwrap();
     let c = a.chats.get_mut(&id).unwrap();
     c.meta.provider = provider;
@@ -79,12 +80,21 @@ fn login_is_provider_specific_and_check_is_explicit() {
     for provider in ProviderKind::ALL {
         let target = Target::Local;
         let (mut a, id) = fresh(provider, &target);
-        let command = if provider == ProviderKind::Claude { "claude auth login" } else { "codex login" };
+        let command = match provider {
+            ProviderKind::Claude => "claude auth login",
+            ProviderKind::ZCode => "zcode login",
+            _ => "codex login",
+        };
         let setup = ProviderSetup::SignedOut { version: None, executable: "cli".into(), command: command.into() };
         a.update(Update::Setup { login: None, provider, target: target.clone(), setup: setup.clone() });
         inspect(&mut a, id, L::LoginRequired);
-        let login = a.popup.as_ref().unwrap().entries.iter().find(|i| matches!(i.action, Action::CopyCommand(_))).unwrap();
-        assert_eq!(login.action, Action::CopyCommand(command.into()));
+        let entries = &a.popup.as_ref().unwrap().entries;
+        if provider == ProviderKind::ZCode {
+            assert!(entries.iter().any(|i| matches!(&i.action, Action::Authenticate(scope, AuthMethod::Terminal) if scope.provider == provider && scope.target == target)));
+            assert!(!entries.iter().any(|i| matches!(i.action, Action::CopyCommand(_))));
+        } else {
+            assert!(entries.iter().any(|i| i.action == Action::CopyCommand(command.into())));
+        }
         let mut cx = Window::default();
         let check = action(&a, Step::Check);
         a.update(Update::Setup { login: None, provider, target: target.clone(), setup });
@@ -293,6 +303,11 @@ fn installation_commands_follow_target_tools_and_never_clear_the_clipboard_for_a
                 let mut rows = Vec::new();
                 a.install_rows(&mut rows, provider, &target, Some(InstallTools { npm, winget }));
                 let has = |prefix| rows.iter().any(|r| matches!(&r.action, Action::CopyCommand(s) if s.starts_with(prefix)));
+                if provider == ProviderKind::ZCode {
+                    assert!(rows.iter().any(|r| r.name.contains("app-server")));
+                    assert!(!has("npm ") && !has("winget "));
+                    continue;
+                }
                 assert_eq!(has("npm "), npm);
                 assert_eq!(has("winget "), winget && target.is_local() && cfg!(windows));
                 assert_eq!(rows.iter().any(|r| r.action == Action::Disabled && r.name.contains("npm")), !npm);

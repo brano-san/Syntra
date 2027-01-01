@@ -120,11 +120,21 @@ pub(super) fn prepare_with(launch: &mut Launch, cache: &SearchPaths, refresh: bo
         return Err(HostError::new(HostErrorKind::Io, "invalid environment key"));
     }
     let provider = match &launch.program {
-        Program::Named(name) => Some(name.strip_suffix(".exe").unwrap_or(name)).filter(|n| matches!(*n, "codex" | "claude") || syntra_core::event::AcpAgent::ALL.iter().any(|a| a.program() == *n)).map(str::to_owned),
+        Program::Named(name) => Some(name.strip_suffix(".exe").unwrap_or(name)).filter(|n| matches!(*n, "codex" | "claude" | "zcode") || syntra_core::event::AcpAgent::ALL.iter().any(|a| a.program() == *n)).map(str::to_owned),
         Program::Path(_) => None,
     };
     if let Some(name) = provider {
-        return prepare_provider(&name, &cwd, launch, cache, refresh, read, places);
+        let args = launch.args.len();
+        let executable = prepare_provider(&name, &cwd, launch, cache, refresh, read, places)?;
+        if name == "agy" {
+            launch.env.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), Some("true".into())));
+        }
+        if name == "zcode" && launch.args.len() > args {
+            if let Some(config) = launch.args.first().and_then(|s| discovery::zcode_config(Path::new(s))) {
+                launch.env.push(("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE".into(), Some(config.to_string_lossy().into_owned())));
+            }
+        }
+        return Ok(executable);
     }
     let path = match launch.env.iter().rev().find(|(k, _)| is_path(k)) {
         Some((_, value)) => value.clone().unwrap_or_default(),

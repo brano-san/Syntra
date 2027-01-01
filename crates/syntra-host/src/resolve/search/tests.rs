@@ -213,3 +213,53 @@ fn a_remembered_launcher_that_became_a_desktop_app_is_not_started() {
     assert_eq!(application.unwrap_err().message, "claude desktop only");
     assert_eq!((probes, total), (1, 1));
 }
+
+#[test]
+fn zcode_script_requires_trusted_node_and_bundle_resources() {
+    let home = env::temp_dir().join(format!("syntra-zcode-bundle-{}", std::process::id()));
+    let project = home.join("project");
+    let bin = home.join("bin");
+    let script = home.join("Programs/ZCode/resources/glm/zcode.cjs");
+    let config = home.join("Programs/ZCode/resources/config/provider/zcode-builtin.json");
+    for folder in [&bin, &project, script.parent().unwrap(), config.parent().unwrap()] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(&script, []).unwrap();
+    let node = bin.join(format!("node{}", env::consts::EXE_SUFFIX));
+    #[cfg(unix)]
+    fs::copy("/bin/echo", &node).unwrap();
+    #[cfg(windows)]
+    fs::write(&node, program(3)).unwrap();
+    let mut places = places(&home);
+    places.usable = |probe| probe.provider == Some(syntra_core::event::ProviderKind::ZCode) && probe.script.is_some_and(|s| s.ends_with("resources/glm/zcode.cjs"));
+    let prepare = |file: &Path| {
+        let mut launch = Launch { program: Program::Named("zcode".into()), args: vec!["app-server".into(), "--stdio".into()], cwd: project.to_string_lossy().into(), env: vec![("SYNTRA_ZCODE_PATH".into(), Some(file.to_string_lossy().into_owned()))] };
+        let executable = prepare_with(&mut launch, &SearchPaths::default(), true, || Some(bin.to_string_lossy().into_owned()), &places)?;
+        Ok::<_, HostError>((executable, launch))
+    };
+    assert!(prepare(&script).is_err());
+    fs::write(&config, b"{}").unwrap();
+    let (executable, launch) = prepare(&script).unwrap();
+    assert_eq!(Path::new(&executable).canonicalize().unwrap(), node.canonicalize().unwrap());
+    assert_eq!(Path::new(launcher(&launch, &executable)), script);
+    assert_eq!(&launch.args[1..], ["app-server", "--stdio"]);
+    assert!(launch.env.iter().any(|(k, v)| k == "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE" && v.as_deref().map(Path::new) == Some(config.as_path())));
+    fs::write(project.join("zcode.cjs"), []).unwrap();
+    assert!(prepare(&project.join("zcode.cjs")).is_err());
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn zcode_desktop_alone_is_never_an_agent() {
+    let home = env::temp_dir().join(format!("syntra-zcode-desktop-{}", std::process::id()));
+    let app = home.join("Programs/ZCode/ZCode.exe");
+    fs::create_dir_all(app.parent().unwrap()).unwrap();
+    fs::write(&app, program(2)).unwrap();
+    let mut places = places(&home);
+    places.local = Some(home.clone());
+    let mut launch = Launch { program: Program::Named("zcode".into()), args: vec![], cwd: home.to_string_lossy().into(), env: vec![] };
+    let result = prepare_with(&mut launch, &SearchPaths::default(), true, || Some(String::new()), &places);
+    fs::remove_dir_all(&home).unwrap();
+    assert_eq!(result.unwrap_err().message, "zcode desktop only");
+}

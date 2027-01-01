@@ -61,7 +61,7 @@ fn encode(value: Value) -> Vec<u8> {
 
 fn mode(p: PermissionMode) -> &'static str {
     match p {
-        PermissionMode::Ask => "default",
+        PermissionMode::Ask | PermissionMode::Auto => "default",
         PermissionMode::AcceptEdits => "acceptEdits",
         PermissionMode::Plan | PermissionMode::ReadOnly => "plan",
         PermissionMode::Full => "bypassPermissions",

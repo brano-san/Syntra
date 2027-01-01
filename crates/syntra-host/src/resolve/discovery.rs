@@ -35,6 +35,7 @@ impl Places {
 pub(super) struct Probe<'a> {
     pub provider: Option<ProviderKind>,
     pub executable: &'a str,
+    pub script: Option<&'a Path>,
     pub path: &'a str,
     pub home: &'a Path,
     pub timeout: Duration,
@@ -42,7 +43,13 @@ pub(super) struct Probe<'a> {
 
 fn responds(probe: &Probe) -> bool {
     let Some(provider) = probe.provider else { return true };
-    let launch = Launch { program: Program::Path(probe.executable.into()), args: vec!["--version".into()], cwd: probe.home.to_string_lossy().into_owned(), env: vec![("PATH".into(), Some(probe.path.into())), ("DISABLE_UPDATES".into(), Some("1".into()))] };
+    let mut launch = Launch { program: Program::Path(probe.executable.into()), args: vec!["--version".into()], cwd: probe.home.to_string_lossy().into_owned(), env: vec![("PATH".into(), Some(probe.path.into())), ("DISABLE_UPDATES".into(), Some("1".into()))] };
+    if let Some(script) = probe.script {
+        launch.args.insert(0, script.to_string_lossy().into_owned());
+        if let Some(config) = zcode_config(script) {
+            launch.env.push(("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE".into(), Some(config.to_string_lossy().into_owned())));
+        }
+    }
     crate::process::isolated(probe.executable, &launch, 1024, probe.timeout, &AtomicBool::new(false)).ok().and_then(|bytes| crate::requests::parse_version(provider, &bytes)).is_some()
 }
 
@@ -64,6 +71,10 @@ impl Sources {
         sources.dirs.extend(env::split_paths(path).take(128));
         if default_search {
             sources.dirs.extend([".local/bin", ".cargo/bin", ".bun/bin", ".volta/bin"].map(|p| home.join(p)));
+            if name == "zcode" {
+                sources.files.push(home.join(".zcode/runtime/bin/zcode.mjs"));
+                sources.files.push(home.join(".zcode/server/agents/glm").join(format!("zcode-agent{}", env::consts::EXE_SUFFIX)));
+            }
             let vendor = match name {
                 "opencode" => Some(".opencode/bin"),
                 "grok" => Some(".grok/bin"),
@@ -94,8 +105,15 @@ impl Sources {
                 sources.dirs.extend([".npm-global/bin", ".local/share/pnpm", ".local/share/mise/shims"].map(|p| home.join(p)));
                 if system {
                     sources.dirs.extend(["/usr/local/bin", "/usr/bin", "/home/linuxbrew/.linuxbrew/bin", "/snap/bin"].map(PathBuf::from));
+                    if name == "zcode" {
+                        sources.desktop = Path::new("/usr/share/applications/zcode.desktop").is_file() || Path::new("/opt/ZCode/zcode").is_file();
+                        sources.files.push(PathBuf::from("/opt/ZCode/resources/glm/zcode.cjs"));
+                    }
                     if name == "claude" {
                         sources.desktop = Path::new("/usr/share/applications/claude-desktop.desktop").is_file() || Path::new("/opt/Claude/claude-desktop").is_file();
+                    }
+                    if name == "agy" {
+                        sources.desktop = Path::new("/usr/share/applications/antigravity.desktop").is_file() || Path::new("/usr/share/antigravity/antigravity").is_file();
                     }
                 }
             }
@@ -133,7 +151,15 @@ impl Sources {
                         self.desktop_path(local.join(p));
                     }
                 }
-                "agy" => self.dirs.push(local.join("agy/bin")),
+                "zcode" => {
+                    self.desktop_path(local.join("Programs/ZCode/ZCode.exe"));
+                    self.files.push(local.join("Programs/ZCode/resources/glm/zcode.cjs"));
+                }
+                "agy" => {
+                    self.dirs.push(local.join("agy/bin"));
+                    self.desktop_path(local.join("Programs/Antigravity/Antigravity.exe"));
+                    self.desktop_path(local.join("Programs/Antigravity IDE/Antigravity IDE.exe"));
+                }
                 "muse" => self.dirs.push(local.join("Programs/muse")),
                 _ => {}
             }
@@ -147,6 +173,11 @@ impl Sources {
         for base in ["ProgramFiles", "ProgramFiles(x86)"].into_iter().filter_map(env::var_os).map(PathBuf::from) {
             self.dirs.extend(["nodejs", "WinGet/Links"].map(|p| base.join(p)));
             match name {
+                "agy" => self.desktop_path(base.join("Antigravity/Antigravity.exe")),
+                "zcode" => {
+                    self.desktop_path(base.join("ZCode/ZCode.exe"));
+                    self.files.push(base.join("ZCode/resources/glm/zcode.cjs"));
+                }
                 "codex" => self.dirs.push(base.join("OpenAI/Codex/bin")),
                 "claude" => {
                     self.dirs.push(base.join("Anthropic/Claude Code/bin"));
@@ -182,6 +213,10 @@ impl Sources {
 
     fn missing(&self, name: &str) -> HostError {
         let reason = match (self.desktop, name) {
+            (true, "agy") => "agy desktop only",
+            (_, "agy") => "agy not found on PATH",
+            (true, "zcode") => "zcode desktop only",
+            (_, "zcode") => "zcode not found on PATH",
             (true, "claude") => "claude desktop only",
             (true, "codex") => "codex desktop only",
             (_, "claude") => "claude not found on PATH",
@@ -316,6 +351,15 @@ fn script(name: &str, file: &Path, scope: &Scope) -> Option<PathBuf> {
     (shim.contains(&format!("node_modules/{package}/{entry}")) && script.is_file() && scope.allows(&script) && script.canonicalize().ok()?.starts_with(root.canonicalize().ok()?)).then_some(script)
 }
 
+pub(super) fn zcode_script(path: &Path) -> bool {
+    path.file_name().is_some_and(|s| s.eq_ignore_ascii_case("zcode.cjs") || s.eq_ignore_ascii_case("zcode.mjs"))
+}
+
+pub(super) fn zcode_config(script: &Path) -> Option<PathBuf> {
+    let resources = script.parent()?.parent()?;
+    (script.ends_with("resources/glm/zcode.cjs")).then(|| resources.join("config/provider/zcode-builtin.json"))
+}
+
 pub(super) struct Search<'a> {
     name: &'a str,
     scope: Scope,
@@ -366,7 +410,22 @@ impl<'a> Search<'a> {
         let script = file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd")).then(|| script(self.name, file, &self.scope)).flatten();
         #[cfg(unix)]
         let script: Option<PathBuf> = None;
-        let exe = if script.is_some() {
+        let zcode = self.name == "zcode" && zcode_script(file);
+        let script = if zcode {
+            if !file.is_file() || zcode_config(file).is_some_and(|p| !p.is_file() || !self.scope.allows(&p)) {
+                return Err(HostError::new(HostErrorKind::Unsupported, "zcode incompatible"));
+            }
+            #[cfg(unix)]
+            if linux::foreign_script(file) {
+                return Err(HostError::new(HostErrorKind::ForeignExecutable, "Windows executable in Linux"));
+            }
+            Some(file.to_owned())
+        } else {
+            script
+        };
+        let exe = if zcode {
+            find("node", &self.dirs, self.cwd, 0)?
+        } else if script.is_some() {
             let local = file.with_file_name("node.exe");
             if local.is_file() {
                 local
@@ -388,16 +447,26 @@ impl<'a> Search<'a> {
             return Err(incompatible());
         }
         let executable = exe.into_os_string().into_string().map_err(|_| incompatible())?;
+        if self.name == "agy" && (verify || args.as_slice() == ["acp"]) {
+            self.probes += 1;
+            let timeout = self.deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(3));
+            let isolated = crate::requests::antigravity::supports_workers(&executable, &self.path, &self.scope.home, timeout).ok_or_else(incompatible)?;
+            if isolated && args.as_slice() == ["acp"] {
+                args.push("--process-per-session".into());
+            }
+        }
         if verify {
             let provider = match self.name {
+                "zcode" => Some(ProviderKind::ZCode),
                 "claude" => Some(ProviderKind::Claude),
                 "codex" => Some(ProviderKind::Codex),
                 _ => None,
             };
             self.probes += usize::from(provider.is_some());
-            let timeout = self.deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(3));
-            if !(self.usable)(&Probe { provider, executable: &executable, path: &self.path, home: &self.scope.home, timeout }) {
-                return Err(incompatible());
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            let timeout = if provider == Some(ProviderKind::ZCode) { remaining } else { remaining.min(Duration::from_secs(3)) };
+            if !(self.usable)(&Probe { provider, executable: &executable, script: script.as_deref(), path: &self.path, home: &self.scope.home, timeout }) {
+                return Err(if self.name == "zcode" { HostError::new(HostErrorKind::Unsupported, "zcode incompatible") } else { incompatible() });
             }
         }
         if let Some(script) = script {

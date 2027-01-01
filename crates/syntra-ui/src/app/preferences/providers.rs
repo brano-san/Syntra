@@ -33,11 +33,21 @@ impl App {
         self.preferences.environment.clone().or_else(|| self.current().and_then(|id| self.chats.get(&id)).map(|c| c.meta.root.target.clone())).unwrap_or(Target::Local)
     }
 
+    pub(super) fn provider_login(&self, provider: ProviderKind, target: &Target) -> Option<u64> {
+        if provider == ProviderKind::ZCode {
+            self.settings.default_login(provider, target)
+        } else {
+            None
+        }
+    }
+
     fn settings_models(&self, provider: ProviderKind) -> &[ModelInfo] {
         if matches!(self.hosts.get(&self.settings_target()), Some(HostStatus::Lost { .. } | HostStatus::Idle | HostStatus::Connecting)) {
             return &[];
         }
-        match self.setup.get(&(provider, self.settings_target(), None)) {
+        let target = self.settings_target();
+        let login = self.provider_login(provider, &target);
+        match self.setup.get(&(provider, target, login)) {
             Some(ProviderSetup::Ready { models, .. }) => models,
             _ => &[],
         }
@@ -90,7 +100,7 @@ impl App {
                 if !p.requires_model() {
                     choices.push((l.t(L::DefaultModelValue).into(), Value::Model(DefaultModel::Provider)));
                 }
-                choices.extend(catalogue.iter().filter(|model| !model.unavailable && !model.id.is_empty() && model.id != "default").map(|model| (models::label(l, model), Value::Model(DefaultModel::Id(model.id.clone())))));
+                choices.extend(catalogue.iter().filter(|model| !model.unavailable && !model.id.is_empty() && model.id != "default").map(|model| (models::choice_label(l, p, model), Value::Model(DefaultModel::Id(model.id.clone())))));
                 selected
             }
             FieldKind::Effort(p) => {
@@ -135,8 +145,9 @@ impl App {
             }
             (FieldKind::Preferred, Value::Preferred(provider)) => self.settings.preferred = provider,
             (FieldKind::Model(p), Value::Retry(owner)) if p == owner => {
-                if p.is_acp() {
-                    self.check_login(QuotaScope { provider: p, target: self.settings_target(), login: None });
+                if p.is_acp() || p == ProviderKind::ZCode {
+                    let target = self.settings_target();
+                    self.check_login(QuotaScope { provider: p, login: self.provider_login(p, &target), target });
                 } else {
                     self.effects.push(Effect::RefreshSetup { target: self.settings_target() });
                 }
@@ -144,7 +155,7 @@ impl App {
             }
             (FieldKind::Model(p), Value::Model(model)) => {
                 let mut defaults = self.settings.defaults(p);
-                if p.is_acp() && defaults.model != model {
+                if (p.is_acp() || p == ProviderKind::ZCode) && defaults.model != model {
                     defaults.effort = None;
                 }
                 defaults.model = model;
@@ -178,7 +189,7 @@ impl App {
         if provider.is_acp() {
             self.setup.retain(|(p, _, _), _| *p != provider);
         }
-        if self.settings.enabled(provider) && !provider.is_acp() {
+        if self.settings.enabled(provider) && provider.managed_cli() {
             for target in self.targets.iter().filter(|t| t.is_local() || matches!(self.hosts.get(t), Some(HostStatus::Ready(_)))) {
                 self.effects.push(Effect::RefreshSetup { target: target.clone() });
             }
@@ -254,23 +265,25 @@ impl App {
                     .help(say("Experimental ACP · CLI settings and charges apply. The CLI may act without asking.", "Экспериментальный ACP · действуют настройки и тарифы CLI. CLI может действовать без запроса.")),
             );
         }
-        for p in ProviderKind::ALL.into_iter().chain(AcpAgent::ALL.iter().copied().map(ProviderKind::Acp)) {
+        let experimental = AcpAgent::ALL.iter().copied().filter(|a| *a != AcpAgent::Antigravity).map(ProviderKind::Acp);
+        for p in ProviderKind::ALL.into_iter().chain([ProviderKind::ANTIGRAVITY]).chain(experimental) {
             if selected.is_some_and(|provider| p != provider) || catalog && self.settings.enabled(p) {
                 continue;
             }
             let on = self.settings.enabled(p);
-            let scope = QuotaScope { provider: p, target: target.clone(), login: None };
+            let scope = QuotaScope { provider: p, target: target.clone(), login: self.provider_login(p, &target) };
             let status = if !on {
                 l.t(L::Off).into()
             } else if let Some(progress) = self.sign_in.status(&scope, l) {
                 progress.into()
-            } else if !matches!(self.hosts.get(&target), Some(HostStatus::Lost { .. } | HostStatus::Idle | HostStatus::Connecting)) && matches!(self.setup.get(&(p, target.clone(), None)), Some(ProviderSetup::Ready { .. })) {
+            } else if !matches!(self.hosts.get(&target), Some(HostStatus::Lost { .. } | HostStatus::Idle | HostStatus::Connecting)) && matches!(self.setup.get(&(p, target.clone(), scope.login)), Some(ProviderSetup::Ready { .. })) {
                 l.t(L::Ready).into()
             } else {
                 self.provider_summary(&target, p).0
             };
             let name = p.display_name();
             let integration = match p {
+                ProviderKind::ANTIGRAVITY => format!("agy · ACP · {}", say("Preview", "Пробная версия")),
                 ProviderKind::Acp(a) => format!("ACP · {} · {}", say("Preview", "Пробная версия"), a.program()),
                 _ => say("Native CLI", "Встроенная поддержка CLI").to_string(),
             };
@@ -287,24 +300,36 @@ impl App {
             }
             rows.push(item);
             if !on {
-                if p.is_acp() {
+                if p == ProviderKind::ZCode {
+                    rows.push(Item::new(integration, A::Disabled).help(say("Enable to check the ZCode Agent CLI and its app-server. Desktop alone is insufficient.", "Включите для проверки ZCode Agent CLI и его app-server. Одной установки Desktop недостаточно.")));
+                } else if p == ProviderKind::ANTIGRAVITY {
+                    rows.push(Item::new(integration, A::Disabled).help(say("Enable to check the official agy CLI. The app and IDE alone do not provide ACP.", "Включите для проверки официального CLI agy. Для ACP недостаточно приложения или IDE.")));
+                } else if p.is_acp() {
                     rows.push(Item::new(integration, A::Disabled).help(say("Enable to check this CLI. Its provider settings and billing apply.", "Включите для проверки CLI. Действуют настройки и тарифы поставщика.")));
                 }
                 continue;
             }
             rows.extend(self.provider_status(p, &target));
-            if !p.is_acp() {
+            if p.managed_cli() {
                 rows.extend(self.installation_rows(p, &target));
             }
             rows.extend(self.sign_in_rows(&scope));
-            if p.is_acp() && self.settings_models(p).is_empty() {
+            if p == ProviderKind::ANTIGRAVITY {
+                rows.push(
+                    Item::new(say("Antigravity CLI settings", "Настройки Antigravity CLI"), A::AuthGuide("https://antigravity.google/docs/cli/reference/"))
+                        .help(say("Manage MCP, skills, hooks, plugins and agents in the CLI. Workspace rules and billing apply.", "Управляйте MCP, навыками, хуками, плагинами и агентами в CLI. Действуют правила проекта и тариф CLI.")),
+                );
+            }
+            if (p.is_acp() || p == ProviderKind::ZCode) && self.settings_models(p).is_empty() {
                 continue;
             }
             rows.push(Item::new(say("Model and effort", "Модель и усилие"), A::Disabled).decor(Decor::Heading));
             let catalogue = self.settings_models(p);
             let current = self.settings.for_new_chat(p, catalogue);
             let (mut model, level) = models::names(l, catalogue, &current);
-            if current.model.is_none() {
+            if let Some(selected) = models::selection(catalogue, current.model.as_deref()).filter(|_| p == ProviderKind::ZCode && current.model.is_some()) {
+                model = models::choice_label(l, p, selected);
+            } else if current.model.is_none() {
                 model = if p.requires_model() {
                     l.t(L::ChooseModel).into()
                 } else if current.awaiting_catalog {
@@ -321,7 +346,7 @@ impl App {
                 ""
             };
             rows.push(picker(FieldKind::Model(p), format!("{} · {}", p.label(), l.t(L::DefaultModel)), &model, hint));
-            if p.is_acp() && !models::selection(catalogue, current.model.as_deref()).is_some_and(|m| !m.efforts.is_empty()) {
+            if (p.is_acp() || p == ProviderKind::ZCode) && !models::selection(catalogue, current.model.as_deref()).is_some_and(|m| !m.efforts.is_empty()) {
                 continue;
             }
             let hint = if !current.awaiting_catalog && !current.available(catalogue) { l.t(L::ChooseModel) } else { "" };

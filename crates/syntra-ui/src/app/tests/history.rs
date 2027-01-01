@@ -629,10 +629,10 @@ fn peer_review_opens_an_editable_request_and_never_sends_it() {
         let panel = Panel::Transfer(id, QuotaScope { login: None, provider: ProviderKind::Claude, target: root.target.clone() });
         a.setup.insert((ProviderKind::Claude, root.target.clone(), None), model_setup("Recipient"));
         a.show(Panel::Chat(id), Rect::default());
-        let item = a.popup.as_ref().unwrap().entries.iter().find(|entry| entry.action == Action::PeerReview(id)).unwrap();
+        let item = a.popup.as_ref().unwrap().entries.iter().find(|entry| entry.action == Action::PeerReview(id, ProviderKind::Claude)).unwrap();
         assert!(item.name.contains("Check with another agent: Claude"));
         a.take_effects();
-        a.run(Action::PeerReview(id), Rect::default(), &mut cx);
+        a.run(Action::PeerReview(id, ProviderKind::Claude), Rect::default(), &mut cx);
         let effects = a.take_effects();
         let [Effect::ReadGit { request, root: asked, query: GitQuery::ReviewBase }] = effects.as_slice() else { panic!("{effects:?}") };
         assert_eq!(asked, &root);

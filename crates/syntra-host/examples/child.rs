@@ -1,10 +1,55 @@
 use std::io::{self, Read, Write};
 use std::process::{Command, ExitCode, Stdio};
 
+fn agy(args: &[String], workers: bool) -> io::Result<ExitCode> {
+    if std::env::var("AGY_CLI_DISABLE_AUTO_UPDATE").as_deref() != Ok("true") {
+        return Ok(ExitCode::FAILURE);
+    }
+    let mode = std::env::var("SYNTRA_AGY_FIXTURE").unwrap_or_default();
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["--version"] => println!("1.6.7"),
+        ["acp", "--help"] => {
+            eprintln!("Usage: agy acp [flags]");
+            if workers {
+                eprintln!("      --process-per-session  Enable workers");
+            }
+        }
+        ["login", "--help"] => eprintln!("Usage: agy login [flags]\n    --status   Check authentication"),
+        ["login", "--status"] => {
+            if mode == "signed-out" {
+                eprintln!("Error: not signed in; run 'agy login' to sign in");
+                return Ok(ExitCode::FAILURE);
+            }
+            let changed = std::env::var_os("SYNTRA_AGY_FIXTURE_CHANGE").is_some_and(|p| std::path::Path::new(&p).is_file());
+            println!("Signed in as {}@example.invalid (Google OAuth).", if changed { "other" } else { "test" });
+        }
+        ["models"] if mode == "denied" => {
+            eprintln!("Error: Eligibility check failed: Your current account is not eligible for Antigravity");
+            return Ok(ExitCode::FAILURE);
+        }
+        ["models"] => println!("gemini-fixture-low\tGemini Fixture (Low)"),
+        ["usage", "--help"] => eprintln!("Usage: agy usage [flags]\n    --json    Shorthand for --output-format json"),
+        ["usage", "--json"] => {
+            if let Some(path) = std::env::var_os("SYNTRA_AGY_FIXTURE_CHANGE") {
+                std::fs::File::create_new(path)?;
+            }
+            let bucket = serde_json::json!({"id":"gemini-5h", "name":"Five Hour Limit", "window":"5h", "remaining_fraction":0.75, "reset_time":"2027-01-02T03:04:05Z"});
+            println!("{}", serde_json::json!({"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[bucket]}]}}}));
+        }
+        ["acp", ..] => println!("{}", args.join(" ")),
+        _ => return Ok(ExitCode::FAILURE),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> io::Result<ExitCode> {
     #[cfg(unix)]
     if let Some(code) = syntra_host::program::run_if_asked() {
         return Ok(code);
+    }
+    let executable = std::env::current_exe()?;
+    if let Some(stem @ ("agy" | "agy-legacy")) = executable.file_stem().and_then(|s| s.to_str()) {
+        return agy(&std::env::args().skip(1).collect::<Vec<_>>(), stem == "agy");
     }
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {

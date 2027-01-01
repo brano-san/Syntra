@@ -332,7 +332,6 @@ struct WorkSlot {
 impl WorkSlot {
     fn matches(&self, row: WorkRow) -> bool {
         match (self.row, row) {
-            (WorkRow::Heading(a, _), WorkRow::Heading(b, _)) => a == b,
             (WorkRow::More(_), WorkRow::More(_)) => true,
             _ => self.row == row,
         }

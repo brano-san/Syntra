@@ -3,6 +3,8 @@ use super::*;
 impl Format {
     pub fn suffix(self, session: &str) -> String {
         match self {
+            Self::ZCode => format!("session/{session}"),
+            Self::Antigravity => format!("antigravity/session/{session}"),
             Self::Kimi => format!("{session}/agents/main/wire.jsonl"),
             Self::Vibe => format!("{session}/messages.jsonl"),
             _ => format!("{session}.jsonl"),
@@ -50,7 +52,7 @@ pub(super) fn vibe_path(rest: &[&str], file: Option<&str>) -> bool {
     matches!(rest,["session",id] if vibe_start(id).is_some()) && matches!(file, None | Some("messages"))
 }
 
-fn date_utc(ms: i64) -> String {
+pub(super) fn date_utc(ms: i64) -> String {
     let day = ms.div_euclid(86_400_000) + 719468;
     let era = day.div_euclid(146097);
     let offset = day.rem_euclid(146097);

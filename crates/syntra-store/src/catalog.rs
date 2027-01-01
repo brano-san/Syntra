@@ -159,7 +159,7 @@ fn create_bound(db: &Connection, m: SessionMeta, inherited: bool) -> Result<()> 
     if let Some(source) = &m.history.source {
         let duplicate = db
             .prepare_cached("SELECT 1 FROM sessions WHERE deleted_ms IS NULL AND target=? AND provider=? AND json_valid(CAST(meta AS TEXT)) AND json_extract(CAST(meta AS TEXT),'$.history.source.session')=? AND json_extract(CAST(meta AS TEXT),'$.history.source.profile')=? AND (?=0 OR json_extract(CAST(meta AS TEXT),'$.history.import_stamp.recovered')=1)")?
-            .exists(params![identity(&m.root.target)?, m.provider.label(), source.session.as_str(), source.profile, m.history.import_stamp.as_ref().is_some_and(|s| s.recovered)])?;
+            .exists(params![identity(&m.root.target)?, storage_provider(m.provider), source.session.as_str(), source.profile, m.history.import_stamp.as_ref().is_some_and(|s| s.recovered)])?;
         if duplicate {
             return Err(Error::AlreadyBound);
         }
@@ -186,7 +186,7 @@ fn create_bound(db: &Connection, m: SessionMeta, inherited: bool) -> Result<()> 
     }
     db.execute(
         "INSERT INTO sessions(id,project,workspace,target,provider,external_id,title,meta,active_ms,position) VALUES(?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(position),0)+1 FROM sessions WHERE project IS ?2 AND deleted_ms IS NULL))",
-        params![m.id.0, project, m.workspace.0, identity(&m.root.target)?, m.provider.label(), m.external_id.as_ref().map(NativeId::as_str), m.title, to_record(&m)?, m.active_ms],
+        params![m.id.0, project, m.workspace.0, identity(&m.root.target)?, storage_provider(m.provider), m.external_id.as_ref().map(NativeId::as_str), m.title, to_record(&m)?, m.active_ms],
     )?;
     title(db, &m)?;
     high(db, m.id.0)
@@ -204,7 +204,7 @@ pub(crate) fn metadata(db: &Connection, id: SessionId) -> Result<SessionMeta> {
 pub fn fork(db: &Connection, parent: SessionId, child: SessionMeta) -> Result<()> {
     let source = metadata(db, parent)?;
     let mut settings = source.settings.clone();
-    if child.history.branch.is_some() && matches!(settings.permissions, syntra_core::command::PermissionMode::Full | syntra_core::command::PermissionMode::AcceptEdits) {
+    if child.history.branch.is_some() && matches!(settings.permissions, syntra_core::command::PermissionMode::Full | syntra_core::command::PermissionMode::Auto | syntra_core::command::PermissionMode::AcceptEdits) {
         settings.permissions = syntra_core::command::PermissionMode::Ask;
     }
     if source.external_id.is_none()
@@ -499,4 +499,12 @@ pub fn history(db: &Connection, meta: SessionMeta, expected: Option<NativeId>) -
     m.history = meta.history;
     db.execute("UPDATE sessions SET external_id=?,meta=? WHERE id=?", (m.external_id.as_ref().map(NativeId::as_str), to_record(&m)?, m.id.0))?;
     Ok(())
+}
+
+fn storage_provider(provider: syntra_core::event::ProviderKind) -> &'static str {
+    if provider == syntra_core::event::ProviderKind::ANTIGRAVITY {
+        "Antigravity CLI"
+    } else {
+        provider.label()
+    }
 }

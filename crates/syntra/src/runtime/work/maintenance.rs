@@ -71,7 +71,7 @@ impl Engine {
                 if preview.is_empty()
                     || self.settings.provider_path(provider, &scope.target).is_some()
                     || installer.command(provider, windows).is_none()
-                    || !matches!((provider, plan.program.as_str()), (ProviderKind::Codex, "codex") | (ProviderKind::Claude, "claude"))
+                    || !matches!((provider, plan.program.as_str()), (ProviderKind::Codex, "codex") | (ProviderKind::Claude, "claude") | (ProviderKind::ANTIGRAVITY, "agy"))
                     || plan.env.iter().any(|(key, _)| key.eq_ignore_ascii_case("PATH"))
                 {
                     return Err(Error::Unsupported);

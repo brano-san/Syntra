@@ -1,0 +1,338 @@
+#![allow(clippy::unwrap_used, clippy::panic)]
+use super::*;
+use syntra_core::target::Target;
+
+const CHAT: SessionId = SessionId(5);
+const LINK: ConnectionId = ConnectionId(12);
+
+fn spec() -> SessionSpec {
+    SessionSpec { cwd: TargetPath { target: Target::Local, path: "/workspace".into() }, settings: ProviderSettings::default(), open: Open::New { wanted: "local".into() } }
+}
+
+fn init() -> Value {
+    serde_json::from_str(include_str!("initialize.json")).unwrap()
+}
+
+fn frame(a: &mut AntigravityAdapter, mut v: Value) -> Outbox {
+    v["jsonrpc"] = json!("2.0");
+    let mut out = Outbox::default();
+    a.line(0, &encode(v), &mut out);
+    out
+}
+
+fn reply(a: &mut AntigravityAdapter, result: Value) -> Outbox {
+    let n = a.acp.pending_serial;
+    frame(a, json!({"id":n,"result":result}))
+}
+
+fn wire(out: &Outbox) -> Value {
+    assert_eq!(out.lines.len(), 1);
+    serde_json::from_slice(&out.lines[0].bytes).unwrap()
+}
+
+fn command(a: &mut AntigravityAdapter, c: AgentCommand) -> Outbox {
+    let mut out = Outbox::default();
+    a.command(1, CHAT, c, &mut out);
+    out
+}
+
+fn send(mode: PermissionMode) -> AgentCommand {
+    AgentCommand::Send { message: "first".into(), text: "first".into(), settings: ProviderSettings { permissions: mode, ..Default::default() }, attachments: vec![] }
+}
+
+fn connect(a: &mut AntigravityAdapter, init: Value) -> Outbox {
+    let mut start = Outbox::default();
+    a.started(0, &mut start);
+    let params = &wire(&start)["params"];
+    assert_eq!(params["protocolVersion"], 1);
+    assert!(params["clientCapabilities"]["fs"].is_null());
+    assert!(params["clientCapabilities"]["terminal"].is_null());
+    assert!(params["clientCapabilities"]["elicitation"]["form"].is_object());
+    reply(a, init)
+}
+
+fn options(model: &str, level: &str, mode: &str) -> Value {
+    json!({"configOptions":[
+        {"id":"model","type":"select","currentValue":model,"options":[{"value":"alpha","name":"First"},{"value":"beta","name":"Second"}]},
+        {"id":"thought_level","type":"select","currentValue":level,"options":[{"value":"low"},{"value":"high"}]},
+        {"id":"mode","type":"select","currentValue":mode,"options":[{"value":"default"},{"value":"accept-edits"},{"value":"plan"},{"value":"auto"},{"value":"full"}]}
+    ]})
+}
+
+fn open(init: Value, mut state: Value) -> (AntigravityAdapter, Outbox) {
+    let mut a = AntigravityAdapter::new(LINK, CHAT, spec());
+    assert_eq!(wire(&connect(&mut a, init))["method"], "session/new");
+    state["sessionId"] = json!("upstream");
+    let ready = reply(&mut a, state);
+    (a, ready)
+}
+
+fn active() -> AntigravityAdapter {
+    let (mut a, _) = open(init(), options("alpha", "low", "default"));
+    assert_eq!(wire(&command(&mut a, send(PermissionMode::Ask)))["method"], "session/prompt");
+    a.written(&NativeId::from("first"), &mut Outbox::default());
+    a
+}
+
+fn steer(a: &mut AntigravityAdapter, id: &str, text: &str) -> Outbox {
+    let turn = a.acp.turn.as_ref().unwrap().id.clone();
+    command(a, AgentCommand::Steer { turn, message: id.into(), text: text.into(), attachments: vec![] })
+}
+
+#[test]
+fn signed_out_probe_is_read_only_and_auth_methods_are_allowlisted() {
+    let mut a = AntigravityAdapter::probe(LINK, CHAT, spec());
+    let mut hello = init();
+    let methods = hello["authMethods"].as_array_mut().unwrap();
+    methods.reverse();
+    methods.push(json!({"id":"unknown","name":"Continue with Google"}));
+    let out = connect(&mut a, hello);
+    let request = wire(&out);
+    assert_eq!(request["method"], "session/list");
+    assert_eq!(request["params"], json!({}));
+    let methods = out.auth_methods.unwrap();
+    assert_eq!(methods.len(), 3);
+    assert_eq!(methods[0].0, "oauth-personal");
+    assert_eq!(out.version.as_deref(), Some("1.6.7"));
+    let signed_out = frame(&mut a, json!({"id":2,"error":{"code":-32000,"message":"Authentication required"}}));
+    assert!(matches!(signed_out.account.as_slice(), [AgentEvent::Disconnected { reason: DisconnectReason::SignedOut, .. }]));
+    assert!(signed_out.lines.is_empty());
+    let mut b = AntigravityAdapter::probe(LINK, CHAT, spec());
+    connect(&mut b, init());
+    let ready = reply(&mut b, json!({"sessions":[{"sessionId":"unrelated"}]}));
+    assert!(ready.lines.is_empty() && ready.account.is_empty());
+    assert!(matches!(&ready.events[0].event,AgentEvent::Ready(r) if r.external_id.as_str() != "unrelated" && r.capabilities.steer && r.capabilities.resume));
+}
+
+#[test]
+fn mismatched_agent_or_protocol_cannot_open_or_authenticate() {
+    for (path, bad) in [("/agentInfo/name", json!("Unknown")), ("/protocolVersion", json!(2))] {
+        let mut hello = init();
+        *hello.pointer_mut(path).unwrap() = bad;
+        let mut a = AntigravityAdapter::new(LINK, CHAT, spec());
+        let rejected = connect(&mut a, hello);
+        assert!(rejected.lines.is_empty() && rejected.auth_methods.is_none());
+        assert!(matches!(rejected.events[0].event, AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, .. }));
+    }
+    let mut old = init();
+    old["agentInfo"]["version"] = json!("0.1.0");
+    let (mut a, _) = open(old, json!({}));
+    command(&mut a, send(PermissionMode::Ask));
+    a.written(&NativeId::from("first"), &mut Outbox::default());
+    assert!(steer(&mut a, "second", "clarify").lines.is_empty());
+}
+
+#[test]
+fn resume_fork_close_and_missing_session_are_independent() {
+    for (open, expected) in [(Open::Resume("exact".into()), "session/resume"), (Open::Fork { source: "exact".into(), last_turn: None }, "session/fork")] {
+        let mut a = AntigravityAdapter::new(LINK, CHAT, SessionSpec { open, ..spec() });
+        let rpc = wire(&connect(&mut a, init()));
+        assert_eq!(rpc["method"], expected);
+        assert_eq!(rpc["params"], json!({"sessionId":"exact","cwd":"/workspace","mcpServers":[]}));
+        let lost = frame(&mut a, json!({"id":2,"error":{"code":-32002}}));
+        assert!(lost.lines.is_empty());
+        assert!(matches!(lost.events[0].event, AgentEvent::Disconnected { reason: DisconnectReason::MissingHistory, resumable: false, .. }));
+    }
+    let mut hello = init();
+    hello["agentCapabilities"]["sessionCapabilities"]["resume"] = Value::Null;
+    let mut a = AntigravityAdapter::new(LINK, CHAT, SessionSpec { open: Open::Resume("exact".into()), ..spec() });
+    assert_eq!(wire(&connect(&mut a, hello))["method"], "session/load");
+    let replay = frame(&mut a, json!({"method":"session/update","params":{"sessionId":"exact","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old"}}}}));
+    assert!(replay.events.is_empty());
+    reply(&mut a, json!({}));
+    let mut end = Outbox::default();
+    a.detach(CHAT, &mut end);
+    assert_eq!(wire(&end)["method"], "session/close");
+    assert_eq!(wire(&end)["params"]["sessionId"], "exact");
+}
+
+#[test]
+fn config_is_acknowledged_in_order_before_a_single_prompt() {
+    let (mut a, ready) = open(init(), options("alpha", "low", "default"));
+    assert!(ready.events.iter().any(|e| matches!(&e.event,AgentEvent::AcpModes(choices) if choices == &[PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::Auto])));
+    assert!(matches!(&ready.account[0],AgentEvent::ModelsListed{models} if models.len()==2 && models[0].label == "First" && models[0].efforts == ["low","high"]));
+    assert!(command(&mut a, send(PermissionMode::Full)).lines.is_empty());
+    let mut c = send(PermissionMode::Auto);
+    if let AgentCommand::Send { settings, .. } = &mut c {
+        settings.model = Some("beta".into());
+        settings.effort = Some("high".into());
+    }
+    let mut out = command(&mut a, c);
+    for (id, value, ack) in [("model", "beta", options("beta", "low", "default")), ("thought_level", "high", options("beta", "high", "default")), ("mode", "auto", options("beta", "high", "auto"))] {
+        assert_eq!(wire(&out)["method"], "session/set_config_option");
+        assert_eq!(wire(&out)["params"], json!({"sessionId":"upstream","configId":id,"value":value}));
+        out = reply(&mut a, ack);
+    }
+    assert_eq!(wire(&out)["method"], "session/prompt");
+    let mut a = active();
+    let unsolicited = frame(&mut a, json!({"method":"session/update","params":{"sessionId":"upstream","update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}}));
+    assert!(matches!(unsolicited.events.last().unwrap().event, AgentEvent::Disconnected { reason: DisconnectReason::PermissionDenied, .. }));
+}
+
+#[test]
+fn modes_cannot_escalate_or_silently_disappear() {
+    for invalid in ["full", "dangerous", "yolo", "unknown"] {
+        let (_, out) = open(init(), options("alpha", "low", invalid));
+        assert!(matches!(out.events[0].event, AgentEvent::Disconnected { .. }));
+    }
+    let (mut a, _) = open(init(), options("alpha", "low", "default"));
+    assert_eq!(wire(&command(&mut a, send(PermissionMode::AcceptEdits)))["params"]["value"], "accept-edits");
+    assert!(reply(&mut a, options("alpha", "low", "default")).lines.is_empty());
+    let (mut a, _) = open(init(), json!({"modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]}}));
+    assert_eq!(wire(&command(&mut a, send(PermissionMode::Plan)))["method"], "session/set_mode");
+    assert_eq!(wire(&reply(&mut a, json!({})))["method"], "session/prompt");
+}
+
+#[test]
+fn session_usage_requires_the_bare_advertised_command_and_the_live_connection() {
+    let (mut a, _) = open(init(), options("alpha", "low", "default"));
+    let slash = |text: &str| AgentCommand::ConfirmedSlash { connection: LINK, message: NativeId::unique(), text: text.into(), settings: ProviderSettings::default() };
+    assert!(command(&mut a, slash("/usage")).lines.is_empty());
+    let names = json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"usage"},{"name":"quota"},{"name":"credits"}]});
+    frame(&mut a, json!({"method":"session/update","params":{"sessionId":"upstream","update":names}}));
+    for text in ["/usage x", "/quota", "/credits", "/login"] {
+        assert!(command(&mut a, slash(text)).lines.is_empty(), "{text}");
+    }
+    let request = wire(&command(&mut a, slash("/usage")));
+    assert_eq!(request["method"], "session/prompt");
+    assert_eq!(request["params"]["prompt"][0]["text"], "/usage");
+}
+
+#[test]
+fn steering_is_turn_bound_and_has_independent_request_ids() {
+    let mut a = active();
+    assert!(steer(&mut a, "bad", "/logout").lines.is_empty());
+    let first = steer(&mut a, "clarify", "clarify");
+    let second = steer(&mut a, "review", "review");
+    assert_eq!(first.lines[0].only_during.as_ref(), Some(&a.acp.turn.as_ref().unwrap().id));
+    assert_eq!(wire(&first)["params"]["sessionId"], "upstream");
+    let ack = json!({"id":wire(&second)["id"],"result":{"stopReason":"end_turn"}});
+    assert!(matches!(&frame(&mut a,ack.clone()).events[0].event,AgentEvent::MessageAccepted {key} if key.as_str()=="review"));
+    assert!(frame(&mut a, ack).events.is_empty());
+    let end = reply(&mut a, json!({"stopReason":"end_turn","usage":{"inputTokens":7,"outputTokens":5,"totalTokens":12}}));
+    assert_eq!(end.events.iter().filter(|e| matches!(e.event, AgentEvent::TurnEnded { .. })).count(), 1);
+    assert!(end.events.iter().any(|e| matches!(&e.event,AgentEvent::MessageUnconfirmed {key} if key.as_str()=="clarify")));
+    assert!(end.events.iter().any(|e| matches!(&e.event,AgentEvent::TurnUsage {usage,..} if usage.total==Some(12))));
+    assert!(frame(&mut a, json!({"id":wire(&first)["id"],"result":{}})).events.is_empty());
+    assert!(a.is_idle());
+}
+
+#[test]
+fn steering_needs_a_positive_ack_and_cannot_mask_lost_history() {
+    for reason in ["refusal", "cancelled", "unknown"] {
+        let mut a = active();
+        let sent = steer(&mut a, "clarify", "clarify");
+        let out = frame(&mut a, json!({"id":wire(&sent)["id"], "result":{"stopReason":reason}}));
+        assert!(out.events.iter().any(|event| matches!(event.event, AgentEvent::MessageUnconfirmed { .. })));
+    }
+    for code in [-32000, -32002] {
+        let mut a = active();
+        let sent = steer(&mut a, "clarify", "clarify");
+        let out = frame(&mut a, json!({"id":wire(&sent)["id"], "error":{"code":code}}));
+        assert!(a.acp.closed);
+        assert!(out.events.iter().any(|event| matches!(event.event, AgentEvent::TurnEnded { .. })));
+    }
+}
+
+#[test]
+fn forms_reject_sensitive_fields_in_multiple_naming_styles() {
+    for name in ["apiKey", "accessToken", "refreshToken", "verificationCode", "oneTimeCode", "oauthCode", "Пароль", "код_подтверждения", "private-key"] {
+        let mut a = active();
+        let out = frame(&mut a, json!({"method":"elicitation/create","id":9,"params":{"sessionId":"upstream","mode":"form","message":"Choose","requestedSchema":{"type":"object","properties":{(name):{"type":"string"}}}}}));
+        assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalRequested(_))), "{name}");
+        assert_eq!(wire(&out)["result"]["action"], "cancel", "{name}");
+    }
+}
+
+#[test]
+fn typed_forms_validate_and_never_resolve_another_request() {
+    let mut a = active();
+    let mut form = json!({"method":"elicitation/create","id":9,"params":{"sessionId":"upstream","mode":"form","message":"Choose the run settings","requestedSchema":{"type":"object","properties":{
+        "count":{"type":"integer","minimum":1,"maximum":4},"tool":{"type":"string","oneOf":[{"const":"cargo","title":"Cargo"}]},"notes":{"type":"string","maxLength":8},"score":{"type":"number"},"active":{"type":"boolean"}
+    },"required":["count","tool","active"]}}});
+    let out = frame(&mut a, form.clone());
+    let AgentEvent::ApprovalRequested(r) = &out.events[0].event else { panic!() };
+    let ApprovalSubject::Questions(q) = &r.subject else { panic!() };
+    assert_eq!(q.len(), 5);
+    assert!(q[3].optional && q[4].optional);
+    form["id"] = json!(10);
+    let other = frame(&mut a, form.clone());
+    let AgentEvent::ApprovalRequested(s) = &other.events[0].event else { panic!() };
+    let submit = |count: &str| AgentCommand::ResolveApproval {
+        id: r.id,
+        option: "accept".into(),
+        answers: Answers([("count".into(), vec![count.into()]), ("tool".into(), vec!["Cargo".into()]), ("score".into(), vec!["0.5".into()]), ("active".into(), vec!["false".into()])].into()),
+        note: None,
+    };
+    for bad in ["0", "5", "3.1", "NaN"] {
+        assert!(command(&mut a, submit(bad)).lines.is_empty());
+    }
+    let sent = wire(&command(&mut a, submit("2")));
+    assert_eq!(sent["id"], 9);
+    assert_eq!(sent["result"]["content"], json!({"count":2,"tool":"cargo","active":false,"score":0.5}));
+    assert!(command(&mut a, submit("2")).lines.is_empty());
+    let deny = command(&mut a, AgentCommand::ResolveApproval { id: s.id, option: "decline".into(), answers: Answers::default(), note: None });
+    assert_eq!(wire(&deny)["id"], 10);
+    form["id"] = json!(11);
+    form["params"]["message"] = json!("Enter your recovery code");
+    assert_eq!(wire(&frame(&mut a, form))["result"]["action"], "cancel");
+}
+
+#[test]
+fn unknown_session_mid_prompt_never_replaces_the_chat() {
+    let mut a = active();
+    let error = frame(&mut a, json!({"id":3,"error":{"code":-32002}}));
+    assert!(error.lines.is_empty());
+    assert!(matches!(error.events.last().unwrap().event, AgentEvent::Disconnected { reason: DisconnectReason::MissingHistory, resumable: false, .. }));
+    assert!(command(&mut a, send(PermissionMode::Ask)).lines.is_empty());
+}
+
+#[test]
+fn media_requires_negotiated_type_and_rejects_oversize_content() {
+    let source = TargetPath { target: Target::Local, path: "/workspace/sample.png".into() };
+    let mut request = send(PermissionMode::Ask);
+    if let AgentCommand::Send { attachments, .. } = &mut request {
+        attachments.push(Attachment { source: source.clone(), image: true, media_type: "image/png".into() });
+    }
+    for (enabled, length) in [(false, 3), (true, (20 << 20) + 1)] {
+        let mut hello = init();
+        hello["agentCapabilities"]["promptCapabilities"]["image"] = json!(enabled);
+        let (mut a, _) = open(hello, json!({}));
+        a.stage_media("first".into(), vec![(source.clone(), vec![1; length])]);
+        let out = command(&mut a, request.clone());
+        assert!(out.lines.is_empty());
+        assert!(matches!(out.events[0].event, AgentEvent::CommandRejected { reason: RejectReason::Unsupported, .. }));
+    }
+}
+
+#[test]
+fn attachment_media_matches_exact_message_path_and_capabilities() {
+    let (mut a, _) = open(init(), json!({}));
+    let mut c = send(PermissionMode::Ask);
+    let file = |name: &str| TargetPath { target: Target::Local, path: format!("/workspace/{name}").into() };
+    let mut media = Vec::new();
+    for (name, kind) in [("shot.png", "image/png"), ("sound.wav", "audio/wav"), ("file.pdf", "application/pdf"), ("clip.mp4", "video/mp4"), ("notes.txt", "text/plain")] {
+        let source = file(name);
+        if kind != "text/plain" {
+            media.push((source.clone(), vec![1, 2, 3]));
+        }
+        if let AgentCommand::Send { attachments, .. } = &mut c {
+            attachments.push(Attachment { source, media_type: kind.into(), image: kind.starts_with("image/") });
+        }
+    }
+    a.stage_media("other".into(), media.clone());
+    assert!(command(&mut a, c.clone()).lines.is_empty());
+    let mut wrong = media.clone();
+    wrong[0].0 = file("extra.png");
+    a.stage_media("first".into(), wrong);
+    assert!(command(&mut a, c.clone()).lines.is_empty());
+    assert!(command(&mut a, c.clone()).lines.is_empty());
+    a.stage_media("first".into(), media);
+    let out = wire(&command(&mut a, c));
+    let parts = out["params"]["prompt"].as_array().unwrap();
+    assert_eq!(parts[1]["type"], "image");
+    assert_eq!(parts[2]["type"], "audio");
+    assert_eq!(parts[3]["resource"]["blob"], "AQID");
+    assert_eq!(parts[4]["resource"]["mimeType"], "video/mp4");
+    assert_eq!(parts[5]["type"], "resource_link");
+}

@@ -40,21 +40,33 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
         }
     };
     let acp = chat.meta.provider.is_acp();
+    let antigravity = chat.meta.provider == ProviderKind::ANTIGRAVITY;
+    if antigravity {
+        if chat.status.ready.as_ref().is_some_and(|r| r.capabilities.fork) && chat.status.link == Link::Ready {
+            add("fork", L::ForkChat, Action::Disabled);
+        }
+        add("tasks", L::Background, Action::Open(Panel::Workers(session, None)));
+        add("mention", L::MentionFiles, Action::Prefill(session, "@".into()));
+        add("pwd", L::SlashPath, Action::Open(Panel::Commands(session, Listing::Path)));
+        add("import", L::Import, Action::OpenImport(Some(chat.meta.project)));
+        if chat.applied().effort.is_some() {
+            add("effort", L::Effort, Action::Open(Panel::Select(session, Selector::Effort)));
+        }
+    }
     let codex = chat.meta.provider == ProviderKind::Codex;
+    let zcode = chat.meta.provider == ProviderKind::ZCode;
     add("new", L::New, Action::New(pane));
     add("model", L::Model, Action::Open(Panel::Select(session, Selector::Effort)));
     if !acp {
         add("effort", L::Effort, Action::Open(Panel::Select(session, Selector::Effort)));
     }
     add("permissions", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
-    if !acp {
+    if !acp && !zcode {
         add("btw", L::SideQuestion, Action::Side(session, side::Op::Open));
-    }
-    if !acp {
         add("usage", L::Quota, Action::Open(Panel::Quota));
     }
     add("config", L::Settings, Action::Open(Panel::Settings));
-    if !acp {
+    if !acp && !zcode {
         add("fast", L::FastUsage, Action::Open(Panel::Select(session, Selector::Effort)));
     }
     add("theme", L::Theme, Action::OpenSettings(preferences::Page::Appearance));
@@ -64,7 +76,7 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
     add("help", L::SlashCommands, Action::Open(Panel::Commands(session, Listing::Help)));
     add("resume", L::Search, Action::Open(Panel::Palette));
     add("status", L::SessionInfo, Action::Open(Panel::Commands(session, Listing::Status)));
-    if !acp {
+    if chat.meta.provider.supports_permission(PermissionMode::Plan) && (!antigravity || chat.status.acp_modes.contains(&PermissionMode::Plan)) {
         add("plan", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
     }
     add("clear", L::ClearChat, Action::Open(Panel::Clear(session)));
@@ -100,8 +112,13 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
         add("settings", L::Settings, Action::Open(Panel::Settings));
         add("continue", L::Search, Action::Open(Panel::Palette));
         add("allowed-tools", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
-        for name in ["cost", "stats"] {
-            add(name, L::Quota, Action::Open(Panel::Quota));
+        if zcode {
+            add("agents", L::SlashAgents, super::native::Report::Agents.open(session));
+            add("mention", L::MentionFiles, Action::Prefill(session, "@".into()));
+        } else {
+            for name in ["cost", "stats"] {
+                add(name, L::Quota, Action::Open(Panel::Quota));
+            }
         }
     }
     if chat.persisted {
@@ -126,7 +143,9 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
     }
     if !acp {
         super::native::extend(chat, pane, l, query, &mut list);
-        super::external::extend(chat, l, query, &mut list);
+        if !zcode {
+            super::external::extend(chat, l, query, &mut list);
+        }
     }
     if let Some(conn) = chat.status.connection.filter(|_| codex && chat.status.link == Link::Ready && "compact".starts_with(query)) {
         list.push(Command::Provider(conn, "compact".into()));
@@ -136,6 +155,8 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
             if !list.iter().any(|cmd| cmd.name() == name)
                 && (if codex {
                     name.starts_with('$')
+                } else if zcode {
+                    name == "compact"
                 } else if acp {
                     syntra_core::command::acp_slash_allowed(name)
                 } else {

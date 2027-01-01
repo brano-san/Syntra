@@ -8,6 +8,7 @@ use syntra_core::event::*;
 use syntra_core::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use syntra_core::phrase;
 
+pub mod antigravity;
 mod config;
 mod delegation;
 mod requests;
@@ -44,16 +45,31 @@ pub fn auth_methods(result: &Value, agent: AcpAgent) -> Option<Vec<(String, Stri
         return None;
     }
     let mut methods = Vec::new();
+    if agent == AcpAgent::Antigravity && !antigravity::identified(result) {
+        return None;
+    }
     for method in items(&result["authMethods"]).iter().take(16) {
         if method.get("type").is_some_and(|t| t != "agent") {
             continue;
         }
         let public = |s: &str| s.len() <= 96 && identifier(s).is_some() && !s.contains("://") && !s.contains(['?', '=', '&']);
         let id = field(method, "id");
-        let name = field(method, "name");
-        if public(id) && public(name) && !methods.iter().any(|(i, _)| i == id) {
+        let name = if agent == AcpAgent::Antigravity {
+            match id {
+                "oauth-personal" => "Continue with Google",
+                "gemini-api-key" => "Gemini API key",
+                "agent-platform" => "Gemini Enterprise Agent Platform",
+                _ => continue,
+            }
+        } else {
+            field(method, "name")
+        };
+        if (agent == AcpAgent::Antigravity || public(id) && public(name)) && !methods.iter().any(|(i, _)| i == id) {
             methods.push((id.to_owned(), name.to_owned()));
         }
+    }
+    if agent == AcpAgent::Antigravity {
+        methods.sort_by_key(|(id, _)| id != "oauth-personal");
     }
     Some(methods)
 }
@@ -117,6 +133,7 @@ enum Request {
     Initialize,
     AuthStatus(bool),
     Open,
+    ProbeList,
     Options,
     Configure(config::Step, config::Prompt),
     Prompt,
@@ -130,11 +147,14 @@ pub struct AcpAdapter {
     probe: bool,
     closed: bool,
     serial: u64,
+    pending_serial: u64,
     request: Option<Request>,
     deadline: Option<Instant>,
     external: Option<NativeId>,
     version: Option<String>,
     capabilities: Capabilities,
+    google: Option<antigravity::Features>,
+    media: Option<antigravity::Media>,
     config: config::Catalog,
     commands: Vec<String>,
     command_revision: u64,
@@ -157,11 +177,14 @@ impl AcpAdapter {
             probe: false,
             closed: false,
             serial: 0,
+            pending_serial: 0,
             request: None,
             deadline: None,
             external: None,
             version: None,
             capabilities: Capabilities::default(),
+            google: None,
+            media: None,
             config: config::Catalog::default(),
             commands: vec![],
             command_revision: 0,
@@ -210,10 +233,13 @@ impl AcpAdapter {
         self.deadline = match request {
             Request::Prompt => None,
             Request::Open => Some(Instant::now() + Duration::from_secs(60)),
-            Request::Initialize | Request::AuthStatus(_) | Request::Options | Request::Configure(..) => Some(Instant::now() + Duration::from_secs(30)),
+            Request::Initialize | Request::AuthStatus(_) | Request::Options | Request::ProbeList | Request::Configure(..) => Some(Instant::now() + Duration::from_secs(30)),
         };
         self.serial += 1;
-        let bytes = encode(json!({"jsonrpc":"2.0","id":self.serial,"method":method,"params":params}));
+        self.pending_serial = self.serial;
+        let mut frame = json!({"jsonrpc":"2.0","id":self.serial,"method":method});
+        frame["params"] = params;
+        let bytes = encode(frame);
         if let Some(turn) = &self.turn {
             if let Some((name, _)) = &turn.slash {
                 out.write_slash(self.session, Some(turn.message.clone()), name, bytes);
@@ -244,6 +270,12 @@ impl AcpAdapter {
         self.version = identifier(field(&result["agentInfo"], "version")).map(str::to_owned);
         self.capabilities =
             Capabilities { interrupt: true, approvals: true, resume: resume || caps["loadSession"] == true, fork: session["fork"].is_object(), images: self.agent == AcpAgent::OpenCode && caps["promptCapabilities"]["image"] == true, ..Capabilities::default() };
+        if let Some(features) = self.google.as_mut() {
+            if !features.negotiate(result, &mut self.capabilities, out) {
+                self.disconnect(DisconnectReason::ProtocolError, antigravity::WRONG_CLI, out);
+                return;
+            }
+        }
         let options = session["options"].is_object();
         if self.probe && caps["auth"]["status"].is_object() {
             self.call(Request::AuthStatus(options), "auth/status", json!({}), out);
@@ -260,6 +292,14 @@ impl AcpAdapter {
         }
         if self.probe && options {
             self.call(Request::Options, "session/options", json!({"cwd":cwd}), out);
+            return;
+        }
+        if self.probe && self.google.is_some() {
+            if self.google.is_some_and(|g| g.list) {
+                self.call(Request::ProbeList, "session/list", json!({}), out);
+            } else {
+                self.disconnect(DisconnectReason::ProtocolError, antigravity::NO_PROBE, out);
+            }
             return;
         }
         let mut params = json!({"cwd":cwd,"mcpServers":[]});
@@ -327,6 +367,15 @@ impl AcpAdapter {
 
     fn failure(&mut self, request: Request, error: &Value, out: &mut Outbox) {
         let code = error["code"].as_i64();
+        if self.google.is_some() && code == Some(-32002) && !self.probe && self.external.is_some() {
+            match request {
+                Request::Configure(_, prompt) => self.reject(out, Some(prompt.message), RejectReason::Refused, Some(HISTORY)),
+                Request::Prompt => self.finish(TurnOutcome::Failed { message: HISTORY.into() }, out),
+                _ => {}
+            }
+            self.disconnect(DisconnectReason::MissingHistory, HISTORY, out);
+            return;
+        }
         let http = error["data"]["status"].as_u64();
         let auth = code == Some(-32000) || http == Some(401);
         let cause = if auth { AUTH } else { http.and_then(crate::diagnostic::http).or_else(|| crate::diagnostic::cause(field(error, "message"))).unwrap_or(FAILED) };
@@ -346,6 +395,17 @@ impl AcpAdapter {
         if auth {
             self.disconnect(DisconnectReason::SignedOut, AUTH, out)
         }
+    }
+
+    fn decode(&mut self, line: &[u8], out: &mut Outbox) -> Option<Value> {
+        if self.closed || line.iter().all(u8::is_ascii_whitespace) {
+            return None;
+        }
+        if line.len() > 8 << 20 {
+            self.disconnect(DisconnectReason::ProtocolError, LIMIT, out);
+            return None;
+        }
+        serde_json::from_slice(line).map_err(|_| self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out)).ok()
     }
 
     fn receive(&mut self, mut v: Value, out: &mut Outbox) {
@@ -382,7 +442,7 @@ impl AcpAdapter {
             }
             return;
         }
-        if v["id"].as_u64() != Some(self.serial) {
+        if v["id"].as_u64() != Some(self.pending_serial) {
             return;
         }
         let Some(request) = self.request.take() else { return };
@@ -409,6 +469,12 @@ impl AcpAdapter {
                     }
                 }
                 Request::Open => self.opened(result, false, out),
+                Request::ProbeList if result["sessions"].is_array() => {
+                    let external_id = NativeId::unique();
+                    self.external = Some(external_id.clone());
+                    self.emit(out, AgentEvent::Ready(SessionReady { external_id, settings: ProviderSettings::default(), cwd: self.spec.cwd.path.to_string(), executable: None, provider_version: self.version.clone(), capabilities: self.capabilities }));
+                }
+                Request::ProbeList => self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out),
                 Request::Options => self.opened(result, true, out),
                 Request::Configure(step, prompt) => self.configured(step, prompt, result, out),
                 Request::Prompt => self.completed(result, out),
@@ -518,16 +584,8 @@ impl Adapter for AcpAdapter {
     }
     fn refresh_account(&mut self, _: i64, _: &mut Outbox) {}
     fn line(&mut self, _: i64, line: &[u8], out: &mut Outbox) {
-        if self.closed || line.iter().all(u8::is_ascii_whitespace) {
-            return;
-        }
-        if line.len() > 8 << 20 {
-            self.disconnect(DisconnectReason::ProtocolError, LIMIT, out);
-            return;
-        }
-        match serde_json::from_slice(line) {
-            Ok(frame) => self.receive(frame, out),
-            Err(_) => self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out),
+        if let Some(frame) = self.decode(line, out) {
+            self.receive(frame, out);
         }
     }
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {

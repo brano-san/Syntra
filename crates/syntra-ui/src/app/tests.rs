@@ -42,6 +42,7 @@ mod gallery;
 mod notification_routes;
 mod icons;
 mod providers;
+mod zcode;
 mod accounts;
 mod desktop;
 mod accessibility;
@@ -192,7 +193,7 @@ fn project(i: u64, name: &str) -> Project {
 fn quotas() -> QuotaCache {
     let mut q = QuotaCache::default();
     let now = now_ms();
-    for (i, p) in ProviderKind::ALL.into_iter().enumerate() {
+    for (i, p) in Settings::default().quota_providers().enumerate() {
         let buckets = [(300, 12. + 60. * i as f32, 130), (10080, 21. + 70. * i as f32, 2880)]
             .map(|(minutes, used, after)| QuotaBucket { id: minutes.to_string(), name: None, window_minutes: Some(minutes), used_percent: Some(used), status: BucketStatus::Normal, resets_at_ms: Some(now + after * 60000) })
             .to_vec();

@@ -231,6 +231,7 @@ enum Panel {
     Accounts(Option<SessionId>),
     Login(QuotaScope),
     RenameLogin(QuotaScope),
+    WslProgram(ProviderKind, Target),
     EndUnconfirmed(SessionId, ConnectionId, NativeId),
     Clear(SessionId),
     Delete(SessionId),
@@ -313,12 +314,11 @@ enum Action {
     Diff(u64, diff::Step),
     ClearFinished,
     FoldWorking,
-    FoldWorkGroup(navigation::WorkGroup),
     SendShared(Arc<shared_folder::Review>),
     Filter(palette::Choice),
     WorkerControl(workers::Op),
     ProjectFolder(TargetPath),
-    PeerReview(SessionId),
+    PeerReview(SessionId, ProviderKind),
     Add(Option<ProjectId>),
     Icon(ProjectId, bool),
     RefreshIcon(ProjectId),
@@ -515,7 +515,7 @@ impl Popup {
             || self.viewer.as_ref().is_some_and(|v| v.find)
             || matches!(&self.kind,Panel::Turn(r) if r.editable())
             || matches!(&self.kind,Panel::Utility(d) if d.input)
-            || matches!(self.kind, Panel::Context(_) | Panel::Transfer(..) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
+            || matches!(self.kind, Panel::Context(_) | Panel::Transfer(..) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_) | Panel::WslProgram(..))
     }
 }
 enum Request {
@@ -791,7 +791,7 @@ pub struct App {
     resets: quota::Reminders,
     phone: PhoneStatus,
     exporting: Option<(SessionId, u64, u64)>,
-    peer_review: Option<(SessionId, u64)>,
+    peer_review: Option<(SessionId, QuotaScope, u64)>,
     zone: crate::zone::Zone,
     icons: HashMap<ProjectId, resources::ProjectIcon>,
     icon_info: HashMap<ProjectId, IconInfo>,

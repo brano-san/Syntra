@@ -119,6 +119,7 @@ impl Engine {
         let phase = match (&method, scope.provider) {
             (AuthMethod::Browser, ProviderKind::Codex) | (AuthMethod::Agent(_), ProviderKind::Acp(_)) => Phase::Initialize,
             (AuthMethod::Terminal, ProviderKind::Claude) | (AuthMethod::Device, ProviderKind::Codex) => Phase::Status(false),
+            (AuthMethod::Terminal, ProviderKind::ZCode) => Phase::Terminal,
             (AuthMethod::Terminal, ProviderKind::Acp(agent)) if !matches!(agent, AcpAgent::DeepSeek | AcpAgent::Vibe) => Phase::Terminal,
             _ => {
                 self.emit(Update::Authentication { request, result: Status::Unsupported });
@@ -129,6 +130,12 @@ impl Engine {
         if !self.auth_valid(&login) || login.executable.is_empty() {
             self.emit(Update::Authentication { request, result: Status::Changed });
             return;
+        }
+        if login.scope.provider == ProviderKind::ANTIGRAVITY {
+            let connections: Vec<_> = self.processes.iter().filter_map(|(&id, p)| (p.scope == login.scope).then_some(id)).collect();
+            for id in connections {
+                self.stop(id, DisconnectReason::Requested, String::new());
+            }
         }
         self.launch_auth(login);
     }
@@ -158,22 +165,37 @@ impl Engine {
         let result = if login.phase == Phase::Terminal {
             login.deadline = self.now + Duration::from_secs(300);
             let args = match provider {
+                ProviderKind::ZCode => vec!["login"],
                 ProviderKind::Claude => vec!["auth", "login"],
                 ProviderKind::Codex => vec!["login", "--device-auth"],
                 ProviderKind::Acp(AcpAgent::OpenCode | AcpAgent::Devin | AcpAgent::Mimo) => vec!["auth", "login"],
                 ProviderKind::Acp(AcpAgent::MiniMax | AcpAgent::Grok | AcpAgent::Antigravity) => vec!["login"],
                 ProviderKind::Acp(_) => vec![],
             };
+            if provider == ProviderKind::ANTIGRAVITY && !scope.target.is_local() {
+                plan.env.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), Some("true".into())));
+            }
             let launch = Launch { program: Program::Named(plan.program), cwd: plan.cwd, env: plan.env, args: args.into_iter().map(str::to_owned).collect() };
             let expected = login.executable.clone();
             let target = scope.target.clone();
             let port = self.ports.work.clone();
             self.pool.login_worker(connection, move |cancel| {
                 cancel.check()?;
-                if !target.is_local() && !matches!(port.request(&target,Request::Resolve{launch:launch.clone()},cancel)?,Reply::Resolved{executable,..} if executable==expected) {
-                    return Err(Error::TargetMismatch);
-                }
-                if !syntra_host::program::interactive_login(&target, &expected, launch, || cancel.check().is_err())? {
+                let (executable, launch) = if target.is_local() {
+                    (expected, launch)
+                } else if provider == ProviderKind::ZCode {
+                    let Reply::ZCodeLogin { launcher, executable, launch } = port.request(&target, Request::PrepareZCodeLogin(launch), cancel)? else { return Err(Error::TargetMismatch) };
+                    if launcher != expected || !executable.starts_with('/') || launch.args.last().is_none_or(|s| s != "login") {
+                        return Err(Error::TargetMismatch);
+                    }
+                    (executable, launch)
+                } else {
+                    if !matches!(port.request(&target, Request::Resolve { launch: launch.clone() }, cancel)?, Reply::Resolved { executable, .. } if executable == expected) {
+                        return Err(Error::TargetMismatch);
+                    }
+                    (expected, launch)
+                };
+                if !syntra_host::program::interactive_login(&target, &executable, launch, || cancel.check().is_err())? {
                     return Err(Error::Cancelled);
                 }
                 Ok(())
@@ -195,7 +217,7 @@ impl Engine {
         } else if a.phase == Phase::Terminal {
             if !success {
                 self.finish_auth(connection, Status::Failed);
-            } else if a.scope.provider.is_acp() {
+            } else if a.scope.provider.is_acp() || a.scope.provider == ProviderKind::ZCode {
                 self.finish_auth(connection, Status::Recheck);
             } else if let Some(mut login) = self.auth.remove(&connection) {
                 login.phase = Phase::Status(true);

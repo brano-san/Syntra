@@ -17,6 +17,7 @@ struct Cached {
 #[derive(Default)]
 pub(crate) struct PreviewCache {
     entries: HashMap<TargetPath, Cached>,
+    zcode: HashMap<TargetPath, RecentListing>,
     bytes: usize,
 }
 
@@ -24,7 +25,28 @@ pub(super) fn weight(row: &Preview) -> usize {
     row.title.len() + row.file.path.len() + row.source.directory.len() + 512
 }
 
+struct RecentListing {
+    launcher: Option<String>,
+    profile: u64,
+    at: Instant,
+    listing: Listing,
+    bytes: usize,
+}
+
 impl PreviewCache {
+    pub(super) fn zcode_scan(&mut self, roots: &Roots, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Listing> {
+        self.zcode.retain(|_, entry| entry.at.elapsed() < Duration::from_secs(30));
+        if let Some(entry) = self.zcode.get(&roots.root).filter(|entry| entry.launcher == roots.launcher && entry.profile == roots.profile) {
+            return Ok(entry.listing.clone());
+        }
+        let listing = roots.zcode_listing(port, cancel, None)?;
+        let bytes = listing.rows.iter().map(|row| weight(row)).sum::<usize>() + 512;
+        if self.zcode.len() < 16 && self.zcode.values().map(|entry| entry.bytes).sum::<usize>() + bytes <= MAX_LIST_BYTES / 4 {
+            self.zcode.insert(roots.root.clone(), RecentListing { launcher: roots.launcher.clone(), profile: roots.profile, at: Instant::now(), listing: listing.clone(), bytes });
+        }
+        Ok(listing)
+    }
+
     fn retain_seen(&mut self) {
         self.entries.retain(|_, entry| {
             if entry.seen {
@@ -81,6 +103,7 @@ impl Roots {
 
 pub(crate) struct Discovery {
     homes: Vec<TargetPath>,
+    launchers: HashMap<(Target, ProviderKind), String>,
     providers: Vec<ProviderKind>,
     known: HashSet<(Target, ProviderKind, Option<u64>, NativeId)>,
 }
@@ -111,7 +134,15 @@ impl Engine {
                 known.insert((meta.root.target.clone(), meta.provider, None, id.clone()));
             }
         }
-        Box::new(Discovery { homes, providers, known })
+        let mut launchers = HashMap::new();
+        for target in targets {
+            for provider in [ProviderKind::ZCode, ProviderKind::ANTIGRAVITY] {
+                if let Some(path) = self.settings.provider_path(provider, target) {
+                    launchers.insert((target.clone(), provider), path.to_owned());
+                }
+            }
+        }
+        Box::new(Discovery { homes, providers, known, launchers })
     }
 }
 
@@ -129,7 +160,7 @@ impl Discovery {
                 if budget.exhausted() {
                     break;
                 }
-                let result = Roots::new(home.clone(), provider, port, cancel).and_then(|roots| roots.scan_matching(port, cancel, None, &mut budget));
+                let result = Roots::new(home.clone(), provider, port, cancel).and_then(|roots| roots.with_launcher(self.launchers.get(&(target.clone(), provider)).cloned()).scan_matching(port, cancel, None, &mut budget));
                 let listing = match result {
                     Ok(listing) => listing,
                     Err(Error::Cancelled) => return Err(Error::Cancelled),

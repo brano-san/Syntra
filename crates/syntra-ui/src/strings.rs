@@ -396,6 +396,7 @@ StaleCatalogue:"Model list is out of date","Список моделей уста
 Accounts:"Accounts","Аккаунты";
 AccountChanged:"Account changed. Check models","Аккаунт сменился. Проверьте модели";
 CliMissing:"CLI not found","CLI не найден";
+WslProgram:"Absolute path to the CLI in WSL","Полный путь к CLI внутри WSL";
 DesktopDetected:"Desktop detected","Обнаружено приложение";
 IncompatibleCli:"Incompatible CLI","Несовместимый CLI";
 CliForeign:"Windows CLI found in WSL","В WSL найден CLI Windows";
@@ -601,6 +602,7 @@ impl Lang {
     }
     pub fn permission(self, p: PermissionMode) -> &'static str {
         self.t(match p {
+            PermissionMode::Auto => return if self.0 { "Авто" } else { "Auto" },
             PermissionMode::Full => Full,
             PermissionMode::Ask => Ask,
             PermissionMode::AcceptEdits => Accept,
@@ -639,6 +641,7 @@ impl Lang {
             PermissionMode::AcceptEdits => ("Accept file edits automatically. Commands may still need approval.", "Принимать правки файлов автоматически. Для команд может понадобиться разрешение."),
             PermissionMode::Plan => ("Explore the project and propose a plan before editing.", "Изучить проект и предложить план до внесения правок."),
             PermissionMode::ReadOnly => ("Read files without changing them.", "Читать файлы без внесения изменений."),
+            PermissionMode::Auto => ("The CLI can approve routine actions. Consequential actions may still need your approval.", "CLI может разрешать обычные действия автоматически. Для ответственных действий может понадобиться ваше разрешение."),
             PermissionMode::Full => return self.t(FullWarning),
         };
         if self.0 {

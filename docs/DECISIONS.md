@@ -178,3 +178,7 @@ The Windows text provider uses the same unicode-segmentation package (MIT OR Apa
 Повторный запуск передаёт уже открытому или работающему в фоне окну просьбу показаться через абстрактный сокет Unix. Имя сокета зависит от папки данных и пользователя, поэтому разные профили не мешают друг другу. Обе стороны проверяют владельца соединения. По сокету проходит лишь разрешение на активацию от рабочего стола. Единоличный доступ к данным по-прежнему обеспечивает блокировка базы. D-Bus для этого не используется, чтобы повторный запуск работал и без сессионной шины.
 
 В Wayland окно нельзя вывести вперёд без протокола `xdg-activation-v1`, а winit 0.31.0-beta.5 не позволяет применить чужое разрешение к своему окну. Поэтому `syntra-linux` напрямую использует `wayland-client` 0.31 и `wayland-protocols` 0.32 (обе MIT). Они уже входили в Cargo.lock через winit, новых пакетов нет.
+
+## Google Antigravity · 2027-01-01
+
+[Process ownership decision](providers/antigravity-server.md) and [coverage matrix](providers/antigravity.md). Keep the existing identity for serialized settings and store keys. The dedicated adapter uses the existing ACP implementation. The lab adds the workspace's own `syntra-providers` as a development dependency solely to run the real adapter against isolated subprocesses. No third-party package or new license is introduced.

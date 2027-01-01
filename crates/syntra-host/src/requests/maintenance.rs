@@ -2,6 +2,8 @@ use super::*;
 use syntra_core::event::ProviderKind;
 use syntra_core::maintenance::{version, Issue, Method, Report, Ticket, NPM_STAGE_TIMEOUT};
 
+const ANTIGRAVITY: ProviderKind = ProviderKind::Acp(syntra_core::event::AcpAgent::Antigravity);
+
 mod install;
 pub(super) use install::{install, inventory};
 mod npm;
@@ -28,6 +30,13 @@ impl Installation {
     fn detect(provider: ProviderKind, exe: &str, installed: &str, launch: &Launch) -> Self {
         let path = Path::new(exe);
         let home = Path::new(&launch.cwd);
+        if provider == ANTIGRAVITY {
+            #[cfg(windows)]
+            let standard = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| p.join("agy/bin/agy.exe"));
+            #[cfg(unix)]
+            let standard = Some(home.join(".local/bin/agy"));
+            return if standard.as_deref() == Some(path) && path.symlink_metadata().is_ok_and(|meta| meta.is_file() && !files::linked(&meta)) { Self::Native } else { Self::Other };
+        }
         if provider == ProviderKind::Claude && version(installed).is_some() {
             let release = home.join(".local/share/claude/versions").join(installed);
             #[cfg(unix)]
@@ -57,25 +66,30 @@ fn variable(launch: &Launch, key: &str) -> Option<String> {
 }
 
 fn prepare(mut launch: Launch, provider: ProviderKind, refresh: bool) -> Result<(String, Launch), HostError> {
+    launch.args.clear();
     let exe = resolve::prepare_default(&mut launch, refresh)?;
     let home = resolve::facts().home;
     if !Path::new(&home).is_absolute() || exe.len() > 32768 || exe.chars().any(char::is_control) {
         return Err(HostError::new(HostErrorKind::Unsupported, "invalid home folder"));
     }
     let mut env = vec![("PATH".into(), variable(&launch, "PATH"))];
+    if provider == ProviderKind::ZCode {
+        env.push(("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE".into(), variable(&launch, "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE")));
+    }
     if provider == ProviderKind::Claude {
         env.push(("CLAUDE_CONFIG_DIR".into(), variable(&launch, "CLAUDE_CONFIG_DIR")));
     }
     launch.env = env;
     launch.cwd = home;
-    launch.args.clear();
     Ok((exe, launch))
 }
 
 pub(crate) fn parse_version(provider: ProviderKind, output: &[u8]) -> Option<String> {
     let line = std::str::from_utf8(output).ok()?.trim();
     let value = match provider {
+        ANTIGRAVITY => line,
         ProviderKind::Acp(_) => return None,
+        ProviderKind::ZCode => line,
         ProviderKind::Codex => line.strip_prefix("codex-cli ").or_else(|| line.strip_prefix("codex "))?,
         ProviderKind::Claude => line.strip_suffix(" (Claude Code)")?,
     };
@@ -95,11 +109,15 @@ fn inspect(launch: Launch, provider: ProviderKind, refresh: bool, stop: &AtomicB
     let (executable, launch) = prepare(launch, provider, refresh)?;
     let mut probe = launch.clone();
     probe.args.push("--version".into());
+    if provider == ANTIGRAVITY {
+        probe.env.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), Some("true".into())));
+    }
     probe.env.push(("DISABLE_UPDATES".into(), Some("1".into())));
     let installed = process::isolated(&executable, &probe, 1024, Duration::from_secs(8), stop).ok().and_then(|output| parse_version(provider, &output));
     check(stop)?;
     let installation = installed.as_deref().map_or(Installation::Other, |value| Installation::detect(provider, &executable, value, &launch));
     let method = installation.method();
+    let executable = resolve::launcher(&launch, &executable).to_owned();
     let mut report = Report { executable, installed, latest: None, method, channel: None, issue: None, ticket: None };
     match report.installed.as_deref() {
         None => report.issue = Some(Issue::Version),
@@ -151,7 +169,7 @@ fn download_command(exe: &str, cache: &Launch, prefix: &Path, mut report: Report
 }
 
 pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticket>, download: bool, stop: &AtomicBool) -> Result<Reply, HostError> {
-    if provider.is_acp() || download && install.is_none_or(|t| t.method != Method::Npm) {
+    if provider.is_acp() && (provider != ANTIGRAVITY || !launch.antigravity() || download) || download && install.is_none_or(|t| t.method != Method::Npm) {
         return Err(HostError::new(HostErrorKind::Unsupported, "unsupported installation"));
     }
     let reply = |report| Ok(Reply::Maintenance(Box::new(report)));

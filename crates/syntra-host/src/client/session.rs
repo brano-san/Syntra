@@ -193,6 +193,18 @@ impl Session {
                 self.message(msg.for_version(transport.version.load(Ordering::Acquire)))?;
             } else if Some(index) == command {
                 match op.recv(&commands) {
+                    Ok(Action::Frame(ToHost::Spawn { process, ref launch } | ToHost::Probe { process, ref launch })) if launch.antigravity() && transport.version.load(Ordering::Acquire) < ANTIGRAVITY_VERSION => {
+                        self.message(FromHost::SpawnFailed { process, error: HostError::new(HostErrorKind::Unsupported, "incompatible host protocol") })?;
+                    }
+                    Ok(Action::Frame(ToHost::Request { id, ref request })) if request.needs_antigravity() && transport.version.load(Ordering::Acquire) < ANTIGRAVITY_VERSION => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) })?;
+                    }
+                    Ok(Action::Frame(ToHost::Spawn { process, ref launch } | ToHost::Probe { process, ref launch })) if launch.zcode() && transport.version.load(Ordering::Acquire) < ZCODE_VERSION => {
+                        self.message(FromHost::SpawnFailed { process, error: HostError::new(HostErrorKind::Unsupported, "incompatible host protocol") })?;
+                    }
+                    Ok(Action::Frame(ToHost::Request { id, ref request })) if request.needs_zcode() && transport.version.load(Ordering::Acquire) < ZCODE_VERSION => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) })?;
+                    }
                     Ok(Action::Frame(ToHost::Request { id, request: Request::ReadProfileImage { .. } })) if transport.version.load(Ordering::Acquire) < 11 => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Profile images require host protocol 11")) })?;
                     }

@@ -31,6 +31,10 @@ pub(super) struct Process {
     pub executable: Option<String>,
     pub setup: ProviderSetup,
     pub signed_out: bool,
+    pub agy_account: Option<u64>,
+    pub agy_changed: bool,
+    pub agy_job: Option<u64>,
+    pub agy_override: Option<String>,
     pub urgent: VecDeque<Line>,
     pub normal: VecDeque<Line>,
     pub bytes: usize,
@@ -38,7 +42,7 @@ pub(super) struct Process {
     pub deferred: VecDeque<SessionId>,
     pub samples: VecDeque<(Option<ConnectionId>, Vec<u8>)>,
     idle_since: Option<Instant>,
-    account_until: Option<Instant>,
+    pub account_until: Option<Instant>,
     prepared_until: Option<Instant>,
     pub probe_since: Instant,
     pub probe_until: Option<Instant>,
@@ -55,12 +59,19 @@ struct PendingWrites {
 }
 
 impl Process {
+    pub(super) fn account_tag(&self) -> Option<u64> {
+        self.agy_account.or_else(|| self.adapter.account_tag())
+    }
+
     pub(super) fn account_error(&self, expected: Option<u64>) -> Option<DisconnectReason> {
         if self.signed_out {
             return Some(DisconnectReason::SignedOut);
         }
+        if self.agy_changed {
+            return Some(DisconnectReason::AccountMismatch);
+        }
         let expected = expected?;
-        match self.adapter.account_tag() {
+        match self.account_tag() {
             Some(current) if expected == current || self.adapter.legacy_account_tag() == Some(expected) => None,
             Some(_) => Some(DisconnectReason::AccountMismatch),
             None => Some(DisconnectReason::HistoryUnverified),
@@ -70,6 +81,7 @@ impl Process {
     pub(super) fn setup_status(&self) -> ProviderSetup {
         if self.signed_out {
             let command = match self.scope.provider {
+                ProviderKind::ZCode => "zcode login".into(),
                 ProviderKind::Acp(a) => a.login_command(),
                 ProviderKind::Claude => "claude auth login".into(),
                 ProviderKind::Codex => "codex login".into(),
@@ -124,7 +136,7 @@ impl Process {
 }
 
 pub(super) fn reopen(meta: &SessionMeta, external: &NativeId) -> Open {
-    if meta.provider == ProviderKind::Claude && meta.history.claude_unwritten {
+    if matches!(meta.provider, ProviderKind::Claude | ProviderKind::ZCode) && meta.history.deferred_creation {
         Open::New { wanted: external.clone() }
     } else {
         Open::Resume(external.clone())
@@ -137,7 +149,10 @@ impl Engine {
             || self.sessions.iter().any(|(id, s)| {
                 *id != session
                     && s.scope() == *scope
-                    && (s.meta.external_id.as_ref() == Some(external) || s.binding.as_ref() == Some(external) || matches!(&s.open,Open::Resume(key) if key==external) || (scope.provider == ProviderKind::Claude && matches!(&s.open,Open::New{wanted} if wanted==external)))
+                    && (s.meta.external_id.as_ref() == Some(external)
+                        || s.binding.as_ref() == Some(external)
+                        || matches!(&s.open,Open::Resume(key) if key==external)
+                        || (matches!(scope.provider, ProviderKind::Claude | ProviderKind::ZCode) && matches!(&s.open,Open::New{wanted} if wanted==external)))
             })
     }
 
@@ -249,7 +264,7 @@ impl Engine {
         if !self.settings.accepts_login(&scope) || !self.settings.enabled(scope.provider) || self.closing.is_some() {
             return;
         }
-        if !scope.provider.is_acp() && self.processes.values().any(|p| p.scope == scope && p.can_refresh()) {
+        if matches!(scope.provider, ProviderKind::Claude | ProviderKind::Codex) && self.processes.values().any(|p| p.scope == scope && p.can_refresh()) {
             self.refresh_cli_path(&scope);
             self.read_usage(scope, true);
         } else if !self.processes.values().any(|p| p.scope == scope && (!p.initialized || p.probe_until.is_some())) {
@@ -277,7 +292,7 @@ impl Engine {
 
     pub(super) fn setup_providers(&mut self, target: Target, refresh_path: bool) {
         syntra_gfx::diagnostics::event(if target.is_local() { "provider.check" } else { "wsl.provider_check" }, 0);
-        for provider in ProviderKind::ALL {
+        for provider in ProviderKind::ALL.into_iter().chain([ProviderKind::ANTIGRAVITY]) {
             if !self.settings.enabled(provider) {
                 continue;
             }
@@ -423,6 +438,10 @@ impl Engine {
                     executable: None,
                     setup: ProviderSetup::Checking,
                     signed_out: false,
+                    agy_account: None,
+                    agy_changed: false,
+                    agy_job: None,
+                    agy_override: None,
                     urgent: VecDeque::new(),
                     normal: VecDeque::new(),
                     bytes: 0,
@@ -528,6 +547,9 @@ impl Engine {
                 p.adapter.set_probe_cwd(&facts.home);
             }
         }
+        if p.scope.provider == ProviderKind::ANTIGRAVITY {
+            p.agy_override = self.settings.provider_path(p.scope.provider, &p.scope.target).map(str::to_owned);
+        }
         if p.scope.provider == ProviderKind::Claude && p.probe_until.is_none() {
             p.adapter.set_prompt_suggestions(self.settings.prompt_suggestions);
         }
@@ -626,6 +648,9 @@ impl Engine {
                 });
             }
             if p.members.is_empty() && reason != DisconnectReason::StopUnconfirmed {
+                if reason == DisconnectReason::Requested && p.scope.provider == ProviderKind::ANTIGRAVITY && p.executable.is_some() && p.adapter.is_idle() {
+                    self.call(conn, |adapter, out| adapter.detach(id, out));
+                }
                 self.stop(conn, reason, String::new());
             } else if p.executable.is_some() {
                 self.call(conn, |a, out| a.detach(id, out));
@@ -637,11 +662,26 @@ impl Engine {
         self.continuation_lost(id, conn);
         self.abort_review(id);
         let reason = if self.closing.is_some() && reason == DisconnectReason::ProcessExited { DisconnectReason::Requested } else { self.history_lost(id, conn, reason) };
-        let detail = self.local(&detail);
+        let mut detail = self.local(&detail);
+        if matches!(reason, DisconnectReason::TargetLost | DisconnectReason::ProcessExited | DisconnectReason::ProtocolError | DisconnectReason::StopUnconfirmed)
+            && self
+                .sessions
+                .get(&id)
+                .is_some_and(|s| s.meta.provider == ProviderKind::ANTIGRAVITY && (s.state.status().turn.is_some() || writes.in_flight == Some(id) || s.state.status().last_finished_turn.is_some() && s.state.status().last_outcome == Some(TurnOutcome::Unknown)))
+        {
+            if !detail.is_empty() {
+                detail.push(' ');
+            }
+            let notice = self.local(phrase!("Delivery or execution is uncertain. Check Antigravity history before retrying.", "Доставка или выполнение не подтверждены. Перед повтором проверьте историю Antigravity."));
+            if let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) {
+                slot.state.note(self.ms, &notice);
+            }
+            detail.push_str(&notice);
+        }
         let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
-        let uncertain_first_write = slot.meta.history.claude_unwritten && writes.in_flight == Some(id);
+        let uncertain_first_write = slot.meta.history.deferred_creation && writes.in_flight == Some(id);
         if uncertain_first_write {
-            Arc::make_mut(&mut slot.meta.history).claude_unwritten = false;
+            Arc::make_mut(&mut slot.meta.history).deferred_creation = false;
         }
         slot.stop = None;
         slot.stops.clear();
@@ -673,12 +713,16 @@ impl Engine {
     pub(super) fn stop(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
         if !matches!(reason, DisconnectReason::Requested | DisconnectReason::SignedOut) && !detail.is_empty() {
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && (p.probe_until.is_some() || p.account_until.is_some())) {
-                let setup = if reason == DisconnectReason::ProtocolError && p.scope.provider.is_acp() && !p.initialized { ProviderSetup::Incompatible { reason: detail.clone() } } else { ProviderSetup::Failed { reason: detail.clone() } };
+                let setup = if reason == DisconnectReason::ProtocolError && (p.scope.provider.is_acp() || p.scope.provider == ProviderKind::ZCode) && !p.initialized {
+                    ProviderSetup::Incompatible { reason: detail.clone() }
+                } else {
+                    ProviderSetup::Failed { reason: detail.clone() }
+                };
                 self.emit(Update::Setup { login: p.scope.login, provider: p.scope.provider, target: p.scope.target.clone(), setup });
             }
         }
         if let Some(process) = self.processes.get(&conn).filter(|p| p.launched && self.closing.is_none()) {
-            if let Err(e) = self.ports.host.send(HostCommand::Kill { connection: conn, grace: if process.probe_until.is_some() { Duration::ZERO } else { GRACE } }) {
+            if let Err(e) = self.ports.host.send(HostCommand::Kill { connection: conn, grace: if process.probe_until.is_some() && process.scope.provider != ProviderKind::ZCode { Duration::ZERO } else { GRACE } }) {
                 self.failure(None, e);
             }
         }
@@ -687,13 +731,24 @@ impl Engine {
 
     fn remove(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
         let Some(process) = self.processes.remove(&conn) else { return };
+        if process.scope.provider == ProviderKind::ANTIGRAVITY {
+            self.pool.cancel_antigravity(conn);
+        }
         let unread = process.adapter.unread();
         for (code, amount) in [("provider.unknown", unread.unknown), ("provider.malformed", unread.malformed)] {
             if amount > 0 {
                 syntra_gfx::diagnostics::count(code, conn.0, amount as usize);
             }
         }
-        if process.catalog_owner && process.scope.provider.is_acp() && !process.initialized && !process.signed_out && process.executable.is_some() && process.probe_until.is_none() && self.closing.is_none() && reason != DisconnectReason::SignedOut {
+        if process.catalog_owner
+            && (process.scope.provider.is_acp() || process.scope.provider == ProviderKind::ZCode)
+            && !process.initialized
+            && !process.signed_out
+            && process.executable.is_some()
+            && process.probe_until.is_none()
+            && self.closing.is_none()
+            && reason != DisconnectReason::SignedOut
+        {
             let reason = if detail.is_empty() { self.local(phrase!("The agent did not open the session. Check the CLI and sign-in.", "Агент не открыл сессию. Проверьте CLI и авторизацию.")) } else { detail.clone() };
             self.emit(Update::Setup { login: process.scope.login, provider: process.scope.provider, target: process.scope.target.clone(), setup: ProviderSetup::Failed { reason } });
         }
@@ -771,6 +826,19 @@ impl Engine {
         let Some(p) = self.processes.get_mut(&conn).filter(|p| p.launched && p.executable.is_none()) else { return };
         p.executable = Some(executable.clone());
         p.setup = ProviderSetup::Ready { executable, version: None, models: Vec::new(), capabilities: Capabilities::default() };
+        if p.scope.provider == ProviderKind::ANTIGRAVITY && p.probe_until.is_none() {
+            let scope = p.scope.clone();
+            p.account_until = Some(self.now + PROBE);
+            if self.check_antigravity(conn, &scope, true).is_err() {
+                self.stop(conn, DisconnectReason::HistoryUnverified, Error::Busy.to_string());
+            }
+            return;
+        }
+        self.begin_protocol(conn);
+    }
+
+    pub(super) fn begin_protocol(&mut self, conn: ConnectionId) {
+        let Some(p) = self.processes.get(&conn) else { return };
         let scope = p.scope.clone();
         let sessions: Vec<_> = p.members.iter().copied().collect();
         let now = self.ms;
@@ -830,8 +898,8 @@ impl Engine {
                     _ => None,
                 };
                 let (reason, setup) = match error.kind {
-                    HostErrorKind::NotFound if matches!(error.message.as_str(), "claude desktop only" | "codex desktop only") => (DisconnectReason::ExecutableMissing, ProviderSetup::Desktop { reason: error.to_string() }),
-                    HostErrorKind::Unsupported if matches!(error.message.as_str(), "incompatible provider executable" | "invalid provider override" | "missing native program" | "expected ELF or interpreter directive") => {
+                    HostErrorKind::NotFound if matches!(error.message.as_str(), "claude desktop only" | "codex desktop only" | "zcode desktop only" | "agy desktop only") => (DisconnectReason::ExecutableMissing, ProviderSetup::Desktop { reason: error.to_string() }),
+                    HostErrorKind::Unsupported if matches!(error.message.as_str(), "incompatible provider executable" | "zcode incompatible" | "invalid provider override" | "missing native program" | "expected ELF or interpreter directive") => {
                         (DisconnectReason::ExecutableMissing, ProviderSetup::Incompatible { reason: error.to_string() })
                     }
                     HostErrorKind::NotFound | HostErrorKind::CliMissing(_) => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.to_string(), tools }),
@@ -1019,7 +1087,7 @@ impl Engine {
         }
         for conn in stop {
             if self.processes.get(&conn).is_some_and(|p| p.account_until.is_some() && !p.members.is_empty()) {
-                let detail = self.local(phrase!("Codex did not confirm the account in time. Check sign-in before reconnecting.", "Codex не подтвердил аккаунт вовремя. Проверьте вход перед повторным подключением."));
+                let detail = self.local(phrase!("The provider did not confirm the account in time. Check sign-in before reconnecting.", "Провайдер не подтвердил аккаунт вовремя. Проверьте вход перед повторным подключением."));
                 self.stop(conn, DisconnectReason::HistoryUnverified, detail);
                 continue;
             }

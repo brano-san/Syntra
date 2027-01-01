@@ -83,7 +83,7 @@ impl App {
             return rows;
         }
         rows.push(disabled(say("Later messages and live tasks stay in the original chat.", "Поздние сообщения и задачи останутся в исходном чате.")));
-        if matches!(r.settings.permissions, PermissionMode::Full | PermissionMode::AcceptEdits) {
+        if matches!(r.settings.permissions, PermissionMode::Full | PermissionMode::Auto | PermissionMode::AcceptEdits) {
             rows.push(disabled(say("The fork will ask for approval.", "Ветка будет запрашивать разрешения.")));
         }
         if info.point.native {

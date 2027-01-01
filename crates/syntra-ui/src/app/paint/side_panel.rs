@@ -341,16 +341,6 @@ impl App {
                     ui.gfx.dl.chevron((text.x + width.min(text.w) + 10. * k, r.y + r.h / 2.), 7. * k, 0., 1.3 * k, p.accent);
                     self.surface.put(r, Action::Open(Panel::Working(0)), Role::Button, &label);
                 }
-                WorkRow::Heading(group, count) => {
-                    let expanded = !self.navigation.folded(group);
-                    let label = group.label(self.lang(), count);
-                    let angle = disclosure::fold(ui, &mut self.navigation.groups[group as usize], expanded);
-                    ui.gfx.dl.chevron((r.x + 18. * k, r.y + r.h / 2.), 7. * k, angle, 1.3 * k, p.secondary);
-                    ui.label(Rect::new(r.x + 34. * k, r.y, r.w - 40. * k, r.h), &label, Style::Caption, p.secondary);
-                    if let Some(node) = self.surface.put(r, Action::FoldWorkGroup(group), Role::Button, &label) {
-                        node.expanded = Some(expanded);
-                    }
-                }
                 WorkRow::Chat(id) => self.working_card(ui, r, id, enabled),
             }
             ui.gfx.dl.confine(first, shown);

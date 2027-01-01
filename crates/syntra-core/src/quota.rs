@@ -86,6 +86,7 @@ impl From<StoredQuota> for QuotaCache {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Reading {
+    Remaining { count: u64, stale: bool },
     Percent { used: f32, stale: bool },
     AwaitingReset,
     Threshold(BucketStatus),
@@ -302,14 +303,15 @@ impl QuotaEntry {
         if bucket.resets_at_ms.is_some_and(|reset| reset <= now_ms) {
             return Reading::AwaitingReset;
         }
+        let stale = now_ms.saturating_sub(measured.at_ms) > STALE_AFTER_MS
+            || self.failed_at_ms.is_some_and(|at| measured.order().min(measured.at_ms) <= at)
+            || self.blocked == Some(true) && self.blocked_at_ms.is_some_and(|at| measured.order().min(measured.at_ms) < at)
+            || matches!(self.availability, QuotaAvailability::Failed { .. });
+        if let BucketStatus::Remaining(count) = bucket.status {
+            return Reading::Remaining { count, stale };
+        }
         match bucket.used_percent {
-            Some(used) if (0.0..=100.0).contains(&used) => Reading::Percent {
-                used,
-                stale: now_ms.saturating_sub(measured.at_ms) > STALE_AFTER_MS
-                    || self.failed_at_ms.is_some_and(|at| measured.order().min(measured.at_ms) <= at)
-                    || self.blocked == Some(true) && self.blocked_at_ms.is_some_and(|at| measured.order().min(measured.at_ms) < at)
-                    || matches!(self.availability, QuotaAvailability::Failed { .. }),
-            },
+            Some(used) if (0.0..=100.0).contains(&used) => Reading::Percent { used, stale },
             _ if bucket.status != BucketStatus::Normal => Reading::Threshold(bucket.status),
             _ => Reading::Unavailable,
         }
@@ -324,7 +326,7 @@ impl QuotaEntry {
 
 impl Measured {
     pub fn exhausted(&self) -> bool {
-        self.bucket.status == BucketStatus::Exhausted || self.bucket.used_percent.is_some_and(|used| used >= 100.)
+        matches!(self.bucket.status, BucketStatus::Exhausted | BucketStatus::Remaining(0)) || self.bucket.used_percent.is_some_and(|used| used >= 100.)
     }
 
     fn order(&self) -> i64 {

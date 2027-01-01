@@ -10,6 +10,9 @@ fn unavailable() -> HostError {
 }
 
 fn command(launch: &Launch, provider: ProviderKind, installer: Installer, stop: &AtomicBool) -> Result<(String, Launch), HostError> {
+    if provider == ANTIGRAVITY && source::agy_platform().is_none() {
+        return Err(unavailable());
+    }
     let text = installer.command(provider, cfg!(windows)).ok_or_else(unavailable)?;
     let mut command = launch.clone();
     if installer == Installer::Npm {
@@ -22,6 +25,13 @@ fn command(launch: &Launch, provider: ProviderKind, installer: Installer, stop: 
             command.program = Program::Path(path.to_str().ok_or_else(missing)?.into());
             command.args = text.split_whitespace().skip(1).map(str::to_owned).collect();
         } else {
+            if provider == ANTIGRAVITY {
+                for key in ["PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"] {
+                    if let Ok(value) = std::env::var(key) {
+                        command.env.push((key.into(), Some(value)));
+                    }
+                }
+            }
             let path = PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(missing)?).join("System32/WindowsPowerShell/v1.0/powershell.exe");
             command.program = Program::Path(path.to_str().ok_or_else(missing)?.into());
             command.args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", text].map(str::to_owned).into();
@@ -78,10 +88,11 @@ pub(in crate::requests) fn inventory(provider: ProviderKind, stop: &AtomicBool) 
     let name = match provider {
         ProviderKind::Claude => "claude",
         ProviderKind::Codex => "codex",
+        ProviderKind::ZCode => "zcode",
         ProviderKind::Acp(agent) => agent.program(),
     };
     let resolve::Installation { launch, inventory: mut result, .. } = resolve::Installation::new(name, None, true)?;
-    if home.uid == Some(0) || provider.is_acp() {
+    if home.uid == Some(0) || provider.is_acp() && provider != ANTIGRAVITY {
         return Ok(result);
     }
     for installer in Installer::ALL {
@@ -105,7 +116,8 @@ pub(in crate::requests) fn install(provider: ProviderKind, installer: Installer,
     let name = match provider {
         ProviderKind::Codex => "codex",
         ProviderKind::Claude => "claude",
-        ProviderKind::Acp(_) => return Err(unavailable()),
+        ANTIGRAVITY if expected.is_some() => "agy",
+        ProviderKind::ZCode | ProviderKind::Acp(_) => return Err(unavailable()),
     };
     let launch = Launch { program: Program::Named(name.into()), args: vec![], env: vec![], cwd: home.home };
     absent(&mut launch.clone())?;

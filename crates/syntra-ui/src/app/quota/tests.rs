@@ -9,6 +9,30 @@ fn reading(reset: i64, percent: f32) -> QuotaCache {
 }
 
 #[test]
+fn antigravity_counts_and_reset_times_are_distinct_from_percentages() {
+    let mut app = App::new(false);
+    app.settings.acp.insert(AcpAgent::Antigravity);
+    let mut cache = QuotaCache::default();
+    let scope = QuotaScope { login: None, provider: ProviderKind::ANTIGRAVITY, target: Target::Local };
+    let count = QuotaBucket { id: "3p-weekly".into(), name: Some("Claude and GPT".into()), window_minutes: Some(10080), used_percent: None, status: BucketStatus::Remaining(7), resets_at_ms: Some(20000) };
+    let fraction = QuotaBucket { id: "gemini-5h".into(), name: Some("Gemini Models".into()), window_minutes: Some(300), used_percent: Some(30.), status: BucketStatus::Normal, resets_at_ms: None };
+    cache.observe(scope.clone(), 1000, QuotaObservation { account: Some("agy:1".into()), plan: None, availability: QuotaAvailability::Reported, buckets: vec![count, fraction], coverage: QuotaCoverage::Full { asked_ms: 900 }, blocked: Some(false) });
+    app.replace_quota(cache);
+    let q = app.quota.entry(&scope).unwrap();
+    let m = q.buckets.iter().find(|m| m.bucket.id == "3p-weekly").unwrap();
+    let reading = q.reading(m, 2000);
+    assert_eq!(reading, Reading::Remaining { count: 7, stale: false });
+    assert!(q.pin().is_some());
+    assert_eq!(effective_reading(reading, true), Reading::Remaining { count: 7, stale: true });
+    assert_eq!(q.reading(m, 20000), Reading::AwaitingReset);
+    for l in [Lang(true), Lang(false)] {
+        assert!(!percent(l, reading).contains('%'));
+        let bar = Toolbar::new(&app, l, 2000);
+        assert!(bar.help.contains("Gemini Models") && bar.help.contains("Claude and GPT"), "{}", bar.help);
+    }
+}
+
+#[test]
 fn toolbar_refreshes_at_displayed_minute_and_reading_boundaries() {
     let mut app = App::new(false);
     let lang = Lang(false);

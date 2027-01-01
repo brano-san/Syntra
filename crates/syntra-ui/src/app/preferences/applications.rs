@@ -298,7 +298,7 @@ impl App {
     }
 
     pub(super) fn can_install(&self, provider: ProviderKind, target: &Target) -> bool {
-        if provider.is_acp() || !self.settings.enabled(provider) || !target.is_local() && !self.targets.contains(target) || self.settings.provider_path(provider, target).is_some() {
+        if !provider.managed_cli() || !self.settings.enabled(provider) || !target.is_local() && !self.targets.contains(target) || self.settings.provider_path(provider, target).is_some() {
             return false;
         }
         let entry = self.maintenance.0.get(&(provider, target.clone()));
@@ -322,7 +322,7 @@ impl App {
 
     pub(super) fn inspect_installers(&mut self) {
         if let Route::Provider(provider) = self.preferences.route {
-            if self.settings.enabled(provider) && !provider.is_acp() {
+            if self.settings.enabled(provider) && provider.managed_cli() {
                 self.maintain_provider(provider, Some(Operation::Inspect));
             }
         }
@@ -334,6 +334,9 @@ impl App {
         }
         self.installation.insert((provider, target.clone()), Some(Instant::now() + Duration::from_secs(45)));
         self.effects.push(Effect::RecheckProvider { provider, target: target.clone() });
+        if let Some(login) = self.provider_login(provider, &target) {
+            self.check_login(QuotaScope { provider, target: target.clone(), login: Some(login) });
+        }
         if self.settings_target() == target && matches!(self.preferences.route, Route::Provider(p) if p==provider) {
             self.inspect_installers();
         }
@@ -374,7 +377,13 @@ impl App {
             entry.waiting = true;
             self.effects.push(Effect::OpenUrl { url: url.into() });
         } else if let Some(id) = self.request(Request::Program(provider, target)) {
-            cx.pick_file(id, if self.lang().0 { "Выберите исполняемый файл" } else { "Choose executable" }, if cfg!(windows) { &["exe", "cmd"] } else { &[] });
+            let extensions: &[&str] = match (cfg!(windows), provider) {
+                (true, ProviderKind::ANTIGRAVITY) => &["exe"],
+                (true, ProviderKind::ZCode) => &["exe", "cjs", "mjs"],
+                (true, _) => &["exe", "cmd"],
+                _ => &[],
+            };
+            cx.pick_file(id, if self.lang().0 { "Выберите исполняемый файл" } else { "Choose executable" }, extensions);
         }
     }
 
@@ -382,13 +391,21 @@ impl App {
         if !matches!(self.preferences.route,Route::Provider(p) if p==provider)
             || !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings)
             || self.settings_target() != target
-            || !target.is_local()
+            || !target.is_local() && (!matches!(provider, ProviderKind::ZCode | ProviderKind::ANTIGRAVITY) || !self.targets.contains(&target))
+            || !self.settings.enabled(provider)
             || self.maintenance.provider_busy(provider)
             || self.sign_in.provider_busy(provider)
         {
             return;
         }
-        if path.is_some_and(|p| !p.is_absolute() || p.to_str().is_none_or(|s| s.len() > 8192 || s.chars().any(char::is_control))) {
+        let valid = |p: &std::path::Path| {
+            let Some(s) = p.to_str().filter(|s| s.len() <= 8192 && !s.chars().any(char::is_control)) else { return false };
+            if target.is_local() {
+                return p.is_absolute();
+            }
+            s.starts_with('/') && !s.contains('\\') && s.split('/').skip(1).all(|part| !matches!(part, "" | "." | "..")) && ![".exe", ".cmd", ".bat", ".ps1"].iter().any(|ext| s.to_ascii_lowercase().ends_with(ext))
+        };
+        if path.is_some_and(|p| !valid(p)) {
             self.error(if self.lang().0 { "Укажите полный путь к программе." } else { "Choose an absolute executable path." });
             return;
         }
@@ -397,6 +414,9 @@ impl App {
             self.settings.provider_paths.push((provider, target.clone(), path.to_string_lossy().into_owned()));
         }
         self.save_settings();
+        if provider == ProviderKind::ZCode {
+            self.setup.retain(|(kind, environment, _), _| *kind != provider || *environment != target);
+        }
         self.installation.remove(&(provider, target.clone()));
         if let Some(Entry { pending: Some((request, Stage::Download)), .. }) = self.maintenance.0.remove(&(provider, target.clone())) {
             self.effects.push(Effect::CancelNpmDownload(request));
@@ -505,9 +525,10 @@ impl App {
         let key = (provider, target.clone());
         let entry = self.maintenance.0.get(&key).unwrap_or(&empty);
         let pending = self.installation.get(&key).is_some_and(Option::is_some);
-        let setup = self.setup.get(&(provider, target.clone(), None));
+        let login = self.provider_login(provider, target);
+        let setup = self.setup.get(&(provider, target.clone(), login));
         let busy = pending || matches!(setup, Some(ProviderSetup::Checking));
-        let previous = entry.last.as_ref().map(|(_, result)| result);
+        let previous = entry.last.as_ref().filter(|_| login.is_none()).map(|(_, result)| result);
         let result = if busy { previous.or(setup) } else { setup };
         let time = entry
             .last
@@ -518,8 +539,8 @@ impl App {
             })
             .unwrap_or_else(|| "—".into());
         let (mut title, mut reason) = match result {
-            Some(ProviderSetup::Ready { .. }) if self.sign_in.not_required(&QuotaScope { provider, target: target.clone(), login: None }) => (l.t(L::Ready), say("No sign-in required", "Вход не требуется").into()),
-            Some(ProviderSetup::Ready { .. }) if provider.is_acp() => (l.t(L::Ready), say("Protocol ready", "Протокол готов").into()),
+            Some(ProviderSetup::Ready { .. }) if self.sign_in.not_required(&QuotaScope { provider, target: target.clone(), login }) => (l.t(L::Ready), say("No sign-in required", "Вход не требуется").into()),
+            Some(ProviderSetup::Ready { .. }) if provider.is_acp() || provider == ProviderKind::ZCode => (l.t(L::Ready), say("Protocol ready", "Протокол готов").into()),
             Some(ProviderSetup::Ready { .. }) => (l.t(L::Ready), say("Protocol ready · Signed in", "Протокол готов · Вход выполнен").to_owned()),
             Some(ProviderSetup::SignedOut { executable, version, .. }) => {
                 let note = say("CLI installed. Sign in to continue.", "CLI установлен. Войдите, чтобы продолжить.");
@@ -534,6 +555,12 @@ impl App {
             Some(ProviderSetup::Checking) => (l.t(L::Checking), String::new()),
             _ => (l.t(L::NoData), String::new()),
         };
+        if provider == ProviderKind::ANTIGRAVITY && !busy {
+            if let Some(status) = self.sign_in.status(&QuotaScope { provider, target: target.clone(), login }, l) {
+                title = status;
+                reason = "Antigravity CLI · ACP · Preview".into();
+            }
+        }
         if let Some(ProviderSetup::Ready { version, executable, .. }) = result.filter(|_| entry.updated && entry.installer.is_some() && !busy) {
             let installed = entry.report.as_ref().filter(|r| &r.executable == executable).and_then(|r| r.installed.as_deref()).or(version.as_deref()).unwrap_or_default();
             reason = format!("{} · {installed} · {reason}", say("Installed and verified", "Установлено и проверено"));
@@ -545,6 +572,10 @@ impl App {
         let recheck = say("Check again", "Проверить снова");
         let action = if busy || entry.pending.is_some() || !self.settings.enabled(provider) || entry.verifying { A::Disabled } else { A::Setting(Setting::CheckProvider) };
         let heading = match (provider, result) {
+            (ProviderKind::ANTIGRAVITY, None | Some(ProviderSetup::Unknown)) if self.settings.enabled(provider) => {
+                reason = say("Checks the CLI, ACP, sign-in and usage without sending a prompt.", "Проверка CLI, ACP, входа и лимитов без отправки сообщения.").into();
+                format!("{} · agy", l.t(L::Setup))
+            }
             (ProviderKind::Acp(agent), None | Some(ProviderSetup::Unknown)) if self.settings.enabled(provider) => {
                 reason = say("Checks CLI and models. May create an empty session.", "Проверка CLI и моделей может создать пустую сессию.").into();
                 format!("{} · {}", l.t(L::Setup), agent.program())
@@ -604,6 +635,8 @@ impl App {
             }
             if target.is_local() {
                 rows.push(Item::new(say("Choose executable…", "Выбрать исполняемый файл…"), A::ConfigureProvider(provider, false)).value(say("Browse…", "Обзор…")));
+            } else if matches!(provider, ProviderKind::ZCode | ProviderKind::ANTIGRAVITY) {
+                rows.push(Item::new(l.t(L::WslProgram), A::Open(Panel::WslProgram(provider, target.clone()))).value(say("Edit…", "Изменить…")));
             }
             if let Some(ProviderSetup::SignedOut { executable, command, .. }) = result {
                 rows.push(self.login_item(target, provider, executable, command));
@@ -628,11 +661,14 @@ impl App {
         let recovering = recovery.is_some();
         let current = self.setup.get(&(provider, target.clone(), None));
         if !entry.expanded && entry.installer.is_none() || entry.updating() {
-            let fresh = self.can_install(provider, target);
+            let fresh = self.can_install(provider, target) && (provider != ProviderKind::ZCode || target.is_local());
+            if provider == ProviderKind::ZCode && !matches!(current, Some(ProviderSetup::Ready { .. } | ProviderSetup::SignedOut { .. })) {
+                self.install_rows(&mut rows, provider, target, None);
+            }
             if fresh {
                 rows.push(Item::new(format!("{} {}", say("Install", "Установить"), provider.display_name()), A::Setting(Setting::ExpandInstall)).value(say("Install", "Установить")));
             }
-            if recovering || !fresh && !entry.inspecting && !matches!(current, Some(ProviderSetup::SignedOut { .. })) {
+            if provider != ProviderKind::ZCode && (recovering || !fresh && !entry.inspecting && (provider == ProviderKind::ANTIGRAVITY || !matches!(current, Some(ProviderSetup::SignedOut { .. })))) {
                 rows.push(self.application_row(provider, target));
             }
             rows.extend(recovery);
@@ -646,6 +682,7 @@ impl App {
                     continue;
                 }
                 let (name, requirement) = match method {
+                    Installer::Official if provider == ProviderKind::ANTIGRAVITY => (say("Official agy installer", "Официальный установщик agy"), if windows { r"PowerShell · %LOCALAPPDATA%\agy\bin\agy.exe" } else { "bash + curl · ~/.local/bin/agy" }),
                     Installer::Official if windows => (say("Official installer", "Официальный установщик"), say("PowerShell · Download and run the vendor’s CLI installer", "PowerShell · Загрузить и запустить установщик CLI разработчика")),
                     Installer::Official => (say("Official installer", "Официальный установщик"), say("bash + curl · Install the vendor’s CLI for this user", "bash и curl · Установить CLI разработчика для текущего пользователя")),
                     Installer::WinGet => ("WinGet", say("App Installer · Install the CLI package from WinGet", "Установщик приложений · Получить пакет CLI из WinGet")),
@@ -672,7 +709,9 @@ impl App {
                 })
                 .decor(Decor::InstallRadio);
             row.checked = Some(entry.website);
-            rows.push(row);
+            if provider != ProviderKind::ANTIGRAVITY {
+                rows.push(row);
+            }
         }
         if busy || entry.installer.is_some() && (!entry.updated || entry.details) {
             let elapsed = if busy { entry.began.map(|start| start.elapsed()).unwrap_or_default() } else { entry.elapsed };

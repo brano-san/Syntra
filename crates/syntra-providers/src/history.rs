@@ -15,6 +15,8 @@ pub use activity::{Activity, Entry, EntryKind, Turn};
 mod agents;
 mod chain;
 mod redaction;
+pub mod antigravity;
+pub mod zcode;
 use redaction::visible;
 #[cfg(test)]
 mod tests;
@@ -37,16 +39,20 @@ pub enum Format {
     Qwen,
     Kimi,
     Vibe,
+    ZCode,
+    Antigravity,
 }
 
 pub fn capability(provider: ProviderKind) -> Capability {
     match provider {
+        ProviderKind::ANTIGRAVITY => crate::acp::antigravity::AntigravityAdapter::history(),
         ProviderKind::Acp(AcpAgent::Qwen) => Capability::Local { format: Format::Qwen, resume: Resume::NewThread },
         ProviderKind::Acp(AcpAgent::Kimi) => Capability::Local { format: Format::Kimi, resume: Resume::NewThread },
         ProviderKind::Acp(AcpAgent::Vibe) => Capability::Local { format: Format::Vibe, resume: Resume::NewThread },
         ProviderKind::Acp(_) => crate::acp::AcpAdapter::history(),
         ProviderKind::Claude => ClaudeAdapter::history(),
         ProviderKind::Codex => CodexAdapter::history(),
+        ProviderKind::ZCode => crate::zcode::ZCode::history(),
     }
 }
 
@@ -64,6 +70,8 @@ pub enum Issue {
 impl Format {
     pub fn location(self) -> (&'static str, &'static str, &'static [&'static str]) {
         match self {
+            Self::Antigravity => ("", "", &[]),
+            Self::ZCode => ("ZCODE_DATA_BASE_DIR", ".zcode", &[]),
             Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude", &["projects"]),
             Self::Codex => ("CODEX_HOME", ".codex", &["sessions", "archived_sessions"]),
             Self::Qwen => ("QWEN_HOME", ".qwen", &["projects"]),
@@ -99,6 +107,8 @@ impl Format {
     pub fn preview(self, file: TargetPath, profile: u64, size: u64) -> Parser {
         let provider = match self {
             Self::Claude => ProviderKind::Claude,
+            Self::ZCode => ProviderKind::ZCode,
+            Self::Antigravity => ProviderKind::ANTIGRAVITY,
             Self::Codex => ProviderKind::Codex,
             Self::Qwen => ProviderKind::Acp(AcpAgent::Qwen),
             Self::Kimi => ProviderKind::Acp(AcpAgent::Kimi),
@@ -152,43 +162,7 @@ fn uuid(s: &str) -> bool {
     s.len() == 36 && s.bytes().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() })
 }
 
-pub(crate) fn timestamp(s: &str) -> Option<i64> {
-    let n = |start, end| s.get(start..end)?.parse::<i64>().ok();
-    let (year, month, day, h, m, sec) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if !s.is_ascii() || !matches!(s.as_bytes().get(10), Some(b'T')) || !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=days[month as usize - 1]).contains(&day) || !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&sec) {
-        return None;
-    }
-    let leap_days = |y: i64| y / 4 - y / 100 + y / 400;
-    let d = (year - 1970) * 365 + leap_days(year - 1) - leap_days(1969) + days[..month as usize - 1].iter().sum::<i64>() + day - 1;
-    let suffix = s.get(19..)?;
-    let (fraction, offset) = if let Some(f) = suffix.strip_suffix('Z') {
-        (f, 0)
-    } else {
-        let pos = s.len().checked_sub(6)?;
-        let sign = match s.as_bytes()[pos] {
-            b'+' => 1,
-            b'-' => -1,
-            _ => return None,
-        };
-        let (oh, om) = (n(pos + 1, pos + 3)?, n(pos + 4, pos + 6)?);
-        if oh >= 24 || om >= 60 || s.as_bytes()[pos + 3] != b':' {
-            return None;
-        }
-        (s.get(19..pos)?, sign * (oh * 60 + om))
-    };
-    let ms = if fraction.is_empty() {
-        0
-    } else {
-        let digits = fraction.strip_prefix('.')?;
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        digits.bytes().take(3).zip([100, 10, 1]).map(|(b, k)| (b - b'0') as i64 * k).sum()
-    };
-    Some((((d * 24 + h) * 60 + m - offset) * 60 + sec) * 1000 + ms)
-}
+pub(crate) use syntra_core::maintenance::timestamp;
 
 fn field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v[k].as_str().filter(|s| !s.is_empty())
@@ -288,6 +262,9 @@ impl Parser {
     }
 
     pub fn line(&mut self, line: &[u8]) -> Result<(), Issue> {
+        if matches!(self.format, Format::ZCode | Format::Antigravity) {
+            return Err(Issue::Invalid);
+        }
         self.lines += 1;
         if line.len() > LINE_LIMIT || self.lines > 1_000_000 || self.seen.len() > MAX_RECORDS {
             return Err(Issue::Limit);

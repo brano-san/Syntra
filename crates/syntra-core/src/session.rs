@@ -18,6 +18,7 @@ pub struct SessionStatus {
     pub ready: Option<SessionReady>,
     pub applied: Option<ProviderSettings>,
     pub acp_mode: Option<String>,
+    pub acp_modes: Vec<crate::command::PermissionMode>,
     pub effective_model: Option<String>,
     pub turn: Option<Turn>,
     pub interrupt_rejections: u64,
@@ -430,6 +431,7 @@ impl SessionState {
         self.edits = Edits::default();
         self.status.applied = None;
         self.status.acp_mode = None;
+        self.status.acp_modes.clear();
         self.status.effective_model = None;
         self.status.context = None;
         self.closed_approvals.clear();
@@ -538,6 +540,12 @@ impl SessionState {
                 self.status.applied = Some(ready.settings.clone());
                 self.status.ready = Some(ready);
                 self.status_dirty = true;
+            }
+            AgentEvent::AcpModes(modes) => {
+                if foreground && self.status.acp_modes != modes {
+                    self.status.acp_modes = modes;
+                    self.status_dirty = true;
+                }
             }
             AgentEvent::AcpMode(mode) => {
                 if foreground && self.status.acp_mode != mode {
@@ -1084,6 +1092,7 @@ impl SessionState {
         }
         self.status.link = if quiet { Link::Idle } else { Link::Lost { reason, detail, resumable } };
         self.status.acp_mode = None;
+        self.status.acp_modes.clear();
         self.status.wakeup_ms = None;
         self.status.compacting = false;
         self.status.connection = None;

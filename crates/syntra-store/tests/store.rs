@@ -1217,13 +1217,13 @@ fn claude_reservation_survives_reopen_until_delivery() {
     drop(db);
     let db = tmp.open();
     let mut saved = run(db.load(S)).meta;
-    assert!(saved.history.claude_unwritten);
-    Arc::make_mut(&mut saved.history).claude_unwritten = false;
+    assert!(saved.history.deferred_creation);
+    Arc::make_mut(&mut saved.history).deferred_creation = false;
     run(db.set_history(saved, Some(external.clone()), None));
     run(db.bind_external(S, external, None));
     drop(db);
     let db = tmp.open();
-    assert!(!run(db.load(S)).meta.history.claude_unwritten);
+    assert!(!run(db.load(S)).meta.history.deferred_creation);
 }
 
 #[test]

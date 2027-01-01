@@ -12,6 +12,9 @@ use std::sync::{
 use std::time::{Duration, UNIX_EPOCH};
 
 mod utility;
+pub(crate) mod antigravity;
+mod antigravity_history;
+mod zcode;
 #[cfg(test)]
 mod tests;
 mod maintenance;
@@ -88,7 +91,7 @@ impl Pool {
         let (tx, chunks) = bounded(if write { (64 << 20) / MAX_CHUNK } else { 0 });
         let queue = if write {
             &self.uploads
-        } else if matches!(request, Request::Utility { .. }) {
+        } else if matches!(request, Request::Utility { .. } | Request::ZCodeHistory { .. } | Request::PrepareZCodeLogin(_) | Request::AntigravityProbe { .. } | Request::AntigravityIdentity { .. } | Request::AntigravityHistory { .. }) {
             &self.utilities
         } else {
             &self.tasks
@@ -144,7 +147,22 @@ fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, fi
     check(stop)?;
     let result = match request {
         Request::ProcessUsage => Reply::ProcessUsage(usage.snapshot(stop)),
-        Request::Resolve { mut launch } => Reply::Resolved { executable: resolve::prepare_default(&mut launch, true)?, version: None },
+        Request::AntigravityIdentity { launch, executable } => antigravity::identity(launch, &executable, stop)?,
+        Request::AntigravityProbe { launch, executable, asked_ms } => antigravity::probe(launch, &executable, asked_ms, stop)?,
+        Request::AntigravityHistory { launcher, query } => antigravity_history::history(launcher, query, stop)?,
+        Request::PrepareZCodeLogin(mut launch) => {
+            if !launch.zcode() || launch.args != ["login"] {
+                return Err(HostError::new(HostErrorKind::Unsupported, "unsupported command or response"));
+            }
+            let executable = resolve::prepare_default(&mut launch, true)?;
+            resolve::prepare_profile(&launch)?;
+            Reply::ZCodeLogin { launcher: resolve::launcher(&launch, &executable).to_owned(), executable, launch }
+        }
+        Request::ZCodeHistory { launcher, query } => zcode::history(launcher, query, stop)?,
+        Request::Resolve { mut launch } => {
+            let executable = resolve::prepare_default(&mut launch, true)?;
+            Reply::Resolved { executable: resolve::launcher(&launch, &executable).to_owned(), version: None }
+        }
         Request::InspectInstall(provider) => Reply::Inventory(maintenance::inventory(provider, stop)?),
         Request::ReviewedInstall { provider, installer, preview } => maintenance::install(provider, installer, Some(&preview), stop, progress)?,
         Request::Install { provider, installer } => maintenance::install(provider, installer, None, stop, &mut |_| {})?,

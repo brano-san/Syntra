@@ -47,7 +47,7 @@ fn selected(settings: Settings, installed: &str) -> Option<&'static str> {
 }
 
 pub(super) fn channel(provider: ProviderKind, launch: &Launch, installed: &str) -> Option<&'static str> {
-    if provider == ProviderKind::Codex {
+    if matches!(provider, ProviderKind::Codex | ANTIGRAVITY) {
         return Some("latest");
     }
     #[cfg(unix)]
@@ -106,8 +106,31 @@ fn metadata(url: &str, _stop: &AtomicBool) -> Option<Vec<u8>> {
     (bytes.len() <= MAX_CHUNK).then_some(bytes)
 }
 
+pub(super) fn agy_platform() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("windows_amd64"),
+        ("windows", "aarch64") => Some("windows_arm64"),
+        ("linux", "x86_64") if Path::new("/lib64/ld-linux-x86-64.so.2").is_file() => Some("linux_amd64"),
+        ("linux", "aarch64") if Path::new("/lib/ld-linux-aarch64.so.1").is_file() => Some("linux_arm64"),
+        _ => None,
+    }
+}
+
+fn agy_release(bytes: &[u8]) -> Option<String> {
+    let manifest: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let release = manifest["version"].as_str()?;
+    version(release)?;
+    let hash = manifest["sha512"].as_str()?;
+    let url = manifest["url"].as_str()?;
+    (hash.len() == 128 && hash.bytes().all(|c| c.is_ascii_hexdigit()) && url.starts_with("https://storage.googleapis.com/antigravity-public/antigravity-cli/")).then(|| release.to_owned())
+}
+
 pub(super) fn latest(provider: ProviderKind, method: Method, channel: &str, stop: &AtomicBool) -> Option<String> {
     let url = match (provider, method, channel) {
+        (ANTIGRAVITY, Method::Native, "latest") => {
+            let url = format!("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{}.json", agy_platform()?);
+            return agy_release(&metadata(&url, stop)?);
+        }
         (ProviderKind::Codex, Method::Npm, "latest") => "https://registry.npmjs.org/@openai%2fcodex/latest",
         (ProviderKind::Claude, Method::Npm, "stable") => "https://registry.npmjs.org/@anthropic-ai%2fclaude-code/stable",
         (ProviderKind::Claude, Method::Npm, "latest") => "https://registry.npmjs.org/@anthropic-ai%2fclaude-code/latest",

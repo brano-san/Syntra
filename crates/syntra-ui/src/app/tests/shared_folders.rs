@@ -5,8 +5,13 @@ fn pair(provider: ProviderKind) -> (App, Window, SessionId, SessionId) {
     let mut cx = Window::default();
     let owner = a.current().unwrap();
     a.settings.preferred = provider;
+    a.settings.zcode = provider == ProviderKind::ZCode;
     key(&mut a, &mut cx, Key::Char('t'), Mods::CTRL);
     let id = a.current().unwrap();
+    if provider == ProviderKind::ZCode {
+        a.setup.insert((provider, Target::Local, None), model_setup("GLM"));
+        a.choose(id, Choice::Model(provider, Some("id1".into())));
+    }
     assert_ne!(id, owner);
     assert_eq!(a.chats[&id].meta.provider, provider);
     assert_eq!(a.chats[&id].meta.root, a.chats[&owner].meta.root);

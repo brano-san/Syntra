@@ -19,7 +19,7 @@ fn safe(path: &Path) -> bool {
                 && !name.ends_with(['.', ' '])
                 && !name.contains("credential")
                 && !name.starts_with(".env")
-                && !matches!(name.as_str(), ".git" | ".ssh" | ".aws" | ".gnupg" | ".netrc" | ".npmrc" | ".pypirc" | ".codex" | ".claude" | "auth.json")
+                && !matches!(name.as_str(), ".git" | ".ssh" | ".aws" | ".gnupg" | ".netrc" | ".npmrc" | ".pypirc" | ".codex" | ".claude" | ".zcode" | ".gemini" | "auth.json")
                 && !name.starts_with("id_rsa")
                 && !name.starts_with("id_ed25519")
         }
@@ -34,7 +34,7 @@ fn managed(path: &Path, provider: ProviderKind, session: &str, login: Option<u64
         return false;
     }
     let (var, folder, images) = match provider {
-        ProviderKind::Acp(_) => return false,
+        ProviderKind::ZCode | ProviderKind::Acp(_) => return false,
         ProviderKind::Codex => ("CODEX_HOME", ".codex", "generated_images"),
         ProviderKind::Claude => ("CLAUDE_CONFIG_DIR", ".claude", "image-cache"),
     };
@@ -61,7 +61,12 @@ fn profiled(path: &Path) -> bool {
     let home = PathBuf::from(resolve::facts().home);
     let real = path.canonicalize().ok();
     let profiles = [("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude")].into_iter().flat_map(|(var, folder)| [std::env::var_os(var).map(PathBuf::from), Some(home.join(folder))]);
-    profiles.flatten().chain([home.join(".syntra/profiles")]).filter(|profile| profile.is_absolute()).any(|profile| inside(&profile, path).is_some() || profile.canonicalize().is_ok_and(|profile| real.as_ref().is_some_and(|path| inside(&profile, path).is_some())))
+    profiles
+        .flatten()
+        .chain([home.join(".syntra/profiles"), home.join(".zcode"), home.join(".gemini")])
+        .chain(std::env::var_os("ZCODE_DATA_BASE_DIR").map(|dir| PathBuf::from(dir).join(".zcode")))
+        .filter(|profile| profile.is_absolute())
+        .any(|profile| inside(&profile, path).is_some() || profile.canonicalize().is_ok_and(|profile| real.as_ref().is_some_and(|path| inside(&profile, path).is_some())))
 }
 
 fn authorized(root: &str, path: &str, live: Option<(ProviderKind, Option<String>)>, login: Option<u64>) -> Result<PathBuf, HostError> {

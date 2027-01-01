@@ -1,5 +1,5 @@
 use super::*;
-use navigation::{WorkGroup, WorkRow};
+use navigation::WorkRow;
 use syntra_core::records::UnreadResult;
 use syntra_core::records::WorkingLimit;
 use syntra_gfx::render::kind;
@@ -153,7 +153,7 @@ fn working_cards_never_overlap_reserved_navigation_even_at_large_font_sizes() {
             let height = rows
                 .iter()
                 .map(|r| match r {
-                    WorkRow::Heading(..) | WorkRow::More(_) => heading,
+                    WorkRow::More(_) => heading,
                     WorkRow::Chat(_) => card,
                 })
                 .sum::<f32>();
@@ -208,21 +208,18 @@ fn working_cards_fill_the_measured_space_up_to_the_selected_limit() {
 }
 
 #[test]
-fn working_groups_respect_priority_folds_and_the_card_limit() {
+fn flat_working_list_respects_priority_and_the_card_limit() {
     let mut a = active_chats(7);
     let failure = a.navigation.working[6];
     a.chats.get_mut(&failure).unwrap().notice.fail();
     a.rebuild_sidebar();
     let nav = &mut a.navigation;
     let rows = nav.work_preview(500., 26., 65., Some(1));
-    assert!(matches!(&rows[..], [WorkRow::Heading(WorkGroup::Failed, 1), WorkRow::Chat(id), WorkRow::More(6)] if *id == failure));
+    assert!(matches!(&rows[..], [WorkRow::Chat(id), WorkRow::More(6)] if *id == failure));
     let rows = nav.work_preview(500., 26., 65., Some(2));
-    assert!(matches!(&rows[..], [WorkRow::Heading(WorkGroup::Failed, 1), WorkRow::Chat(id), WorkRow::Heading(WorkGroup::Running, 6), WorkRow::Chat(_), WorkRow::More(5)] if *id == failure));
-    nav.toggle_group(WorkGroup::Failed);
-    let rows = nav.work_preview(500., 26., 65., Some(2));
-    assert!(matches!(&rows[..], [WorkRow::Heading(WorkGroup::Failed, 1), WorkRow::Heading(WorkGroup::Running, 6), WorkRow::Chat(_), WorkRow::Chat(_), WorkRow::More(5)]));
+    assert!(matches!(&rows[..], [WorkRow::Chat(id), WorkRow::Chat(_), WorkRow::More(5)] if *id == failure));
     let rows = nav.work_preview(65. + 26., 26., 65., None);
-    assert!(matches!(&rows[..], [WorkRow::Chat(id), WorkRow::More(6)] if *id != failure));
+    assert!(matches!(&rows[..], [WorkRow::Chat(id), WorkRow::More(6)] if *id == failure));
 }
 
 #[test]
@@ -286,7 +283,7 @@ fn more_chats_uses_the_hidden_count_in_both_languages() {
 }
 
 #[test]
-fn hovered_card_stays_in_place_when_status_groups_appear() {
+fn hovered_card_stays_in_place_when_another_chat_fails() {
     let mut a = active_chats(5);
     let mut gfx = Gfx::new(TestText, 65536);
     a.frame(&mut gfx, info(1280., 1080.));

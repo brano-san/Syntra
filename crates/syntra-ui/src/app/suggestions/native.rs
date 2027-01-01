@@ -266,7 +266,9 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
                 rows.push(Item::new(heading, Action::Disabled).decor(Decor::Heading));
                 rows.push(Item::new(t(L::Model), Action::Disabled).value(s.model.as_deref().unwrap_or(t(L::ProviderDefault))));
                 rows.push(Item::new(t(L::Effort), Action::Disabled).value(s.effort.as_deref().unwrap_or(t(L::ProviderDefault))));
-                rows.push(Item::new("Fast", Action::Disabled).value(t(if s.fast { L::On } else { L::Off })));
+                if c.meta.provider != ProviderKind::ZCode {
+                    rows.push(Item::new("Fast", Action::Disabled).value(t(if s.fast { L::On } else { L::Off })));
+                }
                 rows.push(Item::new(t(L::Permissions), Action::Disabled).value(l.provider_permission(c.meta.provider.is_acp(), s.permissions)));
             };
             if c.status.applied.is_some() || c.status.ready.is_some() {

@@ -120,7 +120,6 @@ impl Surface {
             Action::Pick(session, Choice::ResetModel) => (session, "reset").hash(&mut hasher),
             Action::Open(Panel::Select(session, Selector::Model)) => (session, "model").hash(&mut hasher),
             Action::Doc(id) | Action::Attach(id) | Action::Working(id) | Action::LimitText(id) => id.hash(&mut hasher),
-            Action::FoldWorkGroup(group) => group.hash(&mut hasher),
             Action::Queue(id, message, action) => {
                 (id, message, std::mem::discriminant(action)).hash(&mut hasher);
                 if let QueueAction::Steer(conn, turn) = action {
@@ -901,7 +900,7 @@ impl App {
         let zoom_width = if self.layout.focus_history().len() > 1 { (34. * k).min(strip.w) } else { 0. };
         let request = self.zoomed.and_then(|_| {
             let current = self.current();
-            let chat = self.navigation.work_groups().filter(|(group, _)| matches!(group, navigation::WorkGroup::Permission | navigation::WorkGroup::Answer)).flat_map(|(_, ids)| ids).find_map(|&id| self.chats.get(&id).filter(|_| Some(id) != current))?;
+            let chat = self.navigation.working.iter().filter(|&&id| Some(id) != current).filter_map(|id| self.chats.get(id)).find(|chat| chat.pending_label().is_some())?;
             let label = chat.pending_label()?;
             let name = format!("{} · {}", l.t(label), self.codex_tab_title(chat, l));
             let text = if r.w >= 600. * k {

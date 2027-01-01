@@ -7,12 +7,13 @@ mod agents;
 pub use agents::{AcpAgent, ProviderKind};
 
 impl ProviderKind {
-    pub const ALL: [Self; 2] = [Self::Claude, Self::Codex];
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::ZCode];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
+            Self::ZCode => "ZCode (GLM)",
             Self::Acp(agent) => agent.label(),
         }
     }
@@ -104,6 +105,7 @@ pub enum AgentEvent {
     },
     SettingsApplied(ProviderSettings),
     AcpMode(Option<String>),
+    AcpModes(Vec<crate::command::PermissionMode>),
     EffectiveModel(String),
     TuningRejected {
         requested: ProviderSettings,
@@ -447,7 +449,7 @@ pub struct ApprovalRequest {
 impl ApprovalRequest {
     pub fn pinned_question(&self) -> bool {
         matches!(&self.subject, ApprovalSubject::Questions(items) if !items.is_empty() && items.len() <= 16 && items.iter().all(|q| !q.secret && q.choices.len() <= 64))
-            && self.options.iter().any(|o| o.kind == ApprovalChoice::Answer && matches!(o.id.as_str(), "codex-input" | "claude-input" | "accept"))
+            && self.options.iter().any(|o| o.kind == ApprovalChoice::Answer && matches!(o.id.as_str(), "codex-input" | "claude-input" | "zcode-input" | "accept"))
     }
 
     pub fn question_key(&self) -> NativeId {
@@ -635,6 +637,7 @@ pub enum BucketStatus {
     Normal,
     Warning,
     Exhausted,
+    Remaining(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

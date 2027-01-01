@@ -16,6 +16,7 @@ mod review;
 mod export;
 mod history;
 mod git;
+mod zcode;
 use syntra_core::ids::{ApprovalId, WorkspaceId};
 use syntra_core::transcript::{Body, Delivery, Block};
 use syntra_core::command::{Answers, ProviderSettings};
@@ -349,6 +350,9 @@ fn ready(e: &mut Engine) {
 }
 
 fn start(e: &mut Engine, log: &Log, id: SessionId, provider: ProviderKind) -> ConnectionId {
+    if provider == ProviderKind::ZCode {
+        e.settings.zcode = true;
+    }
     let first = e.hosts.is_empty();
     open(e, id, provider);
     e.effect(Effect::Reconnect { session: id });
@@ -363,7 +367,10 @@ fn start(e: &mut Engine, log: &Log, id: SessionId, provider: ProviderKind) -> Co
     if e.processes[&connection].executable.is_none() {
         e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
     }
-    if provider == ProviderKind::Codex {
+    if provider == ProviderKind::ANTIGRAVITY {
+        e.agy_identity(connection, Ok(Some(17)));
+    }
+    if matches!(provider, ProviderKind::Codex | ProviderKind::ZCode) {
         ack(e, bind());
     }
     connection
@@ -1474,6 +1481,7 @@ fn install_codex(e: &mut Engine, conn: ConnectionId) {
 
 fn approval_request(e: &mut Engine, connection: ConnectionId, provider: ProviderKind) -> ApprovalRequest {
     let line: &[u8] = match provider {
+        ProviderKind::ZCode => return zcode::approval(e, connection),
         ProviderKind::Acp(_) => unreachable!(),
         ProviderKind::Codex => {
             install_codex(e, connection);
@@ -1541,6 +1549,10 @@ fn approval_delivery_ignores_stale_writes_retries_and_competing_decisions_on_dis
                 e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
             }
             let request = approval_request(&mut e, connection, provider);
+            if provider == ProviderKind::ZCode {
+                let ticket = log.ticket(|w| matches!(w, Write::History { meta, .. } if meta.history.zcode_turn.is_some()));
+                ack(&mut e, ticket);
+            }
             let block = e.sessions[&A].state.status().approvals[0].block;
             let response = |id, choice| {
                 let option = request.options.iter().find(|o| o.kind == choice).unwrap().id.clone();
@@ -1610,6 +1622,7 @@ fn approval_withdrawn_while_another_write_is_in_progress_never_reaches_the_cli()
         e.command(answer.clone());
         assert_eq!(e.processes[&connection].urgent.len(), 1);
         let unrelated: &[u8] = match provider {
+            ProviderKind::ZCode => br#"{"method":"session/event","params":{"sessionId":"thread-1","turnId":"turn","seq":2,"eventId":"other","type":"permission.resolved","payload":{"requestId":"other","toolCallId":"unknown","decision":"deny"}}}"#,
             ProviderKind::Acp(_) => unreachable!(),
             ProviderKind::Claude => br#"{"type":"control_cancel_request","request_id":"other"}"#,
             ProviderKind::Codex => br#"{"method":"serverRequest/resolved","params":{"threadId":"thread-1","requestId":"other"}}"#,
@@ -1617,6 +1630,7 @@ fn approval_withdrawn_while_another_write_is_in_progress_never_reaches_the_cli()
         e.call(connection, |a, out| a.line(4, unrelated, out));
         assert_eq!(e.processes[&connection].urgent.len(), 1);
         let cancel: &[u8] = match provider {
+            ProviderKind::ZCode => br#"{"method":"session/event","params":{"sessionId":"thread-1","turnId":"turn","seq":3,"eventId":"resolved","type":"permission.resolved","payload":{"requestId":"req","toolCallId":"command","decision":"deny"}}}"#,
             ProviderKind::Acp(_) => unreachable!(),
             ProviderKind::Claude => br#"{"type":"control_cancel_request","request_id":"req"}"#,
             ProviderKind::Codex => br#"{"method":"serverRequest/resolved","params":{"threadId":"thread-1","requestId":"req"}}"#,

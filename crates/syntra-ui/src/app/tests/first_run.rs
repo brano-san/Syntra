@@ -94,7 +94,7 @@ fn new_chat(a: &mut App, provider: ProviderKind) -> SessionId {
 
 #[test]
 fn missing_recommendation_falls_back_to_the_provider_default_in_every_new_chat() {
-    for provider in ProviderKind::ALL {
+    for provider in ProviderKind::ALL.into_iter().filter(|p| !p.suggested_model().is_empty()) {
         let mut a = scene(0);
         let mut cx = Window::default();
         let mut setup = model_setup("Other");

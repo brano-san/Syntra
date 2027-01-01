@@ -47,8 +47,12 @@ impl Refresh {
 }
 
 impl Engine {
+    fn usage_launcher(&self, p: &Process) -> bool {
+        p.scope.provider != ProviderKind::ANTIGRAVITY || p.agy_override.as_deref() == self.settings.provider_path(p.scope.provider, &p.scope.target)
+    }
+
     fn usage_available(&self, scope: &QuotaScope) -> bool {
-        !scope.provider.is_acp()
+        matches!(scope.provider, ProviderKind::Claude | ProviderKind::Codex | ProviderKind::ANTIGRAVITY)
             && self.settings.enabled(scope.provider)
             && !self.updating(scope.provider, &scope.target)
             && self.settings.accepts_login(scope)
@@ -73,9 +77,9 @@ impl Engine {
                 return;
             }
         }
-        if self.processes.values().any(|p| p.scope == scope && p.can_refresh() && !p.signed_out) {
+        if self.processes.values().any(|p| p.scope == scope && self.usage_launcher(p) && p.can_refresh() && !p.signed_out) {
             self.read_usage(scope, true);
-        } else if !self.processes.values().any(|p| p.scope == scope) {
+        } else if !self.processes.values().any(|p| p.scope == scope && self.usage_launcher(p)) {
             self.start(scope, None);
         }
     }
@@ -198,14 +202,79 @@ impl Engine {
         {
             return;
         }
-        let Some((&conn, _)) = self.processes.iter().filter(|(id, p)| source.is_none_or(|conn| conn == **id) && p.scope == scope && p.can_refresh()).min_by_key(|(_, p)| p.signed_out) else { return };
+        let Some((&conn, _)) =
+            self.processes.iter().filter(|(id, p)| source.is_none_or(|conn| conn == **id) && p.scope == scope && self.usage_launcher(p) && p.can_refresh()).min_by_key(|(_, p)| (p.signed_out, scope.provider == ProviderKind::ANTIGRAVITY && !p.catalog_owner))
+        else {
+            return;
+        };
         self.settle_clock(0);
         let now = self.ms;
         let state = self.refresh.entry(scope).or_insert_with(|| Refresh::new(self.now));
         state.last_read_ms = Some(now);
         state.flight = Some((conn, now, self.now + TIMEOUT));
         state.obsolete = state.obsolete.filter(|(id, at)| *id != conn || *at != now);
-        self.call(conn, |a, out| a.refresh_account(now, out));
+        if self.processes.get(&conn).is_some_and(|p| p.scope.provider == ProviderKind::ANTIGRAVITY) {
+            let scope = self.processes[&conn].scope.clone();
+            if self.check_antigravity(conn, &scope, false).is_err() {
+                self.antigravity_result(conn, None);
+            }
+        } else {
+            self.call(conn, |a, out| a.refresh_account(now, out));
+        }
+    }
+
+    pub(super) fn antigravity_result(&mut self, conn: ConnectionId, result: Option<Box<syntra_core::maintenance::AntigravityProbe>>) {
+        use syntra_core::maintenance::AntigravityHealth as Health;
+        let Some(p) = self.processes.get(&conn) else { return };
+        let scope = p.scope.clone();
+        let Some((_, asked_ms, _)) = self.refresh.get(&scope).and_then(|r| r.flight).filter(|(id, ..)| *id == conn) else { return };
+        if scope.provider != ProviderKind::ANTIGRAVITY || p.agy_override.as_deref() != self.settings.provider_path(scope.provider, &scope.target) || self.signing_in(&scope) || self.closing.is_some() || !self.settings.enabled(scope.provider) {
+            self.forget_refresh(conn, &scope);
+            return;
+        }
+        if result.as_ref().is_some_and(|probe| probe.quota.coverage != (QuotaCoverage::Full { asked_ms })) {
+            return;
+        }
+        let owner = p.catalog_owner || !self.processes.values().any(|other| other.scope == scope && other.catalog_owner);
+        if let Some(p) = self.processes.get_mut(&conn) {
+            p.agy_job = None;
+            p.catalog_owner = owner;
+        }
+        let mut health = Health::Unknown;
+        let mut seen = if let Some(probe) = result {
+            health = probe.health;
+            if let Some(p) = self.processes.get_mut(&conn) {
+                if let ProviderSetup::Ready { models, version, .. } = &mut p.setup {
+                    if p.probe_until.is_some() && models.is_empty() {
+                        *models = probe.models;
+                    }
+                    if version.is_none() {
+                        *version = Some(probe.version);
+                    }
+                }
+            }
+            probe.quota
+        } else {
+            QuotaObservation {
+                account: None,
+                plan: None,
+                buckets: Vec::new(),
+                coverage: QuotaCoverage::Full { asked_ms },
+                blocked: None,
+                availability: QuotaAvailability::Failed { reason: self.local(syntra_core::phrase!("Could not verify agy usage.", "Не удалось проверить лимиты agy.")) },
+            }
+        };
+        if let QuotaAvailability::Failed { reason } = &mut seen.availability {
+            *reason = self.local(syntra_core::phrase!("Could not verify agy usage.", "Не удалось проверить лимиты agy."));
+        }
+        let tag = seen.account.as_deref().and_then(|s| s.strip_prefix("agy:")).and_then(|s| u64::from_str_radix(s, 16).ok());
+        for other in self.processes.values_mut().filter(|other| other.scope == scope && other.probe_until.is_none()) {
+            other.agy_changed |= matches!(health, Health::SignedOut | Health::Expired | Health::AccountChanged) || (tag.is_some() || matches!(health, Health::Ready | Health::QuotaExhausted)) && other.account_until.is_none() && other.agy_account != tag;
+        }
+        self.observe_usage(conn, scope.clone(), seen);
+        if owner {
+            self.emit(Update::AntigravityHealth { scope, health });
+        }
     }
 
     pub(super) fn forget_refresh(&mut self, conn: ConnectionId, scope: &QuotaScope) {
@@ -216,7 +285,7 @@ impl Engine {
                 return;
             }
         }
-        if !self.processes.values().any(|p| &p.scope == scope && p.can_refresh()) {
+        if !self.processes.values().any(|p| &p.scope == scope && self.usage_launcher(p) && p.can_refresh()) {
             self.usage_done(scope, false);
         }
     }
@@ -225,7 +294,12 @@ impl Engine {
         if let Some((_, _, deadline)) = state.flight {
             return Some(deadline);
         }
-        if state.shared_with.is_some() || !self.window || !self.settings.auto_refresh || !self.usage_available(scope) || !self.processes.values().any(|p| p.scope == *scope && !p.members.is_empty() && !p.signed_out && p.probe_until.is_none() && p.can_refresh()) {
+        if state.shared_with.is_some()
+            || !self.window
+            || !self.settings.auto_refresh
+            || !self.usage_available(scope)
+            || !self.processes.values().any(|p| p.scope == *scope && self.usage_launcher(p) && !p.members.is_empty() && !p.signed_out && p.probe_until.is_none() && p.can_refresh())
+        {
             return None;
         }
         let regular = state.due(scope, self.settings.refresh_interval());
@@ -252,6 +326,13 @@ impl Engine {
 
     fn usage_timeout(&mut self, scope: &QuotaScope) {
         let state = self.refresh.entry(scope.clone()).or_insert_with(|| Refresh::new(self.now));
+        if scope.provider == ProviderKind::ANTIGRAVITY {
+            if let Some((conn, ..)) = state.flight {
+                self.pool.cancel_agy_probe(conn);
+                self.antigravity_result(conn, None);
+                return;
+            }
+        }
         let asked_ms = state.flight.map_or(self.ms, |(_, asked, _)| asked.min(self.ms));
         if let Some(p) = state.flight.and_then(|(conn, ..)| self.processes.get_mut(&conn)) {
             p.adapter.abandon_refresh();
@@ -330,6 +411,14 @@ impl Engine {
                 state.last = self.now;
                 state.failures = state.failures.saturating_add(1);
                 self.usage_done(&scope, false);
+                if scope.provider == ProviderKind::ANTIGRAVITY {
+                    if let Some(p) = self.processes.get(&conn).filter(|p| p.probe_until.is_some()) {
+                        if p.catalog_owner {
+                            self.emit(Update::Setup { login: scope.login, provider: scope.provider, target: scope.target.clone(), setup: p.setup.clone() });
+                        }
+                        self.finish_probe(conn);
+                    }
+                }
             }
             return;
         }

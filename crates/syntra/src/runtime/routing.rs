@@ -63,8 +63,8 @@ impl Engine {
             }
         }
         if scope == Scope::Foreground && matches!(&event, AgentEvent::MessageSent { .. } | AgentEvent::MessageAccepted { .. } | AgentEvent::TurnStarted { .. }) {
-            if let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection().is_some() && s.meta.history.claude_unwritten) {
-                Arc::make_mut(&mut slot.meta.history).claude_unwritten = false;
+            if let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection().is_some() && s.meta.history.deferred_creation && (s.meta.provider != ProviderKind::ZCode || !matches!(&event, AgentEvent::MessageSent { key } if s.waiting.as_ref() != Some(key)))) {
+                Arc::make_mut(&mut slot.meta.history).deferred_creation = false;
                 if let Some(external) = &slot.meta.external_id {
                     slot.open = Open::Resume(external.clone());
                     self.save_history(id);
@@ -121,6 +121,10 @@ impl Engine {
                     _ => {}
                 }
             }
+            let record_turn = slot.meta.provider == ProviderKind::ZCode
+                && slot.bound
+                && scope == Scope::Foreground
+                && matches!(&event, AgentEvent::TurnStarted { .. } | AgentEvent::TurnEnded { outcome: TurnOutcome::Completed | TurnOutcome::Failed { .. } | TurnOutcome::Interrupted, .. });
             metrics::event(&event);
             slot.state.apply(SessionEvent { connection, session: id, scope, event, at_ms: self.ms });
             if !slot.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
@@ -142,6 +146,13 @@ impl Engine {
                 slot.edit_preview = None;
                 if let Some(base) = self.pool.git_base(&slot.meta.root) {
                     slot.state.capture_git(base);
+                }
+            }
+            if record_turn {
+                let active = slot.state.status().turn.as_ref().map(|t| t.id.clone());
+                if active != slot.meta.history.zcode_turn {
+                    Arc::make_mut(&mut slot.meta.history).zcode_turn = active;
+                    self.save_history(id);
                 }
             }
         }
@@ -243,7 +254,7 @@ impl Engine {
         if let Some(answers) = &sub.answers {
             s.state.question_message(&sub.message, answers.clone());
         }
-        s.pending = Some(Pending { submission: sub, confirmed_slash, through, submitted: false, acknowledged: false, git: GitPreparation::Initial });
+        s.pending = Some(Pending { media: MediaPreparation::Initial, submission: sub, confirmed_slash, through, submitted: false, acknowledged: false, git: GitPreparation::Initial });
         self.suspend_check(id);
         self.publish_one(id);
     }
@@ -306,7 +317,20 @@ impl Engine {
                 return;
             }
         }
-        let Some(Pending { submission: Submission { steer, text, attachments, message, mut settings, .. }, confirmed_slash, git, .. }) = s.pending.take() else { return };
+        if let Some(pending) = s.pending.as_mut().filter(|p| s.meta.provider == ProviderKind::ANTIGRAVITY && !p.submission.attachments.is_empty()) {
+            match pending.media {
+                MediaPreparation::Initial => {
+                    match self.pool.prepare_media(id, conn, &s.meta.root.target, &pending.submission.attachments) {
+                        Ok(job) => pending.media = MediaPreparation::Reading(job),
+                        Err(_) => self.cancel_unwritten_because(id, syntra_core::phrase!("Attachment checks are busy. Retry when file operations finish.", "Проверка вложений занята. Повторите после завершения операций с файлами.")),
+                    }
+                    return;
+                }
+                MediaPreparation::Reading(_) => return,
+                MediaPreparation::Ready(_) => {}
+            }
+        }
+        let Some(Pending { submission: Submission { steer, text, attachments, message, mut settings, .. }, confirmed_slash, git, media, .. }) = s.pending.take() else { return };
         let steering = steer.is_some();
         let command = if let Some((expected, turn)) = steer {
             if expected != conn || !s.during(&turn) || s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
@@ -349,6 +373,9 @@ impl Engine {
         s.waiting = Some(message.clone());
         let Some(p) = self.processes.get_mut(&conn) else { return };
         let mut out = Outbox::default();
+        if let MediaPreparation::Ready(files) = media {
+            p.adapter.stage_media(message.clone(), files);
+        }
         p.adapter.command(self.ms, id, command, &mut out);
         if !out.events.iter().any(|r| r.session == id && matches!(&r.event, AgentEvent::CommandRejected { message: Some(key), .. } if *key == message)) {
             self.replace_wait(id);
@@ -379,6 +406,10 @@ impl Engine {
         };
         if !self.settings.allows_command(s.meta.provider, &command) {
             self.reject_with(id, None, RejectReason::Refused, DISABLED);
+            return;
+        }
+        if !matches!(command, AgentCommand::Interrupt { .. }) && self.processes.get(&connection).is_some_and(|p| p.agy_changed) {
+            self.disconnect(id, DisconnectReason::AccountMismatch, String::new());
             return;
         }
         let reason = match &command {
@@ -513,6 +544,13 @@ impl Engine {
         if let Some(frame) = out.sample {
             self.sample_event(conn, frame);
         }
+        if let Some((id, wanted)) = out.unmaterialized_session {
+            if let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn) && s.meta.provider == ProviderKind::ZCode && s.meta.external_id.as_ref() == Some(&wanted) && !s.meta.history.deferred_creation) {
+                Arc::make_mut(&mut slot.meta.history).deferred_creation = true;
+                slot.open = Open::New { wanted };
+                self.save_history(id);
+            }
+        }
         for (session, request) in out.confirmed_input {
             if let Some(slot) = self.sessions.get_mut(&session).filter(|s| s.connection() == Some(conn)) {
                 slot.state.confirm_input(request);
@@ -608,7 +646,13 @@ impl Engine {
             } else {
                 None
             };
+            let refresh = (routed.scope == Scope::Foreground && matches!(&routed.event, AgentEvent::SettingsApplied(_) | AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { .. }, .. }))
+                .then(|| self.sessions.get(&id).filter(|s| s.meta.provider == ProviderKind::ANTIGRAVITY && s.connection() == Some(conn)).map(|s| s.scope()))
+                .flatten();
             self.apply(id, routed.scope, routed.event);
+            if let Some(scope) = refresh {
+                self.read_usage(scope, false);
+            }
             if names_turn {
                 stopping.extend(self.claim_stop(id, conn).map(|turn| (id, turn)));
             }
@@ -766,6 +810,14 @@ impl Engine {
             *capabilities = ready.capabilities;
         }
         let scope = p.scope.clone();
+        if scope.provider == ProviderKind::ANTIGRAVITY && p.probe_until.is_some() {
+            if p.catalog_owner {
+                self.refresh_process(conn, scope);
+            } else {
+                self.finish_probe(conn);
+            }
+            return;
+        }
         if scope.provider.is_acp() && p.probe_until.is_some() {
             if p.catalog_owner {
                 let setup = p.setup.clone();
@@ -778,7 +830,7 @@ impl Engine {
             let setup = p.setup_status();
             self.emit(Update::Setup { login: scope.login, target: scope.target.clone(), provider: scope.provider, setup });
         }
-        if scope.provider == ProviderKind::Claude {
+        if matches!(scope.provider, ProviderKind::Claude | ProviderKind::ANTIGRAVITY) {
             self.refresh_process(conn, scope);
         }
     }
@@ -803,7 +855,7 @@ impl Engine {
             if p.urgent.front().is_some_and(|line| line.session.zip(line.approval.as_ref()).is_some_and(|(session, (id, _))| self.storage.awaiting_decisions.contains(&(session, *id)))) {
                 return;
             }
-            if let Some(id) = p.urgent.front().or_else(|| p.normal.front()).filter(|line| line.message.is_some()).and_then(|line| line.session) {
+            if let Some(id) = p.urgent.front().or_else(|| p.normal.front()).filter(|line| line.message.is_some() || p.agy_changed && (line.approval.is_some() || line.slash.is_some())).and_then(|line| line.session) {
                 if let Some(reason) = self.sessions.get(&id).filter(|s| s.connection() == Some(conn)).and_then(|s| p.account_error(s.meta.history.account)) {
                     self.disconnect(id, reason, String::new());
                     continue;
@@ -912,7 +964,7 @@ impl Engine {
     }
 
     pub(super) fn sign_out(&mut self, conn: ConnectionId) {
-        if let Some(p) = self.processes.get_mut(&conn).filter(|p| p.scope.provider.is_acp()) {
+        if let Some(p) = self.processes.get_mut(&conn).filter(|p| !p.scope.provider.managed_cli()) {
             p.signed_out = true;
             if p.catalog_owner {
                 let scope = p.scope.clone();
@@ -944,6 +996,7 @@ impl Engine {
                     self.finish_probe(conn);
                 }
             }
+            AgentEvent::Ready(ready) if scope.provider == ProviderKind::ZCode && p.probe_until.is_some() => self.describe(conn, &ready),
             AgentEvent::Quota(seen) => self.observe_usage(conn, scope, seen),
             AgentEvent::Disconnected { reason, detail, .. } => {
                 if reason == DisconnectReason::SignedOut {

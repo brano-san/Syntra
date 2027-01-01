@@ -617,6 +617,53 @@ fn every_provider_decides_how_history_is_handled() {
             continue;
         };
         let (file, data) = match format {
+            Format::Antigravity => {
+                let root = TargetPath { target: Target::Local, path: "/home".into() };
+                let response = serde_json::json!({"sessions":[{"sessionId":"exact","title":"**Hello**","cwd":"/work","updatedAt":"2026-01-01T10:00:00.123Z"}],"nextCursor":"opaque=="});
+                let (listing, cursor) = antigravity::page(&root, 11, response.to_string().as_bytes()).unwrap();
+                assert_eq!(cursor.as_deref(), Some("opaque=="));
+                assert!(!format.discover("antigravity/session/exact", false));
+                let row = &listing.rows[0];
+                assert_eq!(row.source.session.as_str(), "exact");
+                assert_eq!(row.source.directory, "/work");
+                assert_eq!(row.last_activity_ms, 1767261600123);
+                assert_eq!(row.title, "**Hello**");
+                let replay = [
+                    serde_json::json!({"sessionUpdate":"user_message_chunk","messageId":"m1","content":{"type":"text","text":"**Hello**"}}),
+                    serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"t","kind":"execute","title":"Check","rawInput":{"command":"check"}}),
+                    serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"t","content":[{"type":"content","content":{"type":"text","text":"ok"}}]}),
+                    serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}),
+                    serde_json::json!({"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{"type":"text","text":"_An"}}),
+                    serde_json::json!({"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{"type":"text","text":"swer_"}}),
+                ]
+                .map(|update| serde_json::json!({"sessionId":"exact","update":update}).to_string())
+                .join("\n");
+                let archive = antigravity::replay(row, replay.as_bytes()).unwrap();
+                assert_eq!(archive.preview.provider, provider);
+                assert_eq!(archive.preview.count, Some(2));
+                assert!(matches!(archive.records.as_slice(), [(_,Record::User{text,..}),(_,Record::Tool{operation,..}),(_,Record::Result{result,..}),(_,Record::Assistant{text:answer,..})]
+                    if text.as_ref()=="**Hello**" && operation.kind==OperationKind::Command && result.output.as_deref()==Some("ok") && answer=="_Answer_"));
+                assert!(antigravity::replay(row, replay.replacen("exact", "other", 1).as_bytes()).is_err());
+                assert!(antigravity::replay(row, format!("{replay}\n{replay}").as_bytes()).is_err());
+                continue;
+            }
+            Format::ZCode => {
+                let (row, page) = zcode_example();
+                assert!(!format.discover("session/ses_test", false));
+                assert_eq!(format.page(8), 8..28);
+                let mut parser = zcode::parser(&row);
+                assert!(parser.zcode_page(&page, 64).unwrap().is_none());
+                let archive = parser.import().unwrap();
+                assert_eq!(archive.preview.provider, provider);
+                assert_eq!(archive.preview.title, "**Hello**");
+                assert_eq!(archive.preview.count, Some(2));
+                assert_eq!(archive.preview.at_ms, 1767261600123);
+                assert_eq!(archive.warnings, 1);
+                assert!(
+                    matches!(archive.records.as_slice(), [(_, Record::User { text, .. }), (_,Record::Tool{..}), (_,Record::Result{result,..}), (_, Record::Assistant { text: answer, .. })] if text.as_ref()=="**Hello**" && answer=="_Answer_" && result.duration_ms == Some(103) && result.output.as_ref().is_some_and(|s| !s.contains("private")))
+                );
+                continue;
+            }
             Format::Claude => (format!("projects/-sandbox-project/{ID}.jsonl"), include_str!("../../fixtures/claude/history.jsonl")),
             Format::Codex => (format!("sessions/2026/01/01/rollout-2026-01-01T10-00-00-{ID}.jsonl"), include_str!("../../fixtures/codex/history.jsonl")),
             Format::Qwen => (format!("projects/-work/chats/{ID}.jsonl"), QWEN),
@@ -758,4 +805,33 @@ fn import_titles_exclude_internal_markup_and_never_expose_raw_ids() {
     parser.line(br#"{"type":"event_msg","payload":{"type":"user_message","message":"Earlier prompt"}}"#).unwrap();
     parser.line(br#"{"type":"session_meta","payload":{"id":"12345678-1000-4000-8000-000000000001","thread_name":"Saved title"}}"#).unwrap();
     assert_eq!(parser.finish_preview(true).unwrap().title, "Saved title");
+}
+
+fn zcode_example() -> (std::sync::Arc<Preview>, Vec<u8>) {
+    use serde_json::json;
+    let root = TargetPath { target: Target::Local, path: "/test/.zcode".into() };
+    let sessions = json!({"sessions":[{"sessionId":"ses_test","workspace":{"workspacePath":"/sandbox"},"createdAt":1767261600123i64,"updatedAt":1767261610123i64,"title":"**Hello**"}]});
+    let row = zcode::listing(&root, 1, &serde_json::to_vec(&sessions).unwrap()).unwrap().rows.remove(0);
+    let messages = json!({"messages":[
+        {"info":{"sessionId":"ses_test","messageId":"m0","role":"user","visibility":"model-only"},"parts":[]},
+        {"info":{"sessionId":"ses_test","messageId":"m1","role":"user","time":{"created":1767261600123i64}},"parts":[
+            {"sessionId":"ses_test","messageId":"m1","partId":"p1","type":"text","text":"**Hello**"},
+            {"sessionId":"ses_test","messageId":"m1","partId":"p2","type":"text","text":"private","synthetic":true}]},
+        {"info":{"sessionId":"ses_test","messageId":"m2","role":"assistant","time":{"created":1767261610123i64}},"parts":[
+            {"sessionId":"ses_test","messageId":"m2","partId":"p3","type":"reasoning","text":"private"},
+            {"sessionId":"ses_test","messageId":"m2","partId":"p4","type":"tool","tool":"Read","callId":"call_test","state":{"status":"completed","startedAt":1767261610123i64,"completedAt":1767261610226i64,"input":{"file":"a.txt"},"output":"password=private"}},
+            {"sessionId":"ses_test","messageId":"m2","partId":"p5","type":"text","text":"_Answer_"}]}
+    ]});
+    (row, serde_json::to_vec(&messages).unwrap())
+}
+
+#[test]
+fn zcode_rejects_mixed_sessions_repeated_pages_and_invalid_cursors() {
+    let (row, data) = zcode_example();
+    let mut parser = zcode::parser(&row);
+    assert_eq!(parser.zcode_page(&data, 3).unwrap().as_deref(), Some("m2"));
+    assert_eq!(parser.zcode_page(&data, 3), Err(Issue::Invalid));
+    for malformed in [String::from_utf8(data.clone()).unwrap().replace("ses_test", "another"), String::from_utf8(data.clone()).unwrap().replace("m2", "../cursor")] {
+        assert_eq!(zcode::parser(&row).zcode_page(malformed.as_bytes(), 3), Err(Issue::Invalid));
+    }
 }

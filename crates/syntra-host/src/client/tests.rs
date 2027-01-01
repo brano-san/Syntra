@@ -112,7 +112,12 @@ fn installation_keeps_its_released_wire_positions_and_versions() {
     responses.send(FromHost::Welcome { facts: crate::server::facts() }).unwrap();
     let wait = Duration::from_secs(2);
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Ready(_))));
-    for (request, needed) in [(install, 9), (inspect, 10), (reviewed, 10)] {
+    let history = Request::ZCodeHistory { launcher: None, query: ZCodeHistory::List { id: None } };
+    let zcode = Request::InspectInstall(syntra_core::event::ProviderKind::ZCode);
+    let agy_history = Request::AntigravityHistory { launcher: None, query: AntigravityHistory::List { cursor: None } };
+    let agy = Request::InspectInstall(syntra_core::event::ProviderKind::Acp(syntra_core::event::AcpAgent::Antigravity));
+    let probe = Request::AntigravityProbe { launch: Launch { program: Program::Named("agy".into()), cwd: "/tmp".into(), args: vec![], env: vec![] }, executable: "/bin/agy".into(), asked_ms: 10 };
+    for (request, needed) in [(install, 9), (inspect, 10), (reviewed, 10), (history, 12), (zcode, 12), (agy_history, 13), (agy, 13), (probe, 13)] {
         negotiated.store(needed - 1, Ordering::Release);
         let id = host.request(request.clone());
         assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));

@@ -32,10 +32,10 @@ fn wsl_installation_probe_waits_for_login_and_rechecks_immediately_without_a_cha
         }
         e.setup(target.clone());
         assert_eq!(e.processes.len(), 2);
-        for provider in ProviderKind::ALL {
+        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
             let connection = *e.processes.iter().find(|(_, p)| p.scope.provider == provider).unwrap().0;
             let executable = match provider {
-                ProviderKind::Acp(_) => unreachable!(),
+                ProviderKind::ZCode | ProviderKind::Acp(_) => unreachable!(),
                 ProviderKind::Claude => "/opt/cli/claude",
                 ProviderKind::Codex => "/opt/cli/codex",
             };
@@ -43,7 +43,7 @@ fn wsl_installation_probe_waits_for_login_and_rechecks_immediately_without_a_cha
             e.written(connection, None);
             assert_eq!(last_status(&log, provider, &target), ProviderSetup::Checking);
             match provider {
-                ProviderKind::Acp(_) => unreachable!(),
+                ProviderKind::ZCode | ProviderKind::Acp(_) => unreachable!(),
                 ProviderKind::Claude => {
                     let source = if authenticated { "oauth" } else { "none" };
                     let init = json!({"account":{"apiProvider":"firstParty","tokenSource":source},"capabilities":["get_usage_detached_v1"],"claude_code_version":"2.1"});
@@ -92,12 +92,12 @@ fn failed_initialization_reports_an_actionable_setup_error_immediately() {
     e.ports.adapters = Box::new(crate::boot::Adapters);
     e.setup(Target::Local);
     ready(&mut e);
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let connection = *e.processes.iter().find(|(_, p)| p.scope.provider == provider).unwrap().0;
         e.host_event(HostEvent::Spawned { connection, executable: "/bin/cli".into() });
         e.written(connection, None);
         match provider {
-            ProviderKind::Acp(_) => unreachable!(),
+            ProviderKind::ZCode | ProviderKind::Acp(_) => unreachable!(),
             ProviderKind::Claude => reply(&mut e, connection, json!({"type":"control_response","response":{"request_id":"init","subtype":"error","error":"private test detail"}})),
             ProviderKind::Codex => reply(&mut e, connection, json!({"id":1,"error":{"code":-32601,"message":"private test detail"}})),
         }
@@ -113,12 +113,12 @@ fn failed_sign_in_checks_never_show_ready_or_echo_provider_error_contents() {
     e.ports.adapters = Box::new(crate::boot::Adapters);
     e.setup(Target::Local);
     ready(&mut e);
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let connection = *e.processes.iter().find(|(_, p)| p.scope.provider == provider).unwrap().0;
         e.host_event(HostEvent::Spawned { connection, executable: "/bin/cli".into() });
         e.written(connection, None);
         match provider {
-            ProviderKind::Acp(_) => unreachable!(),
+            ProviderKind::ZCode | ProviderKind::Acp(_) => unreachable!(),
             ProviderKind::Claude => {
                 let init = json!({"account":{"apiProvider":"firstParty","tokenSource":"none"},"capabilities":["get_usage_detached_v1"]});
                 reply(&mut e, connection, json!({"type":"control_response","response":{"request_id":"init","subtype":"success","response":init}}));
@@ -495,14 +495,54 @@ fn existing_cli_login_is_checked_without_launching_another_interactive_flow() {
 }
 
 #[test]
+fn antigravity_ready_probe_after_signed_out_does_not_wait_for_missing_usage() {
+    let provider = ProviderKind::ANTIGRAVITY;
+    let (mut e, log, scope) = auth_engine(Target::Local, provider);
+    e.quota.observe(scope.clone(), e.ms, QuotaObservation { account: None, plan: None, availability: QuotaAvailability::SignedOut, coverage: QuotaCoverage::Patch, buckets: vec![], blocked: None });
+    e.recheck_provider(scope.clone());
+    let connection = *e.processes.iter().find(|(_, p)| p.scope == scope && p.catalog_owner).unwrap().0;
+    e.host_event(HostEvent::Spawned { connection, executable: "/opt/agy".into() });
+    e.written(connection, None);
+    reply(&mut e, connection, json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.7"},"agentCapabilities":{"sessionCapabilities":{"list":{}}}}}));
+    e.written(connection, None);
+    reply(&mut e, connection, json!({"jsonrpc":"2.0","id":2,"result":{"sessions":[]}}));
+    e.antigravity_result(connection, None);
+    assert!(!e.processes.contains_key(&connection));
+    assert!(matches!(last_status(&log, provider, &Target::Local), ProviderSetup::Ready { .. }));
+    assert!(!log.requests().iter().any(|r| r["method"] == "session/new"));
+}
+
+#[test]
+fn antigravity_login_retires_idle_sessions_and_rejects_late_identity_results() {
+    let (mut e, log) = engine();
+    e.settings.acp.insert(AcpAgent::Antigravity);
+    let conn = start(&mut e, &log, A, ProviderKind::ANTIGRAVITY);
+    let scope = e.sessions[&A].scope();
+    assert_eq!(e.processes[&conn].account_tag(), Some(17));
+    let login = begin(&mut e, &scope, AuthMethod::Agent("oauth-personal".into()));
+    assert!(!e.processes.contains_key(&conn));
+    assert_ne!(conn, login);
+    e.agy_identity(conn, Ok(Some(99)));
+    assert!(e.sessions[&A].connection().is_none());
+    assert!(e.auth.contains_key(&login));
+    e.cancel_authentication(90);
+    assert!(e.auth.is_empty());
+}
+
+#[test]
 fn all_acp_profiles_revalidate_agent_methods_and_reprobe_without_prompting() {
     for &agent in AcpAgent::ALL {
         let (mut e, log, scope) = auth_engine(Target::Local, ProviderKind::Acp(agent));
-        let id = begin(&mut e, &scope, AuthMethod::Agent("test-login".into()));
-        reply(&mut e, id, json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"test-login","name":"Sign in"}]}}));
+        let method = if agent == AcpAgent::Antigravity { "oauth-personal" } else { "test-login" };
+        let id = begin(&mut e, &scope, AuthMethod::Agent(method.into()));
+        let mut result = json!({"protocolVersion":1,"authMethods":[{"id":method,"name":"Sign in"}]});
+        if agent == AcpAgent::Antigravity {
+            result["agentInfo"] = json!({"name":"Antigravity ACP Server","version":"1.6.7"});
+        }
+        reply(&mut e, id, json!({"jsonrpc":"2.0","id":1,"result":result}));
         let sent = log.requests();
         assert_eq!(sent.last().unwrap()["method"], "authenticate");
-        assert_eq!(sent.last().unwrap()["params"]["methodId"], "test-login");
+        assert_eq!(sent.last().unwrap()["params"]["methodId"], method);
         reply(&mut e, id, json!({"jsonrpc":"2.0","id":2,"result":{}}));
         assert!(e.auth.is_empty());
         assert!(e.processes.values().any(|p| p.scope == scope && p.probe_until.is_some()));

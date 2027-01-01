@@ -175,7 +175,7 @@ fn sleep_inhibition_tracks_all_active_turns_and_stops_on_error_or_shutdown() {
 #[test]
 fn shared_installation_cannot_be_updated_while_in_use_and_does_not_interrupt_work() {
     use syntra_ui::effect::MaintenanceFailure;
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let (mut e, log) = engine();
         let connection = start(&mut e, &log, A, provider);
         e.processes.get_mut(&connection).unwrap().scope.login = Some(77);

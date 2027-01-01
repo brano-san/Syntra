@@ -997,7 +997,7 @@ impl App {
                         chat.changing_mode = Some((connection, request, mode));
                         self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::ChangePermission { turn, mode, request } }));
                     }
-                    ProviderKind::Codex => self.choose(session, Choice::Permission(mode)),
+                    ProviderKind::Codex | ProviderKind::ZCode => self.choose(session, Choice::Permission(mode)),
                     _ => {}
                 }
             }
@@ -1061,7 +1061,6 @@ impl App {
             A::OpenChangedFile(root, file) => self.open_changed_file(root, file),
             A::Filter(choice) => self.palette_filter(choice),
             A::WorkerControl(_) => {}
-            A::FoldWorkGroup(group) => self.navigation.toggle_group(group),
             A::InspectWorker(id, run) => {
                 if self.chats.get(&id).and_then(|chat| chat.workers.get(&run.id)).is_some_and(|worker| worker.run == run.run) {
                     self.reveal(id, None);
@@ -1082,7 +1081,7 @@ impl App {
                 }
                 self.changed_layout(old)
             }
-            A::PeerReview(id) => self.start_peer_review(id),
+            A::PeerReview(id, provider) => self.start_peer_review(id, provider),
             A::ProjectFolder(root) => {
                 if self.projects.iter().any(|p| p.workspaces.iter().any(|w| w.root == root)) {
                     self.effects.push(Effect::OpenResource { target: root.target, path: root.path.to_string(), line: None, action: OpenAction::Open })
@@ -1169,6 +1168,7 @@ impl App {
                         match p.kind {
                             Panel::Rename(id) => self.edit_meta(id, SessionEdit::Title(name)),
                             Panel::RenameLogin(scope) => self.rename_login(scope, &name),
+                            Panel::WslProgram(provider, target) if self.resume_settings() => self.provider_path(provider, target, Some(std::path::Path::new(&name))),
                             Panel::RenameProject(id) => self.project_edit(id, |p| p.name = name),
                             _ => {}
                         }

@@ -13,7 +13,7 @@ struct Package {
 
 fn package(provider: ProviderKind) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match provider {
-        ProviderKind::Acp(_) => return None,
+        ProviderKind::ZCode | ProviderKind::Acp(_) => return None,
         ProviderKind::Codex => ("@openai/codex", "codex", "bin/codex.js"),
         ProviderKind::Claude => ("@anthropic-ai/claude-code", "claude", "bin/claude.exe"),
     })
@@ -31,7 +31,7 @@ pub(super) fn published(provider: ProviderKind, bytes: &[u8]) -> Option<String> 
     let (name, bin, entry) = package(provider)?;
     let platform = platform(provider);
     let dependency = match provider {
-        ProviderKind::Acp(_) => return None,
+        ProviderKind::ZCode | ProviderKind::Acp(_) => return None,
         ProviderKind::Codex => format!("npm:{name}@{}-{platform}", pkg.version),
         ProviderKind::Claude => pkg.version.clone(),
     };
@@ -215,7 +215,7 @@ pub(super) fn cache_command(base: &Launch, ticket: &Ticket) -> Option<Launch> {
     let native = match ticket.provider {
         ProviderKind::Codex => format!("{name}@{version}-{platform}"),
         ProviderKind::Claude => format!("{name}-{platform}@{version}"),
-        ProviderKind::Acp(_) => return None,
+        ProviderKind::ZCode | ProviderKind::Acp(_) => return None,
     };
     let mut cache = base.clone();
     cache.args.extend(["cache".into(), "add".into(), format!("{name}@{version}"), native]);

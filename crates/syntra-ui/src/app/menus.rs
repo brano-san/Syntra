@@ -18,6 +18,9 @@ impl App {
             return None;
         }
         let lower = executable.to_ascii_lowercase();
+        if provider == ProviderKind::ZCode && matches!(lower.rsplit('/').next(), Some("node" | "nodejs" | "zcode.cjs" | "zcode.mjs")) {
+            return None;
+        }
         if [".exe", ".cmd", ".bat", ".ps1"].iter().any(|ext| lower.ends_with(ext)) {
             return None;
         }
@@ -30,9 +33,11 @@ impl App {
 
     pub(super) fn login_item(&self, target: &Target, provider: ProviderKind, executable: &str, command: &str) -> Item {
         let l = self.lang();
-        if target.is_local() {
+        if provider == ProviderKind::ZCode {
+            Item::new(if l.0 { "После входа проверьте список моделей." } else { "Check the model list after signing in." }, A::Disabled).decor(Decor::Footnote)
+        } else if target.is_local() {
             Item::new(command, A::CopyCommand(command.into())).value(l.t(L::Copy)).decor(Decor::Command)
-        } else if provider.is_acp() {
+        } else if !provider.managed_cli() {
             Item::new(l.t(L::RunInWsl), A::Disabled).value(command).decor(Decor::Diagnostic)
         } else if let Some(full) = self.wsl_login(target, provider, executable) {
             Item::new(command, A::CopyCommand(full.clone())).value(l.t(L::CopyPowerShell)).tip(full).decor(Decor::Command)
@@ -42,8 +47,11 @@ impl App {
     }
 
     pub(super) fn direct_model(&self, c: &Chat) -> bool {
-        if !c.meta.provider.is_acp() {
+        if matches!(c.meta.provider, ProviderKind::Claude | ProviderKind::Codex) {
             return false;
+        }
+        if c.meta.provider == ProviderKind::ZCode && c.meta.settings.model.is_none() {
+            return true;
         }
         let catalogue = models::catalogue(&self.setup, &c.meta);
         !models::selection(catalogue, c.next_settings(catalogue).model.as_deref()).is_some_and(|m| !m.efforts.is_empty())
@@ -103,6 +111,7 @@ impl App {
             Panel::Transfer(id, ref scope) => self.selected_transfer(id, scope),
             Panel::Rename(s) => self.chats.get(&s).map(|c| self.lang().pick(&c.meta.title).into_owned()),
             Panel::RenameLogin(ref scope) => Some(self.login_name(scope)),
+            Panel::WslProgram(provider, ref target) => self.settings.provider_path(provider, target).map(str::to_owned),
             Panel::RenameProject(id) => self.projects.iter().find(|p| p.id == id).map(|p| p.name.clone()),
             _ => None,
         }
@@ -392,6 +401,10 @@ impl App {
                     rows.push(Item::new(format!("#{}   {}", b.0 + 1, p.editor.draft.text), A::Reveal(id, Some(*b))))
                 }
             }
+            Panel::WslProgram(_, ref target) => {
+                rows.push(Item::new(l.target(target), A::Disabled).decor(Decor::Heading));
+                rows.push(row(L::Save, if p.editor.draft.text.trim().is_empty() { A::Disabled } else { A::Save }));
+            }
             Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_) => rows.push(row(L::Save, if p.editor.draft.text.trim().is_empty() { A::Disabled } else { A::Save })),
             Panel::FullDefault => {
                 rows.push(Item::new(if l.0 { "Все новые чаты · локально и в WSL" } else { "All new chats · Local and WSL" }, A::Disabled).decor(Decor::Heading));
@@ -576,7 +589,7 @@ impl App {
                         rows.push(row(L::SaveChat, A::Open(Panel::Export(id))));
                     }
                     rows.extend(self.transfer_items(id));
-                    rows.extend(self.peer_review_item(id));
+                    rows.extend(self.peer_review_items(id));
                     if let Some(point) = c.meta.history.branch.as_ref() {
                         if let Some(parent) = self.chats.get(&point.parent).filter(|p| p.meta.root == c.meta.root && p.meta.provider == c.meta.provider && p.blocks >= point.through) {
                             rows.push(Item::new(if l.0 { "К месту ветвления" } else { "Show fork point" }, A::Reveal(point.parent, point.through.checked_sub(1).map(BlockId))).value(&parent.title(l)));
@@ -774,6 +787,10 @@ impl App {
                                     ProviderKind::Claude => "This chat only · starting now",
                                     ProviderKind::Codex if l.0 => "Codex · со следующего хода этого чата",
                                     ProviderKind::Codex => "Codex · next turn in this chat",
+                                    ProviderKind::ZCode if l.0 => "ZCode · со следующего хода этого чата",
+                                    ProviderKind::ZCode => "ZCode · next turn in this chat",
+                                    ProviderKind::ANTIGRAVITY if l.0 => "Со следующего хода · действуют ограничения CLI",
+                                    ProviderKind::ANTIGRAVITY => "Next turn · CLI restrictions apply",
                                     ProviderKind::Acp(_) if l.0 => "CLI может действовать без запроса",
                                     ProviderKind::Acp(_) => "The CLI may act without asking",
                                 };
@@ -795,8 +812,12 @@ impl App {
                             if applied != m.settings.permissions || c.changing_mode.is_some() {
                                 rows.push(Item::new(format!("{} · {}", t(L::Applied), l.provider_permission(m.provider.is_acp(), applied)), A::Disabled).decor(Decor::Diagnostic));
                             }
-                            for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::ReadOnly, PermissionMode::Full] {
-                                if !m.provider.supports_permission(mode) {
+                            if m.provider == ProviderKind::ANTIGRAVITY && c.status.acp_modes.is_empty() {
+                                let hint = if l.0 { "Действует политика CLI. Доступные режимы появятся после подключения." } else { "CLI policy applies. Available modes appear after connecting." };
+                                rows.push(Item::new(hint, A::Disabled).decor(Decor::Footnote));
+                            }
+                            for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Auto, PermissionMode::Plan, PermissionMode::ReadOnly, PermissionMode::Full] {
+                                if !m.provider.supports_permission(mode) || m.provider == ProviderKind::ANTIGRAVITY && !c.status.acp_modes.contains(&mode) {
                                     continue;
                                 }
                                 let active = mode == effective;
@@ -806,7 +827,11 @@ impl App {
                                     PermissionMode::Full => A::Dismiss,
                                     _ => live.clone().map_or(A::Pick(id, Choice::Permission(mode)), |(conn, turn)| A::LiveMode(id, conn, turn, mode)),
                                 };
-                                let mut item = Item::new(l.provider_permission(m.provider.is_acp(), mode), action).tip(l.permission_help(mode));
+                                let mut item = if m.provider == ProviderKind::ANTIGRAVITY && mode == PermissionMode::Ask {
+                                    Item::new(if l.0 { "По умолчанию" } else { "Default" }, action).tip(if l.0 { "Действуют правила и ограничения Antigravity CLI." } else { "Antigravity CLI policy and sandbox restrictions apply." })
+                                } else {
+                                    Item::new(l.provider_permission(m.provider.is_acp(), mode), action).tip(l.permission_help(mode))
+                                };
                                 item.checked = Some(active);
                                 rows.push(item);
                             }
@@ -1112,6 +1137,7 @@ impl App {
             Panel::SharedFolder(_) => (L::Project, 460., false),
             Panel::Approval(..) => (L::Review, 480., false),
             Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_) => (L::Rename, 440., true),
+            Panel::WslProgram(..) => (L::WslProgram, 520., true),
             Panel::Link(..) => (L::Open, 296., false),
             Panel::Attachments(..) => (L::Attachments, 470., true),
             Panel::Select(_, Selector::Model) => (L::Model, 320., false),

@@ -82,7 +82,7 @@ impl App {
                     rows.push(counter(say("Included in cache writes", "Из них записано в кеш"), u.cache_write));
                 }
                 rows.push(counter(say("Output tokens", "Выходные токены"), u.output));
-                if c.meta.provider == ProviderKind::Claude {
+                if c.meta.provider == ProviderKind::Claude || c.meta.provider == ProviderKind::ZCode && u.usage_source.is_some() {
                     if u.main_agent_tokens.is_some() {
                         rows.push(counter(say("Main agent", "Основной агент"), u.main_agent_tokens));
                     }
@@ -150,7 +150,7 @@ impl Details {
                     copy_tokens.push(format!("{name}\t{n}"));
                 }
             }
-            if self.provider == ProviderKind::Claude {
+            if self.provider == ProviderKind::Claude || self.provider == ProviderKind::ZCode && usage.usage_source.is_some() {
                 rows.push(source(&usage, ru));
             }
             if let Some(hit) = usage.hit_rate() {

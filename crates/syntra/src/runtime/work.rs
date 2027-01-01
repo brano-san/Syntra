@@ -11,6 +11,7 @@ const PREVIEW_LIMIT: usize = 1 << 20;
 
 mod git;
 mod maintenance;
+mod antigravity;
 pub(super) use maintenance::maintenance_message;
 mod capture;
 pub(super) use capture::read_source;
@@ -53,6 +54,9 @@ enum Key {
     Maintenance(u64),
     Download(u64),
     Authentication(ConnectionId),
+    Antigravity(ConnectionId),
+    AntigravityIdentity(ConnectionId),
+    Media(SessionId, ConnectionId),
     Fonts(u64),
     FileSuggestions(u64),
     Find(SessionId),
@@ -124,6 +128,9 @@ enum Check {
     TurnStart(SessionId, ConnectionId),
     Icon(icons::Task),
     History(Box<import::Check>),
+    HistoryLauncher(String),
+    Antigravity(ConnectionId, Box<Request>),
+    Media(SessionId, ConnectionId, Vec<Attachment>),
     Session(Box<import::Probe>),
     Edit(Box<AgentEdit>),
 }
@@ -163,6 +170,9 @@ pub(super) fn read_failure(effect: &Effect) -> Option<Update> {
 
 #[derive(Default)]
 struct Output {
+    agy_identity: Option<u64>,
+    agy: Option<Box<syntra_core::maintenance::AntigravityProbe>>,
+    media: Vec<(TargetPath, Vec<u8>)>,
     edit: Option<(SessionId, ConnectionId, NativeId, String)>,
     archive: Option<Box<import::Imported>>,
     comparison: Option<(Box<import::Check>, syntra_core::history::ComparisonResult)>,
@@ -385,6 +395,9 @@ impl Pool {
     fn queue_with_check(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target], check: Option<Check>) -> Result<()> {
         let key = match (&effect, &check) {
             (_, Some(Check::TurnStart(id, connection))) => Key::TurnStart(*id, *connection),
+            (_, Some(Check::Antigravity(conn, request))) if matches!(**request, Request::AntigravityIdentity { .. }) => Key::AntigravityIdentity(*conn),
+            (_, Some(Check::Antigravity(conn, ..))) => Key::Antigravity(*conn),
+            (_, Some(Check::Media(id, conn, _))) => Key::Media(*id, *conn),
             (Effect::RefreshIcon(project), Some(Check::Icon(task))) if task.automatic => Key::AutoIcon(*project),
             (_, Some(Check::Session(probe))) => Key::Session(probe.session),
             _ => Key::of(&effect),
@@ -393,6 +406,7 @@ impl Pool {
             self.cancel(key);
         }
         let bytes = match &effect {
+            Effect::CheckAttachments { .. } if matches!(key, Key::Media(..)) => 30 << 20,
             Effect::ReviewEdit { .. } => 160 << 10,
             Effect::StorePastedImage { png, .. } => png.len(),
             Effect::EmbeddedImage { bytes, .. } | Effect::DecodeImage { source: ImageSource::Encoded { bytes, .. }, .. } => bytes.len(),
@@ -417,6 +431,7 @@ impl Pool {
         let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone(), revisions, check };
         let queue = match key {
             Key::TurnStart(..) => &self.turn_heads,
+            Key::Antigravity(_) | Key::AntigravityIdentity(_) => &self.utility_jobs,
             _ if utility.is_some() => &self.utility_jobs,
             _ => &self.jobs,
         };
@@ -789,7 +804,11 @@ impl Engine {
             return;
         }
         let read = read_failure(&effect);
-        if let Err(e) = self.pool.queue(effect, root, &self.targets) {
+        let launcher = match (&root, key) {
+            (Some(root), Key::Import(_, provider @ (ProviderKind::ZCode | ProviderKind::ANTIGRAVITY))) => self.settings.provider_path(provider, &root.target).map(|path| Check::HistoryLauncher(path.to_owned())),
+            _ => None,
+        };
+        if let Err(e) = self.pool.queue_with_check(effect, root, &self.targets, launcher) {
             if let Some(update) = read {
                 self.emit(update);
             }
@@ -846,6 +865,33 @@ impl Engine {
             return;
         }
         let Some((key, cancel, _)) = self.pool.pending.remove(&job.id) else { return };
+        if let Key::AntigravityIdentity(conn) = key {
+            if cancel.check().is_ok() {
+                self.agy_identity(conn, job.result.map(|out| out.agy_identity));
+            }
+            return;
+        }
+        if let Key::Antigravity(conn) = key {
+            if cancel.check().is_ok() && self.processes.get(&conn).is_some_and(|p| p.agy_job == Some(job.id)) {
+                self.antigravity_result(conn, job.result.ok().and_then(|output| output.agy));
+            }
+            return;
+        }
+        if let Key::Media(id, conn) = key {
+            let Some(pending) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)).and_then(|s| s.pending.as_mut()) else { return };
+            if !matches!(pending.media, MediaPreparation::Reading(job_id) if job.id == job_id) {
+                return;
+            }
+            match job.result {
+                Ok(output) if cancel.check().is_ok() => {
+                    pending.media = MediaPreparation::Ready(output.media);
+                    self.dispatch(id);
+                }
+                Err(Error::TooLarge) => self.cancel_unwritten_because(id, phrase!("Antigravity accepts 20 MiB per media file and 30 MiB per message.", "Antigravity принимает до 20 МиБ на медиафайл и до 30 МиБ на сообщение.")),
+                _ => self.cancel_unwritten_because(id, phrase!("Cannot read this attachment or verify its type. Check the original file.", "Не удалось прочитать вложение или проверить его тип. Проверьте исходный файл.")),
+            }
+            return;
+        }
         if let Key::Authentication(connection) = key {
             self.auth_worker_finished(connection, job.result.is_ok() && cancel.check().is_ok());
             return;
@@ -1379,6 +1425,16 @@ fn attachment(source: TargetPath) -> Attachment {
         "gif" => "image/gif",
         "ico" => "image/x-icon",
         "pdf" => "application/pdf",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mpeg" | "mpg" => "video/mpeg",
         "txt" | "md" => "text/plain",
         _ => "application/octet-stream",
     };
@@ -1405,6 +1461,15 @@ impl Job {
             effect => effect,
         };
         let update = match effect {
+            Effect::RefreshQuota { target, provider: ProviderKind::ANTIGRAVITY, .. } => {
+                let Some(Check::Antigravity(_, request)) = self.check else { return Err(Error::InvalidData) };
+                let identity = matches!(*request, Request::AntigravityIdentity { .. });
+                return match port.request(&target, *request, c)? {
+                    Reply::AntigravityIdentity(agy_identity) if identity => Ok(Output { agy_identity, ..Output::default() }),
+                    Reply::AntigravityProbe(probe) if !identity => Ok(Output { agy: Some(probe), ..Output::default() }),
+                    _ => Err(Error::InvalidData),
+                };
+            }
             Effect::CompareHistory { .. } => {
                 if let Some(Check::Session(probe)) = self.check {
                     let finding = probe.run(port, c)?;
@@ -1415,11 +1480,13 @@ impl Job {
                 return Ok(Output { comparison: Some((check, result)), ..Output::default() });
             }
             Effect::BrowseImport { request, provider, .. } => {
-                let listing = import::Roots::browse(self.root.ok_or(Error::InvalidData)?, provider, port, c).map_err(import_error)?;
+                let launcher = if let Some(Check::HistoryLauncher(path)) = self.check { Some(path) } else { None };
+                let listing = import::Roots::browse(self.root.ok_or(Error::InvalidData)?, provider, launcher, port, c).map_err(import_error)?;
                 Update::ImportListing { request, listing }
             }
             Effect::ImportOne { request, entry, project, workspace } => {
-                let (mut archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider, port, c)?.for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
+                let launcher = if let Some(Check::HistoryLauncher(path)) = self.check { Some(path) } else { None };
+                let (mut archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider, port, c)?.with_launcher(launcher).for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
                 if archive.preview.title.is_empty() {
                     archive.preview.title.clone_from(&entry.title);
                 }
@@ -1671,6 +1738,9 @@ impl Job {
                 Update::Attached { session, attachments }
             }
             Effect::CheckAttachments { request, target, files } => {
+                if let Some(Check::Media(_, _, attachments)) = self.check {
+                    return Ok(Output { media: antigravity::read_media(port, c, &target, attachments)?, ..Output::default() });
+                }
                 if files.len() > 64 {
                     return Err(Error::TooLarge);
                 }

@@ -303,6 +303,7 @@ fn context_button_opens_the_same_local_report_by_mouse_keyboard_and_slash() {
     for language in [Language::Russian, Language::English] {
         for provider in ProviderKind::ALL {
             let mut a = scene(1);
+            a.settings.zcode = provider == ProviderKind::ZCode;
             a.settings.language = language;
             let id = a.current().unwrap();
             let c = a.chats.get_mut(&id).unwrap();
@@ -349,6 +350,7 @@ fn context_button_opens_the_same_local_report_by_mouse_keyboard_and_slash() {
 fn context_handles_unknown_zero_overflow_pending_and_reported_models() {
     for provider in ProviderKind::ALL {
         let mut a = scene(1);
+        a.settings.zcode = provider == ProviderKind::ZCode;
         let id = a.current().unwrap();
         a.chats.get_mut(&id).unwrap().meta.provider = provider;
         let action = suggestions::Report::Context.open(id);

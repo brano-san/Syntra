@@ -103,7 +103,12 @@ impl App {
                 )
                 .decor(Decor::Footnote),
             );
-            (say("Create draft · Ask for approval", "Создать черновик · Запрашивать разрешения"), Action::AddContext(popup.field, popup.editor.draft.revision))
+            let draft = if recipient.is_some_and(|r| r.provider == ProviderKind::ANTIGRAVITY) {
+                say("Create draft · CLI policy", "Создать черновик · Политика CLI")
+            } else {
+                say("Create draft · Ask for approval", "Создать черновик · Запрашивать разрешения")
+            };
+            (draft, Action::AddContext(popup.field, popup.editor.draft.revision))
         } else if review.imported() {
             rows.push(Item::new(say("Check the account before sending. The local copy cannot verify it.", "Перед отправкой проверьте аккаунт. Локальная копия его не подтверждает."), Action::Disabled).decor(Decor::Footnote));
             (say("Add to draft", "Добавить в черновик"), Action::AddContext(popup.field, popup.editor.draft.revision))

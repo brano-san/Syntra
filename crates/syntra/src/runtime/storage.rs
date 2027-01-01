@@ -797,9 +797,9 @@ impl Engine {
         let id = stored.meta.id;
         let previous = self.sessions.remove(&id);
         let enforce_sandbox = previous.as_ref().is_some_and(|s| s.enforce_sandbox);
-        let resume_claude = stored.meta.history.claude_unwritten && previous.is_some_and(|s| s.bound && s.meta.provider == ProviderKind::Claude && s.meta.external_id == stored.meta.external_id && !s.meta.history.claude_unwritten);
-        if resume_claude {
-            Arc::make_mut(&mut stored.meta.history).claude_unwritten = false;
+        let resume_materialized = stored.meta.history.deferred_creation && previous.is_some_and(|s| s.bound && s.meta.provider == stored.meta.provider && s.meta.external_id == stored.meta.external_id && !s.meta.history.deferred_creation);
+        if resume_materialized {
+            Arc::make_mut(&mut stored.meta.history).deferred_creation = false;
         }
         self.storage.failed_sessions.remove(&id);
         let resume = Resume { failure, last_outcome: None, through: stored.revision, next_block: stored.blocks, workers: stored.workers.clone(), streams };
@@ -812,7 +812,7 @@ impl Engine {
         queue.hold = stored.draft.queued_edit.as_ref().map(|d| d.message.clone());
         self.queues.insert(id, queue);
         self.emit(Update::HistoryReloaded { stored, streams: Vec::new(), failure });
-        if resume_claude {
+        if resume_materialized {
             self.save_history(id);
         }
         self.show_queue(id);

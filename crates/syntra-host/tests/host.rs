@@ -637,6 +637,96 @@ fn discovery_rechecks_installs_prioritizes_explicit_paths_and_skips_unusable_cop
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires an isolated signed-out test HOME and SYNTRA_AGY_TEST_CLI"]
+fn antigravity_real_cli_signed_out_probe() {
+    let path = std::env::var("SYNTRA_AGY_TEST_CLI").unwrap();
+    let home = std::env::var("HOME").unwrap();
+    assert!(home.starts_with("/tmp/syntra-agy-home.") && std::path::Path::new(&home).read_dir().unwrap().next().is_none());
+    let (host, rx) = start(true);
+    let launch = Launch { program: Program::Named("agy".into()), cwd: home, args: Vec::new(), env: vec![("SYNTRA_AGY_PATH".into(), Some(path))] };
+    let Reply::AntigravityProbe(result) = reply(&rx, host.request(Request::AntigravityProbe { launch, executable: std::env::var("SYNTRA_AGY_TEST_CLI").unwrap(), asked_ms: 10 })).unwrap() else { panic!("wrong reply") };
+    assert_eq!(result.health, syntra_core::maintenance::AntigravityHealth::SignedOut);
+    assert!(result.quota.account.is_none() && result.quota.buckets.is_empty() && result.models.is_empty());
+    assert!(result.process_per_session);
+    assert!(!result.version.is_empty());
+    let history = Request::AntigravityHistory { launcher: Some(std::env::var("SYNTRA_AGY_TEST_CLI").unwrap()), query: AntigravityHistory::List { cursor: None } };
+    assert_eq!(reply(&rx, host.request(history)).unwrap_err().kind, HostErrorKind::PermissionDenied);
+    shutdown(&host, &rx);
+}
+
+#[test]
+fn antigravity_host_discovers_the_exact_cli_and_confines_profile_probes() {
+    use syntra_core::event::{QuotaAvailability, QuotaCoverage};
+    use syntra_core::maintenance::AntigravityHealth as Health;
+    let temp = Temp::new("agy");
+    let (host, rx) = start(true);
+    let project = temp.0.join("workspace");
+    let bin = temp.0.join("bin");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let file = format!("agy{}", std::env::consts::EXE_SUFFIX);
+    let mut launch = Launch { program: Program::Named("agy".into()), cwd: project.to_string_lossy().into(), args: vec!["acp".into()], env: vec![("PATH".into(), Some(std::env::join_paths([&project, &bin]).unwrap().into_string().unwrap()))] };
+    let resolve = |launch| reply(&rx, host.request(Request::Resolve { launch }));
+    fs::copy(child_path(), project.join(&file)).unwrap();
+    assert_eq!(resolve(launch.clone()).unwrap_err().kind, HostErrorKind::NotFound);
+    fs::copy(env!("CARGO_BIN_EXE_syntra-hostd"), bin.join(&file)).unwrap();
+    assert_eq!(resolve(launch.clone()).unwrap_err().kind, HostErrorKind::Unsupported);
+    fs::copy(child_path(), bin.join(&file)).unwrap();
+    let Reply::Resolved { executable, .. } = resolve(launch.clone()).unwrap() else { panic!("wrong reply") };
+    let wrong = Request::AntigravityProbe { launch: launch.clone(), executable: "wrong-path".into(), asked_ms: 12 };
+    assert_eq!(reply(&rx, host.request(wrong)).unwrap_err().kind, HostErrorKind::TargetMismatch);
+    let inspect = |launch| {
+        let Reply::AntigravityProbe(result) = reply(&rx, host.request(Request::AntigravityProbe { launch, executable: executable.clone(), asked_ms: 12 })).unwrap() else { panic!("wrong reply") };
+        result
+    };
+    let ready = inspect(launch.clone());
+    assert_eq!(ready.version, "1.6.7");
+    assert_eq!(ready.health, Health::Ready);
+    assert!(ready.process_per_session);
+    assert_eq!(ready.models[0].id, "gemini-fixture-low");
+    assert_eq!(ready.quota.coverage, QuotaCoverage::Full { asked_ms: 12 });
+    assert_eq!(ready.quota.buckets[0].used_percent, Some(25.0));
+    assert!(ready.quota.account.as_deref().is_some_and(|s| s.starts_with("agy:")));
+    assert!(!format!("{ready:?}").contains("@example.invalid"));
+    for (mode, expected) in [("signed-out", Health::SignedOut), ("denied", Health::AccessDenied)] {
+        let mut modified = launch.clone();
+        modified.env.push(("SYNTRA_AGY_FIXTURE".into(), Some(mode.into())));
+        let result = inspect(modified);
+        assert_eq!(result.health, expected);
+        assert!(result.models.is_empty());
+        assert!(result.quota.buckets.is_empty());
+    }
+    let mut changed = launch.clone();
+    changed.env.push(("SYNTRA_AGY_FIXTURE_CHANGE".into(), Some(temp.0.join("switch").to_string_lossy().into())));
+    let result = inspect(changed);
+    assert_eq!(result.health, Health::AccountChanged);
+    assert!(matches!(result.quota.availability, QuotaAvailability::Failed { .. }));
+    assert_ne!(result.quota.account, ready.quota.account);
+    assert!(result.models.is_empty() && result.quota.account.is_some() && result.quota.buckets.is_empty());
+    let check_launch = |plan, expected: &[u8]| {
+        let id = spawned(&host, &rx, plan);
+        assert!(matches!(next(&rx), HostEvent::Line { process, bytes, .. } if process == id && bytes == expected));
+        assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), .. }));
+    };
+    check_launch(launch.clone(), b"acp --process-per-session");
+    let mut custom = launch.clone();
+    custom.args.push("--custom".into());
+    check_launch(custom, b"acp --custom");
+    let legacy = bin.join(format!("agy-legacy{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(child_path(), &legacy).unwrap();
+    launch.env.push(("SYNTRA_AGY_PATH".into(), Some(legacy.to_string_lossy().into())));
+    let stale = Request::AntigravityProbe { launch: launch.clone(), executable, asked_ms: 14 };
+    assert_eq!(reply(&rx, host.request(stale)).unwrap_err().kind, HostErrorKind::TargetMismatch);
+    let Reply::Resolved { executable, .. } = resolve(launch.clone()).unwrap() else { panic!("wrong reply") };
+    let request = Request::AntigravityProbe { launch: launch.clone(), executable, asked_ms: 15 };
+    let Reply::AntigravityProbe(probe) = reply(&rx, host.request(request)).unwrap() else { panic!("wrong reply") };
+    assert!(!probe.process_per_session);
+    check_launch(launch, b"acp");
+    shutdown(&host, &rx);
+}
+
+#[test]
 fn every_acp_program_uses_the_same_absolute_search_and_rejects_project_copies() {
     let temp = Temp::new("acp");
     let (host, rx) = start(true);

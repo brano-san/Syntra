@@ -60,7 +60,7 @@ impl App {
     }
 
     pub(super) fn api_key_billing(&self, scope: &QuotaScope, chat: Option<&Chat>) -> bool {
-        if scope.provider != ProviderKind::Claude {
+        if !matches!(scope.provider, ProviderKind::Claude | ProviderKind::ZCode) {
             return false;
         }
         if let Some(ready) = chat.filter(|c| c.meta.quota_scope() == *scope && c.status.link == Link::Ready).and_then(|c| c.status.ready.as_ref()) {
@@ -78,7 +78,7 @@ impl App {
         if chat.is_some_and(|c| c.started) {
             rows.push(Item::new(say("This session is bound to its profile. Choose another profile in a new chat.", "Сессия закреплена за профилем. Сменить его можно в новом чате."), Action::Disabled).decor(Decor::Footnote));
         }
-        for provider in self.settings.quota_providers().filter(|p| chat.is_none_or(|c| c.meta.provider == *p)) {
+        for provider in self.settings.enabled_providers().filter(|p| !p.is_acp() && chat.is_none_or(|c| c.meta.provider == *p)) {
             for target in &targets {
                 let scopes = self.login_scopes(provider, target);
                 let preferred = self.settings.default_login(provider, target);
@@ -140,9 +140,10 @@ impl App {
             for provider in self.settings.enabled_providers().filter(|p| p.is_acp()) {
                 for target in &targets {
                     let scope = QuotaScope { provider, target: target.clone(), login: None };
-                    let name = format!("{} · {}", provider.label(), l.target(target));
+                    let name = format!("{} · {}", provider.display_name(), l.target(target));
                     let status = self.sign_in.status(&scope, l).unwrap_or_else(|| match self.setup.get(&(provider, target.clone(), None)) {
                         Some(ProviderSetup::SignedOut { .. }) => l.t(L::LoginRequired),
+                        Some(ProviderSetup::Ready { .. }) if provider == ProviderKind::ANTIGRAVITY => l.t(L::Ready),
                         Some(ProviderSetup::Ready { .. }) => say("ACP connected", "ACP подключён"),
                         _ => l.t(L::Setup),
                     });
@@ -174,18 +175,22 @@ impl App {
         } else if self.settings.accepts_login(scope) {
             let busy = self.chats.values().any(|c| c.meta.quota_scope() == *scope && c.using_resources());
             rows.extend(self.sign_in_rows(scope));
-            let ps = cfg!(windows) && scope.target.is_local();
-            let command = scope.sign_in_command(ps);
-            rows.push(Item::new(
-                if ps {
-                    say("Copy sign-in command for PowerShell", "Скопировать команду входа для PowerShell")
-                } else {
-                    say("Copy sign-in command for this environment", "Скопировать команду входа для этой среды")
-                },
-                if busy || self.sign_in.running(scope) { Action::Disabled } else { Action::CopyCommand(command) },
-            ));
+            if scope.provider != ProviderKind::ZCode {
+                let ps = cfg!(windows) && scope.target.is_local();
+                let command = scope.sign_in_command(ps);
+                rows.push(Item::new(
+                    if ps {
+                        say("Copy sign-in command for PowerShell", "Скопировать команду входа для PowerShell")
+                    } else {
+                        say("Copy sign-in command for this environment", "Скопировать команду входа для этой среды")
+                    },
+                    if busy || self.sign_in.running(scope) { Action::Disabled } else { Action::CopyCommand(command) },
+                ));
+            }
             let hint = if busy {
                 say("Finish active turns, subagents and background tasks before signing in again.", "Перед повторным входом завершите активные ходы, работу подагентов и фоновые задачи.")
+            } else if scope.provider == ProviderKind::ZCode {
+                say("Sign in through ZCode in this environment, then check the model list.", "Войдите через ZCode в этой среде, затем проверьте список моделей.")
             } else if scope.login.is_none() {
                 say("Uses the existing CLI login. Add an isolated profile for another account.", "Используется текущий вход CLI. Для другого аккаунта добавьте отдельный профиль.")
             } else {
@@ -197,7 +202,15 @@ impl App {
             rows.push(item);
             rows.push(row(L::Rename, Action::Open(Panel::RenameLogin(scope.clone()))));
             rows.push(row(L::CheckLogin, Action::LoginRefresh(scope.clone())));
-            rows.extend(self.quota_rows(Some(scope)));
+            if scope.provider == ProviderKind::ZCode {
+                let inspect = self.targets.iter().position(|t| t == &scope.target).map_or(Action::Disabled, |index| Action::Setting(Setting::InspectHost(scope.provider, index)));
+                rows.push(
+                    Item::new(quota::usage_status(self, scope, None, l), inspect)
+                        .help(say("Check billing and remaining usage in ZCode before sending. Syntra cannot verify your plan.", "Перед отправкой проверьте способ оплаты и остаток лимита в ZCode. Syntra не может подтвердить тариф.")),
+                );
+            } else {
+                rows.extend(self.quota_rows(Some(scope)));
+            }
             rows.insert(1, Item::new(say("Remove from Syntra…", "Убрать из Syntra…"), Action::Account(Edit::Confirm(scope.clone()))));
         }
         rows.insert(0, self.account_link());

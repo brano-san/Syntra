@@ -12,6 +12,7 @@ pub(super) struct Catalog {
     effort: Option<String>,
     speed: Option<String>,
     legacy: bool,
+    modes: antigravity::Modes,
 }
 
 pub(super) struct Prompt {
@@ -26,9 +27,10 @@ pub(super) enum Step {
     Model,
     Effort,
     Speed,
+    Mode,
 }
 
-fn options(value: &Value) -> impl Iterator<Item = &Value> {
+pub(super) fn options(value: &Value) -> impl Iterator<Item = &Value> {
     items(&value["options"]).iter().flat_map(|group| if group["group"].is_string() { items(&group["options"]) } else { std::slice::from_ref(group) })
 }
 
@@ -74,16 +76,23 @@ fn label(agent: AcpAgent, id: &str, name: &str) -> String {
 }
 
 impl Catalog {
-    fn parse(agent: AcpAgent, v: &Value) -> Result<Self, &'static str> {
+    fn parse(agent: AcpAgent, google: bool, v: &Value) -> Result<Self, &'static str> {
         let find = |category: &str| items(&v["configOptions"]).iter().find(|c| c["category"] == category || c["category"].is_null() && c["id"] == category);
         let unsafe_option = items(&v["configOptions"]).iter().any(|c| {
+            if google && c["id"] == "mode" && (c["category"].is_null() || c["category"] == "mode") {
+                return false;
+            }
             let access = |s: &str| matches!(s, "mode" | "permission" | "permissions" | "permissionMode" | "permission_mode" | "approval_mode" | "sandbox");
             (access(field(c, "category")) || access(field(c, "id"))) && unsafe_mode(field(c, "currentValue"))
         });
-        if unsafe_option || unsafe_mode(field(&v["modes"], "currentModeId")) {
+        if unsafe_option || !google && unsafe_mode(field(&v["modes"], "currentModeId")) {
             return Err(ACCESS);
         }
         let mut catalog = Self::default();
+        if google {
+            catalog.modes = antigravity::Modes::read(v)?;
+            catalog.settings.permissions = catalog.modes.current;
+        }
         let mut efforts = vec![];
         if let Some(c) = find("thought_level").filter(|c| c["type"] == "select") {
             catalog.effort = identifier(field(c, "id")).map(str::to_owned);
@@ -150,6 +159,16 @@ impl Catalog {
             let config = self.speed.as_ref().ok_or(MISMATCH)?;
             return Ok(Some((Step::Speed, "session/set_config_option", json!({"configId":config,"type":"boolean","value":want.fast}))));
         }
+        if self.settings.permissions != want.permissions {
+            if !self.modes.choices.contains(&want.permissions) {
+                return Err(ACCESS);
+            }
+            let value = antigravity::Modes::wire(want.permissions)?;
+            if let Some(config) = &self.modes.config {
+                return Ok(Some((Step::Mode, "session/set_config_option", json!({"configId":config,"value":value}))));
+            }
+            return Ok(Some((Step::Mode, "session/set_mode", json!({"modeId":value}))));
+        }
         Ok(None)
     }
 }
@@ -181,9 +200,20 @@ fn resource(a: &Attachment, spec: &SessionSpec) -> Option<Value> {
 
 impl AcpAdapter {
     pub(super) fn catalog(&mut self, v: &Value, out: &mut Outbox) {
-        match Catalog::parse(self.agent, v) {
+        match Catalog::parse(self.agent, self.google.is_some(), v) {
             Ok(catalog) => {
+                if self.google.is_some() && !self.config.modes.choices.is_empty() && catalog.modes.choices.is_empty() {
+                    self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
+                    return;
+                }
+                if self.google.is_some() && self.turn.is_some() && self.config.settings.permissions != catalog.settings.permissions {
+                    self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
+                    return;
+                }
                 self.config = catalog;
+                if self.google.is_some() && !self.probe {
+                    self.emit(out, AgentEvent::AcpModes(self.config.modes.choices.clone()));
+                }
                 let mode = items(&v["configOptions"]).iter().find(|c| c["category"] == "mode" || c["id"] == "mode").map(|c| &c["currentValue"]).or_else(|| v["modes"].get("currentModeId"));
                 if let Some(mode) = mode.filter(|_| !self.probe) {
                     self.emit(out, AgentEvent::AcpMode(mode.as_str().and_then(identifier).map(str::to_owned)));
@@ -192,6 +222,47 @@ impl AcpAdapter {
             }
             Err(detail) => self.disconnect(DisconnectReason::ProtocolError, detail, out),
         }
+    }
+
+    pub(super) fn changed_mode(&mut self, mode: &str, out: &mut Outbox) {
+        if self.google.is_some() {
+            let Some(chosen) = self.config.modes.changed(mode).filter(|chosen| self.turn.is_none() || self.config.settings.permissions == *chosen) else {
+                self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
+                return;
+            };
+            self.config.settings.permissions = chosen;
+            self.config.modes.current = chosen;
+            self.emit(out, AgentEvent::SettingsApplied(self.config.settings.clone()));
+        } else if unsafe_mode(mode) {
+            self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
+            return;
+        }
+        self.emit(out, AgentEvent::AcpMode(identifier(mode).map(str::to_owned)));
+    }
+
+    pub(super) fn content(&mut self, message: &NativeId, text: Arc<str>, attachments: &[Attachment]) -> Option<Vec<Value>> {
+        let mut files = match self.media.take() {
+            Some(media) => media.take(message)?,
+            None => Vec::new(),
+        };
+        let mut budget = 30 << 20;
+        let mut content = vec![json!({"type":"text","text":text})];
+        for a in attachments {
+            let supported = self.google.map_or_else(|| self.agent == AcpAgent::OpenCode && (!a.image || self.capabilities.images), |g| g.accepts(a, self.capabilities.images));
+            let link = resource(a, &self.spec).filter(|_| supported)?;
+            if self.google.is_some() && (a.image || a.media_type.starts_with("audio/") || a.media_type.starts_with("video/") || a.media_type == "application/pdf") {
+                let i = files.iter().position(|(source, _)| source == &a.source)?;
+                let (_, bytes) = files.swap_remove(i);
+                if bytes.is_empty() || bytes.len() > (20 << 20) || bytes.len() > budget {
+                    return None;
+                }
+                budget -= bytes.len();
+                content.push(antigravity::Media::inline(a, &link["uri"], bytes));
+            } else {
+                content.push(link);
+            }
+        }
+        files.is_empty().then_some(content)
     }
 
     pub(super) fn config_update(&mut self, update: &Value, out: &mut Outbox) {
@@ -212,7 +283,7 @@ impl AcpAdapter {
             self.reject(out, Some(message), RejectReason::Busy, None);
             return;
         }
-        if settings.permissions != PermissionMode::Ask {
+        if self.google.is_none() && settings.permissions != PermissionMode::Ask {
             self.reject(out, Some(message), RejectReason::Unsupported, Some(ACCESS));
             return;
         }
@@ -220,20 +291,30 @@ impl AcpAdapter {
             self.reject(out, Some(message), RejectReason::Refused, Some(phrase!("Choose the model and provider before sending.", "Перед отправкой выберите модель и поставщика.")));
             return;
         }
-        let mut content = vec![json!({"type":"text","text":text})];
-        for a in &attachments {
-            let Some(part) = resource(a, &self.spec).filter(|_| self.agent == AcpAgent::OpenCode && (!a.image || self.capabilities.images)) else {
-                self.reject(out, Some(message), RejectReason::Unsupported, Some(phrase!("This attachment is unavailable to the agent in this environment.", "В этой среде агент не может использовать данное вложение.")));
-                return;
-            };
-            content.push(part);
-        }
         let slash = confirmed_slash_invocation(self.provider(), &text).map(|name| (name.to_owned(), self.command_revision));
+        let Some(content) = self.content(&message, text, &attachments) else {
+            self.reject(out, Some(message), RejectReason::Unsupported, Some(phrase!("This attachment is unavailable to the agent in this environment.", "В этой среде агент не может использовать данное вложение.")));
+            return;
+        };
         self.advance(Prompt { message, settings, content, slash }, None, out)
     }
 
     pub(super) fn configured(&mut self, step: Step, prompt: Prompt, result: &Value, out: &mut Outbox) {
-        if self.config.legacy && step == Step::Model && result.get("configOptions").is_none() {
+        if step == Step::Mode && self.config.modes.config.is_none() && result.get("configOptions").is_none() {
+            let Ok(value) = antigravity::Modes::wire(prompt.settings.permissions) else {
+                self.reject(out, Some(prompt.message), RejectReason::Refused, Some(ACCESS));
+                return;
+            };
+            if result.get("currentModeId").is_some_and(|id| id != value) {
+                self.reject(out, Some(prompt.message), RejectReason::Refused, Some(MISMATCH));
+                return;
+            }
+            self.changed_mode(value, out);
+            if self.closed {
+                self.reject(out, Some(prompt.message), RejectReason::Refused, Some(MISMATCH));
+                return;
+            }
+        } else if self.config.legacy && step == Step::Model && result.get("configOptions").is_none() {
             if result.get("currentModelId").is_some() && result["currentModelId"].as_str() != prompt.settings.model.as_deref() {
                 self.reject(out, Some(prompt.message), RejectReason::Refused, Some(MISMATCH));
                 return;
@@ -244,6 +325,10 @@ impl AcpAdapter {
             }
             self.refresh_models(out);
         } else {
+            if step == Step::Mode && !result["configOptions"].is_array() {
+                self.reject(out, Some(prompt.message), RejectReason::Refused, Some(MISMATCH));
+                return;
+            }
             self.catalog(result, out);
             if self.closed {
                 self.reject(out, Some(prompt.message), RejectReason::Refused, Some(MISMATCH));
@@ -265,7 +350,8 @@ impl AcpAdapter {
                 self.call(Request::Configure(step, prompt), method, params, out)
             }
             Ok(None) => {
-                let params = json!({"sessionId":self.external,"prompt":prompt.content});
+                let mut params = json!({"sessionId":self.external});
+                params["prompt"] = Value::Array(prompt.content);
                 let mut turn = stream::Turn::new(prompt.message);
                 turn.slash = prompt.slash;
                 self.turn = Some(turn);

@@ -59,6 +59,15 @@ fn windows_device_components_are_not_documents() {
 struct Disk;
 impl WorkPort for Disk {
     fn request(&self, _: &Target, request: Request, _: &Cancellation) -> Result<Reply> {
+        if let Request::Read { path, offset, limit } = request {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(path)?;
+            let total = file.metadata()?.len();
+            file.seek(SeekFrom::Start(offset))?;
+            let mut bytes = vec![];
+            file.take(limit as u64).read_to_end(&mut bytes)?;
+            return Ok(Reply::Bytes { bytes: syntra_host::proto::Payload(bytes), total });
+        }
         let Request::Stat { path, base } = request else { return Err(Error::Unsupported) };
         let path = std::path::PathBuf::from(base.unwrap_or_default()).join(path).canonicalize()?;
         let meta = path.metadata()?;
@@ -83,6 +92,28 @@ impl WorkPort for Disk {
     fn open_url(&self, _: &str, _: &Cancellation) -> Result<()> {
         Err(Error::Unsupported)
     }
+}
+
+#[test]
+fn antigravity_rechecks_type_environment_and_size_before_every_send() {
+    let path = std::env::temp_dir().join(NativeId::unique().as_str()).with_extension("pdf");
+    let source = TargetPath { target: Target::Local, path: path.to_str().unwrap().into() };
+    let attachment = Attachment { source: source.clone(), media_type: "application/pdf".into(), image: false };
+    let cancel = Cancellation::default();
+    let load = |target: &Target, file| antigravity::read_media(&Disk, &cancel, target, vec![file]);
+    std::fs::write(&path, b"%PDF-1.6").unwrap();
+    assert_eq!(load(&Target::Local, attachment.clone()).unwrap(), [(source, b"%PDF-1.6".to_vec())]);
+    assert!(matches!(load(&Target::wsl("r", "d", "u"), attachment.clone()), Err(Error::TargetMismatch)));
+    let mut relative = attachment.clone();
+    relative.source.path = "../file.pdf".into();
+    assert!(matches!(load(&Target::Local, relative), Err(Error::TargetMismatch)));
+    std::fs::write(&path, b"not a PDF").unwrap();
+    assert!(matches!(load(&Target::Local, attachment.clone()), Err(Error::InvalidData)));
+    std::fs::File::create(&path).unwrap().set_len((20 << 20) + 1).unwrap();
+    assert!(matches!(load(&Target::Local, attachment.clone()), Err(Error::TooLarge)));
+    cancel.cancel();
+    assert!(load(&Target::Local, attachment).is_err());
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

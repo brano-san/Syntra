@@ -1805,7 +1805,11 @@ fn advertised_authentication_uses_only_agent_methods_and_probes_status_before_se
         a.started(0, &mut start);
         let out = result(&mut a, json!({"protocolVersion":1,"agentCapabilities":{"auth":{"status":{}}},"authMethods":[{"id":"interactive","name":"Login"},{"id":"terminal","name":"Shell","type":"terminal"},{"id":"link","name":"https://example.invalid/"}]}));
         assert_eq!(wire(&out)["method"], "auth/status");
-        assert_eq!(out.auth_methods.unwrap(), [("interactive".to_string(), "Login".to_string())]);
+        if agent == AcpAgent::Antigravity {
+            assert!(out.auth_methods.is_none());
+        } else {
+            assert_eq!(out.auth_methods.unwrap(), [("interactive".to_string(), "Login".to_string())]);
+        }
         let out = result(&mut a, json!({"state":"unauthenticated"}));
         assert!(out.lines.is_empty());
         assert!(matches!(out.account.as_slice(), [AgentEvent::Disconnected { reason: DisconnectReason::SignedOut, .. }]));

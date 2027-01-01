@@ -5,6 +5,8 @@ mod continued;
 mod discovery;
 pub(super) use discovery::{Discovery, PreviewCache};
 mod lineage;
+mod antigravity;
+mod zcode;
 #[cfg(test)]
 mod tests;
 pub(super) use comparison::Check;
@@ -64,6 +66,7 @@ pub(super) struct Roots {
     root: TargetPath,
     project: Option<TargetPath>,
     format: Format,
+    launcher: Option<String>,
     profile: u64,
     legacy: Arc<[u64]>,
 }
@@ -181,11 +184,21 @@ fn observe_tail(port: &dyn WorkPort, cancel: &Cancellation, file: &TargetPath, s
 impl Roots {
     pub(super) fn new(home: TargetPath, provider: ProviderKind, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Self> {
         let Capability::Local { format, .. } = capability(provider) else { return Err(Error::Unsupported) };
+        if format == Format::Antigravity {
+            if !profile_path(&home.target, &home.path) {
+                return Err(Error::InvalidData);
+            }
+            let profile = profile_id(&home, "antigravity");
+            return Ok(Self { root: home, project: None, format, profile, legacy: Arc::default(), launcher: None });
+        }
         let (variable, directory, _) = format.location();
         let configured = |name| std::env::var(name).ok().filter(|s| !s.is_empty());
         let override_dir = home.target.is_local().then(|| (format == Format::Qwen).then(|| configured("QWEN_RUNTIME_DIR")).flatten().or_else(|| configured(variable))).flatten();
         let default = format!("{}/{directory}", home.path.trim_end_matches(['/', '\\']));
-        let base = override_dir.unwrap_or(default);
+        let base = match (format, override_dir) {
+            (Format::ZCode, Some(dir)) => format!("{}/{directory}", dir.trim_end_matches(['/', '\\'])),
+            (_, dir) => dir.unwrap_or(default),
+        };
         Self::at(home, format, &base, port, cancel)
     }
 
@@ -201,12 +214,20 @@ impl Roots {
         }
         let profile = profile_id(&home, &stat.path);
         let legacy = legacy_profiles(&home, base, &stat.path, &default);
-        Ok(Self { root: TargetPath { target: home.target, path: stat.path.into() }, project: None, format, profile, legacy })
+        Ok(Self { root: TargetPath { target: home.target, path: stat.path.into() }, project: None, format, profile, legacy, launcher: None })
     }
 
-    pub(super) fn browse(home: TargetPath, provider: ProviderKind, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Listing> {
+    pub(super) fn with_launcher(mut self, launcher: Option<String>) -> Self {
+        if self.format == Format::Antigravity {
+            self.profile = profile_id(&self.root, launcher.as_deref().unwrap_or("antigravity"));
+        }
+        self.launcher = launcher;
+        self
+    }
+
+    pub(super) fn browse(home: TargetPath, provider: ProviderKind, launcher: Option<String>, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Listing> {
         match Self::new(home, provider, port, cancel) {
-            Ok(roots) => roots.scan(port, cancel),
+            Ok(roots) => roots.with_launcher(launcher).scan(port, cancel),
             Err(Error::Host(e)) if e.kind == HostErrorKind::NotFound => Ok(Listing::default()),
             Err(error) => Err(error),
         }
@@ -283,6 +304,18 @@ impl Roots {
     }
 
     fn scan_matching(&self, port: &dyn WorkPort, cancel: &Cancellation, suffix: Option<&str>, budget: &mut ScanBudget<'_>) -> Result<Listing> {
+        if self.format == Format::Antigravity {
+            return self.antigravity_listing(port, cancel, budget);
+        }
+        if self.format == Format::ZCode {
+            let listing = match budget.cache.as_deref_mut() {
+                Some(cache) => cache.zcode_scan(self, port, cancel)?,
+                None => self.zcode_listing(port, cancel, None)?,
+            };
+            budget.visited += listing.rows.len();
+            budget.total += listing.rows.iter().map(|row| discovery::weight(row)).sum::<usize>();
+            return Ok(listing);
+        }
         let mut paths: Vec<String> = self.format.location().2.iter().map(|s| s.to_string()).collect();
         let mut listing = Listing::default();
         'scan: while let Some(path) = paths.pop() {
@@ -437,6 +470,12 @@ impl Roots {
 
     pub(super) fn load(&self, port: &dyn WorkPort, cancel: &Cancellation, row: &Preview) -> Result<(Archive, ImportStamp)> {
         let _span = syntra_gfx::diagnostics::span("history.load");
+        if self.format == Format::Antigravity {
+            return self.antigravity_load(port, cancel, row);
+        }
+        if self.format == Format::ZCode {
+            return self.zcode_load(port, cancel, row);
+        }
         self.load_group(port, cancel, row)
     }
 }
@@ -480,7 +519,19 @@ impl Engine {
             self.emit(Update::ImportFailed { request, message: Error::TargetMismatch.to_string() });
             return;
         }
-        stamp.account = self.history_account(&QuotaScope { login: None, provider, target: target.clone() });
+        if provider == ProviderKind::ANTIGRAVITY {
+            let launcher = self.settings.provider_path(provider, target).unwrap_or("antigravity");
+            let valid = self.facts.get(target).is_some_and(|facts| {
+                let home = TargetPath { target: target.clone(), path: facts.home.as_str().into() };
+                profile_id(&home, launcher) == preview.source.profile
+            });
+            if !valid || self.auth.values().any(|op| op.scope.provider == provider && &op.scope.target == target) {
+                self.emit(Update::ImportFailed { request, message: Error::TargetMismatch.to_string() });
+                return;
+            }
+        } else {
+            stamp.account = self.history_account(&QuotaScope { login: None, provider, target: target.clone() });
+        }
         let id = SessionId::fresh();
         let title = if stamp.recovered { format!("{} · {}", self.local(syntra_core::phrase!("Recovered copy", "Восстановленная копия")), preview.title) } else { preview.title };
         let root_id = preview.source.session.clone();

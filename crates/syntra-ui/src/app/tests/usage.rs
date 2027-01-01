@@ -24,7 +24,7 @@ fn calls(a: &mut App) -> Vec<(ProviderKind, Target, u64)> {
 
 #[test]
 fn turn_usage_ignores_stale_replies_formats_complete_api_estimates_and_marks_missing_data() {
-    for (provider, partial, priced) in [(ProviderKind::Claude, false, true), (ProviderKind::Claude, true, false), (ProviderKind::Codex, false, false)] {
+    for (provider, partial, priced) in [(ProviderKind::Claude, false, true), (ProviderKind::Claude, true, false), (ProviderKind::Codex, false, false), (ProviderKind::ZCode, true, false), (ProviderKind::ZCode, false, false)] {
         let mut a = scene(1);
         let id = a.current().unwrap();
         a.settings.language = Language::Russian;

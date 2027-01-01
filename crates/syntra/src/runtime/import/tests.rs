@@ -56,6 +56,7 @@ const AFTER: &str = "2026-01-01T10:00:01Z";
 struct Files {
     files: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     late: std::sync::Mutex<std::collections::VecDeque<String>>,
+    identities: std::sync::Mutex<std::collections::VecDeque<Option<u64>>>,
 }
 
 impl WorkPort for Files {
@@ -63,6 +64,41 @@ impl WorkPort for Files {
         use syntra_host::proto::{DirEntry, Payload};
         let mut files = self.files.lock().unwrap();
         match request {
+            Request::Resolve { launch } => {
+                assert_eq!(launch.env, vec![("SYNTRA_AGY_PATH".into(), Some("/opt/agy".into()))]);
+                Ok(Reply::Resolved { executable: "/opt/agy".into(), version: None })
+            }
+            Request::AntigravityIdentity { launch, executable } => {
+                assert_eq!(executable, "/opt/agy");
+                assert!(launch.args.is_empty());
+                Ok(Reply::AntigravityIdentity(self.identities.lock().unwrap().pop_front().unwrap_or(Some(17))))
+            }
+            Request::AntigravityHistory { launcher, query } => {
+                use syntra_host::proto::AntigravityHistory;
+                assert_eq!(launcher.as_deref(), Some("/opt/agy"));
+                let key = match query {
+                    AntigravityHistory::List { cursor: None } => "first",
+                    AntigravityHistory::List { cursor: Some(token) } if token == "opaque==" => "next",
+                    AntigravityHistory::Load { id, cwd } if id == SESSION && cwd == "/work" => "replay",
+                    _ => return Err(Error::InvalidData),
+                };
+                let bytes = files[key].as_bytes().to_vec();
+                Ok(Reply::Bytes { total: bytes.len() as u64, bytes: Payload(bytes) })
+            }
+            Request::ZCodeHistory { launcher, query } => {
+                use syntra_host::proto::ZCodeHistory;
+                assert_eq!(launcher.as_deref(), Some("/opt/zcode.cjs"));
+                let key = match query {
+                    ZCodeHistory::List { id } => {
+                        assert!(id.is_none_or(|id| id == SESSION));
+                        "listing"
+                    }
+                    ZCodeHistory::Messages { id, after: None, .. } if id == SESSION => "messages",
+                    _ => return Err(Error::InvalidData),
+                };
+                let bytes = files[key].as_bytes().to_vec();
+                Ok(Reply::Bytes { total: bytes.len() as u64, bytes: Payload(bytes) })
+            }
             Request::Stat { path, .. } => {
                 let folder = format!("{path}/");
                 if !files.contains_key(&path) && !files.keys().any(|name| name.starts_with(&folder)) {
@@ -168,7 +204,7 @@ impl Fixture {
 
 #[test]
 fn a_session_is_marked_after_the_late_records_of_the_stopped_turn() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let sample = Fixture::new(provider, &[]);
         let late = [sample.answer(BEFORE), sample.answer(AFTER)];
         let f = Fixture::new(provider, &late);
@@ -190,7 +226,7 @@ fn a_session_is_marked_after_the_late_records_of_the_stopped_turn() {
 
 #[test]
 fn a_prompt_while_marking_prevents_a_mark_and_is_found_by_its_time() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let sample = Fixture::new(provider, &[]);
         for at in [BEFORE, AFTER] {
             let f = Fixture::new(provider, &[sample.prompt(at), sample.answer(at)]);
@@ -203,7 +239,7 @@ fn a_prompt_while_marking_prevents_a_mark_and_is_found_by_its_time() {
 
 #[test]
 fn a_changed_or_doubled_history_is_searched_by_time() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let f = Fixture::new(provider, &[]);
         let mark = f.mark().unwrap();
         assert!(f.look(Some(&mark)).checked);
@@ -225,7 +261,7 @@ fn a_changed_or_doubled_history_is_searched_by_time() {
 
 #[test]
 fn a_file_that_changes_while_it_is_read_is_not_settled() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let f = Fixture::new(provider, &[]);
         let mark = f.mark().unwrap();
         let before = f.look(Some(&mark)).stamp;
@@ -240,7 +276,7 @@ fn a_file_that_changes_while_it_is_read_is_not_settled() {
 
 #[test]
 fn more_than_can_be_read_after_the_stop_counts_as_continued() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         for (at, continued) in [(BEFORE, false), (AFTER, true)] {
             let f = Fixture::new(provider, &[]);
             let mark = f.mark().unwrap();
@@ -274,4 +310,94 @@ fn import_last_activity_tracks_segments_and_children_without_changing_creation()
     assert_eq!(listing.rows.len(), 1);
     assert_eq!(listing.rows[0].at_ms, 1767261600123);
     assert_eq!(listing.rows[0].last_activity_ms, 1767276000123);
+}
+
+#[test]
+fn antigravity_import_follows_pages_and_rechecks_the_exact_environment_and_source() {
+    let home = TargetPath { target: Target::wsl("isolated", "Example", "dev"), path: "/home/dev".into() };
+    let files = Files::default();
+    let cancel = Cancellation::default();
+    let first = json!({"sessions":[{"sessionId":"unrelated","cwd":"/work","title":"Same title","updatedAt":BEFORE}],"nextCursor":"opaque=="});
+    let next = json!({"sessions":[{"sessionId":SESSION,"cwd":"/work","title":"Same title","updatedAt":AFTER},{"sessionId":"unrelated","cwd":"/work"}]});
+    files.files.lock().unwrap().extend([("first".into(), first.to_string()), ("next".into(), next.to_string())]);
+    let roots = Roots::new(home.clone(), ProviderKind::ANTIGRAVITY, &files, &cancel).unwrap().with_launcher(Some("/opt/agy".into()));
+    let listing = roots.scan(&files, &cancel).unwrap();
+    assert_eq!(listing.rows.len(), 2);
+    assert_eq!(listing.unreadable, 1);
+    let row = &listing.rows[0];
+    assert_eq!(row.source.session.as_str(), SESSION);
+    let replay = json!({"sessionId":SESSION,"update":{"sessionUpdate":"user_message_chunk","messageId":"m0","content":{"type":"text","text":"Hello"}}});
+    files.files.lock().unwrap().insert("replay".into(), replay.to_string());
+    let (archive, stamp) = roots.load(&files, &cancel, row).unwrap();
+    assert_eq!(archive.preview.count, Some(1));
+    assert_eq!(archive.preview.source, row.source);
+    assert!(!stamp.recovered);
+    assert_eq!(stamp.account, Some(17));
+    files.identities.lock().unwrap().extend([Some(17), Some(18)]);
+    assert!(matches!(roots.load(&files, &cancel, row), Err(Error::TargetMismatch)));
+    files.identities.lock().unwrap().extend([None, None]);
+    let (_, unverified) = roots.load(&files, &cancel, row).unwrap();
+    assert_eq!(unverified.account, None);
+    assert!(!roots.compare(&files, &cancel, SessionId(1), &row.source, Some(&unverified)).unwrap().account_verified);
+    files.identities.lock().unwrap().push_back(Some(18));
+    assert_eq!(roots.compare(&files, &cancel, SessionId(1), &row.source, Some(&stamp)), Err(syntra_core::history::ComparisonIssue::AccountChanged));
+    files.identities.lock().unwrap().push_back(None);
+    assert_eq!(roots.compare(&files, &cancel, SessionId(1), &row.source, Some(&stamp)), Err(syntra_core::history::ComparisonIssue::UnverifiedAccount));
+    let mut missing = row.source.clone();
+    missing.session = "missing".into();
+    assert_eq!(roots.compare(&files, &cancel, SessionId(1), &missing, Some(&stamp)), Err(syntra_core::history::ComparisonIssue::Incomplete));
+    let mut localized = row.as_ref().clone();
+    localized.date = Some("1 янв. 2026 г. 13:00".into());
+    localized.title = "Чат · 1 янв. 2026 г. 13:00".into();
+    localized.lineage.recovered = true;
+    let (copy, copy_stamp) = roots.load(&files, &cancel, &localized).unwrap();
+    assert!(copy_stamp.recovered);
+    assert_eq!(copy.preview.title, row.title);
+    assert_eq!(copy.preview.date, row.date);
+    assert_eq!(copy.preview.source, row.source);
+    localized.last_activity_ms += 1;
+    assert!(matches!(roots.load(&files, &cancel, &localized), Err(Error::Busy)));
+    let comparison = roots.compare(&files, &cancel, SessionId(1), &row.source, Some(&stamp)).unwrap();
+    assert_eq!(comparison.difference, syntra_core::history::Difference::Identical);
+    let reply = json!({"sessionId":SESSION,"update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"Added"}}});
+    let appended = format!("{replay}\n{reply}");
+    files.files.lock().unwrap().insert("replay".into(), appended.clone());
+    let compare = || roots.compare(&files, &cancel, SessionId(1), &row.source, Some(&stamp)).unwrap();
+    let comparison = compare();
+    assert_eq!(comparison.difference, syntra_core::history::Difference::Appended);
+    assert_eq!(comparison.messages, [syntra_core::history::ComparedMessage { user: false, text: "Added".into() }]);
+    files.files.lock().unwrap().insert("replay".into(), appended.replace("Hello", "Other"));
+    assert_eq!(compare().difference, syntra_core::history::Difference::Diverged);
+    files.files.lock().unwrap().insert("replay".into(), replay.to_string().replace("Hello", "Other"));
+    assert_eq!(compare().difference, syntra_core::history::Difference::Diverged);
+    let other = Roots::new(home, ProviderKind::ANTIGRAVITY, &files, &cancel).unwrap().with_launcher(Some("/another/agy".into()));
+    assert!(matches!(other.load(&files, &cancel, row), Err(Error::TargetMismatch)));
+    files.files.lock().unwrap().insert("next".into(), next.to_string().replace("/work", "/other"));
+    assert!(matches!(roots.load(&files, &cancel, row), Err(Error::Busy)));
+    files.files.lock().unwrap().insert("next".into(), first.to_string());
+    assert!(matches!(roots.scan(&files, &cancel), Err(Error::InvalidData)));
+}
+
+#[test]
+fn zcode_history_stays_on_target_and_rechecks_source_before_import() {
+    let home = TargetPath { target: Target::wsl("isolated", "Example", "dev"), path: "/home/dev".into() };
+    let files = Files::default();
+    let cancel = Cancellation::default();
+    let listing = |stamp| json!({"sessions":[{"sessionId":SESSION,"createdAt":1,"updatedAt":stamp,"workspace":{"workspacePath":"/test"},"title":"Test"}]}).to_string();
+    let messages = json!({"messages":[{"info":{"sessionId":SESSION,"messageId":"m1","time":{"created":1},"role":"user"},"parts":[{"sessionId":SESSION,"messageId":"m1","partId":"p1","type":"text","text":"Hello"}]}]});
+    files.files.lock().unwrap().extend([("/home/dev/.zcode/cli".into(), String::new()), ("listing".into(), listing(2)), ("messages".into(), messages.to_string())]);
+    let roots = Roots::new(home, ProviderKind::ZCode, &files, &cancel).unwrap().with_launcher(Some("/opt/zcode.cjs".into()));
+    let mut cache = PreviewCache::default();
+    let first = cache.zcode_scan(&roots, &files, &cancel).unwrap();
+    let row = roots.scan(&files, &cancel).unwrap().rows.remove(0);
+    let (archive, stamp) = roots.load(&files, &cancel, &row).unwrap();
+    assert_eq!(stamp.relative, format!("session/{SESSION}"));
+    assert_eq!(archive.preview.source.directory, "/test");
+    assert_eq!(archive.preview.count, Some(1));
+    let comparison = roots.compare(&files, &cancel, SessionId(1), &archive.preview.source, Some(&stamp)).unwrap();
+    assert_eq!(comparison.difference, syntra_core::history::Difference::Identical);
+    files.files.lock().unwrap().insert("listing".into(), listing(3));
+    assert_eq!(cache.zcode_scan(&roots, &files, &cancel).unwrap(), first);
+    assert_ne!(roots.scan(&files, &cancel).unwrap(), first);
+    assert!(matches!(roots.load(&files, &cancel, &row), Err(Error::Busy)));
 }

@@ -8,6 +8,7 @@ pub(super) struct State {
     no_login: HashSet<QuotaScope>,
     failures: HashMap<QuotaScope, AuthResult>,
     methods: HashMap<QuotaScope, AgentMethods>,
+    health: HashMap<QuotaScope, syntra_core::maintenance::AntigravityHealth>,
 }
 
 impl State {
@@ -23,7 +24,10 @@ impl State {
         self.pending.keys().any(|scope| scope.provider == provider)
     }
 
-    pub(super) fn methods(&mut self, scope: QuotaScope, executable: String, methods: Vec<(String, String)>) {
+    pub(super) fn methods(&mut self, scope: QuotaScope, executable: String, mut methods: Vec<(String, String)>) {
+        if scope.provider == ProviderKind::ANTIGRAVITY {
+            methods.sort_by_key(|(id, _)| id != "oauth-personal");
+        }
         if self.methods.len() >= 128 {
             self.methods.clear();
         }
@@ -45,6 +49,7 @@ impl State {
     pub(super) fn observe(&mut self, scope: &QuotaScope, setup: &ProviderSetup) {
         if !matches!(setup, ProviderSetup::Ready { .. }) {
             self.no_login.remove(scope);
+            self.health.remove(scope);
         }
         if matches!(setup, ProviderSetup::Ready { .. }) {
             self.failures.remove(scope);
@@ -65,10 +70,29 @@ impl State {
         }
     }
 
+    pub(super) fn antigravity(&mut self, scope: QuotaScope, health: syntra_core::maintenance::AntigravityHealth) {
+        if self.health.len() >= 128 {
+            self.health.clear();
+        }
+        self.health.insert(scope, health);
+    }
+
     pub(super) fn status(&self, scope: &QuotaScope, l: Lang) -> Option<&'static str> {
         let say = |en, ru| if l.0 { ru } else { en };
         if self.running(scope) {
             return Some(say("Waiting for sign-in", "Ожидание входа"));
+        }
+        use syntra_core::maintenance::AntigravityHealth as Health;
+        if !self.failures.contains_key(scope) {
+            match self.health.get(scope) {
+                Some(Health::AccountChanged) => return Some(say("CLI account changed. Check again before continuing.", "Аккаунт CLI изменился. Перед продолжением проверьте его снова.")),
+                Some(Health::SignedOut) => return Some(l.t(L::LoginRequired)),
+                Some(Health::Expired) => return Some(say("Google sign-in expired", "Срок входа Google истёк")),
+                Some(Health::Offline) => return Some(say("Offline. Check the CLI connection.", "Нет сети. Проверьте подключение CLI.")),
+                Some(Health::AccessDenied) => return Some(say("Access denied. Check account eligibility and region.", "Доступ запрещён. Проверьте аккаунт и регион.")),
+                Some(Health::QuotaExhausted) => return Some(say("Quota exhausted", "Лимит исчерпан")),
+                _ => {}
+            }
         }
         if self.not_required(scope) {
             return Some(say("No sign-in required", "Вход не требуется"));
@@ -118,7 +142,7 @@ impl App {
         let l = self.lang();
         let say = |en, ru| if l.0 { ru } else { en };
         let mut rows = Vec::new();
-        if self.sign_in.not_required(scope) {
+        if self.settings.hidden_logins.contains(scope) || self.sign_in.not_required(scope) {
             return rows;
         }
         if let Some(status) = self.sign_in.status(scope, l) {
@@ -131,7 +155,7 @@ impl App {
         let setup = self.setup.get(&(scope.provider, scope.target.clone(), scope.login));
         let executable = match setup {
             Some(ProviderSetup::SignedOut { executable, .. }) => executable,
-            Some(ProviderSetup::Ready { executable, .. }) if scope.provider.is_acp() => executable,
+            Some(ProviderSetup::Ready { executable, .. }) if scope.provider.is_acp() || scope.provider == ProviderKind::ZCode => executable,
             _ => return rows,
         };
         let busy = self.chats.values().any(|c| c.meta.quota_scope() == *scope && c.using_resources());
@@ -140,6 +164,7 @@ impl App {
         let terminal = say("Continue in the official CLI. Close it to verify.", "Продолжите в официальном CLI. Закройте его для проверки.");
         match scope.provider {
             ProviderKind::Claude => rows.push(Item::new(title(say("Sign in to Claude", "Войти в Claude")), action(AuthMethod::Terminal)).help(terminal)),
+            ProviderKind::ZCode => rows.push(Item::new(title(say("Sign in to ZCode", "Войти в ZCode")), action(AuthMethod::Terminal)).help(terminal)),
             ProviderKind::Codex => {
                 rows.push(Item::new(title(say("Sign in with ChatGPT", "Войти через ChatGPT")), action(AuthMethod::Browser)));
                 rows.push(Item::new(say("Sign in with device code", "Войти по коду устройства"), action(AuthMethod::Device)).help(say("Requires device login enabled in the CLI and workspace.", "Вход по коду должен быть разрешён в CLI и рабочей области.")));
@@ -147,7 +172,19 @@ impl App {
             ProviderKind::Acp(agent) => {
                 if let Some((_, methods)) = self.sign_in.methods.get(scope).filter(|(path, _)| path == executable) {
                     for (id, name) in methods {
-                        rows.push(Item::new(name, action(AuthMethod::Agent(id.clone()))).help("ACP"));
+                        let (name, help) = if agent == AcpAgent::Antigravity {
+                            match id.as_str() {
+                                "oauth-personal" => (say("Continue with Google", "Продолжить с Google"), say("Personal or eligible enterprise account. Complete sign-in in your browser.", "Личный или корпоративный аккаунт. Завершите вход в браузере.")),
+                                "gemini-api-key" => {
+                                    (say("Use configured Gemini API key", "Использовать настроенный ключ Gemini API"), say("Uses the CLI environment. API charges may apply separately.", "Используется окружение CLI. Запросы к API могут оплачиваться отдельно."))
+                                }
+                                "agent-platform" => ("Gemini Enterprise Agent Platform", say("Uses Google Cloud credentials and billing configured for the CLI.", "Используются настройки входа и оплаты Google Cloud для CLI.")),
+                                _ => continue,
+                            }
+                        } else {
+                            (name.as_str(), "ACP")
+                        };
+                        rows.push(Item::new(name, action(AuthMethod::Agent(id.clone()))).help(help));
                     }
                 }
                 let fallback = match agent {

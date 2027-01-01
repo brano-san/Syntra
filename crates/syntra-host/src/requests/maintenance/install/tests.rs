@@ -6,6 +6,17 @@ use syntra_core::event::{
 };
 
 #[test]
+fn antigravity_only_offers_the_reviewed_official_installer() {
+    assert_eq!(Installer::Official.command(ANTIGRAVITY, true), Some("irm https://antigravity.google/cli/install.ps1 | iex"));
+    assert_eq!(Installer::Official.command(ANTIGRAVITY, false), Some("curl -q -fsSL --proto =https https://antigravity.google/cli/install.sh | bash"));
+    for windows in [false, true] {
+        assert!(Installer::Npm.command(ANTIGRAVITY, windows).is_none());
+        assert!(Installer::WinGet.command(ANTIGRAVITY, windows).is_none());
+    }
+    assert!(install(ANTIGRAVITY, Installer::Official, None, &AtomicBool::new(false), &mut |_| {}).is_err());
+}
+
+#[test]
 fn installer_commands_stay_in_the_selected_environment() {
     for provider in [Codex, Claude] {
         assert!(Installer::Official.command(provider, true).unwrap().contains(".ps1"));

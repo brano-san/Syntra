@@ -101,7 +101,7 @@ impl Engine {
                 return;
             };
             let mut settings = settings;
-            if matches!(settings.permissions, syntra_core::command::PermissionMode::Full | syntra_core::command::PermissionMode::AcceptEdits) {
+            if matches!(settings.permissions, syntra_core::command::PermissionMode::Full | syntra_core::command::PermissionMode::Auto | syntra_core::command::PermissionMode::AcceptEdits) {
                 settings.permissions = syntra_core::command::PermissionMode::Ask;
             }
             let blocks = point.messages;

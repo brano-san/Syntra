@@ -357,7 +357,7 @@ impl App {
             body = format!("{} · {body}", c.meta.provider.label());
             let scope = QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone(), login: c.meta.history.login };
             if let Some(q) = self.quota.entry(&scope).filter(|q| q.availability == QuotaAvailability::Reported && q.blocked == Some(true)) {
-                let mut resets = q.buckets.iter().filter(|m| m.bucket.status == BucketStatus::Exhausted && now.saturating_sub(m.at_ms) < STALE_AFTER_MS);
+                let mut resets = q.buckets.iter().filter(|m| matches!(m.bucket.status, BucketStatus::Exhausted | BucketStatus::Remaining(0)) && now.saturating_sub(m.at_ms) < STALE_AFTER_MS);
                 if let Some(reset) = resets.next().and_then(|m| m.bucket.resets_at_ms).filter(|&t| t > now && resets.next().is_none()) {
                     let at = l.clock(self.zone.local(reset), self.zone.local(now));
                     body.push_str(&format!(" · {} {at}", l.t(L::Resets)));

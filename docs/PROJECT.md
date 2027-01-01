@@ -1,5 +1,7 @@
 # Syntra project overview
 
+[ZCode (GLM)](providers/zcode.md) is an opt-in native app-server integration. See the compatibility matrix for setup, tested versions and remaining gaps.
+
 [Русская версия](PROJECT.ru.md)
 
 Syntra lets developers keep several CLI agents open in one native window. A project can have multiple workspaces. Each session is bound to a specific local or WSL environment. Tabs are views into sessions. Closing a tab leaves the session and its history intact. By default, closing the window keeps active work running in the background.

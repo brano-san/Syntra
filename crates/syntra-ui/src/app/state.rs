@@ -241,6 +241,7 @@ impl Chat {
                                     }
                                 }
                                 if matches!(delivery, Delivery::Rejected | Delivery::Unconfirmed) {
+                                    self.work_result = Some(syntra_core::records::WorkResult::Failed);
                                     self.notice.fail();
                                     notify |= prefs.errors;
                                 }
@@ -283,20 +284,21 @@ impl Chat {
                             stream.draw.clear();
                         }
                     }
-                    let finished = st.finished_turns > self.status.finished_turns && !self.replays_completion(st);
+                    let replay = st.finished_turns > self.status.finished_turns && self.replays_completion(st);
+                    let finished = st.finished_turns > self.status.finished_turns && !replay;
                     if st.turn.is_some() {
                         self.completed_turn = None;
                         self.work_result = None;
                         self.interrupted = false;
-                    } else if st.failure.is_some() && self.status.failure != st.failure {
-                        self.work_result = Some(WorkResult::Failed);
                     } else if finished || self.status.turn.is_some() {
                         self.completed_turn = st.last_finished_turn.clone().map(|turn| (turn, self.blocks));
                         self.work_result = Some(match st.last_outcome {
                             Some(TurnOutcome::Completed) if st.failure.is_none() => WorkResult::Done,
-                            Some(TurnOutcome::Interrupted) => WorkResult::Stopped,
+                            Some(TurnOutcome::Interrupted) if st.failure.is_none() => WorkResult::Stopped,
                             _ => WorkResult::Failed,
                         });
+                    } else if !replay && st.failure.is_some() && self.status.failure != st.failure {
+                        self.work_result = Some(WorkResult::Failed);
                     }
                     if st.turn.is_none() {
                         self.operation = None;
@@ -311,7 +313,7 @@ impl Chat {
                     if untimed {
                         self.last_duration = None;
                     }
-                    notify |= self.notice.session(&self.status, st, &self.workers, prefs, finished);
+                    notify |= self.notice.session(&self.status, st, &self.workers, prefs, replay);
                     if self.status.connection != st.connection || self.status.last_finished_turn != st.last_finished_turn || st.activity() != Activity::Quiet || st.failure.is_some() || st.link != Link::Ready {
                         self.prompt_suggestion = None;
                     }
@@ -345,7 +347,7 @@ impl Chat {
         self.revision = b.through;
         if self.close_through.is_some_and(|through| through <= b.through) {
             if self.close_through == Some(b.through) {
-                self.dismiss_completion();
+                self.dismiss_work(true);
             }
             self.close_through = None;
         }
@@ -585,6 +587,7 @@ impl App {
                 if let Some(c) = self.chat_for_update(session) {
                     c.submission_result(message.clone(), stored);
                     if !stored && !hidden {
+                        c.work_result = Some(syntra_core::records::WorkResult::Failed);
                         c.notice.fail();
                         self.delivery_failure(session, message);
                         self.sidebar_dirty = true;
@@ -947,6 +950,7 @@ impl App {
             Update::Authentication { request, result } => self.sign_in.finish(request, result),
             Update::AccountRequired { scope, required } => self.sign_in.requirement(scope, required),
             Update::CodexDeprecation { scope, summary, detail } => self.maintenance.deprecation(scope, summary, detail),
+            Update::AntigravityHealth { scope, health } => self.sign_in.antigravity(scope, health),
             Update::AuthMethods { scope, executable, methods } => self.sign_in.methods(scope, executable, methods),
             Update::Setup { provider, .. } if !self.settings.enabled(provider) => {}
             Update::Setup { login, provider, target, setup } => {
@@ -1413,6 +1417,7 @@ fn weight(u: &Update) -> usize {
         Update::Inventory { inventory, .. } => inventory.locations.iter().map(|(path, _)| path.capacity() + 32).chain(inventory.commands.iter().map(|(_, line)| line.capacity() + 32)).sum(),
         Update::NpmDownloaded { prefix, .. } => prefix.capacity(),
         Update::CodexDeprecation { summary, detail, .. } => summary.capacity() + detail.as_ref().map_or(0, String::capacity),
+        Update::AntigravityHealth { .. } => 0,
         Update::AuthMethods { executable, methods, .. } => executable.capacity() + methods.iter().map(|(id, name)| size_of::<(String, String)>() + id.capacity() + name.capacity()).sum::<usize>(),
         Update::HistoryReloaded { stored, streams, .. } => stored_weight(stored) + streams.iter().map(|(id, _)| id.as_str().len() + 32).sum::<usize>(),
         Update::Leaf { text, .. } | Update::Copied { text, .. } | Update::Utility { result: Ok(text), .. } => text.len(),

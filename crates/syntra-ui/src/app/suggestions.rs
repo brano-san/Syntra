@@ -39,7 +39,7 @@ impl App {
                 let settings = &c.meta.settings;
                 let model = settings.model.as_deref().unwrap_or(c.meta.provider.label());
                 rows.push(Item::new(model, Action::Open(Panel::Select(id, Selector::Effort))).value(settings.effort.as_deref().unwrap_or(l.t(L::Effort))));
-                if !c.meta.provider.is_acp() {
+                if self.settings.quota_providers().any(|p| p == c.meta.provider) {
                     rows.push(Item::new(l.t(L::Quota), Action::Open(Panel::Quota)));
                 }
                 rows.push(Item::new(l.t(L::Setup), Action::Open(Panel::Setup(id))));
@@ -186,8 +186,9 @@ impl App {
             }
         }
         if lower == "compact" {
-            if chat.meta.provider == ProviderKind::Codex && !args.trim().is_empty() {
-                self.error(if l.0 { "В Codex команда /compact не принимает аргументы." } else { "Codex does not accept arguments for /compact." });
+            if matches!(chat.meta.provider, ProviderKind::Codex | ProviderKind::ZCode) && !args.trim().is_empty() {
+                let provider = chat.meta.provider.label();
+                self.error(if l.0 { format!("В {provider} команда /compact не принимает аргументы.") } else { format!("{provider} does not accept arguments for /compact.") });
                 return true;
             }
             if chat.status.connection.is_none() || chat.status.link != Link::Ready {
@@ -215,6 +216,10 @@ impl App {
             }
         }
         if let Some(slash::Command::Provider(connection, name)) = &command {
+            if chat.meta.provider == ProviderKind::ANTIGRAVITY && name == "usage" && !args.trim().is_empty() {
+                self.error(l.t(L::SlashNoArgs));
+                return true;
+            }
             if !chat.meta.provider.is_acp() && name == "compact" && args.trim().is_empty() {
                 let connection = *connection;
                 self.route(Effect::Agent(CommandEnvelope { session: id, connection, command: AgentCommand::Compact }));

@@ -145,6 +145,7 @@ fn divider_double_click_equalizes_immediate_pair_only() {
 fn unsupported_commands_keep_the_draft_without_a_turn_or_interrupt() {
     for provider in ProviderKind::ALL {
         let mut a = scene(1);
+        a.settings.zcode = provider == ProviderKind::ZCode;
         let id = a.current().unwrap();
         let mut cx = Window::default();
         a.chats.get_mut(&id).unwrap().workers = Workers::default();

@@ -33,7 +33,7 @@ fn fork_cannot_copy_a_half_saved_image() {
 
 #[test]
 fn fork_requires_current_source_and_durable_child_before_opening() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let (mut e, log) = engine();
         let conn = start(&mut e, &log, A, provider);
         let mut r = request(&e);

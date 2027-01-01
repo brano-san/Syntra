@@ -18,6 +18,7 @@ fn series_color(key: &str, p: crate::theme::Palette) -> Color {
     match key {
         "Codex" => p.blue,
         "Claude" => p.accent,
+        "ZCode (GLM)" => p.green,
         _ => {
             let h = key.bytes().fold(0usize, |x, b| x.wrapping_mul(31).wrapping_add(b as usize));
             [p.blue, p.green, p.amber, p.accent, Color::rgb(if p.dark { 0xb59adf } else { 0x8155bf }), Color::rgb(if p.dark { 0x6bbeba } else { 0x258280 })][h % 6]
