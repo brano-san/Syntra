@@ -386,3 +386,46 @@ fn a_mode_the_cli_lacks_stops_the_first_message() {
         assert!(matches!(&out.events[0].event, AgentEvent::CommandRejected { message: Some(_), detail: Some(text), .. } if text.contains("does not offer")));
     }
 }
+
+fn ask_form(message: &str, properties: Value) -> (AntigravityAdapter, Outbox) {
+    let mut a = active();
+    let required = properties.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    let out = frame(&mut a, json!({"method":"elicitation/create","id":9,"params":{"sessionId":"upstream","mode":"form","message":message,"requestedSchema":{"type":"object","properties":properties,"required":required}}}));
+    (a, out)
+}
+
+#[test]
+fn closed_questions_may_mention_secrets_but_free_fields_may_not_ask_for_them() {
+    let closed = json!({"q0":{"type":"string","enum":["API key","Password hash"]},"q1":{"type":"array","items":{"type":"string","enum":["A","B"]}},"q2":{"type":"boolean"}});
+    for message in ["Which password hashing algorithm should I use?", "Where should the secret rotation job run?", "Use the API from https://example.com/docs?", "Какой токен использовать?"] {
+        let (mut a, out) = ask_form(message, closed.clone());
+        let id = requested(&out).unwrap().id;
+        let answers = Answers([("q0".into(), vec!["API key".into()]), ("q1".into(), vec!["A".into()]), ("q2".into(), vec!["true".into()])].into());
+        let sent = command(&mut a, AgentCommand::ResolveApproval { id, option: "accept".into(), answers, note: None });
+        assert_eq!(wire(&sent)["result"]["content"]["q0"], "API key", "{message}");
+        for open in [json!({"q0":{"type":"string"}}), json!({"q0":{"type":"integer"}}), json!({"q0":{"type":"string","enum":["A"]},"q1":{"type":"string"}})] {
+            let (_, out) = ask_form(message, open);
+            assert!(requested(&out).is_none(), "{message}");
+        }
+    }
+    let (_, out) = ask_form("Continue?", json!({"q0":{"type":"string","description":"Enter the recovery code"}}));
+    assert!(requested(&out).is_none());
+    let (_, out) = ask_form("Found password=synthetic-value. Keep it?", closed);
+    assert!(requested(&out).is_none());
+}
+
+#[test]
+fn number_and_length_limits_read_as_a_sentence() {
+    for (property, en, ru) in [
+        (json!({"type":"integer","minimum":1,"maximum":8}), "Integer from 1 to 8", "Целое от 1 до 8"),
+        (json!({"type":"number","minimum":0.5}), "Number at least 0.5", "Число не меньше 0.5"),
+        (json!({"type":"integer"}), "Integer", "Целое"),
+        (json!({"type":"string","maxLength":20}), "Number of characters: at most 20", "Символов: не больше 20"),
+        (json!({"type":"array","minItems":1,"maxItems":2,"items":{"type":"string","enum":["A","B"]}}), "Number of choices: from 1 to 2", "Вариантов: от 1 до 2"),
+    ] {
+        let (_, out) = ask_form("Set it", json!({"q0":property}));
+        let ApprovalSubject::Questions(questions) = &requested(&out).unwrap().subject else { panic!() };
+        assert_eq!(syntra_core::phrase::pick(&questions[0].text, false), format!("Set it\n{en}"));
+        assert_eq!(syntra_core::phrase::pick(&questions[0].text, true), format!("Set it\n{ru}"));
+    }
+}

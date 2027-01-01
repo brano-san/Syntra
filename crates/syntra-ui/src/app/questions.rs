@@ -92,6 +92,16 @@ impl Card {
         .then_some(id)
     }
 
+    fn plain(&self, i: usize) -> bool {
+        self.data.items.get(i).is_some_and(|q| q.choices.is_empty() && !q.multiple)
+    }
+
+    fn empty_answer(&self) -> bool {
+        let i = self.data.page;
+        let skippable = self.plain(i) && self.data.items.get(i).is_some_and(|q| q.optional);
+        !skippable && self.fields.get(i).is_some_and(|f| f.other && f.editor.draft.text.trim().is_empty())
+    }
+
     fn values(&self, i: usize, live: bool) -> Option<Vec<String>> {
         let q = self.data.items.get(i)?;
         let field = self.fields.get(i)?;
@@ -544,7 +554,7 @@ impl App {
         let Some(card) = panel.cards.get_mut(index).filter(|c| c.data.block == block) else { return };
         panel.dirty = true;
         let live = card.live(&chat.status);
-        if matches!(op, Op::Next(_)) && card.fields.get(card.data.page).is_some_and(|f| f.other && f.editor.draft.text.trim().is_empty()) {
+        if matches!(op, Op::Next(_)) && card.empty_answer() {
             return;
         }
         match op {

@@ -168,6 +168,17 @@ fn sensitive(s: &str) -> bool {
     crate::credential(&lower) || ["api key", "api_key", "api-key", "access token", "private key", "passphrase", "secret", "пароль", "токен", "ключ api"].iter().any(|name| lower.contains(name))
 }
 
+fn open_field(property: &Value) -> bool {
+    let value = if property["type"] == "array" { &property["items"] } else { property };
+    value["type"] != "boolean" && !["enum", "oneOf", "anyOf"].iter().any(|key| value[*key].as_array().is_some_and(|choices| !choices.is_empty()))
+}
+
+fn asks_secret(message: &str, schema: &Value, extended: bool) -> bool {
+    let secret = |text: &str| sensitive(text) || extended && antigravity::forms::sensitive(text);
+    let mut open = schema["properties"].as_object().into_iter().flatten().filter(|(_, property)| open_field(property)).peekable();
+    open.peek().is_some() && (secret(message) || secret(field(schema, "title")) || secret(field(schema, "description")) || open.any(|(name, property)| secret(name) || secret(&property.to_string())))
+}
+
 fn choices(schema: &Value) -> Option<Vec<(String, String)>> {
     let mut choices = vec![];
     let mut labels = HashSet::new();
@@ -197,10 +208,10 @@ const OMIT_OPTIONAL: &str = phrase!("Continue without optional fields", "Про�
 fn form(params: &Value, extended: bool) -> Option<ApprovalSubject> {
     let message = params["message"].as_str()?;
     let schema = &params["requestedSchema"];
-    if params["mode"] != "form" || schema["type"] != "object" || message.trim().is_empty() || sensitive(message) || sensitive(&schema.to_string()) {
+    if params["mode"] != "form" || schema["type"] != "object" || message.trim().is_empty() || tools::credentials(message) || asks_secret(message, schema, extended) {
         return None;
     }
-    if extended && (antigravity::forms::sensitive(&params.to_string()) || params.get("requestId").is_some()) {
+    if extended && params.get("requestId").is_some() {
         return None;
     }
     let properties = schema["properties"].as_object()?;
@@ -298,7 +309,7 @@ fn form_result(params: &Value, answers: Answers, extended: bool) -> Option<Value
             return None;
         }
         if extended {
-            if selected.iter().any(|text| antigravity::forms::sensitive(text) || text.len() > 16 << 10) {
+            if selected.iter().any(|text| open_field(property) && antigravity::forms::sensitive(text) || text.len() > 16 << 10) {
                 return None;
             }
             if matches!(field(property, "type"), "number" | "integer") {
@@ -316,7 +327,7 @@ fn form_result(params: &Value, answers: Answers, extended: bool) -> Option<Value
         let mut seen = HashSet::new();
         let mut result = vec![];
         for s in selected {
-            if s.trim().is_empty() || s.len() > 16 << 10 || !seen.insert(s) || sensitive(s) {
+            if s.trim().is_empty() || s.len() > 16 << 10 || !seen.insert(s) || choices.is_empty() && sensitive(s) {
                 return None;
             }
             if choices.is_empty() {

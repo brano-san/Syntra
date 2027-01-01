@@ -677,7 +677,10 @@ fn elicitation_validates_and_maps_display_labels_to_enum_values() {
     assert!(command(&mut a, submit("unlisted")).lines.is_empty());
     assert_eq!(wire(&command(&mut a, submit("Cargo")))["result"], json!({"action":"accept","content":{"pm":"cargo"}}));
     req["id"] = json!("unsafe");
-    req["params"]["message"] = json!("What is the password?");
+    req["params"]["message"] = json!("Which password manager?");
+    assert!(frame(&mut a, req.clone()).lines.is_empty());
+    req["id"] = json!("free");
+    req["params"]["requestedSchema"]["properties"]["pm"] = json!({"type":"string"});
     assert_eq!(wire(&frame(&mut a, req))["result"]["action"], "cancel");
 }
 
