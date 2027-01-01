@@ -692,7 +692,9 @@ impl Engine {
         {
             return;
         }
-        if matches!(event, AgentEvent::TurnStarted { turn, .. } if self.sessions.get(&id).is_some_and(|s| !s.during(turn))) || matches!(event, AgentEvent::Notice { severity: Severity::Error, .. }) {
+        let background = matches!(event, AgentEvent::TurnStarted { origin: TurnOrigin::Worker { .. } | TurnOrigin::Unknown, .. });
+        let written = self.sessions.get(&id).is_some_and(|s| s.meta.provider == ProviderKind::ZCode && s.waiting.is_some() && s.permitted.is_none());
+        if matches!(event, AgentEvent::TurnStarted { turn, .. } if !(background && written) && self.sessions.get(&id).is_some_and(|s| !s.during(turn))) || matches!(event, AgentEvent::Notice { severity: Severity::Error, .. }) {
             self.cancel_unwritten(id);
         }
         let Some(q) = self.queues.get_mut(&id) else { return };
@@ -703,6 +705,18 @@ impl Engine {
                 self.pause_queue(id, QueuePause::ChangedTurn);
             }
             return;
+        }
+        if let Some(key) = s.waiting.as_ref().filter(|_| s.meta.provider == ProviderKind::ZCode) {
+            let awaited = matches!(&q.gate, Gate::Starting(c, message) | Gate::Followup(c, message) if *c == conn && message == key);
+            match event {
+                AgentEvent::TurnStarted { .. } if awaited && background => return,
+                AgentEvent::TurnEnded { turn, .. } if awaited && s.during(turn) => return,
+                AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed } if matches!(&q.gate, Gate::Turn(c, t) if *c == conn && t == turn) => {
+                    q.gate = Gate::Followup(conn, key.clone());
+                    return;
+                }
+                _ => {}
+            }
         }
         let status = s.state.status();
         let reason = match event {
