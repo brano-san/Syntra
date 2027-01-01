@@ -704,6 +704,13 @@ fn antigravity_host_discovers_the_exact_cli_and_confines_profile_probes() {
     assert!(matches!(result.quota.availability, QuotaAvailability::Failed { .. }));
     assert_ne!(result.quota.account, ready.quota.account);
     assert!(result.models.is_empty() && result.quota.account.is_some() && result.quota.buckets.is_empty());
+    let mut unnamed = launch.clone();
+    unnamed.env.extend([("SYNTRA_AGY_FIXTURE".into(), Some("no-email".into())), ("SYNTRA_AGY_FIXTURE_CHANGE".into(), Some(temp.0.join("unnamed").to_string_lossy().into()))]);
+    let result = inspect(unnamed);
+    assert!(temp.0.join("unnamed").is_file());
+    assert_eq!(result.health, Health::Ready);
+    assert_eq!(result.quota.account, ready.quota.account);
+    assert_eq!(result.quota.buckets, ready.quota.buckets);
     let check_launch = |plan, expected: &[u8]| {
         let id = spawned(&host, &rx, plan);
         assert!(matches!(next(&rx), HostEvent::Line { process, bytes, .. } if process == id && bytes == expected));

@@ -21,6 +21,10 @@ fn agy(args: &[String], workers: bool) -> io::Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
             let changed = std::env::var_os("SYNTRA_AGY_FIXTURE_CHANGE").is_some_and(|p| std::path::Path::new(&p).is_file());
+            if changed && mode == "no-email" {
+                println!("Signed in.");
+                return Ok(ExitCode::SUCCESS);
+            }
             println!("Signed in as {}@example.invalid (Google OAuth).", if changed { "other" } else { "test" });
         }
         ["models"] if mode == "denied" => {

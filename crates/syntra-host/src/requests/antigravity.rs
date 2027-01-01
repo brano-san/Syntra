@@ -276,8 +276,11 @@ pub(super) fn probe(mut launch: Launch, expected: &str, asked_ms: i64, stop: &At
                 }
             }
             let after = login(&run(&["login", "--status"])?);
-            if after.0 != Health::Ready || after.1 != probe.quota.account {
-                probe.health = if matches!(after.0, Health::Ready | Health::Unknown) { Health::AccountChanged } else { after.0 };
+            let changed = probe.quota.account.as_ref().zip(after.1.as_ref()).is_some_and(|(before, after)| before != after);
+            if after.0 == Health::Ready && !changed {
+                probe.quota.account = probe.quota.account.take().or(after.1);
+            } else {
+                probe.health = if changed { Health::AccountChanged } else { after.0 };
                 probe.models.clear();
                 probe.quota.buckets.clear();
                 probe.quota.account = after.1;
