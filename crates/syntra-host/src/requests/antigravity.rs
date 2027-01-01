@@ -1,12 +1,15 @@
 use super::*;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 use syntra_core::event::{AcpAgent, BucketStatus, ModelInfo, ProviderKind, QuotaAvailability, QuotaBucket, QuotaCoverage, QuotaObservation};
 use syntra_core::maintenance::{AntigravityHealth as Health, AntigravityProbe, timestamp};
 
+mod described;
+use described::describe;
+mod tag;
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone)]
 struct Capture {
     code: Option<i32>,
     output: Vec<u8>,
@@ -68,7 +71,7 @@ impl Capture {
     fn health(&self) -> Health {
         for line in self.lines() {
             let line = line.to_ascii_lowercase();
-            if line.contains("not eligible for antigravity") || line.contains("not currently available in your location") || line.contains("access denied") || line.contains("permission_denied") {
+            if line.contains("not eligible for antigravity") || line.contains("account is not eligible for this service") || line.contains("not currently available in your location") || line.contains("access denied") || line.contains("permission_denied") {
                 return Health::AccessDenied;
             }
             if line.contains("expired") || line.contains("invalid_grant") {
@@ -89,10 +92,11 @@ impl Capture {
 }
 
 fn version(exe: &str, launch: &Launch, timeout: Duration, stop: &AtomicBool) -> Result<String, HostError> {
-    let mut command = launch.clone();
-    command.args = vec!["--version".into()];
-    let bytes = process::isolated(exe, &command, 1024, timeout, stop)?;
-    parse_version(ProviderKind::Acp(AcpAgent::Antigravity), &bytes).ok_or_else(invalid)
+    let result = describe(exe, launch, &["--version"], timeout, stop, true)?;
+    if result.code != Some(0) || result.output.len() > 1024 {
+        return Err(invalid());
+    }
+    parse_version(ProviderKind::Acp(AcpAgent::Antigravity), &result.output).ok_or_else(invalid)
 }
 
 pub(crate) fn supports_workers(exe: &str, path: &str, home: &Path, timeout: Duration) -> Option<bool> {
@@ -100,7 +104,7 @@ pub(crate) fn supports_workers(exe: &str, path: &str, home: &Path, timeout: Dura
     let stop = AtomicBool::new(false);
     let launch = Launch { program: Program::Path(exe.into()), args: Vec::new(), cwd: home.to_str()?.into(), env: vec![("PATH".into(), Some(path.into())), ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), Some("true".into()))] };
     version(exe, &launch, timeout, &stop).ok()?;
-    let help = capture(exe, &launch, &["acp", "--help"], timeout.checked_sub(start.elapsed())?, &stop, true).ok()?;
+    let help = describe(exe, &launch, &["acp", "--help"], timeout.checked_sub(start.elapsed())?, &stop, true).ok()?;
     (help.code == Some(0) && help.lines().any(|line| line.starts_with("Usage: agy acp ") || line == "Usage: agy acp")).then(|| help.flag("--process-per-session"))
 }
 
@@ -110,9 +114,7 @@ fn account(line: &str) -> Option<String> {
     if local.is_empty() || domain.is_empty() || domain.contains('@') || user.len() > 320 || user.contains(['/', ':', '?', '=']) || user.chars().any(|c| c.is_whitespace() || c.is_control()) || !label(method) {
         return None;
     }
-    let mut hash = DefaultHasher::new();
-    ("agy", user.to_ascii_lowercase(), method).hash(&mut hash);
-    Some(format!("agy:{:016x}", hash.finish()))
+    Some(format!("agy:{:016x}", tag::tag(["agy", &user.to_ascii_lowercase(), method])))
 }
 
 fn label(text: &str) -> bool {
@@ -138,14 +140,15 @@ fn models(bytes: &[u8]) -> Vec<ModelInfo> {
 
 #[derive(serde::Deserialize)]
 struct Group {
-    name: String,
-    buckets: Vec<Bucket>,
+    name: Option<String>,
+    #[serde(default)]
+    buckets: Vec<serde_json::Value>,
 }
 
 #[derive(serde::Deserialize)]
 struct Bucket {
-    id: String,
-    name: String,
+    id: Option<String>,
+    name: Option<String>,
     window: Option<String>,
     remaining_fraction: Option<f64>,
     remaining_amount: Option<u64>,
@@ -154,47 +157,62 @@ struct Bucket {
     disabled: bool,
 }
 
+impl Bucket {
+    fn measure(&self) -> (Option<f32>, BucketStatus, bool) {
+        let fraction = self.remaining_fraction.filter(|left| (0.0..=1.0).contains(left));
+        let used = fraction.map(|left| {
+            let percent = ((1.0 - left) * 100.0) as f32;
+            if left > 0.0 {
+                percent.min(100_f32.next_down())
+            } else {
+                percent
+            }
+        });
+        match (fraction, self.remaining_amount) {
+            (Some(left), Some(count)) if (left == 0.0) != (count == 0) => (None, BucketStatus::Normal, false),
+            (_, Some(count)) => (used, BucketStatus::Remaining(count), count == 0),
+            (Some(0.0), None) => (used, BucketStatus::Exhausted, true),
+            (_, None) => (used, BucketStatus::Normal, false),
+        }
+    }
+}
+
 fn usage(bytes: &[u8]) -> Option<(Vec<QuotaBucket>, bool)> {
     let mut response: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     if response["status"] != "SUCCESS" || response["command"]["name"] != "usage" || response["num_turns"] != 0 {
         return None;
     }
-    let groups: Vec<Group> = serde_json::from_value(response["command"]["data"]["groups"].take()).ok()?;
+    let groups: Vec<serde_json::Value> = serde_json::from_value(response["command"]["data"]["groups"].take()).ok()?;
     let mut seen = std::collections::HashSet::new();
     let mut buckets = Vec::new();
     let mut blocked = true;
     for group in groups {
-        if !label(&group.name) {
-            return None;
-        }
+        let Ok(group) = serde_json::from_value::<Group>(group) else {
+            blocked = false;
+            continue;
+        };
+        let group_name = group.name.filter(|name| label(name));
         let mut exhausted = false;
-        for row in group.buckets.into_iter().filter(|row| !row.disabled) {
-            if !id(&row.id) || !label(&row.name) || !seen.insert(row.id.clone()) || seen.len() > 64 {
-                return None;
-            }
-
-            let (used_percent, empty) = match (row.remaining_fraction, row.remaining_amount) {
-                (Some(remaining), None) if (0.0..=1.0).contains(&remaining) => {
-                    let percent = ((1.0 - remaining) * 100.0) as f32;
-                    (Some(if remaining > 0.0 { percent.min(100_f32.next_down()) } else { percent }), remaining == 0.0)
-                }
-                (None, Some(count)) => (None, count == 0),
-                _ => return None,
-            };
+        for row in group.buckets.into_iter().filter_map(|row| serde_json::from_value::<Bucket>(row).ok()).filter(|row| !row.disabled) {
+            let (used_percent, status, empty) = row.measure();
             let window_minutes = match row.window.as_deref() {
                 Some("5h") => Some(300),
                 Some("weekly") => Some(10080),
                 _ => None,
             };
-            let resets_at_ms = row.reset_time.as_deref().filter(|s| s.get(4..5) == Some("-") && s.get(7..8) == Some("-") && s.get(13..14) == Some(":") && s.get(16..17) == Some(":")).and_then(timestamp).filter(|ms| *ms > 0);
-            let title = if window_minutes.is_some() { group.name.clone() } else { row.name };
-            let status = match row.remaining_amount {
-                Some(count) => BucketStatus::Remaining(count),
-                None if empty => BucketStatus::Exhausted,
-                None => BucketStatus::Normal,
+            let row_name = row.name.filter(|name| label(name));
+            let key = match row.id.filter(|key| !key.is_empty()) {
+                Some(key) if id(&key) => key,
+                None if row_name.is_some() => [group_name.as_deref(), row_name.as_deref(), row.window.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("/"),
+                _ => continue,
             };
+            if seen.len() >= 64 || !seen.insert(key.clone()) {
+                continue;
+            }
+            let title = if window_minutes.is_some() { group_name.clone().or(row_name) } else { row_name.or_else(|| group_name.clone()) };
+            let resets_at_ms = row.reset_time.as_deref().filter(|s| s.get(4..5) == Some("-") && s.get(7..8) == Some("-") && s.get(13..14) == Some(":") && s.get(16..17) == Some(":")).and_then(timestamp).filter(|ms| *ms > 0);
             exhausted |= empty;
-            buckets.push(QuotaBucket { id: row.id, name: Some(title), window_minutes, used_percent, status, resets_at_ms });
+            buckets.push(QuotaBucket { id: key, name: title, window_minutes, used_percent, status, resets_at_ms });
         }
         blocked &= exhausted;
     }
@@ -225,8 +243,8 @@ pub(super) fn identity(mut launch: Launch, expected: &str, stop: &AtomicBool) ->
         return Err(HostError::new(HostErrorKind::TargetMismatch, "provider executable changed"));
     }
     launch.cwd = resolve::facts().home;
-    let run = |args: &[&str]| capture(&exe, &launch, args, Duration::from_secs(5), stop, false);
-    let account = if run(&["login", "--help"])?.flag("--status") { login(&run(&["login", "--status"])?).1 } else { None };
+    let limit = Duration::from_secs(5);
+    let account = if describe(&exe, &launch, &["login", "--help"], limit, stop, false)?.flag("--status") { login(&capture(&exe, &launch, &["login", "--status"], limit, stop, false)?).1 } else { None };
     Ok(Reply::AntigravityIdentity(account.as_deref().and_then(|s| s.strip_prefix("agy:")).and_then(|s| u64::from_str_radix(s, 16).ok())))
 }
 
@@ -250,7 +268,7 @@ pub(super) fn probe(mut launch: Launch, expected: &str, asked_ms: i64, stop: &At
         quota: QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Unsupported, buckets: Vec::new(), coverage: QuotaCoverage::Full { asked_ms }, blocked: None },
     };
     let run = |args: &[&str]| capture(&exe, &launch, args, timeout()?, stop, false);
-    if run(&["login", "--help"])?.flag("--status") {
+    if describe(&exe, &launch, &["login", "--help"], timeout()?, stop, false)?.flag("--status") {
         (probe.health, probe.quota.account) = login(&run(&["login", "--status"])?);
         if probe.health == Health::Ready {
             let catalog = run(&["models"])?;
@@ -259,7 +277,7 @@ pub(super) fn probe(mut launch: Launch, expected: &str, asked_ms: i64, stop: &At
             } else {
                 probe.health = catalog.health();
             }
-            if !matches!(probe.health, Health::SignedOut | Health::AccessDenied | Health::Expired | Health::Offline) && run(&["usage", "--help"])?.flag("--json") {
+            if !matches!(probe.health, Health::SignedOut | Health::AccessDenied | Health::Expired | Health::Offline) && describe(&exe, &launch, &["usage", "--help"], timeout()?, stop, false)?.flag("--json") {
                 let limits = run(&["usage", "--json"])?;
                 if let Some((buckets, blocked)) = (limits.code == Some(0)).then(|| usage(&limits.output)).flatten() {
                     probe.quota.availability = QuotaAvailability::Reported;
@@ -276,8 +294,11 @@ pub(super) fn probe(mut launch: Launch, expected: &str, asked_ms: i64, stop: &At
                 }
             }
             let after = login(&run(&["login", "--status"])?);
-            if after.0 != Health::Ready || after.1 != probe.quota.account {
-                probe.health = if matches!(after.0, Health::Ready | Health::Unknown) { Health::AccountChanged } else { after.0 };
+            let changed = probe.quota.account.as_ref().zip(after.1.as_ref()).is_some_and(|(before, after)| before != after);
+            if after.0 == Health::Ready && !changed {
+                probe.quota.account = probe.quota.account.take().or(after.1);
+            } else {
+                probe.health = if changed { Health::AccountChanged } else { after.0 };
                 probe.models.clear();
                 probe.quota.buckets.clear();
                 probe.quota.account = after.1;

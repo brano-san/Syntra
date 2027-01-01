@@ -408,8 +408,8 @@ impl Engine {
             self.reject_with(id, None, RejectReason::Refused, DISABLED);
             return;
         }
-        if !matches!(command, AgentCommand::Interrupt { .. }) && self.processes.get(&connection).is_some_and(|p| p.agy_changed) {
-            self.disconnect(id, DisconnectReason::AccountMismatch, String::new());
+        if let Some(reason) = self.processes.get(&connection).and_then(Process::agy_refusal).filter(|_| !matches!(command, AgentCommand::Interrupt { .. })) {
+            self.disconnect(id, reason, String::new());
             return;
         }
         let reason = match &command {
@@ -855,7 +855,7 @@ impl Engine {
             if p.urgent.front().is_some_and(|line| line.session.zip(line.approval.as_ref()).is_some_and(|(session, (id, _))| self.storage.awaiting_decisions.contains(&(session, *id)))) {
                 return;
             }
-            if let Some(id) = p.urgent.front().or_else(|| p.normal.front()).filter(|line| line.message.is_some() || p.agy_changed && (line.approval.is_some() || line.slash.is_some())).and_then(|line| line.session) {
+            if let Some(id) = p.urgent.front().or_else(|| p.normal.front()).filter(|line| line.message.is_some() || p.agy_refusal().is_some() && (line.approval.is_some() || line.slash.is_some())).and_then(|line| line.session) {
                 if let Some(reason) = self.sessions.get(&id).filter(|s| s.connection() == Some(conn)).and_then(|s| p.account_error(s.meta.history.account)) {
                     self.disconnect(id, reason, String::new());
                     continue;

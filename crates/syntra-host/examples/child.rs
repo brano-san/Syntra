@@ -6,8 +6,12 @@ fn agy(args: &[String], workers: bool) -> io::Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     }
     let mode = std::env::var("SYNTRA_AGY_FIXTURE").unwrap_or_default();
+    let beside = |name: &str| std::env::current_exe().map(|path| path.with_file_name(name));
+    if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(beside("launches")?) {
+        writeln!(log, "{}", args.join(" "))?;
+    }
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["--version"] => println!("1.6.7"),
+        ["--version"] => println!("{}", std::fs::read_to_string(beside("version")?).unwrap_or_else(|_| "1.6.7".into())),
         ["acp", "--help"] => {
             eprintln!("Usage: agy acp [flags]");
             if workers {
@@ -21,6 +25,10 @@ fn agy(args: &[String], workers: bool) -> io::Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
             let changed = std::env::var_os("SYNTRA_AGY_FIXTURE_CHANGE").is_some_and(|p| std::path::Path::new(&p).is_file());
+            if changed && mode == "no-email" {
+                println!("Signed in.");
+                return Ok(ExitCode::SUCCESS);
+            }
             println!("Signed in as {}@example.invalid (Google OAuth).", if changed { "other" } else { "test" });
         }
         ["models"] if mode == "denied" => {

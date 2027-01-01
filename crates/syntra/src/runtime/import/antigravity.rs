@@ -113,7 +113,7 @@ impl Roots {
         let relative = self.format.suffix(id);
         let query = AntigravityHistory::Load { id: id.to_owned(), cwd: fresh.source.directory.clone() };
         let bytes = self.antigravity_request(port, cancel, query, Some(executable.clone()))?;
-        if self.antigravity_identity(port, cancel, Some(&executable))?.1 != account {
+        if self.antigravity_identity(port, cancel, Some(&executable))?.1.zip(account).is_some_and(|(after, before)| after != before) {
             return Err(Error::TargetMismatch);
         }
         let archive = antigravity::replay(fresh, &bytes).map_err(parse_error)?;

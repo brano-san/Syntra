@@ -4,6 +4,7 @@ mod queue;
 mod lifecycle;
 mod claude_slash;
 mod login;
+mod antigravity;
 mod owner;
 mod profiles;
 mod usage;

@@ -78,6 +78,10 @@ impl Process {
         }
     }
 
+    pub(super) fn agy_refusal(&self) -> Option<DisconnectReason> {
+        self.account_error(None).filter(|_| self.scope.provider == ProviderKind::ANTIGRAVITY)
+    }
+
     pub(super) fn setup_status(&self) -> ProviderSetup {
         if self.signed_out {
             let command = match self.scope.provider {
