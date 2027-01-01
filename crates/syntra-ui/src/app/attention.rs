@@ -78,7 +78,12 @@ impl Notice {
             }
         }
         self.answer = answer;
+        let lost = connection_lost(before, after);
         if replay {
+            if lost {
+                self.fail();
+                new |= prefs.errors;
+            }
             return new;
         }
         let finished = after.finished_turns > before.finished_turns;
@@ -100,7 +105,7 @@ impl Notice {
                 _ => {}
             }
         }
-        if matches!(after.link, Link::Lost { .. }) && before.link != after.link && before.failure.is_none() {
+        if lost {
             self.fail();
             new |= prefs.errors;
         }
@@ -124,6 +129,10 @@ impl Notice {
         self.result = Some(Mark::Finished);
         prefs.replies
     }
+}
+
+pub(super) fn connection_lost(before: &SessionStatus, after: &SessionStatus) -> bool {
+    matches!(after.link, Link::Lost { .. }) && before.link != after.link && before.failure.is_none()
 }
 
 pub(super) fn worker_completed(before: &Workers, after: &Workers, prefs: Notifications) -> bool {
@@ -210,12 +219,22 @@ impl Chat {
             return false;
         }
         let unread = closing && self.notice.result.take().is_some();
-        let terminal = matches!(self.work_result, Some(WorkResult::Done | WorkResult::Failed)) || self.status.failure.is_some();
+        let stopped = self.work_result == Some(WorkResult::Stopped) && self.outbox.state.items.is_empty();
+        let terminal = stopped || matches!(self.work_result, Some(WorkResult::Done | WorkResult::Failed)) || self.status.failure.is_some();
         if self.work_result == Some(WorkResult::Dismissed) || !terminal && !unread {
             return unread;
         }
         self.work_result = Some(WorkResult::Dismissed);
         true
+    }
+
+    fn result_seen(&self, loaded: bool, read: bool) -> bool {
+        match self.work_result {
+            _ if self.status.failure.is_some() => read,
+            Some(WorkResult::Failed) => read,
+            Some(WorkResult::Stopped) => loaded,
+            _ => true,
+        }
     }
 
     pub(super) fn pending_request(&self) -> Option<(L, BlockId)> {
@@ -285,7 +304,7 @@ impl App {
         }
         let (through, status) = self.pending_status(chat);
         let matches_turn = chat.status.turn.as_ref().is_none_or(|turn| status.last_finished_turn.as_ref() == Some(&turn.id));
-        let terminal = status.failure.is_some() || matches!(status.last_outcome, Some(TurnOutcome::Completed | TurnOutcome::Failed { .. } | TurnOutcome::Unknown));
+        let terminal = status.failure.is_some() || status.last_outcome.is_some();
         (matches_turn && status.turn.is_none() && terminal).then_some((id, through))
     }
 
@@ -340,10 +359,12 @@ impl App {
             if self.attention.inherited == Some((id, c.status.finished_turns)) {
                 return;
             }
-            if let Some(s) = c.current().filter(|s| c.notice.mark().is_some() && !s.loading) {
+            let loaded = c.current().is_some_and(|s| !s.loading);
+            let read = c.current().is_some_and(|s| loaded && s.view.following() && (s.document.is_empty() || c.blocks.checked_sub(1).is_some_and(|i| s.document.block(BlockId(i)).is_some())));
+            if let Some(s) = c.current().filter(|_| loaded && c.notice.mark().is_some()) {
                 let before = c.notice;
                 let mut next = before;
-                if s.view.following() && (s.document.is_empty() || c.blocks.checked_sub(1).is_some_and(|i| s.document.block(BlockId(i)).is_some())) {
+                if read {
                     next.result = None;
                 }
                 if next.answer.is_some_and(|id| s.visible.contains(&id.0) && s.document.block(id).is_some()) {
@@ -352,7 +373,7 @@ impl App {
                 c.notice = next;
                 self.sidebar_dirty |= before != next;
             }
-            if c.dismiss_work(false) {
+            if c.result_seen(loaded, read) && c.dismiss_work(false) {
                 c.save_view(&mut self.effects);
                 self.sidebar_dirty = true;
             }

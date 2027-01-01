@@ -2626,3 +2626,24 @@ fn six_permission_rows_scroll_into_view_without_activating_grants() {
     assert_eq!(reached, [0, 3, 4, 5, 1, 2]);
     assert!(t.out.is_empty());
 }
+
+#[test]
+fn streamed_frames_reuse_the_idle_copy_and_release_it_after_the_turn() {
+    let mut t = Test::new(vec![prose(0, "Read this paragraph")]);
+    t.status.turn = Some(syntra_core::session::Turn { id: "t".into(), origin: TurnOrigin::Unknown, started_ms: 0, interrupting: false });
+    t.frame();
+    let buffer = (t.view.idle_instances.as_ptr(), t.view.idle_instances.capacity());
+    assert!(buffer.1 > 0 && t.view.heap_bytes() >= buffer.1 * size_of::<syntra_gfx::render::Instance>());
+    for _ in 0..3 {
+        t.view.idle = None;
+        t.frame();
+        assert!(t.view.idle.is_some());
+        assert_eq!((t.view.idle_instances.as_ptr(), t.view.idle_instances.capacity()), buffer);
+    }
+    let drawn = t.gfx.dl.instances.len();
+    assert_eq!(t.frame().measured, 0);
+    assert_eq!(t.gfx.dl.instances.len(), drawn);
+    t.status.turn = None;
+    t.frame();
+    assert_eq!(t.view.idle_instances.capacity(), 0);
+}

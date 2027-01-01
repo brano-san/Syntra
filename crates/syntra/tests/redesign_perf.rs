@@ -186,6 +186,7 @@ fn run(case: Case) {
     if case == Case::Diff {
         println!("initial_diff_prepare_ms={:.3} total_ms={:.3}", first[0], first[2]);
     }
+    std::thread::sleep(Duration::from_millis(300));
     for _ in 0..5 {
         frame(&mut scene, &mut screen);
     }

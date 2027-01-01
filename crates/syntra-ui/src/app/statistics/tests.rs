@@ -220,3 +220,44 @@ fn grouped_cache_counts_leave_unknown_input_missing_and_exclude_overlap() {
     t.cached = None;
     assert_eq!(chart::volumes(&t), [None, None, Some(9)]);
 }
+
+#[test]
+fn providers_have_distinct_readable_colors_in_both_themes() {
+    use crate::theme::{DARK, LIGHT};
+    use syntra_core::statistics::Group;
+    let light = |color: Color| {
+        let channel = |shift: u32| {
+            let v = (color.0 >> shift & 255) as f32 / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let [first, second, third] = [0, 8, 16].map(channel);
+        0.2126 * first + 0.7152 * second + 0.0722 * third + 0.05
+    };
+    let distance = |a: Color, b: Color| [0, 8, 16].map(|shift| ((a.0 >> shift & 255) as f32 - (b.0 >> shift & 255) as f32).powi(2)).iter().sum::<f32>().sqrt();
+    let providers = [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::ZCode, ProviderKind::ANTIGRAVITY].map(ProviderKind::label);
+    for p in [DARK, LIGHT] {
+        let empty = Report::default();
+        let colors = providers.map(|name| chart::tint(&empty, Dim::Provider, name, p));
+        for (i, color) in colors.iter().enumerate() {
+            for background in [p.window, p.raised] {
+                let (a, b) = (light(*color), light(background));
+                assert!(a.max(b) / a.min(b) >= 3., "{} {color:?} on {background:?}", providers[i]);
+            }
+            for (other, name) in colors[..i].iter().zip(providers) {
+                assert!(distance(*color, *other) >= 60., "{} and {name}", providers[i]);
+            }
+        }
+        for provider in providers {
+            let mut r = Report::default();
+            for model in ["a", "b", "c", "d"] {
+                r.distribution.insert(model.into(), Group { provider: provider.into(), ..Default::default() });
+            }
+            let tints = ["a", "b", "c", "d"].map(|model| chart::tint(&r, Dim::Model, model, p));
+            assert!((0..4).all(|i| tints[..i].iter().all(|other| distance(tints[i], *other) >= 20.)), "{provider} {tints:?}");
+        }
+    }
+}

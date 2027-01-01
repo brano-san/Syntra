@@ -509,7 +509,7 @@ impl<'a> Footer<'a> {
                     }
                     if enabled && c.meta.settings.permissions == PermissionMode::Ask {
                         if let Some(permission) = row.right.last_mut() {
-                            permission.label = l.t(L::ShortAsk).into();
+                            permission.label = if c.meta.provider.is_acp() { "CLI" } else { l.t(L::ShortAsk) }.into();
                             permission.measure(ui);
                         }
                     }

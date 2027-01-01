@@ -13,16 +13,10 @@ pub(super) fn intersect(a: Rect, b: Rect) -> Rect {
 pub(super) struct Idle {
     until: Option<Instant>,
     area: Rect,
-    instances: Vec<syntra_gfx::render::Instance>,
     visible: Range<u32>,
     keep: Range<u32>,
     dark: bool,
     pointer: Option<(f32, f32)>,
-}
-impl Idle {
-    pub fn bytes(&self) -> usize {
-        self.instances.capacity() * size_of::<syntra_gfx::render::Instance>()
-    }
 }
 
 struct Positioned {
@@ -817,6 +811,7 @@ impl TranscriptView {
         let working = self.working(context.status);
         if working.is_none() {
             self.progress = None;
+            self.idle_instances = Vec::new();
         }
         let column = Rect { h: area.h, ..column };
         let w = column.w;
@@ -837,7 +832,7 @@ impl TranscriptView {
                 && context.find.is_empty()
                 && context.status.approvals.is_empty()
             {
-                ui.gfx.dl.instances.extend_from_slice(&saved.instances);
+                ui.gfx.dl.instances.extend_from_slice(&self.idle_instances);
                 let stats = FrameStats { visible: saved.visible.clone(), keep: saved.keep.clone(), cursor: ui.pointer.map_or(CursorIcon::Default, |(x, y)| self.interact.cursor(x, y)), ..FrameStats::default() };
                 if let Some(end) = saved.until {
                     ui.wake_in(end.saturating_duration_since(ui.now));
@@ -1026,7 +1021,9 @@ impl TranscriptView {
                 && instances.len() <= 8192
                 && !instances.iter().any(|i| i.texture_id().is_some())
             {
-                self.idle = Some(Idle { area, until: ui.next_frame.and_then(|delay| ui.now.checked_add(delay)), instances: instances.to_vec(), visible: stats.visible.clone(), keep: stats.keep.clone(), dark: ui.palette.dark, pointer: ui.pointer });
+                self.idle_instances.clear();
+                self.idle_instances.extend_from_slice(instances);
+                self.idle = Some(Idle { area, until: ui.next_frame.and_then(|delay| ui.now.checked_add(delay)), visible: stats.visible.clone(), keep: stats.keep.clone(), dark: ui.palette.dark, pointer: ui.pointer });
             }
         }
         stats

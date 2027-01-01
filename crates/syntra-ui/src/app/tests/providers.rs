@@ -750,6 +750,29 @@ fn acp_permissions_explain_cli_policy_before_and_during_turns() {
 }
 
 #[test]
+fn antigravity_permissions_use_one_name_for_the_cli_policy() {
+    use syntra_core::event::AcpAgent;
+    for (language, label, other) in [(Language::Russian, "По правилам CLI", "По умолчанию"), (Language::English, "CLI policy", "Default")] {
+        for mode in ["default", "plan"] {
+            let mut a = scene(0);
+            a.settings.language = language;
+            a.settings.acp.insert(AcpAgent::Antigravity);
+            let id = a.current().unwrap();
+            let chat = a.chats.get_mut(&id).unwrap();
+            chat.meta.provider = ProviderKind::ANTIGRAVITY;
+            chat.status.acp_mode = Some(mode.into());
+            chat.status.acp_modes = vec![PermissionMode::Ask, PermissionMode::Plan];
+            a.show(Panel::Select(id, Selector::Permission), Rect::default());
+            frame(&mut a, 960.);
+            let entries = &a.popup.as_ref().unwrap().entries;
+            assert!(entries.iter().any(|e| e.name == label && e.checked.is_some()));
+            assert!(!entries.iter().any(|e| e.name == other || e.name.ends_with("· default")));
+            assert_eq!(entries.iter().any(|e| e.name.ends_with("· plan")), mode == "plan");
+        }
+    }
+}
+
+#[test]
 fn disabling_acp_releases_pending_check_and_rebinds_blank_chat() {
     let mut a = scene(0);
     let p = ProviderKind::Acp(syntra_core::event::AcpAgent::Qwen);
