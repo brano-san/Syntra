@@ -207,7 +207,7 @@ impl AcpAdapter {
                     self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
                     return;
                 }
-                if self.google.is_some() && self.turn.is_some() && self.config.settings.permissions != catalog.settings.permissions {
+                if self.google.is_some() && self.turn.as_ref().is_some_and(|turn| !antigravity::Modes::within(catalog.settings.permissions, turn.access)) {
                     self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
                     return;
                 }
@@ -227,7 +227,7 @@ impl AcpAdapter {
 
     pub(super) fn changed_mode(&mut self, mode: &str, out: &mut Outbox) {
         if self.google.is_some() {
-            let Some(chosen) = self.config.modes.changed(mode).filter(|chosen| self.turn.is_none() || self.config.settings.permissions == *chosen) else {
+            let Some(chosen) = self.config.modes.changed(mode).filter(|chosen| self.turn.as_ref().is_none_or(|turn| antigravity::Modes::within(*chosen, turn.access))) else {
                 self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
                 return;
             };
@@ -353,7 +353,7 @@ impl AcpAdapter {
             Ok(None) => {
                 let mut params = json!({"sessionId":self.external});
                 params["prompt"] = Value::Array(prompt.content);
-                let mut turn = stream::Turn::new(prompt.message);
+                let mut turn = stream::Turn::new(prompt.message, self.config.settings.permissions);
                 turn.slash = prompt.slash;
                 self.turn = Some(turn);
                 self.call(Request::Prompt, "session/prompt", params, out)

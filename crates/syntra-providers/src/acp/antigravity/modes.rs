@@ -17,7 +17,21 @@ fn parse(id: &str) -> Option<PermissionMode> {
     }
 }
 
+fn freedom(mode: PermissionMode) -> Option<u8> {
+    match mode {
+        PermissionMode::Plan => Some(0),
+        PermissionMode::Ask => Some(1),
+        PermissionMode::AcceptEdits => Some(2),
+        PermissionMode::Auto => Some(3),
+        PermissionMode::ReadOnly | PermissionMode::Full => None,
+    }
+}
+
 impl Modes {
+    pub(in crate::acp) fn within(mode: PermissionMode, granted: PermissionMode) -> bool {
+        mode == granted || matches!((freedom(mode), freedom(granted)), (Some(mode), Some(granted)) if mode < granted)
+    }
+
     pub(in crate::acp) fn wire(mode: PermissionMode) -> Result<&'static str, &'static str> {
         match mode {
             PermissionMode::Ask => Ok("default"),

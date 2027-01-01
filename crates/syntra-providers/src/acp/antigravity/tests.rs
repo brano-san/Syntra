@@ -375,6 +375,35 @@ fn expire(a: &mut AntigravityAdapter) -> Outbox {
 }
 
 #[test]
+fn a_stricter_mode_keeps_the_turn_and_a_looser_one_ends_it() {
+    let notice = |mode: &str| json!({"sessionUpdate":"current_mode_update","currentModeId":mode});
+    let config = |mode: &str| {
+        let mut update = options("alpha", "low", mode);
+        update["sessionUpdate"] = json!("config_option_update");
+        update
+    };
+    for (granted, modes, kept) in [
+        (PermissionMode::Auto, vec!["default"], true),
+        (PermissionMode::Auto, vec!["accept-edits", "plan", "auto"], true),
+        (PermissionMode::Ask, vec!["plan", "default"], true),
+        (PermissionMode::Plan, vec!["default"], false),
+        (PermissionMode::Ask, vec!["plan", "accept-edits"], false),
+        (PermissionMode::AcceptEdits, vec!["auto"], false),
+        (PermissionMode::Auto, vec!["unknown"], false),
+        (PermissionMode::Auto, vec!["full"], false),
+    ] {
+        for update in [&notice as &dyn Fn(&str) -> Value, &config] {
+            let (mut a, _) = open(init(), options("alpha", "low", Modes::wire(granted).unwrap()));
+            command(&mut a, send(granted));
+            a.written(&NativeId::from("first"), &mut Outbox::default());
+            let out = modes.iter().map(|mode| session_update(&mut a, update(mode))).last().unwrap();
+            assert_eq!(!a.acp.closed, kept, "{granted:?} {modes:?}");
+            assert_eq!(out.events.iter().any(|e| matches!(e.event, AgentEvent::SettingsApplied(_))), kept);
+        }
+    }
+}
+
+#[test]
 fn a_mode_the_cli_lacks_stops_the_first_message() {
     let (mut a, _) = open(init(), options("alpha", "low", "default"));
     assert_eq!(wire(&command(&mut a, send(PermissionMode::Plan)))["params"]["value"], "plan");

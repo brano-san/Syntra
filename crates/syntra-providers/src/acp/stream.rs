@@ -7,6 +7,7 @@ pub(super) struct Turn {
     pub started: bool,
     pub slash: Option<(String, u64)>,
     pub cancelling: bool,
+    pub access: PermissionMode,
     pub tools: HashMap<String, tools::Tool>,
     pub(super) streams: HashMap<Scope, Stream>,
     pub(super) children: HashMap<NativeId, Worker>,
@@ -33,8 +34,8 @@ impl Stream {
 }
 
 impl Turn {
-    pub(super) fn new(message: NativeId) -> Self {
-        Self { id: NativeId::unique(), message, slash: None, started: false, cancelling: false, tools: HashMap::new(), streams: HashMap::new(), children: HashMap::new(), compactions: HashSet::new(), retrying: false }
+    pub(super) fn new(message: NativeId, access: PermissionMode) -> Self {
+        Self { id: NativeId::unique(), message, slash: None, started: false, cancelling: false, access, tools: HashMap::new(), streams: HashMap::new(), children: HashMap::new(), compactions: HashSet::new(), retrying: false }
     }
 }
 
