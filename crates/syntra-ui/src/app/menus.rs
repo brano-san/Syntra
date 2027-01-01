@@ -795,7 +795,7 @@ impl App {
                                     ProviderKind::Acp(_) => "The CLI may act without asking",
                                 };
                                 rows.push(Item::new(scope, A::Disabled).decor(Decor::Diagnostic));
-                                if let Some(mode) = c.status.acp_mode.as_deref().filter(|_| m.provider.is_acp()) {
+                                if let Some(mode) = c.status.acp_mode.as_deref().filter(|mode| m.provider.is_acp() && (m.provider != ProviderKind::ANTIGRAVITY || *mode != "default")) {
                                     let label = if l.0 { "Режим агента" } else { "Agent mode" };
                                     rows.push(Item::new(format!("{label} · {mode}"), A::Disabled).decor(Decor::Diagnostic));
                                 }
@@ -813,7 +813,7 @@ impl App {
                                 rows.push(Item::new(format!("{} · {}", t(L::Applied), l.provider_permission(m.provider.is_acp(), applied)), A::Disabled).decor(Decor::Diagnostic));
                             }
                             if m.provider == ProviderKind::ANTIGRAVITY && c.status.acp_modes.is_empty() {
-                                let hint = if l.0 { "Действует политика CLI. Доступные режимы появятся после подключения." } else { "CLI policy applies. Available modes appear after connecting." };
+                                let hint = if l.0 { "Действуют правила CLI. Доступные режимы появятся после подключения." } else { "CLI policy applies. Available modes appear after connecting." };
                                 rows.push(Item::new(hint, A::Disabled).decor(Decor::Footnote));
                             }
                             for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Auto, PermissionMode::Plan, PermissionMode::ReadOnly, PermissionMode::Full] {
@@ -827,11 +827,16 @@ impl App {
                                     PermissionMode::Full => A::Dismiss,
                                     _ => live.clone().map_or(A::Pick(id, Choice::Permission(mode)), |(conn, turn)| A::LiveMode(id, conn, turn, mode)),
                                 };
-                                let mut item = if m.provider == ProviderKind::ANTIGRAVITY && mode == PermissionMode::Ask {
-                                    Item::new(if l.0 { "По умолчанию" } else { "Default" }, action).tip(if l.0 { "Действуют правила и ограничения Antigravity CLI." } else { "Antigravity CLI policy and sandbox restrictions apply." })
+                                let tip = if m.provider == ProviderKind::ANTIGRAVITY && mode == PermissionMode::Ask {
+                                    if l.0 {
+                                        "Действуют правила и ограничения Antigravity CLI."
+                                    } else {
+                                        "Antigravity CLI policy and sandbox restrictions apply."
+                                    }
                                 } else {
-                                    Item::new(l.provider_permission(m.provider.is_acp(), mode), action).tip(l.permission_help(mode))
+                                    l.permission_help(mode)
                                 };
+                                let mut item = Item::new(l.provider_permission(m.provider.is_acp(), mode), action).tip(tip);
                                 item.checked = Some(active);
                                 rows.push(item);
                             }
