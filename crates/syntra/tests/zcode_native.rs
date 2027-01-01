@@ -106,7 +106,6 @@ fn native_permissions_and_exact_resume() {
         let chat = &snapshot.sessions[0];
         assert_eq!(chat.meta.provider, ProviderKind::ZCode);
         assert!(!chat.meta.history.deferred_creation);
-        assert!(chat.meta.history.zcode_turn.is_none());
         assert_eq!(chat.meta.settings.model.as_deref(), Some("fixture/glm-test"));
         (chat.meta.id, chat.meta.external_id.clone().unwrap())
     };

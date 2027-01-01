@@ -67,7 +67,6 @@ fn separate_sessions_with_identical_turn_and_callback_ids_never_share_decisions(
         }
     }
     for id in sessions {
-        assert_eq!(e.sessions[&id].meta.history.zcode_turn.as_ref().unwrap().as_str(), "turn");
         assert!(!e.sessions[&id].meta.history.deferred_creation);
     }
     let approvals = sessions.map(|id| e.sessions[&id].state.status().approvals[0].request.clone());
@@ -172,4 +171,13 @@ fn isolated_wsl_probe_publishes_only_after_verified_snapshot_and_close() {
             _=>false
         })));
     }
+}
+
+#[test]
+fn history_saved_with_the_removed_turn_field_still_loads() {
+    let saved = r#"{"claude_unwritten":true,"zcode_turn":"turn_1","account":7}"#;
+    let history: syntra_core::records::SessionHistory = serde_json::from_str(saved).unwrap();
+    assert!(history.deferred_creation);
+    assert_eq!(history.account, Some(7));
+    assert!(!serde_json::to_string(&history).unwrap().contains("zcode_turn"));
 }

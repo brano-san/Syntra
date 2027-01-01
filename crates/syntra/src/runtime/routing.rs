@@ -121,10 +121,6 @@ impl Engine {
                     _ => {}
                 }
             }
-            let record_turn = slot.meta.provider == ProviderKind::ZCode
-                && slot.bound
-                && scope == Scope::Foreground
-                && matches!(&event, AgentEvent::TurnStarted { .. } | AgentEvent::TurnEnded { outcome: TurnOutcome::Completed | TurnOutcome::Failed { .. } | TurnOutcome::Interrupted, .. });
             metrics::event(&event);
             slot.state.apply(SessionEvent { connection, session: id, scope, event, at_ms: self.ms });
             if !slot.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
@@ -146,13 +142,6 @@ impl Engine {
                 slot.edit_preview = None;
                 if let Some(base) = self.pool.git_base(&slot.meta.root) {
                     slot.state.capture_git(base);
-                }
-            }
-            if record_turn {
-                let active = slot.state.status().turn.as_ref().map(|t| t.id.clone());
-                if active != slot.meta.history.zcode_turn {
-                    Arc::make_mut(&mut slot.meta.history).zcode_turn = active;
-                    self.save_history(id);
                 }
             }
         }

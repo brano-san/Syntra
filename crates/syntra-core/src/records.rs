@@ -801,8 +801,6 @@ pub struct SavedContext {
 pub struct SessionHistory {
     #[serde(rename = "claude_unwritten", skip_serializing_if = "std::ops::Not::not")]
     pub deferred_creation: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub zcode_turn: Option<NativeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<u64>,
     pub review: Option<ReviewOrigin>,
