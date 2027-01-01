@@ -47,10 +47,10 @@ impl App {
         if matches!(c.meta.provider, ProviderKind::Claude | ProviderKind::Codex) {
             return false;
         }
-        if c.meta.provider == ProviderKind::ZCode && c.meta.settings.model.is_none() {
+        if c.meta.provider.requires_model() && c.meta.settings.model.is_none() {
             return true;
         }
-        let catalogue = models::catalogue(&self.setup, &c.meta);
+        let catalogue = models::chat_catalogue(&self.setup, c);
         !models::selection(catalogue, c.next_settings(catalogue).model.as_deref()).is_some_and(|m| !m.efforts.is_empty())
     }
     pub(super) fn can_clear(&self, id: SessionId) -> bool {
@@ -103,7 +103,11 @@ impl App {
             _ => kind.clone(),
         };
         let anchor = if anchor == Rect::default() { self.surface.hits.iter().find(|h| matches!(&self.surface.actions[h.action].1, A::Open(panel) if *panel == origin)).map_or(anchor, |h| h.area) } else { anchor };
+        if let Panel::OpenCode(page) = &kind {
+            self.open_controls(page)
+        }
         let text = match kind {
+            Panel::OpenCode(ref page) => self.control_text(page),
             Panel::Stats(ref m) => self.stats_initial(m),
             Panel::Transfer(id, ref scope) => self.selected_transfer(id, scope),
             Panel::Rename(s) => self.chats.get(&s).map(|c| self.lang().pick(&c.meta.title).into_owned()),
@@ -164,7 +168,7 @@ impl App {
             self.effects.push(Effect::LoadTurnUsage { session, block, request: popup.field });
         }
         if let Panel::Turn(review) = &popup.kind {
-            self.effects.push(Effect::InspectTurn { session: review.id, block: review.block, request: popup.field, native: review.native, russian: self.lang().0 });
+            self.effects.push(Effect::InspectTurn { session: review.id, block: review.block, request: popup.field, native: review.native, russian: self.lang().0, rewind: review.rewind });
         }
         if matches!(popup.kind, Panel::Compare(..)) {
             self.begin_comparison(&mut popup);
@@ -255,6 +259,7 @@ impl App {
                 }
             }
             Panel::Stats(m) => return self.stats_entries(m, &p.editor.draft.text),
+            Panel::OpenCode(page) => return self.control_rows(&page, &p.editor.draft.text),
             Panel::Utility(d) => return self.utility_rows(&d, p),
             Panel::Turn(r) => return self.turn_rows(&r, p),
             Panel::TurnUsage(id, block, report) => return self.turn_usage_rows(id, block, report),
@@ -674,6 +679,9 @@ impl App {
                             }
                         }
                         if let Some(review) = block.and_then(|b| self.review_turn(id, b)) {
+                            if self.can_rewind(&review) {
+                                rows.push(row(L::RewindAt, A::Open(Panel::Turn(Arc::new(review.clone().before())))));
+                            }
                             rows.push(row(L::ForkAt, A::Open(Panel::Turn(Arc::new(review)))));
                         }
                         rows.extend(self.transfer_items(id));
@@ -775,10 +783,31 @@ impl App {
                             rows.push(row(L::AddFolder, A::Add((selector == Selector::Target && m.project.0 != 0 && !m.projectless()).then_some(m.project))))
                         }
                         Selector::Model | Selector::Effort => return self.model_choices(c, selector),
+                        Selector::Permission if m.provider.is_opencode() => {
+                            let say = |en, ru| if l.0 { ru } else { en };
+                            let policy = say("OpenCode enforces tool permissions. Switching agents leaves the session rules unchanged.", "Разрешения на инструменты проверяет OpenCode. Смена агента сохраняет правила сессии.");
+                            rows.push(Item::new(policy, A::Disabled).decor(Decor::Footnote));
+                            let default = say("OpenCode default", "По умолчанию в OpenCode");
+                            if c.status.turn.is_some() {
+                                let active = c.applied().opencode_agent.as_deref().unwrap_or(default);
+                                rows.push(Item::new(format!("{} · {active}", t(L::Applied)), A::Disabled).decor(Decor::Diagnostic));
+                            }
+                            let agents = self.sign_in.chat_agents(c);
+                            if !agents.is_empty() {
+                                rows.push(Item::new(say("Agent for the next turn", "Агент для следующего хода"), A::Disabled).decor(Decor::Heading));
+                                for agent in std::iter::once(None).chain(agents.iter().map(Some)) {
+                                    let mut item = pick(agent.map_or(default, String::as_str).to_owned(), Choice::OpenCodeAgent(c.status.connection, agent.cloned()));
+                                    item.checked = Some(m.settings.opencode_agent.as_ref() == agent);
+                                    rows.push(item);
+                                }
+                            } else {
+                                rows.push(Item::new(say("Agents appear after connecting to this workspace.", "Список агентов появится после подключения к рабочей папке."), A::Disabled).decor(Decor::Diagnostic));
+                            }
+                        }
                         Selector::Permission => {
                             let applied = c.applied().permissions;
                             let live = c.live().filter(|_| m.provider == ProviderKind::Claude);
-                            if c.status.turn.is_some() || m.provider.is_acp() {
+                            if c.status.turn.is_some() || m.provider.uses_cli_policy() {
                                 let scope = match m.provider {
                                     ProviderKind::Claude if l.0 => "Только этот чат · с текущего хода",
                                     ProviderKind::Claude => "This chat only · starting now",
@@ -786,13 +815,13 @@ impl App {
                                     ProviderKind::Codex => "Codex · next turn in this chat",
                                     ProviderKind::ZCode if l.0 => "ZCode · со следующего хода этого чата",
                                     ProviderKind::ZCode => "ZCode · next turn in this chat",
-                                    ProviderKind::ANTIGRAVITY if l.0 => "Со следующего хода · действуют ограничения CLI",
-                                    ProviderKind::ANTIGRAVITY => "Next turn · CLI restrictions apply",
+                                    ProviderKind::Antigravity | ProviderKind::Qwen if l.0 => "Со следующего хода · действуют ограничения CLI",
+                                    ProviderKind::Antigravity | ProviderKind::Qwen => "Next turn · CLI restrictions apply",
                                     ProviderKind::Acp(_) if l.0 => "CLI может действовать без запроса",
                                     ProviderKind::Acp(_) => "The CLI may act without asking",
                                 };
                                 rows.push(Item::new(scope, A::Disabled).decor(Decor::Diagnostic));
-                                if let Some(mode) = c.status.acp_mode.as_deref().filter(|mode| m.provider.is_acp() && (m.provider != ProviderKind::ANTIGRAVITY || *mode != "default")) {
+                                if let Some(mode) = c.status.acp_mode.as_deref().filter(|mode| m.provider.uses_acp() && (m.provider != ProviderKind::Antigravity || *mode != "default")) {
                                     let label = if l.0 { "Режим агента" } else { "Agent mode" };
                                     rows.push(Item::new(format!("{label} · {mode}"), A::Disabled).decor(Decor::Diagnostic));
                                 }
@@ -802,19 +831,24 @@ impl App {
                             }
                             let effective = if c.status.turn.is_some() || !c.status.approvals.is_empty() { applied } else { m.settings.permissions };
                             if let Some((_, _, requested)) = c.changing_mode {
-                                rows.push(Item::new(format!("{} · {}", if l.0 { "Ожидает подтверждения" } else { "Awaiting confirmation" }, l.provider_permission(m.provider.is_acp(), requested)), A::Disabled).decor(Decor::Diagnostic));
+                                rows.push(Item::new(format!("{} · {}", if l.0 { "Ожидает подтверждения" } else { "Awaiting confirmation" }, l.provider_permission(m.provider.uses_cli_policy(), requested)), A::Disabled).decor(Decor::Diagnostic));
                             } else if effective != m.settings.permissions {
-                                rows.push(Item::new(format!("{} · {}", if l.0 { "Следующий ход" } else { "Next turn" }, l.provider_permission(m.provider.is_acp(), m.settings.permissions)), A::Disabled).decor(Decor::Diagnostic));
+                                rows.push(Item::new(format!("{} · {}", if l.0 { "Следующий ход" } else { "Next turn" }, l.provider_permission(m.provider.uses_cli_policy(), m.settings.permissions)), A::Disabled).decor(Decor::Diagnostic));
                             }
                             if applied != m.settings.permissions || c.changing_mode.is_some() {
-                                rows.push(Item::new(format!("{} · {}", t(L::Applied), l.provider_permission(m.provider.is_acp(), applied)), A::Disabled).decor(Decor::Diagnostic));
+                                rows.push(Item::new(format!("{} · {}", t(L::Applied), l.provider_permission(m.provider.uses_cli_policy(), applied)), A::Disabled).decor(Decor::Diagnostic));
                             }
-                            if m.provider == ProviderKind::ANTIGRAVITY && c.status.acp_modes.is_empty() {
+                            if m.provider == ProviderKind::Antigravity && c.status.acp_modes.is_empty() {
                                 let hint = if l.0 { "Остальные режимы — после подключения." } else { "More modes after connecting." };
                                 rows.push(Item::new(hint, A::Disabled).decor(Decor::Footnote));
                             }
                             for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Auto, PermissionMode::Plan, PermissionMode::ReadOnly, PermissionMode::Full] {
-                                if !m.provider.supports_permission(mode) || m.provider == ProviderKind::ANTIGRAVITY && mode != PermissionMode::Ask && mode != m.settings.permissions && !c.status.acp_modes.contains(&mode) {
+                                let unlisted = match m.provider {
+                                    ProviderKind::Antigravity => mode != PermissionMode::Ask && mode != m.settings.permissions,
+                                    ProviderKind::Qwen => mode == PermissionMode::Plan,
+                                    _ => false,
+                                };
+                                if !m.provider.supports_permission(mode) || unlisted && !c.status.acp_modes.contains(&mode) {
                                     continue;
                                 }
                                 let active = mode == effective;
@@ -824,7 +858,7 @@ impl App {
                                     PermissionMode::Full => A::Dismiss,
                                     _ => live.clone().map_or(A::Pick(id, Choice::Permission(mode)), |(conn, turn)| A::LiveMode(id, conn, turn, mode)),
                                 };
-                                let tip = if m.provider == ProviderKind::ANTIGRAVITY && mode == PermissionMode::Ask {
+                                let tip = if m.provider == ProviderKind::Antigravity && mode == PermissionMode::Ask {
                                     if l.0 {
                                         "Действуют правила и ограничения Antigravity CLI."
                                     } else {
@@ -833,7 +867,7 @@ impl App {
                                 } else {
                                     l.permission_help(mode)
                                 };
-                                let mut item = Item::new(l.provider_permission(m.provider.is_acp(), mode), action).tip(tip);
+                                let mut item = Item::new(l.provider_permission(m.provider.uses_cli_policy(), mode), action).tip(tip);
                                 item.checked = Some(active);
                                 rows.push(item);
                             }
@@ -843,11 +877,11 @@ impl App {
             }
             Panel::Approval(id, approval) => {
                 if let Some(a) = self.chats.get(&id).and_then(|c| c.status.approvals.iter().find(|a| a.request.id == approval && !a.answered && !c.answered.contains(&approval))) {
-                    let acp = self.chats.get(&id).is_some_and(|chat| chat.meta.provider.is_acp());
+                    let acp = self.chats.get(&id).is_some_and(|chat| chat.meta.provider.uses_cli_policy());
                     rows.extend(self.approval_lines(&a.request, acp).0.into_iter().map(|line| Item::new(line, A::Reveal(id, Some(a.block)))));
                     if !matches!(a.request.subject, ApprovalSubject::Questions(_)) {
                         if let Some(chat) = self.chats.get(&id) {
-                            rows.push(Item::new(t(L::Permissions), A::ApprovalMode(id)).value(l.provider_permission(chat.meta.provider.is_acp(), chat.applied().permissions)));
+                            rows.push(Item::new(t(L::Permissions), A::ApprovalMode(id)).value(l.provider_permission(chat.meta.provider.uses_cli_policy(), chat.applied().permissions)));
                         }
                     }
                     if let Some(reason) = &a.request.reason {
@@ -903,7 +937,7 @@ impl App {
         let request = &pending.request;
         let l = self.lang();
         let width = (480. * ui.scale).min((self.size.w - 16. * ui.scale).max(1.)) - 32. * ui.scale;
-        let (lines, complete) = self.approval_lines(request, chat.meta.provider.is_acp());
+        let (lines, complete) = self.approval_lines(request, chat.meta.provider.uses_cli_policy());
         let reason = request.reason.as_ref().map(|reason| crate::transcript::visible_controls(l.pick(reason).into_owned()));
         let mut texts = lines.into_iter().chain(reason).chain(request.options.iter().filter(|option| quick_option(option)).map(|option| l.approval_button(option)));
         complete && texts.all(|text| !text.contains(char::is_control) && ui.measure(&text, Style::Control) <= width)
@@ -1099,7 +1133,7 @@ impl App {
             Panel::Context(_) => (L::RecoverySummary, 620., true),
             Panel::Transfer(id, ref scope) if self.chats.get(&id).is_some_and(|c| c.meta.provider == scope.provider) => (L::TransferAccount, 620., true),
             Panel::Transfer(..) => (L::TransferContext, 620., true),
-            Panel::Turn(_) => (L::ForkAt, 620., true),
+            Panel::Turn(ref review) => (if review.rewind { L::RewindAt } else { L::ForkAt }, 620., true),
             Panel::TurnUsage(_, _, turn_usage::Report::Detailed(..)) => (L::TurnMetrics, 428., false),
             Panel::TurnUsage(..) => (L::TurnUsage, 470., true),
             Panel::Compare(..) => (L::CompareHistory, 680., true),
@@ -1138,6 +1172,7 @@ impl App {
             Panel::AllWorkers { .. } => (L::AllWorkers, 590., true),
             Panel::SharedFolder(_) => (L::Project, 460., false),
             Panel::Approval(..) => (L::Review, 480., false),
+            Panel::OpenCode(ref page) => (page.title(), 540., true),
             Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_) => (L::Rename, 440., true),
             Panel::WslProgram(..) => (L::WslProgram, 520., true),
             Panel::Link(..) => (L::Open, 296., false),
@@ -1404,7 +1439,7 @@ impl App {
         let viewport = Rect::new(r.x + 6. * k, r.y + header, r.w - 12. * k, h - header - 6. * k);
         if let Some(chat) = providers {
             let p = chat.meta.provider;
-            if models::catalogue(&self.setup, &chat.meta).is_empty() {
+            if models::chat_catalogue(&self.setup, chat).is_empty() {
                 pop.provider_scroll.entry(p).or_insert(pop.scroll);
             } else if let Some(saved) = pop.provider_scroll.remove(&p) {
                 pop.scroll = saved;

@@ -143,7 +143,7 @@ impl Seen {
 }
 
 impl Roots {
-    fn relative<'a>(&self, file: &'a TargetPath) -> Result<&'a str> {
+    pub(super) fn relative<'a>(&self, file: &'a TargetPath) -> Result<&'a str> {
         if self.root.target != file.target {
             return Err(Error::TargetMismatch);
         }

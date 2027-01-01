@@ -25,7 +25,7 @@ fn unavailable_sandbox_and_compaction_explain_the_limit_without_dispatching() {
         a.take_effects();
         for (command, en, ru) in [("/setup-default-sandbox", "local Codex on Windows", "локального Codex в Windows"), ("/compact", "idle chat", "свободный чат")] {
             invoke(&mut a, command);
-            assert!(a.toast.as_ref().is_some_and(|(message, _)| message.contains(if a.lang().0 { ru } else { en })));
+            assert!(a.notification_host.toast.as_ref().is_some_and(|(message, _)| message.contains(if a.lang().0 { ru } else { en })));
             assert_eq!(a.chats[&id].editor.draft.text, command);
             assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_) | Effect::Submit(_) | Effect::Enqueue { .. })));
         }

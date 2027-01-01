@@ -418,13 +418,15 @@ fn hiding_without_paint_restarts_the_full_countdown_on_explicit_return() {
         let now = Instant::now();
         a.take_effects();
         assert!(a.update_countdown(now, true).is_some());
-        assert!(a.toast.is_some());
+        assert!(a.restart_countdown_active());
+        assert_eq!(a.update_notice.countdown, Some(10));
+        assert!(matches!(a.update_cards()[0].dismiss, notification::Dismiss::Locked));
         if let Some(event) = visibility {
             a.event(event, &mut cx);
         } else {
             a.detach_window(&cx);
         }
-        assert!(a.toast.is_none());
+        assert!(!a.restart_countdown_active());
         assert_eq!(a.updates.phase, Phase::Scheduled);
         let returned = now + Duration::from_secs(60);
         a.event(Event::Visible(true), &mut cx);
@@ -447,62 +449,61 @@ fn startup_offer_is_nonmodal_opt_in_and_dismissed_per_version() {
     let mut a = scene(0);
     let mut cx = Window::default();
     let focused = a.current();
+    a.settings.reduce_motion = true;
     let mut offer = notice_status("1.0.0", Phase::Available);
     a.settings.auto_updates = false;
     a.update_status(offer.clone());
     frame(&mut a, 1200.);
-    assert!(a.update_notice.bounds.is_none());
+    assert!(a.notification_host.bounds().is_none());
     a.settings.auto_updates = true;
     offer.managed = true;
     a.update_status(offer.clone());
     frame(&mut a, 1200.);
-    assert!(a.update_notice.bounds.is_none());
+    assert!(a.notification_host.bounds().is_none());
     offer.managed = false;
     a.show(Panel::Settings, Rect::default());
     a.update_status(offer.clone());
     frame(&mut a, 1200.);
-    assert!(a.update_notice.bounds.is_none());
+    assert!(a.notification_host.bounds().is_none());
     a.popup = None;
     frame(&mut a, 1200.);
-    assert!(a.update_notice.bounds.is_some());
+    assert!(a.notification_host.bounds().is_some());
     assert_eq!(a.current(), focused);
-    let later = Action::UpdateNotice("1.0.0".into(), Op::Later);
+    let later = Action::UpdateNotice(update_notice::Subject::Syntra("1.0.0".into()), Op::Later);
     let rect = button(&a, &later);
     drag(&mut a, &mut cx, later.clone(), rect.x + 3., rect.y + 4., None);
     a.update_status(offer);
     frame(&mut a, 1200.);
-    assert!(a.update_notice.bounds.is_none());
+    assert!(a.notification_host.bounds().is_none());
     assert!(a.update_available());
+    let mut next = notice_status("1.0.0", Phase::Available);
+    next.checked = Some(86400);
+    a.update_status(next);
+    frame(&mut a, 1200.);
+    assert!(a.notification_host.bounds().is_some());
     a.update_status(notice_status("1.1.0", Phase::Available));
     frame(&mut a, 1200.);
-    assert!(a.update_notice.bounds.is_some());
+    assert!(a.notification_host.bounds().is_some());
     a.run(later, Rect::default(), &mut cx);
     frame(&mut a, 1200.);
-    assert!(a.update_notice.bounds.is_some());
+    assert!(a.notification_host.bounds().is_some());
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Update(_))));
 }
 
 #[test]
-fn update_notice_scrolls_notes_and_only_runs_the_current_version_action() {
+fn update_notice_opens_verified_notes_and_only_runs_the_current_version_action() {
     use update_notice::Op;
     let mut a = scene(0);
     let mut cx = Window::default();
     a.settings.reduce_motion = true;
     a.update_status(notice_status("1.0.0", Phase::Available));
-    let op = |op| Action::UpdateNotice("1.0.0".into(), op);
+    let op = |op| Action::UpdateNotice(update_notice::Subject::Syntra("1.0.0".into()), op);
     frame(&mut a, 1200.);
-    let small = a.update_notice.bounds.unwrap();
     let action = op(Op::Notes);
     let rect = button(&a, &action);
-    drag(&mut a, &mut cx, action, rect.x + 5., rect.y + 6., None);
-    frame(&mut a, 1200.);
-    let big = a.update_notice.bounds.unwrap();
-    assert!(big.h > small.h && (big.bottom() - small.bottom()).abs() < 1.);
-    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Text && n.name.contains("Item 0")));
-    a.event(Event::Wheel { x: big.x + 50., y: big.y + 100., dx: 0., dy: -500., precise: false, mods: Mods::NONE }, &mut cx);
-    frame(&mut a, 1200.);
-    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Text && n.name.contains("Item 99")));
     a.take_effects();
+    drag(&mut a, &mut cx, action, rect.x + 5., rect.y + 6., None);
+    assert!(matches!(a.take_effects().as_slice(), [Effect::OpenUrl { url }] if url == "https://github.com/brano-san/syntra/releases/tag/v1.0.0"));
     let install = op(Op::Run(UpdateRequest::Install));
     let rect = button(&a, &install);
     drag(&mut a, &mut cx, install.clone(), rect.x + 4., rect.y + 3., None);
@@ -531,9 +532,45 @@ fn staged_notice_preserves_running_jobs_and_retry_stages() {
         a.update_status(notice_status("1.0.0", phase));
         frame(&mut a, 1200.);
         a.take_effects();
-        let action = Action::UpdateNotice("1.0.0".into(), Op::Run(expected));
+        let action = Action::UpdateNotice(update_notice::Subject::Syntra("1.0.0".into()), Op::Run(expected));
         let rect = button(&a, &action);
         a.run(action, rect, &mut cx);
         assert!(matches!(a.take_effects().as_slice(),[Effect::Update(req)] if *req==expected));
     }
+}
+
+#[test]
+fn same_retry_error_unlocks_one_more_attempt_only_after_a_response() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    a.settings.reduce_motion = true;
+    for _ in 0..2 {
+        a.update_status(notice_status("1.0.0", Phase::Retry(syntra_core::update::Step::Download, Failure::Io)));
+        frame(&mut a, 1200.);
+        a.take_effects();
+        let action = Action::UpdateNotice(update_notice::Subject::Syntra("1.0.0".into()), update_notice::Op::Run(UpdateRequest::Download));
+        let rect = button(&a, &action);
+        a.run(action.clone(), rect, &mut cx);
+        assert!(matches!(a.take_effects().as_slice(), [Effect::Update(UpdateRequest::Download)]));
+        a.run(action, rect, &mut cx);
+        assert!(a.take_effects().is_empty());
+    }
+}
+
+#[test]
+fn restart_needs_a_full_visible_countdown_after_a_pointer_capture_or_tiny_window() {
+    let mut a = scene(0);
+    a.update_status(notice_status("1.0.0", Phase::Scheduled));
+    a.take_effects();
+    let now = Instant::now();
+    assert!(a.update_countdown(now, true).is_some());
+    a.capture = Some(Capture::OverlayButton(Box::new(Action::Disabled)));
+    assert!(a.update_countdown(now + Duration::from_secs(11), true).is_none());
+    a.capture = None;
+    assert!(a.update_countdown(now + Duration::from_secs(12), true).is_some());
+    a.frame(&mut Gfx::new(TestText, 1024), info(300., 95.));
+    assert!(!a.restart_countdown_active());
+    assert!(a.update_countdown(now + Duration::from_secs(25), true).is_some());
+    assert_eq!(a.update_notice.countdown, Some(10));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Update(UpdateRequest::Restart))));
 }

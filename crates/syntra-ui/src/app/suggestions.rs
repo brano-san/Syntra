@@ -186,7 +186,7 @@ impl App {
             }
         }
         if lower == "compact" {
-            if matches!(chat.meta.provider, ProviderKind::Codex | ProviderKind::ZCode) && !args.trim().is_empty() {
+            if (chat.meta.provider.is_opencode() || matches!(chat.meta.provider, ProviderKind::Codex | ProviderKind::ZCode | ProviderKind::Qwen)) && !args.trim().is_empty() {
                 let provider = chat.meta.provider.label();
                 self.error(if l.0 { format!("В {provider} команда /compact не принимает аргументы.") } else { format!("{provider} does not accept arguments for /compact.") });
                 return true;
@@ -216,20 +216,29 @@ impl App {
             }
         }
         if let Some(slash::Command::Provider(connection, name)) = &command {
-            if chat.meta.provider == ProviderKind::ANTIGRAVITY && name == "usage" && !args.trim().is_empty() {
+            if (chat.meta.provider == ProviderKind::Antigravity && name == "usage" || chat.meta.provider == ProviderKind::Qwen) && !args.trim().is_empty() {
                 self.error(l.t(L::SlashNoArgs));
                 return true;
             }
-            if !chat.meta.provider.is_acp() && name == "compact" && args.trim().is_empty() {
+            if !chat.meta.provider.uses_acp() && chat.meta.provider != ProviderKind::Qwen && name == "compact" && args.trim().is_empty() {
                 let connection = *connection;
-                self.route(Effect::Agent(CommandEnvelope { session: id, connection, command: AgentCommand::Compact }));
+                let command = if chat.meta.provider.is_opencode() {
+                    let Some(model) = chat.meta.settings.model.clone().filter(|_| !chat.meta.settings.awaiting_catalog) else {
+                        self.error(if l.0 { "Для сжатия выберите модель OpenCode." } else { "Select an OpenCode model before compacting." });
+                        return true;
+                    };
+                    AgentCommand::OpenCodeCompact { model }
+                } else {
+                    AgentCommand::Compact
+                };
+                self.route(Effect::Agent(CommandEnvelope { session: id, connection, command }));
                 if let Some(c) = self.chats.get_mut(&id) {
                     c.editor.select_all();
                     c.editor.insert("", false);
                 }
                 return true;
             }
-            if name == word && (chat.meta.provider.is_acp() || chat.meta.provider == ProviderKind::Claude && (name != "compact" || !args.trim().is_empty())) {
+            if name == word && (chat.meta.provider.uses_cli_policy() || chat.meta.provider == ProviderKind::Claude && (name != "compact" || !args.trim().is_empty())) {
                 self.confirm_slash(id, *connection, name, cx);
                 return true;
             }
@@ -238,6 +247,24 @@ impl App {
             self.error(l.t(L::SlashDenied));
             return true;
         };
+        if chat.meta.provider == ProviderKind::Qwen && matches!(registered, "rewind" | "branch") {
+            if !args.trim().is_empty() {
+                self.error(l.t(L::SlashNoArgs));
+                return true;
+            }
+            let rewind = registered == "rewind";
+            let Some(review) = chat.blocks.checked_sub(1).and_then(|n| self.review_turn(id, BlockId(n))).filter(|r| !rewind || self.can_rewind(r)) else {
+                self.error(l.t(L::ContextChanged));
+                return true;
+            };
+            if let Some(c) = self.chats.get_mut(&id) {
+                c.editor.select_all();
+                c.editor.insert("", false);
+            }
+            self.suggestions = None;
+            self.show(Panel::Turn(Arc::new(if rewind { review.before() } else { review })), Rect::default());
+            return true;
+        }
         if chat.meta.provider == ProviderKind::Codex && registered == "feedback" && args.trim_start().starts_with("--send") {
             let args = args.to_owned();
             self.open_codex(id, registered, &args);
@@ -383,7 +410,7 @@ impl App {
                             slash::Command::Claude(..) => " · Claude",
                             slash::Command::Local(name, ..) if chat.meta.provider == ProviderKind::Codex && codex::lookup(name).is_some() => " · Codex",
                             slash::Command::Local(..) => " · Syntra",
-                            slash::Command::Provider(_, name) if !chat.meta.provider.is_acp() && name == "compact" =>
+                            slash::Command::Provider(_, name) if !chat.meta.provider.uses_acp() && name == "compact" =>
                                 if l.0 {
                                     " · Сжать контекст"
                                 } else {
@@ -401,7 +428,13 @@ impl App {
                                 } else {
                                     " · SDK · confirm first"
                                 },
-                            _ if chat.meta.provider.is_acp() =>
+                            _ if chat.meta.provider.is_opencode() =>
+                                if l.0 {
+                                    " · HTTP · с подтверждением"
+                                } else {
+                                    " · HTTP · confirm first"
+                                },
+                            _ if chat.meta.provider.uses_acp() =>
                                 if l.0 {
                                     " · ACP · с подтверждением"
                                 } else {

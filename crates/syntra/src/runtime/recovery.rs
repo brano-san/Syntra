@@ -60,7 +60,9 @@ impl Engine {
         let Some(s) = self.sessions.get_mut(&id) else { return };
         let history = Arc::make_mut(&mut s.meta.history);
         let migrate = current.is_some() && current != history.account && (history.account.is_none() || history.account == legacy);
-        let changed = history.issue.take().is_some() || migrate;
+        let verified_qwen = s.meta.provider == ProviderKind::Qwen && matches!(s.open, Open::Resume(_)) && !history.qwen_native && history.qwen_legacy.take().is_some();
+        history.qwen_native |= verified_qwen;
+        let changed = history.issue.take().is_some() || migrate || verified_qwen;
         if migrate {
             history.account = current;
         }
@@ -83,6 +85,9 @@ impl Engine {
         let mut meta = Box::new(slot.meta.clone());
         let history = Arc::make_mut(&mut meta.history);
         history.deferred_creation = matches!(meta.provider, ProviderKind::Claude | ProviderKind::ZCode);
+        history.qwen_native = meta.provider == ProviderKind::Qwen;
+        history.qwen_legacy = None;
+        history.qwen_cursor = None;
         history.previous.push((expected.clone(), history.account));
         history.account = current;
         history.issue = None;

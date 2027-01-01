@@ -355,7 +355,7 @@ fn settings_bytes(db: &Connection) -> Result<Option<Vec<u8>>> {
 
 pub fn preserve_settings(db: &Connection) -> Result<()> {
     if let Some(data) = settings_bytes(db)? {
-        if from_record::<Settings>(&data).is_err() {
+        if !matches!(decode_settings(&data), Ok((_, false))) {
             schema::preserve_settings(db, &data)?;
         }
     }
@@ -364,12 +364,26 @@ pub fn preserve_settings(db: &Connection) -> Result<()> {
 
 fn settings(db: &Connection) -> Result<(Settings, bool)> {
     let Some(data) = settings_bytes(db)? else { return Ok((Settings::default(), false)) };
-    if let Ok(settings) = from_record(&data) {
+    decode_settings(&data)
+}
+
+fn decode_settings(data: &[u8]) -> Result<(Settings, bool)> {
+    if let Ok(settings) = from_record(data) {
         return Ok((settings, false));
     }
-    let Ok(mut fields) = from_record::<serde_json::Map<String, serde_json::Value>>(&data) else {
+    let Ok(mut fields) = from_record::<serde_json::Map<String, serde_json::Value>>(data) else {
         return Ok((Settings { model_titles: false, claude_model_titles: false, ..Settings::default() }, true));
     };
+    if let Some(agents) = fields.get_mut("acp").and_then(serde_json::Value::as_array_mut) {
+        let count = agents.len();
+        agents.retain(|agent| agent != "antigravity");
+        if agents.len() < count {
+            fields.entry("antigravity").or_insert(true.into());
+            if let Ok(settings) = serde_json::from_value(serde_json::Value::Object(fields.clone())) {
+                return Ok((settings, false));
+            }
+        }
+    }
     for name in ["model_titles", "claude_model_titles"] {
         if let Some(value) = fields.get_mut(name).filter(|value| !value.is_boolean()) {
             *value = false.into();
@@ -386,11 +400,71 @@ pub fn load_draft(db: &Connection, id: SessionId) -> Result<Draft> {
     Ok(draft)
 }
 
+fn interrupted_opencode(db: &Connection, id: SessionId, external: NativeId) -> Result<Option<syntra_core::records::OpenCodeRecovery>> {
+    use syntra_core::transcript::{Body, BlockId, Delivery};
+    use syntra_core::records::{OpenCodeRecovery, OpenCodeReply};
+    let mut query = db.prepare_cached(
+        "SELECT block, revision, at_ms, body FROM blocks
+        WHERE session=?1 AND stream=?2 AND kind IN (0,1)
+        AND block>=coalesce((SELECT max(next_block) FROM finished_turns WHERE session=?1),0)
+        ORDER BY block DESC LIMIT 65",
+    )?;
+    let mut rows = query.query((id.0, encode(&Scope::Foreground)?))?;
+    let mut replies = vec![];
+    while let Some(row) = rows.next()? {
+        let Ok(data) = row.get_ref(3)?.as_blob() else { return Ok(None) };
+        if data.len() > 131072 {
+            return Ok(None);
+        }
+        let Ok(decoded) = crate::blocks::body(data) else { return Ok(None) };
+        match decoded {
+            Body::User { key, delivery, answers: None, .. } if delivery != Delivery::Rejected => return Ok(Some(OpenCodeRecovery { external, message: key, replies })),
+            Body::Assistant { key, complete, summary: None, .. } => replies.push(OpenCodeReply { key, complete, block: BlockId(row.get(0)?), revision: row.get(1)?, at_ms: row.get(2)? }),
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+fn qwen_legacy_pair(db: &Connection, id: SessionId) -> Result<Option<[String; 2]>> {
+    let mut query = db.prepare_cached("SELECT block,kind,pending FROM blocks WHERE session=? AND stream=? AND kind IN (0,1) ORDER BY block DESC LIMIT 2")?;
+    let mut rows = query.query((id.0, encode(&Scope::Foreground)?))?;
+    let mut pair = [String::new(), String::new()];
+    for kind in [1, 0] {
+        let Some(row) = rows.next()? else { return Ok(None) };
+        if row.get::<_, usize>(1)? != kind || row.get::<_, bool>(2)? {
+            return Ok(None);
+        }
+        let page = blocks::leaf(db, id, &Scope::Foreground, syntra_core::transcript::BlockId(row.get(0)?), syntra_core::records::Leaf::Text, 0, 16384)?;
+        if page.text.trim().is_empty() || page.text.len() as u64 != page.total {
+            return Ok(None);
+        }
+        pair[kind] = page.text.to_string();
+    }
+    Ok(Some(pair))
+}
+
 pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
     let revision = revision(db, id)?;
     let mut meta = metadata(db, id)?;
+    if meta.provider == syntra_core::event::ProviderKind::Qwen && meta.external_id.is_some() {
+        if meta.history.qwen_native {
+            let saved = db.prepare_cached("SELECT data FROM qwen_cursors WHERE session=? AND revision<=?")?.query_row((id.0, revision), |row| row.get::<_, Vec<u8>>(0)).optional()?;
+            if let Some(cursor) = saved.and_then(|data| decode::<syntra_core::session::QwenCursor>(&data).ok()).filter(|cursor| Some(&cursor.external) == meta.external_id.as_ref()) {
+                std::sync::Arc::make_mut(&mut meta.history).qwen_cursor = Some(std::sync::Arc::new(cursor));
+            }
+        } else if meta.history.source.is_none() && meta.history.login.is_none() && meta.history.account.is_none() && meta.facts.is_some() {
+            let pair = readable(qwen_legacy_pair(db, id))?.flatten();
+            std::sync::Arc::make_mut(&mut meta.history).qwen_legacy = pair.map(std::sync::Arc::new);
+        }
+    }
     let (active, interrupted) = db.prepare_cached("SELECT active_ms,interrupted FROM sessions WHERE id=?")?.query_row([id.0], |r| Ok((r.get(0)?, r.get(1)?)))?;
     meta.active_ms = active;
+    if interrupted && meta.provider.is_opencode() && meta.history.source.is_none() {
+        if let Some(external) = meta.external_id.clone() {
+            Arc::make_mut(&mut meta.history).opencode_recovery = interrupted_opencode(db, id, external)?.map(Arc::new);
+        }
+    }
     let mut blocks = 0;
     let mut streams = Vec::new();
     let mut stmt = db.prepare_cached("SELECT stream,next FROM streams WHERE session=?")?;
@@ -520,7 +594,7 @@ pub fn history(db: &Connection, meta: SessionMeta, expected: Option<NativeId>) -
 }
 
 fn storage_provider(provider: syntra_core::event::ProviderKind) -> &'static str {
-    if provider == syntra_core::event::ProviderKind::ANTIGRAVITY {
+    if provider == syntra_core::event::ProviderKind::Antigravity {
         "Antigravity CLI"
     } else {
         provider.label()

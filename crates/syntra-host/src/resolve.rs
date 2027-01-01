@@ -20,6 +20,12 @@ pub fn facts() -> TargetFacts {
 }
 
 pub(crate) fn launcher<'a>(launch: &'a Launch, executable: &'a str) -> &'a str {
+    #[cfg(windows)]
+    if matches!(&launch.program, Program::Named(name) if name == "qwen" || name == "qwen.exe") && Path::new(executable).file_name().is_some_and(|s| s.eq_ignore_ascii_case("node.exe")) {
+        if let Some(script) = launch.args.first().filter(|arg| Path::new(arg).is_absolute() && Path::new(arg).ends_with("node_modules/@qwen-code/qwen-code/cli-entry.js")) {
+            return script;
+        }
+    }
     if matches!(&launch.program, Program::Named(name) if name == "zcode" || name == "zcode.exe") {
         if let Some(script) = launch.args.first().filter(|arg| Path::new(arg).is_absolute() && discovery::zcode_script(Path::new(arg))) {
             return script;

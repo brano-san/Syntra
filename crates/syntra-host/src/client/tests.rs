@@ -115,7 +115,7 @@ fn installation_keeps_its_released_wire_positions_and_versions() {
     let history = Request::ZCodeHistory { launcher: None, query: ZCodeHistory::List { id: None } };
     let zcode = Request::InspectInstall(syntra_core::event::ProviderKind::ZCode);
     let agy_history = Request::AntigravityHistory { launcher: None, query: AntigravityHistory::List { cursor: None } };
-    let agy = Request::InspectInstall(syntra_core::event::ProviderKind::Acp(syntra_core::event::AcpAgent::Antigravity));
+    let agy = Request::InspectInstall(syntra_core::event::ProviderKind::Antigravity);
     let probe = Request::AntigravityProbe { launch: Launch { program: Program::Named("agy".into()), cwd: "/tmp".into(), args: vec![], env: vec![] }, executable: "/bin/agy".into(), asked_ms: 10 };
     for (request, needed) in [(install, 9), (inspect, 10), (reviewed, 10), (history, 12), (zcode, 12), (agy_history, 13), (agy, 13), (probe, 13)] {
         negotiated.store(needed - 1, Ordering::Release);
@@ -151,6 +151,19 @@ fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspecti
     let id = host.request(Request::ReviewEdit { cwd: "/repo".into(), edit: Box::new(edit), action: EditAction::Preview });
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let launch = Launch { program: Program::Named("codex".into()), cwd: "/repo".into(), args: vec![], env: vec![] };
+    negotiated.store(OPENCODE_VERSION - 1, Ordering::Release);
+    let server = Launch { program: Program::Named("opencode".into()), cwd: "/repo".into(), args: ["serve", "--hostname", "127.0.0.1", "--port", "0"].map(String::from).into(), env: vec![] };
+    let process = ProcessId(33);
+    for action in [ToHost::Probe { process, launch: server.clone() }, ToHost::Spawn { process, launch: server }] {
+        assert!(host.send(action));
+        assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::SpawnFailed { process: got, error: HostError { kind: HostErrorKind::Unsupported, .. } }) if got == process));
+        assert!(commands.is_empty());
+    }
+    negotiated.store(13, Ordering::Release);
+    let id = host.request(Request::CliVersion { launch: launch.clone(), provider: syntra_core::event::ProviderKind::Codex });
+    assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+    assert!(commands.is_empty());
+    negotiated.store(4, Ordering::Release);
     let id = host.request(Request::Maintenance { launch, provider: syntra_core::event::ProviderKind::Codex, install: None });
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let id = host.request(Request::Install { provider: syntra_core::event::ProviderKind::Codex, installer: syntra_core::maintenance::Installer::Official });

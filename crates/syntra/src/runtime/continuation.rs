@@ -68,7 +68,7 @@ struct Attempt {
 
 pub(super) fn replaces_wait(command: &AgentCommand) -> bool {
     match command {
-        AgentCommand::Interrupt { .. } | AgentCommand::Compact => true,
+        AgentCommand::Interrupt { .. } | AgentCommand::Compact | AgentCommand::OpenCodeCompact { .. } => true,
         AgentCommand::Codex { op, args, .. } => matches!(op, syntra_core::command::CodexOperation::Review) || !args.is_empty(),
         _ => false,
     }
@@ -110,7 +110,7 @@ impl Engine {
             if !ids.insert(w.session) || !w.matches(meta) {
                 return false;
             }
-            if matches!(w.phase, Phase::Dispatching | Phase::Running) || w.blocks != resume.next_block || !w.limit.resumable || w.scope.provider.is_acp() || w.limit.account.is_none() || w.account.is_none() {
+            if matches!(w.phase, Phase::Dispatching | Phase::Running) || w.blocks != resume.next_block || !w.limit.resumable || w.scope.provider.uses_acp() || w.limit.account.is_none() || w.account.is_none() {
                 w.phase = Phase::Review;
             }
             true
@@ -251,7 +251,7 @@ impl Engine {
     }
 
     pub(super) fn limit_signal(&mut self, id: SessionId, conn: ConnectionId, limit: UsageLimit) {
-        if self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.during(&limit.turn) && !s.meta.provider.is_acp()) {
+        if self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.during(&limit.turn) && !s.meta.provider.uses_acp()) {
             self.continuation.signals.insert(id, (conn, limit));
         }
     }

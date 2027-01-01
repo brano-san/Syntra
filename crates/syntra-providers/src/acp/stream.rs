@@ -174,11 +174,11 @@ impl AcpAdapter {
     }
 
     pub(super) fn scope(&mut self, v: &Value, out: &mut Outbox) -> Option<Scope> {
-        if self.agent == AcpAgent::Qwen {
+        if self.agent == ProviderKind::Acp(AcpAgent::Qwen) {
             return self.qwen_scope(v, out);
         }
         let child = &v["_meta"]["opencode/child-session"];
-        if self.agent != AcpAgent::OpenCode || !child.is_object() {
+        if self.agent != ProviderKind::Acp(AcpAgent::OpenCode) || !child.is_object() {
             return Some(Scope::Foreground);
         }
         let id = NativeId::from(identifier(field(child, "id"))?);
@@ -223,7 +223,7 @@ impl AcpAdapter {
                     if let Some(name) = v["title"].as_str().filter(|s| s.len() <= 1024 && !s.contains(char::is_control) && !tools::credentials(s)) {
                         out.title = Some((self.session, name.to_owned()));
                     }
-                    if self.agent != AcpAgent::OpenCode || !(meta["opencode/retry"].is_object() || meta["opencode/compaction"].is_object()) {
+                    if self.agent != ProviderKind::Acp(AcpAgent::OpenCode) || !(meta["opencode/retry"].is_object() || meta["opencode/compaction"].is_object()) {
                         return;
                     }
                 }
@@ -288,7 +288,7 @@ impl AcpAdapter {
                     .collect();
                 out.emit(self.session, scope, AgentEvent::Plan { key: turn.id.clone(), steps })
             }
-            "session_info_update" if self.agent == AcpAgent::OpenCode => {
+            "session_info_update" if self.agent == ProviderKind::Acp(AcpAgent::OpenCode) => {
                 let marker = &meta["opencode/compaction"];
                 if let Some(id) = identifier(field(marker, "messageId")).filter(|_| marker["status"] == "completed" && turn.compactions.len() < 256) {
                     if turn.compactions.insert(id.into()) {
@@ -377,7 +377,7 @@ impl AcpAdapter {
                     input,
                     output,
                     total,
-                    partial: total.is_none() && (input.is_none() || output.is_none()) || self.agent == AcpAgent::MiniMax && result["_meta"]["minimax-code/turn"]["usageIncomplete"] == true,
+                    partial: total.is_none() && (input.is_none() || output.is_none()) || self.agent == ProviderKind::Acp(AcpAgent::MiniMax) && result["_meta"]["minimax-code/turn"]["usageIncomplete"] == true,
                     cached_input: usage["cachedReadTokens"].as_u64(),
                     cache_write: usage["cachedWriteTokens"].as_u64(),
                     reasoning: usage["thoughtTokens"].as_u64(),

@@ -4,7 +4,7 @@ mod stage;
 use stage::*;
 use syntra::owner::Owner;
 use syntra::shell::Shell;
-use syntra_core::event::{AcpAgent, ProviderKind};
+use syntra_core::event::ProviderKind;
 use syntra_gfx::a11y::Role;
 use syntra_gfx::input::{Event, Key, Mods};
 use syntra_store::Store;
@@ -30,16 +30,16 @@ fn antigravity_setup_approval_steering_queue_stop_and_reopen() {
         let mut settings = store.snapshot().unwrap().wait().unwrap().settings;
         settings.claude = false;
         settings.codex = false;
-        settings.acp.insert(AcpAgent::Antigravity);
-        settings.preferred = ProviderKind::ANTIGRAVITY;
-        settings.provider_paths.push((ProviderKind::ANTIGRAVITY, syntra_core::target::Target::Local, cli.to_str().unwrap().into()));
+        settings.antigravity = true;
+        settings.preferred = ProviderKind::Antigravity;
+        settings.provider_paths.push((ProviderKind::Antigravity, syntra_core::target::Target::Local, cli.to_str().unwrap().into()));
         store.save_settings(settings).unwrap().wait().unwrap();
     }
     let identity = || {
         let store = Store::open(&db).unwrap();
         let snapshot = store.snapshot().unwrap().wait().unwrap();
-        assert_eq!(snapshot.settings.preferred, ProviderKind::ANTIGRAVITY);
-        let chat = snapshot.sessions.iter().find(|s| s.meta.provider == ProviderKind::ANTIGRAVITY && s.meta.external_id.is_some()).unwrap();
+        assert_eq!(snapshot.settings.preferred, ProviderKind::Antigravity);
+        let chat = snapshot.sessions.iter().find(|s| s.meta.provider == ProviderKind::Antigravity && s.meta.external_id.is_some()).unwrap();
         (chat.meta.id, chat.meta.external_id.clone().unwrap())
     };
     let mut frame = 0;

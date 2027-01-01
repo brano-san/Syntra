@@ -151,7 +151,7 @@ impl Engine {
         }
         let mut launchers = HashMap::new();
         for target in targets {
-            for provider in [ProviderKind::ZCode, ProviderKind::ANTIGRAVITY] {
+            for provider in [ProviderKind::ZCode, ProviderKind::Antigravity] {
                 if let Some(path) = self.settings.provider_path(provider, target) {
                     launchers.insert((target.clone(), provider), path.to_owned());
                 }
@@ -188,9 +188,9 @@ impl Discovery {
                     Err(Error::Host(e)) if e.kind == HostErrorKind::NotFound => continue,
                     Err(error) => {
                         failed.extend(folders.values().min_by_key(|w| w.id).map(|&workspace| CliHistory { workspace: workspace.clone(), provider, listing: Listing { unreadable: 1, unavailable: 1, ..Default::default() } }));
-                        let signed_out = provider == ProviderKind::ANTIGRAVITY && matches!(&error, Error::Host(e) if e.kind == HostErrorKind::PermissionDenied);
+                        let signed_out = provider == ProviderKind::Antigravity && matches!(&error, Error::Host(e) if e.kind == HostErrorKind::PermissionDenied);
                         if !repeated && !signed_out {
-                            failure = Some(if matches!(provider, ProviderKind::ZCode | ProviderKind::ANTIGRAVITY) { error.context(&format!("{}:", provider.label())) } else { error });
+                            failure = Some(if matches!(provider, ProviderKind::ZCode | ProviderKind::Antigravity) { error.context(&format!("{}:", provider.label())) } else { error });
                         }
                         continue;
                     }

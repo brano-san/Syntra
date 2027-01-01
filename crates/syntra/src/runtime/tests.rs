@@ -102,6 +102,7 @@ impl WorkPort for Log {
             return Ok(limits::session_file(request, text.as_bytes(), self.session_copies.load(Ordering::Acquire), self.session_modified.load(Ordering::Acquire) as i64));
         }
         match request {
+            Request::LocalModels { task: syntra_core::opencode::Task::Load(name, _), .. } if name == "timeout:latest" => Err(Error::Cancelled),
             Request::ReadGit { query, .. } => {
                 let reads = self.git_reads.lock().unwrap().clone().ok_or(Error::Unsupported)?;
                 reads.read(query)
@@ -352,8 +353,8 @@ fn ready(e: &mut Engine) {
 }
 
 fn start(e: &mut Engine, log: &Log, id: SessionId, provider: ProviderKind) -> ConnectionId {
-    if provider == ProviderKind::ZCode {
-        e.settings.zcode = true;
+    if !e.settings.enabled(provider) {
+        e.settings.toggle_provider(provider);
     }
     let first = e.hosts.is_empty();
     open(e, id, provider);
@@ -369,7 +370,7 @@ fn start(e: &mut Engine, log: &Log, id: SessionId, provider: ProviderKind) -> Co
     if e.processes[&connection].executable.is_none() {
         e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
     }
-    if provider == ProviderKind::ANTIGRAVITY {
+    if provider == ProviderKind::Antigravity {
         e.agy_identity(connection, Ok(Some(17)));
     }
     if matches!(provider, ProviderKind::Codex | ProviderKind::ZCode) {
@@ -1066,6 +1067,19 @@ fn real_runtime_thread_has_one_shared_timeout() {
 }
 
 #[test]
+fn qwen_auth_failure_marks_setup_signed_out_and_stops_pending_submission() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Qwen);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { session: A, .. })));
+    e.submit(submit(A));
+    event(&mut e, A, AgentEvent::Disconnected { reason: DisconnectReason::SignedOut, detail: "auth".into(), resumable: true });
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert!(log.lines().is_empty());
+    assert!(!e.processes.contains_key(&conn));
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Setup { provider: ProviderKind::Qwen, setup: ProviderSetup::SignedOut { .. }, .. })));
+}
+
+#[test]
 fn signed_out_clears_quota_and_stops_pending_submission() {
     let (mut e, log) = engine();
     let conn = start(&mut e, &log, A, ProviderKind::Codex);
@@ -1484,7 +1498,7 @@ fn install_codex(e: &mut Engine, conn: ConnectionId) {
 fn approval_request(e: &mut Engine, connection: ConnectionId, provider: ProviderKind) -> ApprovalRequest {
     let line: &[u8] = match provider {
         ProviderKind::ZCode => return zcode::approval(e, connection),
-        ProviderKind::Acp(_) => unreachable!(),
+        ProviderKind::Antigravity | ProviderKind::Acp(_) => unreachable!(),
         ProviderKind::Codex => {
             install_codex(e, connection);
             br#"{"id":"req","method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn","itemId":"command","command":"git status"}}"#
@@ -1507,7 +1521,7 @@ fn receipt_ticket(log: &Log) -> u64 {
 
 #[test]
 fn disk_failure_or_disconnect_before_the_decision_commit_never_writes_or_replays() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::ZCode] {
         for disconnect in [true, false] {
             let (mut e, log) = engine();
             let conn = start(&mut e, &log, A, provider);
@@ -1538,7 +1552,7 @@ fn reply_warnings(e: &Engine) -> usize {
 
 #[test]
 fn approval_delivery_ignores_stale_writes_retries_and_competing_decisions_on_disconnect() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::ZCode] {
         let (mut e, log) = engine();
         let mut connection = start(&mut e, &log, A, provider);
         let mut previous = ConnectionId(0);
@@ -1609,7 +1623,7 @@ fn approval_delivery_ignores_stale_writes_retries_and_competing_decisions_on_dis
 
 #[test]
 fn approval_withdrawn_while_another_write_is_in_progress_never_reaches_the_cli() {
-    for provider in ProviderKind::ALL {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::ZCode] {
         let (mut e, log) = engine();
         let connection = start(&mut e, &log, A, provider);
         let request = approval_request(&mut e, connection, provider);
@@ -1621,7 +1635,7 @@ fn approval_withdrawn_while_another_write_is_in_progress_never_reaches_the_cli()
         assert_eq!(e.processes[&connection].urgent.len(), 1);
         let unrelated: &[u8] = match provider {
             ProviderKind::ZCode => br#"{"method":"session/event","params":{"sessionId":"thread-1","turnId":"turn","seq":2,"eventId":"other","type":"permission.resolved","payload":{"requestId":"other","toolCallId":"unknown","decision":"deny"}}}"#,
-            ProviderKind::Acp(_) => unreachable!(),
+            ProviderKind::Antigravity | ProviderKind::Acp(_) => unreachable!(),
             ProviderKind::Claude => br#"{"type":"control_cancel_request","request_id":"other"}"#,
             ProviderKind::Codex => br#"{"method":"serverRequest/resolved","params":{"threadId":"thread-1","requestId":"other"}}"#,
         };
@@ -1629,7 +1643,7 @@ fn approval_withdrawn_while_another_write_is_in_progress_never_reaches_the_cli()
         assert_eq!(e.processes[&connection].urgent.len(), 1);
         let cancel: &[u8] = match provider {
             ProviderKind::ZCode => br#"{"method":"session/event","params":{"sessionId":"thread-1","turnId":"turn","seq":3,"eventId":"resolved","type":"permission.resolved","payload":{"requestId":"req","toolCallId":"command","decision":"deny"}}}"#,
-            ProviderKind::Acp(_) => unreachable!(),
+            ProviderKind::Antigravity | ProviderKind::Acp(_) => unreachable!(),
             ProviderKind::Claude => br#"{"type":"control_cancel_request","request_id":"req"}"#,
             ProviderKind::Codex => br#"{"method":"serverRequest/resolved","params":{"threadId":"thread-1","requestId":"req"}}"#,
         };
@@ -2143,6 +2157,9 @@ pub(crate) fn checkpoint_watcher(source: &std::path::Path, stage: impl FnOnce())
     use syntra_core::update::{Request as UpdateRequest, Failure};
     let (mut e, log) = engine();
     let owner = start(&mut e, &log, A, ProviderKind::Claude);
+    let qwen = start(&mut e, &log, B, ProviderKind::Qwen);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { session: B, .. })));
+    event(&mut e, B, AgentEvent::TurnStarted { turn: "qwen-update".into(), origin: TurnOrigin::Unknown });
     let watch = |e: &mut Engine| {
         let state = std::fs::read_to_string(source).unwrap();
         let status = match state.as_str() {
@@ -2177,7 +2194,8 @@ pub(crate) fn checkpoint_watcher(source: &std::path::Path, stage: impl FnOnce())
         ack(e, log.ticket(|w| matches!(w, Write::Checkpoint)));
         assert!(matches!(log.ui.lock().unwrap().last(),Some(Update::RestartChecked(actual)) if *actual==expected));
         assert_eq!(e.sessions[&A].connection(), Some(owner));
-        assert_eq!(e.processes.len(), 1);
+        assert_eq!(e.sessions[&B].connection(), Some(qwen));
+        assert_eq!(e.processes.len(), 2);
     };
     std::fs::write(source, "running").unwrap();
     watch(&mut e);
@@ -2187,6 +2205,9 @@ pub(crate) fn checkpoint_watcher(source: &std::path::Path, stage: impl FnOnce())
     check(&mut e, Err(Failure::Busy));
     std::fs::write(source, "completed").unwrap();
     watch(&mut e);
+    check(&mut e, Err(Failure::Busy));
+    event(&mut e, B, AgentEvent::TurnEnded { turn: "qwen-update".into(), outcome: TurnOutcome::Completed });
+    e.publish(true);
     check(&mut e, Ok(()));
     let events: Vec<_> = log
         .ui

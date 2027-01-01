@@ -10,7 +10,7 @@ fn unavailable() -> HostError {
 }
 
 fn command(launch: &Launch, provider: ProviderKind, installer: Installer, stop: &AtomicBool) -> Result<(String, Launch), HostError> {
-    if provider == ANTIGRAVITY && source::agy_platform().is_none() {
+    if provider == ProviderKind::Antigravity && source::agy_platform().is_none() {
         return Err(unavailable());
     }
     let text = installer.command(provider, cfg!(windows)).ok_or_else(unavailable)?;
@@ -25,7 +25,7 @@ fn command(launch: &Launch, provider: ProviderKind, installer: Installer, stop: 
             command.program = Program::Path(path.to_str().ok_or_else(missing)?.into());
             command.args = text.split_whitespace().skip(1).map(str::to_owned).collect();
         } else {
-            if provider == ANTIGRAVITY {
+            if provider == ProviderKind::Antigravity {
                 for key in ["PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"] {
                     if let Ok(value) = std::env::var(key) {
                         command.env.push((key.into(), Some(value)));
@@ -85,14 +85,9 @@ fn preview(exe: &str, launch: &Launch) -> String {
 pub(in crate::requests) fn inventory(provider: ProviderKind, stop: &AtomicBool) -> Result<Inventory, HostError> {
     check(stop)?;
     let home = resolve::facts();
-    let name = match provider {
-        ProviderKind::Claude => "claude",
-        ProviderKind::Codex => "codex",
-        ProviderKind::ZCode => "zcode",
-        ProviderKind::Acp(agent) => agent.program(),
-    };
+    let name = provider.program();
     let resolve::Installation { launch, inventory: mut result, .. } = resolve::Installation::new(name, None, true)?;
-    if home.uid == Some(0) || provider.is_acp() && provider != ANTIGRAVITY {
+    if home.uid == Some(0) || !provider.managed_cli() {
         return Ok(result);
     }
     for installer in Installer::ALL {
@@ -116,8 +111,9 @@ pub(in crate::requests) fn install(provider: ProviderKind, installer: Installer,
     let name = match provider {
         ProviderKind::Codex => "codex",
         ProviderKind::Claude => "claude",
-        ANTIGRAVITY if expected.is_some() => "agy",
-        ProviderKind::ZCode | ProviderKind::Acp(_) => return Err(unavailable()),
+        ProviderKind::Antigravity if expected.is_some() => "agy",
+        ProviderKind::Qwen if expected.is_some() && installer == Installer::Npm => "qwen",
+        ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Acp(_) => return Err(unavailable()),
     };
     let launch = Launch { program: Program::Named(name.into()), args: vec![], env: vec![], cwd: home.home };
     absent(&mut launch.clone())?;

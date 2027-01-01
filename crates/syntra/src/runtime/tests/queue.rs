@@ -1637,14 +1637,13 @@ fn a_message_added_before_the_first_turn_follows_it_exactly_once() {
 
 #[test]
 fn every_provider_releases_each_durable_item_once_and_in_order() {
-    use syntra_core::event::AcpAgent;
-    for provider in ProviderKind::ALL.into_iter().chain(AcpAgent::ALL.iter().copied().map(ProviderKind::Acp)) {
+    for provider in ProviderKind::all_providers() {
         let (mut e, log) = engine();
         if !e.settings.enabled(provider) {
             e.settings.toggle_provider(provider);
         }
         let conn = start(&mut e, &log, A, provider);
-        if provider.is_acp() {
+        if provider.uses_cli_policy() {
             ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { session: A, .. })));
         }
         begin(&mut e, A, "initial", "request");

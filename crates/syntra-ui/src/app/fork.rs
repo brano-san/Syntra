@@ -5,6 +5,7 @@ pub(super) struct Review {
     pub(super) id: SessionId,
     pub(super) block: BlockId,
     pub(super) native: bool,
+    pub(super) rewind: bool,
     connection: Option<ConnectionId>,
     source: NativeId,
     root: TargetPath,
@@ -15,8 +16,13 @@ pub(super) struct Review {
 }
 
 impl Review {
+    pub(super) fn before(mut self) -> Self {
+        self.rewind = true;
+        self
+    }
+
     pub(super) fn editable(&self) -> bool {
-        self.preview.as_ref().is_some_and(|p| p.completed && !p.point.native)
+        self.preview.as_ref().is_some_and(|p| p.completed && (self.rewind || !p.point.native))
     }
 }
 
@@ -33,7 +39,12 @@ impl App {
         let source = c.meta.external_id.clone()?;
         let native = c.status.connection.is_some() && c.status.link == Link::Ready && c.status.ready.as_ref().is_some_and(|r| r.capabilities.fork_at_turn && r.external_id == source);
         let profile = self.quota.profile(&QuotaScope { login: c.meta.history.login, provider: c.meta.provider, target: c.meta.root.target.clone() });
-        Some(Review { id, block, native, source, connection: c.status.connection, root: c.meta.root.clone(), settings: c.meta.settings.clone(), profile, loading: true, preview: None })
+        Some(Review { id, block, native, rewind: false, source, connection: c.status.connection, root: c.meta.root.clone(), settings: c.meta.settings.clone(), profile, loading: true, preview: None })
+    }
+
+    pub(super) fn can_rewind(&self, review: &Review) -> bool {
+        review.native
+            && self.chats.get(&review.id).is_some_and(|c| c.meta.provider == ProviderKind::Qwen && c.meta.history.qwen_native && c.status.turn.is_none() && c.status.approvals.is_empty() && c.pending.is_none() && c.outbox.state.items.is_empty() && !c.outbox.state.busy)
     }
 
     pub(super) fn turn_details(&mut self, request: u64, mut preview: Option<Box<TurnPreview>>) {
@@ -45,7 +56,7 @@ impl App {
         let review = Arc::make_mut(r);
         review.loading = false;
         if let Some(info) = &mut preview {
-            if info.point.parent != review.id || info.point.through <= review.block.0 || info.point.native && !review.native {
+            if info.point.parent != review.id || (info.point.through <= review.block.0) != review.rewind || info.point.native && !review.native || review.rewind && (!review.native || info.point.native != (info.point.through != 0)) {
                 return;
             }
             let text = std::mem::take(&mut info.context);
@@ -64,16 +75,19 @@ impl App {
             return vec![disabled(l.t(L::Loading)), cancel];
         }
         let Some(info) = &r.preview else {
+            if r.rewind {
+                return vec![disabled(say("Choose a completed Qwen Code text turn without attachments and with a verified history.", "Выберите завершённый текстовый ход Qwen Code без вложений с подтверждённой историей.")), cancel];
+            }
             return vec![disabled(say("No confirmed turn boundary. Wait for completion or choose a newer turn.", "Граница хода неизвестна. Дождитесь ответа или выберите более новый ход.")), cancel];
         };
         let Some(current) = self.review_turn(r.id, r.block) else { return vec![disabled(l.t(L::ContextChanged)), cancel] };
-        if current.source != r.source || current.root != r.root || current.connection != r.connection || current.settings != r.settings || current.profile != r.profile || current.native != r.native {
+        if current.source != r.source || current.root != r.root || current.connection != r.connection || current.settings != r.settings || current.profile != r.profile || current.native != r.native || r.rewind && !self.can_rewind(&current) {
             return vec![disabled(l.t(L::ContextChanged)), cancel];
         }
         let chat = &self.chats[&r.id];
         let path = format!("{} · {} · {}", say("Shared folder", "Общая папка"), l.target(&r.root.target), r.root.path);
         let mut rows = vec![
-            disabled(&format!("{} {} · {}", say("Through turn", "После хода"), info.ordinal, info.label)).help(&info.label).decor(Decor::Heading),
+            disabled(&format!("{} {} · {}", if r.rewind { say("Before turn", "До хода") } else { say("Through turn", "После хода") }, info.ordinal, info.label)).help(&info.label).decor(Decor::Heading),
             disabled("").decor(Decor::Header(path)),
             disabled(&format!("{} · {}", chat.meta.provider.label(), self.model_names(chat).0)).value(&format!("{} · {}", say("Messages", "Сообщения"), info.point.messages)),
         ];
@@ -86,8 +100,16 @@ impl App {
         if matches!(r.settings.permissions, PermissionMode::Full | PermissionMode::Auto | PermissionMode::AcceptEdits) {
             rows.push(disabled(say("The fork will ask for approval.", "Ветка будет запрашивать разрешения.")));
         }
-        if info.point.native {
-            rows.push(disabled(say("Codex will fork this thread when you send the first message.", "Codex создаст ветку при отправке первого сообщения.")));
+        if r.rewind {
+            rows.push(disabled(say("The original chat and files stay unchanged. Review the draft and send it manually.", "Исходный чат и файлы сохранятся. Проверьте черновик и отправьте его вручную.")));
+        } else if info.point.native {
+            rows.push(disabled(if chat.meta.provider == syntra_core::event::ProviderKind::Qwen {
+                say("Qwen Code will branch at this turn when you send the first message. Files stay unchanged.", "При отправке первого сообщения Qwen Code создаст ветку до этого хода включительно. Файлы останутся без изменений.")
+            } else if chat.meta.provider.is_opencode() {
+                say("OpenCode will copy the conversation and verify approval rules before the first message.", "Перед первым сообщением OpenCode скопирует чат и проверит правила разрешений.")
+            } else {
+                say("Codex will fork this thread when you send the first message.", "Codex создаст ветку при отправке первого сообщения.")
+            }));
         } else {
             rows.push(disabled(say("New session. Send the draft manually after review.", "Новая сессия. Проверьте черновик и отправьте его вручную.")));
             if info.included < info.point.messages {
@@ -97,12 +119,16 @@ impl App {
         }
         let text = &p.editor.draft.text;
         let allowed = p.editor.preedit.text.is_empty() && text.len() <= recovery::CONTEXT_LIMIT && !text.trim_start().starts_with('/') && !text.contains(['\0', '\u{1e}', '\u{1f}']) && (info.point.native || !text.trim().is_empty());
-        let label = match self.branch_side() {
-            Some(Side::Right) => say("Create fork to the right", "Создать ветку справа"),
-            Some(_) => say("Create fork below", "Создать ветку снизу"),
-            None => say("Create fork in a new tab", "Создать ветку в новой вкладке"),
+        let label = if r.rewind {
+            say("Open earlier conversation with draft", "Открыть прежнюю переписку с черновиком")
+        } else {
+            match self.branch_side() {
+                Some(Side::Right) => say("Create fork to the right", "Создать ветку справа"),
+                Some(_) => say("Create fork below", "Создать ветку снизу"),
+                None => say("Create fork in a new tab", "Создать ветку в новой вкладке"),
+            }
         };
-        rows.push(Item::new(label, if allowed { Action::CreateBranch(p.field, p.editor.draft.revision) } else { Action::Disabled }));
+        rows.push(Item::new(label, if allowed && (!r.rewind || !text.trim().is_empty()) { Action::CreateBranch(p.field, p.editor.draft.revision) } else { Action::Disabled }));
         rows.push(cancel);
         rows
     }

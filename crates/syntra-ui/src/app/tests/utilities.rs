@@ -90,19 +90,19 @@ fn utility_errors_keep_the_draft_and_localize_the_current_request_only() {
         a.run_utility(a.popup.as_ref().unwrap().field);
         let effects = a.take_effects();
         let [Effect::Utility { request, .. }] = effects.as_slice() else { panic!() };
-        a.toast = None;
+        a.notification_host.toast = None;
         let failure = || Err(syntra_core::phrase!("Connection closed.", "Подключение закрыто.").into());
         a.utility_result(*request + 1, failure());
-        assert!(a.toast.is_none());
+        assert!(a.notification_host.toast.is_none());
         a.utility_result(*request, failure());
-        let message = a.toast.as_ref().unwrap().0.clone();
+        let message = a.notification_host.toast.as_ref().unwrap().0.clone();
         assert!(message.starts_with(if a.lang().0 { "Подключение закрыто." } else { "Connection closed." }));
         assert!(message.contains("Codex Cloud"));
         assert!(!message.contains("private-task"));
         assert!(!message.contains(['\u{1e}', '\u{1f}']));
         assert_eq!(a.chats[&id].editor.draft.text, command);
         a.utility_result(*request, Ok("stale".into()));
-        assert_eq!(a.toast.as_ref().unwrap().0, message);
+        assert_eq!(a.notification_host.toast.as_ref().unwrap().0, message);
         assert!(a.take_effects().is_empty());
         for width in [420., 1280.] {
             frame(&mut a, width);
@@ -121,10 +121,10 @@ fn utility_validation_explains_the_specific_argument_and_never_queues_it() {
             [("/daemon bogus", "/daemon stop", "/daemon stop"), ("/worktree .bad", "128 bytes", "128 байт"), ("/cloud-environment", "environment ID", "ID среды"), ("/feedback", "local report", "локального отчёта"), ("/logout", "queued messages", "очередь")]
         {
             a.popup = None;
-            a.toast = None;
+            a.notification_host.toast = None;
             let id = invoke(&mut a, command);
             a.run_utility(a.popup.as_ref().unwrap().field);
-            let message = &a.toast.as_ref().unwrap().0;
+            let message = &a.notification_host.toast.as_ref().unwrap().0;
             assert!(message.contains(if a.lang().0 { ru } else { en }), "{command}: {message}");
             assert!(only_the_copy_folder_is_looked_up(&mut a, command));
             assert_eq!(a.chats[&id].editor.draft.text, command);
@@ -148,7 +148,7 @@ fn invalid_prompts_distinguish_syntax_missing_arguments_and_size_without_inserti
         let effects = a.take_effects();
         let [Effect::Utility { request, .. }] = effects.as_slice() else { panic!() };
         a.utility_result(*request, Ok(template.into()));
-        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(expected));
+        assert_eq!(a.notification_host.toast.as_ref().unwrap().0, a.lang().t(expected));
         assert_eq!(a.chats[&id].editor.draft.text, command);
         assert!(a.take_effects().is_empty());
     }
@@ -163,7 +163,7 @@ fn moving_chat_does_not_authorize_worktree_in_another_project() {
         a.take_effects();
         invoke(&mut a, "/worktree test");
         assert!(a.popup.is_none());
-        assert!(a.toast.is_some());
+        assert!(a.notification_host.toast.is_some());
         assert!(a.take_effects().is_empty());
     }
 }

@@ -13,7 +13,8 @@ struct Package {
 
 fn package(provider: ProviderKind) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match provider {
-        ProviderKind::ZCode | ProviderKind::Acp(_) => return None,
+        ProviderKind::Qwen => ("@qwen-code/qwen-code", "qwen", "cli-entry.js"),
+        ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Acp(_) => return None,
         ProviderKind::Codex => ("@openai/codex", "codex", "bin/codex.js"),
         ProviderKind::Claude => ("@anthropic-ai/claude-code", "claude", "bin/claude.exe"),
     })
@@ -31,7 +32,8 @@ pub(super) fn published(provider: ProviderKind, bytes: &[u8]) -> Option<String> 
     let (name, bin, entry) = package(provider)?;
     let platform = platform(provider);
     let dependency = match provider {
-        ProviderKind::ZCode | ProviderKind::Acp(_) => return None,
+        ProviderKind::Qwen => return (pkg.name == name && pkg.bin.get(bin)? == entry).then_some(pkg.version),
+        ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Acp(_) => return None,
         ProviderKind::Codex => format!("npm:{name}@{}-{platform}", pkg.version),
         ProviderKind::Claude => pkg.version.clone(),
     };
@@ -48,7 +50,7 @@ fn manifest(root: &Path) -> Option<Package> {
 
 #[cfg(windows)]
 fn matches_executable(provider: ProviderKind, root: &Path, path: &Path) -> bool {
-    if provider == ProviderKind::Claude {
+    if matches!(provider, ProviderKind::Claude | ProviderKind::Qwen) {
         return package(provider).is_some_and(|p| path == root.join(p.2));
     }
     let triple = if cfg!(target_arch = "aarch64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" };
@@ -89,8 +91,14 @@ pub(super) fn prefix(provider: ProviderKind, path: &Path, installed: &str, launc
             return None;
         }
         let mut check = launch.clone();
-        check.program = Program::Path(shim.to_str()?.into());
-        if Path::new(&resolve::prepare(&mut check).ok()?) != path || path.ancestors().take_while(|p| *p != prefix).any(|p| p.symlink_metadata().map_or(true, |m| files::linked(&m))) {
+        if provider == ProviderKind::Qwen {
+            check.args.clear();
+            check.env.push(("SYNTRA_QWEN_PATH".into(), Some(shim.to_str()?.into())));
+        } else {
+            check.program = Program::Path(shim.to_str()?.into());
+        }
+        let exe = resolve::prepare(&mut check).ok()?;
+        if Path::new(resolve::launcher(&check, &exe)) != path || path.ancestors().take_while(|p| *p != prefix).any(|p| p.symlink_metadata().map_or(true, |m| files::linked(&m))) {
             return None;
         }
     }
@@ -125,7 +133,8 @@ fn tools(launch: &Launch, stop: &AtomicBool) -> Option<(String, PathBuf)> {
     let probe = Launch { program: Program::Path(exe.clone()), cwd: launch.cwd.clone(), args: vec!["--version".into()], env: vec![] };
     let output = process::isolated(&exe, &probe, 128, Duration::from_secs(3), stop).ok()?;
     let node_version = std::str::from_utf8(&output).ok()?.trim().strip_prefix('v')?;
-    if version(node_version)?[0] < 18 {
+    let minimum = if matches!(&launch.program, Program::Named(name) if name == "qwen") { 22 } else { 18 };
+    if version(node_version)?[0] < minimum {
         return None;
     }
     Some((exe, cli))
@@ -201,7 +210,7 @@ fn base_command(prefix: &Path, launch: &Launch, stop: &AtomicBool) -> Option<(St
 fn package_arguments(provider: ProviderKind, release: &str) -> Option<Vec<String>> {
     let (name, _, _) = package(provider)?;
     let mut args = vec!["--include=optional".to_owned()];
-    if provider == ProviderKind::Codex {
+    if matches!(provider, ProviderKind::Codex | ProviderKind::Qwen) {
         args.push("--ignore-scripts".into());
     }
     args.push(format!("{name}@{release}"));
@@ -213,11 +222,13 @@ pub(super) fn cache_command(base: &Launch, ticket: &Ticket) -> Option<Launch> {
     let platform = platform(ticket.provider);
     let version = &ticket.latest;
     let native = match ticket.provider {
-        ProviderKind::Codex => format!("{name}@{version}-{platform}"),
-        ProviderKind::Claude => format!("{name}-{platform}@{version}"),
-        ProviderKind::ZCode | ProviderKind::Acp(_) => return None,
+        ProviderKind::Qwen => None,
+        ProviderKind::Codex => Some(format!("{name}@{version}-{platform}")),
+        ProviderKind::Claude => Some(format!("{name}-{platform}@{version}")),
+        ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Acp(_) => return None,
     };
     let mut cache = base.clone();
-    cache.args.extend(["cache".into(), "add".into(), format!("{name}@{version}"), native]);
+    cache.args.extend(["cache".into(), "add".into(), format!("{name}@{version}")]);
+    cache.args.extend(native);
     Some(cache)
 }

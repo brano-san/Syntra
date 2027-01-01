@@ -2,6 +2,10 @@
 
 Новые записи — сверху. Каждая: что решено, почему, цена.
 
+## 2027-01-01
+
+**Qwen Code.** Целевой хост запускает официальный CLI с обязательной авторизацией на случайном порту 127.0.0.1. Для HTTP и SSE используем уже присутствующий в проекте ureq 3.6 без прокси и переходов по перенаправлениям. Прямая зависимость getrandom 0.4 даёт системную случайность для временного токена и идентификатора запуска. Обе библиотеки доступны по MIT или Apache-2.0, лицензии совместимы с проектом. Одну среду могут обслуживать несколько процессов, если Qwen запрещает вложенные рабочие папки. Подробности и ограничения собраны в [матрице](providers/qwen.md).
+
 ## 2026-12-27
 
 **Системная установка.** Для Windows выбран Inno Setup 6 (собственная лицензия Inno Setup, без включения компилятора в поставку). Он поддерживает установку на пользователя, подпись и штатное удаление. Для Linux используется системный инструментарий dpkg и desktop-file-utils. Пакеты не требуют дополнительных библиотек Rust. Тестовая подпись Windows никогда не публикуется. [Сборка и проверки](architecture/installers.md).
@@ -194,3 +198,15 @@ The Windows text provider uses the same unicode-segmentation package (MIT OR Apa
 - В WSL вход недоступен: статический помощник musl собирается без криптографии на C.
 
 `syntra-host` напрямую использует `ring` (Apache-2.0 AND ISC) для AES-256-GCM и SHA-256 и `base64` (MIT OR Apache-2.0). Оба пакета уже входили в рабочую область, новых в lock-файле нет.
+
+## Notification gallery · 2027-01-01
+
+The Windows-only tests of `syntra-ui` use the workspace's MIT-licensed `syntra-windows` as a development dependency. Its offscreen Direct3D renderer exercises the production UI with synthetic events without exposing a gallery or test hooks in the shipping app. This adds no third-party package.
+
+## OpenCode · 2027-01-01
+
+Require stable CLI 2.7.0 or later. Check the target process and the authenticated API before sending data. Read release metadata from the official GitHub releases feed. Leave installation and upgrades to the user because the previous npm channel supplied an incompatible server.
+
+[Release contract and lifecycle](providers/opencode-server.md) and [coverage](providers/opencode.md). Keep the serialized `open_code` identity. The built-in adapter uses the target host for a private HTTP client and SSE reader, including inside WSL. An installed SDK, Node and the upstream repository are unnecessary at runtime.
+
+The host uses getrandom 0.4 (MIT OR Apache-2.0) directly for an unpredictable per-process password and reconnect jitter, and the workspace base64 crate (MIT OR Apache-2.0) for Basic authentication. Reuse ureq 3.6 (MIT OR Apache-2.0) on musl without default features for the same loopback-only transport. All three packages already occur in the workspace lockfile. No new TLS stack or async runtime is needed.

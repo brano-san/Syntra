@@ -406,3 +406,17 @@ fn activity_boundaries_and_path_only_edits() {
     assert_eq!(group(&t, 1).images[1].key, key("two"));
     assert_eq!(group(&t, 1).order, [WorkItem::Operation, WorkItem::Operation, WorkItem::Image, WorkItem::Image]);
 }
+
+#[test]
+fn interrupted_reply_replaces_the_partial_block_once_and_skips_finished_text() {
+    let mut t = Transcript::resume(BlockId(7));
+    for (id, complete) in [(5, true), (6, false)] {
+        let key = key(&format!("oc:ses_a:msg_a:prt_{id}"));
+        t.index_interrupted_reply(&crate::records::OpenCodeReply { key: key.clone(), block: BlockId(id), at_ms: 9, revision: 2, complete });
+        t.text_finished(42, &key, "restored");
+        t.text_finished(43, &key, "restored");
+    }
+    let changes = t.take_patches();
+    assert!(matches!(&changes[..],[Patch::Put{block,..}] if block.id==BlockId(6) && block.revision==3 && block.at_ms==9));
+    assert_eq!(t.next, 7);
+}

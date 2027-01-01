@@ -48,11 +48,11 @@ impl Refresh {
 
 impl Engine {
     fn usage_launcher(&self, p: &Process) -> bool {
-        p.scope.provider != ProviderKind::ANTIGRAVITY || p.agy_override.as_deref() == self.settings.provider_path(p.scope.provider, &p.scope.target)
+        p.scope.provider != ProviderKind::Antigravity || p.agy_override.as_deref() == self.settings.provider_path(p.scope.provider, &p.scope.target)
     }
 
     fn usage_available(&self, scope: &QuotaScope) -> bool {
-        matches!(scope.provider, ProviderKind::Claude | ProviderKind::Codex | ProviderKind::ANTIGRAVITY)
+        matches!(scope.provider, ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Antigravity)
             && self.settings.enabled(scope.provider)
             && !self.updating(scope.provider, &scope.target)
             && self.settings.accepts_login(scope)
@@ -203,7 +203,7 @@ impl Engine {
             return;
         }
         let Some((&conn, _)) =
-            self.processes.iter().filter(|(id, p)| source.is_none_or(|conn| conn == **id) && p.scope == scope && self.usage_launcher(p) && p.can_refresh()).min_by_key(|(_, p)| (p.signed_out, scope.provider == ProviderKind::ANTIGRAVITY && !p.catalog_owner))
+            self.processes.iter().filter(|(id, p)| source.is_none_or(|conn| conn == **id) && p.scope == scope && self.usage_launcher(p) && p.can_refresh()).min_by_key(|(_, p)| (p.signed_out, scope.provider == ProviderKind::Antigravity && !p.catalog_owner))
         else {
             return;
         };
@@ -213,7 +213,7 @@ impl Engine {
         state.last_read_ms = Some(now);
         state.flight = Some((conn, now, self.now + TIMEOUT));
         state.obsolete = state.obsolete.filter(|(id, at)| *id != conn || *at != now);
-        if self.processes.get(&conn).is_some_and(|p| p.scope.provider == ProviderKind::ANTIGRAVITY) {
+        if self.processes.get(&conn).is_some_and(|p| p.scope.provider == ProviderKind::Antigravity) {
             let scope = self.processes[&conn].scope.clone();
             if self.check_antigravity(conn, &scope, false).is_err() {
                 self.antigravity_result(conn, None);
@@ -228,7 +228,7 @@ impl Engine {
         let Some(p) = self.processes.get(&conn) else { return };
         let scope = p.scope.clone();
         let Some((_, asked_ms, _)) = self.refresh.get(&scope).and_then(|r| r.flight).filter(|(id, ..)| *id == conn) else { return };
-        if scope.provider != ProviderKind::ANTIGRAVITY || p.agy_override.as_deref() != self.settings.provider_path(scope.provider, &scope.target) || self.signing_in(&scope) || self.closing.is_some() || !self.settings.enabled(scope.provider) {
+        if scope.provider != ProviderKind::Antigravity || p.agy_override.as_deref() != self.settings.provider_path(scope.provider, &scope.target) || self.signing_in(&scope) || self.closing.is_some() || !self.settings.enabled(scope.provider) {
             self.forget_refresh(conn, &scope);
             return;
         }
@@ -342,7 +342,7 @@ impl Engine {
 
     fn usage_timeout(&mut self, scope: &QuotaScope) {
         let state = self.refresh.entry(scope.clone()).or_insert_with(|| Refresh::new(self.now));
-        if scope.provider == ProviderKind::ANTIGRAVITY {
+        if scope.provider == ProviderKind::Antigravity {
             if let Some((conn, ..)) = state.flight {
                 self.pool.cancel_agy_probe(conn);
                 self.antigravity_result(conn, None);
@@ -427,7 +427,7 @@ impl Engine {
                 state.last = self.now;
                 state.failures = state.failures.saturating_add(1);
                 self.usage_done(&scope, false);
-                if scope.provider == ProviderKind::ANTIGRAVITY {
+                if scope.provider == ProviderKind::Antigravity {
                     if let Some(p) = self.processes.get(&conn).filter(|p| p.probe_until.is_some()) {
                         if p.catalog_owner {
                             self.emit(Update::Setup { login: scope.login, provider: scope.provider, target: scope.target.clone(), setup: p.setup.clone() });

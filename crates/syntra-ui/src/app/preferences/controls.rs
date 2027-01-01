@@ -505,7 +505,7 @@ impl App {
         let rows_y = y + if bottom_search { 0. } else { head } + 4. * k;
         let desired = if model || fonts.is_some() {
             308. * k
-        } else if kind == Select::LimitPolicy {
+        } else if matches!(kind, Select::LimitPolicy | Select::Provider(FieldKind::OpenCodeServer | FieldKind::QwenDaemon)) {
             options.iter().map(|option| ui.measure(option, Style::Control) + 46. * k).fold(0., f32::max)
         } else {
             0.
@@ -558,10 +558,11 @@ impl App {
         let option = |i: usize| if let Some(search) = fonts { search.matches[i].checked_sub(1).map_or(default, |n| self.preferences.font_names[n].as_str()) } else { options[i] };
         for i in start..(start + count).min(length) {
             let value = option(i);
+            let unavailable = kind == Select::Provider(FieldKind::OpenCodeServer) && self.preferences.choices.get(i).is_some_and(|(_, v)| matches!(v, Value::NoAction));
             let row = Rect::new(b.x + 4. * k, rows_y + step * (i - start) as f32, (b.w - 8. * k - gutter).max(k), step);
-            if i == selected {
+            if i == selected && !unavailable {
                 ui.gfx.dl.round_rect(row, p.selected, 5. * k)
-            } else if let Some(color) = sf.feedback.hover(ui, row, ui.hovered(row)) {
+            } else if let Some(color) = sf.feedback.hover(ui, row, !unavailable && ui.hovered(row)) {
                 ui.gfx.dl.round_rect(row, color, 5. * k)
             }
             let mut label = row.inset(8. * k, 0.);
@@ -581,11 +582,17 @@ impl App {
                 label.w -= 22. * k;
             }
             label.w -= 20. * k;
-            ui.label(label, value, Style::Control, p.text);
+            ui.label(label, value, Style::Control, if unavailable { p.secondary } else { p.text });
             if i == index {
                 ui.gfx.dl.check(Rect::new(row.right() - 21. * k, row.y + step / 2. - 7. * k, 14. * k, 14. * k), p.accent)
             }
-            if let Some(n) = sf.put(row, A::Setting(Setting::Pick(kind, i)), Role::MenuItem, value) {
+            let action = if unavailable { A::Disabled } else { A::Setting(Setting::Pick(kind, i)) };
+            if let Some(n) = sf.put(row, action, Role::MenuItem, value) {
+                if unavailable {
+                    n.show_help = true;
+                    n.help = Some(ui.say("OpenCode cannot verify the server owner and profile. Use Auto.", "OpenCode не подтверждает владельца и профиль сервера. Выберите «Авто».").into());
+                    continue;
+                }
                 n.selected = Some(i == selected);
                 n.mark = Some(Mark::Choice(i == index));
                 if kind == Select::Provider(FieldKind::Access) {

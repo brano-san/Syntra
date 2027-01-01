@@ -1,6 +1,89 @@
 use syntra_gfx::render::Color;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NotificationTheme {
+    pub width: f32,
+    pub max_width: f32,
+    pub margin: f32,
+    pub gap: f32,
+    pub travel: f32,
+    pub entry_ms: u64,
+    pub exit_ms: u64,
+    pub reflow_ms: u64,
+    pub indeterminate_ms: u64,
+    pub padding: f32,
+    pub radius: f32,
+    pub border: f32,
+    pub shadow: f32,
+    pub icon: f32,
+    pub icon_gap: f32,
+    pub close: f32,
+    pub cross: f32,
+    pub button_height: f32,
+    pub button_padding: f32,
+    pub button_gap: f32,
+    pub control_radius: f32,
+    pub badge_height: f32,
+    pub badge_padding: f32,
+    pub badge_gap: f32,
+    pub badge_icon: f32,
+    pub progress_height: f32,
+    pub message_lines: usize,
+    pub body_lines: usize,
+}
+
+impl Default for NotificationTheme {
+    fn default() -> Self {
+        Self {
+            width: 420.,
+            max_width: 460.,
+            margin: 12.,
+            gap: 8.,
+            travel: 8.,
+            entry_ms: 180,
+            exit_ms: 140,
+            reflow_ms: 180,
+            indeterminate_ms: 1600,
+            padding: 16.,
+            radius: 12.,
+            border: 1.,
+            shadow: 16.,
+            icon: 22.,
+            icon_gap: 10.,
+            close: 28.,
+            cross: 14.,
+            button_height: 32.,
+            button_padding: 12.,
+            button_gap: 8.,
+            control_radius: 7.,
+            badge_height: 24.,
+            badge_padding: 8.,
+            badge_gap: 6.,
+            badge_icon: 14.,
+            progress_height: 5.,
+            message_lines: 5,
+            body_lines: 6,
+        }
+    }
+}
+
+impl Palette {
+    pub(crate) fn notification(self) -> Self {
+        Self {
+            raised: self.raised.alpha(255),
+            reading_font: 0,
+            line_height: 0,
+            hover: self.text.alpha(if self.dark { 22 } else { 14 }),
+            pressed: self.text.alpha(if self.dark { 36 } else { 26 }),
+            neutral: self.text.alpha(if self.dark { 18 } else { 13 }),
+            green: Color::rgb(if self.dark { 0x94DDB3 } else { 0x226040 }),
+            added: self.green.alpha(if self.dark { 35 } else { 28 }),
+            ..self
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub dark: bool,
     pub background: Color,

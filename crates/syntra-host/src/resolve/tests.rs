@@ -5,6 +5,34 @@ use super::search::{prepare_with, SearchPaths};
 use std::fs;
 
 #[test]
+fn qwen_cmd_requires_official_package_and_rejects_native_fallback() {
+    let root = env::temp_dir().join(format!("syntra-qwen-shim-{}", std::process::id()));
+    let project = root.join("repo");
+    let bin = root.join("tools");
+    let package = bin.join("node_modules/@qwen-code/qwen-code");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&project).unwrap();
+    fs::create_dir_all(&package).unwrap();
+    let file = bin.join("qwen.cmd");
+    let script = package.join("cli-entry.js");
+    let meta = package.join("package.json");
+    fs::write(&file, "node_modules/@qwen-code/qwen-code/cli-entry.js node_modules/other.exe").unwrap();
+    fs::write(&script, []).unwrap();
+    fs::write(bin.join("node_modules/other.exe"), program(3)).unwrap();
+    fs::write(bin.join("node.exe"), program(3)).unwrap();
+    let mut search = discovery::Search::new("qwen", &project, "", false, &places(&root)).unwrap();
+    let mut args = Vec::new();
+    assert!(search.candidate(&file, false, &mut args).is_err());
+    fs::write(&meta, br#"{"name":"other","bin":{"qwen":"cli-entry.js"}}"#).unwrap();
+    assert!(search.candidate(&file, false, &mut args).is_err());
+    fs::write(&meta, br#"{"name":"@qwen-code/qwen-code","bin":{"qwen":"cli-entry.js"}}"#).unwrap();
+    assert_eq!(Path::new(&search.candidate(&file, false, &mut args).unwrap()), bin.join("node.exe"));
+    assert_eq!(args.len(), 1);
+    assert_eq!(Path::new(&args[0]), script);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn review_provider_in_subfolder_rejects_ancestor_node_modules() {
     let repo = env::temp_dir().join(format!("syntra-ancestor-{}", std::process::id()));
     let project = repo.join("packages/app");

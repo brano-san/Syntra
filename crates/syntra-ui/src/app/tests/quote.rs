@@ -133,7 +133,7 @@ fn quote_rejects_stale_or_incomplete_selections_and_preserves_input() {
         let preedit = c.editor.preedit.clone();
         a.take_effects();
         a.run(quote, Rect::default(), &mut cx);
-        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(expected));
+        assert_eq!(a.notification_host.toast.as_ref().unwrap().0, a.lang().t(expected));
         assert_eq!(a.chats[&id].editor.draft, before);
         assert_eq!(a.chats[&id].editor.preedit, preedit);
         assert_eq!(cx.copied, "sentinel");
@@ -158,7 +158,7 @@ fn quote_only_targets_the_original_active_foreground_chat() {
         }
         a.take_effects();
         a.run(quote, Rect::default(), &mut cx);
-        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::QuoteChanged));
+        assert_eq!(a.notification_host.toast.as_ref().unwrap().0, a.lang().t(L::QuoteChanged));
         assert_eq!(a.chats[&id].editor.draft, before);
         assert!(a.chats.iter().all(|(k, c)| *k == id || c.editor.draft == Draft::default()));
         assert!(a.take_effects().is_empty());

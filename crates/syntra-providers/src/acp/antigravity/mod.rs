@@ -105,7 +105,7 @@ impl Media {
 
 impl AntigravityAdapter {
     pub fn new(connection: ConnectionId, id: SessionId, spec: SessionSpec) -> Self {
-        let mut acp = AcpAdapter::new(AcpAgent::Antigravity, connection, id, spec);
+        let mut acp = AcpAdapter::with_provider(ProviderKind::Antigravity, &["acp"], connection, id, spec);
         acp.google = Some(Features::default());
         Self { acp, steering: HashMap::new(), grace: None }
     }

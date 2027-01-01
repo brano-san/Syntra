@@ -31,7 +31,7 @@ Syntra stores chat history, drafts and window layout locally in SQLite. Sign in 
 3. Choose **Add project** and select a folder, or start a chat without a project. Pick the provider, model and permissions. The first message binds the chat to its environment.
 4. To work in WSL, open **Settings → Execution environments**. Select the distribution and user and choose **Check installation**. If prompted, copy the sign-in command to PowerShell. It runs the Linux CLI in that distribution. Check sign-in and send your message manually.
 
-Open **Settings → Providers** to review availability and defaults. **Add provider** lists experimental ACP integrations. Select a provider, review the CLI requirements, enable it and check installation. These integrations use the CLI’s settings and billing. See [local provider discovery](docs/providers/local-discovery.md) for supported executables and the [provider matrix](docs/providers/agent-matrix.md) for limitations.
+Open **Settings → Providers** to review availability and defaults. [Qwen Code Preview](docs/providers/qwen.md) runs a private local `qwen serve` process. **Add provider** also lists experimental ACP integrations. Select a provider, review the CLI requirements, enable it and check installation. These integrations use the CLI’s settings and billing. See [local provider discovery](docs/providers/local-discovery.md) for supported executables and the [provider matrix](docs/providers/agent-matrix.md) for limitations.
 
 ## Working with agents
 

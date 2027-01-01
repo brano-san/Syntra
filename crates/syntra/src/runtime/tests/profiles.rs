@@ -3,7 +3,7 @@ use syntra_core::quota::SavedLogin;
 
 #[test]
 fn isolated_login_never_reuses_the_default_process_or_another_provider_environment() {
-    for provider in ProviderKind::ALL {
+    for provider in ProviderKind::ALL.into_iter().filter(|p| p.supports_profiles()) {
         let (mut e, log) = engine();
         let global = start(&mut e, &log, A, provider);
         let scope = QuotaScope { provider, target: Target::Local, login: Some(73) };

@@ -4,7 +4,11 @@ use syntra_core::target::TargetFacts;
 
 fn fresh(provider: ProviderKind, target: &Target) -> (App, SessionId) {
     let mut a = scene(0);
+    if let ProviderKind::Acp(agent) = provider {
+        a.settings.acp.insert(agent);
+    }
     a.settings.zcode = provider == ProviderKind::ZCode;
+    a.settings.antigravity = provider == ProviderKind::Antigravity;
     let id = a.current().unwrap();
     let c = a.chats.get_mut(&id).unwrap();
     c.meta.provider = provider;
@@ -92,7 +96,11 @@ fn login_is_provider_specific_and_check_is_explicit() {
         a.run(check, Rect::default(), &mut cx);
         assert!(a.take_effects().is_empty());
         a.run(action(&a, Step::Check), Rect::default(), &mut cx);
-        assert!(matches!(a.take_effects().as_slice(), [Effect::RefreshSetup { target: Target::Local }]));
+        if provider == ProviderKind::Antigravity {
+            assert!(matches!(a.take_effects().as_slice(), [Effect::CheckProfile(scope)] if scope == &a.chats[&id].meta.quota_scope()));
+        } else {
+            assert!(matches!(a.take_effects().as_slice(), [Effect::RefreshSetup { target: Target::Local }]));
+        }
         draft(&a, id);
     }
 }
@@ -273,7 +281,7 @@ fn setup_does_not_offer_a_stale_or_other_environment_provider() {
 fn installation_commands_follow_target_tools_and_never_clear_the_clipboard_for_acp() {
     use syntra_core::maintenance::InstallTools;
     let (mut a, _) = fresh(ProviderKind::Claude, &Target::Local);
-    for &agent in syntra_core::event::AcpAgent::ALL {
+    for &agent in syntra_core::event::AcpAgent::ALL.iter().filter(|&&agent| ProviderKind::Acp(agent).uses_acp()) {
         a.settings.acp.insert(agent);
         let provider = ProviderKind::Acp(agent);
         assert!(provider.install_command().is_none());
@@ -293,13 +301,24 @@ fn installation_commands_follow_target_tools_and_never_clear_the_clipboard_for_a
                 let mut rows = Vec::new();
                 a.install_rows(&mut rows, provider, &target, Some(InstallTools { npm, winget }));
                 let has = |prefix| rows.iter().any(|r| matches!(&r.action, Action::CopyCommand(s) if s.starts_with(prefix)));
+                if provider == ProviderKind::Antigravity {
+                    assert!(rows.iter().any(|row| row.action == Action::Setting(Setting::Inspect(provider))));
+                    assert!(!has("npm ") && !has("winget "));
+                    continue;
+                }
                 if provider == ProviderKind::ZCode {
                     assert!(rows.iter().any(|r| r.name.contains("app-server")));
                     assert!(!has("npm ") && !has("winget "));
                     continue;
                 }
+                if provider.is_opencode() {
+                    assert!(has("https://github.com/anomalyco/opencode/releases"));
+                    assert!(rows.iter().any(|row| row.name.contains(provider.cli_support().minimum)));
+                    assert!(!has("npm ") && !has("winget "));
+                    continue;
+                }
                 assert_eq!(has("npm "), npm);
-                assert_eq!(has("winget "), winget && target.is_local() && cfg!(windows));
+                assert_eq!(has("winget "), winget && target.is_local() && cfg!(windows) && provider.winget_command().is_some());
                 assert_eq!(rows.iter().any(|r| r.action == Action::Disabled && r.name.contains("npm")), !npm);
                 assert!(npm || has("winget ") || has("https://"));
                 if !target.is_local() {

@@ -11,12 +11,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QwenCursor {
+    pub generation: String,
+    pub workspace: String,
+    pub external: NativeId,
+    pub epoch: Option<String>,
+    pub id: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionStatus {
+    pub qwen_cursor: Option<Arc<QwenCursor>>,
+    pub qwen_workspace: Option<Arc<crate::records::QwenInventory>>,
     pub link: Link,
     pub connection: Option<ConnectionId>,
     pub ready: Option<SessionReady>,
     pub applied: Option<ProviderSettings>,
+    pub opencode_models: Option<Arc<[ModelInfo]>>,
+    pub opencode_agents: Arc<[String]>,
     pub acp_mode: Option<String>,
     pub acp_modes: Vec<crate::command::PermissionMode>,
     pub effective_model: Option<String>,
@@ -408,12 +421,34 @@ impl SessionState {
         self.main.transcript.spooled_bytes() + self.streams.values().map(|stream| stream.transcript.spooled_bytes()).sum::<usize>()
     }
 
+    pub fn qwen_workspace(&mut self, connection: ConnectionId, inventory: crate::records::QwenInventory) {
+        if self.status.connection == Some(connection) {
+            self.status.qwen_workspace = Some(Arc::new(inventory));
+            self.changed_status();
+        }
+    }
+
+    pub fn qwen_checkpoint(&mut self, connection: ConnectionId, cursor: QwenCursor) {
+        if self.status.connection == Some(connection) && self.status.ready.as_ref().is_some_and(|s| s.external_id == cursor.external) {
+            self.status.qwen_cursor = Some(Arc::new(cursor));
+            self.changed_status();
+        }
+    }
+
     fn changed_status(&mut self) {
         self.revision += 1;
         self.status_dirty = true;
     }
 
+    pub fn index_interrupted_replies(&mut self, recovery: &crate::records::OpenCodeRecovery) {
+        for reply in &recovery.replies {
+            self.main.transcript.index_interrupted_reply(reply);
+        }
+    }
+
     pub fn connecting(&mut self, connection: ConnectionId) {
+        self.status.qwen_cursor = None;
+        self.status.qwen_workspace = None;
         for stream in self.streams.values_mut().chain([&mut self.main]) {
             stream.closed.clear();
             stream.errors.clear();
@@ -431,6 +466,8 @@ impl SessionState {
         self.edits = Edits::default();
         self.status.applied = None;
         self.status.acp_mode = None;
+        self.status.opencode_models = None;
+        self.status.opencode_agents = Arc::default();
         self.status.acp_modes.clear();
         self.status.effective_model = None;
         self.status.context = None;
@@ -540,6 +577,16 @@ impl SessionState {
                 self.status.applied = Some(ready.settings.clone());
                 self.status.ready = Some(ready);
                 self.status_dirty = true;
+            }
+            AgentEvent::ModelsListed { models } if foreground => {
+                self.status.opencode_models = Some(models.into());
+                self.status_dirty = true;
+            }
+            AgentEvent::OpenCodeAgents(agents) => {
+                if foreground && self.status.opencode_agents.as_ref() != agents {
+                    self.status.opencode_agents = agents.into();
+                    self.status_dirty = true;
+                }
             }
             AgentEvent::AcpModes(modes) => {
                 if foreground && self.status.acp_modes != modes {
@@ -1108,10 +1155,13 @@ impl SessionState {
         }
         self.status.link = if quiet { Link::Idle } else { Link::Lost { reason, detail, resumable } };
         self.status.acp_mode = None;
+        self.status.opencode_models = None;
+        self.status.opencode_agents = Arc::default();
         self.status.acp_modes.clear();
         self.status.wakeup_ms = None;
         self.status.compacting = false;
         self.status.connection = None;
+        self.status.qwen_workspace = None;
         self.status.stop_unconfirmed = false;
         self.status.last_finished_turn = None;
         self.status.turn_files = None;

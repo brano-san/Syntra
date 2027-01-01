@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod running;
+pub(crate) mod qwen;
 use running::Running;
 pub use crate::resolve::facts;
 #[cfg(unix)]
@@ -61,6 +62,7 @@ fn send_interruptible(output: &Sender<FromHost>, msg: FromHost, abort: &Receiver
 struct Outbox {
     version: u16,
     usage: crate::usage::Registry,
+    qwen: qwen::Registry,
     control: Sender<FromHost>,
     bulk: Sender<FromHost>,
     abort: Receiver<()>,
@@ -83,7 +85,7 @@ fn dispatch(input: Receiver<ToHost>, version: u16, mut send: impl FnMut(FromHost
     let (control, high) = bounded(128);
     let (bulk, low) = bounded(0);
     let (cancel, abort) = bounded(0);
-    let out = Outbox { version, usage: pool.usage.clone(), control, bulk, abort: abort.clone() };
+    let out = Outbox { version, usage: pool.usage.clone(), qwen: pool.qwen.clone(), control, bulk, abort: abort.clone() };
     let (closed, loss) = bounded::<()>(0);
     let mut cancel = Some(cancel);
     let writer = thread::Builder::new().name("host-writer".into()).spawn(move || {

@@ -72,6 +72,9 @@ fn a_provider_profile_is_never_a_project_root() {
     for folder in [".claude", ".codex", ".zcode", ".gemini", ".syntra/profiles", ".syntra/profiles/claude-0000000000000001"] {
         for root in [home.join(folder), home.join(folder).join("projects/syntra-test")] {
             assert!(authorized(root.to_str().unwrap(), "picture.png", None, None).is_err(), "{root:?}");
+            let file = root.join("picture.png");
+            let path = file.to_str().unwrap();
+            assert!(authorized(path, path, None, None).is_err(), "{root:?}");
         }
     }
     assert!(authorized(home.join("syntra-test/.claude/worktrees/x").to_str().unwrap(), "picture.png", None, None).is_ok());

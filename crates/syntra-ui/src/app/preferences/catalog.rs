@@ -356,7 +356,7 @@ impl App {
             Some(HostStatus::Connecting) => return (t(L::Connecting).into(), None),
             _ => {}
         }
-        if provider == ProviderKind::ANTIGRAVITY {
+        if provider == ProviderKind::Antigravity {
             if let Some(status) = self.sign_in.status(&QuotaScope { provider, target: target.clone(), login: None }, l) {
                 return (status.into(), None);
             }

@@ -33,7 +33,7 @@ impl State {
             for entry in profiles.iter().filter(|p| &p.scope.target == target) {
                 self.stale.insert(entry.scope.clone(), L::StaleCatalogue);
             }
-            for provider in ProviderKind::ALL.into_iter().chain(syntra_core::event::AcpAgent::ALL.iter().copied().map(ProviderKind::Acp)) {
+            for provider in ProviderKind::all_providers() {
                 self.stale.insert(QuotaScope { login: None, provider, target: target.clone() }, L::StaleCatalogue);
             }
         }
@@ -100,7 +100,7 @@ impl App {
                         self.unexpected_model(c, models)?
                     }
                 }
-                _ if provider.is_acp() => L::Setup,
+                _ if provider.uses_acp() => L::Setup,
                 _ => return None,
             },
         };
@@ -180,7 +180,7 @@ impl App {
             Step::Connect => self.effects.push(Effect::ConnectTarget { target }),
             Step::Check if review.scope.login.is_some() => self.check_login(review.scope.clone()),
             Step::Check if matches!(review.reason, L::DesktopDetected | L::IncompatibleCli | L::CliMissing | L::CliForeign | L::CheckFailed | L::ModelProviderNeeded) => self.recheck_provider(review.scope.provider, target),
-            Step::Check if review.scope.provider.is_acp() => self.check_login(review.scope.clone()),
+            Step::Check if review.scope.provider.uses_acp() => self.check_login(review.scope.clone()),
             Step::Check => self.check_install(target),
             Step::Model => self.show(Panel::Select(id, Selector::Model), Rect::default()),
             Step::Environments => {
@@ -214,7 +214,19 @@ impl App {
 
     pub(super) fn install_rows(&self, rows: &mut Vec<Item>, provider: ProviderKind, target: &Target, tools: Option<syntra_core::maintenance::InstallTools>) {
         let l = self.lang();
-        if provider == ProviderKind::ANTIGRAVITY {
+        if provider.is_opencode() {
+            let minimum = provider.cli_support().minimum;
+            let hint = if l.0 {
+                format!("Установите OpenCode CLI {minimum} или новее в выбранной среде. При необходимости укажите путь в настройках провайдера.")
+            } else {
+                format!("Install OpenCode CLI {minimum} or later in the selected environment. Set the executable path in provider settings if needed.")
+            };
+            let url = "https://github.com/anomalyco/opencode/releases";
+            rows.push(Item::new(hint, Action::Setting(Setting::Inspect(provider))).decor(Decor::Footnote));
+            rows.push(Item::new(url, Action::CopyCommand(url.into())).value(l.t(L::Copy)).decor(Decor::Command));
+            return;
+        }
+        if provider == ProviderKind::Antigravity {
             let hint = if l.0 { "Установите Antigravity CLI или выберите файл agy в настройках Antigravity." } else { "Install the Antigravity CLI or select the agy executable in Antigravity settings." };
             rows.push(Item::new(hint, Action::Setting(Setting::Inspect(provider))).decor(Decor::Footnote));
             return;
@@ -235,7 +247,7 @@ impl App {
         let recovering = repair.is_some();
         rows.extend(repair);
         if let Some(tools) = tools {
-            let winget = tools.winget && windows;
+            let winget = tools.winget && windows && provider.winget_command().is_some();
             if !tools.npm {
                 rows.push(Item::new(if l.0 { "В этой среде не найден npm с Node.js." } else { "npm with Node.js was not found in this environment." }, Action::Disabled).decor(Decor::Footnote));
             } else if winget && !recovering {
@@ -258,7 +270,8 @@ impl App {
         let url = match provider {
             ProviderKind::Claude => "https://code.claude.com/docs/en/setup",
             ProviderKind::Codex => "https://github.com/openai/codex#quickstart",
-            ProviderKind::Acp(_) | ProviderKind::ZCode => return,
+            ProviderKind::Qwen => "https://github.com/QwenLM/qwen-code",
+            ProviderKind::Antigravity | ProviderKind::Acp(_) | ProviderKind::ZCode => return,
         };
         rows.push(copy(url).help(if l.0 { "Инструкция по установке" } else { "Installation guide" }));
     }
@@ -384,6 +397,12 @@ impl App {
             Some(ProviderSetup::Incompatible { reason }) => rows.push(row(L::IncompatibleCli, Action::Setting(Setting::Inspect(provider))).help(l.pick(reason))),
             Some(ProviderSetup::Missing { searched, .. }) => rows.push(row(L::Install, Action::Setting(Setting::Inspect(provider))).help(l.pick(searched))),
             Some(ProviderSetup::Foreign { found, .. }) => rows.push(row(L::Foreign, Action::Disabled).help(l.pick(found))),
+            Some(ProviderSetup::Ready { models, .. }) if provider.is_opencode() && models.iter().all(|model| model.unavailable) => {
+                rows.push(Item::new(if l.0 { "Нет доступных моделей. Войдите у поставщика в OpenCode." } else { "No models available. Sign in to a provider in OpenCode." }, Action::Disabled).decor(Decor::Diagnostic));
+                rows.push(row(L::Accounts, Action::Open(Panel::Login(chat.meta.quota_scope()))));
+                rows.push(row(L::Settings, Action::Setting(Setting::Inspect(provider))));
+                return rows;
+            }
             Some(ProviderSetup::Ready { .. }) => {
                 if let Some(r) = &review {
                     rows.push(row(r.reason, Action::Disabled).value(&self.model_names(chat).0));
@@ -400,7 +419,7 @@ impl App {
         let help = self.install_help(provider, target, setup, review.as_ref());
         let settings = help.is_empty().then(|| row(L::Settings, Action::OpenSettings(preferences::Page::Hosts)));
         rows.extend(help);
-        rows.push(row(check, review.map_or_else(|| if provider.is_acp() || chat.meta.history.login.is_some() { Action::LoginRefresh(chat.meta.quota_scope()) } else { Action::Check(target.clone()) }, |r| Action::Diagnose(r, Step::Check))));
+        rows.push(row(check, review.map_or_else(|| if provider.uses_acp() || chat.meta.history.login.is_some() { Action::LoginRefresh(chat.meta.quota_scope()) } else { Action::Check(target.clone()) }, |r| Action::Diagnose(r, Step::Check))));
         rows.extend(settings);
         rows
     }

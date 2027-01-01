@@ -7,7 +7,7 @@ use syntra_core::ids::{ConnectionId, SessionId};
 use syntra_core::quota::QuotaScope;
 use syntra_core::target::{Target, TargetPath};
 use syntra_core::transcript::Block;
-use syntra_host::proto::{Request, Reply, FileStat};
+use syntra_host::proto::{Request, Reply, FileStat, ImageStamp, Payload};
 use syntra_providers::Adapter;
 use syntra_ui::effect::{Effect, Update, DecodedImage, OpenAction, ResolvedLink};
 use std::ops::Range;
@@ -38,6 +38,7 @@ impl StorePort for Store {
 struct Files {
     opened: AtomicUsize,
     stats: AtomicUsize,
+    images: AtomicUsize,
 }
 
 impl HostPort for Files {
@@ -52,6 +53,7 @@ impl AdapterFactory for Files {
     }
 }
 
+const PHOTO: &[u8] = include_bytes!("../../../assets/icon/hicolor/48x48/apps/syntra.png");
 const ROOT: &str = if cfg!(windows) { "C:/project" } else { "/project" };
 const ELSEWHERE: &str = if cfg!(windows) { "C:/other/a b.png" } else { "/other/a b.png" };
 
@@ -62,9 +64,13 @@ impl WorkPort for Files {
                 self.stats.fetch_add(1, Ordering::Relaxed);
                 let directory = base.is_none();
                 let path = if directory { path } else { ELSEWHERE.into() };
-                Ok(Reply::Stat(FileStat { path, directory, size: 3, modified_ms: 0 }))
+                Ok(Reply::Stat(FileStat { path, directory, size: PHOTO.len() as u64, modified_ms: 0 }))
             }
-            Request::Read { .. } => self.forbidden(),
+            Request::ReadImage { root, path, live: None, offset: 0, .. } if root == ELSEWHERE && path == ELSEWHERE => {
+                self.images.fetch_add(1, Ordering::Relaxed);
+                Ok(Reply::ImageBytes { bytes: Payload(PHOTO.to_vec()), stamp: ImageStamp { id: [1, 2], size: PHOTO.len() as u64, modified_ns: 1 } })
+            }
+            Request::Read { .. } | Request::ReadImage { .. } => self.forbidden(),
             _ => Err(Error::Unsupported),
         }
     }
@@ -96,7 +102,7 @@ impl Files {
 }
 
 #[test]
-fn resolution_and_automatic_image_requests_do_not_open_external_files() {
+fn local_image_previews_use_the_image_reader_without_opening_external_apps() {
     let (tx, rx) = bounded(64);
     let work = Arc::new(Files::default());
     let runtime = Runtime::spawn(Startup::default(), |input| Ports { ui: Box::new(Sink(tx)), host: Box::<Files>::default(), adapters: Box::<Files>::default(), work: work.clone(), store: Box::new(Store(input.store)) }).unwrap();
@@ -116,16 +122,17 @@ fn resolution_and_automatic_image_requests_do_not_open_external_files() {
     assert_eq!(work.stats.load(Ordering::Relaxed), 0);
     let uri = if cfg!(windows) { "file:///C:/other/a%20b.png" } else { "file:///other/a%20b.png" };
     assert!(matches!(resolve(uri), Update::Link { link: ResolvedLink::File { outside: true, .. }, .. }));
-    for path in [uri, ELSEWHERE] {
+    for path in [uri, ELSEWHERE, "../other/a b.png"] {
         runtime.effect(Effect::DecodeImage { key: 42, target: Target::Local, base: ROOT.into(), source: ImageSource::Path(path.into()), max_side: 640 }).unwrap();
-        assert!(matches!(next(), Update::ExternalImage { key: 42, file } if file.target == Target::Local && file.path.as_ref() == ELSEWHERE));
+        assert!(matches!(next(), Update::FileImage { key: 42, file, image } if file.target == Target::Local && file.path == path && image.original == (48, 48)));
     }
     let long = "x".repeat(8192);
-    for path in invalid.into_iter().chain(["../other/a b.png", "folder/../alias.png", "a\u{202e}.png", &long]) {
+    for path in invalid.into_iter().chain(["folder/../alias.png", "a\n.png", "a\u{202e}.png", &long]) {
         runtime.effect(Effect::DecodeImage { key: 1, target: Target::Local, base: ROOT.into(), source: ImageSource::Path(path.into()), max_side: 32 }).unwrap();
         assert!(matches!(next(), Update::Image { image: Err(_), .. }));
     }
     assert!(runtime.join().unwrap().store_flushed);
+    assert_eq!(work.images.load(Ordering::Relaxed), 3);
     assert_eq!(work.opened.load(Ordering::Relaxed), 0);
 }
 

@@ -1,6 +1,6 @@
 use super::*;
 use std::time::Instant;
-use syntra_core::event::{AcpAgent, BucketStatus, ModelInfo, ProviderKind, QuotaAvailability, QuotaBucket, QuotaCoverage, QuotaObservation};
+use syntra_core::event::{BucketStatus, ModelInfo, ProviderKind, QuotaAvailability, QuotaBucket, QuotaCoverage, QuotaObservation};
 use syntra_core::maintenance::{AntigravityHealth as Health, AntigravityProbe, timestamp};
 
 mod described;
@@ -96,7 +96,7 @@ fn version(exe: &str, launch: &Launch, timeout: Duration, stop: &AtomicBool) -> 
     if result.code != Some(0) || result.output.len() > 1024 {
         return Err(invalid());
     }
-    parse_version(ProviderKind::Acp(AcpAgent::Antigravity), &result.output).ok_or_else(invalid)
+    parse_version(ProviderKind::Antigravity, &result.output).ok_or_else(invalid)
 }
 
 fn bare(exe: &str, path: &str, home: &Path) -> Option<Launch> {
@@ -107,13 +107,18 @@ pub(crate) fn installed(exe: &str, path: &str, home: &Path, timeout: Duration) -
     version(exe, &bare(exe, path, home)?, timeout, &AtomicBool::new(false)).ok()
 }
 
+fn acp_usage(line: &str) -> bool {
+    let mut parts = line.split_ascii_whitespace();
+    parts.next() == Some("Usage:") && matches!(parts.next(), Some("agy" | "agy.exe")) && parts.next() == Some("acp")
+}
+
 pub(crate) fn supports_workers(exe: &str, path: &str, home: &Path, timeout: Duration) -> Option<bool> {
     let start = Instant::now();
     let stop = AtomicBool::new(false);
     let launch = bare(exe, path, home)?;
     version(exe, &launch, timeout, &stop).ok()?;
     let help = describe(exe, &launch, &["acp", "--help"], timeout.checked_sub(start.elapsed())?, &stop, true).ok()?;
-    (help.code == Some(0) && help.lines().any(|line| line.starts_with("Usage: agy acp ") || line == "Usage: agy acp")).then(|| help.flag("--process-per-session"))
+    (help.code == Some(0) && help.lines().any(acp_usage)).then(|| help.flag("--process-per-session"))
 }
 
 fn account(line: &str) -> Option<String> {

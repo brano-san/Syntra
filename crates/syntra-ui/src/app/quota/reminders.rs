@@ -99,20 +99,37 @@ impl App {
             let due: Vec<_> = self.resets.pending.iter().filter(|key| key.deadline <= now && !self.resets.alerted.contains(key) && self.valid_reset(key)).cloned().collect();
             for key in due {
                 self.attention.notify();
-                self.alert_reset(&key);
-                self.resets.alerted.push(key);
+                if self.settings.notifications.desktop && self.desktop.can_deliver(self.settings.notifications.quiet) {
+                    self.alert_reset(&key);
+                    self.resets.pending.retain(|pending| pending != &key);
+                    self.resets.shown.push(key);
+                } else {
+                    self.resets.alerted.push(key);
+                }
             }
         }
         self.resets.pending.iter().map(|key| key.deadline).filter(|deadline| *deadline > now).min()
     }
 
-    fn alert_reset(&mut self, key: &Reset) {
-        let prefs = self.settings.notifications;
-        let Some((_, m)) = key.current(&self.quota).filter(|_| prefs.desktop) else { return };
+    fn reset_notification(&self, key: &Arc<Reset>, until: Instant) -> Option<notification::Card> {
+        use notification::{Card, Category, Icon, Id, Level, Source};
+        let (_, m) = key.current(&self.quota)?;
         let l = self.lang();
         let title = format!("{} · {} · {}", key.scope.provider.label(), l.target(&key.scope.target), window(l, m));
         let body = if l.0 { "Расчётное время сброса лимита наступило. Доступность не проверялась." } else { "The estimated limit reset time has passed. Availability has not been checked." };
-        self.desktop.push(notifications::Request::Show(notifications::Alert { destination: None, title, body: body.into(), sound: prefs.sounds, quiet: prefs.quiet }));
+        let mut card = Card::message(Source::Quota, Level::Info, title, until);
+        card.id = Id::Quota(notification::identity((&key.scope, &key.id, key.minutes, key.deadline)));
+        card.category = Category::Reminder;
+        card.icon = Icon::Provider(key.scope.provider);
+        card.body = Some(body.into());
+        Some(card)
+    }
+
+    fn alert_reset(&mut self, key: &Arc<Reset>) {
+        let prefs = self.settings.notifications;
+        if let Some(card) = self.reset_notification(key, Instant::now()) {
+            self.desktop.push(card.desktop(None, prefs.sounds, prefs.quiet));
+        }
     }
 
     fn poll_resets(&mut self, ms: i64, now: Instant, available: bool) -> Option<Duration> {
@@ -143,43 +160,26 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn reset_notice<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
-        if self.resets.pending.is_empty() && self.resets.notice.is_none() {
-            return;
+    pub(in crate::app) fn dismiss_reset(&mut self, until: Instant) {
+        if self.resets.notice.as_ref().is_some_and(|(_, end)| *end == until) {
+            self.resets.notice = None;
         }
-        let available = self.popup.is_none() && !self.gallery.visible() && self.toast.is_none();
+    }
+
+    pub(in crate::app) fn reset_card<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, available: bool) -> Option<notification::Card> {
+        if self.resets.pending.is_empty() && self.resets.notice.is_none() {
+            return None;
+        }
         if let Some(delay) = self.poll_resets(ui.now_ms, ui.now, available) {
             ui.wake_in(delay);
         }
-        if !available {
-            return;
+        let (key, until) = self.resets.notice.as_ref().filter(|_| available)?;
+        let mut card = self.reset_notification(key, *until)?;
+        if self.usage_ready(&key.scope, ui.now) {
+            let label = ui.say("Check usage", "Проверить лимит");
+            card.actions.push(notification::Button::new(label, Action::CheckReset(key.clone()), notification::Tone::Primary));
         }
-        let Some((key, _)) = &self.resets.notice else { return };
-        let Some((_, m)) = key.current(&self.quota) else { return };
-        let l = self.lang();
-        let k = ui.scale;
-        let p = ui.palette;
-        let scope = &key.scope;
-        let title = format!("{} · {} · {}", scope.provider.label(), l.target(&scope.target), window(l, m));
-        let hint = ui.say("Estimated reset time reached", "Расчётное время сброса прошло");
-        let label = ui.say("Check usage", "Проверить лимит");
-        let w = (self.size.w - 24. * k).min(480. * k);
-        let r = Rect::new((self.size.w - w) * 0.5, 48. * k, w, 62. * k);
-        ui.gfx.dl.shadow(r, p.shadow, 8. * k, 12. * k);
-        ui.gfx.dl.round_rect(r, p.input, 8. * k);
-        ui.gfx.dl.outline(r, p.border, 8. * k, k);
-        let check = self.usage_ready(scope, ui.now);
-        let action_w = if check { (ui.measure(label, Style::Control) + 18. * k).min(w * 0.44) } else { 0. };
-        let text = Rect::new(r.x + 12. * k, r.y + 5. * k, (w - action_w - 28. * k).max(0.), 26. * k);
-        ui.label(text, &title, Style::Control, p.text);
-        ui.label(Rect::new(text.x, text.bottom(), text.w, text.h), hint, Style::Caption, p.secondary);
-        self.surface.hits.set_layer(6);
-        self.surface.put(r, Action::Disabled, Role::Alert, &format!("{title} · {hint}"));
-        if check {
-            let button = Rect::new(r.right() - action_w - 8. * k, r.y + 14. * k, action_w, 34. * k);
-            self.surface.button(ui, button, Action::CheckReset(key.clone()), label, label);
-        }
-        self.surface.hits.set_layer(0);
+        Some(card)
     }
 }
 

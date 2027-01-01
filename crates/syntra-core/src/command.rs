@@ -53,6 +53,7 @@ pub enum AgentCommand {
     ClaudeRemote { request: u64, profile: crate::quota::QuotaProfile, enabled: bool },
     Codex { request: u64, op: CodexOperation, args: String },
     Compact,
+    OpenCodeCompact { model: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,12 +182,49 @@ pub fn acp_slash_allowed(name: &str) -> bool {
     matches!(name, "compact" | "review" | "usage" | "session-stats" | "stats" | "context" | "summary" | "explain" | "test" | "web")
 }
 
+pub fn opencode_command_name(name: &str) -> bool {
+    valid_claude_name(name)
+        && !name.starts_with("__")
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "compact"
+                | "autocompact"
+                | "undo"
+                | "redo"
+                | "revert"
+                | "unrevert"
+                | "share"
+                | "unshare"
+                | "connect"
+                | "disconnect"
+                | "quit"
+                | "exit"
+                | "stop"
+                | "login"
+                | "logout"
+                | "auth"
+                | "models"
+                | "sessions"
+                | "fork"
+                | "init-server"
+                | "upgrade"
+                | "update"
+                | "restart"
+                | "terminal"
+                | "editor"
+                | "tui"
+                | "permissions"
+        )
+}
+
 pub fn confirmed_slash_invocation(provider: crate::event::ProviderKind, text: &str) -> Option<&str> {
     use crate::event::ProviderKind;
     match provider {
         ProviderKind::Claude => claude_slash_invocation(text),
-        ProviderKind::ANTIGRAVITY if claude_slash_name(text) == Some("usage") => (text.trim() == "/usage").then_some("usage"),
-        ProviderKind::Acp(_) => claude_slash_name(text).filter(|name| acp_slash_allowed(name) && !text.contains(['\0', '\u{1e}', '\u{1f}'])),
+        p if p.is_opencode() => claude_slash_name(text).filter(|name| opencode_command_name(name) && !text.contains(['\0', '\u{1e}', '\u{1f}'])),
+        ProviderKind::Qwen => claude_slash_name(text).filter(|name| matches!(*name, "compact" | "review") && text.trim() == format!("/{name}")),
+        ProviderKind::Antigravity if claude_slash_name(text) == Some("usage") => (text.trim() == "/usage").then_some("usage"),
+        ProviderKind::Antigravity | ProviderKind::Acp(_) => claude_slash_name(text).filter(|name| acp_slash_allowed(name) && !text.contains(['\0', '\u{1e}', '\u{1f}'])),
         ProviderKind::ZCode => claude_slash_name(text).filter(|name| matches!(*name, "compact" | "clear") && text.trim() == format!("/{name}")),
         ProviderKind::Codex => None,
     }
@@ -272,6 +310,8 @@ pub struct ResumeWindow {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_window: Option<Arc<ResumeWindow>>,
     #[serde(default)]

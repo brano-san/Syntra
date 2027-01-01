@@ -37,7 +37,7 @@ impl UsageLimit {
     }
 
     pub fn assess(&self, provider: ProviderKind, model: Option<&str>, snapshot: &QuotaObservation, now_ms: i64) -> LimitState {
-        if !self.resumable || self.account.is_none() || self.account != snapshot.account || matches!(snapshot.availability, QuotaAvailability::SignedOut | QuotaAvailability::Unsupported) || provider.is_acp() {
+        if !self.resumable || self.account.is_none() || self.account != snapshot.account || matches!(snapshot.availability, QuotaAvailability::SignedOut | QuotaAvailability::Unsupported) || provider.uses_acp() {
             return LimitState::Unsafe;
         }
         if snapshot.availability != QuotaAvailability::Reported {

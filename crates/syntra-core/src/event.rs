@@ -7,13 +7,18 @@ mod agents;
 pub use agents::{AcpAgent, ProviderKind};
 
 impl ProviderKind {
-    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::ZCode];
+    pub const ALL: [Self; 6] = [Self::Claude, Self::Codex, Self::ZCode, Self::Antigravity, Self::Acp(AcpAgent::OpenCode), Self::Qwen];
+
+    pub fn all_providers() -> impl Iterator<Item = Self> + Clone {
+        Self::ALL.into_iter().chain(AcpAgent::ALL.iter().copied().map(Self::Acp).filter(|p| p.uses_acp()))
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::ZCode => "ZCode (GLM)",
+            Self::Antigravity => "Antigravity",
             Self::Acp(agent) => agent.label(),
         }
     }
@@ -112,6 +117,7 @@ pub enum AgentEvent {
         workers: Vec<Worker>,
     },
     SettingsApplied(ProviderSettings),
+    OpenCodeAgents(Vec<String>),
     AcpMode(Option<String>),
     AcpModes(Vec<crate::command::PermissionMode>),
     EffectiveModel(String),

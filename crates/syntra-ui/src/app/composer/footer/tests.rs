@@ -19,10 +19,11 @@ fn shortened_permissions_keep_the_cli_policy_apart_from_asking() {
     use syntra_core::event::AcpAgent;
     use syntra_gfx::testing::TestText;
     for (language, asking, policy) in [(Language::English, "Ask", "CLI policy"), (Language::Russian, "Запрос", "По правилам CLI")] {
-        for provider in [ProviderKind::Claude, ProviderKind::ANTIGRAVITY, ProviderKind::Acp(AcpAgent::OpenCode)] {
+        for provider in [ProviderKind::Claude, ProviderKind::Antigravity, ProviderKind::Acp(AcpAgent::Kimi)] {
             let mut app = crate::app::tests::scene(0);
             app.settings.language = language;
-            app.settings.acp.extend([AcpAgent::Antigravity, AcpAgent::OpenCode]);
+            app.settings.antigravity = true;
+            app.settings.acp.insert(AcpAgent::Kimi);
             let id = app.current().unwrap();
             app.chats.get_mut(&id).unwrap().meta.provider = provider;
             let mut gfx = Gfx::new(TestText, 1024);
@@ -44,13 +45,13 @@ fn shortened_permissions_keep_the_cli_policy_apart_from_asking() {
                 };
                 let row = Footer::new(&mut ui, &app, &app.chats[&id], "Syntra desktop application", Rect::new(0., 0., width as f32, 40.));
                 for control in row.right.iter().filter(|c| matches!(c.icon, Some(Icon::Shield(_)))) {
-                    assert!(control.name.contains(if provider.is_acp() { policy } else { app.lang().permission(PermissionMode::Ask) }));
+                    assert!(control.name.contains(if provider.uses_cli_policy() { policy } else { app.lang().permission(PermissionMode::Ask) }));
                     labels.insert(control.label.to_string());
                 }
             }
-            assert_eq!(labels.contains(asking), !provider.is_acp(), "{provider:?} {labels:?}");
-            assert_eq!(labels.contains("CLI"), provider.is_acp(), "{provider:?} {labels:?}");
-            assert_eq!(labels.contains(policy), provider.is_acp(), "{provider:?} {labels:?}");
+            assert_eq!(labels.contains(asking), !provider.uses_cli_policy(), "{provider:?} {labels:?}");
+            assert_eq!(labels.contains("CLI"), provider.uses_cli_policy(), "{provider:?} {labels:?}");
+            assert_eq!(labels.contains(policy), provider.uses_cli_policy(), "{provider:?} {labels:?}");
         }
     }
 }

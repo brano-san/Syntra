@@ -15,6 +15,8 @@ mod delegation;
 mod requests;
 mod stream;
 mod tools;
+pub(crate) use config::resource;
+pub(crate) use tools::{changes, operation, output};
 
 pub(crate) fn credentials(text: &str) -> bool {
     tools::credentials(text)
@@ -41,12 +43,16 @@ fn identifier(s: &str) -> Option<&str> {
     (!s.trim().is_empty() && s.len() <= 512 && !s.contains(char::is_control) && !tools::credentials(s)).then_some(s)
 }
 
-pub fn auth_methods(result: &Value, agent: AcpAgent) -> Option<Vec<(String, String)>> {
-    if result["protocolVersion"] != 1 || AcpAgent::ALL.iter().any(|a| *a != agent && [a.label(), a.program()].iter().any(|n| n.eq_ignore_ascii_case(field(&result["agentInfo"], "name")))) {
+fn different_agent(provider: ProviderKind, name: &str) -> bool {
+    ProviderKind::all_providers().any(|p| p.uses_cli_policy() && p != provider && (name.eq_ignore_ascii_case(p.program()) || name.eq_ignore_ascii_case(p.label()) || p == ProviderKind::Antigravity && name == "Antigravity ACP Server"))
+}
+
+pub fn auth_methods(result: &Value, agent: ProviderKind) -> Option<Vec<(String, String)>> {
+    if !agent.uses_cli_policy() || result["protocolVersion"] != 1 || different_agent(agent, field(&result["agentInfo"], "name")) {
         return None;
     }
     let mut methods = Vec::new();
-    if agent == AcpAgent::Antigravity && !antigravity::identified(result) {
+    if agent == ProviderKind::Antigravity && !antigravity::identified(result) {
         return None;
     }
     for method in items(&result["authMethods"]).iter().take(16) {
@@ -55,7 +61,7 @@ pub fn auth_methods(result: &Value, agent: AcpAgent) -> Option<Vec<(String, Stri
         }
         let public = |s: &str| s.len() <= 96 && identifier(s).is_some() && !s.contains("://") && !s.contains(['?', '=', '&']);
         let id = field(method, "id");
-        let name = if agent == AcpAgent::Antigravity {
+        let name = if agent == ProviderKind::Antigravity {
             match id {
                 "oauth-personal" => "Continue with Google",
                 "gemini-api-key" => "Gemini API key",
@@ -65,11 +71,11 @@ pub fn auth_methods(result: &Value, agent: AcpAgent) -> Option<Vec<(String, Stri
         } else {
             field(method, "name")
         };
-        if (agent == AcpAgent::Antigravity || public(id) && public(name)) && !methods.iter().any(|(i, _)| i == id) {
+        if (agent == ProviderKind::Antigravity || public(id) && public(name)) && !methods.iter().any(|(i, _)| i == id) {
             methods.push((id.to_owned(), name.to_owned()));
         }
     }
-    if agent == AcpAgent::Antigravity {
+    if agent == ProviderKind::Antigravity {
         methods.sort_by_key(|(id, _)| id != "oauth-personal");
     }
     Some(methods)
@@ -141,7 +147,8 @@ enum Request {
 }
 
 pub struct AcpAdapter {
-    agent: AcpAgent,
+    agent: ProviderKind,
+    args: &'static [&'static str],
     connection: ConnectionId,
     session: SessionId,
     spec: SessionSpec,
@@ -173,8 +180,13 @@ pub struct AcpAdapter {
 
 impl AcpAdapter {
     pub fn new(agent: AcpAgent, connection: ConnectionId, session: SessionId, spec: SessionSpec) -> Self {
+        Self::with_provider(ProviderKind::Acp(agent), agent.args(), connection, session, spec)
+    }
+
+    fn with_provider(agent: ProviderKind, args: &'static [&'static str], connection: ConnectionId, session: SessionId, spec: SessionSpec) -> Self {
         Self {
             agent,
+            args,
             connection,
             session,
             spec,
@@ -265,7 +277,7 @@ impl AcpAdapter {
             return;
         }
         if let Some(name) = identifier(field(&result["agentInfo"], "name")) {
-            if AcpAgent::ALL.iter().any(|a| *a != self.agent && (name.eq_ignore_ascii_case(a.program()) || name.eq_ignore_ascii_case(a.label()))) {
+            if different_agent(self.agent, name) {
                 self.disconnect(DisconnectReason::ProtocolError, phrase!("A different ACP agent answered. Check the selected CLI path.", "Ответил другой агент ACP. Проверьте путь к выбранному CLI."), out);
                 return;
             }
@@ -275,8 +287,14 @@ impl AcpAdapter {
         let session = &caps["sessionCapabilities"];
         let resume = session["resume"].is_object();
         self.version = identifier(field(&result["agentInfo"], "version")).map(str::to_owned);
-        self.capabilities =
-            Capabilities { interrupt: true, approvals: true, resume: resume || caps["loadSession"] == true, fork: session["fork"].is_object(), images: self.agent == AcpAgent::OpenCode && caps["promptCapabilities"]["image"] == true, ..Capabilities::default() };
+        self.capabilities = Capabilities {
+            interrupt: true,
+            approvals: true,
+            resume: resume || caps["loadSession"] == true,
+            fork: session["fork"].is_object(),
+            images: self.agent == ProviderKind::Acp(AcpAgent::OpenCode) && caps["promptCapabilities"]["image"] == true,
+            ..Capabilities::default()
+        };
         if let Some(features) = self.google.as_mut() {
             if !features.negotiate(result, &mut self.capabilities, out) {
                 self.disconnect(DisconnectReason::ProtocolError, antigravity::WRONG_CLI, out);
@@ -499,7 +517,7 @@ impl Adapter for AcpAdapter {
         crate::history::Capability::Unsupported { reason: phrase!("ACP history import is unavailable.", "Импорт истории ACP недоступен.") }
     }
     fn provider(&self) -> ProviderKind {
-        ProviderKind::Acp(self.agent)
+        self.agent
     }
     fn sharing(&self) -> Sharing {
         Sharing::PerSession
@@ -508,7 +526,7 @@ impl Adapter for AcpAdapter {
         self.connection
     }
     fn launch(&self) -> LaunchPlan {
-        LaunchPlan { program: self.agent.program().into(), args: self.agent.args().iter().map(|arg| (*arg).into()).collect(), env: vec![], cwd: self.spec.cwd.path.to_string() }
+        LaunchPlan { program: self.agent.program().into(), args: self.args.iter().map(|arg| (*arg).into()).collect(), env: vec![], cwd: self.spec.cwd.path.to_string() }
     }
     fn set_probe_cwd(&mut self, cwd: &str) {
         if self.probe && self.serial == 0 {

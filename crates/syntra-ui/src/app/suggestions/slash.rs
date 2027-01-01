@@ -39,12 +39,14 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
             list.push(Command::Local(name, label, action));
         }
     };
-    let acp = chat.meta.provider.is_acp();
-    let antigravity = chat.meta.provider == ProviderKind::ANTIGRAVITY;
+    let acp = chat.meta.provider.uses_acp();
+    let opencode = chat.meta.provider.is_opencode();
+    let antigravity = chat.meta.provider == ProviderKind::Antigravity;
     if antigravity {
         if chat.status.ready.as_ref().is_some_and(|r| r.capabilities.fork) && chat.status.link == Link::Ready {
             add("fork", L::ForkChat, Action::Disabled);
         }
+        add("context", L::SlashContext, Report::Context.open(session));
         add("tasks", L::Background, Action::Open(Panel::Workers(session, None)));
         add("mention", L::MentionFiles, Action::Prefill(session, "@".into()));
         add("pwd", L::SlashPath, Action::Open(Panel::Commands(session, Listing::Path)));
@@ -55,18 +57,23 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
     }
     let codex = chat.meta.provider == ProviderKind::Codex;
     let zcode = chat.meta.provider == ProviderKind::ZCode;
+    let qwen = chat.meta.provider == ProviderKind::Qwen;
+    if qwen && chat.status.link == Link::Ready && chat.status.ready.as_ref().is_some_and(|r| r.capabilities.fork_at_turn) && chat.status.turn.is_none() && chat.blocks > 0 {
+        add("branch", L::ForkAt, Action::Disabled);
+        add("rewind", L::RewindAt, Action::Disabled);
+    }
     add("new", L::New, Action::New(pane));
     add("model", L::Model, Action::Open(Panel::Select(session, Selector::Effort)));
-    if !acp {
+    if !acp && (!qwen || chat.applied().effort.is_some()) {
         add("effort", L::Effort, Action::Open(Panel::Select(session, Selector::Effort)));
     }
     add("permissions", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
-    if !acp && !zcode {
+    if !acp && !zcode && !qwen && !opencode {
         add("btw", L::SideQuestion, Action::Side(session, side::Op::Open));
         add("usage", L::Quota, Action::Open(Panel::Quota));
     }
     add("config", L::Settings, Action::Open(Panel::Settings));
-    if !acp && !zcode {
+    if !acp && !zcode && !qwen && !opencode {
         add("fast", L::FastUsage, Action::Open(Panel::Select(session, Selector::Effort)));
     }
     add("theme", L::Theme, Action::OpenSettings(preferences::Page::Appearance));
@@ -76,7 +83,7 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
     add("help", L::SlashCommands, Action::Open(Panel::Commands(session, Listing::Help)));
     add("resume", L::Search, Action::Open(Panel::Palette));
     add("status", L::SessionInfo, Action::Open(Panel::Commands(session, Listing::Status)));
-    if chat.meta.provider.supports_permission(PermissionMode::Plan) && (!antigravity || chat.status.acp_modes.contains(&PermissionMode::Plan)) {
+    if chat.meta.provider.supports_permission(PermissionMode::Plan) && (!(antigravity || qwen) || chat.status.acp_modes.contains(&PermissionMode::Plan)) {
         add("plan", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
     }
     add("clear", L::ClearChat, Action::Open(Panel::Clear(session)));
@@ -112,7 +119,17 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
         add("settings", L::Settings, Action::Open(Panel::Settings));
         add("continue", L::Search, Action::Open(Panel::Palette));
         add("allowed-tools", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
-        if zcode {
+        if opencode {
+            add("agents", L::SlashAgents, Action::Open(Panel::Select(session, Selector::Permission)));
+            if chat.status.opencode_agents.iter().any(|agent| agent == "plan") {
+                add("plan", L::SlashAgents, Action::Open(Panel::Select(session, Selector::Permission)));
+            }
+            if chat.status.ready.as_ref().is_some_and(|r| r.capabilities.fork) && chat.status.link == Link::Ready {
+                add("fork", L::ForkChat, Action::Disabled);
+            }
+            add("mention", L::MentionFiles, Action::Prefill(session, "@".into()));
+            add("pwd", L::SlashPath, Action::Open(Panel::Commands(session, Listing::Path)));
+        } else if zcode || qwen {
             add("agents", L::SlashAgents, super::native::Report::Agents.open(session));
             if chat.meta.root.target.is_local() {
                 add("logout", L::UtilityLogout, Action::Disabled);
@@ -146,7 +163,7 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
     }
     if !acp {
         super::native::extend(chat, pane, l, query, &mut list);
-        if !zcode {
+        if !zcode && !qwen && !opencode {
             super::external::extend(chat, l, query, &mut list);
         }
     }
@@ -158,8 +175,12 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
             if !list.iter().any(|cmd| cmd.name() == name)
                 && (if codex {
                     name.starts_with('$')
+                } else if qwen {
+                    matches!(name.as_str(), "compact" | "review")
                 } else if zcode {
                     name == "compact"
+                } else if opencode {
+                    name == "compact" || syntra_core::command::opencode_command_name(name)
                 } else if acp {
                     syntra_core::command::acp_slash_allowed(name)
                 } else {

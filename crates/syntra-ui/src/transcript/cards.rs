@@ -357,8 +357,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let info = self.context.images.iter().rev().find(|j| j.key == key);
         let alt = pick(alt.trim(), self.ui.russian);
         if let Some(error) = info.and_then(|j| j.error.as_deref()) {
-            let external = error == crate::effect::EXTERNAL_IMAGE && matches!(image, ImageSource::Path(_));
-            let title = if external { self.say("Image outside the project", "Изображение вне проекта") } else { unavailable(self.ui, error) };
+            let title = unavailable(self.ui, error);
             let alt = if matches!(&image, ImageSource::Path(path) if path == alt.as_ref()) { alt.rsplit(['/', '\\']).next().unwrap_or_default() } else { alt.as_ref() };
             let label = if alt.is_empty() { title.to_owned() } else { format!("{title} · {}", alt.chars().take(128).collect::<String>()) };
             let reason = Lang(self.ui.russian).image_reason(error);
@@ -369,18 +368,13 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             self.item(Rect::new(x, top, w, 0.), Draw::Fill(self.ui.palette.code, self.px(6.)), None);
             self.y += gap;
             self.descriptive_text(&label, TextRole::Control, self.ui.palette.text, x + gap, width);
-            let detail = match &image {
-                ImageSource::Path(path) if external => path.as_str(),
-                _ => &reason,
-            };
-            self.descriptive_text(detail, TextRole::Caption, self.ui.palette.secondary, x + gap, width);
+            self.descriptive_text(&reason, TextRole::Caption, self.ui.palette.secondary, x + gap, width);
             if matches!(image, ImageSource::Stored { .. } | ImageSource::Path(_)) {
-                let retry = if external { self.say("View image", "Посмотреть изображение") } else { self.say("Retry", "Повторить") };
+                let retry = self.say("Retry", "Повторить");
                 let link = Rect::new(x + gap, self.y, width, self.px(26.));
                 let source = pictures::image(self.block, self.context.root, index, image.clone());
                 let pic = Rc::new(scene::Picture { key, image: source, alt: label });
-                let action = if external { Action::Picture(pic) } else { Action::RetryImage(pic) };
-                self.item(link, Draw::Label(retry.into(), TextRole::Caption, self.ui.palette.blue), Some(action));
+                self.item(link, Draw::Label(retry.into(), TextRole::Caption, self.ui.palette.blue), Some(Action::RetryImage(pic)));
                 self.y += link.h;
                 if let ImageSource::Stored { key: stored, path: Some(_), .. } = &image {
                     let locate = self.say("Locate original", "Указать исходный файл");

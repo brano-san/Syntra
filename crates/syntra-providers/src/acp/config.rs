@@ -61,8 +61,8 @@ pub(super) fn unsafe_mode(s: &str) -> bool {
     )
 }
 
-fn label(agent: AcpAgent, id: &str, name: &str) -> String {
-    if agent == AcpAgent::OpenCode {
+fn label(agent: ProviderKind, id: &str, name: &str) -> String {
+    if agent == ProviderKind::Acp(AcpAgent::OpenCode) {
         if let Some((source, model)) = id.split_once('/') {
             let route = match source.to_ascii_lowercase().as_str() {
                 "ollama" => "Ollama",
@@ -77,7 +77,7 @@ fn label(agent: AcpAgent, id: &str, name: &str) -> String {
 }
 
 impl Catalog {
-    fn parse(agent: AcpAgent, google: bool, v: &Value) -> Result<Self, &'static str> {
+    fn parse(agent: ProviderKind, google: bool, v: &Value) -> Result<Self, &'static str> {
         let find = |category: &str| items(&v["configOptions"]).iter().find(|c| c["category"] == category || c["category"].is_null() && c["id"] == category);
         let unsafe_option = items(&v["configOptions"]).iter().any(|c| {
             if google && c["id"] == "mode" && (c["category"].is_null() || c["category"] == "mode") {
@@ -182,7 +182,7 @@ pub(super) fn absolute(path: &str) -> bool {
     !path.contains(char::is_control) && (path.starts_with('/') || drive(path) || path.starts_with("\\\\"))
 }
 
-fn resource(a: &Attachment, spec: &SessionSpec) -> Option<Value> {
+pub(crate) fn resource(a: &Attachment, spec: &SessionSpec) -> Option<Value> {
     let path = a.source.path.as_ref();
     if a.source.target != spec.cwd.target || !absolute(path) || drive(path) != drive(&spec.cwd.path) || path.starts_with("//") || path.starts_with("\\\\") {
         return None;
@@ -249,7 +249,7 @@ impl AcpAdapter {
         let mut budget = 30 << 20;
         let mut content = vec![json!({"type":"text","text":text})];
         for a in attachments {
-            let supported = self.google.map_or_else(|| self.agent == AcpAgent::OpenCode && (!a.image || self.capabilities.images), |g| g.accepts(a, self.capabilities.images));
+            let supported = self.google.map_or_else(|| self.agent == ProviderKind::Acp(AcpAgent::OpenCode) && (!a.image || self.capabilities.images), |g| g.accepts(a, self.capabilities.images));
             let link = resource(a, &self.spec).filter(|_| supported)?;
             if self.google.is_some() && (a.image || a.media_type.starts_with("audio/") || a.media_type.starts_with("video/") || a.media_type == "application/pdf") {
                 let i = files.iter().position(|(source, _)| source == &a.source)?;
@@ -288,7 +288,7 @@ impl AcpAdapter {
             self.reject(out, Some(message), RejectReason::Unsupported, Some(ACCESS));
             return;
         }
-        if settings.awaiting_catalog || self.agent == AcpAgent::OpenCode && settings.model.is_none() {
+        if settings.awaiting_catalog || self.agent == ProviderKind::Acp(AcpAgent::OpenCode) && settings.model.is_none() {
             self.reject(out, Some(message), RejectReason::Refused, Some(phrase!("Choose the model and provider before sending.", "Перед отправкой выберите модель и поставщика.")));
             return;
         }

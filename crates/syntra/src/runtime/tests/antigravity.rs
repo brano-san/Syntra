@@ -8,8 +8,8 @@ const OTHER: Option<&str> = Some("agy:0000000000000063");
 
 fn start_as(account: Option<u64>) -> (Engine, Arc<Log>, ConnectionId) {
     let (mut e, log) = engine();
-    e.settings.acp.insert(AcpAgent::Antigravity);
-    open(&mut e, A, ProviderKind::ANTIGRAVITY);
+    e.settings.antigravity = true;
+    open(&mut e, A, ProviderKind::Antigravity);
     e.effect(Effect::Reconnect { session: A });
     let connection = e.sessions[&A].connection().unwrap();
     ready(&mut e);
@@ -55,7 +55,7 @@ fn antigravity_quota_probe_between_create_and_spawn_keeps_the_new_chat() {
     for (early, late, kept) in [(None, None, true), (None, Some(SAME), true), (Some(SAME), None, true), (Some(SAME), Some(OTHER), false)] {
         let (mut e, _log, first) = start_as(Some(17));
         observe(&mut e, first, SAME, Health::Ready);
-        open(&mut e, B, ProviderKind::ANTIGRAVITY);
+        open(&mut e, B, ProviderKind::Antigravity);
         e.effect(Effect::Reconnect { session: B });
         let second = e.sessions[&B].connection().unwrap();
         assert!(e.processes[&second].executable.is_none());
@@ -123,8 +123,8 @@ fn antigravity_sign_out_stops_known_accounts_but_not_chats_that_never_had_one() 
 fn antigravity_account_saved_with_the_chat_is_compared_on_reconnect() {
     for (current, issue) in [(Some(17), None), (Some(99), Some(DisconnectReason::AccountMismatch)), (None, Some(DisconnectReason::HistoryUnverified))] {
         let (mut e, _log) = engine();
-        e.settings.acp.insert(AcpAgent::Antigravity);
-        let mut saved = meta(A, ProviderKind::ANTIGRAVITY);
+        e.settings.antigravity = true;
+        let mut saved = meta(A, ProviderKind::Antigravity);
         saved.external_id = Some("thread-1".into());
         saved.history = Arc::new(SessionHistory { account: Some(17), ..Default::default() });
         e.effect(Effect::OpenSession { meta: saved, open: Open::Resume("thread-1".into()) });
@@ -179,7 +179,7 @@ fn antigravity_history_failure_stays_with_its_provider_and_is_not_repeated_on_ev
         let target = Target::wsl("fixture-history", "Test", "mock");
         e.settings.discover_cli_history = true;
         (e.settings.codex, e.settings.claude) = (false, claude);
-        e.settings.acp.insert(AcpAgent::Antigravity);
+        e.settings.antigravity = true;
         e.targets.push(target.clone());
         e.connect(target.clone());
         let generation = e.hosts[&target].generation;
@@ -198,6 +198,6 @@ fn antigravity_history_failure_stays_with_its_provider_and_is_not_repeated_on_ev
         assert_eq!(port.2.load(Ordering::Relaxed), 1);
         let seen = |provider| groups.iter().find(|g| g.provider == provider).map(|g| (g.listing.rows.len(), g.listing.unreadable));
         assert_eq!(seen(ProviderKind::Claude), claude.then_some((1, 0)));
-        assert_eq!(seen(ProviderKind::ANTIGRAVITY), Some(if listing.is_ok() { (1, 0) } else { (0, 1) }));
+        assert_eq!(seen(ProviderKind::Antigravity), Some(if listing.is_ok() { (1, 0) } else { (0, 1) }));
     }
 }

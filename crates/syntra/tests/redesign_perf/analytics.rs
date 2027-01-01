@@ -615,7 +615,7 @@ fn update_notice_at_startup() {
                 frame(&mut scene, &mut screen);
             }
             let tree = scene.accessibility().unwrap();
-            let notice = tree.nodes.iter().find(|n| n.role == Role::Alert && n.name.contains("0.7.0")).unwrap();
+            let notice = tree.nodes.iter().find(|n| n.role == Role::Alert && n.name.contains("Syntra")).unwrap();
             assert!(notice.bounds.x >= 0. && notice.bounds.right() <= w as f32 && notice.bounds.bottom() <= h as f32);
             if name == "offer" {
                 for input in tree.nodes.iter().filter(|n| n.role == Role::Edit && n.focusable) {
@@ -623,7 +623,7 @@ fn update_notice_at_startup() {
                 }
             }
             if name == "notes" {
-                assert!(tree.nodes.iter().any(|n| n.role == Role::Text && n.name.contains(if ru { "группы" } else { "groups" })));
+                assert!(scene.0.take_effects().iter().any(|e| matches!(e, Effect::OpenUrl { url } if url == &format!("{}/releases/tag/v0.7.0", env!("CARGO_PKG_REPOSITORY")))));
             }
             capture(&mut screen, &format!("notice-{w}-{name}"), w, h);
         }

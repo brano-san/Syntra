@@ -65,7 +65,7 @@ impl AcpAdapter {
 
     pub(super) fn delegated_tool(&mut self, v: &Value, out: &mut Outbox) {
         let meta = &v["_meta"];
-        if self.agent == AcpAgent::Vibe && meta["effect_kind"] == "subagent" && identifier(field(meta, "child_session_id")).is_some() {
+        if self.agent == ProviderKind::Acp(AcpAgent::Vibe) && meta["effect_kind"] == "subagent" && identifier(field(meta, "child_session_id")).is_some() {
             self.delegate(field(v, "toolCallId"), identifier(field(meta, "agent")), out);
         }
     }
@@ -83,7 +83,7 @@ impl AcpAdapter {
             OperationStatus::Failed | OperationStatus::Denied => (WorkerStatus::Failed, TurnOutcome::Failed { message: phrase!("The delegated operation failed.", "Поручение агента завершилось ошибкой.").into() }),
             _ => (WorkerStatus::Lost, TurnOutcome::Unknown),
         };
-        if self.agent == AcpAgent::Vibe {
+        if self.agent == ProviderKind::Acp(AcpAgent::Vibe) {
             if let Some(response) = v["_meta"]["response"].as_str().filter(|s| !s.is_empty() && s.len() <= 64 << 10 && !tools::credentials(s)) {
                 out.emit(self.session, scope.clone(), AgentEvent::TextFinished { key: NativeId::unique(), text: response.into() });
             }

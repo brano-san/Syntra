@@ -113,7 +113,7 @@ pub(super) fn execute(cwd: &str, operation: Utility, stop: &AtomicBool) -> Resul
         Utility::Report { provider, description } => save(Path::new(&home), provider, &description)?,
         Utility::Logout(provider) => {
             match provider {
-                ProviderKind::Acp(_) => return Err(invalid("unsupported logout")),
+                ProviderKind::Antigravity | ProviderKind::Acp(_) => return Err(invalid("unsupported logout")),
                 ProviderKind::ZCode => {
                     crate::account::sign_out()?;
                     String::new()

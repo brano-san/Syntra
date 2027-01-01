@@ -18,8 +18,6 @@ pub fn image_path(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, ext)| ["png", "jpg", "jpeg", "ico", "gif", "webp"].iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 
-pub const EXTERNAL_IMAGE: &str = syntra_core::phrase!("Image outside the project. Open it to view it in Syntra.", "Изображение вне проекта. Откройте его для просмотра в Syntra.");
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PhoneRequest {
     Networks,
@@ -88,6 +86,7 @@ pub enum AuthMethod {
     Device,
     Terminal,
     Agent(String),
+    OpenCode(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +113,8 @@ pub struct CliHistory {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    LocalModels { request: u64, target: Target, port: u16, task: syntra_core::opencode::Task },
+    OpenCodeControl { request: u64, target: Target, expected: Option<ConnectionId>, action: syntra_core::opencode::Control },
     Authenticate { request: u64, scope: syntra_core::quota::QuotaScope, method: AuthMethod, executable: String },
     CancelAuthentication { request: u64 },
     PrepareChat { session: SessionId, workspace: WorkspaceId },
@@ -127,7 +128,7 @@ pub enum Effect {
     Utility { request: u64, root: TargetPath, provider: ProviderKind, profile: syntra_core::quota::QuotaProfile, operation: syntra_core::command::Utility },
     LoadTurnUsage { session: SessionId, block: BlockId, request: u64 },
     LoadTurnGit { session: SessionId, block: BlockId, request: u64 },
-    InspectTurn { session: SessionId, block: BlockId, request: u64, native: bool, russian: bool },
+    InspectTurn { session: SessionId, block: BlockId, request: u64, native: bool, russian: bool, rewind: bool },
     ForkSession(Box<ForkRequest>),
     ReviewSession { parent: SessionId, connection: ConnectionId, request: u64, source: NativeId, profile: syntra_core::quota::QuotaProfile, args: String },
     SandboxClaude { session: SessionId, connection: ConnectionId, enforce: bool },
@@ -277,12 +278,17 @@ pub enum MaintenanceFailure {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    LocalModels { request: u64, result: syntra_core::opencode::Report },
+    OpenCodeControl { request: u64, result: Option<(ConnectionId, syntra_core::opencode::Server)> },
     HistoryBackups(Vec<syntra_core::records::HistoryBackup>),
     IconSaved { project: ProjectId, revision: u32, has_icon: bool },
     Authentication { request: u64, result: AuthResult },
     AccountRequired { scope: syntra_core::quota::QuotaScope, required: bool },
     CodexDeprecation { scope: syntra_core::quota::QuotaScope, summary: String, detail: Option<String> },
     AntigravityHealth { scope: syntra_core::quota::QuotaScope, health: syntra_core::maintenance::AntigravityHealth },
+    OpenCodeAgents { scope: syntra_core::quota::QuotaScope, agents: Vec<String> },
+    OpenCodeInventory { scope: syntra_core::quota::QuotaScope, tools: Option<Vec<String>>, skills: Option<Vec<String>>, mcp: Option<Vec<(String, String)>> },
+    QwenInventory { scope: syntra_core::quota::QuotaScope, inventory: syntra_core::records::QwenInventory },
     AuthMethods { scope: syntra_core::quota::QuotaScope, executable: String, methods: Vec<(String, String)> },
     Inventory { request: u64, inventory: syntra_core::maintenance::Inventory },
     Installing { request: u64, event: syntra_core::maintenance::InstallProgress },
@@ -358,7 +364,6 @@ pub enum Update {
     GalleryIndex { request: u64, entries: Option<Vec<ImageLocation>> },
     GalleryPage { request: u64, pictures: Vec<GalleryImage> },
     Image { key: u64, image: Result<DecodedImage, String> },
-    ExternalImage { key: u64, file: TargetPath },
     FileImage { key: u64, file: Arc<ImageFile>, image: DecodedImage },
     AttachmentPreview { key: u64, bytes: usize, image: Result<DecodedImage, String> },
     ImageStored { session: SessionId, key: NativeId, error: Option<String> },

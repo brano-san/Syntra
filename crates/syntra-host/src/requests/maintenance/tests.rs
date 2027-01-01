@@ -7,9 +7,32 @@ fn report() -> Report {
 }
 
 #[test]
+fn qwen_uses_the_official_npm_package_and_checks_the_cli_version() {
+    let provider = ProviderKind::Qwen;
+    assert_eq!(parse_version(provider, b"0.36.0\r\n").as_deref(), Some("0.36.0"));
+    assert!(parse_version(provider, b"v24.19.0\n").is_none());
+    assert!(parse_version(provider, b"0.36.0\nunexpected").is_none());
+    assert!(provider.cli_below_minimum("0.33.1"));
+    for windows in [false, true] {
+        use syntra_core::maintenance::Installer;
+        assert_eq!(Installer::Npm.command(provider, windows), Some("npm install -g @qwen-code/qwen-code@latest"));
+        assert!(Installer::Official.command(provider, windows).is_none());
+        assert!(Installer::WinGet.command(provider, windows).is_none());
+    }
+    let manifest = br#"{"name":"@qwen-code/qwen-code","version":"0.36.0","bin":{"qwen":"cli-entry.js"}}"#;
+    assert_eq!(npm::published(provider, manifest).as_deref(), Some("0.36.0"));
+    for invalid in [r#"{"name":"qwen-code","version":"0.36.0","bin":{"qwen":"cli-entry.js"}}"#, r#"{"name":"@qwen-code/qwen-code","version":"0.36.0","bin":{"qwen":"../cli-entry.js"}}"#] {
+        assert!(npm::published(provider, invalid.as_bytes()).is_none());
+    }
+    let ticket = Ticket { provider, executable: "qwen".into(), method: Method::Npm, installed: "0.33.1".into(), latest: "0.36.0".into(), channel: "latest".into() };
+    let base = Launch { program: Program::Path("node".into()), args: vec!["npm-cli.js".into()], cwd: "/tmp".into(), env: vec![] };
+    assert_eq!(npm::cache_command(&base, &ticket).unwrap().args, ["npm-cli.js", "cache", "add", "@qwen-code/qwen-code@0.36.0"]);
+}
+
+#[test]
 fn accepts_only_identifiable_versions_without_command_output() {
-    assert_eq!(parse_version(ANTIGRAVITY, b"1.6.7\n").as_deref(), Some("1.6.7"));
-    assert_eq!(parse_version(ANTIGRAVITY, b"1.6.7\nadditional output"), None);
+    assert_eq!(parse_version(ProviderKind::Antigravity, b"1.6.7\n").as_deref(), Some("1.6.7"));
+    assert_eq!(parse_version(ProviderKind::Antigravity, b"1.6.7\nadditional output"), None);
     assert_eq!(parse_version(ProviderKind::ZCode, b"0.18.4\n").as_deref(), Some("0.18.4"));
     assert_eq!(parse_version(ProviderKind::ZCode, b"v24.19.0\n"), None);
     assert_eq!(parse_version(ProviderKind::ZCode, b"0.18.4\nprivate\n"), None);

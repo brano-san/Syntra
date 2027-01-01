@@ -327,6 +327,9 @@ fn render(stage: &mut Stage, pages: Vec<Page>, ru: bool, dark: bool, name: &str,
     snap.layout = Some(Layout::try_from(LayoutState { root: Some(root), focused: Some(PaneId(1)), ..Default::default() }).unwrap());
     reading.0.update(Update::Loaded(Box::new(snap)));
     stage.screen.prepare(&mut reading);
+    if name.starts_with("quota-error") {
+        reading.event(Event::Focus(false), &mut stage.desk);
+    }
     let mut streaming = Vec::new();
     for b in batches {
         if name.ends_with("-stream") {
@@ -464,6 +467,12 @@ fn render(stage: &mut Stage, pages: Vec<Page>, ru: bool, dark: bool, name: &str,
         stage::png(fs::File::create(dir.join(format!("{name}.png"))).unwrap(), size.0, size.1, &pixels);
     }
     if name.starts_with("quota-error") {
+        let working = if ru { "В работе  0" } else { "Working  0" };
+        assert!(stage::has(&tree, Role::Button, working));
+        reading.event(Event::Focus(true), &mut stage.desk);
+        stage.screen.prepare(&mut reading);
+        let tree = reading.accessibility().unwrap();
+        assert!(!stage::has(&tree, Role::Button, working));
         let label = if ru { "Показать лимиты" } else { "View usage limits" };
         assert_eq!(stage::count(&tree, Role::Button, label), 1);
         assert!(!stage::has(&tree, Role::Text, "Codex could not finish the turn"));

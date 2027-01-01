@@ -289,8 +289,8 @@ fn layout_uses_display_names_but_preserves_original_model_ids() {
         (ProviderKind::Claude, "claude-sonnet-4-5-20250929", "Sonnet 4.5"),
         (ProviderKind::Claude, "claude-3-5-haiku-20241022", "Haiku 3.5"),
         (ProviderKind::Claude, "Claude Opus 4.5", "Opus 4.5"),
-        (ProviderKind::ANTIGRAVITY, "Claude Opus 4.5", "Claude Opus 4.5"),
-        (ProviderKind::ANTIGRAVITY, "claude-sonnet-4-5", "Claude Sonnet 4.5"),
+        (ProviderKind::Antigravity, "Claude Opus 4.5", "Claude Opus 4.5"),
+        (ProviderKind::Antigravity, "claude-sonnet-4-5", "Claude Sonnet 4.5"),
         (ProviderKind::Codex, "gpt-5.3-codex", "GPT-5.3 Codex"),
         (ProviderKind::Claude, "acme-test-3", "acme-test-3"),
     ];

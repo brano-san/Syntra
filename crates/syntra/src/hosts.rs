@@ -356,18 +356,23 @@ impl Hosts {
         cancel.check()?;
         let installer = matches!(request, Request::ReviewedInstall { .. });
         let (handle, requests) = self.reach(target)?;
-        let timeout = match &request {
-            Request::Utility { operation: syntra_core::command::Utility::Cloud { .. }, .. } => Duration::from_secs(610),
-            request if request.requires_npm_protection() || matches!(request, Request::ReviewedInstall { installer: syntra_core::maintenance::Installer::Npm, .. }) => syntra_core::maintenance::NPM_STAGE_TIMEOUT + Duration::from_secs(120),
-            Request::Maintenance { .. } | Request::ReviewedInstall { .. } | Request::Install { .. } => Duration::from_secs(240),
-            _ => REPLY_WAIT,
-        };
+        let timeout = Self::request_timeout(&request);
         let copies = matches!(&request, Request::Utility { operation, .. } if operation.creates_copy());
         let id = handle.request(request);
         if copies {
             return Self::settle(&handle, id, &requests.expect(id), cancel, COPY_WAIT);
         }
         Self::wait(&handle, id, &requests.register(id, installer), cancel, timeout, progress)
+    }
+
+    fn request_timeout(request: &Request) -> Duration {
+        match request {
+            Request::LocalModels { task, .. } => task.operation_timeout() + REPLY_WAIT,
+            Request::Utility { operation: syntra_core::command::Utility::Cloud { .. }, .. } => Duration::from_secs(610),
+            request if request.requires_npm_protection() || matches!(request, Request::ReviewedInstall { installer: syntra_core::maintenance::Installer::Npm, .. }) => syntra_core::maintenance::NPM_STAGE_TIMEOUT + Duration::from_secs(120),
+            Request::Maintenance { .. } | Request::ReviewedInstall { .. } | Request::Install { .. } => Duration::from_secs(240),
+            _ => REPLY_WAIT,
+        }
     }
 
     pub fn upload(&self, target: &Target, path: String, bytes: Vec<u8>, create_new: bool, cancel: &Cancellation) -> Result<Reply> {

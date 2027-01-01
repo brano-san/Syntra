@@ -3,7 +3,7 @@ use syntra_gfx::testing::TestText;
 
 #[test]
 fn sign_in_details_wrap_next_to_or_above_the_button_without_losing_a_word() {
-    let scope = QuotaScope { provider: ProviderKind::ANTIGRAVITY, target: Target::Local, login: None };
+    let scope = QuotaScope { provider: ProviderKind::Antigravity, target: Target::Local, login: None };
     let detail = "Используется окружение CLI. Запросы к API могут оплачиваться отдельно.";
     let item = Item::new("Использовать настроенный ключ Gemini API", A::Authenticate(Box::new(scope), AuthMethod::Agent("gemini-api-key".into()))).help(detail);
     for (width, text_scale) in [(320., 1.), (420., 1.), (420., 1.5), (700., 1.), (1100., 1.)] {

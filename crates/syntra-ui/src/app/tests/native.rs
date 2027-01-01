@@ -79,13 +79,13 @@ fn an_unavailable_file_dialog_is_reported_and_a_cancelled_one_is_not() {
     let mut cx = Window::default();
     a.run(Action::Add(None), Rect::default(), &mut cx);
     a.event(Event::Picked { token: cx.token, paths: Vec::new() }, &mut cx);
-    assert!(a.toast.is_none() && a.requests.is_empty());
+    assert!(a.notification_host.toast.is_none() && a.requests.is_empty());
     a.run(Action::Add(None), Rect::default(), &mut cx);
     let token = cx.token;
     a.event(Event::PickFailed { token: token + 1 }, &mut cx);
-    assert!(a.toast.is_none() && !a.requests.is_empty());
+    assert!(a.notification_host.toast.is_none() && !a.requests.is_empty());
     a.event(Event::PickFailed { token }, &mut cx);
-    assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::NoSystemDialog));
+    assert_eq!(a.notification_host.toast.as_ref().unwrap().0, a.lang().t(L::NoSystemDialog));
     assert!(a.requests.is_empty());
 }
 
@@ -304,6 +304,10 @@ fn context_button_opens_the_same_local_report_by_mouse_keyboard_and_slash() {
         for provider in ProviderKind::ALL {
             let mut a = scene(1);
             a.settings.zcode = provider == ProviderKind::ZCode;
+            a.settings.antigravity = provider == ProviderKind::Antigravity;
+            if let ProviderKind::Acp(agent) = provider {
+                a.settings.acp.insert(agent);
+            }
             a.settings.language = language;
             let id = a.current().unwrap();
             let c = a.chats.get_mut(&id).unwrap();
@@ -351,6 +355,10 @@ fn context_handles_unknown_zero_overflow_pending_and_reported_models() {
     for provider in ProviderKind::ALL {
         let mut a = scene(1);
         a.settings.zcode = provider == ProviderKind::ZCode;
+        a.settings.antigravity = provider == ProviderKind::Antigravity;
+        if let ProviderKind::Acp(agent) = provider {
+            a.settings.acp.insert(agent);
+        }
         let id = a.current().unwrap();
         a.chats.get_mut(&id).unwrap().meta.provider = provider;
         let action = suggestions::Report::Context.open(id);
@@ -507,14 +515,14 @@ fn copy_distinguishes_invalid_numbers_missing_replies_and_failed_clipboard_write
             invoke_with(&mut a, command, &mut cx);
             assert_eq!(cx.copied, "sentinel");
             assert!(cx.announcement.is_empty());
-            let message = &a.toast.as_ref().unwrap().0;
+            let message = &a.notification_host.toast.as_ref().unwrap().0;
             assert!(message.contains(hint), "{command}: {message}");
             assert_ne!(message, a.lang().t(L::Clipboard));
             assert_eq!(a.chats[&id].editor.draft.text, command);
         }
         cx.clipboard_failed = true;
         invoke_with(&mut a, "/copy", &mut cx);
-        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::Clipboard));
+        assert_eq!(a.notification_host.toast.as_ref().unwrap().0, a.lang().t(L::Clipboard));
         assert_eq!(cx.copied, "sentinel");
         assert_eq!(a.chats[&id].editor.draft.text, "/copy");
     }

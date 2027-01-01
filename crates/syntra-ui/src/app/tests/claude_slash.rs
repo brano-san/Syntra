@@ -1,5 +1,23 @@
 use super::*;
 
+#[test]
+fn qwen_review_requires_confirmation_and_rejects_unscoped_options() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    a.settings.acp.insert(AcpAgent::Qwen);
+    let chat = a.chats.get_mut(&id).unwrap();
+    chat.meta.provider = ProviderKind::Qwen;
+    chat.status.turn = None;
+    let conn = chat.status.connection.unwrap();
+    chat.commands = Some((conn, vec!["review".into()]));
+    chat.editor.insert("/review", false);
+    a.confirm_slash(id, conn, "review", &mut Window::default());
+    let p = a.popup.as_ref().unwrap();
+    assert!(matches!(p.kind, Panel::ConfirmedSlash(_)));
+    assert_eq!(p.entries[p.selected].action, Action::Dismiss);
+    assert!(syntra_core::command::confirmed_slash_invocation(ProviderKind::Qwen, "/review --fix").is_none());
+}
+
 const TEXT: &str = "/orchard:check  \"имя файла\" --local\nстрока 2";
 
 fn review() -> (App, SessionId, Action) {
@@ -41,7 +59,7 @@ fn command_refusal_reports_the_specific_blocker_and_preserves_input() {
                 }
             }
             a.confirm_slash(id, conn, "orchard:check", &mut Window::default());
-            let text = &a.toast.as_ref().unwrap().0;
+            let text = &a.notification_host.toast.as_ref().unwrap().0;
             assert!(text.contains(if russian { ru } else { en }), "{text}");
             assert!(!text.contains("--local") && a.popup.is_none());
             assert_eq!(a.chats[&id].editor.draft.text, TEXT);
@@ -115,7 +133,7 @@ fn acp_slash_with_leading_whitespace_never_reaches_submission() {
     app.take_effects();
     assert!(app.dispatch_slash(id, &mut Window::default()));
     assert_eq!(app.chats[&id].editor.draft.text, "  /review");
-    assert!(app.toast.is_some() && app.chats[&id].pending.is_none());
+    assert!(app.notification_host.toast.is_some() && app.chats[&id].pending.is_none());
 }
 
 #[test]

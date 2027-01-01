@@ -158,7 +158,7 @@ impl App {
             draft_revision: 0,
             text: text.clone(),
             attachments: attachments.clone(),
-            settings: chat.next_settings(models::catalogue(&self.setup, &chat.meta)),
+            settings: chat.next_settings(models::chat_catalogue(&self.setup, chat)),
             steer: None,
         };
         let connection = chat.status.connection;
@@ -194,7 +194,7 @@ impl App {
         let session = submission.session;
         let Some(c) = self.chats.get_mut(&session) else { return };
         let busy = c.must_queue();
-        let models = models::catalogue(&self.setup, &c.meta);
+        let models = models::chat_catalogue(&self.setup, c);
         if self.closing
             || busy != queue
             || connection != c.status.connection

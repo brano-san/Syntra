@@ -103,7 +103,7 @@ impl App {
                 )
                 .decor(Decor::Footnote),
             );
-            let draft = if recipient.is_some_and(|r| r.provider == ProviderKind::ANTIGRAVITY) {
+            let draft = if recipient.is_some_and(|r| r.provider == ProviderKind::Antigravity) {
                 say("Create draft · CLI policy", "Создать черновик · По правилам CLI")
             } else {
                 say("Create draft · Ask for approval", "Создать черновик · Запрашивать разрешения")

@@ -36,6 +36,66 @@ fn answer(a: &mut App, id: SessionId, block: u32, text: &str) {
     c.questions.edited(BlockId(block), 0);
 }
 
+fn submitted_qwen_form(blocking: bool) -> (App, SessionId, ApprovalId) {
+    let mut a = scene(1);
+    a.settings.acp.insert(AcpAgent::Qwen);
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.provider = ProviderKind::Qwen;
+    let approval = ApprovalId { connection: c.status.connection.unwrap(), serial: 12 };
+    let items = vec![question("0", "Which?")];
+    let request = ApprovalRequest { id: approval, operation: None, blocking, reason: None, subject: ApprovalSubject::Questions(items.clone()), options: vec![ApprovalOption { id: "accept".into(), kind: ApprovalChoice::Answer, detail: None }] };
+    c.questions.receive(&QuestionChange::Asked { block: BlockId(1), key: request.question_key(), request: Some(approval), items: items.into(), form: true });
+    c.status.approvals.push(PendingApproval { request, block: BlockId(1), worker: None, answered: false, failures: 0 });
+    answer(&mut a, id, 1, "saved");
+    a.take_effects();
+    a.submit_question(id, BlockId(1));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Agent(CommandEnvelope { command: AgentCommand::ResolveApproval { id, .. }, .. }) if *id == approval)));
+    (a, id, approval)
+}
+
+fn qwen_vote_change(a: &mut App, id: SessionId, approval: ApprovalId, status: SessionStatus) {
+    let from = a.chats[&id].revision;
+    let changes = Arc::new(vec![Change::Question(QuestionChange::Failed(approval)), Change::Status(Box::new(status))]);
+    a.update(Update::Session(Batch { session: id, from, through: from + 1, changes }));
+    while !a.queue.is_empty() {
+        a.drain();
+    }
+    frame(a, 1100.);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_) | Effect::Submit(_) | Effect::Enqueue { .. })));
+}
+
+#[test]
+fn qwen_pending_vote_keeps_answers_until_an_explicit_retry() {
+    let (mut a, id, approval) = submitted_qwen_form(true);
+    let mut status = a.chats[&id].status.clone();
+    status.approvals[0].answered = false;
+    status.approvals[0].failures += 1;
+    qwen_vote_change(&mut a, id, approval, status);
+    assert_eq!(a.chats[&id].questions.input(BlockId(1), 0).unwrap().draft.text, "saved");
+    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Button && n.name == "Повторить"));
+    a.submit_question(id, BlockId(1));
+    assert!(a.take_effects().is_empty());
+    a.question_action(id, BlockId(1), Op::Send(Some(approval)));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Agent(CommandEnvelope { command: AgentCommand::ResolveApproval { id, answers, .. }, .. }) if *id == approval && answers.0["0"] == ["saved"])));
+}
+
+#[test]
+fn qwen_removes_externally_resolved_forms_but_keeps_uncertain_answers() {
+    for (blocking, lost) in [(true, false), (true, true), (false, false)] {
+        let (mut a, id, approval) = submitted_qwen_form(blocking);
+        let mut status = a.chats[&id].status.clone();
+        status.approvals.clear();
+        if lost {
+            status.connection = None;
+            status.link = Link::Lost { reason: DisconnectReason::ProcessExited, detail: String::new(), resumable: true };
+        }
+        qwen_vote_change(&mut a, id, approval, status);
+        let saved = a.chats[&id].questions.input(BlockId(1), 0).map(|editor| editor.draft.text.as_str());
+        assert_eq!(saved, (lost || !blocking).then_some("saved"));
+    }
+}
+
 #[test]
 fn an_answer_to_a_withdrawn_question_is_shown_before_it_becomes_a_message() {
     let (mut a, id) = quiet();

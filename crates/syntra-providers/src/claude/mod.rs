@@ -691,7 +691,7 @@ impl Adapter for ClaudeAdapter {
                     self.control(out, Control::Remote(request, enabled), json!({"subtype":"remote_control","enabled":enabled}));
                 }
             }
-            AgentCommand::Codex { .. } => self.reject(out, None, RejectReason::Unsupported, None),
+            AgentCommand::Codex { .. } | AgentCommand::OpenCodeCompact { .. } => self.reject(out, None, RejectReason::Unsupported, None),
             AgentCommand::Compact => {
                 if !self.supports_slash("compact") {
                     self.reject(out, None, RejectReason::Unsupported, Some(SLASH_EXPIRED))

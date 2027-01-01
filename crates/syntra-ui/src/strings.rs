@@ -34,6 +34,7 @@ Phone:"Phone summary","Сводка на телефоне";
 TurnUsage:"Token usage for this turn","Расход за ход";
 TurnMetrics:"Turn metrics","Статистика хода";
 ForkAt:"Fork after this turn…","Ветка после этого хода…";
+RewindAt:"Rewind before this turn…","Вернуться к началу хода…";
 ForkChat:"Fork conversation","Создать ветку чата";
 BranchChat:"Fork with a name [name]","Создать ветку чата [название]";
 BackgroundChat:"Fork in the background [prompt]","Создать фоновую ветку [запрос]";
@@ -116,6 +117,10 @@ CodexFeedback:"Feedback · save locally or --send text","Отзыв · сохр�
 UtilityReport:"Save feedback locally [description]","Сохранить отзыв локально [описание]";
 UtilityCloud:"Run a separate cloud task [prompt]","Запустить отдельную облачную задачу [запрос]";
 UtilityEnvironment:"Cloud environment [ID | default]","Облачная среда [ID | default]";
+OpenCodeTools:"OpenCode controls","Управление OpenCode";
+OpenCodeAgent:"Agent instructions","Инструкции агента";
+OpenCodePort:"Local Ollama port","Локальный порт Ollama";
+OpenCodePull:"Download model by name","Скачать модель по имени";
 UtilityDaemon:"Codex daemon [version | stop]","Служба Codex [version | stop]";
 UtilityTree:"Create a Git worktree [name]","Создать рабочую копию Git [имя]";
 UtilityPrompt:"Expand a saved prompt","Развернуть сохранённый шаблон";

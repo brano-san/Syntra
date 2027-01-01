@@ -8,9 +8,9 @@ fn paste_reports_a_failed_read_but_ignores_empty_and_stale_replies() {
         key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
         let content = ClipboardContent { failed, ..Default::default() };
         a.event(Event::Clipboard { token: cx.token, content }, &mut cx);
-        assert_eq!(a.toast.take().map(|t| t.0), failed.then(|| a.lang().t(L::ClipboardRead).to_owned()));
+        assert_eq!(a.notification_host.toast.take().map(|t| t.0), failed.then(|| a.lang().t(L::ClipboardRead).to_owned()));
         a.event(Event::Clipboard { token: cx.token, content: ClipboardContent { failed: true, ..Default::default() } }, &mut cx);
-        assert!(a.toast.is_none());
+        assert!(a.notification_host.toast.is_none());
     }
 }
 use syntra_core::document::BlockMeta;
@@ -169,7 +169,7 @@ fn message_and_code_copy_keep_the_original_bytes_and_report_only_successful_writ
         assert!(a.copied.is_none());
         assert_eq!(cx.copied, CODE);
         assert!(cx.announcement.is_empty());
-        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::Clipboard));
+        assert_eq!(a.notification_host.toast.as_ref().unwrap().0, a.lang().t(L::Clipboard));
     }
 }
 
@@ -360,7 +360,7 @@ fn attachment_checks_are_bound_to_one_request_and_never_resubmit_after_a_failure
             assert_eq!(sub.text.as_ref(), PROMPT);
         } else {
             assert!(effects.is_empty());
-            assert!(a.toast.as_ref().unwrap().0.contains("Вложение недоступно"));
+            assert!(a.notification_host.toast.as_ref().unwrap().0.contains("Вложение недоступно"));
         }
         assert_draft(&a, id, &draft);
     }
@@ -555,7 +555,7 @@ fn feedback07_table_copy_feedback_requires_a_successful_clipboard_write_in_both_
             assert_eq!(cx.copied, literal);
             assert_eq!(app.copied.map(|(r, _)| r), (!failed).then_some(copy.bounds));
             if failed {
-                assert_eq!(app.toast.as_ref().unwrap().0, app.lang().t(L::Clipboard));
+                assert_eq!(app.notification_host.toast.as_ref().unwrap().0, app.lang().t(L::Clipboard));
             }
         }
         cx.clipboard_failed = false;

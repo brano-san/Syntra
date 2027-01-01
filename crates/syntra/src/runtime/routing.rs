@@ -32,7 +32,11 @@ pub(super) const SETTINGS_CHANGED: &str =
     phrase!("Chat settings changed before sending. Review the model, reasoning effort and permissions, then resend.", "Настройки чата изменились до отправки. Проверьте модель, уровень усилия и разрешения, затем отправьте сообщение заново.");
 
 pub(super) fn settings_changed(current: &ProviderSettings, chosen: &ProviderSettings) -> bool {
-    current.model.is_some() && chosen.model != current.model || current.effort.as_deref().is_some_and(|e| e != "default") && chosen.effort != current.effort || current.permissions != chosen.permissions || current.fast != chosen.fast
+    current.model.is_some() && chosen.model != current.model
+        || current.effort.as_deref().is_some_and(|e| e != "default") && chosen.effort != current.effort
+        || current.permissions != chosen.permissions
+        || current.fast != chosen.fast
+        || current.opencode_agent != chosen.opencode_agent
 }
 
 impl Engine {
@@ -171,7 +175,9 @@ impl Engine {
             self.reject_with(id, None, RejectReason::Refused, MISSING_SESSION);
             return;
         };
-        let refusal = if self.signing_in(&s.scope()) {
+        let refusal = if s.meta.provider.is_opencode() && s.connection().and_then(|c| self.processes.get(&c)).is_some_and(|p| p.opencode_path.as_deref() != self.settings.provider_path(p.scope.provider, &p.scope.target)) {
+            Some(SETTINGS_CHANGED)
+        } else if self.signing_in(&s.scope()) {
             Some(authentication::LOGIN_PENDING)
         } else if self.updating(s.meta.provider, &s.meta.root.target) {
             Some(maintenance_message())
@@ -306,7 +312,7 @@ impl Engine {
                 return;
             }
         }
-        if let Some(pending) = s.pending.as_mut().filter(|p| s.meta.provider == ProviderKind::ANTIGRAVITY && !p.submission.attachments.is_empty()) {
+        if let Some(pending) = s.pending.as_mut().filter(|p| matches!(s.meta.provider, ProviderKind::Antigravity | ProviderKind::Qwen) && !p.submission.attachments.is_empty()) {
             match pending.media {
                 MediaPreparation::Initial => {
                     match self.pool.prepare_media(id, conn, &s.meta.root.target, &pending.submission.attachments) {
@@ -365,6 +371,14 @@ impl Engine {
         if let MediaPreparation::Ready(files) = media {
             p.adapter.stage_media(message.clone(), files);
         }
+        let mut command = command;
+        if p.scope.provider.is_opencode() {
+            if let AgentCommand::Send { text, settings, .. } = &mut command {
+                if let Some(instruction) = self.settings.opencode.instruction(&p.scope.target, settings.opencode_agent.as_deref()) {
+                    *text = format!("{instruction}\n\n{text}").into();
+                }
+            }
+        }
         p.adapter.command(self.ms, id, command, &mut out);
         if !out.events.iter().any(|r| r.session == id && matches!(&r.event, AgentEvent::CommandRejected { message: Some(key), .. } if *key == message)) {
             self.replace_wait(id);
@@ -419,7 +433,20 @@ impl Engine {
                 self.emit(Update::CommandResult { session: id, connection, request: *request, rows: None });
                 return;
             }
-            AgentCommand::Compact if s.state.status().compacting || s.state.status().turn.is_some() || !s.state.status().approvals.is_empty() || s.pending.is_some() || s.waiting.is_some() || s.meta.archived || self.queues.contains_key(&id) => Some(RejectReason::Busy),
+            AgentCommand::OpenCodeCompact { model }
+                if !s.meta.provider.is_opencode()
+                    || s.meta.settings.awaiting_catalog
+                    || s.meta.settings.model.as_ref() != Some(model)
+                    || self.processes.get(&connection).is_none_or(|p| p.opencode_path.as_deref() != self.settings.provider_path(p.scope.provider, &p.scope.target)) =>
+            {
+                self.reject_with(id, None, RejectReason::Refused, SETTINGS_CHANGED);
+                return;
+            }
+            AgentCommand::Compact | AgentCommand::OpenCodeCompact { .. }
+                if s.state.status().compacting || s.state.status().turn.is_some() || !s.state.status().approvals.is_empty() || s.pending.is_some() || s.waiting.is_some() || s.meta.archived || self.queues.contains_key(&id) =>
+            {
+                Some(RejectReason::Busy)
+            }
             AgentCommand::Interrupt { turn } if !s.during(turn) => Some(RejectReason::StaleTurn),
             AgentCommand::Interrupt { .. } if !s.state.status().stop_unconfirmed && s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) => Some(RejectReason::Busy),
             AgentCommand::ResolveApproval { id, option, .. } if id.connection != connection || !s.state.status().approvals.iter().any(|p| p.request.id == *id && !p.answered && p.request.options.iter().any(|o| o.id == *option)) => Some(RejectReason::StaleApproval),
@@ -498,6 +525,26 @@ impl Engine {
     }
 
     pub(super) fn route(&mut self, conn: ConnectionId, out: Outbox) {
+        if let Some(inventory) = out.qwen_inventory {
+            if let Some(p) = self.processes.get(&conn).filter(|p| p.scope.provider == ProviderKind::Qwen && p.catalog_owner && !p.retired && p.opencode_path.as_deref() == self.settings.provider_path(p.scope.provider, &p.scope.target)) {
+                self.emit(Update::QwenInventory { scope: p.scope.clone(), inventory });
+            }
+        }
+        if let Some((request, report)) = out.opencode_control {
+            if let Some(p) = self.processes.get_mut(&conn).filter(|p| p.control.as_ref().is_some_and(|c| c.0 == request)) {
+                p.control = None;
+                let result = report.filter(|_| !p.retired && p.opencode_path.as_deref() == self.settings.provider_path(p.scope.provider, &p.scope.target)).map(|r| (conn, r));
+                self.emit(Update::OpenCodeControl { request, result });
+            }
+        }
+        if let Some(inventory) = out.opencode_inventory {
+            if let Some(p) = self.processes.get(&conn).filter(|p| p.scope.provider.is_opencode() && p.catalog_owner && !p.retired && p.opencode_path.as_deref() == self.settings.provider_path(p.scope.provider, &p.scope.target)) {
+                self.emit(Update::OpenCodeInventory { scope: p.scope.clone(), tools: inventory.tools, skills: inventory.skills, mcp: inventory.mcp });
+            }
+        }
+        if let Some((request, history)) = out.opencode_history {
+            self.finish_opencode_import(conn, request, history);
+        }
         let mut journal = Vec::new();
         let mut attached = Vec::new();
         let mut stopping = Vec::new();
@@ -540,6 +587,15 @@ impl Engine {
                 self.save_history(id);
             }
         }
+        for (session, id, ok) in out.opencode_receipts {
+            if let Some(slot) = self.sessions.get_mut(&session).filter(|s| s.connection() == Some(conn) && s.meta.provider.is_opencode()) {
+                if ok {
+                    slot.state.approval_written(id)
+                } else {
+                    slot.state.approval_withdrawn(id)
+                }
+            }
+        }
         for (session, request) in out.confirmed_input {
             if let Some(slot) = self.sessions.get_mut(&session).filter(|s| s.connection() == Some(conn)) {
                 slot.state.confirm_input(request);
@@ -552,6 +608,7 @@ impl Engine {
                 AgentEvent::ApprovalResolved { id, resolution } => Some((r.session, *id, *resolution)),
                 _ => None,
             })
+            .chain(out.qwen_vote)
             .collect();
         for routed in out.events {
             if self.review_event(conn, &routed) {
@@ -612,6 +669,7 @@ impl Engine {
                         self.emit(Update::ProviderCommands { session: id, connection: conn, revision: p.adapter.slash_revision(), names });
                         continue;
                     }
+                    AgentEvent::ModelsListed { .. } if self.processes.get(&conn).is_some_and(|p| p.scope.provider.is_opencode()) => {}
                     AgentEvent::Quota(_) | AgentEvent::ModelsListed { .. } => {
                         self.account(conn, routed.event);
                         continue;
@@ -636,7 +694,7 @@ impl Engine {
                 None
             };
             let refresh = (routed.scope == Scope::Foreground && matches!(&routed.event, AgentEvent::SettingsApplied(_) | AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { .. }, .. }))
-                .then(|| self.sessions.get(&id).filter(|s| s.meta.provider == ProviderKind::ANTIGRAVITY && s.connection() == Some(conn)).map(|s| s.scope()))
+                .then(|| self.sessions.get(&id).filter(|s| s.meta.provider == ProviderKind::Antigravity && s.connection() == Some(conn)).map(|s| s.scope()))
                 .flatten();
             self.apply(id, routed.scope, routed.event);
             if let Some(scope) = refresh {
@@ -647,6 +705,25 @@ impl Engine {
             }
             if let Some(wait) = interrupted {
                 self.interrupted(wait);
+            }
+        }
+        if let Some((id, inventory)) = out.qwen_workspace {
+            if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.meta.provider == ProviderKind::Qwen && s.connection() == Some(conn)) {
+                s.state.qwen_workspace(conn, inventory);
+            }
+        }
+        if let Some((id, cursor)) = out.qwen_cursor {
+            if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.meta.provider == ProviderKind::Qwen && s.connection() == Some(conn)) {
+                s.state.qwen_checkpoint(conn, cursor);
+                Arc::make_mut(&mut s.meta.history).qwen_cursor = s.state.status().qwen_cursor.clone();
+            }
+        }
+        for &(session, approval, resolution) in &replies {
+            if resolution != ApprovalResolution::Withdrawn && out.qwen_vote.is_none() {
+                if let Some(slot) = self.sessions.get_mut(&session).filter(|s| s.meta.provider == ProviderKind::Qwen && s.connection() == Some(conn)) {
+                    slot.state.approval_written(approval);
+                    slot.state.confirm_input(approval);
+                }
             }
         }
         if let Some((session, title)) = out.title {
@@ -781,6 +858,9 @@ impl Engine {
             self.apply(id, Scope::Foreground, AgentEvent::Context(saved.usage));
         }
         if let Some(slot) = self.sessions.get_mut(&id) {
+            if slot.meta.history.opencode_recovery.is_some() {
+                Arc::make_mut(&mut slot.meta.history).opencode_recovery = None;
+            }
             slot.refresh_context = slot.meta.provider == ProviderKind::Claude && matches!(slot.open, Open::Resume(_));
         }
         self.bind(id, external);
@@ -799,7 +879,7 @@ impl Engine {
             *capabilities = ready.capabilities;
         }
         let scope = p.scope.clone();
-        if scope.provider == ProviderKind::ANTIGRAVITY && p.probe_until.is_some() {
+        if scope.provider == ProviderKind::Antigravity && p.probe_until.is_some() {
             if p.catalog_owner {
                 self.refresh_process(conn, scope);
             } else {
@@ -807,7 +887,7 @@ impl Engine {
             }
             return;
         }
-        if scope.provider.is_acp() && p.probe_until.is_some() {
+        if (scope.provider.uses_acp() || scope.provider == ProviderKind::Qwen) && p.probe_until.is_some() {
             if p.catalog_owner {
                 let setup = p.setup.clone();
                 self.emit(Update::Setup { login: None, target: scope.target, provider: scope.provider, setup });
@@ -819,7 +899,7 @@ impl Engine {
             let setup = p.setup_status();
             self.emit(Update::Setup { login: scope.login, target: scope.target.clone(), provider: scope.provider, setup });
         }
-        if matches!(scope.provider, ProviderKind::Claude | ProviderKind::ANTIGRAVITY) {
+        if matches!(scope.provider, ProviderKind::Claude | ProviderKind::Antigravity) {
             self.refresh_process(conn, scope);
         }
     }
@@ -937,7 +1017,9 @@ impl Engine {
         if let Some((Some(id), Some(key), approval)) = p.writing.take() {
             if let Some(session) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) {
                 if let Some(approval) = approval {
-                    session.state.approval_written(approval);
+                    if !session.meta.provider.is_opencode() && session.meta.provider != ProviderKind::Qwen {
+                        session.state.approval_written(approval);
+                    }
                     self.decision(id, approval, DecisionStep::Written);
                 } else {
                     self.apply(id, Scope::Foreground, AgentEvent::MessageSent { key: key.clone() });
@@ -969,19 +1051,29 @@ impl Engine {
         let Some(p) = self.processes.get_mut(&conn) else { return };
         let scope = p.scope.clone();
         match event {
+            AgentEvent::OpenCodeAgents(agents) if scope.provider.is_opencode() && p.catalog_owner => {
+                let complete = p.probe_until.is_some() && p.opencode_import.is_none();
+                self.emit(Update::OpenCodeAgents { scope, agents });
+                if complete {
+                    self.finish_probe(conn)
+                }
+            }
             AgentEvent::ModelsListed { models } => {
-                if scope.provider == ProviderKind::Codex {
+                if scope.provider == ProviderKind::Codex || scope.provider.is_opencode() {
                     p.initialized = true;
                 }
                 if let ProviderSetup::Ready { models: known, .. } = &mut p.setup {
                     *known = models;
                 }
-                let complete = p.probe_until.is_some() && p.probe_authenticated && scope.provider == ProviderKind::Codex;
+                let complete = p.probe_until.is_some() && (scope.provider.is_opencode() || p.probe_authenticated && scope.provider == ProviderKind::Codex);
                 if p.catalog_owner && p.initialized && (p.probe_until.is_none() || complete) {
                     let setup = if complete { p.setup.clone() } else { p.setup_status() };
                     self.emit(Update::Setup { login: scope.login, provider: scope.provider, target: scope.target, setup });
                 }
-                if complete {
+                if scope.provider.is_opencode() {
+                    self.dispatch_opencode_control(conn);
+                    self.dispatch_opencode_import(conn);
+                } else if complete {
                     self.finish_probe(conn);
                 }
             }
@@ -992,6 +1084,9 @@ impl Engine {
                     self.sign_out(conn);
                 }
                 self.stop(conn, reason, detail);
+            }
+            AgentEvent::Notice { text, .. } if scope.provider.is_opencode() && p.catalog_owner => {
+                self.emit(Update::Setup { provider: scope.provider, target: scope.target, login: scope.login, setup: ProviderSetup::Failed { reason: text } });
             }
             AgentEvent::Notice { text, .. } => self.failure(None, text),
             _ => {}

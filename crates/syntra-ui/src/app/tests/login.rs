@@ -184,10 +184,10 @@ fn providers_and_accounts_share_one_pending_sign_in_across_navigation() {
 }
 
 fn antigravity(language: Language, setup: ProviderSetup) -> (App, QuotaScope) {
-    let provider = ProviderKind::ANTIGRAVITY;
+    let provider = ProviderKind::Antigravity;
     let mut a = scene(0);
     a.settings.language = language;
-    a.settings.acp.insert(AcpAgent::Antigravity);
+    a.settings.antigravity = true;
     let scope = QuotaScope { provider, login: None, target: Target::Local };
     a.update(Update::Setup { login: None, provider, target: Target::Local, setup });
     let methods = ["gemini-api-key", "oauth-personal", "agent-platform"].map(|id| (id.to_owned(), id.to_owned())).to_vec();

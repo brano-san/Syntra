@@ -153,7 +153,7 @@ fn zcode_is_labelled_as_a_preview_in_the_provider_list() {
         a.category(Page::Providers);
         frame(&mut a, 1120.);
         let previews: Vec<_> = a.popup.as_ref().unwrap().entries.iter().filter(|r| r.detail.contains(label)).map(|r| r.action.clone()).collect();
-        assert!(previews.contains(&Action::Setting(Setting::Inspect(Z))) && previews.contains(&Action::Setting(Setting::Inspect(ProviderKind::ANTIGRAVITY))));
+        assert!(previews.contains(&Action::Setting(Setting::Inspect(Z))) && previews.contains(&Action::Setting(Setting::Inspect(ProviderKind::Antigravity))));
         assert!(!previews.contains(&Action::Setting(Setting::Inspect(ProviderKind::Claude))));
         a.setting(Setting::Inspect(Z));
         frame(&mut a, 1120.);

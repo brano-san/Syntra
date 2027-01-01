@@ -7,13 +7,37 @@ pub enum ProviderKind {
     Codex,
     Acp(AcpAgent),
     ZCode,
+    Antigravity,
 }
 
 impl ProviderKind {
-    pub const ANTIGRAVITY: Self = Self::Acp(AcpAgent::Antigravity);
+    #[allow(non_upper_case_globals)]
+    pub const Qwen: Self = Self::Acp(AcpAgent::Qwen);
+
+    pub fn is_opencode(self) -> bool {
+        self == Self::Acp(AcpAgent::OpenCode)
+    }
+
+    pub fn uses_cli_policy(self) -> bool {
+        matches!(self, Self::Antigravity | Self::Acp(_))
+    }
 
     pub fn managed_cli(self) -> bool {
-        !self.is_acp() || self == Self::ANTIGRAVITY
+        self == Self::Qwen || self.is_opencode() || !matches!(self, Self::Acp(_))
+    }
+
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::ZCode => "zcode",
+            Self::Antigravity => "agy",
+            Self::Acp(agent) => agent.program(),
+        }
+    }
+
+    pub fn supports_profiles(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex | Self::ZCode)
     }
 
     pub fn requires_model(self) -> bool {
@@ -21,11 +45,11 @@ impl ProviderKind {
     }
 
     pub fn supports_file_references(self) -> bool {
-        self.managed_cli() || self == Self::Acp(AcpAgent::OpenCode)
+        self.managed_cli()
     }
 
-    pub fn is_acp(self) -> bool {
-        matches!(self, Self::Acp(_))
+    pub fn uses_acp(self) -> bool {
+        self.uses_cli_policy() && !self.is_opencode() && self != Self::Qwen
     }
 }
 
@@ -61,6 +85,7 @@ macro_rules! agents {
                     StoredProvider::Claude => Self::Claude,
                     StoredProvider::Codex => Self::Codex,
                     StoredProvider::ZCode => Self::ZCode,
+                    StoredProvider::Antigravity => Self::Antigravity,
                     $(StoredProvider::$agent => Self::Acp(AcpAgent::$agent)),+
                 }
             }
@@ -72,6 +97,7 @@ macro_rules! agents {
                     ProviderKind::Claude => Self::Claude,
                     ProviderKind::Codex => Self::Codex,
                     ProviderKind::ZCode => Self::ZCode,
+                    ProviderKind::Antigravity => Self::Antigravity,
                     $(ProviderKind::Acp(AcpAgent::$agent) => Self::$agent),+
                 }
             }
@@ -100,7 +126,6 @@ agents! {
     Qwen => ("Qwen Code", "qwen", ["--acp"]),
     Kimi => ("Kimi Code", "kimi", ["acp"]),
     Vibe => ("Mistral Vibe", "vibe-acp", []),
-    Antigravity => ("Antigravity", "agy", ["acp"]),
     Devin => ("Devin CLI", "devin", ["acp"]),
     Grok => ("Grok Build", "grok", ["agent", "stdio"]),
     Mimo => ("MiMo Code", "mimo", ["acp"]),
@@ -115,7 +140,7 @@ impl AcpAgent {
             Self::OpenCode | Self::Devin | Self::Mimo => format!("{} auth login", self.program()),
             Self::MiniMax => "mcode login".into(),
             Self::Vibe => "vibe".into(),
-            Self::Grok | Self::Antigravity => format!("{} login", self.program()),
+            Self::Grok => format!("{} login", self.program()),
             Self::DeepSeek => format!("{} --help", self.program()),
             _ => self.program().into(),
         }

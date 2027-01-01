@@ -420,7 +420,7 @@ fn provider_recommended_effort_is_used_when_listed_and_fast_is_codex_only() {
 #[test]
 fn settings_are_confirmed_one_by_one_and_refusal_never_sends() {
     let mut a = initialized();
-    let mut settings = ProviderSettings { resume_window: None, awaiting_catalog: false, model: Some("opus".into()), permissions: PermissionMode::Plan, effort: None, fast: false };
+    let mut settings = ProviderSettings { opencode_agent: None, resume_window: None, awaiting_catalog: false, model: Some("opus".into()), permissions: PermissionMode::Plan, effort: None, fast: false };
     let out = cmd(&mut a, send("m", settings.clone()));
     let model = parsed(&out.lines[0]);
     assert_eq!(model["request"], json!({"subtype":"set_model","model":"opus"}));

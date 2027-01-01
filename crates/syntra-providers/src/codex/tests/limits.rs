@@ -50,8 +50,8 @@ fn usage_limit_only_applies_to_the_foreground_chatgpt_model_and_all_blocking_win
     view.account = Some("other".into());
     assert_eq!(assess(view), LimitState::Unsafe);
     view.account = Some("owner".into());
-    for &agent in AcpAgent::ALL {
-        assert_eq!(limit.assess(ProviderKind::Acp(agent), None, view, NOW), LimitState::Unsafe);
+    for provider in ProviderKind::all_providers().filter(|p| p.uses_acp()) {
+        assert_eq!(limit.assess(provider, None, view, NOW), LimitState::Unsafe);
     }
 }
 

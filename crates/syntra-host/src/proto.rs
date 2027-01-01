@@ -8,7 +8,12 @@ pub const OLDEST_VERSION: u16 = 1;
 pub const COPIES_VERSION: u16 = 11;
 pub const ZCODE_VERSION: u16 = 12;
 pub const ANTIGRAVITY_VERSION: u16 = 13;
-pub const NEWEST_VERSION: u16 = ANTIGRAVITY_VERSION;
+pub const CLI_VERSION: u16 = 14;
+pub const OPENCODE_VERSION: u16 = 15;
+pub const QWEN_VERSION: u16 = 16;
+pub const QWEN_HISTORY_VERSION: u16 = 17;
+pub const LOCAL_MODELS_VERSION: u16 = 18;
+pub const NEWEST_VERSION: u16 = LOCAL_MODELS_VERSION;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const STDOUT_WINDOW: u32 = 960 << 10;
@@ -124,6 +129,29 @@ pub enum Request {
     AntigravityProbe { launch: Launch, executable: String, asked_ms: i64 },
     AntigravityHistory { launcher: Option<String>, query: AntigravityHistory },
     AntigravityIdentity { launch: Launch, executable: String },
+    CliVersion { launch: Launch, provider: syntra_core::event::ProviderKind },
+    QwenHistory(QwenHistory),
+    LocalModels { port: u16, task: syntra_core::opencode::Task },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QwenHistory {
+    Workspaces { launcher: Option<String> },
+    Page { scope: QwenWorkspace, query: QwenPage },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QwenWorkspace {
+    pub generation: String,
+    pub workspace: String,
+    pub cwd: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QwenPage {
+    Sessions { cursor: Option<String>, archived: bool },
+    Transcript { id: String, cursor: Option<String> },
+    Turns { id: String, snapshot: Option<String>, start: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +167,10 @@ pub enum ZCodeHistory {
 }
 
 impl Launch {
+    pub(crate) fn opencode_native(&self) -> bool {
+        matches!(&self.program, Program::Named(name) if name == "opencode" || name == "opencode.exe") && self.args == ["serve", "--hostname", "127.0.0.1", "--port", "0"]
+    }
+
     pub(crate) fn antigravity(&self) -> bool {
         matches!(&self.program, Program::Named(name) if name == "agy" || name == "agy.exe")
     }
@@ -150,15 +182,15 @@ impl Launch {
 
 impl Request {
     pub(crate) fn needs_antigravity(&self) -> bool {
-        use syntra_core::event::{AcpAgent::Antigravity, ProviderKind::Acp};
+        use syntra_core::event::ProviderKind::Antigravity;
         match self {
             Self::AntigravityProbe { .. }
             | Self::AntigravityIdentity { .. }
             | Self::AntigravityHistory { .. }
-            | Self::Install { provider: Acp(Antigravity), .. }
-            | Self::ReviewedInstall { provider: Acp(Antigravity), .. }
-            | Self::Maintenance { provider: Acp(Antigravity), .. }
-            | Self::InspectInstall(Acp(Antigravity)) => true,
+            | Self::Install { provider: Antigravity, .. }
+            | Self::ReviewedInstall { provider: Antigravity, .. }
+            | Self::Maintenance { provider: Antigravity, .. }
+            | Self::InspectInstall(Antigravity) => true,
             Self::Resolve { launch } => launch.antigravity(),
             _ => false,
         }
@@ -215,6 +247,7 @@ pub enum Reply {
     ZCodeLogin { launcher: String, executable: String, launch: Launch },
     AntigravityProbe(Box<syntra_core::maintenance::AntigravityProbe>),
     AntigravityIdentity(Option<u64>),
+    LocalModels(syntra_core::opencode::Report),
 }
 
 impl FromHost {

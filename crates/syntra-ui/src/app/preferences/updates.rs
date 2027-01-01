@@ -34,9 +34,9 @@ impl App {
     }
 
     pub fn update_status(&mut self, status: Status) {
+        self.update_notice.observe(&self.updates, &status);
         if self.updates.release != status.release {
             self.preferences.notes = 0;
-            self.update_notice.release_changed(status.release.as_ref());
         }
         if status.phase != self.updates.phase {
             self.pause_update_timer();
@@ -90,38 +90,42 @@ impl App {
     }
 
     pub(in crate::app) fn update_primary(&self) -> Item {
+        let (label, request) = self.update_action();
+        Item::new(label, request.map_or(A::Disabled, |r| A::Setting(Setting::Update(r))))
+    }
+
+    pub(in crate::app) fn update_action(&self) -> (&'static str, Option<UpdateRequest>) {
         use syntra_core::update::Step;
         let l = self.lang();
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
-        let request = |r| A::Setting(Setting::Update(r));
         let status = &self.updates;
         if matches!(status.obstacle, Some(Obstacle::Replaced(_))) {
-            return Item::new(say("Check for updates", "Проверить обновления"), A::Disabled);
+            return (say("Check for updates", "Проверить обновления"), None);
         }
         match status.phase {
-            Phase::Checking => Item::new(say("Checking…", "Проверка…"), A::Disabled),
-            Phase::Downloading { .. } => Item::new(say("Downloading…", "Загрузка…"), A::Disabled),
-            Phase::Verifying => Item::new(say("Verifying…", "Проверка подписи…"), A::Disabled),
-            Phase::Preparing => Item::new(say("Preparing…", "Подготовка…"), A::Disabled),
-            Phase::Scheduled => Item::new(say("Cancel restart", "Отменить перезапуск"), request(UpdateRequest::CancelPlan)),
-            Phase::Available if !status.managed => Item::new(say("Download update", "Скачать обновление"), request(UpdateRequest::Download)),
+            Phase::Checking => (say("Checking…", "Проверка…"), None),
+            Phase::Downloading { .. } => (say("Downloading…", "Загрузка…"), None),
+            Phase::Verifying => (say("Verifying…", "Проверка подписи…"), None),
+            Phase::Preparing => (say("Preparing…", "Подготовка…"), None),
+            Phase::Scheduled => (say("Cancel restart", "Отменить перезапуск"), Some(UpdateRequest::CancelPlan)),
+            Phase::Available if !status.managed => (say("Download update", "Скачать обновление"), Some(UpdateRequest::Download)),
             Phase::Retry(step, _) if !status.managed => {
                 let name = match step {
                     Step::Download => say("Retry download", "Повторить загрузку"),
                     Step::Verify => say("Retry verification", "Повторить проверку"),
                     Step::Prepare | Step::Ready => say("Retry preparation", "Повторить подготовку"),
                 };
-                Item::new(name, request(UpdateRequest::Download))
+                (name, Some(UpdateRequest::Download))
             }
             Phase::Ready | Phase::RolledBack | Phase::Deferred | Phase::Failed(Failure::Save) if !status.managed && (status.phase != Phase::Failed(Failure::Save) || status.save_failed()) => {
                 if self.update_busy() {
-                    Item::new(say("Update when safe", "Обновить после завершения задач"), request(UpdateRequest::WhenSafe))
+                    (say("Update when safe", "Обновить после завершения задач"), Some(UpdateRequest::WhenSafe))
                 } else {
-                    Item::new(say("Restart to update", "Перезапустить и обновить"), request(UpdateRequest::Restart))
+                    (say("Restart to update", "Перезапустить и обновить"), Some(UpdateRequest::Restart))
                 }
             }
-            Phase::Failed(_) => Item::new(say("Retry check", "Повторить проверку"), request(UpdateRequest::Check)),
-            _ => Item::new(say("Check for updates", "Проверить обновления"), request(UpdateRequest::Check)),
+            Phase::Failed(_) => (say("Retry check", "Повторить проверку"), Some(UpdateRequest::Check)),
+            _ => (say("Check for updates", "Проверить обновления"), Some(UpdateRequest::Check)),
         }
     }
 
@@ -161,30 +165,24 @@ impl App {
     }
 
     pub(in crate::app) fn pause_update_timer(&mut self) {
-        if let Some(deadline) = self.preferences.restart_deadline.take() {
-            if self.toast.as_ref().is_some_and(|(_, expiration)| *expiration == deadline) {
-                self.toast = None;
-            }
-        }
+        self.preferences.restart_deadline = None;
+        self.update_notice.countdown = None;
     }
 
     pub fn update_countdown(&mut self, now: Instant, visible: bool) -> Option<Duration> {
-        if self.updates.phase != Phase::Scheduled || !visible || self.update_busy() || self.effects.iter().any(|e| matches!(e, Effect::Update(_))) {
+        if self.updates.phase != Phase::Scheduled || !visible || matches!(self.capture, Some(Capture::OverlayButton(_))) || self.update_busy() || self.effects.iter().any(|e| matches!(e, Effect::Update(_))) {
             self.pause_update_timer();
             return None;
         }
         let deadline = *self.preferences.restart_deadline.get_or_insert(now + Duration::from_secs(10));
         let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
-            self.preferences.restart_deadline = None;
-            self.toast = None;
+            self.pause_update_timer();
             self.updates.phase = Phase::Deferred;
             self.restart_effects();
             return None;
         }
-        let seconds = remaining.as_millis().div_ceil(1000);
-        let text = if self.lang().0 { format!("Перезапуск для обновления через {seconds} с · Esc — отменить") } else { format!("Restarting to update in {seconds}s · Esc to cancel") };
-        self.toast = Some((text, deadline));
+        self.update_notice.countdown = Some(remaining.as_millis().div_ceil(1000));
         Some(remaining.min(Duration::from_secs(1)))
     }
 
@@ -192,7 +190,7 @@ impl App {
         if self.preferences.restart_deadline.take().is_none() {
             return false;
         }
-        self.toast = None;
+        self.update_notice.countdown = None;
         self.updates.phase = Phase::Deferred;
         self.effects.push(Effect::Update(UpdateRequest::CancelPlan));
         true
@@ -211,6 +209,9 @@ impl App {
     }
 
     pub(in crate::app) fn execute_update(&mut self, request: UpdateRequest) {
+        if !matches!(request, UpdateRequest::StopAndUpdate | UpdateRequest::KeepRunning | UpdateRequest::ConfirmStop) {
+            self.update_notice.submitted(request);
+        }
         match request {
             UpdateRequest::Restart => self.restart_effects(),
             UpdateRequest::StopAndUpdate => self.preferences.restart_stops = Some(self.stoppable_work()),

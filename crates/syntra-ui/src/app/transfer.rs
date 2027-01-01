@@ -37,7 +37,7 @@ impl App {
     }
 
     fn peers(&self, current: ProviderKind) -> impl Iterator<Item = ProviderKind> + '_ {
-        ProviderKind::ALL.into_iter().chain([ProviderKind::ANTIGRAVITY]).filter(move |&p| p != current && (!matches!(p, ProviderKind::ZCode | ProviderKind::ANTIGRAVITY) || self.settings.enabled(p)))
+        ProviderKind::ALL.into_iter().filter(move |&p| p != current && (!p.is_opencode() && !matches!(p, ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Qwen) || self.settings.enabled(p)))
     }
 
     pub(super) fn transfer_items(&self, id: SessionId) -> Vec<Item> {

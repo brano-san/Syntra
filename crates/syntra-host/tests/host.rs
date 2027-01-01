@@ -780,7 +780,7 @@ fn antigravity_chats_reuse_checks_of_the_same_executable_and_repeat_them_after_a
 
 #[test]
 fn an_agy_without_acp_reports_its_version_and_stays_available_for_maintenance() {
-    use syntra_core::event::{AcpAgent, ProviderKind};
+    use syntra_core::event::ProviderKind;
     let temp = Temp::new("agy-old");
     let (host, rx) = start(true);
     let project = temp.0.join("project");
@@ -794,7 +794,7 @@ fn an_agy_without_acp_reports_its_version_and_stays_available_for_maintenance() 
         let text = syntra_core::phrase::pick(&error.to_string(), russian).into_owned();
         assert!(text.contains("Antigravity CLI 1.0.3") && text.contains("agy acp"), "{text}");
     }
-    let provider = ProviderKind::Acp(AcpAgent::Antigravity);
+    let provider = ProviderKind::Antigravity;
     let Reply::Maintenance(report) = reply(&rx, host.request(Request::Maintenance { launch, provider, install: None })).unwrap() else { panic!("wrong reply") };
     assert_eq!(report.installed.as_deref(), Some("1.0.3"));
     shutdown(&host, &rx);
@@ -1116,7 +1116,8 @@ fn qwen_npm_uses_node_and_never_executes_the_command_script() {
     assert!(node.is_absolute() && node.is_file());
     let package = temp.0.join("node_modules/@qwen-code/qwen-code");
     fs::create_dir_all(&package).unwrap();
-    fs::write(package.join("cli-entry.js"), "console.log(JSON.stringify(process.argv.slice(2)))").unwrap();
+    fs::write(package.join("package.json"), br#"{"name":"@qwen-code/qwen-code","bin":{"qwen":"cli-entry.js"}}"#).unwrap();
+    fs::write(package.join("cli-entry.js"), "console.log(process.argv[2] === '--version' ? '0.36.0' : JSON.stringify(process.argv.slice(2)))").unwrap();
     fs::write(
         temp.0.join("qwen.cmd"),
         r#"@exit /b 92
@@ -1129,7 +1130,7 @@ fn qwen_npm_uses_node_and_never_executes_the_command_script() {
     let path = std::env::join_paths([temp.0.as_path(), node.parent().unwrap()]).unwrap();
     plan.env.push(("Path".into(), Some(path.into_string().unwrap())));
     let id = host.spawn(plan);
-    assert!(matches!(next(&rx),HostEvent::Spawned{process,executable,..} if process==id && std::path::Path::new(executable.as_str())==node));
+    assert!(matches!(next(&rx),HostEvent::Spawned{process,executable,..} if process==id && std::path::Path::new(executable.as_str())==package.join("cli-entry.js")));
     assert!(matches!(next(&rx),HostEvent::Line{bytes,..} if bytes==br#"["--acp"]"#));
     assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), .. }));
     shutdown(&host, &rx);

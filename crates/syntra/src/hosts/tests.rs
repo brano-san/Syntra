@@ -3,6 +3,17 @@ use super::*;
 use syntra_host::proto::HostErrorKind;
 
 #[test]
+fn ollama_host_wait_covers_the_operation_and_inventory_refresh() {
+    use syntra_core::opencode::Task;
+    for task in [Task::Load("local".into(), None), Task::Keep("local".into(), Some(5)), Task::Pull("local".into()), Task::Unload("local".into()), Task::Remove("local".into(), "digest".into())] {
+        let operation = task.operation_timeout();
+        let wait = Hosts::request_timeout(&Request::LocalModels { port: 11434, task });
+        assert!(operation > REPLY_WAIT);
+        assert!(wait >= operation + REPLY_WAIT);
+    }
+}
+
+#[test]
 fn installer_events_never_replace_the_final_reply_or_leak_into_other_requests() {
     let replies = Requests::default();
     let id = RequestId(7);

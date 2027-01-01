@@ -238,7 +238,7 @@ fn providers_have_distinct_readable_colors_in_both_themes() {
         0.2126 * first + 0.7152 * second + 0.0722 * third + 0.05
     };
     let distance = |a: Color, b: Color| [0, 8, 16].map(|shift| ((a.0 >> shift & 255) as f32 - (b.0 >> shift & 255) as f32).powi(2)).iter().sum::<f32>().sqrt();
-    let providers = [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::ZCode, ProviderKind::ANTIGRAVITY].map(ProviderKind::label);
+    let providers = [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::ZCode, ProviderKind::Antigravity].map(ProviderKind::label);
     for p in [DARK, LIGHT] {
         let empty = Report::default();
         let colors = providers.map(|name| chart::tint(&empty, Dim::Provider, name, p));

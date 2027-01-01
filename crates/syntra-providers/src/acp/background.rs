@@ -19,8 +19,8 @@ fn streamed(kind: &str) -> bool {
 impl AcpAdapter {
     fn background_output(&self, v: &Value) -> bool {
         let known = match self.agent {
-            AcpAgent::Qwen => stream::parent_update(v),
-            AcpAgent::OpenCode => {
+            ProviderKind::Qwen => stream::parent_update(v),
+            ProviderKind::Acp(AcpAgent::OpenCode) => {
                 let child = &v["_meta"]["opencode/child-session"];
                 child.is_null() || identifier(field(child, "id")).is_some()
             }

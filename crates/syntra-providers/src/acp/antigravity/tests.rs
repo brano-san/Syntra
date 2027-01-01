@@ -40,6 +40,14 @@ fn send(mode: PermissionMode) -> AgentCommand {
     AgentCommand::Send { message: "first".into(), text: "first".into(), settings: ProviderSettings { permissions: mode, ..Default::default() }, attachments: vec![] }
 }
 
+#[test]
+fn antigravity_uses_its_own_provider_and_the_official_acp_command() {
+    let a = AntigravityAdapter::new(LINK, CHAT, spec());
+    assert_eq!(a.provider(), ProviderKind::Antigravity);
+    assert_eq!(a.launch().program, "agy");
+    assert_eq!(a.launch().args, ["acp"]);
+}
+
 fn connect(a: &mut AntigravityAdapter, init: Value) -> Outbox {
     let mut start = Outbox::default();
     a.started(0, &mut start);

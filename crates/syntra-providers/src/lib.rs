@@ -6,6 +6,8 @@ mod diagnostic;
 mod images;
 mod instant;
 pub mod history;
+pub mod opencode;
+pub mod qwen;
 pub mod zcode;
 
 use syntra_core::command::{AgentCommand, SessionSpec, WorkerRun};
@@ -66,6 +68,14 @@ pub enum AccountCheck {
 
 #[derive(Default)]
 pub struct Outbox {
+    pub opencode_inventory: Option<opencode::Inventory>,
+    pub qwen_inventory: Option<syntra_core::records::QwenInventory>,
+    pub qwen_workspace: Option<(SessionId, syntra_core::records::QwenInventory)>,
+    pub opencode_receipts: Vec<(SessionId, ApprovalId, bool)>,
+    pub opencode_control: Option<(u64, Option<syntra_core::opencode::Server>)>,
+    pub opencode_history: Option<(u64, Option<opencode::History>)>,
+    pub qwen_cursor: Option<(SessionId, syntra_core::session::QwenCursor)>,
+    pub qwen_vote: Option<(SessionId, ApprovalId, syntra_core::event::ApprovalResolution)>,
     pub codex_deprecations: Vec<(String, Option<String>)>,
     pub account_required: Option<bool>,
     pub auth_methods: Option<Vec<(String, String)>>,
@@ -98,6 +108,8 @@ pub struct Routed {
 
 #[derive(PartialEq, Eq)]
 pub enum ReplyKey {
+    OpenCode(serde_json::Value),
+    Qwen(String),
     ZCode(serde_json::Value),
     Acp(serde_json::Value),
     Claude(serde_json::Value),
@@ -189,6 +201,7 @@ pub trait Adapter: Send {
     fn launch(&self) -> LaunchPlan;
     fn set_worker_run_floor(&mut self, _session: SessionId, _prior: u32) {}
     fn set_probe_cwd(&mut self, _cwd: &str) {}
+    fn qwen_recovery(&mut self, _history: &syntra_core::records::SessionHistory) {}
     fn started(&mut self, now_ms: i64, out: &mut Outbox);
     fn written(&mut self, _message: &NativeId, _out: &mut Outbox) {}
     fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox);
@@ -202,6 +215,9 @@ pub trait Adapter: Send {
     }
     fn stage_media(&mut self, _message: NativeId, _media: Vec<(syntra_core::target::TargetPath, Vec<u8>)>) {}
     fn command(&mut self, now_ms: i64, session: SessionId, command: AgentCommand, out: &mut Outbox);
+    fn opencode_recovery(&mut self, _session: SessionId, _message: NativeId) {}
+    fn opencode_control(&mut self, _request: u64, _action: syntra_core::opencode::Control, _out: &mut Outbox) {}
+    fn opencode_history(&mut self, _query: opencode::Query, _out: &mut Outbox) {}
     fn refresh_models(&mut self, _out: &mut Outbox) {}
     fn refresh_context(&mut self, _session: SessionId, _out: &mut Outbox) -> bool {
         false

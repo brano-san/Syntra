@@ -50,7 +50,10 @@ fn responds(probe: &Probe) -> bool {
             launch.env.push(("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE".into(), Some(config.to_string_lossy().into_owned())));
         }
     }
-    crate::process::isolated(probe.executable, &launch, 1024, probe.timeout, &AtomicBool::new(false)).ok().and_then(|bytes| crate::requests::parse_version(provider, &bytes)).is_some()
+    crate::process::isolated(probe.executable, &launch, 1024, probe.timeout, &AtomicBool::new(false))
+        .ok()
+        .and_then(|bytes| crate::requests::parse_version(provider, &bytes))
+        .is_some_and(|version| !provider.is_opencode() || syntra_core::maintenance::supported_opencode_version(&version))
 }
 
 #[derive(Default)]
@@ -139,6 +142,7 @@ impl Sources {
         if let Some(local) = &places.local {
             self.dirs.extend(["Microsoft/WinGet/Links", "Microsoft/WindowsApps", "pnpm", "Volta/bin"].map(|p| local.join(p)));
             match name {
+                "opencode" => self.files.push(local.join("Programs/ai.opencode.desktop/opencode-cli.exe")),
                 "codex" => {
                     self.dirs.push(local.join("Programs/OpenAI/Codex/bin"));
                     for p in ["Programs/OpenAI/Codex/Codex.exe", "Programs/Codex/Codex.exe", "Microsoft/WindowsApps/chatgpt-desktop.exe"] {
@@ -215,6 +219,8 @@ impl Sources {
         let reason = match (self.desktop, name) {
             (true, "agy") => "agy desktop only",
             (_, "agy") => "agy not found on PATH",
+            (_, "opencode") => "opencode not found on PATH",
+            (_, "qwen") => "qwen not found on PATH",
             (true, "zcode") => "zcode desktop only",
             (_, "zcode") => "zcode not found on PATH",
             (true, "claude") => "claude desktop only",
@@ -322,7 +328,6 @@ fn script(name: &str, file: &Path, scope: &Scope) -> Option<PathBuf> {
     let package = match name {
         "qwen" => "@qwen-code/qwen-code",
         "kimi" => "@moonshot-ai/kimi-code",
-        "opencode" => "@opencode/cli",
         "mcode" => "@minimax-ai/code",
         _ => return None,
     };
@@ -339,11 +344,13 @@ fn script(name: &str, file: &Path, scope: &Scope) -> Option<PathBuf> {
         bin[name].as_str().or_else(|| bin.as_str())?.trim_start_matches("./").to_owned()
     } else {
         match name {
-            "qwen" => "cli-entry.js".into(),
             "kimi" => "dist/main.mjs".into(),
             _ => return None,
         }
     };
+    if name == "qwen" && entry != "cli-entry.js" {
+        return None;
+    }
     if entry.contains([':', '\\']) || entry.split('/').any(|p| matches!(p, ".." | "." | "")) || !entry.ends_with(".js") && !entry.ends_with(".mjs") && !entry.ends_with(".cjs") {
         return None;
     }
@@ -407,7 +414,15 @@ impl<'a> Search<'a> {
             return Err(incompatible());
         }
         #[cfg(windows)]
-        let script = file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd")).then(|| script(self.name, file, &self.scope)).flatten();
+        let script = if file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd")) {
+            let script = script(self.name, file, &self.scope);
+            if self.name == "qwen" && script.is_none() {
+                return Err(HostError::new(HostErrorKind::Unsupported, "qwen incompatible"));
+            }
+            script
+        } else {
+            None
+        };
         #[cfg(unix)]
         let script: Option<PathBuf> = None;
         let zcode = self.name == "zcode" && zcode_script(file);
@@ -460,6 +475,8 @@ impl<'a> Search<'a> {
         }
         if verify {
             let provider = match self.name {
+                "opencode" => Some(ProviderKind::Acp(syntra_core::event::AcpAgent::OpenCode)),
+                "qwen" => Some(ProviderKind::Qwen),
                 "zcode" => Some(ProviderKind::ZCode),
                 "claude" => Some(ProviderKind::Claude),
                 "codex" => Some(ProviderKind::Codex),
@@ -467,8 +484,14 @@ impl<'a> Search<'a> {
             };
             self.probes += usize::from(provider.is_some());
             let remaining = self.deadline.saturating_duration_since(Instant::now());
-            let timeout = if provider == Some(ProviderKind::ZCode) { remaining } else { remaining.min(Duration::from_secs(3)) };
+            let timeout = if matches!(provider, Some(ProviderKind::ZCode | ProviderKind::Qwen)) || provider.is_some_and(ProviderKind::is_opencode) { remaining } else { remaining.min(Duration::from_secs(3)) };
             if !(self.usable)(&Probe { provider, executable: &executable, script: script.as_deref(), path: &self.path, home: &self.scope.home, timeout }) {
+                if self.name == "opencode" {
+                    return Err(HostError::new(HostErrorKind::Unsupported, "opencode probe"));
+                }
+                if self.name == "qwen" {
+                    return Err(HostError::new(HostErrorKind::Unsupported, "qwen incompatible"));
+                }
                 return Err(if self.name == "zcode" { HostError::new(HostErrorKind::Unsupported, "zcode incompatible") } else { incompatible() });
             }
         }

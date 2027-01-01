@@ -2,6 +2,16 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn acp_usage_identifies_windows_and_unix_launchers() {
+    for line in ["Usage: agy.exe acp [flags]", "Usage: agy acp [flags]", "Usage: agy acp"] {
+        assert!(acp_usage(line));
+    }
+    for line in ["Usage: agy.exe acp-other", "Usage: agy login", "Usage: other acp", "Usage: agy.exe.cmd acp"] {
+        assert!(!acp_usage(line));
+    }
+}
+
 fn sample() -> serde_json::Value {
     let gemini = json!({"id":"gemini-5h","name":"Five Hour Limit","window":"5h","remaining_fraction":0.375,"reset_time":"2027-01-01T00:00:00Z"});
     let third_party = json!({"id":"3p-weekly","name":"Weekly Limit","window":"weekly","remaining_amount":0,"reset_time":"1970-01-01T00:00:00Z"});

@@ -9,6 +9,7 @@ pub mod history;
 pub mod ids;
 pub mod layout;
 pub mod maintenance;
+pub mod opencode;
 pub mod phrase;
 mod providers;
 pub mod quota;

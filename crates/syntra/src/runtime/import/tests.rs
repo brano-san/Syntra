@@ -52,6 +52,104 @@ const STOP: i64 = 1_767_261_600_000;
 const BEFORE: &str = "2026-01-01T09:59:59Z";
 const AFTER: &str = "2026-01-01T10:00:01Z";
 
+#[test]
+fn qwen_prefers_scoped_paged_history_and_rejects_mixed_or_partial_replays() {
+    let home = TargetPath { target: Target::wsl("isolated", "Example", "dev"), path: "/home/dev".into() };
+    let port = Files::default();
+    let cancel = Cancellation::default();
+    let parent = "12345678-1000-4000-8000-000000000002";
+    let user = "12345678-1000-4000-8000-000000000003";
+    let assistant = "12345678-1000-4000-8000-000000000004";
+    let next = "12345678-1000-4000-8000-000000000005";
+    let entry = json!({"workspaceCwd":"/work","sessionId":SESSION,"createdAt":BEFORE,"updatedAt":AFTER,"displayName":"Managed title","parentSessionId":parent});
+    let turns = |ordinal, id| json!({"v":1,"sessionId":SESSION,"startTime":BEFORE,"lastUpdated":AFTER,"snapshot":"snapshot","totalTurns":2,"start":ordinal,"turns":[{"ordinal":ordinal,"turnId":id,"timestamp":BEFORE}]});
+    let event = |data: serde_json::Value| json!({"v":1,"type":"session_update","data":data});
+    let message = |id, text, kind| event(json!({"sessionUpdate":kind,"_meta":{"qwenTranscript":{"sourceRecordIds":[id]}},"content":{"type":"text","text":text}}));
+    let first = json!({"v":1,"sessionId":SESSION,"startTime":BEFORE,"lastUpdated":AFTER,"hasMore":true,"nextCursor":"cursor","events":[
+        message(user,"Question","user_message_chunk"),
+        event(json!({"sessionUpdate":"user_message_chunk","_meta":{"qwenTranscript":{"sourceRecordIds":[user]}},"content":{"type":"resource_link","name":"read me.md","uri":"file:///work/read%20me.md","mimeType":"text/markdown"}})),
+        event(json!({"sessionUpdate":"tool_call","kind":"read","toolCallId":"call","title":"Read","timestamp":STOP}))
+    ]});
+    let end = json!({"v":1,"sessionId":SESSION,"startTime":BEFORE,"lastUpdated":AFTER,"hasMore":false,"events":[
+        event(json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed","content":[{"type":"content","content":{"type":"text","text":"ok"}}]})),
+        message(assistant,"Answer","agent_message_chunk"),
+        message(next,"Follow up","user_message_chunk"),
+        event(json!({"sessionUpdate":"user_message_chunk","_meta":{"qwenTranscript":{"segmentId":format!("{next}:1")}},"content":{"type":"image","mimeType":"image/png","data":"eA=="}}))
+    ]});
+    let write = |name: &str, value: serde_json::Value| {
+        port.files.lock().unwrap().insert(name.into(), value.to_string());
+    };
+    write(&format!("/home/dev/.qwen/projects/-work/chats/{SESSION}.jsonl"), json!({"type":"user","uuid":user,"sessionId":SESSION,"cwd":"/work","message":{"role":"user","parts":[{"text":"local"},{"inlineData":{"mimeType":"image/png","data":"eA=="}}]}}));
+    write("workspaces", json!([{"workspace":"ws","cwd":"/work","generation":"generation/epoch"}]));
+    write("/work/read me.md", json!("project file"));
+    write("first", json!({"sessions":[],"nextCursor":"page2"}));
+    write("second", json!({"sessions":[entry]}));
+    write("archived", json!({"sessions":[]}));
+    write("turns", turns(0, user));
+    write("more", turns(1, next));
+    write("replay", first.clone());
+    write("end", end.clone());
+    let launcher = Some("/opt/qwen".into());
+    let listing = Roots::browse(home.clone(), ProviderKind::Qwen, launcher.clone(), &port, &cancel).unwrap();
+    assert_eq!(listing.rows.len(), 1);
+    let row = &listing.rows[0];
+    assert_eq!(row.title, "Managed title");
+    assert_eq!(row.lineage.parent.as_ref().unwrap().as_str(), parent);
+    let project = TargetPath { target: home.target.clone(), path: "/work".into() };
+    let roots = Roots::new(home, ProviderKind::Qwen, &port, &cancel).unwrap().with_launcher(launcher).for_project(Some(&project));
+    let load = || roots.load(&port, &cancel, row);
+    let (archive, stamp) = load().unwrap();
+    assert_eq!(archive.records.len(), 6);
+    assert_eq!(archive.records[0].0, STOP - 1000);
+    let Record::User { key, text, attachments } = &archive.records[0].1 else { unreachable!() };
+    assert!(key.as_str().ends_with(user) && text.as_ref() == "Question");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].source.target, project.target);
+    assert_eq!(attachments[0].source.path.as_ref(), "/work/read me.md");
+    assert_eq!(attachments[0].media_type, "text/markdown");
+    let mut outside = first.clone();
+    outside["events"][1]["data"]["content"]["uri"] = json!("file:///other/read%20me.md");
+    write("/other/read me.md", json!("outside project"));
+    write("replay", outside);
+    let (filtered, _) = load().unwrap();
+    assert!(matches!(&filtered.records[0].1,Record::User {attachments,text,..} if attachments.is_empty() && text.contains("Attachment unavailable")));
+    write("replay", first.clone());
+    assert!(matches!(&archive.records[1].1, Record::Tool { .. }));
+    assert!(matches!(&archive.records[2].1,Record::Result {result,..} if result.output.as_deref()==Some("ok")));
+    assert!(matches!(&archive.records[3].1,Record::Assistant {text,..} if text=="Answer"));
+    assert!(matches!(&archive.records[5].1, Record::Image { .. }));
+    assert_eq!(stamp.relative, format!("@qwen/ws/{SESSION}.jsonl"));
+    for (field, value) in [("partial", json!(true)), ("lastUpdated", json!(BEFORE)), ("sessionId", json!(parent)), ("hasMore", json!(true))] {
+        let mut bad = end.clone();
+        bad[field] = value;
+        write("end", bad);
+        assert!(load().is_err());
+    }
+    for pointer in ["/events/0", "/events/0/data"] {
+        let mut bad = end.clone();
+        bad.pointer_mut(pointer).unwrap()["sessionId"] = json!(parent);
+        write("end", bad);
+        assert!(load().is_err());
+    }
+    let mut bad = end.clone();
+    bad["workspaceCwd"] = json!("/other");
+    write("end", bad);
+    assert!(load().is_err());
+    write("end", first);
+    assert!(load().is_err());
+    write("end", end);
+    let mut stale = turns(1, next);
+    stale["snapshot"] = json!("changed");
+    write("more", stale);
+    assert!(load().is_err());
+    write("more", turns(1, next));
+    write("end", json!("oversize"));
+    let (fallback, stamp) = load().unwrap();
+    assert!(stamp.relative.starts_with("projects/"));
+    assert_eq!(fallback.preview.title, "Managed title");
+    assert!(matches!(&fallback.records[1].1, Record::Image { .. }));
+}
+
 #[derive(Default)]
 struct Files {
     zcode_reads: std::sync::atomic::AtomicUsize,
@@ -65,6 +163,29 @@ impl WorkPort for Files {
         use syntra_host::proto::{DirEntry, Payload};
         let mut files = self.files.lock().unwrap();
         match request {
+            Request::QwenHistory(request) => {
+                use syntra_host::proto::{QwenHistory, QwenPage};
+                let key = match request {
+                    QwenHistory::Workspaces { launcher: Some(path) } if path == "/opt/qwen" => "workspaces",
+                    QwenHistory::Page { scope, query } if scope.generation == "generation/epoch" && scope.workspace == "ws" && scope.cwd == "/work" => match query {
+                        QwenPage::Sessions { cursor: None, archived: false } => "first",
+                        QwenPage::Sessions { cursor: Some(token), archived: false } if token == "page2" => "second",
+                        QwenPage::Sessions { cursor: None, archived: true } => "archived",
+                        QwenPage::Turns { id, snapshot: None, start: 0 } if id == SESSION => "more",
+                        QwenPage::Turns { id, snapshot: Some(token), start: 0 } if id == SESSION && token == "snapshot" => "turns",
+                        QwenPage::Turns { id, snapshot: Some(token), start: 1 } if id == SESSION && token == "snapshot" => "more",
+                        QwenPage::Transcript { id, cursor: None } if id == SESSION => "replay",
+                        QwenPage::Transcript { id, cursor: Some(token) } if id == SESSION && token == "cursor" => "end",
+                        _ => return Err(Error::InvalidData),
+                    },
+                    _ => return Err(Error::Unsupported),
+                };
+                if files[key] == r#""oversize""# {
+                    return Err(Error::Host(syntra_host::proto::HostError { kind: HostErrorKind::TooLarge, message: String::new() }));
+                }
+                let bytes = files[key].as_bytes().to_vec();
+                Ok(Reply::Bytes { total: bytes.len() as u64, bytes: Payload(bytes) })
+            }
             Request::Resolve { launch } => {
                 assert_eq!(launch.env, vec![("SYNTRA_AGY_PATH".into(), Some("/opt/agy".into()))]);
                 Ok(Reply::Resolved { executable: "/opt/agy".into(), version: None })
@@ -322,7 +443,7 @@ fn antigravity_import_follows_pages_and_rechecks_the_exact_environment_and_sourc
     let first = json!({"sessions":[{"sessionId":"unrelated","cwd":"/work","title":"Same title","updatedAt":BEFORE}],"nextCursor":"opaque=="});
     let next = json!({"sessions":[{"sessionId":SESSION,"cwd":"/work","title":"Same title","updatedAt":AFTER},{"sessionId":"unrelated","cwd":"/work"}]});
     files.files.lock().unwrap().extend([("first".into(), first.to_string()), ("next".into(), next.to_string())]);
-    let roots = Roots::new(home.clone(), ProviderKind::ANTIGRAVITY, &files, &cancel).unwrap().with_launcher(Some("/opt/agy".into()));
+    let roots = Roots::new(home.clone(), ProviderKind::Antigravity, &files, &cancel).unwrap().with_launcher(Some("/opt/agy".into()));
     let listing = roots.scan(&files, &cancel).unwrap();
     assert_eq!(listing.rows.len(), 2);
     assert_eq!(listing.unreadable, 1);
@@ -372,7 +493,7 @@ fn antigravity_import_follows_pages_and_rechecks_the_exact_environment_and_sourc
     assert_eq!(compare().difference, syntra_core::history::Difference::Diverged);
     files.files.lock().unwrap().insert("replay".into(), replay.to_string().replace("Hello", "Other"));
     assert_eq!(compare().difference, syntra_core::history::Difference::Diverged);
-    let other = Roots::new(home, ProviderKind::ANTIGRAVITY, &files, &cancel).unwrap().with_launcher(Some("/another/agy".into()));
+    let other = Roots::new(home, ProviderKind::Antigravity, &files, &cancel).unwrap().with_launcher(Some("/another/agy".into()));
     assert!(matches!(other.load(&files, &cancel, row), Err(Error::TargetMismatch)));
     files.files.lock().unwrap().insert("next".into(), next.to_string().replace("/work", "/other"));
     assert!(matches!(roots.load(&files, &cancel, row), Err(Error::Busy)));

@@ -264,7 +264,7 @@ fn gallery_neighbors_cross_unloaded_history_and_late_results_are_discarded() {
         .unwrap();
     key(&mut a, &mut cx, Key::Left, Mods::NONE);
     let third = take_original(&mut a);
-    a.update(Update::ExternalImage { key: first, file: TargetPath { target: entry(11).root.target, path: "/outside/11.png".into() } });
+    a.update(Update::Image { key: first, image: Err("Missing".into()) });
     a.drain();
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::DecodeImage { .. })));
     a.update(Update::Image { key: second, image: Ok(original(600, 400)) });
@@ -517,9 +517,8 @@ fn enter_does_not_press_a_button_of_the_closed_gallery_menu() {
 }
 
 #[test]
-fn markdown_screenshots_outside_the_project_open_only_on_explicit_selection() {
+fn markdown_screenshots_preview_inline_and_links_keep_their_file_actions() {
     let path = "D:/screenshots/notice-1400-offer.png";
-    let file = TargetPath { target: Target::Local, path: path.into() };
     for (inline, button) in [(true, MouseButton::Left), (false, MouseButton::Left), (false, MouseButton::Right)] {
         let mut a = scene(1);
         let mut cx = Window::default();
@@ -544,11 +543,13 @@ fn markdown_screenshots_outside_the_project_open_only_on_explicit_selection() {
                     _ => None,
                 })
                 .unwrap();
-            a.update(Update::ExternalImage { key, file: file.clone() });
+            let file = Arc::new(ImageFile { target: Target::Local, base: "E:/project".into(), path: path.into(), identity: [1, 2], bytes: 42, modified_ns: 1, max_side: 640 });
+            a.update(Update::FileImage { key, file, image: original(320, 180) });
             a.frame(&mut gfx, info(1280., 720.));
             assert!(!a.gallery.visible());
             assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::DecodeImage { .. })));
-            (Role::Button, "View image")
+            assert!(gfx.textures.visible_keys().any(|k| k == key));
+            (Role::Image, "Screenshot")
         } else {
             (Role::Link, "Screenshot")
         };
@@ -557,31 +558,24 @@ fn markdown_screenshots_outside_the_project_open_only_on_explicit_selection() {
         a.event(Event::MouseDown { x, y, button, clicks: 1, mods: Mods::NONE }, &mut cx);
         a.event(Event::MouseUp { x, y, button, mods: Mods::NONE }, &mut cx);
         let effects = a.take_effects();
-        if inline {
-            let key = effects
-                .iter()
-                .find_map(|e| match e {
-                    Effect::DecodeImage { key, max_side: u32::MAX, .. } => Some(*key),
-                    _ => None,
-                })
-                .unwrap();
-            a.update(Update::ExternalImage { key, file: file.clone() });
+        let (effects, expected) = if inline {
+            (effects, "E:/project")
         } else {
             let request = effects.iter().find_map(|e| if let Effect::ResolveLink { request, .. } = e { Some(*request) } else { None }).unwrap();
             a.update(Update::Link { request, link: ResolvedLink::File { path: path.into(), directory: false, outside: true, line: None, column: None } });
-        }
-        a.drain();
+            a.drain();
+            (a.take_effects(), path)
+        };
         if button == MouseButton::Right {
             assert!(matches!(a.popup.as_ref().map(|p| &p.kind), Some(Panel::Link(..))));
             assert!(!a.gallery.visible());
             continue;
         }
         assert!(a.gallery.visible());
-        let key = a
-            .take_effects()
+        let key = effects
             .iter()
             .find_map(|e| match e {
-                Effect::DecodeImage { key, max_side: u32::MAX, source: ImageSource::Path(p), base, target: Target::Local } if p == path && base == path => Some(*key),
+                Effect::DecodeImage { key, max_side: u32::MAX, source: ImageSource::Path(p), base, target: Target::Local } if p == path && base == expected => Some(*key),
                 _ => None,
             })
             .unwrap();
@@ -589,4 +583,27 @@ fn markdown_screenshots_outside_the_project_open_only_on_explicit_selection() {
         a.frame(&mut gfx, info(1280., 720.));
         assert_eq!(visible(&a).w, 320.);
     }
+}
+
+#[test]
+fn shared_notification_handles_pointer_and_keyboard_above_the_image_gallery() {
+    let mut a = scene(1);
+    a.settings.reduce_motion = true;
+    let mut cx = Window::default();
+    a.open_gallery(entry(0), None);
+    a.success("Saved");
+    frame(&mut a, 960.);
+    let close = a.surface.hits.iter().find(|hit| matches!(a.surface.actions[hit.action].1, Action::CloseNotification(_))).unwrap().area;
+    let (x, y) = (close.x + 5., close.y + 5.);
+    a.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
+    a.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE }, &mut cx);
+    assert!(a.notification_host.toast.is_none());
+    assert!(a.gallery.visible());
+    a.warn("Warning");
+    frame(&mut a, 960.);
+    key(&mut a, &mut cx, Key::F(6), Mods::NONE);
+    assert!(matches!(a.focused, Some(Action::CloseNotification(_))));
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(a.notification_host.toast.is_none());
+    assert!(a.gallery.visible());
 }

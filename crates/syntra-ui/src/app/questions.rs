@@ -334,6 +334,19 @@ impl Panel {
         }
     }
 
+    pub(super) fn retire_qwen_forms(&mut self, previous: &SessionStatus, current: &SessionStatus) {
+        if current.link != Link::Ready || current.connection != previous.connection || current.turn.is_none() || current.turn_id() != previous.turn_id() {
+            return;
+        }
+        for i in (0..self.cards.len()).rev() {
+            let card = &self.cards[i];
+            let Some(id) = card.request.filter(|id| Some(id.connection) == current.connection && card.data.form && card.data.uncertain) else { continue };
+            if previous.approvals.iter().any(|a| a.request.id == id && a.request.blocking) && !current.approvals.iter().any(|a| a.request.id == id) {
+                self.remove(i);
+            }
+        }
+    }
+
     pub(super) fn connection(&mut self, status: &SessionStatus) {
         for c in &mut self.cards {
             if matches!(c.sending,Some(Sending::Protocol(id)) if status.connection!=Some(id.connection)) || matches!(c.sending, Some(Sending::Message(_, false))) && matches!(status.link, Link::Lost { .. }) {

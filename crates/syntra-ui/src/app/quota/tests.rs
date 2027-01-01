@@ -11,9 +11,9 @@ fn reading(reset: i64, percent: f32) -> QuotaCache {
 #[test]
 fn antigravity_counts_and_reset_times_are_distinct_from_percentages() {
     let mut app = App::new(false);
-    app.settings.acp.insert(AcpAgent::Antigravity);
+    app.settings.antigravity = true;
     let mut cache = QuotaCache::default();
-    let scope = QuotaScope { login: None, provider: ProviderKind::ANTIGRAVITY, target: Target::Local };
+    let scope = QuotaScope { login: None, provider: ProviderKind::Antigravity, target: Target::Local };
     let count = QuotaBucket { id: "3p-weekly".into(), name: Some("Claude and GPT".into()), window_minutes: Some(10080), used_percent: None, status: BucketStatus::Remaining(7), resets_at_ms: Some(20000) };
     let fraction = QuotaBucket { id: "gemini-5h".into(), name: Some("Gemini Models".into()), window_minutes: Some(300), used_percent: Some(30.), status: BucketStatus::Normal, resets_at_ms: None };
     cache.observe(scope.clone(), 1000, QuotaObservation { account: Some("agy:1".into()), plan: None, availability: QuotaAvailability::Reported, buckets: vec![count, fraction], coverage: QuotaCoverage::Full { asked_ms: 900 }, blocked: Some(false) });

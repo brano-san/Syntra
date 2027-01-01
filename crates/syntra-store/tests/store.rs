@@ -47,6 +47,31 @@ fn run<T>(ticket: Result<Ticket<T>>) -> T {
 }
 
 #[test]
+fn qwen_checkpoint_commits_with_transcript_and_rolls_back_on_invalid_batch() {
+    let temp = Temp::new();
+    let db = temp.open();
+    run(db.create_project(project()));
+    run(db.create_session(SessionMeta { provider: ProviderKind::Qwen, ..meta() }));
+    let cursor = QwenCursor { workspace: "workspace".into(), external: "external".into(), generation: "managed".into(), epoch: Some("epoch".into()), id: "opaque".into() };
+    let with_cursor = |mut batch: Batch, cursor: QwenCursor| {
+        Arc::make_mut(&mut batch.changes).push(Change::Status(Box::new(SessionStatus { qwen_cursor: Some(Arc::new(cursor)), ..Default::default() })));
+        batch
+    };
+    run(db.commit(vec![with_cursor(batch(0, 1, "first"), cursor.clone())], |_, _| {}));
+    let next = with_cursor(batch(1, 1, "second"), QwenCursor { id: "next".into(), ..cursor.clone() });
+    assert!(db.commit(vec![next.clone(), next], |_, _| panic!()).unwrap().wait().is_err());
+    drop(db);
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    let (revision, bytes): (u64, Vec<u8>) = sql.query_row("SELECT revision,data FROM qwen_cursors WHERE session=3", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(postcard::from_bytes::<QwenCursor>(&bytes).unwrap(), cursor);
+    let db = temp.open();
+    assert_eq!(run(db.load(S)).blocks, 1);
+    run(db.clear_session(S, revision));
+    assert_eq!(sql.query_row("SELECT count(*) FROM qwen_cursors WHERE session=3", [], |row| row.get::<_, u64>(0)).unwrap(), 0);
+}
+
+#[test]
 fn clean_close_checkpoints_wal_and_a_backup_can_replace_the_main_file() {
     let temp = Temp::new();
     fs::write(temp.path(), include_bytes!("fixtures/v0.1.3.sqlite3")).unwrap();
@@ -457,7 +482,7 @@ fn databases_from_released_stores_keep_binary_records_and_last_failure() {
 }
 
 #[test]
-fn the_previous_release_keeps_answers_usage_warnings_and_statistics() {
+fn qwen_cursor_migration_preserves_answers_usage_warnings_and_statistics_and_backs_up_once() {
     use syntra_core::statistics::{Query, Range, Task};
     let temp = Temp::new();
     fs::write(temp.path(), include_bytes!("fixtures/v0.6.0.sqlite3")).unwrap();
@@ -488,6 +513,12 @@ fn the_previous_release_keeps_answers_usage_warnings_and_statistics() {
     let total = db.statistics(&Query { range: Range::All, ..Default::default() }, &Task::Load, || false).unwrap().total;
     assert_eq!((total.turns, total.failures, total.tokens), (3, 1, Some(1280)));
     drop(db);
+    assert_eq!(backups(&temp.path()).unwrap().len(), 1);
+    let backup = rusqlite::Connection::open(temp.0.join("db.backup.0")).unwrap();
+    assert_eq!(backup.query_row("SELECT version FROM schema_version", [], |row| row.get::<_, i64>(0)).unwrap(), 13);
+    assert_eq!(backup.query_row("SELECT count(*) FROM sqlite_schema WHERE name='qwen_cursors'", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    drop(backup);
+    drop(temp.open());
     assert_eq!(backups(&temp.path()).unwrap().len(), 1);
 }
 
@@ -953,6 +984,48 @@ fn turn_usage_joins_the_prompt_and_answer_after_reopening_and_never_leaks_into_n
     let page = run(db.blocks(S, MAIN, 0..4));
     assert!(matches!(&page.blocks[1].body, Body::Assistant { summary: Some(stats), .. } if stats.usage == Some(usage)));
     assert!(matches!(&page.blocks[3].body, Body::Assistant { summary: Some(stats), .. } if stats.usage.is_none()));
+}
+
+#[test]
+fn qwen_rewind_preserves_original_and_validates_the_first_turn_even_with_zero_messages() {
+    let tmp = Temp::new();
+    let db = tmp.open();
+    run(db.create_project(project()));
+    let source = SessionMeta { provider: ProviderKind::Qwen, ..meta() };
+    run(db.create_session(source.clone()));
+    run(db.bind_external(S, "origin".into(), None));
+    let mut s = state();
+    event(&mut s, MAIN, AgentEvent::Ready(SessionReady { external_id: "origin".into(), settings: Default::default(), cwd: "/".into(), executable: None, provider_version: None, capabilities: Default::default() }));
+    for (n, prompt) in ["First question", "Second question", "/command"].into_iter().enumerate() {
+        let key: NativeId = format!("u-{n}").into();
+        let turn: NativeId = format!("turn-{n}").into();
+        s.queue_message(3, key.clone(), prompt.into(), vec![], false);
+        event(&mut s, MAIN, AgentEvent::MessageSent { key: key.clone() });
+        event(&mut s, MAIN, AgentEvent::MessageAccepted { key: key.clone() });
+        event(&mut s, MAIN, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message: key } });
+        event(&mut s, MAIN, AgentEvent::TextFinished { key: format!("a-{n}").into(), text: format!("answer-{n}").into() });
+        event(&mut s, MAIN, AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed });
+    }
+    commit(&db, &mut s);
+    let first = run(db.rewind_preview(S, BlockId(1))).unwrap();
+    assert_eq!(first.context, "First question");
+    assert_eq!((first.point.through, first.point.messages, first.point.native), (0, 0, false));
+    let second = run(db.rewind_preview(S, BlockId(2))).unwrap();
+    assert_eq!((second.point.through, second.point.messages, second.point.native), (2, 2, true));
+    assert_eq!(second.context, "Second question");
+    assert!(run(db.rewind_preview(S, BlockId(4))).is_none());
+    let child = SessionId(13);
+    let make = |point| SessionMeta { id: child, history: Arc::new(SessionHistory { forked_from: Some("origin".into()), branch: Some(point), ..Default::default() }), ..source.clone() };
+    let mut stale = first.point.clone();
+    stale.turn = "turn-1".into();
+    assert!(matches!(db.fork_session(S, make(stale), 0, Draft::default()).unwrap().wait(), Err(Error::InvalidPatch)));
+    run(db.fork_session(S, make(first.point), 0, Draft { text: first.context, ..Default::default() }));
+    drop(db);
+    let db = tmp.open();
+    let saved = run(db.load(child));
+    assert_eq!(saved.blocks, 0);
+    assert_eq!(saved.draft.text, "First question");
+    assert_eq!(run(db.load(S)).blocks, 6);
 }
 
 #[test]

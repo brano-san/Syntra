@@ -339,7 +339,7 @@ fn stale_activation_preserves_draft_and_never_issues_a_provider_command() {
     let project = chat.meta.project;
     app.take_effects();
     app.open_notification(Destination { session: SessionId::fresh(), project, block: None });
-    assert!(app.toast.is_some());
+    assert!(app.notification_host.toast.is_some());
     assert_eq!(app.current(), Some(id));
     assert_eq!(app.chats[&id].editor.draft.text, "draft");
     assert!(app.take_effects().is_empty());

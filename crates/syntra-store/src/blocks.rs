@@ -231,6 +231,13 @@ pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> R
                     workers.insert(session, w);
                 }
                 Change::Status(s) => {
+                    if let Some(cursor) = &s.qwen_cursor {
+                        db.prepare_cached("INSERT INTO qwen_cursors VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET revision=excluded.revision,data=excluded.data WHERE excluded.revision>qwen_cursors.revision")?.execute((
+                            session.0,
+                            batch.through,
+                            encode(cursor.as_ref())?,
+                        ))?;
+                    }
                     turn_open = Some(s.turn.is_some());
                     if let Some(failure) = s.failure {
                         db.prepare_cached("INSERT INTO session_failures VALUES(?,?) ON CONFLICT(session) DO UPDATE SET data=excluded.data")?.execute((session.0, encode(&failure)?))?;

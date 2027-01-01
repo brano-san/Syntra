@@ -83,10 +83,12 @@ fn main() -> io::Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
-        Some("--version") if args.next().is_none() && std::env::var_os("SYNTRA_TEST_EXTRA").is_none() => {
-            let claude = std::env::current_exe()?.file_stem().is_some_and(|name| name == "claude");
-            println!("{}", if claude { "2.1.347 (Claude Code)" } else { "codex-cli 0.177.4" });
-        }
+        Some("--version") if args.next().is_none() && std::env::var_os("SYNTRA_TEST_EXTRA").is_none() => match executable.file_stem().and_then(|s| s.to_str()) {
+            Some("opencode") => println!("2.7.0"),
+            Some("qwen") => println!("0.36.0"),
+            Some("claude") => println!("2.1.347 (Claude Code)"),
+            _ => println!("codex-cli 0.177.4"),
+        },
         Some("echo") => {
             io::copy(&mut io::stdin().lock(), &mut io::stdout().lock())?;
             io::stderr().write_all(&vec![b'x'; 128 << 10])?;

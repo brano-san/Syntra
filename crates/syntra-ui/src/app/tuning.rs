@@ -130,12 +130,12 @@ impl App {
         if levels.is_empty() {
             return rows;
         }
-        if default.is_none() && levels.len() > 1 {
+        if default.is_none() && (levels.len() > 1 || c.meta.provider.is_opencode()) {
             let mut item = Item::new(l.t(L::DefaultEffort), A::Pick(id, Choice::Effort(None)));
             item.checked = Some(current.is_none());
             rows.push(item);
         }
-        let single = levels.len() == 1;
+        let single = levels.len() == 1 && !c.meta.provider.is_opencode();
         for level in levels {
             let choice = (Some(level) != default).then(|| level.to_owned());
             let mut item = Item::new(models::effort(l, level), A::Pick(id, Choice::Effort(choice)));
@@ -288,7 +288,7 @@ impl App {
             return;
         };
         let enabled = fast.action != A::Disabled;
-        let on = enabled && c.meta.settings.fast && models::supports_fast(models::catalogue(&self.setup, &c.meta), &c.meta.settings);
+        let on = enabled && c.meta.settings.fast && models::supports_fast(models::chat_catalogue(&self.setup, c), &c.meta.settings);
         let motion = &mut self.effort_motion;
         let fresh = motion.field != pop.field || motion.provider != Some(c.meta.provider) || motion.settings.model != c.meta.settings.model;
         if fresh {
@@ -360,7 +360,8 @@ impl App {
             ui.animate();
         }
         let selected = motion.gesture.as_ref().map(|g| g.preview).or(committed);
-        let level = selected.map_or_else(|| l.t(L::Effort), |i| levels[i].name.as_str());
+        let effort = if c.meta.provider.is_opencode() { ui.say("Variant", "Вариант") } else { l.t(L::Effort) };
+        let level = selected.map_or(effort, |i| levels[i].name.as_str());
         let title = Rect::new(b.right() + 2. * k, top, clear.x - b.right() - 4. * k, b.h);
         paint::center(ui, title, level, Style::Strong, if selected.is_some() { p.accent } else { p.secondary });
         let label = rows::middle(ui, &model.name, row.w - 30. * k, Style::Control);
@@ -370,7 +371,7 @@ impl App {
         ui.gfx.dl.chevron((left + width + 11. * k, row.y + 15. * k), 7. * k, 0., 1.4 * k, p.secondary);
 
         if levels.is_empty() {
-            let text = ui.say("No effort levels available", "Нет доступных уровней");
+            let text = if c.meta.provider.is_opencode() { ui.say("No variants available", "Нет доступных вариантов") } else { ui.say("No effort levels available", "Нет доступных уровней") };
             paint::center(ui, Rect::new(row.x, row.bottom(), row.w, 36. * k), text, Style::Control, p.secondary);
         } else {
             let step = track.w / (levels.len() - 1).max(1) as f32;
@@ -390,7 +391,7 @@ impl App {
                 if ui.hovered(hit) && motion.gesture.is_none() {
                     ui.gfx.dl.circle(dot(10.), p.accent.alpha(32));
                 }
-                let name = format!("{} · {}", l.t(L::Effort), item.name);
+                let name = format!("{effort} · {}", item.name);
                 if let Some(node) = sf.put(hit, item.action.clone(), Role::ToggleButton, &name) {
                     node.selected = Some(selected == Some(i));
                     if !item.detail.is_empty() {
@@ -416,8 +417,10 @@ impl App {
             ui.say("Could not save · Restored", "Ошибка сохранения · Отменено")
         } else if matches!(self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login)), Some(ProviderSetup::Checking)) {
             l.t(L::Checking)
-        } else if c.meta.settings.awaiting_catalog || !models::catalogue(&self.setup, &c.meta).is_empty() && !c.meta.settings.available(models::catalogue(&self.setup, &c.meta)) {
+        } else if c.meta.settings.awaiting_catalog || !models::chat_catalogue(&self.setup, c).is_empty() && !c.meta.settings.available(models::chat_catalogue(&self.setup, c)) {
             l.t(L::ChooseModel)
+        } else if c.meta.provider.is_opencode() && c.status.turn.is_some() && (c.applied().model != c.meta.settings.model || c.applied().effort != c.meta.settings.effort) {
+            ui.say("Applies next turn", "Применится со следующего хода")
         } else if !enabled && !matches!(c.meta.provider, ProviderKind::Claude | ProviderKind::Codex) {
             c.meta.provider.display_name()
         } else if !enabled {

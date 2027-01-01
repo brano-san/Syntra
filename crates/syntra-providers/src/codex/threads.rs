@@ -234,7 +234,7 @@ fn applied(value: &Value, wanted: &ProviderSettings) -> Option<ProviderSettings>
     }
     let effort = if value.get("reasoningEffort").is_some() || value.get("effort").is_some() { field(value, "reasoningEffort").or_else(|| field(value, "effort")) } else { wanted.effort.clone() };
     let fast = string(value, "serviceTier").is_some_and(account::fast_tier);
-    Some(ProviderSettings { resume_window: None, awaiting_catalog: false, model: field(value, "model").or_else(|| field(&value["thread"], "model")).or_else(|| wanted.model.clone()), effort, permissions, fast })
+    Some(ProviderSettings { opencode_agent: None, resume_window: None, awaiting_catalog: false, model: field(value, "model").or_else(|| field(&value["thread"], "model")).or_else(|| wanted.model.clone()), effort, permissions, fast })
 }
 
 impl CodexAdapter {
@@ -502,7 +502,7 @@ impl CodexAdapter {
             AgentCommand::ResolveApproval { id, option, answers, .. } => self.approvals.answer(session, id, &option, answers, out),
             AgentCommand::StopWorkers { kind, confirmed } => self.stop_workers(session, kind, confirmed, out),
             AgentCommand::ReadWorker { worker } => self.read_worker(session, worker, out),
-            AgentCommand::ChangePermission { .. } | AgentCommand::MessageWorker { .. } | AgentCommand::ClaudeRemote { .. } => reject(out, session, None, RejectReason::Unsupported, None),
+            AgentCommand::ChangePermission { .. } | AgentCommand::MessageWorker { .. } | AgentCommand::ClaudeRemote { .. } | AgentCommand::OpenCodeCompact { .. } => reject(out, session, None, RejectReason::Unsupported, None),
             AgentCommand::Codex { request, op, args } => self.slash(session, thread, (request, op, args), busy, out),
             AgentCommand::Compact if busy => reject(out, session, None, RejectReason::Busy, None),
             AgentCommand::Compact => {

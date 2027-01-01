@@ -62,7 +62,7 @@ pub(crate) fn at(db: &Connection, session: SessionId, block: BlockId) -> Result<
 pub(crate) fn preview(db: &Connection, parent: SessionId, block: BlockId, native: bool, russian: bool) -> Result<Option<TurnPreview>> {
     let Some(record) = at(db, parent, block)? else { return Ok(None) };
     let meta = catalog::metadata(db, parent)?;
-    let native = native && meta.provider == ProviderKind::Codex && meta.external_id.is_some() && meta.external_id == record.source;
+    let native = native && (matches!(meta.provider, ProviderKind::Codex | ProviderKind::Qwen) || meta.provider.is_opencode()) && meta.external_id.is_some() && meta.external_id == record.source;
     let stream = encode(&Scope::Foreground)?;
     let ordinal = db.query_row("SELECT count(*) FROM finished_turns WHERE session=? AND next_block<=?", (parent.0, record.end), |r| r.get(0))?;
     let messages = db.query_row("SELECT count(*) FROM blocks WHERE session=? AND stream=? AND block<? AND kind IN (0,1) AND pending=0", (parent.0, &stream, record.end), |r| r.get(0))?;
@@ -98,10 +98,50 @@ pub(crate) fn preview(db: &Connection, parent: SessionId, block: BlockId, native
     Ok(Some(preview))
 }
 
+pub(crate) fn rewind(db: &Connection, parent: SessionId, block: BlockId) -> Result<Option<TurnPreview>> {
+    let Some(record) = at(db, parent, block)? else { return Ok(None) };
+    let meta = catalog::metadata(db, parent)?;
+    if meta.provider != ProviderKind::Qwen || meta.external_id.is_none() || record.source != meta.external_id || !record.completed || !meta.history.qwen_native {
+        return Ok(None);
+    }
+    let page = read(db, parent, &Scope::Foreground, record.first..record.first + 1)?;
+    let Some(Body::User { text, delivery: Delivery::Accepted, steering: false, attachments, .. }) = page.blocks.first().map(|b| &b.body) else { return Ok(None) };
+    if !attachments.is_empty() || text.len() > 64 << 10 || text.trim().is_empty() || text.trim_start().starts_with('/') || text.contains(['\0', '\u{1e}', '\u{1f}']) {
+        return Ok(None);
+    }
+    let previous: Option<u32> = db.query_row("SELECT max(next_block) FROM finished_turns WHERE session=? AND next_block<=?", (parent.0, record.first), |r| r.get(0))?;
+    let (point, ordinal) = if let Some(end) = previous {
+        let Some(end) = end.checked_sub(1) else { return Ok(None) };
+        let Some(prior) = preview(db, parent, BlockId(end), true, false)? else { return Ok(None) };
+        if !prior.completed || !prior.point.native || prior.point.messages == 0 {
+            return Ok(None);
+        }
+        (prior.point, prior.ordinal + 1)
+    } else {
+        (BranchPoint { parent, turn: record.turn, through: 0, messages: 0, native: false }, 1)
+    };
+    let label = text.chars().take(128).collect::<String>().replace(['\n', '\r'], " ");
+    Ok(Some(TurnPreview { point, ordinal, label, included: 0, context: text.to_string(), completed: true }))
+}
+
 pub(crate) fn copy(db: &Connection, parent: SessionId, child: SessionId, count: u32, point: &BranchPoint) -> Result<()> {
+    if point.through == 0 && point.messages == 0 && count == 0 && point.parent == parent && !point.native {
+        let first = db.query_row("SELECT min(first_block) FROM finished_turns WHERE session=?", [parent.0], |r| r.get::<_, Option<u32>>(0))?.ok_or(Error::InvalidPatch)?;
+        return match rewind(db, parent, BlockId(first))? {
+            Some(preview) if preview.point == *point => Ok(()),
+            _ => Err(Error::InvalidPatch),
+        };
+    }
     let record = at(db, parent, BlockId(point.through.checked_sub(1).ok_or(Error::InvalidPatch)?))?.ok_or(Error::InvalidPatch)?;
     let meta = catalog::metadata(db, parent)?;
-    if !record.completed || record.end != point.through || point.turn != record.turn || point.parent != parent || count == 0 || count != point.messages || point.native && (meta.provider != ProviderKind::Codex || record.source != meta.external_id) {
+    if !record.completed
+        || record.end != point.through
+        || point.turn != record.turn
+        || point.parent != parent
+        || count == 0
+        || count != point.messages
+        || point.native && (!meta.provider.is_opencode() && !matches!(meta.provider, ProviderKind::Codex | ProviderKind::Qwen) || record.source != meta.external_id)
+    {
         return Err(Error::InvalidPatch);
     }
     let stream = encode(&Scope::Foreground)?;
