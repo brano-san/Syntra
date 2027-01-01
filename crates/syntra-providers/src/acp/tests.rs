@@ -1856,3 +1856,7 @@ fn each_acp_agent_can_explain_warnings_and_refusals_without_exposing_inputs() {
         assert_eq!(wire(&o)["result"]["outcome"]["outcome"], "cancelled");
     }
 }
+
+fn told(text: &str) -> Value {
+    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}})
+}

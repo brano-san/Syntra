@@ -936,3 +936,20 @@ fn the_official_site_opens_in_the_background_and_a_return_checks_the_cli() {
     a.event(Event::Focus(true), &mut Window::default());
     assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::RecheckProvider { target: Target::Local, provider: ProviderKind::Claude })).count(), 1);
 }
+
+#[test]
+fn antigravity_keeps_plan_and_offers_a_way_back_before_it_connects() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    a.settings.default_access = DefaultAccess::Plan;
+    a.settings.toggle_provider(ProviderKind::ANTIGRAVITY);
+    let id = new_chat(&mut a, &mut cx, ProviderKind::Claude);
+    a.choose(id, Choice::Model(ProviderKind::ANTIGRAVITY, None));
+    assert_eq!(a.chats[&id].meta.settings.permissions, PermissionMode::Plan);
+    a.show(Panel::Select(id, Selector::Permission), Rect::default());
+    frame(&mut a, 1280.);
+    let offered = |a: &App| a.popup.as_ref().unwrap().entries.iter().filter_map(|i| if let Action::Pick(_, Choice::Permission(mode)) = i.action { Some((mode, i.checked)) } else { None }).collect::<Vec<_>>();
+    assert_eq!(offered(&a), [(PermissionMode::Ask, Some(false)), (PermissionMode::Plan, Some(true))]);
+    a.choose(id, Choice::Permission(PermissionMode::Ask));
+    assert_eq!(a.chats[&id].meta.settings.permissions, PermissionMode::Ask);
+}

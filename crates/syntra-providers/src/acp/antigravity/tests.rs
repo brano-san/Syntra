@@ -336,3 +336,53 @@ fn attachment_media_matches_exact_message_path_and_capabilities() {
     assert_eq!(parts[4]["resource"]["mimeType"], "video/mp4");
     assert_eq!(parts[5]["type"], "resource_link");
 }
+
+fn session_update(a: &mut AntigravityAdapter, update: Value) -> Outbox {
+    frame(a, json!({"method":"session/update","params":{"sessionId":"upstream","update":update}}))
+}
+
+fn say(a: &mut AntigravityAdapter, message: Option<&str>, text: &str) -> Outbox {
+    let mut update = json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
+    if let Some(id) = message {
+        update["messageId"] = json!(id);
+    }
+    session_update(a, update)
+}
+
+fn command_request(id: u64, tool: &str) -> Value {
+    json!({"id":id,"method":"session/request_permission","params":{"sessionId":"upstream","toolCall":{"toolCallId":tool,"kind":"execute","title":"run","rawInput":{"command":"echo"}},"options":[{"optionId":"y","kind":"allow_once","name":"Allow"},{"optionId":"n","kind":"reject_once","name":"Deny"}]}})
+}
+
+fn requested(out: &Outbox) -> Option<&ApprovalRequest> {
+    out.events.iter().find_map(|e| if let AgentEvent::ApprovalRequested(request) = &e.event { Some(request) } else { None })
+}
+
+fn finished(mode: PermissionMode) -> AntigravityAdapter {
+    let (mut a, _) = open(init(), options("alpha", "low", Modes::wire(mode).unwrap()));
+    command(&mut a, send(mode));
+    a.written(&NativeId::from("first"), &mut Outbox::default());
+    assert!(!a.is_idle());
+    reply(&mut a, json!({"stopReason":"end_turn"}));
+    assert!(a.is_idle() && a.response_deadline().is_none());
+    a
+}
+
+fn expire(a: &mut AntigravityAdapter) -> Outbox {
+    let mut out = Outbox::default();
+    let end = a.response_deadline().unwrap();
+    a.expire_response(end, &mut out);
+    out
+}
+
+#[test]
+fn a_mode_the_cli_lacks_stops_the_first_message() {
+    let (mut a, _) = open(init(), options("alpha", "low", "default"));
+    assert_eq!(wire(&command(&mut a, send(PermissionMode::Plan)))["params"]["value"], "plan");
+    assert_eq!(wire(&reply(&mut a, options("alpha", "low", "plan")))["method"], "session/prompt");
+    for state in [json!({}), json!({"modes":{"currentModeId":"default","availableModes":[{"id":"default"}]}})] {
+        let (mut a, _) = open(init(), state);
+        let out = command(&mut a, send(PermissionMode::Plan));
+        assert!(out.lines.is_empty());
+        assert!(matches!(&out.events[0].event, AgentEvent::CommandRejected { message: Some(_), detail: Some(text), .. } if text.contains("does not offer")));
+    }
+}

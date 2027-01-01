@@ -2,6 +2,7 @@ use super::*;
 use std::fmt::Write;
 
 const MISMATCH: &str = phrase!("The agent did not confirm the selected model or settings. No prompt was sent.", "Агент не подтвердил выбранную модель или параметры. Сообщение не отправлено.");
+const MODE_MISSING: &str = phrase!("The agent does not offer the selected access mode. No message was sent. Choose another mode.", "Агент не предлагает выбранный режим доступа. Сообщение не отправлено. Выберите другой режим.");
 const MODEL_CHANGED: &str = phrase!("The agent changed the active model. The connection was closed. Check the inference endpoint.", "Агент сменил модель во время ответа. Соединение закрыто. Проверьте адрес сервера модели.");
 
 #[derive(Default)]
@@ -161,7 +162,7 @@ impl Catalog {
         }
         if self.settings.permissions != want.permissions {
             if !self.modes.choices.contains(&want.permissions) {
-                return Err(ACCESS);
+                return Err(MODE_MISSING);
             }
             let value = antigravity::Modes::wire(want.permissions)?;
             if let Some(config) = &self.modes.config {
