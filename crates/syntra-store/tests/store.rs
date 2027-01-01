@@ -2189,6 +2189,7 @@ fn statistics_backfill_skips_inherited_turns_and_clear_only_removes_index() {
         if pass == 0 {
             c.execute("DELETE FROM statistics", []).unwrap();
             c.execute("UPDATE finished_turns SET data=CAST(json_set(data,'$.source','original') AS BLOB)", []).unwrap();
+            assert_eq!(c.execute("INSERT INTO finished_turns SELECT session,0,1,x'ff' FROM finished_turns WHERE session=?", [S.0]).unwrap(), 1);
         }
         c.execute("INSERT OR REPLACE INTO statistics_cursor VALUES(1,0,0)", []).unwrap();
         drop(c);

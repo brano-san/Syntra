@@ -80,7 +80,7 @@ pub(crate) fn backfill(db: &mut Connection) -> Result<bool> {
         let mut rows = stmt.query(cursor)?;
         while let Some(row) = rows.next()? {
             next = (row.get(0)?, row.get(1)?);
-            let record: TurnRecord = from_record(row.get_ref(2)?.as_blob().map_err(|_| Error::InvalidData)?)?;
+            let Some(record) = row.get_ref(2)?.as_blob().ok().and_then(|data| from_record::<TurnRecord>(data).ok()) else { continue };
             match index(&tx, SessionId(next.0), &record, true) {
                 Ok(()) | Err(Error::Trashed) => {}
                 Err(e) => return Err(e),
