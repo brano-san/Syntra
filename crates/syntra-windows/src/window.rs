@@ -53,6 +53,7 @@ pub struct Shared {
     pub dirty: Cell<bool>,
     pub quit: Cell<bool>,
     pub cursor: Cell<CursorIcon>,
+    modal: Cell<u32>,
     queue: RefCell<VecDeque<Event>>,
     overflow: Cell<bool>,
     visible: Cell<Option<bool>>,
@@ -109,6 +110,10 @@ fn composition(gfx: &mut Gfx<DWriteText>, prefs: Option<Preferences>, alpha: boo
 }
 
 impl Shared {
+    pub(crate) fn native_pointer_active(&self) -> bool {
+        self.modal.get() != 0 || self.caption_press.get().is_some()
+    }
+
     fn settings(&self) -> [Event; 3] {
         let p = Preferences::read();
         let old = self.preferences.replace(Some(p));
@@ -154,7 +159,6 @@ struct Host<A> {
     app: RefCell<A>,
     waker: Arc<Wake>,
     frames: RefCell<Option<Frames<A>>>,
-    modal: Cell<u32>,
     failure: Cell<Option<WindowsError>>,
     ending: Cell<bool>,
 }
@@ -268,14 +272,14 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => {
-            if host.modal.get() == 0 && SetTimer(Some(hwnd), FRAME_TIMER, 16, None) == 0 {
+            if s.modal.get() == 0 && SetTimer(Some(hwnd), FRAME_TIMER, 16, None) == 0 {
                 syntra_gfx::diagnostics::warn("window_timer_failed");
             }
-            host.modal.set(host.modal.get().saturating_add(1));
+            s.modal.set(s.modal.get().saturating_add(1));
         }
         WM_EXITSIZEMOVE | WM_EXITMENULOOP => {
-            host.modal.set(host.modal.get().saturating_sub(1));
-            if host.modal.get() == 0 {
+            s.modal.set(s.modal.get().saturating_sub(1));
+            if s.modal.get() == 0 {
                 let _ = KillTimer(Some(hwnd), FRAME_TIMER);
                 s.dirty.set(true);
             }
@@ -489,7 +493,6 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
             app: RefCell::new(app),
             waker: waker.clone(),
             frames: RefCell::default(),
-            modal: Cell::default(),
             failure: Cell::default(),
             ending: Cell::default(),
             state: Rc::new(Shared {
@@ -506,6 +509,7 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
                 dirty: Cell::new(true),
                 quit: Cell::new(false),
                 cursor: Cell::default(),
+                modal: Cell::default(),
                 queue: RefCell::default(),
                 overflow: Cell::new(false),
                 visible: Cell::default(),
@@ -614,7 +618,7 @@ impl<A: Application> Host<A> {
     }
 
     unsafe fn modal_frame(&self) {
-        if self.modal.get() == 0 || self.state.quit.get() || self.ending.get() {
+        if self.state.modal.get() == 0 || self.state.quit.get() || self.ending.get() {
             return;
         }
         let Ok(mut slot) = self.frames.try_borrow_mut() else { return };

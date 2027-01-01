@@ -204,7 +204,7 @@ pub(super) unsafe fn handle(s: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             if matches!(msg, WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP) {
                 s.send(Event::MouseUp { x, y, button, mods: mods() });
-                if wp.0 & 0x73 == 0 && GetCapture() == hwnd {
+                if wp.0 & 0x73 == 0 && !s.native_pointer_active() && GetCapture() == hwnd {
                     s.releasing_middle.set(button == MouseButton::Middle);
                     let _ = ReleaseCapture();
                     s.releasing_middle.set(false);
@@ -220,7 +220,7 @@ pub(super) unsafe fn handle(s: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     WM_MBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_XBUTTONDBLCLK => 2,
                     _ => 1,
                 };
-                if GetCapture() != hwnd {
+                if !s.native_pointer_active() && GetCapture() != hwnd {
                     SetCapture(hwnd);
                 }
                 s.send(Event::MouseDown { x, y, button, clicks, mods: mods() });

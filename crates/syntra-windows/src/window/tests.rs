@@ -337,6 +337,7 @@ fn shell_file_drop_reports_all_phases() -> Result<()> {
             dirty: Cell::default(),
             quit: Cell::default(),
             cursor: Cell::default(),
+            modal: Cell::default(),
             queue: RefCell::default(),
             overflow: Cell::default(),
             visible: Cell::default(),
@@ -383,6 +384,7 @@ struct ModalScene {
     armed: bool,
     modal_size: Option<(u32, u32)>,
     observed: bool,
+    capture_preserved: bool,
     draft: String,
     saved: Option<Receiver<String>>,
     waker: Option<Arc<dyn Waker>>,
@@ -393,6 +395,9 @@ struct ModalScene {
 unsafe extern "system" fn simulate_modal_loop(hwnd: HWND, _: u32, id: usize, _: u32) {
     let _ = KillTimer(Some(hwnd), id);
     let host = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Host<ModalScene>);
+    SetCapture(hwnd);
+    let _ = ReleaseCapture();
+    SetCapture(hwnd);
     SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None);
     SendMessageW(hwnd, WM_ENTERMENULOOP, None, None);
     SendMessageW(hwnd, WM_EXITMENULOOP, None, None);
@@ -407,7 +412,9 @@ unsafe extern "system" fn simulate_modal_loop(hwnd: HWND, _: u32, id: usize, _: 
     }
     let observed = size.is_some() && host.app.borrow().modal_size == size;
     host.app.borrow_mut().observed = observed;
+    host.app.borrow_mut().capture_preserved = GetCapture() == hwnd;
     SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
+    let _ = ReleaseCapture();
     let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
 }
 
@@ -432,6 +439,7 @@ impl Application for ModalScene {
     fn event(&mut self, event: Event, cx: &mut dyn WindowCx) {
         match event {
             Event::Text(text) => self.draft.push_str(&text),
+            Event::CaptureLost => cx.capture_pointer(false),
             Event::SessionEnding if self.stalled => {}
             Event::SessionEnding => {
                 let draft = self.draft.clone();
@@ -483,12 +491,13 @@ impl Application for ModalScene {
             assert!(self.confirmed && self.before_return);
         } else {
             assert!(self.observed);
+            assert!(self.capture_preserved);
         }
     }
 }
 
 #[test]
-fn nested_modal_loop_draws_final_size() {
+fn nested_modal_loop_draws_final_size_and_preserves_native_capture() {
     run(ModalScene::default(), WindowOptions { title: "Modal test".into(), width: 300., height: 100., min_width: 10., min_height: 10., placement: None, visible: false }).unwrap();
 }
 
