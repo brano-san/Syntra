@@ -128,6 +128,38 @@ fn malformed_catalog_entries_leave_chats_and_original_bytes_intact() {
 }
 
 #[test]
+fn one_unreadable_quota_record_keeps_the_other_providers_and_the_original() {
+    use syntra_core::quota::{QuotaCache, QuotaScope};
+    let temp = Temp::new();
+    let store = temp.setup();
+    let mut quota = QuotaCache::default();
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        let seen = QuotaObservation { account: Some("owner".into()), plan: None, availability: QuotaAvailability::Reported, blocked: None, buckets: Vec::new(), coverage: QuotaCoverage::Full { asked_ms: 1 } };
+        quota.observe(QuotaScope { login: None, provider, target: Target::Local }, 2, seen);
+    }
+    run(store.save_quota(quota.clone()));
+    drop(store);
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    let mut data: serde_json::Value = serde_json::from_slice(&sql.query_row("SELECT data FROM quota_observations", [], |row| row.get::<_, Vec<u8>>(0)).unwrap()).unwrap();
+    let mut unknown = data["entries"][1].clone();
+    unknown["scope"]["provider"] = "future_agent".into();
+    data["entries"].as_array_mut().unwrap().insert(1, unknown);
+    data["continuations"] = serde_json::json!([{"from": "the future"}]);
+    let original = serde_json::to_vec(&data).unwrap();
+    sql.execute("UPDATE quota_observations SET data=?", [&original]).unwrap();
+    drop(sql);
+    let (store, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+    assert_eq!(snapshot.unreadable_entries, 2);
+    assert_eq!(snapshot.quota, quota);
+    run(store.save_quota(snapshot.quota));
+    drop(store);
+    let copy = rusqlite::Connection::open(temp.0.join("db.catalog.0")).unwrap();
+    assert_eq!(copy.query_row("SELECT data FROM quota_observations", [], |row| row.get::<_, Vec<u8>>(0)).unwrap(), original);
+    let (_, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+    assert_eq!((snapshot.unreadable_entries, snapshot.quota), (0, quota));
+}
+
+#[test]
 fn damaged_catalog_rows_are_copied_once_before_replacement() {
     let temp = Temp::new();
     drop(temp.setup());
@@ -425,7 +457,7 @@ fn databases_from_released_stores_keep_binary_records_and_last_failure() {
 }
 
 #[test]
-fn the_previous_release_keeps_answers_usage_warnings_and_statistics_without_a_migration() {
+fn the_previous_release_keeps_answers_usage_warnings_and_statistics() {
     use syntra_core::statistics::{Query, Range, Task};
     let temp = Temp::new();
     fs::write(temp.path(), include_bytes!("fixtures/v0.6.0.sqlite3")).unwrap();
@@ -456,7 +488,7 @@ fn the_previous_release_keeps_answers_usage_warnings_and_statistics_without_a_mi
     let total = db.statistics(&Query { range: Range::All, ..Default::default() }, &Task::Load, || false).unwrap().total;
     assert_eq!((total.turns, total.failures, total.tokens), (3, 1, Some(1280)));
     drop(db);
-    assert!(backups(&temp.path()).unwrap().is_empty());
+    assert_eq!(backups(&temp.path()).unwrap().len(), 1);
 }
 
 #[test]
@@ -498,6 +530,20 @@ fn a_late_confirmation_accepts_the_answers_of_an_evicted_prompt() {
     drop(db);
     let blocks = run(temp.open().blocks(S, MAIN, 1..2)).blocks;
     assert!(matches!(&blocks[0].body, Body::User { answers: Some(reply), delivery: Delivery::Accepted, .. } if reply.delivery == Delivery::Accepted));
+}
+
+#[test]
+fn the_previous_release_refuses_an_upgraded_database_and_a_backup_is_kept() {
+    const PREVIOUS: i64 = 13;
+    let temp = Temp::new();
+    drop(temp.setup());
+    let version = |path: PathBuf| rusqlite::Connection::open(path).unwrap().query_row("SELECT version FROM schema_version", [], |row| row.get::<_, i64>(0)).unwrap();
+    rusqlite::Connection::open(temp.path()).unwrap().execute("UPDATE schema_version SET version=?", [PREVIOUS]).unwrap();
+    drop(temp.open());
+    assert_eq!(version(temp.path()), SCHEMA_VERSION);
+    let copies = backups(&temp.path()).unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(version(copies[0].path.clone().into()), PREVIOUS);
 }
 
 #[test]

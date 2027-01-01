@@ -338,6 +338,8 @@ impl AcpAdapter {
             worker.status = WorkerStatus::Lost;
             self.emit(out, AgentEvent::WorkerUpserted(worker));
         }
-        self.emit(out, AgentEvent::TurnEnded { turn: turn.id, outcome })
+        if !self.closed {
+            self.emit(out, AgentEvent::TurnEnded { turn: turn.id, outcome })
+        }
     }
 }

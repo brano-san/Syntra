@@ -72,6 +72,10 @@ fn statistics_decode_legacy_and_model_totals_and_count_only_complete_turns() {
 }
 
 fn make(count: usize) -> Connection {
+    make_at(count, &Zoned::now())
+}
+
+fn make_at(count: usize, present: &Zoned) -> Connection {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE finished_turns(block INTEGER);CREATE TABLE schema_version(version INTEGER);CREATE TABLE sessions(id INTEGER PRIMARY KEY, title TEXT,project INTEGER,deleted_ms INTEGER);CREATE TABLE projects(id INTEGER PRIMARY KEY,name TEXT);")
         .unwrap();
@@ -83,7 +87,7 @@ fn make(count: usize) -> Connection {
     for i in 1..=1000 {
         tx.execute("INSERT INTO sessions VALUES(?,?,?,NULL)", (i, format!("Chat {i}"), (i - 1) % 250 + 1)).unwrap();
     }
-    let now = dates::day(&Zoned::now().yesterday().unwrap().with().hour(12).build().unwrap());
+    let now = dates::day(&present.yesterday().unwrap().with().hour(12).build().unwrap());
     {
         let mut stmt = tx.prepare("INSERT INTO statistics(session,block,stamp,data) VALUES(?,?,?,?)").unwrap();
         for i in 0..count as u64 {
@@ -99,7 +103,7 @@ fn make(count: usize) -> Connection {
             stmt.execute((entry.session, entry.block, entry.at, encode(&(ENTRY_VERSION, &entry)).unwrap())).unwrap();
         }
     }
-    begin_coverage(&tx, Timestamp::now().as_millisecond()).unwrap();
+    begin_coverage(&tx, dates::day(present)).unwrap();
     tx.commit().unwrap();
     db
 }
@@ -182,21 +186,46 @@ fn independent_year_range_includes_leap_day_and_keeps_scope() {
     assert_eq!((a.to_string(), b.to_string()), ("2024-01-01".into(), "2025-01-01".into()));
     assert_eq!(dates::year(&now, -1).unwrap().1, a);
     assert_eq!(a.duration_until(b).as_secs() / 86400, 366);
-    let db = make(8);
-    let current = Zoned::now();
-    let calendar_shift = i32::from(current.yesterday().unwrap().year()) - i32::from(current.year());
-    let mut q = Query { range: Range::Today, calendar_shift, ..Default::default() };
-    q.filters.insert(Dimension::Provider, BTreeSet::from(["Claude".into()]));
-    let report = query(&db, &q, &Task::Load, || false).unwrap();
-    assert_eq!(report.total.turns, 0);
-    assert_eq!(report.days.values().map(|t| t.turns).sum::<u64>(), 4);
-    assert!((365..=366).contains(&report.days.len()));
-    assert!(report.days.first_key_value().unwrap().0.ends_with("-01-01"));
-    assert!(report.days.last_key_value().unwrap().0.ends_with("-12-31"));
-    q.calendar_shift -= 1;
-    let previous = query(&db, &q, &Task::Load, || false).unwrap();
-    assert!(previous.days.values().all(|t| t.turns == 0));
-    assert_eq!(previous.previous, report.previous);
+    for (current, earlier, year) in
+        [("2027-01-01T10:59:59.999+00:00[UTC]", 0, "2026"), ("2027-01-01T11:02:30.125+00:00[UTC]", 0, "2026"), ("2027-01-01T12:02:30.125+00:00[UTC]", 2, "2026"), ("2027-01-01T14:16:00+00:00[UTC]", 4, "2026"), ("2024-07-10T14:16:00+00:00[UTC]", 4, "2024")]
+    {
+        let current = current.parse::<Zoned>().unwrap();
+        let db = make_at(8, &current);
+        let calendar_shift = i32::from(current.yesterday().unwrap().year()) - i32::from(current.year());
+        let mut q = Query { range: Range::Today, calendar_shift, ..Default::default() };
+        q.filters.insert(Dimension::Provider, BTreeSet::from(["Claude".into()]));
+        let report = query_at(&db, &q, &Task::Load, current.clone(), || false).unwrap();
+        assert_eq!(report.total.turns, 0);
+        assert_eq!(report.previous.turns, earlier, "{current}");
+        assert_eq!(report.days.values().map(|t| t.turns).sum::<u64>(), 4);
+        assert_eq!(report.days.len(), if year == "2024" { 366 } else { 365 });
+        assert_eq!(report.days.first_key_value().unwrap().0, &format!("{year}-01-01"));
+        assert_eq!(report.days.last_key_value().unwrap().0, &format!("{year}-12-31"));
+        q.calendar_shift -= 1;
+        let previous = query_at(&db, &q, &Task::Load, current, || false).unwrap();
+        assert!(previous.days.values().all(|t| t.turns == 0));
+        assert_eq!(previous.previous, report.previous);
+    }
+}
+
+#[test]
+fn unreadable_turns_are_skipped_and_counted() {
+    let now = "2027-01-01T14:16:00+00:00[UTC]".parse::<Zoned>().unwrap();
+    let db = make_at(8, &now);
+    db.execute("UPDATE statistics SET data=x'02ffffff' WHERE session=2", []).unwrap();
+    db.execute("UPDATE statistics SET data='text' WHERE session=3", []).unwrap();
+    db.execute("UPDATE statistics SET data=x'09' WHERE session=4", []).unwrap();
+    let report = |range| query_at(&db, &Query { range, ..Default::default() }, &Task::Load, now.clone(), || false).unwrap();
+    let all = report(Range::All);
+    assert_eq!((all.total.turns, all.unreadable), (5, 3));
+    let today = report(Range::Today);
+    assert_eq!((today.total.turns, today.previous.turns, today.unreadable), (0, 5, 0));
+    db.execute("INSERT INTO statistics(session,block,stamp,data) VALUES(1,900,?,x'ff')", [dates::day(&now)]).unwrap();
+    let path = std::env::temp_dir().join(format!("syntra-statistics-{}.json", SessionId::fresh().0));
+    query_at(&db, &Query { range: Range::All, ..Default::default() }, &Task::Export(path.clone(), Dataset::Turns), now.clone(), || false).unwrap();
+    let exported: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!((exported["rows"].as_array().unwrap().len(), &exported["unreadable_turns"]), (5, &serde_json::json!(4)));
 }
 
 #[test]

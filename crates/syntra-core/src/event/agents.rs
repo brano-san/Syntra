@@ -29,15 +29,31 @@ impl ProviderKind {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredProvider {
+    Claude,
+    Codex,
+    OpenCode,
+    Qwen,
+    Kimi,
+    Vibe,
+    Antigravity,
+    Devin,
+    Grok,
+    Mimo,
+    MiniMax,
+    DeepSeek,
+    Muse,
+    #[serde(rename = "zcode")]
+    ZCode,
+}
+
 macro_rules! agents {
     ($($agent:ident => ($label:literal, $program:literal, [$($arg:literal),*])),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
         pub enum AcpAgent { $($agent),+ }
-
-        #[derive(Serialize, Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        enum StoredProvider { Claude, Codex, $($agent),+, #[serde(rename = "zcode")] ZCode }
 
         impl From<StoredProvider> for ProviderKind {
             fn from(provider: StoredProvider) -> Self {

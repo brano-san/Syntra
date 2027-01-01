@@ -244,6 +244,7 @@ pub struct Report {
     pub previous: Totals,
     pub first: String,
     pub incomplete: bool,
+    pub unreadable: usize,
     pub distribution: BTreeMap<String, Group>,
     pub providers: BTreeMap<String, Group>,
     pub models: BTreeMap<String, Group>,

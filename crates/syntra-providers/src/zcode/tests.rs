@@ -459,3 +459,13 @@ fn edit_without_display_uses_turn_summary_once_for_the_correct_file() {
         assert_eq!(results[2].changes, [FileChange { path: r"C:\Work\proof.txt".into(), kind: ChangeKind::Modify, moved_to: None, added: 2, removed: 1, diff: None }]);
     }
 }
+
+#[test]
+fn exit_during_a_turn_leaves_one_unknown_record() {
+    let mut a = ready();
+    let sent = command(&mut a, send(settings()));
+    let began = event(&mut a, 2, "turn.started", json!({"inputId":"message","foregroundExecutionId":"runtime_command_1"}));
+    let mut exited = Outbox::default();
+    a.exited(Some(1), "", &mut exited);
+    crate::tests::assert_exit_closes_the_turn_once(CHAT, ConnectionId(3), vec![sent, began, exited]);
+}

@@ -180,7 +180,7 @@ fn replay(agent: AcpAgent, scenario: Scenario, method: &str, expected: Value) {
             let mut out = Outbox::default();
             a.exited(Some(1), "", &mut out);
             assert!(out.lines.is_empty() && expected.is_null());
-            assert!(out.events.iter().any(|r| matches!(r.event, AgentEvent::TurnEnded { outcome: TurnOutcome::Unknown, .. })));
+            assert!(!out.events.iter().any(|r| matches!(r.event, AgentEvent::TurnEnded { .. })));
             assert!(matches!(out.events.last().unwrap().event, AgentEvent::Disconnected { reason: DisconnectReason::ProcessExited, resumable: true, .. }));
             return;
         }
@@ -1601,8 +1601,8 @@ fn disconnected_streams_are_terminal_and_separate_from_other_connections() {
     let mut exited = Outbox::default();
     b.exited(Some(2), "Bearer sensitive-value", &mut exited);
     assert!(!format!("{exited:?}").contains("sensitive-value"));
-    assert!(matches!(&exited.events[0].event, AgentEvent::TurnEnded { outcome: TurnOutcome::Unknown, .. }));
-    assert!(matches!(&exited.events[1].event, AgentEvent::Disconnected { reason: DisconnectReason::ProcessExited, resumable: true, .. }));
+    assert_eq!(exited.events.len(), 1);
+    assert!(matches!(&exited.events[0].event, AgentEvent::Disconnected { reason: DisconnectReason::ProcessExited, resumable: true, .. }));
 }
 
 #[test]
@@ -1854,5 +1854,18 @@ fn each_acp_agent_can_explain_warnings_and_refusals_without_exposing_inputs() {
         let o = frame(&mut a, v);
         assert!(o.events.iter().any(|e| matches!(&e.event,AgentEvent::Notice{severity:Severity::Warning,text,..} if text.contains(agent.label()) && text.contains("разовым отказом"))));
         assert_eq!(wire(&o)["result"]["outcome"]["outcome"], "cancelled");
+    }
+}
+
+#[test]
+fn exit_during_a_turn_leaves_one_unknown_record() {
+    for agent in [AcpAgent::Qwen, AcpAgent::Devin] {
+        let (mut a, open) = ready(agent, json!({}));
+        let sent = command(&mut a, send(None));
+        let mut began = Outbox::default();
+        a.written(sent.lines[0].message.as_ref().unwrap(), &mut began);
+        let mut exited = Outbox::default();
+        a.exited(Some(1), "", &mut exited);
+        crate::tests::assert_exit_closes_the_turn_once(SID, LINK, vec![open, sent, began, exited]);
     }
 }

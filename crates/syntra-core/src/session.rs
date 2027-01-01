@@ -874,52 +874,7 @@ impl SessionState {
                 return;
             }
             let after_failure = self.status.failure.is_some() && self.status.turn.as_ref().is_some_and(|t| matches!(t.origin, TurnOrigin::Worker { .. }));
-            let summary = self.status.turn.as_ref().and_then(|current| {
-                let duration = u64::try_from(at_ms.checked_sub(current.started_ms)?).ok()?;
-                let settings = self.turn_settings.as_ref();
-                let model = if self.multiple_models { None } else { self.reported_model.take().or_else(|| self.status.effective_model.clone()).or_else(|| settings.and_then(|s| s.model.clone())) };
-                let summary = self
-                    .main
-                    .transcript
-                    .turn_summary(duration, crate::transcript::TurnSummary { started_ms: current.started_ms, ended_ms: at_ms, model, effort: settings.and_then(|s| s.effort.clone()), fast: settings.map(|s| s.fast), usage: self.usage, ..Default::default() });
-                if outcome == TurnOutcome::Completed && !after_failure {
-                    self.main.transcript.finish_reply(self.first_turn_block as u32, duration, summary.clone());
-                    if self.status.async_questions.is_none() && !current.interrupting && !matches!(current.origin, TurnOrigin::Worker { .. }) {
-                        self.status.reply_question = self.main.transcript.live().filter(|b| b.id.0 >= self.first_turn_block as u32).last().and_then(|block| match &block.body {
-                            crate::transcript::Body::Assistant { text, complete: true, .. } if asks_for_choice(text) => Some(block.id),
-                            _ => None,
-                        });
-                    }
-                }
-                Some(summary)
-            });
-            let end = self.main.transcript.len() as u32;
-            if let Some(key) = self.deferred_prompt.take() {
-                if let Some(id) = self.main.transcript.defer_prompt(&key, self.recorded_end) {
-                    self.turn_start = id.0;
-                }
-            }
-            if end > self.turn_start {
-                self.recorded_end = end;
-                let user_prompt = self.status.turn.as_ref().and_then(|current| match current.origin {
-                    TurnOrigin::User { .. } => Some(true),
-                    TurnOrigin::Worker { .. } => Some(false),
-                    TurnOrigin::Unknown => None,
-                });
-                self.finished.push(TurnRecord {
-                    git: self.edits.start.take(),
-                    usage: self.usage.take(),
-                    summary,
-                    user_prompt,
-                    interrupted: outcome == TurnOutcome::Interrupted,
-                    failed: matches!(outcome, TurnOutcome::Failed { .. }),
-                    turn: turn.clone(),
-                    source: self.status.ready.as_ref().map(|r| r.external_id.clone()),
-                    first: self.turn_start,
-                    end,
-                    completed: outcome == TurnOutcome::Completed,
-                });
-            }
+            self.record_turn(at_ms, turn, &outcome, after_failure);
             self.status.compacting = false;
             self.status.turn = None;
             self.status.stop_unconfirmed = false;
@@ -938,6 +893,55 @@ impl SessionState {
             self.status.last_finished_turn = Some(turn.clone());
             self.status.last_outcome = Some(outcome);
             self.status.finished_turns += 1;
+        }
+    }
+
+    fn record_turn(&mut self, at_ms: i64, turn: &NativeId, outcome: &TurnOutcome, after_failure: bool) {
+        let summary = self.status.turn.as_ref().and_then(|current| {
+            let duration = u64::try_from(at_ms.checked_sub(current.started_ms)?).ok()?;
+            let settings = self.turn_settings.as_ref();
+            let model = if self.multiple_models { None } else { self.reported_model.take().or_else(|| self.status.effective_model.clone()).or_else(|| settings.and_then(|s| s.model.clone())) };
+            let summary = self
+                .main
+                .transcript
+                .turn_summary(duration, crate::transcript::TurnSummary { started_ms: current.started_ms, ended_ms: at_ms, model, effort: settings.and_then(|s| s.effort.clone()), fast: settings.map(|s| s.fast), usage: self.usage, ..Default::default() });
+            if *outcome == TurnOutcome::Completed && !after_failure {
+                self.main.transcript.finish_reply(self.first_turn_block as u32, duration, summary.clone());
+                if self.status.async_questions.is_none() && !current.interrupting && !matches!(current.origin, TurnOrigin::Worker { .. }) {
+                    self.status.reply_question = self.main.transcript.live().filter(|b| b.id.0 >= self.first_turn_block as u32).last().and_then(|block| match &block.body {
+                        crate::transcript::Body::Assistant { text, complete: true, .. } if asks_for_choice(text) => Some(block.id),
+                        _ => None,
+                    });
+                }
+            }
+            Some(summary)
+        });
+        let end = self.main.transcript.len() as u32;
+        if let Some(key) = self.deferred_prompt.take() {
+            if let Some(id) = self.main.transcript.defer_prompt(&key, self.recorded_end) {
+                self.turn_start = id.0;
+            }
+        }
+        if end > self.turn_start {
+            self.recorded_end = end;
+            let user_prompt = self.status.turn.as_ref().and_then(|current| match current.origin {
+                TurnOrigin::User { .. } => Some(true),
+                TurnOrigin::Worker { .. } => Some(false),
+                TurnOrigin::Unknown => None,
+            });
+            self.finished.push(TurnRecord {
+                git: self.edits.start.take(),
+                usage: self.usage.take(),
+                summary,
+                user_prompt,
+                interrupted: *outcome == TurnOutcome::Interrupted,
+                failed: matches!(outcome, TurnOutcome::Failed { .. }),
+                turn: turn.clone(),
+                source: self.status.ready.as_ref().map(|r| r.external_id.clone()),
+                first: self.turn_start,
+                end,
+                completed: *outcome == TurnOutcome::Completed,
+            });
         }
     }
 
@@ -1062,19 +1066,21 @@ impl SessionState {
     }
 
     fn disconnected(&mut self, at_ms: i64, reason: DisconnectReason, detail: String, resumable: bool) {
-        for stream in self.streams.values_mut().chain([&mut self.main]) {
-            stream.turn = None;
-            stream.transcript.settle(OperationStatus::Unknown, Some(OperationStatus::Unknown));
-            stream.transcript.begin_turn();
-            stream.transcript.close();
-        }
-        if self.status.turn.is_some() {
+        if let Some(turn) = self.status.turn.as_ref().map(|turn| turn.id.clone()) {
+            self.main.transcript.settle(OperationStatus::Unknown, Some(OperationStatus::Unknown));
             let text = if reason == DisconnectReason::Requested {
                 phrase!("Interrupted: Syntra closed the connection. Nothing was sent again.", "Прервано: Syntra закрыла подключение. Повторной отправки не было.")
             } else {
                 phrase!("Interrupted: the connection was lost", "Прервано: связь потеряна")
             };
             self.note(at_ms, text);
+            self.record_turn(at_ms, &turn, &TurnOutcome::Unknown, false);
+        }
+        for stream in self.streams.values_mut().chain([&mut self.main]) {
+            stream.turn = None;
+            stream.transcript.settle(OperationStatus::Unknown, Some(OperationStatus::Unknown));
+            stream.transcript.begin_turn();
+            stream.transcript.close();
         }
         self.input_receipts.clear();
         if !self.unwritten_replies.is_empty() {

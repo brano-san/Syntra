@@ -298,7 +298,7 @@ impl Engine {
             || !self.window
             || !self.settings.auto_refresh
             || !self.usage_available(scope)
-            || !self.processes.values().any(|p| p.scope == *scope && self.usage_launcher(p) && !p.members.is_empty() && !p.signed_out && p.probe_until.is_none() && p.can_refresh())
+            || !self.processes.values().any(|p| p.scope == *scope && self.usage_launcher(p) && !p.members.is_empty() && !p.signed_out && p.probe_until.is_none() && p.can_refresh() && p.reports_usage())
         {
             return None;
         }

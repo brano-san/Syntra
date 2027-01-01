@@ -180,6 +180,9 @@ impl App {
                     format!("{} {} / {}", ui.say("Token coverage", "С токенами"), r.total.measured, r.total.turns),
                     format!("{} {}", ui.say("Active wall time", "Без перекрытий"), crate::duration::elapsed(r.wall_ms, ru)),
                 ];
+                if r.unreadable > 0 {
+                    notes.push(format!("{} {}", ui.say("Unreadable turns skipped", "Пропущено нечитаемых ходов"), r.unreadable));
+                }
                 if r.incomplete {
                     notes.push(ui.say("Large selection · some groups are limited", "Большая выборка · часть групп ограничена").to_owned());
                 }

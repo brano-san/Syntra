@@ -794,6 +794,11 @@ fn touch(e: &Engine, log: &Log) {
     log.session_modified.store(e.ms as usize, Ordering::Release);
 }
 
+fn advance_after_edit(e: &mut Engine, log: &Log, ms: u64, quiet_ms: i64) {
+    log.session_modified.store((e.ms + ms as i64 - quiet_ms) as usize, Ordering::Release);
+    advance(e, ms);
+}
+
 fn reserved(log: &Log) -> bool {
     log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Reserve(..)))
 }
@@ -939,8 +944,7 @@ fn a_reset_continues_shows_or_waits_without_a_question() {
                 }
                 *log.session_file.lock().unwrap() = change(provider, &old);
                 log.session_copies.store(*copies, Ordering::Release);
-                advance(&mut e, 5000);
-                touch(&e, &log);
+                advance_after_edit(&mut e, &log, 5000, 0);
                 if restart {
                     home(&mut e);
                 }
@@ -961,7 +965,7 @@ fn a_busy_session_is_checked_again_until_its_turn_ends() {
         let (mut e, log) = stopped(provider, Policy::Automatic, Some(first(provider)), 0);
         inspected(&mut e);
         append(&log, &prompt(provider, "From the terminal", LATER));
-        advance(&mut e, 1000);
+        advance_after_edit(&mut e, &log, 1000, 0);
         let mut looks = 0;
         for _ in 0..60 {
             touch(&e, &log);
@@ -991,8 +995,7 @@ fn an_abandoned_turn_or_torn_line_does_not_block_the_chat_forever() {
             let (mut e, log) = stopped(provider, Policy::Automatic, Some(first(provider)), 0);
             inspected(&mut e);
             append(&log, &if torn { "{\"type\":\"user\"".to_owned() } else { prompt(provider, "From the terminal", LATER) });
-            advance(&mut e, 1000);
-            log.session_modified.store((e.ms - quiet_ms) as usize, Ordering::Release);
+            advance_after_edit(&mut e, &log, 1000, quiet_ms);
             settled(&mut e, &log);
             assert_eq!(e.quota.continuations.first().is_some_and(|w| w.busy), waits, "{provider:?} {torn} {quiet_ms}");
             assert_eq!(sends(&log), usize::from(torn && !waits));
@@ -1228,8 +1231,7 @@ fn a_prompt_before_the_first_read_of_the_session_is_not_missed() {
         for (found, expected) in cases {
             let (mut e, log) = stopped(provider, Policy::Automatic, Some(first(provider) + &found), 0);
             inspected(&mut e);
-            advance(&mut e, 5000);
-            touch(&e, &log);
+            advance_after_edit(&mut e, &log, 5000, 0);
             settled(&mut e, &log);
             assert_eq!(outcome(&e, &log, None), expected, "{provider:?}");
         }
@@ -1334,8 +1336,7 @@ fn a_session_changed_elsewhere_drops_the_measured_context() {
         let saved = SavedContext { external: THREAD.into(), model, effective_model: None, usage };
         Arc::make_mut(&mut e.sessions.get_mut(&A).unwrap().meta.history).context = Some(saved);
         append(&log, &found);
-        advance(&mut e, 5000);
-        touch(&e, &log);
+        advance_after_edit(&mut e, &log, 5000, 0);
         settled(&mut e, &log);
         let s = &e.sessions[&A];
         assert_eq!((s.meta.history.context.is_some(), s.state.status().context.is_some()), (kept, kept), "{found}");
