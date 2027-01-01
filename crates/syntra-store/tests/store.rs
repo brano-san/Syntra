@@ -2645,16 +2645,17 @@ fn qwen_rewind_refuses_to_skip_messages_of_a_lost_turn_and_finds_the_latest_turn
             .collect();
         let latest = run(db.latest_turn(S)).map(|block| {
             assert!(run(db.rewind_preview(S, BlockId(blocks - 1))).is_none());
-            run(db.turn(S, block, true, false)).unwrap().ordinal
+            let turn = run(db.turn(S, block, true, false)).unwrap();
+            (turn.ordinal, turn.completed)
         });
         (found, latest)
     };
-    assert_eq!(build(None, false), (vec![Some((0, 0)), Some((2, 2)), Some((4, 4))], Some(3)));
-    assert_eq!(build(Some(0), false), (vec![None, None, Some((5, 4))], Some(2)));
-    assert_eq!(build(Some(1), false), (vec![Some((0, 0)), None, None], Some(2)));
-    assert_eq!(build(Some(2), false), (vec![Some((0, 0)), Some((2, 2)), None], None));
+    assert_eq!(build(None, false), (vec![Some((0, 0)), Some((2, 2)), Some((4, 4))], Some((3, true))));
+    assert_eq!(build(Some(0), false), (vec![None, None, Some((5, 4))], Some((3, true))));
+    assert_eq!(build(Some(1), false), (vec![Some((0, 0)), None, None], Some((3, true))));
+    assert_eq!(build(Some(2), false), (vec![Some((0, 0)), Some((2, 2)), None], Some((3, false))));
     let (found, latest) = build(None, true);
-    assert!(found[0].is_some() && found[2].is_some() && latest == Some(2));
+    assert!(found[0].is_some() && found[2].is_some() && latest == Some((2, true)));
 }
 
 #[test]
