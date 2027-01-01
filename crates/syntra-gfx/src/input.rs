@@ -75,6 +75,16 @@ pub struct WheelStep {
 
 impl WheelStep {
     pub const PAGE: f32 = f32::INFINITY;
+    pub const LINE: f32 = 22.;
+    pub const CHAR: f32 = 19.;
+
+    pub fn across(self) -> f32 {
+        self.chars * Self::CHAR
+    }
+
+    pub fn down(self) -> f32 {
+        self.lines * Self::LINE
+    }
 }
 
 impl Default for WheelStep {
