@@ -12,7 +12,7 @@ pub(super) struct Workers {
 
 #[derive(Default)]
 pub(super) struct Edits {
-    pending: Vec<(NativeId, String, OperationResult)>,
+    pending: Vec<(NativeId, String)>,
     displayed: HashSet<String>,
     summary: HashMap<String, FileChange>,
     version: Option<u64>,
@@ -20,13 +20,13 @@ pub(super) struct Edits {
 
 impl Edits {
     pub(super) fn flush(&mut self, session: SessionId, out: &mut Outbox) {
-        for (_, path, result) in self.pending.iter_mut().rev() {
-            if !self.displayed.contains(path) {
-                result.changes.extend(self.summary.remove(path));
-            }
+        let mut described = Vec::with_capacity(self.pending.len());
+        for (key, path) in self.pending.drain(..).rev() {
+            let change = if self.displayed.contains(&path) { None } else { self.summary.remove(&path) };
+            described.push((key, change.into_iter().collect()));
         }
-        for (key, _, result) in self.pending.drain(..) {
-            out.emit(session, Scope::Foreground, AgentEvent::OperationFinished { key, result });
+        for (key, changes) in described.into_iter().rev() {
+            out.emit(session, Scope::Foreground, AgentEvent::EditChanges { key, changes });
         }
     }
 }
@@ -86,6 +86,10 @@ fn change(display: &Value) -> Option<FileChange> {
     }
     let complete = !diff.is_empty() && display["truncated"] != true && !credential_marker(&diff) && !diff.contains(['\u{1e}', '\u{1f}']);
     Some(FileChange { path: path.into(), kind: ChangeKind::Modify, moved_to: None, added: display["additions"].as_u64()?.try_into().ok()?, removed: display["deletions"].as_u64()?.try_into().ok()?, diff: complete.then(|| diff.into()) })
+}
+
+fn command_report(result: &Value) -> &Value {
+    &result["perf"]["detail"]["command"]
 }
 
 fn bounded_output(text: &str) -> Option<std::sync::Arc<str>> {
@@ -164,7 +168,15 @@ impl ZCode {
                 }
             }
             "error" | "result" => {
-                let status = if p["kind"] == "error" || p["result"]["success"] == false { OperationStatus::Failed } else { OperationStatus::Succeeded };
+                let command = command_report(&p["result"]);
+                let exited = command["exitCode"].as_i64().is_some_and(|code| code != 0);
+                let status = match field(command, "status") {
+                    _ if p["kind"] == "error" || p["result"]["success"] == false => OperationStatus::Failed,
+                    "cancelled" => OperationStatus::Cancelled,
+                    "failed" | "timed_out" | "spawn_error" => OperationStatus::Failed,
+                    "" if exited => OperationStatus::Failed,
+                    _ => OperationStatus::Succeeded,
+                };
                 self.tool_end(call, status, &p["result"], p["duration"].as_f64(), out);
             }
             _ => {}
@@ -176,10 +188,11 @@ impl ZCode {
         if part["state"]["status"] == "completed" && part["metadata"]["display"].is_object() {
             if let (Some(turn), Some(change)) = (&mut self.turn, change(&part["metadata"]["display"])) {
                 let key = turn.tool_key(call);
-                if let Some((_, path, result)) = turn.edits.pending.iter_mut().find(|(k, _, _)| *k == key) {
-                    if result.changes.is_empty() && *path == path_key(&self.spec.cwd.path, &change.path) {
-                        turn.edits.displayed.insert(path.clone());
-                        result.changes.push(change);
+                if let Some(index) = turn.edits.pending.iter().position(|(k, _)| *k == key) {
+                    if turn.edits.pending[index].1 == path_key(&self.spec.cwd.path, &change.path) {
+                        let (key, path) = turn.edits.pending.remove(index);
+                        turn.edits.displayed.insert(path);
+                        self.emit(out, AgentEvent::EditChanges { key, changes: vec![change] });
                     }
                     return;
                 }
@@ -204,9 +217,14 @@ impl ZCode {
         let key = turn.tool_key(call);
         let display = &result["display"];
         let changes = change(display).into_iter().collect();
-        let exit_code = display["exitCode"].as_i64().and_then(|code| i32::try_from(code).ok());
+        let command = command_report(result);
+        let exit_code = command["exitCode"].as_i64().or_else(|| display["exitCode"].as_i64()).and_then(|code| i32::try_from(code).ok());
         let output = bounded_output(field(result, "content"));
-        let error = (status == OperationStatus::Failed).then(|| phrase!("ZCode tool failed.", "Ошибка инструмента ZCode.").to_owned());
+        let error = match status {
+            OperationStatus::Failed if command["status"] == "timed_out" => Some(phrase!("The command timed out.", "Время выполнения команды истекло.").to_owned()),
+            OperationStatus::Failed if exit_code.is_none_or(|code| code == 0) => Some(phrase!("ZCode tool failed.", "Ошибка инструмента ZCode.").to_owned()),
+            _ => None,
+        };
         let result = OperationResult { status, streams: None, exit_code, duration_ms: duration.filter(|n| *n >= 0.).map(|n| n.round() as u64), output, changes, error };
         if status == OperationStatus::Succeeded {
             let cwd = &self.spec.cwd.path;
@@ -214,7 +232,8 @@ impl ZCode {
                 turn.edits.displayed.insert(path_key(cwd, &change.path));
             } else if turn.edits.pending.len() < 32 {
                 if let Some(op) = turn.tools.get(call).filter(|op| op.kind == OperationKind::Edit && op.paths.len() == 1) {
-                    turn.edits.pending.push((key, path_key(op.cwd.as_deref().unwrap_or(cwd), &op.paths[0]), result));
+                    turn.edits.pending.push((key.clone(), path_key(op.cwd.as_deref().unwrap_or(cwd), &op.paths[0])));
+                    self.emit(out, AgentEvent::EditFinished { key, result });
                     return;
                 }
             }

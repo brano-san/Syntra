@@ -1,11 +1,32 @@
 use super::*;
+use super::shown::Shown;
+
+const ELICITATION: &str = "McpElicitation";
+const UNSHOWN: &str = phrase!("ZCode asked for approval in a form that Syntra cannot show. The request was declined.", "ZCode запросил разрешение в форме, которую Syntra не может показать. Запрос отклонён.");
+const UNSEEN: &str = phrase!("A ZCode request contains hidden control characters, so Syntra cannot show it faithfully. The request was declined.", "Запрос ZCode содержит скрытые управляющие символы, поэтому Syntra не может показать его точно. Запрос отклонён.");
+const KEY: &str = phrase!("A ZCode command contains a private key, so Syntra cannot show it in full. The request was declined.", "Команда ZCode содержит закрытый ключ, поэтому Syntra не может показать её полностью. Запрос отклонён.");
+const UNASKED: &str = phrase!("ZCode asked a question in a form that Syntra cannot show. The question was cancelled.", "ZCode задал вопрос в форме, которую Syntra не может показать. Вопрос отменён.");
 
 struct Pending {
     request: String,
     rpc: Value,
-    params: Value,
+    fingerprint: u64,
+    asked: Value,
     options: Vec<ApprovalOption>,
     agent: Option<NativeId>,
+}
+
+type Form = (ApprovalSubject, Vec<ApprovalOption>, Shown);
+
+fn fingerprint(params: &Value) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    params.hash(&mut hash);
+    hash.finish()
+}
+
+fn readable(text: &str) -> bool {
+    !text.trim().is_empty() && text.len() <= 32 << 10 && !text.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
 #[derive(Default)]
@@ -16,40 +37,63 @@ pub(super) struct Approvals {
     queued: HashMap<String, (Value, Option<NativeId>)>,
 }
 
-fn question_form(params: &Value) -> Option<Vec<Question>> {
-    if params["toolName"] != "AskUserQuestion" {
+fn question_form(params: &Value) -> Option<Form> {
+    let mcp = params["toolName"] == ELICITATION && params["schema"]["interaction"] == "mcp_elicitation";
+    if !mcp && params["toolName"] != "AskUserQuestion" {
         return None;
     }
+    let server = params["schema"]["serverName"].as_str().filter(|name| mcp && valid(name));
+    let mut shown = Shown::default();
     let questions = params["questions"].as_array()?;
     if !(1..=16).contains(&questions.len()) {
         return None;
     }
     let mut keys = HashSet::new();
-    questions
+    let questions = questions
         .iter()
         .enumerate()
         .map(|(index, q)| {
             let text = q["question"].as_str()?;
             let header = q["header"].as_str()?;
             let choices = q["options"].as_array()?;
-            if !valid(text) || !valid(header) || !keys.insert(text) || !(1..=64).contains(&choices.len()) {
+            if !readable(text) || !header.is_empty() && !readable(header) || !keys.insert(text) || !(1..=64).contains(&choices.len()) {
                 return None;
             }
             let mut labels = HashSet::new();
             let choices = choices
                 .iter()
+                .filter(|option| !mcp || option["value"] != "__zcode_free_text__")
                 .map(|option| {
-                    let label = option["label"].as_str()?;
-                    let value = option["value"].as_str()?;
-                    if !valid(label) || !valid(value) || !labels.insert(label) {
+                    let label = shown.prose(option["label"].as_str().filter(|s| readable(s))?);
+                    option["value"].as_str().filter(|s| readable(s))?;
+                    if !labels.insert(label.clone()) {
                         return None;
                     }
-                    Some(QuestionChoice { label: label.to_owned(), description: field(option, "description").to_owned() })
+                    Some(QuestionChoice { label, description: shown.prose(field(option, "description")) })
                 })
                 .collect::<Option<_>>()?;
-            Some(Question { id: index.to_string(), header: header.into(), text: text.into(), choices, multiple: q["multiSelect"] == true, free_text: true, secret: false, optional: false })
+            let header = shown.prose(header);
+            let header = server.map_or_else(|| header.clone(), |server| format!("{server} · {header}"));
+            Some(Question { id: index.to_string(), header, text: shown.prose(text), choices, multiple: q["multiSelect"] == true, free_text: true, secret: false, optional: false })
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    let options = vec![ApprovalOption { id: "zcode-input".into(), kind: ApprovalChoice::Answer, detail: None }, ApprovalOption { id: "cancel".into(), kind: ApprovalChoice::Deny, detail: None }];
+    Some((ApprovalSubject::Questions(questions), options, shown))
+}
+
+fn plan_form(params: &Value) -> Option<Form> {
+    let approval = params["schema"]["interaction"] == "plan_approval" && params["schema"]["toolName"] == "ExitPlanMode" && params["questions"][0]["options"][0]["value"] == "approve";
+    let plan = params["input"]["plan"].as_str().filter(|plan| approval && !plan.trim().is_empty())?;
+    let mut shown = Shown::default();
+    let mut input = shown.content(plan);
+    let rest: serde_json::Map<_, _> = params["input"].as_object()?.iter().filter(|(key, _)| *key != "plan").map(|(key, value)| (key.clone(), value.clone())).collect();
+    if !rest.is_empty() {
+        input.push_str("\n\n");
+        input.push_str(&shown.json(&Value::Object(rest)));
+    }
+    let name = phrase!("Exit plan mode and implement this plan?", "Выйти из режима планирования и приступить к выполнению плана?");
+    let options = vec![ApprovalOption { id: "approve-plan".into(), kind: ApprovalChoice::AllowOnce, detail: None }, ApprovalOption { id: "cancel".into(), kind: ApprovalChoice::Deny, detail: None }];
+    Some((ApprovalSubject::Tool { name: name.into(), input }, options, shown))
 }
 
 fn question_response(params: &Value, answers: Answers) -> Option<Value> {
@@ -65,11 +109,14 @@ fn question_response(params: &Value, answers: Answers) -> Option<Value> {
         }
         let mut resolved = vec![];
         for value in values {
+            if let Some(option) = items(&q["options"]).iter().find(|option| Shown::default().prose(field(option, "label")) == *value) {
+                resolved.push(field(option, "value"));
+                continue;
+            }
             if value.trim().is_empty() || value.len() > 8192 || credential_marker(value) || value.contains(['\0', '\u{1e}', '\u{1f}']) {
                 return None;
             }
-            let answer = items(&q["options"]).iter().find(|o| o["label"] == *value).map_or(value.as_str(), |o| field(o, "value"));
-            resolved.push(answer);
+            resolved.push(value.as_str());
         }
         let answer = if resolved.len() == 1 { json!(resolved[0]) } else { json!(resolved) };
         content["answers"][field(q, "question")] = answer.clone();
@@ -81,38 +128,45 @@ fn question_response(params: &Value, answers: Answers) -> Option<Value> {
     Some(json!({"action":"accept","content":content}))
 }
 
-fn project_rule(params: &Value, response: &Value) -> Option<String> {
+fn project_rule(tool: &str, response: &Value) -> Option<String> {
     let [update] = items(&response["permissionUpdates"]) else { return None };
     if update["type"] != "addRules" || update["behavior"] != "allow" {
         return None;
     }
     let [rule] = items(&update["rules"]) else { return None };
     let text = rule["ruleContent"].as_str()?;
-    if rule["toolName"] != params["toolName"] || !valid(text) {
+    if rule["toolName"] != tool || !valid(text) {
         return None;
     }
     Some(format!("{}({})", field(rule, "toolName"), text))
 }
 
-fn permission(params: &Value, cwd: &str) -> Option<(ApprovalSubject, Vec<ApprovalOption>)> {
-    let tool = params["toolName"].as_str()?;
-    let input = params.get("input")?;
-    if !valid(tool) || !input.is_object() || !matches!(field(params, "riskLevel"), "low" | "medium" | "high" | "critical") {
-        return None;
+fn permission(params: &Value, cwd: &str) -> Result<Form, &'static str> {
+    let tool = params["toolName"].as_str().filter(|tool| valid(tool)).ok_or(UNSHOWN)?;
+    let input = params["input"].as_object().ok_or(UNSHOWN)?;
+    if !matches!(field(params, "riskLevel"), "low" | "medium" | "high" | "critical") {
+        return Err(UNSHOWN);
     }
+    let mut shown = Shown::default();
     let subject = if matches!(tool, "Bash" | "PowerShell") {
-        let command = input["command"].as_str()?.trim();
-        if command.is_empty() {
-            return None;
-        }
-        let extra = input.as_object()?.iter().filter(|(k, _)| k.as_str() != "command").map(|(k, v)| format!("{k} = {v}")).collect();
-        ApprovalSubject::Command { command: command.into(), cwd: Some(input["cwd"].as_str().unwrap_or(cwd).to_owned()), kind: CommandRequest::Run, extra }
+        let command = params["input"]["command"].as_str().map(str::trim).filter(|command| !command.is_empty()).ok_or(UNSHOWN)?;
+        let command = shown.command(command, tool == "PowerShell").ok_or(KEY)?;
+        let cwd = params["input"]["cwd"].as_str().unwrap_or(cwd);
+        let extra = input.iter().filter(|(name, _)| *name != "command").map(|(name, value)| shown.field(name, value)).collect();
+        ApprovalSubject::Command { command, cwd: Some(shown.content(cwd)), kind: CommandRequest::Run, extra }
+    } else if let Some(change) = shown.edit(tool, &params["input"]) {
+        ApprovalSubject::Edit { changes: vec![change] }
     } else {
-        ApprovalSubject::Tool { name: tool.to_owned(), input: format!("{cwd}\n{input}") }
+        ApprovalSubject::Tool { name: tool.to_owned(), input: format!("{cwd}\n{}", shown.json(&params["input"])) }
     };
+    let options = permission_options(tool, &params["options"]).ok_or(UNSHOWN)?;
+    Ok((subject, options, shown))
+}
+
+fn permission_options(tool: &str, offered: &Value) -> Option<Vec<ApprovalOption>> {
     let mut options = vec![];
     let mut keys = HashSet::new();
-    for opt in params["options"].as_array()? {
+    for opt in offered.as_array()? {
         let id = opt["optionId"].as_str()?;
         let response = &opt["response"];
         if !keys.insert(id) || !response["modifiedInput"].is_null() {
@@ -122,7 +176,7 @@ fn permission(params: &Value, cwd: &str) -> Option<(ApprovalSubject, Vec<Approva
             ("allow_once", "allow_once", "allow") if response.get("permissionUpdates").is_none() => ApprovalChoice::AllowOnce,
             ("deny", "deny", "deny") => ApprovalChoice::Deny,
             ("allow_project", "allow_always", "allow") => {
-                let Some(rule) = project_rule(params, response) else { continue };
+                let Some(rule) = project_rule(tool, response) else { continue };
                 ApprovalChoice::AllowRule { rule }
             }
             _ => continue,
@@ -134,7 +188,7 @@ fn permission(params: &Value, cwd: &str) -> Option<(ApprovalSubject, Vec<Approva
         return None;
     }
     options.push(ApprovalOption { id: "deny-stop".into(), kind: ApprovalChoice::DenyAndStop, detail: None });
-    Some((subject, options))
+    Some(options)
 }
 
 impl ZCode {
@@ -144,6 +198,13 @@ impl ZCode {
             None => json!({"id":id,"error":{"code":-32601,"message":"Unsupported host request"}}),
         };
         out.write((!self.probe).then_some(self.session), encode(response));
+    }
+
+    fn refuse(&self, rpc: Value, question: bool, tool: &str, text: &str, out: &mut Outbox) {
+        const REASON: &str = "Syntra could not show this request to the user, so nobody reviewed it. It was not approved.";
+        let reply = if question { json!({"action":"cancel","reason":REASON}) } else { json!({"decision":"deny","reason":REASON}) };
+        self.host_reply(rpc, Some(reply), out);
+        self.emit(out, AgentEvent::Notice { severity: Severity::Warning, text: text.into(), detail: valid(tool).then(|| tool.to_owned()) });
     }
 
     pub(super) fn callback(&mut self, rpc: Value, method: &str, params: &Value, out: &mut Outbox) {
@@ -190,7 +251,7 @@ impl ZCode {
             return self.host_reply(rpc, Some(deny), out);
         }
         if let Some(pending) = self.approvals.active.values_mut().find(|p| p.request == request || p.rpc == rpc) {
-            if *params != pending.params {
+            if fingerprint(params) != pending.fingerprint {
                 return self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out);
             }
             pending.rpc = rpc;
@@ -199,35 +260,32 @@ impl ZCode {
         if self.approvals.active.len() >= 16 || self.approvals.closed.len() >= 4096 {
             return self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out);
         }
-        let raw = params.to_string();
-        if raw.len() > 128 << 10 || credential_marker(&raw) || crate::hidden_text(params) {
-            return self.host_reply(rpc, Some(deny), out);
-        }
-        let fields = if question
-            && params["toolName"] == "ExitPlanMode"
-            && params["schema"]["interaction"] == "plan_approval"
-            && params["schema"]["toolName"] == "ExitPlanMode"
-            && params["questions"][0]["options"][0]["value"] == "approve"
-            && params["input"]["plan"].as_str().is_some_and(|s| !s.trim().is_empty())
-        {
-            let name = phrase!("Exit plan mode and implement this plan?", "Выйти из режима планирования и приступить к выполнению плана?");
-            Some((
-                ApprovalSubject::Tool { name: name.into(), input: params["input"].to_string() },
-                vec![ApprovalOption { id: "approve-plan".into(), kind: ApprovalChoice::AllowOnce, detail: None }, ApprovalOption { id: "cancel".into(), kind: ApprovalChoice::Deny, detail: None }],
-            ))
+        let tool = field(params, "toolName");
+        let form = if crate::hidden_text(params) {
+            Err(UNSEEN)
+        } else if question && tool == "ExitPlanMode" {
+            plan_form(params).ok_or(UNSHOWN)
         } else if question {
-            question_form(params).map(|questions| (ApprovalSubject::Questions(questions), vec![ApprovalOption { id: "zcode-input".into(), kind: ApprovalChoice::Answer, detail: None }, ApprovalOption { id: "cancel".into(), kind: ApprovalChoice::Deny, detail: None }]))
+            question_form(params).ok_or(UNASKED)
         } else {
             permission(params, &self.spec.cwd.path)
         };
-        let Some((subject, mut options)) = fields else { return self.host_reply(rpc, Some(deny), out) };
+        let (subject, mut options, shown) = match form {
+            Ok(form) => form,
+            Err(text) => return self.refuse(rpc, question, tool, text, out),
+        };
         if agent.is_some() {
             options.retain(|option| option.kind != ApprovalChoice::DenyAndStop);
         }
         self.approvals.serial += 1;
         let id = ApprovalId { connection: self.connection, serial: self.approvals.serial };
-        self.approvals.active.insert(id, Pending { request: request.into(), rpc, params: params.clone(), options: options.clone(), agent: agent.clone() });
-        let reason = params["reason"].as_str().filter(|s| valid(s)).map(str::to_owned);
+        let asked = if question { json!({"questions":params["questions"]}) } else { json!({"options":params["options"]}) };
+        self.approvals.active.insert(id, Pending { request: request.into(), rpc, fingerprint: fingerprint(params), asked, options: options.clone(), agent: agent.clone() });
+        let replaces_all = matches!(subject, ApprovalSubject::Edit { .. }) && params["input"]["replace_all"] == true;
+        let replaces_all = replaces_all.then_some(phrase!("Replace all occurrences", "Заменить все вхождения"));
+        let mut reason: Vec<&str> = replaces_all.into_iter().chain(shown.notices()).collect();
+        reason.extend(params["reason"].as_str().filter(|s| valid(s)));
+        let reason = (!reason.is_empty()).then(|| reason.join("\n"));
         let operation = self.turn.as_ref().filter(|_| agent.is_none()).map(|turn| match origin {
             Some(child) => turn.tool_key(&format!("tool_subagent_{}_{operation}", field(child, "agentId"))),
             None => turn.tool_key(operation),
@@ -242,7 +300,7 @@ impl ZCode {
         let stop = choice.kind == ApprovalChoice::DenyAndStop;
         let (resolution, result) = match choice.kind {
             ApprovalChoice::Answer => {
-                let Some(result) = question_response(&pending.params, answers) else {
+                let Some(result) = question_response(&pending.asked, answers) else {
                     self.emit(out, AgentEvent::ApprovalReplyFailed { id, retryable: true });
                     return self.reject(None, RejectReason::Refused, Some(phrase!("Review the answers and remove any secrets.", "Проверьте ответы и удалите секретные данные.")), out);
                 };
@@ -251,7 +309,7 @@ impl ZCode {
             ApprovalChoice::AllowOnce if option == "approve-plan" => (ApprovalResolution::Allowed, json!({"action":"accept","content":{"answer":"approve"}})),
             ApprovalChoice::AllowOnce => (ApprovalResolution::Allowed, json!({"decision":"allow"})),
             ApprovalChoice::AllowRule { .. } => {
-                let Some(opt) = items(&pending.params["options"]).iter().find(|o| o["optionId"] == option) else { return self.reject(None, RejectReason::Unsupported, None, out) };
+                let Some(opt) = items(&pending.asked["options"]).iter().find(|o| o["optionId"] == option) else { return self.reject(None, RejectReason::Unsupported, None, out) };
                 (ApprovalResolution::Allowed, json!({"decision":"allow","permissionUpdates":opt["response"]["permissionUpdates"]}))
             }
             _ if option == "cancel" => (ApprovalResolution::Denied, json!({"action":"cancel"})),
