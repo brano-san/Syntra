@@ -5,8 +5,6 @@ use syntra_gfx::{
     text::TextBackend,
 };
 
-const LINE: f32 = 22.;
-const CHAR: f32 = 19.;
 pub(crate) const PAGE: f32 = 0.9;
 const NOTCH_RESPONSE: f64 = 36.;
 const FINE_RESPONSE: f64 = 72.;
@@ -65,11 +63,11 @@ impl Wheel {
     }
 
     pub fn vertical(self, view: f32) -> f64 {
-        self.travel(self.down, self.step.lines * LINE, WheelStep::default().lines * LINE, view)
+        self.travel(self.down, self.step.down(), WheelStep::default().down(), view)
     }
 
     pub fn horizontal(self, view: f32) -> f64 {
-        self.travel(self.across(), self.step.chars * CHAR, WheelStep::default().chars * CHAR, view)
+        self.travel(self.across(), self.step.across(), WheelStep::default().across(), view)
     }
 
     pub fn along(self, view: f32) -> f64 {
@@ -84,7 +82,7 @@ impl Wheel {
         let notch = match self.feel {
             Feel::Direct if step.is_infinite() => usual * self.scale,
             Feel::Direct => step * self.scale,
-            _ => (step * self.scale).min((view * PAGE).max(LINE * self.scale)),
+            _ => (step * self.scale).min((view * PAGE).max(WheelStep::LINE * self.scale)),
         };
         f64::from(notches) * f64::from(notch)
     }

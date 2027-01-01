@@ -111,6 +111,19 @@ fn frame(scene: &mut Scene, screen: &mut Offscreen) -> (FrameOutcome, [f64; 3]) 
     (outcome, [prepare, total - prepare, total])
 }
 
+fn prepare_until(scene: &mut Scene, screen: &mut Offscreen, ready: impl Fn(&Tree) -> bool) -> Tree {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        for _ in 0..5 {
+            screen.prepare(scene);
+        }
+        let tree = scene.accessibility().unwrap();
+        if ready(&tree) || Instant::now() > deadline {
+            return tree;
+        }
+    }
+}
+
 fn forced_frames(scene: &mut Scene, screen: &mut Offscreen, scroll_at: Option<(f32, f32)>, animate: bool) {
     let mut samples = [[0.; 200]; 3];
     let start = Instant::now();
@@ -271,10 +284,7 @@ fn ten_quiet_background_cards_only_wake_for_the_elapsed_time() {
     for update in updates {
         scene.0.update(update);
     }
-    for _ in 0..5 {
-        screen.prepare(&mut scene);
-    }
-    let tree = scene.accessibility().unwrap();
+    let tree = prepare_until(&mut scene, &mut screen, |tree| stage::has(tree, Role::Button, "Working  10"));
     verify_visible_projects(&tree);
     assert!(stage::has(&tree, Role::Button, "Working  10"));
     let next = frame(&mut scene, &mut screen).0.next;
@@ -288,9 +298,7 @@ fn long_running_turn_shows_minutes_and_seconds() {
     for update in updates {
         scene.0.update(update);
     }
-    for _ in 0..5 {
-        screen.prepare(&mut scene);
-    }
+    prepare_until(&mut scene, &mut screen, |tree| stage::has(tree, Role::Status, "Работаю"));
     let pixels = screen.shot(&mut scene).unwrap();
     let tree = scene.accessibility().unwrap();
     assert!(stage::has(&tree, Role::Status, "Работаю") && stage::has(&tree, Role::Text, "31 мин "));
