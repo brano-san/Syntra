@@ -425,7 +425,7 @@ fn databases_from_released_stores_keep_binary_records_and_last_failure() {
 }
 
 #[test]
-fn the_previous_release_keeps_answers_usage_warnings_and_statistics_without_a_migration() {
+fn the_previous_release_keeps_answers_usage_warnings_and_statistics() {
     use syntra_core::statistics::{Query, Range, Task};
     let temp = Temp::new();
     fs::write(temp.path(), include_bytes!("fixtures/v0.6.0.sqlite3")).unwrap();
@@ -456,7 +456,7 @@ fn the_previous_release_keeps_answers_usage_warnings_and_statistics_without_a_mi
     let total = db.statistics(&Query { range: Range::All, ..Default::default() }, &Task::Load, || false).unwrap().total;
     assert_eq!((total.turns, total.failures, total.tokens), (3, 1, Some(1280)));
     drop(db);
-    assert!(backups(&temp.path()).unwrap().is_empty());
+    assert_eq!(backups(&temp.path()).unwrap().len(), 1);
 }
 
 #[test]
@@ -498,6 +498,20 @@ fn a_late_confirmation_accepts_the_answers_of_an_evicted_prompt() {
     drop(db);
     let blocks = run(temp.open().blocks(S, MAIN, 1..2)).blocks;
     assert!(matches!(&blocks[0].body, Body::User { answers: Some(reply), delivery: Delivery::Accepted, .. } if reply.delivery == Delivery::Accepted));
+}
+
+#[test]
+fn the_previous_release_refuses_an_upgraded_database_and_a_backup_is_kept() {
+    const PREVIOUS: i64 = 13;
+    let temp = Temp::new();
+    drop(temp.setup());
+    let version = |path: PathBuf| rusqlite::Connection::open(path).unwrap().query_row("SELECT version FROM schema_version", [], |row| row.get::<_, i64>(0)).unwrap();
+    rusqlite::Connection::open(temp.path()).unwrap().execute("UPDATE schema_version SET version=?", [PREVIOUS]).unwrap();
+    drop(temp.open());
+    assert_eq!(version(temp.path()), SCHEMA_VERSION);
+    let copies = backups(&temp.path()).unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(version(copies[0].path.clone().into()), PREVIOUS);
 }
 
 #[test]

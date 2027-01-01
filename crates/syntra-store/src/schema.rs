@@ -56,6 +56,7 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS session_failures(session INTEGER PRIMARY KEY REFERENCES sessions ON DELETE CASCADE, data BLOB NOT NULL);
      UPDATE schema_version SET version=12;",
     include_str!("membership.sql"),
+    "UPDATE schema_version SET version=14;",
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
