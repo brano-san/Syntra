@@ -829,8 +829,11 @@ fn zcode_example() -> (std::sync::Arc<Preview>, Vec<u8>) {
 fn zcode_rejects_mixed_sessions_repeated_pages_and_invalid_cursors() {
     let (row, data) = zcode_example();
     let mut parser = zcode::parser(&row);
-    assert_eq!(parser.zcode_page(&data, 3).unwrap().as_deref(), Some("m2"));
+    let unfinished = String::from_utf8(data.clone()).unwrap().replacen('{', r#"{"more":true,"#, 1);
+    assert_eq!(parser.zcode_page(unfinished.as_bytes(), 3).unwrap().as_deref(), Some("m2"));
     assert_eq!(parser.zcode_page(&data, 3), Err(Issue::Invalid));
+    assert_eq!(zcode::parser(&row).zcode_page(&data, 3), Ok(None));
+    assert_eq!(zcode::parser(&row).zcode_page(br#"{"messages":[],"more":true}"#, 3), Err(Issue::Invalid));
     for malformed in [String::from_utf8(data.clone()).unwrap().replace("ses_test", "another"), String::from_utf8(data.clone()).unwrap().replace("m2", "../cursor")] {
         assert_eq!(zcode::parser(&row).zcode_page(malformed.as_bytes(), 3), Err(Issue::Invalid));
     }
