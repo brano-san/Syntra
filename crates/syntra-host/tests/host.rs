@@ -734,6 +734,51 @@ fn antigravity_host_discovers_the_exact_cli_and_confines_profile_probes() {
 }
 
 #[test]
+fn antigravity_chats_reuse_checks_of_the_same_executable_and_repeat_them_after_an_update() {
+    let temp = Temp::new("agy-launches");
+    let (host, rx) = start(true);
+    let bin = temp.0.join("bin");
+    let project = temp.0.join("workspace");
+    for folder in [&bin, &project] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let file = bin.join(format!("agy{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(child_path(), &file).unwrap();
+    let log = bin.join("launches");
+    fs::write(&log, "").unwrap();
+    let launch = Launch { program: Program::Named("agy".into()), cwd: project.to_string_lossy().into(), args: vec!["acp".into()], env: vec![("PATH".into(), Some(bin.to_string_lossy().into()))] };
+    let identity = Launch { args: Vec::new(), ..launch.clone() };
+    let chat = || {
+        fs::write(&log, "").unwrap();
+        let process = host.spawn(launch.clone());
+        let HostEvent::Spawned { executable, .. } = next(&rx) else { panic!("not started") };
+        assert!(matches!(next(&rx), HostEvent::Line { process: id, bytes, .. } if id == process && bytes == b"acp --process-per-session"));
+        assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), .. }));
+        let Reply::AntigravityIdentity(Some(_)) = reply(&rx, host.request(Request::AntigravityIdentity { launch: identity.clone(), executable: executable.clone() })).unwrap() else { panic!("no account") };
+        (executable, fs::read_to_string(&log).unwrap().lines().map(str::to_owned).collect::<Vec<_>>())
+    };
+    let version = |executable: &str| {
+        let Reply::AntigravityProbe(probe) = reply(&rx, host.request(Request::AntigravityProbe { launch: launch.clone(), executable: executable.into(), asked_ms: 1 })).unwrap() else { panic!("wrong reply") };
+        probe.version
+    };
+    let (executable, first) = chat();
+    assert_eq!(first.len(), 5, "{first:?}");
+    for _ in 0..3 {
+        assert_eq!(chat().1, ["acp --process-per-session", "login --status"]);
+    }
+    assert_eq!(version(&executable), "1.6.7");
+    fs::write(bin.join("version"), "1.6.8").unwrap();
+    assert_eq!(version(&executable), "1.6.7");
+    let mut image = fs::read(&file).unwrap();
+    image.extend([0; 16]);
+    fs::write(&file, image).unwrap();
+    assert_eq!(chat().1.len(), 5);
+    assert_eq!(version(&executable), "1.6.8");
+    assert_eq!(chat().1.len(), 2);
+    shutdown(&host, &rx);
+}
+
+#[test]
 fn every_acp_program_uses_the_same_absolute_search_and_rejects_project_copies() {
     let temp = Temp::new("acp");
     let (host, rx) = start(true);

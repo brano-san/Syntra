@@ -3,10 +3,13 @@ use std::time::Instant;
 use syntra_core::event::{AcpAgent, BucketStatus, ModelInfo, ProviderKind, QuotaAvailability, QuotaBucket, QuotaCoverage, QuotaObservation};
 use syntra_core::maintenance::{AntigravityHealth as Health, AntigravityProbe, timestamp};
 
+mod described;
+use described::describe;
 mod tag;
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone)]
 struct Capture {
     code: Option<i32>,
     output: Vec<u8>,
@@ -89,10 +92,11 @@ impl Capture {
 }
 
 fn version(exe: &str, launch: &Launch, timeout: Duration, stop: &AtomicBool) -> Result<String, HostError> {
-    let mut command = launch.clone();
-    command.args = vec!["--version".into()];
-    let bytes = process::isolated(exe, &command, 1024, timeout, stop)?;
-    parse_version(ProviderKind::Acp(AcpAgent::Antigravity), &bytes).ok_or_else(invalid)
+    let result = describe(exe, launch, &["--version"], timeout, stop, true)?;
+    if result.code != Some(0) || result.output.len() > 1024 {
+        return Err(invalid());
+    }
+    parse_version(ProviderKind::Acp(AcpAgent::Antigravity), &result.output).ok_or_else(invalid)
 }
 
 pub(crate) fn supports_workers(exe: &str, path: &str, home: &Path, timeout: Duration) -> Option<bool> {
@@ -100,7 +104,7 @@ pub(crate) fn supports_workers(exe: &str, path: &str, home: &Path, timeout: Dura
     let stop = AtomicBool::new(false);
     let launch = Launch { program: Program::Path(exe.into()), args: Vec::new(), cwd: home.to_str()?.into(), env: vec![("PATH".into(), Some(path.into())), ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), Some("true".into()))] };
     version(exe, &launch, timeout, &stop).ok()?;
-    let help = capture(exe, &launch, &["acp", "--help"], timeout.checked_sub(start.elapsed())?, &stop, true).ok()?;
+    let help = describe(exe, &launch, &["acp", "--help"], timeout.checked_sub(start.elapsed())?, &stop, true).ok()?;
     (help.code == Some(0) && help.lines().any(|line| line.starts_with("Usage: agy acp ") || line == "Usage: agy acp")).then(|| help.flag("--process-per-session"))
 }
 
@@ -239,8 +243,8 @@ pub(super) fn identity(mut launch: Launch, expected: &str, stop: &AtomicBool) ->
         return Err(HostError::new(HostErrorKind::TargetMismatch, "provider executable changed"));
     }
     launch.cwd = resolve::facts().home;
-    let run = |args: &[&str]| capture(&exe, &launch, args, Duration::from_secs(5), stop, false);
-    let account = if run(&["login", "--help"])?.flag("--status") { login(&run(&["login", "--status"])?).1 } else { None };
+    let limit = Duration::from_secs(5);
+    let account = if describe(&exe, &launch, &["login", "--help"], limit, stop, false)?.flag("--status") { login(&capture(&exe, &launch, &["login", "--status"], limit, stop, false)?).1 } else { None };
     Ok(Reply::AntigravityIdentity(account.as_deref().and_then(|s| s.strip_prefix("agy:")).and_then(|s| u64::from_str_radix(s, 16).ok())))
 }
 
@@ -264,7 +268,7 @@ pub(super) fn probe(mut launch: Launch, expected: &str, asked_ms: i64, stop: &At
         quota: QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Unsupported, buckets: Vec::new(), coverage: QuotaCoverage::Full { asked_ms }, blocked: None },
     };
     let run = |args: &[&str]| capture(&exe, &launch, args, timeout()?, stop, false);
-    if run(&["login", "--help"])?.flag("--status") {
+    if describe(&exe, &launch, &["login", "--help"], timeout()?, stop, false)?.flag("--status") {
         (probe.health, probe.quota.account) = login(&run(&["login", "--status"])?);
         if probe.health == Health::Ready {
             let catalog = run(&["models"])?;
@@ -273,7 +277,7 @@ pub(super) fn probe(mut launch: Launch, expected: &str, asked_ms: i64, stop: &At
             } else {
                 probe.health = catalog.health();
             }
-            if !matches!(probe.health, Health::SignedOut | Health::AccessDenied | Health::Expired | Health::Offline) && run(&["usage", "--help"])?.flag("--json") {
+            if !matches!(probe.health, Health::SignedOut | Health::AccessDenied | Health::Expired | Health::Offline) && describe(&exe, &launch, &["usage", "--help"], timeout()?, stop, false)?.flag("--json") {
                 let limits = run(&["usage", "--json"])?;
                 if let Some((buckets, blocked)) = (limits.code == Some(0)).then(|| usage(&limits.output)).flatten() {
                     probe.quota.availability = QuotaAvailability::Reported;
