@@ -71,46 +71,79 @@ pub enum CodexOperation {
     Review,
 }
 
-pub fn credential_marker(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    let prefixed = ["bearer ", "bearer\t", "sk-", "ghp_", "github_pat_", "-----begin private key", "-----begin rsa private key", "-----begin openssh private key"];
-    let starts_word = |before: &str| !before.ends_with(|c: char| c.is_ascii_alphanumeric()) || ["\\n", "\\r", "\\t"].iter().any(|escape| before.ends_with(escape));
-    if prefixed.iter().any(|&prefix| text.match_indices(prefix).any(|(i, _)| starts_word(&text[..i]))) {
-        return true;
+const KEY_PREFIXES: [&str; 8] = ["bearer ", "bearer\t", "sk-", "ghp_", "github_pat_", "-----begin private key", "-----begin rsa private key", "-----begin openssh private key"];
+const SECRET_FIELDS: [&str; 12] = ["authorization", "cookie", "password", "access_token", "refresh_token", "client_secret", "api_key", "api-key", "apikey", "accesstoken", "refreshtoken", "clientsecret"];
+
+const MARKER_STARTS: [[u8; 256]; 3] = [letter_groups(["br", "s", "g", "-", "a", "c", "p", "t"]), letter_groups(["e", "k", "hi", "-", "ucp", "ol", "a", "o"]), letter_groups(["af", "-", "pt", "-", "tci", "oi", "s", "k"])];
+
+const fn letter_groups(groups: [&str; 8]) -> [u8; 256] {
+    let mut table = [0; 256];
+    let mut group = 0;
+    while group < groups.len() {
+        let letters = groups[group].as_bytes();
+        let mut at = 0;
+        while at < letters.len() {
+            table[letters[at] as usize] |= 1 << group;
+            table[letters[at].to_ascii_uppercase() as usize] |= 1 << group;
+            at += 1;
+        }
+        group += 1;
     }
-    let fields = ["authorization", "cookie", "password", "access_token", "refresh_token", "client_secret", "api_key", "api-key", "apikey", "accesstoken", "refreshtoken", "clientsecret", "token"];
-    fields.iter().any(|&field| {
-        text.match_indices(field).any(|(at, name)| {
-            let rest = &text[at + name.len()..];
-            if field == "token" {
-                let before = &text[..at];
-                if let Some(prefix) = before.strip_suffix("--") {
-                    if !prefix.is_empty() && !prefix.ends_with([' ', '\t', '\n', '"', '\'']) && !prefix.ends_with("\\n") && !prefix.ends_with("\\t") {
-                        return false;
-                    }
-                    let argument = rest.strip_prefix("\",\"").filter(|_| prefix.ends_with("[\"") || prefix.ends_with(",\""));
-                    let value = rest.strip_prefix('=').or_else(|| rest.strip_prefix(char::is_whitespace)).or_else(|| rest.strip_prefix("\\t")).or(argument);
-                    let value = value.map(|v| v.trim_matches([' ', '\t', '\\', '"', '\'', '}', ']', ','])).unwrap_or_default();
-                    return !value.is_empty() && !value.starts_with(['$', '<', '-']);
-                }
-                if before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-')) && !before.ends_with("\\n") && !before.ends_with("\\t") {
-                    return false;
-                }
-                let Some(value) = rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']).strip_prefix([':', '=']) else { return false };
-                let literal = value.trim_start().trim_start_matches('\\');
-                let Some(quote @ ('"' | '\'')) = literal.chars().next() else { return false };
-                let Some((key, _)) = literal[1..].split_once(quote) else { return false };
-                let key = key.trim_end_matches('\\');
-                return key.len() >= 16 && !key.contains(char::is_whitespace) && key.bytes().any(|b| b.is_ascii_alphabetic()) && key.bytes().any(|b| b.is_ascii_digit());
-            }
-            let rest = rest.strip_prefix('s').unwrap_or(rest);
-            let tail = rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']);
-            tail.starts_with([':', '=', '>'])
-                || text[..at].ends_with('-') && (rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with(['"', '\'']) || tail.starts_with(','))
-                || text[..at].ends_with('"') && rest.starts_with('"')
-                || rest.starts_with(" is ")
-        })
+    table
+}
+
+pub fn credential_marker(text: &str) -> bool {
+    let [first, second, third] = &MARKER_STARTS;
+    let starts = text.as_bytes().windows(3).enumerate().filter(|(_, next)| first[usize::from(next[0])] & second[usize::from(next[1])] & third[usize::from(next[2])] != 0);
+    starts.map(|(at, _)| at).any(|at| key_at(text, at) || secret_at(text, at) || token_at(text, at))
+}
+
+fn after_word<'a>(text: &'a str, at: usize, word: &str) -> Option<&'a str> {
+    let end = at + word.len();
+    text.as_bytes().get(at..end).filter(|found| found.eq_ignore_ascii_case(word.as_bytes())).and_then(|_| text.get(end..))
+}
+
+fn ends_escaped(text: &str, escapes: &[u8]) -> bool {
+    matches!(text.as_bytes(), [.., b'\\', last] if escapes.contains(&last.to_ascii_lowercase()))
+}
+
+fn key_at(text: &str, at: usize) -> bool {
+    KEY_PREFIXES.iter().any(|prefix| after_word(text, at, prefix).is_some()) && (!text[..at].ends_with(|c: char| c.is_ascii_alphanumeric()) || ends_escaped(&text[..at], b"nrt"))
+}
+
+fn secret_at(text: &str, at: usize) -> bool {
+    let before = &text[..at];
+    SECRET_FIELDS.iter().filter_map(|field| after_word(text, at, field)).any(|rest| {
+        let rest = rest.strip_prefix(['s', 'S']).unwrap_or(rest);
+        let tail = rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']);
+        tail.starts_with([':', '=', '>'])
+            || before.ends_with('-') && (rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with(['"', '\'']) || tail.starts_with(','))
+            || before.ends_with('"') && rest.starts_with('"')
+            || after_word(rest, 0, " is ").is_some()
     })
+}
+
+fn token_at(text: &str, at: usize) -> bool {
+    let Some(rest) = after_word(text, at, "token") else { return false };
+    let before = &text[..at];
+    if let Some(prefix) = before.strip_suffix("--") {
+        if !prefix.is_empty() && !prefix.ends_with([' ', '\t', '\n', '"', '\'']) && !ends_escaped(prefix, b"nt") {
+            return false;
+        }
+        let argument = rest.strip_prefix("\",\"").filter(|_| prefix.ends_with("[\"") || prefix.ends_with(",\""));
+        let value = rest.strip_prefix('=').or_else(|| rest.strip_prefix(char::is_whitespace)).or_else(|| after_word(rest, 0, "\\t")).or(argument).unwrap_or_default();
+        let value = value.trim_start_matches([' ', '\t', '\\', '"', '\'', '}', ']', ',']);
+        return !value.is_empty() && !value.starts_with(['$', '<', '-']);
+    }
+    if before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-')) && !ends_escaped(before, b"nt") {
+        return false;
+    }
+    let Some(value) = rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']).strip_prefix([':', '=']) else { return false };
+    let literal = value.trim_start().trim_start_matches('\\');
+    let Some(quote @ ('"' | '\'')) = literal.chars().next() else { return false };
+    let Some((key, _)) = literal[1..].split_once(quote) else { return false };
+    let key = key.trim_end_matches('\\');
+    key.len() >= 16 && !key.contains(char::is_whitespace) && key.bytes().any(|b| b.is_ascii_alphabetic()) && key.bytes().any(|b| b.is_ascii_digit())
 }
 
 pub fn review_target(args: &str) -> bool {
@@ -311,3 +344,6 @@ pub enum Open {
         last_turn: Option<NativeId>,
     },
 }
+
+#[cfg(test)]
+mod tests;
