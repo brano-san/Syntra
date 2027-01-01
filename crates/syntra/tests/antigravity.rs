@@ -63,6 +63,9 @@ fn antigravity_setup_approval_steering_queue_stop_and_reopen() {
     capture(&mut s, 8);
     s.shot("agy-providers");
     s.click(Role::MenuItem, "Antigravity");
+    s.wait_text("Signed in");
+    assert!(!has(&s.tree(), Role::MenuItem, "Continue with Google"));
+    s.click(Role::MenuItem, "Signed in");
     s.wait_text("Continue with Google");
     capture(&mut s, 10);
     s.shot("agy-setup");

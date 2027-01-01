@@ -7,6 +7,7 @@ pub(super) enum Edit {
     Confirm(QuotaScope),
     Remove(QuotaScope),
     Restore(QuotaScope),
+    ChangeSignIn(QuotaScope),
 }
 
 impl App {
@@ -269,6 +270,11 @@ impl App {
                 self.limits_bar = None;
                 self.save_settings();
                 self.return_to_accounts();
+                return;
+            }
+            Edit::ChangeSignIn(scope) => {
+                self.sign_in.toggle_change(scope);
+                self.refresh_choices();
                 return;
             }
             Edit::Restore(scope) => {

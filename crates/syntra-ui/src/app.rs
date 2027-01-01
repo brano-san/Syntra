@@ -422,6 +422,7 @@ enum Decor {
     InstallCommand,
     InstallLog,
     Footnote,
+    Secondary,
     Worker {
         state: WorkerStatus,
         started: Option<i64>,
