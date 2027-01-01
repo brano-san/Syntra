@@ -171,7 +171,7 @@ impl App {
             self.effects.push(Effect::LoadTurnUsage { session, block, request: popup.field });
         }
         if let Panel::Turn(review) = &popup.kind {
-            self.effects.push(Effect::InspectTurn { session: review.id, block: review.block, request: popup.field, native: review.native, russian: self.lang().0 });
+            self.effects.push(Effect::InspectTurn { session: review.id, block: review.block, request: popup.field, native: review.native, russian: self.lang().0, rewind: review.rewind });
         }
         if matches!(popup.kind, Panel::Compare(..)) {
             self.begin_comparison(&mut popup);
@@ -682,6 +682,9 @@ impl App {
                             }
                         }
                         if let Some(review) = block.and_then(|b| self.review_turn(id, b)) {
+                            if self.can_rewind(&review) {
+                                rows.push(row(L::RewindAt, A::Open(Panel::Turn(Arc::new(review.clone().before())))));
+                            }
                             rows.push(row(L::ForkAt, A::Open(Panel::Turn(Arc::new(review)))));
                         }
                         rows.extend(self.transfer_items(id));
@@ -1123,7 +1126,7 @@ impl App {
             Panel::Context(_) => (L::RecoverySummary, 620., true),
             Panel::Transfer(id, ref scope) if self.chats.get(&id).is_some_and(|c| c.meta.provider == scope.provider) => (L::TransferAccount, 620., true),
             Panel::Transfer(..) => (L::TransferContext, 620., true),
-            Panel::Turn(_) => (L::ForkAt, 620., true),
+            Panel::Turn(ref review) => (if review.rewind { L::RewindAt } else { L::ForkAt }, 620., true),
             Panel::TurnUsage(_, _, turn_usage::Report::Detailed(..)) => (L::TurnMetrics, 428., false),
             Panel::TurnUsage(..) => (L::TurnUsage, 470., true),
             Panel::Compare(..) => (L::CompareHistory, 680., true),

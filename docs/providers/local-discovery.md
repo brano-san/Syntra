@@ -39,7 +39,7 @@ The Windows checks used installed CLI processes and isolated synthetic HTTP resp
 | [Claude Code](https://code.claude.com/docs/en/cli-reference) | `claude` with stream-json input and output | Real npm CLI 2.1.358. Windows package Claude 20.3155.1.0 registered `claude-desktop.exe` and helper aliases, with no public `claude.exe` CLI alias. Its GUI executable was identified without launching it. |
 | [Codex](https://github.com/openai/codex) | `codex app-server` | Real npm CLI 0.177.4 and `app/resources/codex.exe` 0.180.0-alpha.5.1 in OpenAI.Codex 26.1218.14179.0 completed local test turns. The observed package layout may change. |
 | [OpenCode](https://opencode.ai/docs/cli/acp/) | `opencode acp` | Fixture, PATH and `~/.opencode/bin` lookup |
-| [Qwen Code Preview](qwen.md) | `qwen serve` | Official npm 0.36.0, local HTTP and SSE, Windows loopback model, resume after restart |
+| [Qwen Code](qwen.md) | `qwen serve` | Official npm 0.36.0, local HTTP and SSE, Windows loopback model, resume after restart |
 | [Kimi Code](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/ides) | `kimi acp` | Fixture, native and recognized npm entry point support |
 | [Mistral Vibe](https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides) | `vibe-acp` | Fixture, PATH and user bins |
 | [Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp/) | `agy acp` | Fixture, PATH and [Windows local agy/bin](https://antigravity.google/docs/cli/troubleshooting/) |

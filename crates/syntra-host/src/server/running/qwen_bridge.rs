@@ -71,7 +71,7 @@ pub(super) fn supervise(process: ProcessId, (mut launch, executable, existing_on
             let _ = closed.send(());
         }
     })?;
-    let workspace = cwd.clone();
+    let workspace = lease.route()?;
     let (registered, identity) = bounded(1);
     let generation = endpoint.generation.clone();
     let (registry, late, worker_generation) = (out.qwen.clone(), identity.clone(), generation.clone());

@@ -2159,6 +2159,9 @@ pub(crate) fn checkpoint_watcher(source: &std::path::Path, stage: impl FnOnce())
     use syntra_core::update::{Request as UpdateRequest, Failure};
     let (mut e, log) = engine();
     let owner = start(&mut e, &log, A, ProviderKind::Claude);
+    let qwen = start(&mut e, &log, B, ProviderKind::Qwen);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { session: B, .. })));
+    event(&mut e, B, AgentEvent::TurnStarted { turn: "qwen-update".into(), origin: TurnOrigin::Unknown });
     let watch = |e: &mut Engine| {
         let state = std::fs::read_to_string(source).unwrap();
         let status = match state.as_str() {
@@ -2193,7 +2196,8 @@ pub(crate) fn checkpoint_watcher(source: &std::path::Path, stage: impl FnOnce())
         ack(e, log.ticket(|w| matches!(w, Write::Checkpoint)));
         assert!(matches!(log.ui.lock().unwrap().last(),Some(Update::RestartChecked(actual)) if *actual==expected));
         assert_eq!(e.sessions[&A].connection(), Some(owner));
-        assert_eq!(e.processes.len(), 1);
+        assert_eq!(e.sessions[&B].connection(), Some(qwen));
+        assert_eq!(e.processes.len(), 2);
     };
     std::fs::write(source, "running").unwrap();
     watch(&mut e);
@@ -2203,6 +2207,9 @@ pub(crate) fn checkpoint_watcher(source: &std::path::Path, stage: impl FnOnce())
     check(&mut e, Err(Failure::Busy));
     std::fs::write(source, "completed").unwrap();
     watch(&mut e);
+    check(&mut e, Err(Failure::Busy));
+    event(&mut e, B, AgentEvent::TurnEnded { turn: "qwen-update".into(), outcome: TurnOutcome::Completed });
+    e.publish(true);
     check(&mut e, Ok(()));
     let events: Vec<_> = log
         .ui

@@ -145,16 +145,24 @@ pub(super) fn verify(transcript: &Value, legacy: Option<&[String; 2]>) -> Result
 fn branch_record<'a>(transcript: &'a Value, turn: &str) -> Result<&'a str> {
     let mut selected = false;
     let mut found = false;
+    let mut sources = None;
     let mut record = None;
     for v in visible(transcript)? {
         let m = &v["_meta"];
         if v["sessionUpdate"] == "user_message_chunk" {
-            selected = m["promptId"] == turn;
-            if found && selected {
+            if m.get("promptId").is_none() && m["source"] == "mid_turn_message_injected" && m["qwenDiscreteMessage"] == true {
+                sources = None;
+                continue;
+            }
+            let ids = m["qwenTranscript"]["sourceRecordIds"].as_array().filter(|ids| !ids.is_empty() && ids.iter().all(|id| id.as_str().is_some_and(key)));
+            if found && m["promptId"] == turn && (!selected || sources.is_none() || sources != ids) {
                 return Err(INVALID);
             }
+            selected = m["promptId"] == turn;
             found |= selected;
+            sources = ids;
         } else if selected && v["sessionUpdate"] == "agent_message_chunk" {
+            sources = None;
             record = m["qwenTranscript"]["branchRecordId"].as_str().filter(|s| key(s));
         }
     }

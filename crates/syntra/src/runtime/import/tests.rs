@@ -67,6 +67,7 @@ fn qwen_prefers_scoped_paged_history_and_rejects_mixed_or_partial_replays() {
     let message = |id, text, kind| event(json!({"sessionUpdate":kind,"_meta":{"qwenTranscript":{"sourceRecordIds":[id]}},"content":{"type":"text","text":text}}));
     let first = json!({"v":1,"sessionId":SESSION,"startTime":BEFORE,"lastUpdated":AFTER,"hasMore":true,"nextCursor":"cursor","events":[
         message(user,"Question","user_message_chunk"),
+        event(json!({"sessionUpdate":"user_message_chunk","_meta":{"qwenTranscript":{"sourceRecordIds":[user]}},"content":{"type":"resource_link","name":"read me.md","uri":"file:///work/read%20me.md","mimeType":"text/markdown"}})),
         event(json!({"sessionUpdate":"tool_call","kind":"read","toolCallId":"call","title":"Read","timestamp":STOP}))
     ]});
     let end = json!({"v":1,"sessionId":SESSION,"startTime":BEFORE,"lastUpdated":AFTER,"hasMore":false,"events":[
@@ -80,6 +81,7 @@ fn qwen_prefers_scoped_paged_history_and_rejects_mixed_or_partial_replays() {
     };
     write(&format!("/home/dev/.qwen/projects/-work/chats/{SESSION}.jsonl"), json!({"type":"user","uuid":user,"sessionId":SESSION,"cwd":"/work","message":{"role":"user","parts":[{"text":"local"},{"inlineData":{"mimeType":"image/png","data":"eA=="}}]}}));
     write("workspaces", json!([{"workspace":"ws","cwd":"/work","generation":"generation/epoch"}]));
+    write("/work/read me.md", json!("project file"));
     write("first", json!({"sessions":[],"nextCursor":"page2"}));
     write("second", json!({"sessions":[entry]}));
     write("archived", json!({"sessions":[]}));
@@ -93,12 +95,25 @@ fn qwen_prefers_scoped_paged_history_and_rejects_mixed_or_partial_replays() {
     let row = &listing.rows[0];
     assert_eq!(row.title, "Managed title");
     assert_eq!(row.lineage.parent.as_ref().unwrap().as_str(), parent);
-    let roots = Roots::new(home, ProviderKind::Qwen, &port, &cancel).unwrap().with_launcher(launcher);
+    let project = TargetPath { target: home.target.clone(), path: "/work".into() };
+    let roots = Roots::new(home, ProviderKind::Qwen, &port, &cancel).unwrap().with_launcher(launcher).for_project(Some(&project));
     let load = || roots.load(&port, &cancel, row);
     let (archive, stamp) = load().unwrap();
     assert_eq!(archive.records.len(), 6);
     assert_eq!(archive.records[0].0, STOP - 1000);
-    assert!(matches!(&archive.records[0].1,Record::User {key,text,..} if key.as_str().ends_with(user) && text.as_ref()=="Question"));
+    let Record::User { key, text, attachments } = &archive.records[0].1 else { unreachable!() };
+    assert!(key.as_str().ends_with(user) && text.as_ref() == "Question");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].source.target, project.target);
+    assert_eq!(attachments[0].source.path.as_ref(), "/work/read me.md");
+    assert_eq!(attachments[0].media_type, "text/markdown");
+    let mut outside = first.clone();
+    outside["events"][1]["data"]["content"]["uri"] = json!("file:///other/read%20me.md");
+    write("/other/read me.md", json!("outside project"));
+    write("replay", outside);
+    let (filtered, _) = load().unwrap();
+    assert!(matches!(&filtered.records[0].1,Record::User {attachments,text,..} if attachments.is_empty() && text.contains("Attachment unavailable")));
+    write("replay", first.clone());
     assert!(matches!(&archive.records[1].1, Record::Tool { .. }));
     assert!(matches!(&archive.records[2].1,Record::Result {result,..} if result.output.as_deref()==Some("ok")));
     assert!(matches!(&archive.records[3].1,Record::Assistant {text,..} if text=="Answer"));
@@ -155,7 +170,8 @@ impl WorkPort for Files {
                         QwenPage::Sessions { cursor: None, archived: false } => "first",
                         QwenPage::Sessions { cursor: Some(token), archived: false } if token == "page2" => "second",
                         QwenPage::Sessions { cursor: None, archived: true } => "archived",
-                        QwenPage::Turns { id, snapshot: None, start: 0 } if id == SESSION => "turns",
+                        QwenPage::Turns { id, snapshot: None, start: 0 } if id == SESSION => "more",
+                        QwenPage::Turns { id, snapshot: Some(token), start: 0 } if id == SESSION && token == "snapshot" => "turns",
                         QwenPage::Turns { id, snapshot: Some(token), start: 1 } if id == SESSION && token == "snapshot" => "more",
                         QwenPage::Transcript { id, cursor: None } if id == SESSION => "replay",
                         QwenPage::Transcript { id, cursor: Some(token) } if id == SESSION && token == "cursor" => "end",

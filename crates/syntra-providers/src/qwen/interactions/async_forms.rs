@@ -1,6 +1,6 @@
 use super::*;
 
-const START: &str = "<ask_user_reply>";
+pub(crate) const START: &str = "<ask_user_reply>";
 const END: &str = "</ask_user_reply>";
 const MAX_MESSAGE: usize = 16 * 1024;
 
@@ -28,6 +28,27 @@ pub(super) fn reply(tool_id: &str, questions: &[Question], values: Value) -> Opt
     (message.encode_utf16().count() <= MAX_MESSAGE).then_some(message)
 }
 
+pub(crate) fn parse_async_reply(text: &str) -> Option<(String, String)> {
+    let body = text.strip_prefix(START)?.strip_suffix(END)?;
+    if body.len() > MAX_MESSAGE * 4 {
+        return None;
+    }
+    let data = serde_json::from_str::<Value>(body).ok()?;
+    let id = field(&data, "toolUseId");
+    let answers = list(&data["answers"]);
+    if !safe(id) || !(1..=16).contains(&answers.len()) || crate::hidden_text(&data) {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(answers.len());
+    for (i, answer) in answers.iter().enumerate() {
+        if answer["questionIndex"] != i {
+            return None;
+        }
+        parts.push(answer["answer"].as_str()?);
+    }
+    Some((id.into(), parts.join("\n")))
+}
+
 impl QwenAdapter {
     pub(in crate::qwen) fn offer_questions(&mut self, raw: &str, operation: Option<NativeId>, questions: Vec<Question>, out: &mut Outbox) {
         let key = format!("async:{raw}");
@@ -40,13 +61,7 @@ impl QwenAdapter {
     }
 
     pub(in crate::qwen) fn observe_reply(&mut self, text: &str, message_id: &str, out: &mut Outbox) {
-        let Some(body) = text.strip_prefix(START).and_then(|s| s.strip_suffix(END)).filter(|s| s.len() <= MAX_MESSAGE * 4) else { return };
-        let Ok(data) = serde_json::from_str::<Value>(body) else { return };
-        let id = field(&data, "toolUseId");
-        let answers = list(&data["answers"]);
-        if !safe(id) || !(1..=16).contains(&answers.len()) || answers.iter().enumerate().any(|(i, v)| v["questionIndex"] != i || !v["answer"].is_string()) {
-            return;
-        }
+        let Some((id, _)) = parse_async_reply(text) else { return };
         let key = format!("async:{id}");
         let ours = self.decisions.pending.get(&key).and_then(|p| p.vote.as_ref()).is_some_and(|(m, _)| m == message_id);
         let resolution = if ours { ApprovalResolution::Answered } else { ApprovalResolution::Withdrawn };
@@ -67,11 +82,9 @@ impl QwenAdapter {
             if event["type"] != "session_update" || !self.same(v) || crate::hidden_text(v) || !meta["parentToolCallId"].is_null() || !meta["backgroundTurn"].is_null() {
                 continue;
             }
-            if meta.get("promptId").is_some() || v["sessionUpdate"] == "user_message_chunk" {
-                current = meta["promptId"] == turn.as_str();
-            }
+            current = belongs_to_prompt(v, turn.as_str(), current);
             if v["sessionUpdate"] == "user_message_chunk" {
-                if current || !forms.is_empty() {
+                if current {
                     self.observe_reply(field(&v["content"], "text"), field(meta, "messageId"), out);
                 }
                 continue;

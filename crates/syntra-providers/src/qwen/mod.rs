@@ -11,6 +11,8 @@ use syntra_core::target::TargetPath;
 
 mod settings;
 mod interactions;
+pub(crate) use interactions::{parse_async_reply, ASYNC_REPLY_START};
+mod media;
 mod stream;
 mod tasks;
 #[cfg(test)]
@@ -48,6 +50,13 @@ fn field<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 fn list(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
+}
+fn belongs_to_prompt(v: &Value, id: &str, current: bool) -> bool {
+    let meta = &v["_meta"];
+    if let Some(prompt) = meta.get("promptId") {
+        return prompt == id;
+    }
+    current && (v["sessionUpdate"] != "user_message_chunk" || meta["source"] == "mid_turn_message_injected" && meta["qwenDiscreteMessage"] == true)
 }
 fn safe(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= 512 && !s.contains(char::is_control) && !credential_marker(s)
@@ -126,7 +135,7 @@ enum Request {
     Steer(NativeId, NativeId),
     SendNow,
     Turn(NativeId),
-    Status,
+    Status(NativeId, Option<String>),
 }
 
 struct Prompt {
@@ -318,9 +327,9 @@ impl QwenAdapter {
                     return;
                 };
                 if let Some((_, resolution)) = p.vote.as_ref() {
-                    out.qwen_vote = Some((self.session, p.id, *resolution));
+                    out.qwen_vote = Some((self.session, p.attempt, *resolution));
                 }
-                out.write_scoped(self.session, p.scope.clone(), self.turn.as_ref().map(|t| t.id.clone()), Some((p.id, ReplyKey::Qwen(key.clone()))), bytes)
+                out.write_scoped(self.session, p.scope.clone(), self.turn.as_ref().map(|t| t.id.clone()), Some((p.attempt, ReplyKey::Qwen(key.clone()))), bytes)
             }
             Request::SendNow => out.write_urgent(self.session, self.turn.as_ref().map(|t| t.id.clone()), bytes),
             _ => out.write(Some(self.session), bytes),
@@ -433,7 +442,11 @@ impl QwenAdapter {
             Request::SendNow if !ok || body["requested"] != true => self.warn(out, phrase!("Qwen Code accepted the message. Immediate delivery was not confirmed.", "Qwen Code принял сообщение. Немедленная доставка не подтверждена.")),
             Request::Cancel(t) if self.active(&t) && (!ok || body["removed"] != true) => self.turn_status(t, out),
             Request::Turn(t) if self.active(&t) => self.status(&t, ok, body, out),
-            Request::Status if ok => self.withdraw_stale(&body["pendingInteractions"], out),
+            Request::Status(turn, Some(key)) if self.active(&turn) => {
+                self.vote_status(&key, ok, body, out);
+                self.finish_after_vote(out);
+            }
+            Request::Status(turn, None) if ok && self.active(&turn) => self.withdraw_stale(&body["pendingInteractions"], out),
             Request::Commands if ok => self.commands(body, out),
             Request::Tasks => {
                 if ok {
@@ -569,9 +582,20 @@ impl Adapter for QwenAdapter {
             }
             AgentCommand::Steer { turn, .. } | AgentCommand::Interrupt { turn } if !self.active(&turn) => self.reject(out, message, RejectReason::StaleTurn, None),
             AgentCommand::Steer { turn, message, text, attachments }
-                if self.has("session_mid_turn_send_now") && attachments.is_empty() && !text.trim_start().starts_with('/') && !text.trim().is_empty() && text.trim().encode_utf16().count() <= 16 * 1024 && self.turn.as_ref().is_some_and(|t| t.started && !t.cancelling) =>
+                if self.has("session_mid_turn_send_now")
+                    && !text.trim_start().starts_with('/')
+                    && (!text.trim().is_empty() || !attachments.is_empty())
+                    && text.trim().encode_utf16().count() <= 16 * 1024
+                    && self.turn.as_ref().is_some_and(|t| t.started && !t.cancelling) =>
             {
-                let body = json!({"messageId":message,"message":text});
+                let mut body = json!({"messageId":message,"message":text.trim()});
+                if !attachments.is_empty() {
+                    let Some(content) = self.content(&message, "", &attachments, self.settings.modalities(None), true) else {
+                        self.reject(out, Some(message), RejectReason::Unsupported, Some(media::FILE));
+                        return;
+                    };
+                    body["content"] = Value::Array(content);
+                }
                 self.request(Request::Steer(turn, message), "/mid-turn-message", body, out);
             }
             AgentCommand::Interrupt { turn } => self.interrupt(turn, out),

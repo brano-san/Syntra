@@ -23,6 +23,39 @@ fn idle(provider: ProviderKind) -> App {
 }
 
 #[test]
+fn qwen_rewind_requires_the_original_connection_and_never_sends_slash_arguments() {
+    let mut a = idle(ProviderKind::Qwen);
+    a.settings.acp.insert(AcpAgent::Qwen);
+    let parent = a.current().unwrap();
+    let c = a.chats.get_mut(&parent).unwrap();
+    Arc::make_mut(&mut c.meta.history).qwen_native = true;
+    c.blocks = 2;
+    let ready = c.status.ready.as_mut().unwrap();
+    ready.external_id = "test".into();
+    ready.capabilities.fork_at_turn = true;
+    for command in ["/rewind 2", "/branch name"] {
+        let effects = invoke(&mut a, command);
+        assert!(effects.iter().all(|effect| !matches!(effect, Effect::InspectTurn { .. } | Effect::Submit(_) | Effect::Agent(_) | Effect::Enqueue { .. } | Effect::ForkSession(_))));
+        assert_eq!(a.chats[&parent].editor.draft.text, command);
+    }
+    let effects = invoke(&mut a, "/rewind");
+    assert!(effects.iter().any(|effect| matches!(effect, Effect::InspectTurn { block: BlockId(1), rewind: true, .. })));
+    let field = a.popup.as_ref().unwrap().field;
+    let point = BranchPoint { parent, turn: "t1".into(), through: 0, messages: 0, native: false };
+    let preview = TurnPreview { point, ordinal: 1, label: "first".into(), context: "first".into(), included: 0, completed: true };
+    a.update(Update::TurnDetails { request: field, preview: Some(Box::new(preview)) });
+    a.drain();
+    a.refresh_choices();
+    let popup = a.popup.as_ref().unwrap();
+    assert_eq!(popup.editor.draft.text, "first");
+    let action = popup.entries.iter().find(|i| matches!(i.action, Action::CreateBranch(..))).unwrap().action.clone();
+    a.chats.get_mut(&parent).unwrap().status.connection = None;
+    a.take_effects();
+    a.run(action, Rect::default(), &mut Window::default());
+    assert!(a.take_effects().is_empty());
+}
+
+#[test]
 fn branch_review_revalidates_source_ignores_stale_replies_and_never_resubmits() {
     for changed in [false, true] {
         let mut a = idle(ProviderKind::Claude);

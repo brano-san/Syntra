@@ -1,9 +1,8 @@
 use super::*;
-use base64::{engine::general_purpose::STANDARD, Engine};
+use super::media::Modalities;
 
 const MODEL: &str =
     phrase!("Qwen Code could not confirm these model settings. Choose an available model or its default. Your prompt was not sent.", "Qwen Code не подтвердил настройки модели. Выберите доступную модель или вариант по умолчанию. Сообщение не отправлено.");
-const FILE: &str = phrase!("Check the attachment path, size and model capabilities. Your prompt was not sent.", "Проверьте путь, размер вложения и возможности модели. Сообщение не отправлено.");
 
 #[derive(Default)]
 pub(super) struct Catalog {
@@ -11,7 +10,7 @@ pub(super) struct Catalog {
     pub models: Vec<ModelInfo>,
     guard: Option<String>,
     mode: Option<String>,
-    images: bool,
+    media: HashMap<String, Modalities>,
     plan: bool,
 }
 
@@ -28,6 +27,10 @@ fn value(v: &Value, k: &str) -> Option<String> {
 }
 
 impl Catalog {
+    pub(super) fn modalities(&self, requested: Option<&str>) -> Modalities {
+        requested.filter(|id| *id != "default").or(self.accepted.model.as_deref()).and_then(|id| self.media.get(id)).copied().unwrap_or_default()
+    }
+
     pub(super) fn mode_changed(&mut self, mode: &str, out: &mut Outbox, session: SessionId) {
         self.mode = Some(mode.to_owned());
         match mode {
@@ -52,15 +55,15 @@ impl Catalog {
         let guard = body["modelSwitchGuard"]["token"].as_str().filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()) && body["modelSwitchGuard"]["workspaceCwd"] == body["workspaceCwd"] && body["workspaceCwd"].is_string()).map(str::to_owned);
         let mut models = Vec::new();
         let mut seen = HashSet::new();
-        let mut images = false;
+        let mut media = HashMap::new();
         for row in list(&choices["availableModels"]) {
             let Some(id) = value(row, "modelId") else { continue };
             if !seen.insert(id.clone()) || seen.len() > 1024 {
                 return None;
             }
             let active = current.as_ref() == Some(&id);
-            if active {
-                images = row["_meta"]["modalities"]["image"] == true;
+            if row["unavailable"] != true {
+                media.insert(id.clone(), Modalities::parse(&row["_meta"]["modalities"]));
             }
             let backend = value(&row["_meta"], "authType");
             let title = value(row, "name").unwrap_or_else(|| id.clone());
@@ -78,7 +81,7 @@ impl Catalog {
             });
         }
         let permissions = if mode.as_deref() == Some("plan") { PermissionMode::Plan } else { PermissionMode::Ask };
-        Some(Self { accepted: ProviderSettings { model: current, effort: selected, permissions, ..Default::default() }, models, guard, mode, images, plan })
+        Some(Self { accepted: ProviderSettings { model: current, effort: selected, permissions, ..Default::default() }, models, guard, mode, media, plan })
     }
 }
 
@@ -139,9 +142,9 @@ impl QwenAdapter {
             steer: self.has("session_mid_turn_send_now"),
             approvals: self.has("session_permission_vote"),
             stop_worker: self.has("session_tasks"),
-            resume: self.has("session_resume") && self.has("workspace_persisted_transcript"),
+            resume: self.has("session_resume") && self.has("workspace_persisted_transcript") && self.has("session_transcript_pagination"),
             fork_at_turn: ["session_branch", "session_transcript_pagination", "workspace_persisted_transcript", "session_load", "session_resume"].iter().all(|feature| self.has(feature)),
-            images: self.settings.images,
+            images: self.settings.modalities(None).image || self.probe && self.has("session_attachments"),
             ..Default::default()
         };
         self.emit(out, AgentEvent::Ready(SessionReady { external_id, settings: self.settings.accepted.clone(), cwd: self.spec.cwd.path.to_string(), executable: None, provider_version: self.version.clone(), capabilities }));
@@ -242,47 +245,15 @@ impl QwenAdapter {
         }
     }
 
-    fn content(&mut self, message: &NativeId, text: &str, attachments: &[Attachment]) -> Option<Vec<Value>> {
-        let media = self.media.take().filter(|(id, _)| id == message).map(|(_, data)| data).unwrap_or_default();
-        let mut parts = vec![];
-        if !text.is_empty() {
-            parts.push(json!({"type":"text","text":text}));
-        }
-        let mut size = text.len();
-        if size > 4 << 20 || attachments.len() > 32 {
-            return None;
-        }
-        for a in attachments {
-            let resource = crate::acp::resource(a, &self.spec)?;
-            if a.image {
-                if !self.settings.images || !matches!(a.media_type.as_str(), "image/png" | "image/jpeg" | "image/webp" | "image/gif") {
-                    return None;
-                }
-                let (_, bytes) = media.iter().find(|(path, b)| path == &a.source && !b.is_empty())?;
-                size = size.checked_add(bytes.len())?;
-                if size > 6 << 20 {
-                    return None;
-                }
-                parts.push(json!({"type":"image","data":STANDARD.encode(bytes),"mimeType":a.media_type}))
-            } else {
-                parts.push(resource)
-            }
-        }
-        (!parts.is_empty()).then_some(parts)
-    }
-
     pub(super) fn send(&mut self, message: NativeId, text: &str, attachments: &[Attachment], settings: ProviderSettings, slash: bool, out: &mut Outbox) {
         if self.turn.is_some() || self.prompt.is_some() {
             self.reject(out, Some(message), RejectReason::Busy, None);
             return;
         }
-        if attachments.iter().any(|a| a.image) && settings.model.is_some() && self.settings.accepted.model != settings.model {
-            self.reject(out, Some(message), RejectReason::Unsupported, Some(FILE));
-            return;
-        }
         let compact = slash && text == "/compact";
-        let Some(content) = self.content(&message, if compact { "/compress" } else { text }, attachments) else {
-            self.reject(out, Some(message), RejectReason::Unsupported, Some(FILE));
+        let formats = self.settings.modalities(settings.model.as_deref());
+        let Some(content) = self.content(&message, if compact { "/compress" } else { text }, attachments, formats, false) else {
+            self.reject(out, Some(message), RejectReason::Unsupported, Some(media::FILE));
             return;
         };
         self.prompt = Some(Prompt { message, settings, content, slash: slash.then_some(self.revision), compact, switched: false });
@@ -312,6 +283,10 @@ impl QwenAdapter {
             self.request(Request::Model(id), "/model", body, out);
             return;
         }
+        if !self.settings.modalities(None).supports(&p.content) {
+            self.failed_setting(out);
+            return;
+        }
         if let Some(effort) = want.effort.as_ref().filter(|v| Some(*v) != self.settings.accepted.effort.as_ref()) {
             if !self.settings.models.iter().any(|m| m.is_default && m.efforts.contains(effort)) {
                 self.failed_setting(out);
@@ -338,7 +313,7 @@ impl QwenAdapter {
             return;
         };
         let id = if uuid4(p.message.as_str()) { p.message.clone() } else { NativeId::unique() };
-        let mut body = json!({"promptId":id,"_meta":{"qwen.daemon.followupSuggestionCount":0}});
+        let mut body = json!({"blocking":false,"promptId":id,"_meta":{"qwen.daemon.followupSuggestionCount":0}});
         if p.slash.is_none() && self.has("session_async_user_questions") {
             body["_meta"]["qwen.asyncUserQuestions"] = json!(true);
         }

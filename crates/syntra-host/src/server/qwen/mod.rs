@@ -1,15 +1,15 @@
 use super::*;
 use crate::process::Tree;
 use std::io::BufRead;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 mod transport;
 #[cfg(test)]
 mod tests;
 
-pub(super) fn run(endpoint: Endpoint, cwd: String, commands: Receiver<Vec<u8>>, output: Sender<Vec<u8>>, stop: Receiver<()>, registered: Sender<(String, String)>) -> Result<(), ()> {
-    transport::run(endpoint, cwd, commands, output, stop, registered)
+pub(super) fn run(endpoint: Endpoint, route: WorkspaceRoute, commands: Receiver<Vec<u8>>, output: Sender<Vec<u8>>, stop: Receiver<()>, registered: Sender<(String, String)>) -> Result<(), ()> {
+    transport::run(endpoint, route, commands, output, stop, registered)
 }
 
 const STARTUP: Duration = Duration::from_secs(30);
@@ -82,9 +82,60 @@ struct Principal {
     env: Vec<(String, Option<String>)>,
 }
 
+struct Registration {
+    writer: Mutex<Option<Sender<()>>>,
+    settled: Receiver<()>,
+    id: OnceLock<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct WorkspaceRoute {
+    cwd: String,
+    primary: bool,
+    registration: Arc<Registration>,
+}
+
+impl From<&str> for WorkspaceRoute {
+    fn from(cwd: &str) -> Self {
+        let (writer, settled) = bounded(0);
+        Self { cwd: cwd.to_owned(), primary: false, registration: Arc::new(Registration { writer: Mutex::new(Some(writer)), settled, id: OnceLock::new() }) }
+    }
+}
+
+impl WorkspaceRoute {
+    fn primary(cwd: &str) -> Self {
+        Self { primary: true, ..Self::from(cwd) }
+    }
+
+    fn confirmed(&self) -> Option<&str> {
+        self.registration.id.get().map(String::as_str)
+    }
+
+    fn verify(&self, stop: &Receiver<()>, check: impl FnOnce(bool) -> Result<String, &'static str>) -> Result<String, &'static str> {
+        let writer = self.registration.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(writer) = writer {
+            let id = check(!self.primary)?;
+            self.registration.id.set(id.clone()).map_err(|_| "workspace_mismatch")?;
+            drop(writer);
+            return Ok(id);
+        }
+        crossbeam_channel::select_biased! {
+            recv(stop) -> _ => return Err("closed"),
+            recv(self.registration.settled) -> _ => {},
+            default(STARTUP) => return Err("init_timeout"),
+        }
+        let expected = self.confirmed().ok_or("workspace_mismatch")?;
+        let current = check(false)?;
+        if current != expected {
+            return Err("workspace_mismatch");
+        }
+        Ok(current)
+    }
+}
+
 struct Daemon {
     principal: Principal,
-    workspaces: Vec<PathBuf>,
+    workspaces: Vec<WorkspaceRoute>,
     tree: Tree,
     clients: Vec<ProcessId>,
     registration: Option<crate::usage::Registration>,
@@ -164,23 +215,48 @@ pub(super) struct Lease {
     registry: Registry,
     usage: crate::usage::Registry,
     process: ProcessId,
+    route: Option<WorkspaceRoute>,
     pub(super) pid: u32,
 }
 
-fn can_add_workspace(workspaces: &[PathBuf], cwd: &Path) -> bool {
-    workspaces.len() < MAX_SESSIONS && workspaces.iter().all(|other| !other.starts_with(cwd) && !cwd.starts_with(other))
+fn can_add_workspace(workspaces: &[WorkspaceRoute], cwd: &Path) -> bool {
+    workspaces.len() < MAX_SESSIONS && workspaces.iter().all(|other| !Path::new(&other.cwd).starts_with(cwd) && !cwd.starts_with(&other.cwd))
+}
+
+fn prune_unconfirmed(workspaces: &mut Vec<WorkspaceRoute>) {
+    workspaces.retain_mut(|route| {
+        if route.confirmed().is_some() || Arc::strong_count(&route.registration) > 1 {
+            return true;
+        }
+        if route.primary {
+            *route = WorkspaceRoute::primary(&route.cwd);
+        }
+        route.primary
+    });
+}
+
+impl Daemon {
+    fn confirmed_workspaces(&self) -> Vec<(String, String)> {
+        self.workspaces.iter().filter_map(|route| Some((route.cwd.clone(), route.confirmed()?.to_owned()))).collect()
+    }
 }
 
 impl Registry {
     pub(super) fn acquire_mode(&self, usage: &crate::usage::Registry, process: ProcessId, executable: String, launch: Launch, existing_only: bool) -> Result<Lease, HostError> {
         let principal = Principal { executable, prefix: launch.args.clone(), env: launch.env.clone() };
         let mut daemons = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let cwd = PathBuf::from(&launch.cwd);
-        let existing = daemons.iter().position(|d| d.principal == principal && d.workspaces.contains(&cwd));
-        if existing_only && !existing.is_some_and(|index| daemons[index].alive()) {
+        if daemons.iter().any(|d| d.clients.contains(&process)) {
+            return Err(capacity_error());
+        }
+        for daemon in daemons.iter_mut().filter(|d| d.principal == principal) {
+            prune_unconfirmed(&mut daemon.workspaces);
+        }
+        let cwd = launch.cwd.clone();
+        let existing = daemons.iter().position(|d| d.principal == principal && d.workspaces.iter().any(|route| route.cwd == cwd));
+        if existing_only && !existing.is_some_and(|index| daemons[index].workspaces.iter().any(|route| route.cwd == cwd && route.confirmed().is_some()) && daemons[index].alive()) {
             return Err(HostError::new(HostErrorKind::Unsupported, "qwen daemon not running"));
         }
-        let available = existing.or_else(|| daemons.iter().position(|d| d.principal == principal && can_add_workspace(&d.workspaces, &cwd)));
+        let available = existing.or_else(|| daemons.iter().position(|d| d.principal == principal && can_add_workspace(&d.workspaces, Path::new(&cwd))));
         let daemon = if let Some(index) = available {
             &mut daemons[index]
         } else {
@@ -193,14 +269,18 @@ impl Registry {
         if daemon.clients.len() >= MAX_SESSIONS {
             return Err(capacity_error());
         }
-        if existing.is_none() {
-            daemon.workspaces.push(cwd);
-        }
+        let route = if let Some(route) = daemon.workspaces.iter().find(|route| route.cwd == cwd) {
+            route.clone()
+        } else {
+            let route = if daemon.workspaces.is_empty() { WorkspaceRoute::primary(&cwd) } else { WorkspaceRoute::from(cwd.as_str()) };
+            daemon.workspaces.push(route.clone());
+            route
+        };
         if daemon.clients.is_empty() {
             daemon.registration = usage.register(process, &daemon.tree);
         }
         daemon.clients.push(process);
-        Ok(Lease { registry: self.clone(), usage: usage.clone(), process, pid: daemon.tree.pid })
+        Ok(Lease { registry: self.clone(), usage: usage.clone(), process, route: Some(route), pid: daemon.tree.pid })
     }
 
     pub(super) fn detach(&self, process: ProcessId, generation: &str, identity: &Receiver<(String, String)>) -> bool {
@@ -217,7 +297,12 @@ impl Registry {
 }
 
 impl Lease {
+    pub(super) fn route(&self) -> Result<WorkspaceRoute, HostError> {
+        self.route.clone().ok_or_else(startup_error)
+    }
+
     fn with_daemon<R>(&self, f: impl FnOnce(&mut Daemon) -> R) -> Option<R> {
+        self.route.as_ref()?;
         let mut daemons = self.registry.0.lock().unwrap_or_else(|e| e.into_inner());
         daemons.iter_mut().find(|d| d.clients.contains(&self.process)).map(f)
     }
@@ -231,6 +316,9 @@ impl Lease {
     }
 
     pub(super) fn release(&mut self) -> Cleanup {
+        if self.route.take().is_none() {
+            return Cleanup::Complete;
+        }
         let mut daemons = self.registry.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(index) = daemons.iter().position(|d| d.clients.contains(&self.process)) else { return Cleanup::Complete };
         let daemon = &mut daemons[index];

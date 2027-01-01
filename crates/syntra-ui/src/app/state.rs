@@ -322,6 +322,9 @@ impl Chat {
                     } else if self.status.turn_files.is_none() || self.status.connection != st.connection || self.status.turn_id() != st.turn_id() {
                         self.turn_git = git.map(Arc::downgrade);
                     }
+                    if self.meta.provider == ProviderKind::Qwen && st.approvals != self.status.approvals {
+                        self.questions.retire_qwen_forms(&self.status, st);
+                    }
                     self.questions.connection(st);
                     let interrupt_rejected = self.status.interrupt_rejections != st.interrupt_rejections;
                     self.status.clone_from(st);

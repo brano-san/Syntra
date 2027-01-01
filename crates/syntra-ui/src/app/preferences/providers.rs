@@ -396,6 +396,7 @@ impl App {
             let name = p.display_name();
             let integration = match p {
                 p if p.is_opencode() => "HTTP + SSE · opencode serve".to_owned(),
+                ProviderKind::Qwen if cfg!(windows) && target.is_local() => "HTTP + SSE · qwen serve".to_owned(),
                 ProviderKind::Qwen => format!("HTTP + SSE · qwen serve · {}", say("Preview", "Пробная версия")),
                 ProviderKind::Antigravity => format!("{} · agy · {}", say("Native CLI", "Встроенная поддержка CLI"), say("Preview", "Пробная версия")),
                 ProviderKind::Acp(a) => format!("ACP · {} · {}", say("Preview", "Пробная версия"), a.program()),

@@ -925,7 +925,7 @@ impl Engine {
                     self.dispatch(id);
                 }
                 Err(Error::TooLarge) if self.sessions.get(&id).is_some_and(|s| s.meta.provider == ProviderKind::Qwen) => {
-                    self.cancel_unwritten_because(id, phrase!("Reduce Qwen Code image attachments to 6 MiB per message.", "Уменьшите суммарный размер изображений Qwen Code до 6 МиБ на сообщение."))
+                    self.cancel_unwritten_because(id, phrase!("Reduce Qwen Code media attachments to 6 MiB per message.", "Уменьшите суммарный размер медиавложений Qwen Code до 6 МиБ на сообщение."))
                 }
                 Err(Error::TooLarge) => self.cancel_unwritten_because(id, phrase!("Antigravity accepts 20 MiB per media file and 30 MiB per message.", "Antigravity принимает до 20 МиБ на медиафайл и до 30 МиБ на сообщение.")),
                 _ => self.cancel_unwritten_because(id, phrase!("Cannot read this attachment or verify its type. Check the original file.", "Не удалось прочитать вложение или проверить его тип. Проверьте исходный файл.")),

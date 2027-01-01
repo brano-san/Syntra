@@ -1,6 +1,7 @@
 use super::*;
 mod async_forms;
 pub(super) use async_forms::async_questions;
+pub(crate) use async_forms::{parse_async_reply, START as ASYNC_REPLY_START};
 
 const VOTE: &str = phrase!("Qwen Code could not confirm this decision. Check the session before responding again.", "Qwen Code не подтвердил решение. Проверьте сессию перед повторным ответом.");
 const INVALID: &str = phrase!("Qwen Code requested an unsupported or sensitive action. Stop the turn to decline.", "Qwen Code запросил неподдерживаемое действие или конфиденциальные данные. Остановите ход, чтобы отклонить запрос.");
@@ -13,9 +14,11 @@ pub(super) struct Decisions {
 }
 pub(super) struct Pending {
     pub id: ApprovalId,
+    pub attempt: ApprovalId,
     pub scope: Scope,
     request: ApprovalRequest,
     pub vote: Option<(String, ApprovalResolution)>,
+    awaiting_snapshot: bool,
 }
 
 fn question(i: usize, v: &Value) -> Option<Question> {
@@ -161,7 +164,7 @@ impl QwenAdapter {
         self.decisions.serial += 1;
         let id = ApprovalId { connection: self.connection, serial: self.decisions.serial };
         let request = ApprovalRequest { id, operation, blocking: !key.starts_with("async:"), subject, reason: Some(format!("Qwen Code · {}", self.spec.cwd.path)), options };
-        self.decisions.pending.insert(key.into(), Pending { id, scope: scope.clone(), request: request.clone(), vote: None });
+        self.decisions.pending.insert(key.into(), Pending { id, attempt: id, scope: scope.clone(), request: request.clone(), vote: None, awaiting_snapshot: false });
         out.emit(self.session, scope, AgentEvent::ApprovalRequested(request))
     }
 
@@ -259,13 +262,67 @@ impl QwenAdapter {
             }
             self.withdraw(&key, resolution, out)
         } else {
-            self.withdraw(&key, ApprovalResolution::Withdrawn, out);
             if status != 404 {
                 self.warn(out, VOTE)
             }
-            if self.has("session_status") {
-                self.request(Request::Status, "/status", Value::Null, out);
+            let verify = status != 404 && !key.starts_with("async:") && self.turn.as_ref().is_some_and(|t| t.accepts_decisions());
+            if !verify {
+                self.withdraw(&key, ApprovalResolution::Withdrawn, out);
             }
+            if let Some(t) = self.turn.as_ref().filter(|_| self.has("session_status")) {
+                self.request(Request::Status(t.id.clone(), verify.then_some(key)), "/status", Value::Null, out);
+            } else if verify {
+                self.check_snapshot(&key, out);
+            }
+        }
+    }
+
+    fn check_snapshot(&mut self, key: &str, out: &mut Outbox) {
+        if let Some(p) = self.decisions.pending.get_mut(key) {
+            p.awaiting_snapshot = true;
+            self.sync(out);
+        }
+    }
+
+    pub(super) fn vote_status(&mut self, key: &str, ok: bool, body: &Value, out: &mut Outbox) {
+        if self.decisions.pending.get(key).is_none_or(|p| p.vote.is_none()) {
+            return;
+        }
+        let items = &body["pendingInteractions"];
+        if !ok || !items.is_array() || !body["hasActivePrompt"].is_boolean() {
+            self.check_snapshot(key, out);
+            return;
+        }
+        let active = body["hasActivePrompt"] == true && body.get("activePromptId").is_none_or(|id| self.turn.as_ref().is_some_and(|t| id == t.id.as_str()));
+        self.checked_vote(key, active, items, out);
+    }
+
+    pub(super) fn recheck_votes(&mut self, active: bool, items: &Value, out: &mut Outbox) {
+        let keys = self.decisions.pending.iter().filter(|(_, p)| p.awaiting_snapshot).map(|(key, _)| key.clone()).collect::<Vec<_>>();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            self.checked_vote(&key, active, items, out);
+        }
+        self.finish_after_vote(out);
+    }
+
+    fn checked_vote(&mut self, key: &str, active: bool, items: &Value, out: &mut Outbox) {
+        if !active || !self.turn.as_ref().is_some_and(|t| t.accepts_decisions()) || !list(items).iter().any(|row| row["requestId"] == key) {
+            self.withdraw(key, ApprovalResolution::Withdrawn, out);
+            return;
+        }
+        if let Some(p) = self.decisions.pending.get_mut(key) {
+            let Some(serial) = self.decisions.serial.checked_add(1) else {
+                self.disconnect(DisconnectReason::ProtocolError, LIMIT, out);
+                return;
+            };
+            self.decisions.serial = serial;
+            p.attempt = ApprovalId { connection: self.connection, serial };
+            p.awaiting_snapshot = false;
+            p.vote = None;
+            out.emit(self.session, p.scope.clone(), AgentEvent::ApprovalReplyFailed { id: p.id, retryable: true });
         }
     }
 

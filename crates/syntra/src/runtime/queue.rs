@@ -108,6 +108,10 @@ impl Queue {
     pub fn validating(&self) -> bool {
         matches!(self.gate, Gate::Validating(_))
     }
+    pub(super) fn blocks_restart(&self) -> bool {
+        self.busy() || self.hold.is_some() || !matches!(self.gate, Gate::Paused(_)) && (!self.items.is_empty() || self.validating())
+    }
+
     pub(super) fn prevents_clear(&self) -> bool {
         self.busy() || !self.items.is_empty() || self.hold.is_some()
     }

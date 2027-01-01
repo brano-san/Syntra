@@ -38,12 +38,16 @@ fn qwen_managed_local_stream_tray_and_resume() {
     let shop = Workshop::new();
     let profile = shop.0.join(".qwen");
     std::fs::create_dir(&profile).unwrap();
-    let config = serde_json::json!({
+    let media = std::env::var_os("SYNTRA_TEST_QWEN_MEDIA").is_some();
+    let mut config = serde_json::json!({
         "security":{"auth":{"selectedType":"openai"}},
         "model":{"name":"local-test"},
         "telemetry":{"enabled":false},
         "modelProviders":{"openai":[{"id":"local-test","name":"Local test","baseUrl":base,"envKey":"OPENAI_API_KEY"}]}
     });
+    if media {
+        config["modelProviders"]["openai"][0]["generationConfig"] = serde_json::json!({"modalities":{"image":true,"audio":true,"video":true,"pdf":true}});
+    }
     std::fs::write(profile.join("settings.json"), serde_json::to_vec(&config).unwrap()).unwrap();
     let path = std::env::join_paths([shop.0.join(".local/bin").as_path(), node.parent().unwrap()]).unwrap();
     // SAFETY: This integration binary runs one test and prepares its private environment before starting the shell.
@@ -93,6 +97,49 @@ fn qwen_managed_local_stream_tray_and_resume() {
     s.shot("qwen-settings-en");
     s.key(Key::Escape, Mods::NONE);
     s.key(Key::Escape, Mods::NONE);
+    if media {
+        let root = shop.0.parent().unwrap();
+        let folder = shop.0.join("Orchard");
+        std::fs::write(folder.join("Тест файл.txt"), "fn main() {}").unwrap();
+        for (i, (prompt, names)) in [("stage-media\nsecond line", &["sample.png", "Тест файл.txt"][..]), ("stage-audio", &["clip.wav"][..]), ("stage-docs", &["test.pdf", "sample.mp4"][..])].into_iter().enumerate() {
+            let paths = names
+                .iter()
+                .map(|name| {
+                    let path = folder.join(name);
+                    if !path.exists() {
+                        std::fs::copy(root.join(name), &path).unwrap();
+                    }
+                    path
+                })
+                .collect();
+            s.click(Role::Button, "Attach files");
+            s.pick(paths);
+            for name in names {
+                s.wait_text(name);
+            }
+            s.shot(&format!("qwen-attachments-{i}"));
+            s.say(0, prompt);
+            wait_for_qwen(&mut s, "media reply", |t| count(t, Role::Text, "Media verified") == i + 1 && !has(t, Role::Button, "Stop"));
+        }
+        s.say(0, "stage-async");
+        wait_for_qwen(&mut s, "asynchronous form", |tree| has(tree, Role::ToggleButton, "Remote"));
+        s.click(Role::ToggleButton, "Local");
+        s.click(Role::ToggleButton, "Remote");
+        s.shot("qwen-async-options");
+        s.click(Role::Button, "Next");
+        s.wait_text("Your answer · Other");
+        s.click(Role::Edit, "Your answer · Other");
+        s.text("Other <тест>");
+        s.shot("qwen-async-other");
+        s.click(Role::Button, "Send");
+        wait_for_qwen(&mut s, "confirmed asynchronous reply", |tree| has(tree, Role::Text, "Answer verified") && !has(tree, Role::Button, "Stop"));
+        let transcript = describe(&s.tree());
+        assert!(!transcript.contains("ask_user_reply"));
+        s.shot("qwen-async-reply");
+        s.event(Event::SessionEnding);
+        s.close();
+        return;
+    }
     s.say(0, "Reply with a short local greeting.");
     wait_for_qwen(&mut s, "running", |t| has(t, Role::Button, "Stop"));
     s.event(Event::CloseRequested);
@@ -111,6 +158,48 @@ fn qwen_managed_local_stream_tray_and_resume() {
     s.event(Event::SessionEnding);
     s.close();
     let saved = identity();
+    {
+        let store = Store::open(&db).unwrap();
+        let usage = store.usage(saved.0, syntra_core::transcript::BlockId(0)).unwrap().wait().unwrap().expect("round usage");
+        assert_eq!((usage.input, usage.output, usage.total, usage.cached_input), (Some(13000), Some(13), Some(13013), Some(30)));
+    }
+    if std::env::var_os("SYNTRA_TEST_QWEN_LEGACY").is_some() {
+        let root = shop.0.parent().unwrap();
+        std::fs::write(root.join("prepare-acp"), []).unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        while !root.join("legacy.id").is_file() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let external = syntra_core::ids::NativeId::from(std::fs::read_to_string(root.join("legacy.id")).unwrap());
+        assert_ne!(saved.1, external);
+        {
+            let store = Store::open(&db).unwrap();
+            let original = store.load(saved.0).unwrap().wait().unwrap();
+            let mut session = syntra_core::session::SessionState::new(saved.0, original.resume());
+            session.note(original.meta.active_ms, "Legacy ACP session");
+            let mut meta = original.meta;
+            let history = std::sync::Arc::make_mut(&mut meta.history);
+            history.qwen_native = false;
+            history.previous.push((saved.1.clone(), None));
+            meta.external_id = Some(external.clone());
+            store.set_history(meta, Some(saved.1), session.take_batch()).unwrap().wait().unwrap();
+            let candidate = store.load(saved.0).unwrap().wait().unwrap().meta;
+            assert_eq!(candidate.history.qwen_legacy.as_ref().unwrap()[0], "Reply with a short local greeting.");
+            assert!(candidate.history.qwen_cursor.is_none());
+        }
+        for n in 2..=3 {
+            let mut chat = Stage::open(false, 1280, 980, 1.);
+            chat.event(Event::ReducedMotion(true));
+            chat.wait_text("Local test");
+            chat.say(0, &format!("Continue the ACP conversation, turn {n}."));
+            wait_for_qwen(&mut chat, "exact ACP chat", |t| count(t, Role::Text, "Local test") == n && !has(t, Role::Button, "Stop"));
+            chat.shot("qwen-acp-promoted");
+            chat.close();
+            assert_eq!(identity(), (saved.0, external.clone()));
+        }
+        return;
+    }
     let mut restored = Stage::open(true, 1150, 1000, 1.25);
     restored.event(Event::ReducedMotion(true));
     restored.wait_text("Local test");
@@ -138,18 +227,37 @@ fn qwen_managed_local_stream_tray_and_resume() {
     migrated.wait_text("Local test");
     migrated.say(0, "Reply after verifying the legacy chat.");
     wait_for_qwen(&mut migrated, "verified legacy response", |tree| count(tree, Role::Text, "Local test") == 3 && !has(tree, Role::Button, "Stop"));
+    let rewind = std::env::var_os("SYNTRA_TEST_QWEN_REWIND").is_some();
+    if rewind {
+        migrated.say(0, "/rewind");
+        migrated.wait_text("Open earlier conversation with draft");
+        migrated.key(Key::Escape, Mods::NONE);
+    }
     let tree = migrated.tree();
-    let rect = nodes(&tree, Role::Text).into_iter().filter(|n| n.name == "Local test").map(|n| n.bounds).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    let mut replies = nodes(&tree, Role::Text).into_iter().filter(|n| n.name == "Local test").map(|n| n.bounds).collect::<Vec<_>>();
+    replies.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let rect = replies[usize::from(rewind)];
     let inside = (rect.x + 10., rect.y + rect.h / 2.);
     migrated.press(inside, MouseButton::Right);
     migrated.release(inside, MouseButton::Right);
-    migrated.click(Role::MenuItem, "Fork after this turn");
-    migrated.wait_text("Create fork to the right");
-    migrated.shot("qwen-branch-en");
-    migrated.click(Role::MenuItem, "Create fork to the right");
+    migrated.click(Role::MenuItem, if rewind { "Rewind before this turn" } else { "Fork after this turn" });
+    let confirm = if rewind { "Open earlier conversation with draft" } else { "Create fork to the right" };
+    migrated.wait_text(confirm);
+    migrated.shot(if rewind { "qwen-rewind-en" } else { "qwen-branch-en" });
+    migrated.click(Role::MenuItem, confirm);
     migrated.wait("forked first response", |t| nodes(t, Role::TabList).len() == 2 && count(t, Role::Text, "Local test") == 4);
-    assert!(migrated.in_pane(1, Role::Edit, "Write").value.as_deref().is_none_or(str::is_empty));
-    migrated.say(1, "Reply in the new branch.");
+    let draft = migrated.in_pane(1, Role::Edit, "Write");
+    if rewind {
+        assert_eq!(draft.value.as_deref(), Some("Reply with another short local greeting."));
+        migrated.shot("qwen-rewind-draft");
+        migrated.hit(draft.bounds);
+        migrated.ctrl('a');
+        migrated.text("Reply in the new branch.");
+        migrated.key(Key::Enter, Mods::NONE);
+    } else {
+        assert!(draft.value.as_deref().is_none_or(str::is_empty));
+        migrated.say(1, "Reply in the new branch.");
+    }
     wait_for_qwen(&mut migrated, "branched response", |tree| count(tree, Role::Text, "Local test") == 5 && !has(tree, Role::Button, "Stop"));
     migrated.shot("qwen-branched-en");
     migrated.resize(1480, 1200, 1.);
@@ -165,6 +273,13 @@ fn qwen_managed_local_stream_tray_and_resume() {
     }
     assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "permission verified");
     migrated.shot("qwen-written");
+    migrated.click(Role::ToggleButton, "Edited 1 file");
+    let edits = migrated.wait("edited file", |t| nodes(t, Role::ToggleButton).iter().any(|n| n.name == "proof.txt" && n.focusable && n.bounds.h >= 28.));
+    let change = nodes(&edits, Role::ToggleButton).into_iter().find(|node| node.name == "proof.txt").unwrap();
+    migrated.hit(change.bounds);
+    migrated.settle();
+    migrated.shot("qwen-diff");
+    migrated.click(Role::ToggleButton, "Edited 1 file");
     migrated.say(1, "stage-read");
     wait_for_qwen(&mut migrated, "read result", |t| has(t, Role::Text, "Read verified") && !has(t, Role::Button, "Stop"));
     migrated.say(1, "stage-question");

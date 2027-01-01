@@ -69,6 +69,10 @@ impl Turn {
         }
     }
 
+    pub(super) fn accepts_decisions(&self) -> bool {
+        self.started && !self.cancelling && self.terminal.is_none()
+    }
+
     fn usage(&mut self, frame: &Value) {
         let v = &frame["_meta"]["usage"];
         if !v.is_object() {
@@ -201,7 +205,7 @@ impl QwenAdapter {
             return;
         }
         let Some(t) = self.turn.take() else { return };
-        self.outstanding.retain(|_, (_, r)| !matches!(r, Request::Prompt(_) | Request::Turn(_) | Request::Cancel(_) | Request::SendNow | Request::Vote(_)));
+        self.outstanding.retain(|_, (_, r)| !matches!(r, Request::Prompt(_) | Request::Turn(_) | Request::Cancel(_) | Request::SendNow | Request::Vote(_) | Request::Status(..)));
         for key in self.decisions.pending.keys().cloned().collect::<Vec<_>>() {
             self.withdraw(&key, ApprovalResolution::Withdrawn, out);
         }
@@ -687,12 +691,7 @@ impl QwenAdapter {
             if event["type"] != "session_update" || !self.same(v) || crate::hidden_text(v) {
                 continue;
             }
-            if v["sessionUpdate"] == "user_message_chunk" {
-                belongs = meta["promptId"] == id.as_str();
-            }
-            if meta.get("promptId").is_some() {
-                belongs = meta["promptId"] == id.as_str();
-            }
+            belongs = belongs_to_prompt(v, id.as_str(), belongs);
             if !belongs || meta.get("parentToolCallId").is_some() {
                 continue;
             }
@@ -711,6 +710,10 @@ impl QwenAdapter {
                 let key = t.streams.entry(Scope::Foreground).or_insert_with(NativeId::unique).clone();
                 self.emit(out, AgentEvent::TextFinished { key, text: text.into() });
             }
+        }
+        self.recheck_votes(running == Some(id.as_str()), pending, out);
+        if !self.active(&id) {
+            return;
         }
         if running == Some(id.as_str()) {
             self.begin(out);

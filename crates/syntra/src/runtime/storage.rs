@@ -738,7 +738,15 @@ impl Engine {
                     || !self.storage.submitting.is_empty()
                     || self.sessions.values().any(|session| {
                         let status = session.state.status();
-                        session.pending.is_some() || session.waiting.is_some() || session.resuming.is_some() || session.replacing || status.turn.is_some() || session.state.workers().active() != Default::default() || !status.approvals.is_empty()
+                        session.meta.provider == ProviderKind::Qwen
+                            && (session.binding.is_some() || session.unconfirmed.is_some() || status.link == Link::Connecting || status.async_questions.is_some() || status.compacting || self.queues.get(&session.meta.id).is_some_and(|q| q.blocks_restart()))
+                            || session.pending.is_some()
+                            || session.waiting.is_some()
+                            || session.resuming.is_some()
+                            || session.replacing
+                            || status.turn.is_some()
+                            || session.state.workers().active() != Default::default()
+                            || !status.approvals.is_empty()
                     });
                 let result = if !success || !self.storage.saved() {
                     Err(Failure::Save)

@@ -108,15 +108,15 @@ class Chat:
     def call(self, route, body=None, **options):
         return self.api.request(self.path + route, body, self.client, **options)
 
-    def send(self, text, discard=False):
+    def send(self, text, discard=False, attachments=()):
         self.prompt = str(uuid.uuid4())
-        body = {"blocking": False, "promptId": self.prompt, "prompt": [{"type": "text", "text": text}],
+        body = {"blocking": False, "promptId": self.prompt, "prompt": [{"type": "text", "text": text}, *attachments],
                 "_meta": {"qwen.daemon.followupSuggestionCount": 0, "qwen.asyncUserQuestions": True}}
         result = self.call("/prompt", body, status=[202], discard=discard)
         if not discard:
             assert result["promptId"] == self.prompt
 
-    def until(self, kind):
+    def until(self, kind, observe=None):
         deadline = time.monotonic() + 40
         text = ""
         while time.monotonic() < deadline:
@@ -133,6 +133,8 @@ class Chat:
                 continue
             if data.get("sessionId"):
                 assert self.path == "/session/" + data["sessionId"]
+            if observe:
+                observe(frame)
             if frame.get("promptId") != self.prompt:
                 continue
             update = data.get("update", {})
@@ -266,8 +268,7 @@ def overflow(api, work, model):
         chat.close()
 
 
-def legacy_check(node, cli, work, env, model):
-    before = len(model.requests)
+def legacy_session(node, cli, work, env, prompt):
     lines = queue.Queue(maxsize=256)
     process = subprocess.Popen([node, cli, "--acp"], cwd=work, env=env, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -298,7 +299,6 @@ def legacy_check(node, cli, work, env, model):
 
     reader = threading.Thread(target=collect, daemon=True)
     reader.start()
-    prompt = "Legacy migration example"
     try:
         call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         session = call(2, "session/new", {"cwd": str(work), "mcpServers": []})[0]["sessionId"]
@@ -314,6 +314,13 @@ def legacy_check(node, cli, work, env, model):
             process.wait(timeout=10)
         reader.join(timeout=3)
         process.stdout.close()
+    return session, reply
+
+
+def legacy_check(node, cli, work, env, model):
+    before = len(model.requests)
+    prompt = "Legacy migration example"
+    session, reply = legacy_session(node, cli, work, env, prompt)
     with serve(node, cli, work, env) as api:
         workspace = next(w["id"] for w in api.request("/capabilities")["workspaces"] if w["cwd"] == str(work))
         transcript = api.request(f"/workspaces/{workspace}/session/{session}/transcript?limit=32")
@@ -330,14 +337,15 @@ def legacy_check(node, cli, work, env, model):
         print("Official ACP session verified against scoped transcript and resumed via HTTP without re-sending")
 
 
-def main():
+@contextlib.contextmanager
+def sandbox(handler=LocalModel, *, modalities=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli-entry", type=Path, required=True)
     args = parser.parse_args()
     node = shutil.which("node")
     if os.name != "nt" or not node or not args.cli_entry.is_file() or not __debug__:
         parser.error("Use normal Windows Python, Node.js and the isolated official cli-entry.js")
-    with tempfile.TemporaryDirectory(prefix="qwen-recovery-") as tmp, ThreadingHTTPServer(("127.0.0.1", 0), LocalModel) as model:
+    with tempfile.TemporaryDirectory(prefix="qwen-recovery-") as tmp, ThreadingHTTPServer(("127.0.0.1", 0), handler) as model:
         base = Path(tmp)
         work, other, home = base / "Orchard", base / "Meadow", base / "Home"
         (work / "src").mkdir(parents=True)
@@ -350,6 +358,8 @@ def main():
                     "model": {"name": "local-test"}, "modelProviders": {"openai": [
                         {"id": "local-test", "name": "Local test", "baseUrl": url, "envKey": "OPENAI_API_KEY"},
                         {"id": "local-alt", "name": "Alternative", "baseUrl": url, "envKey": "OPENAI_API_KEY"}]}}
+        if modalities:
+            settings["modelProviders"]["openai"][0]["generationConfig"] = {"modalities": modalities}
         (profile / "settings.json").write_text(json.dumps(settings))
         env = {k: os.environ[k] for k in ("SystemRoot", "ComSpec", "PATHEXT")}
         env.update({k: str(home) for k in ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR")})
@@ -363,21 +373,61 @@ def main():
         model.stopped = threading.Event()
         threading.Thread(target=model.serve_forever, daemon=True).start()
         try:
-            with serve(node, args.cli_entry.resolve(), work, env) as api:
-                path = exercise(api, work, other, model)
-            before = len(model.requests)
-            with serve(node, args.cli_entry.resolve(), work, env, ring=2) as api:
-                bound = api.request(path + "/resume", {"cwd": str(work), "approvalMode": "default"})
-                assert "/session/" + bound["sessionId"] == path
-                status = api.request(path + "/status", client=bound["clientId"])
-                assert not status["hasActivePrompt"] and status["pendingPromptCount"] == 0
-                assert len(model.requests) == before
-                print("Fresh daemon restored interrupted session idle without another model request")
-                overflow(api, work, model)
-            legacy_check(node, args.cli_entry.resolve(), work, env, model)
+            yield node, args.cli_entry.resolve(), work, other, env, model
         finally:
             model.stopped.set()
             model.shutdown()
+
+
+def context_and_usage(api, work, model):
+    seen, compression = [], []
+
+    def observe(frame):
+        meta = frame.get("data", {}).get("update", {}).get("_meta", {})
+        if "usage" in meta:
+            usage = meta["usage"]
+            seen.append(tuple(usage[key] for key in ("inputTokens", "outputTokens", "totalTokens", "cachedReadTokens")))
+        if "contextCompression" in meta:
+            compression.append(meta["contextCompression"])
+
+    model.measure_usage = True
+    model.exercise_tools = False
+    with contextlib.closing(Chat(api, work)) as chat:
+        for n in range(4):
+            chat.send(f"Context test {n}. " + "Many items for context. " * 480)
+            assert chat.until("turn_complete", observe=observe)[1] == "Local test"
+        assert seen == [(13000, 13, 13013, 30)] * 4
+        before = len(model.requests)
+        usage = chat.call("/context-usage")["usage"]
+        assert usage["totalTokens"] == 13000 and usage["contextWindowSize"] >= 13000
+        commands = chat.call("/supported-commands")["availableCommands"]
+        assert any(c["name"] == "compress" and c["_meta"]["source"] in ("builtin", "builtin-command") for c in commands)
+        assert len(model.requests) == before
+        chat.send("/compress")
+        chat.until("turn_complete", observe=observe)
+        assert [c["phase"] for c in compression] == ["progress", "done"]
+        done = compression[-1]
+        assert done["originalTokenCount"] == 13013 and 0 < done["newTokenCount"] < 13013
+        assert chat.call("/context-usage")["usage"]["totalTokens"] == done["newTokenCount"]
+        print("Verified per-round tokens and cache, separate context, compression and refreshed usage", done["newTokenCount"])
+
+
+def main():
+    with sandbox() as (node, cli, work, other, env, model):
+        with serve(node, cli, work, env) as api:
+            path = exercise(api, work, other, model)
+        before = len(model.requests)
+        with serve(node, cli, work, env, ring=2) as api:
+            bound = api.request(path + "/resume", {"cwd": str(work), "approvalMode": "default"})
+            assert "/session/" + bound["sessionId"] == path
+            status = api.request(path + "/status", client=bound["clientId"])
+            assert not status["hasActivePrompt"] and status["pendingPromptCount"] == 0
+            assert len(model.requests) == before
+            print("Fresh daemon restored interrupted session idle without another model request")
+            overflow(api, work, model)
+        legacy_check(node, cli, work, env, model)
+        with serve(node, cli, work, env) as api:
+            context_and_usage(api, work, model)
 
 
 if __name__ == "__main__":

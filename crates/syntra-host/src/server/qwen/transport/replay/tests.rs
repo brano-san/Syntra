@@ -38,6 +38,25 @@ fn legacy_acp_accepts_empty_lifecycle_messages_but_rejects_unidentifiable_or_con
 }
 
 #[test]
+fn branch_selects_the_final_answer_after_resources_and_mid_turn_input() {
+    let [mut user, interim] = chat("one", "question", "progress");
+    user["data"]["_meta"]["qwenTranscript"]["sourceRecordIds"] = json!(["source"]);
+    let mut resource = user.clone();
+    resource["data"]["_meta"]["qwenTranscript"]["segmentId"] = json!("one:file");
+    resource["data"]["content"] = json!({"type":"resource_link","uri":"file:///sample"});
+    let injected = json!({"type":"session_update","data":{"sessionUpdate":"user_message_chunk","_meta":{"source":"mid_turn_message_injected","qwenDiscreteMessage":true,"qwenTranscript":{"segmentId":"mid"}},"content":{"type":"text","text":"choice"}}});
+    let [_, answer] = chat("final", "unused", "done");
+    let [other, end] = chat("two", "other", "different");
+    let mut page = json!({"events":[user,resource,interim,injected,answer,other,end]});
+    assert_eq!(branch_record(&page, "one").unwrap(), "record-final");
+    page["events"][5]["data"]["_meta"]["promptId"] = json!("one");
+    assert!(branch_record(&page, "one").is_err());
+    page["events"][5] = other;
+    page["events"][1]["data"]["_meta"]["qwenTranscript"]["sourceRecordIds"] = json!(["different"]);
+    assert!(branch_record(&page, "one").is_err());
+}
+
+#[test]
 fn multiple_pages_keep_order_and_select_the_exact_legacy_tail_and_branch_record() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = Endpoint { port: server.local_addr().unwrap().port(), generation: "g".into(), token: "local-fixture".into() };

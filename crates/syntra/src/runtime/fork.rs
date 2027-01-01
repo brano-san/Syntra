@@ -80,8 +80,12 @@ impl Engine {
             };
             let Some((original, _)) = original.filter(|(m, len)| {
                 point.parent == parent
+                    && (m.provider != ProviderKind::Qwen
+                        || prompt.is_empty()
+                        || !point.native && point.through > 0
+                        || m.history.qwen_native && !self.queues.contains_key(&parent) && self.sessions.get(&parent).is_some_and(|s| idle(s) && s.state.status().link == Link::Ready && s.unconfirmed.is_none() && s.state.workers().active() == Default::default()))
                     && point.through <= *len
-                    && point.messages > 0
+                    && (point.messages > 0 || m.provider == ProviderKind::Qwen && m.history.qwen_native && point.through == 0 && !point.native && connection.is_some() && !prompt.is_empty())
                     && point.messages <= point.through
                     && m.external_id.as_ref() == Some(&source)
                     && m.settings == settings
@@ -91,7 +95,7 @@ impl Engine {
                     && !self.storage.deleting(parent)
                     && !background
                     && name.is_empty()
-                    && (!point.native || (matches!(m.provider, ProviderKind::Codex | ProviderKind::Qwen) || m.provider.is_opencode()) && prompt.is_empty() && connection.is_some())
+                    && (!point.native || (m.provider == ProviderKind::Qwen || (m.provider == ProviderKind::Codex || m.provider.is_opencode()) && prompt.is_empty()) && connection.is_some())
                     && prompt.len() <= 64 << 10
                     && !prompt.contains(['\0', '\u{1e}', '\u{1f}'])
                     && !prompt.trim_start().starts_with('/')

@@ -2,6 +2,7 @@
 use super::*;
 use syntra_core::target::Target;
 mod async_tasks;
+mod attachments;
 mod continuity;
 
 const S: SessionId = SessionId(3);
@@ -58,6 +59,14 @@ fn opening(spec: SessionSpec) -> QwenAdapter {
     assert_eq!(wire(&out)["op"], "open");
     a
 }
+#[test]
+fn resume_requires_scoped_transcript_pagination() {
+    let mut adapter = opening(spec());
+    let mut greeting = hello();
+    greeting["capabilities"]["features"].as_array_mut().unwrap().retain(|v| v != "session_transcript_pagination");
+    let out = line(&mut adapter, greeting);
+    assert!(matches!(&out.events[0].event, AgentEvent::Ready(r) if !r.capabilities.resume && !r.capabilities.fork_at_turn));
+}
 fn ready() -> QwenAdapter {
     let mut a = opening(spec());
     let out = line(&mut a, hello());
@@ -72,6 +81,7 @@ fn running() -> QwenAdapter {
     let mut a = ready();
     let request = wire(&send(&mut a, ProviderSettings::default()));
     assert_eq!(request["body"]["promptId"], PROMPT);
+    assert_eq!(request["body"]["blocking"], false);
     assert_eq!(request["body"]["prompt"][0]["text"], "hello\nworld");
     let out = response(&mut a, &request, 202, json!({"promptId":PROMPT}));
     assert!(out.events.iter().any(|e| matches!(e.event, AgentEvent::TurnStarted { .. })));

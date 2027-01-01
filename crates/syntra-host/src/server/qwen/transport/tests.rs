@@ -4,6 +4,45 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 
 #[test]
+fn qwen_existing_workspace_never_registers_a_missing_path_or_accepts_a_changed_binding() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Endpoint { port: server.local_addr().unwrap().port(), generation: "g".into(), token: "local-fixture".into() };
+    let (_keep, stop) = bounded(0);
+    let http = Http::new(&endpoint, stop.clone()).unwrap();
+    let route = WorkspaceRoute::from("/work");
+    let original = json!({"workspaces":[{"cwd":"/work","id":"original","trusted":true}]});
+    let verify = |caps: &Value| route.verify(&stop, |can_register| http.workspace(&route.cwd, caps, can_register));
+    assert_eq!(verify(&original).unwrap(), "original");
+    let changed = json!({"workspaces":[{"cwd":"/work","id":"changed","trusted":true}]});
+    assert_eq!(verify(&changed), Err("workspace_mismatch"));
+    assert_eq!(verify(&json!({"workspaces":[{"cwd":"/work","id":"original","trusted":false}]})), Err("untrusted_workspace"));
+    assert_eq!(verify(&json!({"workspaces":[{"cwd":"/work","id":"original","trusted":true},{"cwd":"/other","id":"original","trusted":true}]})), Err("workspace_mismatch"));
+    let worker = std::thread::spawn(move || {
+        server.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut socket = loop {
+            if let Ok((socket, _)) = server.accept() {
+                break socket;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+        }
+        assert!(headers.starts_with("GET /capabilities HTTP/"));
+        let body = r#"{"workspaces":[]}"#;
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    assert_eq!(verify(&json!({"workspaceCwd":"/other","workspaces":[]})), Err("workspace_mismatch"));
+    worker.join().unwrap();
+}
+
+#[test]
 fn qwen_history_routes_only_trusted_workspace_reads_and_encodes_opaque_cursors() {
     use crate::proto::QwenPage;
     let caps = json!({"v":1,"features":["session_turn_navigation","session_transcript_pagination","workspace_persisted_transcript"],"workspaces":[
@@ -12,12 +51,17 @@ fn qwen_history_routes_only_trusted_workspace_reads_and_encodes_opaque_cursors()
         {"id":"unsafe","cwd":"/work","trusted":false,"workspaceGeneration":"epoch"},
         {"id":"remote","cwd":"/work","trusted":true,"ssh":{},"workspaceGeneration":"epoch"}
     ]});
-    let scopes = history::scopes(&caps, "generation", &["/work".into()]);
+    assert!(history::scopes(&caps, "generation", &[("/work".into(), "replaced".into())]).is_empty());
+    let scopes = history::scopes(&caps, "generation", &[("/work".into(), "ws".into())]);
     assert_eq!(scopes.len(), 1);
     assert_eq!(scopes[0].generation, "generation/epoch");
     let query = QwenPage::Transcript { id: "session".into(), cursor: Some("a+b&c=/".into()) };
     assert_eq!(history::route("ws", &query).unwrap(), "/workspaces/ws/session/session/transcript?limit=32&cursor=a%2Bb%26c%3D%2F");
     assert!(history::route("ws/../x", &query).is_err());
+    let first = QwenPage::Turns { id: "session".into(), snapshot: None, start: 0 };
+    assert_eq!(history::route("ws", &first).unwrap(), "/workspaces/ws/session/session/turn-index?limit=50");
+    let oldest = QwenPage::Turns { id: "session".into(), snapshot: Some("snapshot".into()), start: 0 };
+    assert_eq!(history::route("ws", &oldest).unwrap(), "/workspaces/ws/session/session/turn-index?limit=50&start=0&snapshot=snapshot");
     assert!(history::route("ws", &QwenPage::Turns { id: "session".into(), snapshot: None, start: 1 }).is_err());
     assert!(history::route("ws", &QwenPage::Transcript { id: "../prompt".into(), cursor: None }).is_err());
 }
@@ -37,16 +81,21 @@ fn routes_reject_path_injection_and_unrelated_mutations() {
 
 #[test]
 fn authenticated_stream_precedes_prompt_and_recovers_with_opaque_cursor_once() {
-    exercise_stream(false, false);
-    exercise_stream(true, false);
-    exercise_stream(false, true);
+    exercise_stream(false, false, false);
+    exercise_stream(true, false, false);
+    exercise_stream(false, true, false);
+}
+
+#[test]
+fn empty_replay_and_ping_after_eof_do_not_reset_the_reconnect_budget() {
+    exercise_stream(false, false, true);
 }
 
 fn stream_task_hint(stream: &mut std::net::TcpStream) {
     stream.write_all(b"event: sub_session_task_changed\ndata: {\"type\":\"sub_session_task_changed\",\"data\":{\"sessionId\":\"another\"}}\n\n").unwrap();
 }
 
-fn exercise_stream(eviction: bool, gap: bool) {
+fn exercise_stream(eviction: bool, gap: bool, empty_replays: bool) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = Endpoint { port: server.local_addr().unwrap().port(), generation: "g".into(), token: "local-fixture".into() };
     let worker = std::thread::spawn(move || {
@@ -72,7 +121,8 @@ fn exercise_stream(eviction: bool, gap: bool) {
             ("GET /session/chat/pending-prompts", 200, r#"{"pendingPrompts":[]}"#),
             ("GET /session/chat/transcript", 200, r#"{"sessionId":"chat","events":[]}"#),
         ];
-        for (i, (path, status, body)) in routes.into_iter().chain(snapshot.into_iter().filter(|_| eviction || gap)).enumerate() {
+        let replays = std::iter::repeat_n(routes[8], if empty_replays { 3 } else { 0 });
+        for (i, (path, status, body)) in routes.into_iter().chain(replays).chain(snapshot.into_iter().filter(|_| eviction || gap)).enumerate() {
             let (mut socket, _) = server.accept().unwrap();
             let mut reader = BufReader::new(socket.try_clone().unwrap());
             let mut headers = String::new();
@@ -96,6 +146,21 @@ fn exercise_stream(eviction: bool, gap: bool) {
             }
             if body.is_empty() {
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Qwen-Event-Epoch: e1\r\nConnection: close\r\n\r\n").unwrap();
+                if empty_replays && i >= 8 {
+                    assert!(headers.contains("last-event-id: opaque-a"));
+                    socket
+                        .write_all(
+                            br#"event: replay_complete
+data: {"replayedCount":0}
+
+event: ping
+data: {}
+
+"#,
+                        )
+                        .unwrap();
+                    continue;
+                }
                 if i == 8 {
                     assert!(headers.contains("last-event-id: opaque-a"));
                     assert!(headers.contains("x-qwen-event-epoch: e1"));
@@ -140,6 +205,16 @@ fn exercise_stream(eviction: bool, gap: bool) {
     assert_eq!(event["data"]["text"], "Привет");
     assert_eq!(event["id"], "opaque-A");
     assert_eq!(read()["event"], "ping");
+    if empty_replays {
+        for _ in 0..4 {
+            assert_eq!(read()["event"], "replay_complete");
+            assert_eq!(read()["event"], "ping");
+        }
+        assert_eq!(read()["code"], "daemon_lost");
+        worker.join().unwrap();
+        assert_eq!(task.join().unwrap(), Err(()));
+        return;
+    }
     if eviction || gap {
         assert_eq!(read()["type"], "resync");
     }

@@ -27,7 +27,7 @@ fn settings(language: Language) -> App {
 }
 
 #[test]
-fn qwen_preview_keeps_the_legacy_id_and_explicit_defaults_without_duplicate_entries() {
+fn qwen_keeps_the_legacy_id_and_explicit_defaults_without_duplicate_entries() {
     let old = r#"{"acp":["qwen","kimi"],"preferred":"qwen","provider_paths":[["qwen","local","/opt/qwen"]],"provider_defaults":{"qwen":{"model":{"id":"local"},"effort":"medium"}},"default_access":"full"}"#;
     let mut settings: Settings = serde_json::from_str(old).unwrap();
     for _ in 0..2 {
@@ -52,6 +52,7 @@ fn qwen_preview_keeps_the_legacy_id_and_explicit_defaults_without_duplicate_entr
     let matches: Vec<_> = items.iter().filter(|item| item.action == action).collect();
     assert_eq!(matches.len(), 1);
     assert!(matches[0].detail.contains("HTTP + SSE"));
+    assert_eq!(matches[0].detail.contains("Preview"), !cfg!(windows));
     app.setting(Setting::Catalog);
     assert!(!app.popup.as_ref().unwrap().entries.iter().any(|item| item.action == action));
 }

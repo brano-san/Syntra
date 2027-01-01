@@ -333,8 +333,8 @@ impl Shelf {
         Ok(match effect {
             Effect::LoadTurnUsage { session, block, request } => Update::TurnUsage { request, usage: self.0.usage(session, block)?.wait()? },
             Effect::LoadTurnGit { session, block, request } => Update::TurnGit { request, git: self.0.turn_git(session, block)?.wait()? },
-            Effect::InspectTurn { session, block, request, native, russian } => {
-                let preview = self.0.turn(session, block, native, russian)?.wait()?;
+            Effect::InspectTurn { session, block, request, native, russian, rewind } => {
+                let preview = if rewind { self.0.rewind_preview(session, block)? } else { self.0.turn(session, block, native, russian)? }.wait()?;
                 Update::TurnDetails { request, preview: preview.map(Box::new) }
             }
             Effect::RestoreIcons(icons) => Update::RestoredIcons(icons.into_iter().map(|(id, key)| (id, key, self.icon(id))).collect()),

@@ -1,7 +1,6 @@
 use super::{bounded, key, Http, Value};
 use super::super::Registry;
 use crate::proto::{HostError, HostErrorKind, Payload, QwenHistory, QwenPage, QwenWorkspace, Reply, MAX_FRAME};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 fn unavailable() -> HostError {
@@ -23,7 +22,13 @@ pub(super) fn route(workspace: &str, query: &QwenPage) -> Result<String, HostErr
     let (path, name, cursor) = match query {
         QwenPage::Sessions { cursor, archived } => (format!("sessions?size=50&archiveState={}", if *archived { "archived" } else { "active" }), "cursor", cursor),
         QwenPage::Transcript { id, cursor } if key(id) => (format!("session/{id}/transcript?limit=32"), "cursor", cursor),
-        QwenPage::Turns { id, snapshot, start } if key(id) && (*start == 0) == snapshot.is_none() => (format!("session/{id}/turn-index?limit=50&start={start}"), "snapshot", snapshot),
+        QwenPage::Turns { id, snapshot, start } if key(id) && (*start == 0 || snapshot.is_some()) => {
+            let mut path = format!("session/{id}/turn-index?limit=50");
+            if snapshot.is_some() {
+                path.push_str(&format!("&start={start}"));
+            }
+            (path, "snapshot", snapshot)
+        }
         _ => return Err(unavailable()),
     };
     let mut path = format!("/workspaces/{workspace}/{path}");
@@ -43,7 +48,7 @@ pub(super) fn route(workspace: &str, query: &QwenPage) -> Result<String, HostErr
     Ok(path)
 }
 
-pub(super) fn scopes(caps: &Value, generation: &str, roots: &[PathBuf]) -> Vec<QwenWorkspace> {
+pub(super) fn scopes(caps: &Value, generation: &str, roots: &[(String, String)]) -> Vec<QwenWorkspace> {
     let has = |feature: &str| caps["features"].as_array().is_some_and(|a| a.iter().any(|f| f == feature));
     if caps["v"] != 1 || !["session_turn_navigation", "session_transcript_pagination", "workspace_persisted_transcript"].into_iter().all(has) {
         return vec![];
@@ -56,7 +61,7 @@ pub(super) fn scopes(caps: &Value, generation: &str, roots: &[PathBuf]) -> Vec<Q
             let cwd = row["cwd"].as_str()?;
             let workspace = row["id"].as_str().filter(|s| key(s))?;
             let epoch = row["workspaceGeneration"].as_str().filter(|s| key(s))?;
-            (row["trusted"] == true && row["ssh"].is_null() && roots.iter().any(|root| root.to_str() == Some(cwd))).then(|| QwenWorkspace { generation: format!("{generation}/{epoch}"), workspace: workspace.into(), cwd: cwd.into() })
+            (row["trusted"] == true && row["ssh"].is_null() && roots.iter().any(|(root, id)| root == cwd && id == workspace)).then(|| QwenWorkspace { generation: format!("{generation}/{epoch}"), workspace: workspace.into(), cwd: cwd.into() })
         })
         .collect()
 }
@@ -75,7 +80,7 @@ impl Registry {
                     if !matches || daemon.endpoint.port == 0 || !daemon.alive() || daemon.principal.env.iter().any(|(k, _)| matches!(k.as_str(), "QWEN_HOME" | "QWEN_RUNTIME_DIR")) {
                         return None;
                     }
-                    Some((daemon.endpoint.clone(), daemon.workspaces.clone()))
+                    Some((daemon.endpoint.clone(), daemon.confirmed_workspaces()))
                 })
                 .collect::<Vec<_>>()
         };

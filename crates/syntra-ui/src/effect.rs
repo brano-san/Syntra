@@ -128,7 +128,7 @@ pub enum Effect {
     Utility { request: u64, root: TargetPath, provider: ProviderKind, profile: syntra_core::quota::QuotaProfile, operation: syntra_core::command::Utility },
     LoadTurnUsage { session: SessionId, block: BlockId, request: u64 },
     LoadTurnGit { session: SessionId, block: BlockId, request: u64 },
-    InspectTurn { session: SessionId, block: BlockId, request: u64, native: bool, russian: bool },
+    InspectTurn { session: SessionId, block: BlockId, request: u64, native: bool, russian: bool, rewind: bool },
     ForkSession(Box<ForkRequest>),
     ReviewSession { parent: SessionId, connection: ConnectionId, request: u64, source: NativeId, profile: syntra_core::quota::QuotaProfile, args: String },
     SandboxClaude { session: SessionId, connection: ConnectionId, enforce: bool },

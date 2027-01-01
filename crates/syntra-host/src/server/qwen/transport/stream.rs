@@ -74,6 +74,7 @@ pub(super) struct Subscription {
     generation: String,
     workspace: String,
     failures: usize,
+    connected: std::time::Instant,
 }
 
 fn relevant(event: &str, data: &Value, session: &str) -> Result<bool> {
@@ -141,10 +142,13 @@ impl Subscription {
             Err(e) => return Err(e),
         };
         let seen = cursor.iter().cloned().collect();
-        Ok(Self { events, epoch, cursor, seen, generation, workspace, failures: 0 })
+        Ok(Self { events, epoch, cursor, seen, generation, workspace, failures: 0, connected: std::time::Instant::now() })
     }
 
     fn reconnect(&mut self, http: &Http, sink: &Sink<'_>, evicted: bool) -> Result<()> {
+        if self.connected.elapsed() >= Duration::from_secs(30) {
+            self.failures = 0;
+        }
         loop {
             self.failures += 1;
             if self.failures > 4 {
@@ -159,6 +163,7 @@ impl Subscription {
                         return Err("daemon_restarted");
                     }
                     self.events = events;
+                    self.connected = std::time::Instant::now();
                     if evicted || self.cursor.is_none() {
                         sink.send(http.sync()?)?
                     }
@@ -198,7 +203,6 @@ impl Subscription {
                 "replay_complete" => {
                     sink.send(http.sync()?)?;
                     self.cursor = last;
-                    self.failures = 0;
                     return Ok(());
                 }
                 _ => {}
@@ -240,6 +244,9 @@ impl Subscription {
             sink.send(json!({"type":"event","event":event,"data":data,"id":id,"generation":self.generation,"workspace":self.workspace,"epoch":self.epoch}))?;
         }
         if let Some(key) = &id {
+            if !matches!(event, "ping" | "heartbeat" | "replay_complete" | "state_resync_required") {
+                self.failures = 0;
+            }
             if self.seen.len() >= 1024 {
                 self.seen.pop_front();
             }
@@ -248,7 +255,6 @@ impl Subscription {
         if id.is_some() || reset {
             self.cursor = id;
         }
-        self.failures = 0;
         Ok(())
     }
 }

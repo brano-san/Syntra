@@ -36,8 +36,73 @@ fn qwen_is_not_routed_by_program_name_alone_and_never_falls_back_to_external_ser
 }
 
 #[test]
+fn qwen_registration_has_one_writer_and_rechecks_route_identity_for_each_reader() {
+    let route = WorkspaceRoute::from("/project");
+    let (_keep, stop) = bounded(0);
+    let (started, ready) = bounded(1);
+    let (resume, next) = bounded(1);
+    let writer = route.clone();
+    let alive = stop.clone();
+    let task = thread::spawn(move || {
+        writer.verify(&alive, |can_register| {
+            assert!(can_register);
+            started.send(()).unwrap();
+            next.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok("workspace".into())
+        })
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(route.confirmed().is_none());
+    let (cancel, stopped) = bounded(1);
+    cancel.send(()).unwrap();
+    assert_eq!(route.verify(&stopped, |_| unreachable!()), Err("closed"));
+    let reader = route.clone();
+    let alive = stop.clone();
+    let waiter = thread::spawn(move || {
+        reader.verify(&alive, |can_register| {
+            assert!(!can_register);
+            Ok("workspace".into())
+        })
+    });
+    resume.send(()).unwrap();
+    assert_eq!(task.join().unwrap().unwrap(), "workspace");
+    assert_eq!(waiter.join().unwrap().unwrap(), "workspace");
+    assert_eq!(route.confirmed(), Some("workspace"));
+    assert_eq!(route.verify(&stop, |_| Ok("another".into())), Err("workspace_mismatch"));
+    assert_eq!(route.confirmed(), Some("workspace"));
+}
+
+#[test]
+fn qwen_failed_registration_neither_retries_nor_exhausts_workspace_capacity() {
+    let (_keep, stop) = bounded(0);
+    let mut routes = vec![WorkspaceRoute::primary("/startup")];
+    routes[0].verify(&stop, |_| Err("workspace_mismatch")).unwrap_err();
+    prune_unconfirmed(&mut routes);
+    assert!(!can_add_workspace(&routes, Path::new("/startup/nested")));
+    routes[0]
+        .verify(&stop, |can_register| {
+            assert!(!can_register);
+            Ok("primary".into())
+        })
+        .unwrap();
+    for i in 0..MAX_SESSIONS * 2 {
+        let route = WorkspaceRoute::from(format!("/project-{i}").as_str());
+        assert!(can_add_workspace(&routes, Path::new(&route.cwd)));
+        routes.push(route.clone());
+        assert_eq!(route.verify(&stop, |_| Err("untrusted_workspace")), Err("untrusted_workspace"));
+        assert_eq!(route.verify(&stop, |_| unreachable!()), Err("workspace_mismatch"));
+        prune_unconfirmed(&mut routes);
+        assert_eq!(routes.len(), 2);
+        drop(route);
+        prune_unconfirmed(&mut routes);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].confirmed(), Some("primary"));
+    }
+}
+
+#[test]
 fn nested_roots_cannot_share_a_qwen_daemon_but_siblings_can() {
-    let active = [PathBuf::from("/work/orchard"), PathBuf::from("/other")];
+    let active = ["/work/orchard".into(), "/other".into()];
     for path in ["/work", "/work/orchard", "/other/child"] {
         assert!(!can_add_workspace(&active, Path::new(path)));
     }
@@ -127,6 +192,7 @@ fn qwen_isolated_live_worker() {
     plan.cwd = second_project.to_str().unwrap().to_string();
     assert!(matches!(registry.acquire_mode(&usage, ProcessId(2), exe.clone(), plan.clone(), true), Err(e) if e.message == "qwen daemon not running"));
     let mut second = registry.acquire_mode(&usage, ProcessId(2), exe.clone(), plan.clone(), false).unwrap();
+    assert!(matches!(registry.acquire_mode(&usage, ProcessId(3), exe.clone(), plan.clone(), true), Err(e) if e.message == "qwen daemon not running"));
     assert_eq!(first.pid, second.pid);
     let endpoint = loop {
         if let Some(endpoint) = first.endpoint().unwrap() {
@@ -138,13 +204,13 @@ fn qwen_isolated_live_worker() {
     let duration = start.elapsed();
     assert_eq!(health(&endpoint, false), 401);
     assert_eq!(health(&endpoint, true), 200);
-    let probe = |path: &Path| {
+    let probe = |lease: &Lease, path: &Path| {
         let (send, commands) = bounded(1);
         let (output, events) = bounded(2);
         let (_keep, stop) = bounded(0);
         send.send(br#"{"op":"open","probe":true}"#.to_vec()).unwrap();
         drop(send);
-        let result = run(endpoint.clone(), path.to_str().unwrap().to_string(), commands, output, stop, bounded(1).0);
+        let result = run(endpoint.clone(), lease.route().unwrap(), commands, output, stop, bounded(1).0);
         let ready: serde_json::Value = serde_json::from_slice(&events.try_recv().unwrap()).unwrap();
         assert_eq!(ready["type"], "ready", "probe result: {}", ready["code"]);
         assert_eq!(ready["generation"], endpoint.generation);
@@ -155,7 +221,16 @@ fn qwen_isolated_live_worker() {
         assert!(result.is_ok());
         ready["workspace"].as_str().unwrap().to_string()
     };
-    assert_ne!(probe(&first_project), probe(&second_project));
+    assert_ne!(probe(&first, &first_project), probe(&second, &second_project));
+    let mut other_profile = plan.clone();
+    other_profile.env.push(("QWEN_HOME".into(), Some(root.clone())));
+    assert!(matches!(registry.acquire_mode(&usage, ProcessId(3), exe.clone(), other_profile, true),Err(e) if e.message=="qwen daemon not running"));
+    let mut previous = registry.acquire_mode(&usage, ProcessId(3), exe.clone(), plan.clone(), true).unwrap();
+    assert_eq!(previous.release(), Cleanup::Complete);
+    let reused = registry.acquire_mode(&usage, ProcessId(3), exe.clone(), plan.clone(), true).unwrap();
+    drop(previous);
+    assert!(reused.alive());
+    drop(reused);
     let read = |query| match registry.history(query, &std::sync::atomic::AtomicBool::new(false)).unwrap() {
         Reply::Bytes { bytes, .. } => bytes.0,
         _ => Vec::new(),

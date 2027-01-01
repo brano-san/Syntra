@@ -58,6 +58,10 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
     let codex = chat.meta.provider == ProviderKind::Codex;
     let zcode = chat.meta.provider == ProviderKind::ZCode;
     let qwen = chat.meta.provider == ProviderKind::Qwen;
+    if qwen && chat.status.link == Link::Ready && chat.status.ready.as_ref().is_some_and(|r| r.capabilities.fork_at_turn) && chat.status.turn.is_none() && chat.blocks > 0 {
+        add("branch", L::ForkAt, Action::Disabled);
+        add("rewind", L::RewindAt, Action::Disabled);
+    }
     add("new", L::New, Action::New(pane));
     add("model", L::Model, Action::Open(Panel::Select(session, Selector::Effort)));
     if !acp && (!qwen || chat.applied().effort.is_some()) {

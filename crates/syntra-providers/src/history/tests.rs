@@ -576,6 +576,26 @@ fn agent_discovery_excludes_other_logs_profiles_and_nested_agents() {
 }
 
 #[test]
+fn qwen_mid_turn_answers_are_readable_once_and_private_model_context_is_excluded() {
+    let file = TargetPath { target: Target::Local, path: format!("projects/-work/chats/{ID}.jsonl").into() };
+    let mut parser = Format::Qwen.preview(file, 1, 0);
+    parser.line(QWEN.lines().next().unwrap().as_bytes()).unwrap();
+    let body = r#"<ask_user_reply>{"toolUseId":"call_2","answers":[{"questionIndex":0,"answer":"Local, Remote"},{"questionIndex":1,"answer":"Other \u003cтест>"}]}</ask_user_reply>"#;
+    let row = serde_json::json!({"sessionId":ID,"type":"user","subtype":"mid_turn_user_message","uuid":"12345678-1000-4000-8000-000000000005","message":{"role":"user","parts":[{"text":"private context"}]},"systemPayload":{"displayText":body}});
+    for _ in 0..2 {
+        parser.line(&serde_json::to_vec(&row).unwrap()).unwrap();
+    }
+    let archive = parser.import().unwrap();
+    assert!(matches!(archive.records.as_slice(), [(_,Record::User{..}),(_,Record::User{text,..})] if text.as_ref()=="Local, Remote\nOther <тест>"));
+    let mut warnings = 0;
+    for text in [body.replace("\"questionIndex\":0", "\"questionIndex\":5"), body.replace("Local, Remote", "Authorization: Bearer fixture-placeholder")] {
+        let visible = super::qwen::user_text(&text, &mut warnings);
+        assert!(!visible.contains("fixture-placeholder") && !visible.contains("ask_user_reply"));
+    }
+    assert_eq!(warnings, 2);
+}
+
+#[test]
 fn qwen_native_archive_deduplicates_visible_tool_pairs_and_omits_hidden_parts() {
     let file = TargetPath { target: Target::Local, path: format!("projects/-work/chats/{ID}.jsonl").into() };
     let mut parser = Format::Qwen.preview(file, 1, 0);

@@ -247,6 +247,24 @@ impl App {
             self.error(l.t(L::SlashDenied));
             return true;
         };
+        if chat.meta.provider == ProviderKind::Qwen && matches!(registered, "rewind" | "branch") {
+            if !args.trim().is_empty() {
+                self.error(l.t(L::SlashNoArgs));
+                return true;
+            }
+            let rewind = registered == "rewind";
+            let Some(review) = chat.blocks.checked_sub(1).and_then(|n| self.review_turn(id, BlockId(n))).filter(|r| !rewind || self.can_rewind(r)) else {
+                self.error(l.t(L::ContextChanged));
+                return true;
+            };
+            if let Some(c) = self.chats.get_mut(&id) {
+                c.editor.select_all();
+                c.editor.insert("", false);
+            }
+            self.suggestions = None;
+            self.show(Panel::Turn(Arc::new(if rewind { review.before() } else { review })), Rect::default());
+            return true;
+        }
         if chat.meta.provider == ProviderKind::Codex && registered == "feedback" && args.trim_start().starts_with("--send") {
             let args = args.to_owned();
             self.open_codex(id, registered, &args);

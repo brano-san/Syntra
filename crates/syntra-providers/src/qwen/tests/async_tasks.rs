@@ -1,5 +1,84 @@
 use super::*;
 
+fn uncertain_vote(a: &mut QwenAdapter, status: u16) -> (ApprovalId, Value) {
+    let question = decision(line(a, permission("ask", json!({"_meta":{"qwenInteractionKind":"user_question"},"rawInput":{"questions":[{"question":"Which?"}]}}))));
+    let answers = Answers([("0".into(), vec!["First".into()])].into());
+    let req = wire(&cmd(a, vote(question.id, "accept", answers)));
+    let out = response(a, &req, status, json!({}));
+    assert!(out.confirmed_input.is_empty() && out.withdrawn.is_empty());
+    assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalResolved { .. } | AgentEvent::ApprovalReplyFailed { .. })));
+    let check = wire(&out);
+    assert_eq!(check["method"], "GET");
+    assert_eq!(check["path"], "/status");
+    assert!(cmd(a, vote(question.id, "cancel", Answers::default())).lines.is_empty());
+    (question.id, check)
+}
+
+#[test]
+fn unconfirmed_vote_requires_verified_pending_request_and_manual_retry() {
+    for status in [429, 503, 0] {
+        let mut a = running();
+        let (approval, check) = uncertain_vote(&mut a, status);
+        let out = response(&mut a, &check, 200, json!({"sessionId":ID,"hasActivePrompt":true,"pendingInteractions":[{"requestId":"ask"}]}));
+        assert!(out.lines.is_empty() && out.confirmed_input.is_empty() && out.qwen_vote.is_none());
+        assert!(matches!(out.events[0].event, AgentEvent::ApprovalReplyFailed { id, retryable:true } if id == approval));
+        let answers = Answers([("0".into(), vec!["Revised".into()])].into());
+        let submission = cmd(&mut a, vote(approval, "accept", answers));
+        let (_, receipt, _) = submission.qwen_vote.unwrap();
+        assert_eq!(receipt.connection, approval.connection);
+        assert!(receipt.serial > approval.serial);
+        assert_eq!(submission.lines[0].approval.as_ref().unwrap().0, receipt);
+        let retry = wire(&submission);
+        assert_eq!(retry["path"], "/permission/ask");
+        assert_eq!(retry["body"]["answers"], json!({"0":"Revised"}));
+        assert_eq!(response(&mut a, &retry, 200, json!({})).confirmed_input, vec![(S, approval)]);
+    }
+}
+
+#[test]
+fn external_resolution_during_vote_check_wins_over_stale_status() {
+    let mut a = running();
+    let (approval, check) = uncertain_vote(&mut a, 429);
+    let out = line(&mut a, event("remote", "permission_resolved", json!({"requestId":"ask","voterClientId":"other","outcome":{"outcome":"selected","optionId":"proceed_once"}})));
+    assert!(matches!(out.events[0].event, AgentEvent::ApprovalResolved { id, resolution: ApprovalResolution::Withdrawn } if id == approval));
+    let out = response(&mut a, &check, 200, json!({"sessionId":ID,"hasActivePrompt":true,"pendingInteractions":[{"requestId":"ask"}]}));
+    assert!(out.events.is_empty() && out.lines.is_empty() && out.confirmed_input.is_empty());
+    assert!(cmd(&mut a, vote(approval, "cancel", Answers::default())).lines.is_empty());
+}
+
+#[test]
+fn stale_or_completed_turn_never_reopens_a_failed_vote() {
+    for body in [
+        json!({"hasActivePrompt":true,"pendingInteractions":[{"requestId":"another"}]}),
+        json!({"hasActivePrompt":false,"pendingInteractions":[{"requestId":"ask"}]}),
+        json!({"hasActivePrompt":true,"activePromptId":"another","pendingInteractions":[{"requestId":"ask"}]}),
+    ] {
+        let mut a = running();
+        let (approval, check) = uncertain_vote(&mut a, 503);
+        let out = response(&mut a, &check, 200, body);
+        assert!(matches!(out.events[0].event, AgentEvent::ApprovalResolved { id, resolution: ApprovalResolution::Withdrawn } if id == approval));
+        assert!(cmd(&mut a, vote(approval, "cancel", Answers::default())).lines.is_empty());
+    }
+    let mut a = running();
+    let (_, check) = uncertain_vote(&mut a, 0);
+    line(&mut a, done());
+    let out = response(&mut a, &check, 200, json!({"hasActivePrompt":true,"pendingInteractions":[{"requestId":"ask"}]}));
+    assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalReplyFailed { .. })));
+    assert!(out.events.iter().any(|e| matches!(e.event, AgentEvent::TurnEnded { .. })));
+}
+
+#[test]
+fn unavailable_vote_status_uses_running_prompt_snapshot_without_posting() {
+    let mut a = running();
+    let (approval, check) = uncertain_vote(&mut a, 0);
+    assert_eq!(wire(&response(&mut a, &check, 503, json!({})))["op"], "sync");
+    let out =
+        line(&mut a, json!({"type":"resync","status":{"sessionId":ID,"hasActivePrompt":true},"queue":{"pendingPrompts":[{"state":"running","promptId":PROMPT,"originatorClientId":"local"}]},"pending":[{"requestId":"ask"}],"transcript":{"sessionId":ID,"events":[]}}));
+    assert_eq!(wire(&out)["method"], "GET");
+    assert!(out.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalReplyFailed { id, retryable:true } if id == approval)));
+    assert_eq!(wire(&cmd(&mut a, vote(approval, "cancel", Answers::default())))["path"], "/permission/ask");
+}
+
 fn async_running() -> QwenAdapter {
     let mut a = ready();
     a.features.insert("session_async_user_questions".into());
@@ -39,6 +118,44 @@ fn async_form_tracks_split_updates_and_waits_for_matching_enqueue_receipt() {
     assert!(out.lines.is_empty());
     assert_eq!(out.confirmed_input, vec![(S, q.id)]);
     assert!(line(&mut a, update("again", form("ask"))).events.is_empty());
+}
+
+#[test]
+fn injected_reply_keeps_following_split_form_in_the_same_replayed_turn() {
+    let mut a = async_running();
+    let mut second = form("second");
+    second["_meta"].as_object_mut().unwrap().remove("promptId");
+    second["status"] = json!("in_progress");
+    let reply = r#"<ask_user_reply>{"toolUseId":"first","answers":[{"questionIndex":0,"answer":"A"},{"questionIndex":1,"answer":"Other"}]}</ask_user_reply>"#;
+    let events = [
+        form("first"),
+        json!({"sessionUpdate":"user_message_chunk","_meta":{"source":"mid_turn_message_injected","qwenDiscreteMessage":true},"content":{"type":"text","text":reply}}),
+        second,
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"second","status":"completed","_meta":{"toolName":"ask_user_question_async"}}),
+    ]
+    .map(|data| json!({"type":"session_update","data":data}));
+    let transcript = json!({"events":events});
+    let mut out = Outbox::default();
+    a.reconcile_questions(&transcript, &Value::Null, &mut out);
+    assert_eq!(a.decisions.pending.len(), 1);
+    let id = decision(out).id;
+    let mut duplicate = Outbox::default();
+    a.reconcile_questions(&transcript, &Value::Null, &mut duplicate);
+    assert!(duplicate.events.is_empty());
+    assert_eq!(a.decisions.pending["async:second"].id, id);
+}
+
+#[test]
+fn exact_injection_before_http_completion_has_only_one_confirmation() {
+    let mut a = async_running();
+    let q = decision(line(&mut a, update("q", form("question"))));
+    let request = answer_form(&mut a, &q);
+    let text = &request["body"]["message"];
+    let id = &request["body"]["messageId"];
+    let out = line(&mut a, event("injected", "mid_turn_message_injected", json!({"sessionId":ID,"messageIds":[id],"messages":[text]})));
+    assert_eq!(out.confirmed_input, vec![(S, q.id)]);
+    let out = response(&mut a, &request, 200, json!({"accepted":true,"messageId":id}));
+    assert!(out.confirmed_input.is_empty() && out.events.is_empty() && out.lines.is_empty());
 }
 
 #[test]

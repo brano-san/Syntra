@@ -160,7 +160,8 @@ impl Parser {
             return self.qwen_tools(&v["message"], at, true);
         }
         let user = kind == "user";
-        if (!user && kind != "assistant") || !v["subtype"].is_null() || !v["provenance"].is_null() && v["provenance"] != if user { "real_user" } else { "assistant_output" } {
+        let mid_turn = user && v["subtype"] == "mid_turn_user_message";
+        if (!user && kind != "assistant") || !mid_turn && !v["subtype"].is_null() || !v["provenance"].is_null() && v["provenance"] != if user { "real_user" } else { "assistant_output" } {
             return Ok(());
         }
         let id = field(v, "uuid").filter(|s| uuid(s)).ok_or(Issue::Invalid)?;
@@ -172,9 +173,21 @@ impl Parser {
             return Ok(());
         }
         let display = field(&v["systemPayload"], "displayText").filter(|_| user);
-        let text = display.map(str::to_owned).unwrap_or_else(|| parts(&msg["parts"], true));
+        let text = if let Some(display) = display {
+            super::qwen::user_text(display, &mut self.warnings)
+        } else if mid_turn {
+            String::new()
+        } else {
+            parts(&msg["parts"], true)
+        };
+        let index = self.records.len();
         self.emit_text(user, &text, at)?;
-        let mut image_only = text.trim().is_empty();
+        if user {
+            for link in v["systemPayload"]["resourceLinks"].as_array().into_iter().flatten().filter(|link| link["type"] == "resource_link") {
+                self.qwen_resource(index, at, id, link)?;
+            }
+        }
+        let mut image_only = self.records.len() == index;
         for (index, part) in msg["parts"].as_array().into_iter().flatten().enumerate() {
             if part.get("thought").is_some_and(|v| v != false) || part.get("functionCall").is_some() || part.get("functionResponse").is_some() {
                 continue;

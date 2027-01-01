@@ -498,7 +498,14 @@ impl Store {
             }
             catalog::title(db, &meta)?;
             trash::clear(db, s)?;
-            for sql in ["DELETE FROM streams WHERE session=?", "DELETE FROM workers WHERE session=?", "DELETE FROM session_failures WHERE session=?", "DELETE FROM finished_turns WHERE session=?", "DELETE FROM statistics WHERE session=?"] {
+            for sql in [
+                "DELETE FROM streams WHERE session=?",
+                "DELETE FROM workers WHERE session=?",
+                "DELETE FROM session_failures WHERE session=?",
+                "DELETE FROM finished_turns WHERE session=?",
+                "DELETE FROM statistics WHERE session=?",
+                "DELETE FROM qwen_cursors WHERE session=?",
+            ] {
                 db.execute(sql, [s.0])?;
             }
             catalog::view(db, s, expected + 1, ViewState::default())
@@ -803,6 +810,9 @@ impl Reads {
     }
     pub fn turn(&self, s: SessionId, block: BlockId, native: bool, russian: bool) -> Result<Ticket<Option<TurnPreview>>> {
         self.request(Kind::Export, move |db| blocks::turns::preview(db, s, block, native, russian))
+    }
+    pub fn rewind_preview(&self, session: SessionId, block: BlockId) -> Result<Ticket<Option<TurnPreview>>> {
+        self.request(Kind::Export, move |db| blocks::turns::rewind(db, session, block))
     }
     pub fn index(&self, s: SessionId, scope: Scope) -> Result<Ticket<Index>> {
         self.request(Kind::Index, move |db| blocks::index(db, s, &scope))

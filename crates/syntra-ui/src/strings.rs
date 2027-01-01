@@ -34,6 +34,7 @@ Phone:"Phone summary","Сводка на телефоне";
 TurnUsage:"Token usage for this turn","Расход за ход";
 TurnMetrics:"Turn metrics","Статистика хода";
 ForkAt:"Fork after this turn…","Ветка после этого хода…";
+RewindAt:"Rewind before this turn…","Вернуться к началу хода…";
 ForkChat:"Fork conversation","Создать ветку чата";
 BranchChat:"Fork with a name [name]","Создать ветку чата [название]";
 BackgroundChat:"Fork in the background [prompt]","Создать фоновую ветку [запрос]";

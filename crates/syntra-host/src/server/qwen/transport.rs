@@ -1,4 +1,4 @@
-use super::Endpoint;
+use super::{Endpoint, WorkspaceRoute};
 use crossbeam_channel::{Receiver, Sender, bounded, select_biased};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -182,10 +182,18 @@ impl Http {
         Ok(caps)
     }
 
-    fn workspace(&self, cwd: &str, caps: &Value) -> Result<String> {
-        let find = |v: &Value| v["workspaces"].as_array()?.iter().find(|row| row["cwd"] == cwd).cloned();
-        let mut row = find(caps);
-        if row.is_none() && caps["workspaceCwd"] != cwd {
+    fn workspace(&self, cwd: &str, caps: &Value, allow_registration: bool) -> Result<String> {
+        let find = |v: &Value| -> Result<Option<Value>> {
+            let rows = v["workspaces"].as_array().ok_or("workspace_mismatch")?;
+            let mut matching = rows.iter().filter(|row| row["cwd"] == cwd);
+            let Some(row) = matching.next() else { return Ok(None) };
+            if matching.next().is_some() || rows.iter().any(|other| other["cwd"] != cwd && other["id"] == row["id"]) {
+                return Err("workspace_mismatch");
+            }
+            Ok(Some(row.clone()))
+        };
+        let mut row = find(caps)?;
+        if allow_registration && row.is_none() && caps["workspaceCwd"] != cwd {
             let (status, added) = self.call("/workspaces", Some(&json!({"cwd":cwd})))?;
             match status {
                 200 | 201 => row = Some(added),
@@ -195,7 +203,7 @@ impl Http {
         }
         let row = match row {
             Some(v) => v,
-            None => find(&self.get("/capabilities")?).ok_or("workspace_mismatch")?,
+            None => find(&self.get("/capabilities")?)?.ok_or("workspace_mismatch")?,
         };
         if row["cwd"] != cwd || row["trusted"] != true || !row["ssh"].is_null() {
             return Err("untrusted_workspace");
@@ -333,9 +341,9 @@ pub(super) fn detach(endpoint: &Endpoint, session: &str, client: &str) -> bool {
         .is_ok_and(|r| matches!(r.status().as_u16(), 204 | 404))
 }
 
-pub(super) fn run(endpoint: Endpoint, cwd: String, commands: Receiver<Vec<u8>>, output: Sender<Vec<u8>>, stop: Receiver<()>, registered: Sender<(String, String)>) -> std::result::Result<(), ()> {
+pub(super) fn run(endpoint: Endpoint, route: WorkspaceRoute, commands: Receiver<Vec<u8>>, output: Sender<Vec<u8>>, stop: Receiver<()>, registered: Sender<(String, String)>) -> std::result::Result<(), ()> {
     let sink = Sink { output: &output, stop: &stop };
-    match session(endpoint, cwd, commands, &sink, registered) {
+    match session(endpoint, route, commands, &sink, registered) {
         Ok(()) | Err("closed") => Ok(()),
         Err(code) => {
             let _ = sink.send(json!({"type":"error","code":code}));
@@ -344,14 +352,15 @@ pub(super) fn run(endpoint: Endpoint, cwd: String, commands: Receiver<Vec<u8>>, 
     }
 }
 
-fn session(endpoint: Endpoint, cwd: String, commands: Receiver<Vec<u8>>, sink: &Sink<'_>, registered: Sender<(String, String)>) -> Result<()> {
+fn session(endpoint: Endpoint, route: WorkspaceRoute, commands: Receiver<Vec<u8>>, sink: &Sink<'_>, registered: Sender<(String, String)>) -> Result<()> {
     let first = select_biased! {recv(sink.stop)->_=>return Ok(()),recv(commands)->msg=>next(msg.map_err(|_|"closed")?)?};
     if !matches!(first, Command::Open(_) | Command::Login) {
         return Err("invalid_command");
     }
     let mut http = Http::new(&endpoint, sink.stop.clone())?;
     let caps = http.capabilities()?;
-    let workspace = http.workspace(&cwd, &caps)?;
+    let workspace = route.verify(sink.stop, |allow_registration| http.workspace(&route.cwd, &caps, allow_registration))?;
+    let cwd = route.cwd;
     let Command::Open(opening) = first else { return http.login(&cwd, sink) };
     http.workspace.clone_from(&workspace);
     http.features = caps["features"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect();
