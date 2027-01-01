@@ -128,6 +128,38 @@ fn malformed_catalog_entries_leave_chats_and_original_bytes_intact() {
 }
 
 #[test]
+fn one_unreadable_quota_record_keeps_the_other_providers_and_the_original() {
+    use syntra_core::quota::{QuotaCache, QuotaScope};
+    let temp = Temp::new();
+    let store = temp.setup();
+    let mut quota = QuotaCache::default();
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        let seen = QuotaObservation { account: Some("owner".into()), plan: None, availability: QuotaAvailability::Reported, blocked: None, buckets: Vec::new(), coverage: QuotaCoverage::Full { asked_ms: 1 } };
+        quota.observe(QuotaScope { login: None, provider, target: Target::Local }, 2, seen);
+    }
+    run(store.save_quota(quota.clone()));
+    drop(store);
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    let mut data: serde_json::Value = serde_json::from_slice(&sql.query_row("SELECT data FROM quota_observations", [], |row| row.get::<_, Vec<u8>>(0)).unwrap()).unwrap();
+    let mut unknown = data["entries"][1].clone();
+    unknown["scope"]["provider"] = "future_agent".into();
+    data["entries"].as_array_mut().unwrap().insert(1, unknown);
+    data["continuations"] = serde_json::json!([{"from": "the future"}]);
+    let original = serde_json::to_vec(&data).unwrap();
+    sql.execute("UPDATE quota_observations SET data=?", [&original]).unwrap();
+    drop(sql);
+    let (store, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+    assert_eq!(snapshot.unreadable_entries, 2);
+    assert_eq!(snapshot.quota, quota);
+    run(store.save_quota(snapshot.quota));
+    drop(store);
+    let copy = rusqlite::Connection::open(temp.0.join("db.catalog.0")).unwrap();
+    assert_eq!(copy.query_row("SELECT data FROM quota_observations", [], |row| row.get::<_, Vec<u8>>(0)).unwrap(), original);
+    let (_, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+    assert_eq!((snapshot.unreadable_entries, snapshot.quota), (0, quota));
+}
+
+#[test]
 fn damaged_catalog_rows_are_copied_once_before_replacement() {
     let temp = Temp::new();
     drop(temp.setup());
