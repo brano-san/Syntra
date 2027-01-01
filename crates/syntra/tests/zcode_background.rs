@@ -93,6 +93,13 @@ fn guided_turns(s: &mut Stage) {
     assert!(!text(&s.tree(), "Long task finished"));
 }
 
+fn follow(s: &mut Stage) {
+    s.step(Duration::from_millis(400));
+    if has(&s.tree(), Role::Button, "Jump to latest") {
+        s.click(Role::Button, "Jump to latest");
+    }
+}
+
 fn live_details(s: &mut Stage) {
     s.say(0, "todo list");
     wait(s, "task list", |t| text(t, "List is ready") && text(t, "Write report") && !running(t));
@@ -105,8 +112,10 @@ fn live_details(s: &mut Stage) {
     wait(s, "reason of the failed read", |t| text(t, "not exist") || text(t, "not found"));
     s.shot("zcode-tool-error");
     s.click(Role::ToggleButton, "Action · Read");
+    follow(s);
     s.say(0, "live output");
     wait(s, "running command", |t| has(t, Role::ToggleButton, "echo early line"));
+    follow(s);
     s.click(Role::ToggleButton, "echo early line");
     wait(s, "output of the running command", |t| printed(t, "early line", "echo"));
     assert!(running(&s.tree()) && !printed(&s.tree(), "late line", "echo"));
@@ -114,9 +123,7 @@ fn live_details(s: &mut Stage) {
     wait(s, "finished command", |t| text(t, "Output is over") && !running(t));
     assert!(printed(&s.tree(), "late line", "echo"));
     s.click(Role::ToggleButton, "echo early line");
-    if has(&s.tree(), Role::Button, "Jump to latest") {
-        s.click(Role::Button, "Jump to latest");
-    }
+    follow(s);
     s.say(0, "endless job");
     wait(s, "listed background command", |t| has(t, Role::Button, "1 task") && text(t, "Endless started") && !running(t));
     s.click(Role::Button, "1 task");
