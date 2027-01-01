@@ -95,10 +95,18 @@ fn version(exe: &str, launch: &Launch, timeout: Duration, stop: &AtomicBool) -> 
     parse_version(ProviderKind::Acp(AcpAgent::Antigravity), &bytes).ok_or_else(invalid)
 }
 
+fn bare(exe: &str, path: &str, home: &Path) -> Option<Launch> {
+    Some(Launch { program: Program::Path(exe.into()), args: Vec::new(), cwd: home.to_str()?.into(), env: vec![("PATH".into(), Some(path.into())), ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), Some("true".into()))] })
+}
+
+pub(crate) fn installed(exe: &str, path: &str, home: &Path, timeout: Duration) -> Option<String> {
+    version(exe, &bare(exe, path, home)?, timeout, &AtomicBool::new(false)).ok()
+}
+
 pub(crate) fn supports_workers(exe: &str, path: &str, home: &Path, timeout: Duration) -> Option<bool> {
     let start = Instant::now();
     let stop = AtomicBool::new(false);
-    let launch = Launch { program: Program::Path(exe.into()), args: Vec::new(), cwd: home.to_str()?.into(), env: vec![("PATH".into(), Some(path.into())), ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), Some("true".into()))] };
+    let launch = bare(exe, path, home)?;
     version(exe, &launch, timeout, &stop).ok()?;
     let help = capture(exe, &launch, &["acp", "--help"], timeout.checked_sub(start.elapsed())?, &stop, true).ok()?;
     (help.code == Some(0) && help.lines().any(|line| line.starts_with("Usage: agy acp ") || line == "Usage: agy acp")).then(|| help.flag("--process-per-session"))

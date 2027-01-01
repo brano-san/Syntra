@@ -182,7 +182,7 @@ fn prepare_provider(name: &str, cwd: &Path, launch: &mut Launch, cache: &SearchP
         launch.env.retain(|(k, _)| !is_path(k));
         launch.env.push(("PATH".into(), Some(search.path.clone())));
         if let Some(file) = &explicit {
-            return search.candidate(file, true, &mut launch.args).map_err(|_| discovery::override_error());
+            return search.candidate(file, true, &mut launch.args).map_err(|error| if error.message.starts_with(crate::error::AGY_WITHOUT_ACP) { error } else { discovery::override_error() });
         }
         let result = match &selected {
             Some(file) if !file.is_file() || !search.trusts(file) => Err(search.missing()),

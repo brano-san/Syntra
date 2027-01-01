@@ -447,10 +447,13 @@ impl<'a> Search<'a> {
             return Err(incompatible());
         }
         let executable = exe.into_os_string().into_string().map_err(|_| incompatible())?;
-        if self.name == "agy" && (verify || args.as_slice() == ["acp"]) {
+        if self.name == "agy" && args.as_slice() != ["--version"] && (verify || args.as_slice() == ["acp"]) {
             self.probes += 1;
             let timeout = self.deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(3));
-            let isolated = crate::requests::antigravity::supports_workers(&executable, &self.path, &self.scope.home, timeout).ok_or_else(incompatible)?;
+            let isolated = crate::requests::antigravity::supports_workers(&executable, &self.path, &self.scope.home, timeout).ok_or_else(|| {
+                let version = crate::requests::antigravity::installed(&executable, &self.path, &self.scope.home, timeout);
+                version.map_or_else(incompatible, |version| HostError { kind: HostErrorKind::Unsupported, message: format!("{}{version}", crate::error::AGY_WITHOUT_ACP) })
+            })?;
             if isolated && args.as_slice() == ["acp"] {
                 args.push("--process-per-session".into());
             }
