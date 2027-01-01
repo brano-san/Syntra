@@ -245,11 +245,22 @@ pub enum OpenAction {
     Preview(u64),
 }
 
-const DOCUMENTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "pdf", "txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "rs", "c", "cpp", "h", "css"];
+const TEXTS: &[&str] = &["txt", "md", "log", "csv", "tsv", "json", "toml", "yaml", "yml", "xml", "html", "htm", "ini", "diff", "patch", "rs", "c", "cc", "cpp", "h", "hpp", "cs", "go", "java", "kt", "swift", "sql", "css", "scss"];
+const IMAGES: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "avif", "heic", "tif", "tiff"];
+const MEDIA: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus"];
+const DOCUMENTS: &[&str] = &["pdf", "docx", "xlsx", "pptx", "zip", "7z", "rar", "tar", "gz", "tgz"];
+
+fn listed(path: &str, kinds: &[&[&str]]) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(stem, extension)| !stem.is_empty() && kinds.iter().copied().flatten().any(|known| known.eq_ignore_ascii_case(extension)))
+}
+
+pub fn opens_as_text(path: &str) -> bool {
+    listed(path, &[TEXTS])
+}
 
 pub fn opens_directly(path: &str) -> bool {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    name.rsplit_once('.').is_some_and(|(stem, extension)| !stem.is_empty() && DOCUMENTS.iter().any(|known| known.eq_ignore_ascii_case(extension)))
+    listed(path, &[TEXTS, IMAGES, MEDIA, DOCUMENTS])
 }
 
 #[derive(Clone, Debug)]

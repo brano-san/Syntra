@@ -24,8 +24,6 @@ use syntra_windows as platform;
 
 const PASTE_FOLDER: &str = ".local/share/syntra/attachments";
 const READ_STEP: u32 = 512 << 10;
-#[cfg(unix)]
-const TEXTS: &[&str] = &["txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "rs", "c", "cpp", "h", "css"];
 
 pub enum SaveSource {
     File(TargetPath),
@@ -92,8 +90,7 @@ fn native_path(source: &TargetPath) -> Result<PathBuf> {
 #[cfg(unix)]
 fn executable_text(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    let text = path.extension().and_then(|e| e.to_str()).is_some_and(|e| TEXTS.iter().any(|known| known.eq_ignore_ascii_case(e)));
-    text && path.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    path.to_str().is_some_and(syntra_ui::effect::opens_as_text) && path.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(not(unix))]

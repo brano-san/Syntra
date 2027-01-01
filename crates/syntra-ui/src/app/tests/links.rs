@@ -189,10 +189,10 @@ fn open_is_offered_only_for_items_that_open_directly() {
         assert!(rows.iter().any(|row| row.action == Action::Resource(OpenAction::Reveal)));
         rows.iter().any(|row| row.action == Action::Resource(OpenAction::Open))
     };
-    for path in ["D:/work/setup.py", "/work/app.ts", "/work/index.html", "/work/logo.svg", "/work/Makefile", "/work.d/run", "/work/.md"] {
+    for path in ["D:/work/setup.py", "/work/app.ts", "/work/app.hta", "/work/logo.svg", "/work/Makefile", "/work.d/run", "/work/.md", "/work/report.docm", "D:/work/video.mp4.exe", "/work/.mp4"] {
         assert!(!offers(path, false), "{path}");
     }
-    for path in ["/work/lib.rs", "D:\\work\\README.MD", "/work/image.png"] {
+    for path in ["/work/lib.rs", "D:\\work\\README.MD", "/work/image.png", r"E:\Projects\Syntra\target\scroll\before-after.mp4", "/work/voice.MP3", "/work/report.docx", "/work/build.zip", "/work/main.go", "/work/index.html", "D:/work/REPORT.HTM"] {
         assert!(offers(path, false), "{path}");
     }
     assert!(offers("/work/setup.py", true));
@@ -200,7 +200,7 @@ fn open_is_offered_only_for_items_that_open_directly() {
 
 #[test]
 fn the_viewer_offers_the_system_application_only_when_it_would_open() {
-    for (path, offered) in [("/work/app.ts", false), ("/work/readme.md", true)] {
+    for (path, offered) in [("/work/app.ts", false), ("/work/readme.md", true), ("/work/clip.mp4", true)] {
         let mut a = scene(0);
         a.show(Panel::Preview(71, TargetPath { target: Target::Local, path: path.into() }, None), Rect::default());
         a.popup.as_mut().unwrap().viewer.as_mut().unwrap().loaded(71, FilePreview::Text { text: "text".into(), truncated: false });
