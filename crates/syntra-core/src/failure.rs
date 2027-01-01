@@ -23,7 +23,7 @@ impl FailureKind {
     pub fn classify(text: &str) -> Self {
         let text = text.to_lowercase();
         let has = |patterns: &[&str]| patterns.iter().any(|pattern| text.contains(pattern));
-        if has(&["insufficient_quota", "out of credits", "no remaining credit", "credit balance is too low", "billing_error", "check billing", "проверьте оплату"]) {
+        if has(&["insufficient_quota", "out of credits", "no remaining credit", "credit balance is too low", "insufficient balance", "no resource package", "billing_error", "check billing", "проверьте оплату"]) {
             Self::Billing
         } else if has(&[
             "usagelimitexceeded",

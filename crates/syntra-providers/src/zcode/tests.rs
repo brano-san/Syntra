@@ -740,6 +740,14 @@ fn a_missing_or_malformed_key_asks_to_check_the_key() {
 }
 
 #[test]
+fn an_account_without_a_plan_is_reported_as_a_billing_problem() {
+    let mut a = active();
+    event(&mut a, 3, "turn.failed", json!({"error":{"code":"PROVIDER_BUSINESS_ERROR","message":"[1113][Insufficient balance or no resource package. Please recharge.][request]"}}));
+    let out = state(&mut a, "prompt_failed");
+    assert!(matches!(kinds(&out)[..], [AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { message }, .. }] if message.contains("Check billing")), "{out:?}");
+}
+
+#[test]
 fn compaction_reports_success_and_its_own_failure() {
     let (mut a, key) = compacting();
     let out = event(&mut a, 2, "turn.completed", json!({"resultType":"success","response":"Compacted","inputId":key}));
