@@ -32,5 +32,5 @@ Limit builds to eight parallel jobs. For fast iterations use `cargo test -p <cra
 - Never repeat a command or message automatically.
 - The target (Local or a specific WSL environment) stays fixed after the first message. Never substitute a Windows binary for a WSL executable.
 - Keep unselected panes and tabs at full brightness.
-- Never read credentials, copy them between systems or include them in logs, databases, snapshots or fixtures.
+- Never read credentials, copy them between systems or include them in logs, databases, snapshots or fixtures. The only exception is the ZCode account sign-in made inside Syntra: the local host keeps it in its own folder and passes its tokens only to ZCode and the Z.ai service that issues them. See [docs/DECISIONS.md](docs/DECISIONS.md).
 - Bound queues, caches and in-memory history according to the architecture budgets.

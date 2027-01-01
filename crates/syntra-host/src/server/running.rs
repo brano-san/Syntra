@@ -1,9 +1,12 @@
 use super::*;
+use crate::account;
 use crate::process::{Exit, Tree};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(test)]
 mod tests;
+
+const SETTLING_TIME: Duration = Duration::from_secs(10);
 
 struct Window {
     remaining: AtomicU32,
@@ -29,6 +32,7 @@ impl Window {
 #[derive(Default)]
 struct Input {
     bytes: Vec<u8>,
+    injected: Vec<u8>,
     outstanding: usize,
     closed: bool,
     stop: Option<Instant>,
@@ -105,13 +109,26 @@ impl Running {
     }
 }
 
-fn pump(process: ProcessId, mut input: impl Write, shared: &Shared, wake: Receiver<()>, out: &Outbox) {
+fn pump(process: ProcessId, mut input: impl Write, shared: &Shared, (wake, settling): (Receiver<()>, Receiver<()>), out: &Outbox) {
     let mut written = 0;
+    let greeting = std::mem::take(&mut shared.state().injected);
+    if !greeting.is_empty() && input.write_all(&greeting).is_ok() {
+        let _ = settling.recv_timeout(SETTLING_TIME);
+    }
+    let mut boundary = true;
     'outer: loop {
-        let (bytes, closed) = {
+        let (injected, bytes, closed) = {
             let mut state = shared.state();
-            (std::mem::take(&mut state.bytes), state.closed)
+            let injected = if boundary { std::mem::take(&mut state.injected) } else { Vec::new() };
+            (injected, std::mem::take(&mut state.bytes), state.closed)
         };
+        if !injected.is_empty() && input.write_all(&injected).is_err() {
+            break;
+        }
+        drop(injected);
+        if let Some(last) = bytes.last() {
+            boundary = *last == b'\n';
+        }
         let mut part = bytes.as_slice();
         while !part.is_empty() {
             if shared.state().stop.is_some() {
@@ -132,7 +149,8 @@ fn pump(process: ProcessId, mut input: impl Write, shared: &Shared, wake: Receiv
             }
         }
         drop(bytes);
-        if closed || wake.recv().is_err() {
+        let waiting = boundary && !shared.state().injected.is_empty();
+        if closed || !waiting && wake.recv().is_err() {
             break;
         }
     }
@@ -200,6 +218,11 @@ fn supervise(process: ProcessId, (mut launch, refresh_path): (Launch, bool), out
         error
     })?;
     resolve::prepare_profile(&launch)?;
+    if account::is_login(&launch) {
+        account::prepare_login(&mut launch)?;
+    }
+    #[cfg(not(target_env = "musl"))]
+    let bridge = account::Bridge::open(&mut launch).map(Arc::new);
     if matches!(&launch.program, Program::Named(name) if name == "claude") && launch.args.iter().any(|arg| arg == "--allow-dangerously-skip-permissions") {
         let restricted = std::env::var_os("CLAUDE_CODE_RESTRICTED").is_some();
         if restricted || cfg!(unix) && (std::env::var_os("SUDO_UID").is_some() || resolve::facts().uid == Some(0)) {
@@ -217,12 +240,31 @@ fn supervise(process: ProcessId, (mut launch, refresh_path): (Launch, bool), out
     let _registration = out.usage.register(process, &tree);
     let missing = || io::Error::other("missing child pipe");
     let stdin = tree.child.stdin.take().ok_or_else(missing)?;
-    let stdout = tree.child.stdout.take().ok_or_else(missing)?;
+    let stdout: Box<dyn Read + Send> = Box::new(tree.child.stdout.take().ok_or_else(missing)?);
     let stderr = tree.child.stderr.take().ok_or_else(missing)?;
     let (abort, stopped) = bounded(0);
     let (done, drain) = bounded(3);
     let (start, started) = bounded::<()>(3);
-    for (pipe, reader) in [(Pipe::Stdout, Box::new(stdout) as Box<dyn Read + Send>), (Pipe::Stderr, Box::new(stderr))] {
+    let (configured, settling) = bounded::<()>(0);
+    #[cfg(target_env = "musl")]
+    drop(configured);
+    #[cfg(not(target_env = "musl"))]
+    let stdout = match bridge {
+        Some(bridge) => {
+            shared.state().injected = bridge.greeting();
+            let target = shared.clone();
+            let reply = move |bytes: Vec<u8>| {
+                target.state().injected.extend(bytes);
+                let _ = target.wake.try_send(());
+            };
+            Box::new(account::Filter::new(stdout, bridge, configured, Arc::new(reply))) as Box<dyn Read + Send>
+        }
+        None => {
+            drop(configured);
+            stdout
+        }
+    };
+    for (pipe, reader) in [(Pipe::Stdout, stdout), (Pipe::Stderr, Box::new(stderr) as Box<dyn Read + Send>)] {
         let (tx, shared, stopped, done, started) = (out.bulk.clone(), shared.clone(), stopped.clone(), done.clone(), started.clone());
         thread::Builder::new().name("host-output".into()).spawn(move || {
             if started.recv().is_err() {
@@ -238,7 +280,7 @@ fn supervise(process: ProcessId, (mut launch, refresh_path): (Launch, bool), out
         if started.recv().is_err() {
             return;
         }
-        pump(process, stdin, &writer, wake, &control);
+        pump(process, stdin, &writer, (wake, settling), &control);
         let _ = done.send(true);
     })?;
     let executable = resolve::launcher(&launch, &executable).to_owned();

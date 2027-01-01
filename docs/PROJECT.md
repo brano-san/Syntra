@@ -1,6 +1,6 @@
 # Syntra project overview
 
-[ZCode (GLM)](providers/zcode.md) is an opt-in native app-server integration in Preview. It needs an API-key provider in ZCode's own configuration. See the compatibility matrix for setup, tested versions and remaining gaps.
+[ZCode (GLM)](providers/zcode.md) is an opt-in native app-server integration in Preview. It needs a Z.ai account sign-in in Syntra or an API-key provider in ZCode's own configuration. See the compatibility matrix for setup, tested versions and remaining gaps.
 
 [Русская версия](PROJECT.ru.md)
 

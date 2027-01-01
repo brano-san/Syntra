@@ -182,3 +182,15 @@ The Windows text provider uses the same unicode-segmentation package (MIT OR Apa
 ## Antigravity · 2027-01-01
 
 [Process ownership decision](providers/antigravity-server.md) and [coverage matrix](providers/antigravity.md). Keep the existing identity for serialized settings and store keys. The dedicated adapter uses the existing ACP implementation. The lab adds the workspace's own `syntra-providers` as a development dependency solely to run the real adapter against isolated subprocesses. No third-party package or new license is introduced.
+
+## Вход в аккаунт ZCode · 2027-01-01
+
+Владелец разрешил узкое исключение из запрета читать учётные данные. Без него тарифы аккаунта недоступны: app-server не читает сохранённый вход и просит токен у программы, которая его запустила.
+
+- Syntra хранит собственный вход в `~/.syntra/zcode`, отдельно от ZCode Desktop. Файл создаёт и шифрует официальный CLI, ключ лежит рядом. Это защищает от случайного копирования одного файла, но не от программ с доступом к папке пользователя.
+- Токены читает только локальный хост-процесс. Он передаёт их ZCode и службе `https://api.z.ai`, которая выдаёт токены проекта. В окно, базу и журналы они не попадают.
+- Хост сообщает ZCode версию установленного приложения. Без неё сервер возвращает пустой ответ. Для сервера запросы выглядят как запросы этой версии ZCode.
+- Проверку безопасности Syntra не решает и не обходит.
+- В WSL вход недоступен: статический помощник musl собирается без криптографии на C.
+
+`syntra-host` напрямую использует `ring` (Apache-2.0 AND ISC) для AES-256-GCM и SHA-256 и `base64` (MIT OR Apache-2.0). Оба пакета уже входили в рабочую область, новых в lock-файле нет.

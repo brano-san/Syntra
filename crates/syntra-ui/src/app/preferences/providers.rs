@@ -303,7 +303,10 @@ impl App {
             rows.push(item);
             if !on {
                 if p == ProviderKind::ZCode {
-                    rows.push(Item::new(integration, A::Disabled).help(say("Enable to check the ZCode Agent CLI and its app-server. Desktop alone is insufficient.", "Включите для проверки ZCode Agent CLI и его app-server. Одной установки Desktop недостаточно.")));
+                    rows.push(
+                        Item::new(integration, A::Disabled)
+                            .help(say("Enable to check the ZCode Agent CLI and its app-server, then sign in with Z.ai or use an API key.", "Включите для проверки ZCode Agent CLI и его app-server, затем войдите через Z.ai или используйте ключ API.")),
+                    );
                 } else if p == ProviderKind::ANTIGRAVITY {
                     rows.push(Item::new(integration, A::Disabled).help(say("Enable to check the Antigravity CLI (agy). The app and IDE alone do not provide ACP.", "Включите для проверки Antigravity CLI (agy). Для ACP недостаточно приложения или IDE.")));
                 } else if p.is_acp() {

@@ -114,6 +114,9 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
         add("allowed-tools", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
         if zcode {
             add("agents", L::SlashAgents, super::native::Report::Agents.open(session));
+            if chat.meta.root.target.is_local() {
+                add("logout", L::UtilityLogout, Action::Disabled);
+            }
             add("mention", L::MentionFiles, Action::Prefill(session, "@".into()));
         } else {
             for name in ["cost", "stats"] {

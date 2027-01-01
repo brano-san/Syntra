@@ -31,7 +31,7 @@ impl App {
     pub(super) fn login_item(&self, target: &Target, provider: ProviderKind, executable: &str, command: &str) -> Item {
         let l = self.lang();
         if provider == ProviderKind::ZCode {
-            Item::new(l.t(L::ModelProviderHelp), A::Disabled).decor(Decor::Footnote)
+            Item::new(self.model_provider_help(target), A::Disabled).decor(Decor::Footnote)
         } else if target.is_local() {
             Item::new(command, A::CopyCommand(command.into())).value(l.t(L::Copy)).decor(Decor::Command)
         } else if !provider.managed_cli() {

@@ -35,13 +35,21 @@ fn answered(t: &Tree, text: &str) -> bool {
 }
 
 #[test]
-#[ignore = "Needs Node 24, a ZCode CLI and a model provider with an API key. Sends up to five short requests."]
+#[ignore = "Needs Node 24, a ZCode CLI and either a model provider with an API key or a folder with a test account sign-in. Sends up to five short requests, two with an account."]
 fn short_chat_with_a_configured_provider() {
     let var = |name: &str| std::env::var(name).unwrap();
     let (cli, node, model, effort) = (var("SYNTRA_TEST_ZCODE"), std::path::PathBuf::from(var("SYNTRA_TEST_NODE")), var("SYNTRA_LIVE_MODEL"), var("SYNTRA_LIVE_EFFORT"));
-    assert!(std::path::Path::new(&var("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE")).is_file());
+    let account = std::env::var_os("SYNTRA_LIVE_ACCOUNT").map(std::path::PathBuf::from);
+    assert!(account.is_some() || std::path::Path::new(&var("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE")).is_file());
     let offline = std::env::var_os("SYNTRA_LIVE_OFFLINE").is_some();
     let shop = Workshop::new();
+    if let Some(source) = &account {
+        let folder = shop.0.join(".syntra/zcode");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["secret", "credentials.json"] {
+            std::fs::copy(source.join(name), folder.join(name)).unwrap();
+        }
+    }
     let path = std::env::join_paths([shop.0.join(".local/bin"), node.parent().unwrap().to_owned()]).unwrap();
     // SAFETY: This single-test binary configures its isolated profile before starting the desktop or any worker threads.
     unsafe {
@@ -80,6 +88,19 @@ fn short_chat_with_a_configured_provider() {
     until(&mut s, "first answer", 90, |t| answered(t, "42"));
     s.shot("zcode-live-answer");
     assert!(selected(&s.tree()));
+    if account.is_some() {
+        s.event(Event::SessionEnding);
+        s.close();
+        let mut s = Stage::open(false, 1280, 900, 1.25);
+        s.wait_text("42");
+        until(&mut s, "model after restart", 45, &selected);
+        s.say(0, "Double that answer. Reply only the number.");
+        until(&mut s, "resumed answer", 90, |t| answered(t, "84"));
+        s.shot("zcode-live-account");
+        s.event(Event::SessionEnding);
+        s.close();
+        return;
+    }
     s.say(0, "Use the Write tool once to create note.txt containing: hi. Then reply only the number 6 * 9.");
     until(&mut s, "approval", 90, |t| has(t, Role::Button, "Allow once"));
     s.shot("zcode-live-approval");

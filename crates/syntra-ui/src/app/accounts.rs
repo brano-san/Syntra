@@ -191,9 +191,9 @@ impl App {
             let hint = if busy {
                 say("Finish active turns, subagents and background tasks before signing in again.", "Перед повторным входом завершите активные ходы, работу подагентов и фоновые задачи.")
             } else if self.needs_model_provider(scope) {
-                l.t(L::ModelProviderHelp)
+                self.model_provider_help(&scope.target)
             } else if scope.provider == ProviderKind::ZCode {
-                say("Uses the model providers with API keys configured in ZCode in this environment.", "Используются провайдеры моделей с ключами API, настроенные в ZCode в этой среде.")
+                say("Uses your Z.ai sign-in in Syntra and the model providers with API keys configured in ZCode in this environment.", "Используются вход Z.ai в Syntra и провайдеры моделей с ключами API, настроенные в ZCode в этой среде.")
             } else if scope.login.is_none() {
                 say("Uses the existing CLI login. Add an isolated profile for another account.", "Используется текущий вход CLI. Для другого аккаунта добавьте отдельный профиль.")
             } else {

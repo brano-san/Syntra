@@ -19,9 +19,19 @@ mod tests;
 const PROTOCOL: &str = phrase!("Incompatible ZCode app-server. Check the Agent CLI path and version.", "Несовместимый ZCode app-server. Проверьте путь и версию Agent CLI.");
 const HISTORY: &str = phrase!("Cannot resume this ZCode session. The local transcript is still available.", "Не удалось возобновить эту сессию ZCode. Локальная переписка сохранена.");
 const LOST: &str = phrase!("ZCode connection lost. Delivery is uncertain. Check the session before retrying.", "Связь с ZCode потеряна. Доставка не подтверждена. Проверьте сессию перед повтором.");
-const MODEL: &str = phrase!("Choose a configured ZCode model. It needs a provider with an API key in ZCode in this environment.", "Выберите настроенную модель ZCode. Для неё в ZCode в этой среде нужен провайдер с ключом API.");
+const MODEL: &str = phrase!(
+    "Choose an available ZCode model. Sign in with Z.ai in provider settings, or add a provider with an API key in ZCode in this environment.",
+    "Выберите доступную модель ZCode. Войдите через Z.ai в настройках провайдера или добавьте в ZCode в этой среде провайдера с ключом API."
+);
 const ACCESS: &str = phrase!("ZCode did not confirm the requested permission mode.", "ZCode не подтвердил выбранный режим доступа.");
-const AUTH: &str = phrase!("The model provider rejected the request. Check its API key in ZCode, then reconnect.", "Поставщик модели отклонил запрос. Проверьте его ключ API в ZCode и подключитесь заново.");
+const AUTH: &str = phrase!(
+    "The model provider rejected the request. Sign in with Z.ai again in provider settings, or check the API key in ZCode, then reconnect.",
+    "Поставщик модели отклонил запрос. Войдите через Z.ai заново в настройках провайдера или проверьте ключ API в ZCode и подключитесь снова."
+);
+const VERIFICATION: &str = phrase!(
+    "ZCode asks for a security check that Syntra cannot complete. Send a message in ZCode Desktop to pass it, then try again here.",
+    "ZCode запросил проверку безопасности, которую нельзя пройти в Syntra. Отправьте сообщение в ZCode Desktop, пройдите её там и повторите попытку здесь."
+);
 const REJECTED: &str = phrase!("ZCode rejected the request. Check the Agent CLI and model configuration.", "ZCode отклонил запрос. Проверьте Agent CLI и настройки модели.");
 const COMPACT: &str = phrase!("ZCode could not compact the conversation. The history is unchanged. Retry or start a new chat.", "Не удалось сжать переписку в ZCode. История не изменилась. Повторите попытку или начните новый чат.");
 const HELD: &str = phrase!(
@@ -202,6 +212,9 @@ fn catalog(settings: &Value) -> Vec<Model> {
 fn failure(error: &Value) -> &'static str {
     let code = field(&error["data"], "code");
     let msg = field(error, "message");
+    if msg.contains("security verification") {
+        return VERIFICATION;
+    }
     if error["data"]["status"] == 401 || code.contains("Auth") || [code, field(error, "code")].contains(&"provider_not_configured") || msg.contains("missing an API key") || msg.to_ascii_lowercase().contains("sign in") {
         return AUTH;
     }

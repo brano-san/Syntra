@@ -540,7 +540,7 @@ impl App {
             .unwrap_or_else(|| "—".into());
         let (mut title, mut reason) = match result {
             Some(ProviderSetup::Ready { .. }) if self.sign_in.not_required(&QuotaScope { provider, target: target.clone(), login }) => (l.t(L::Ready), say("No sign-in required", "Вход не требуется").into()),
-            _ if self.needs_model_provider(&QuotaScope { provider, target: target.clone(), login }) => (l.t(L::ModelProviderNeeded), l.t(L::ModelProviderHelp).into()),
+            _ if self.needs_model_provider(&QuotaScope { provider, target: target.clone(), login }) => (l.t(L::ModelProviderNeeded), self.model_provider_help(target).into()),
             Some(ProviderSetup::Ready { .. }) if provider == ProviderKind::ZCode => (l.t(L::Ready), say("Protocol ready · Preview", "Протокол готов · Пробная версия").into()),
             Some(ProviderSetup::Ready { .. }) if provider.is_acp() => (l.t(L::Ready), say("Protocol ready", "Протокол готов").into()),
             Some(ProviderSetup::Ready { .. }) => (l.t(L::Ready), say("Protocol ready · Signed in", "Протокол готов · Вход выполнен").to_owned()),

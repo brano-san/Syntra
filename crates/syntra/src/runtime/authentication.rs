@@ -12,6 +12,8 @@ enum Phase {
     Verify,
     Terminal,
     Status(bool),
+    Link,
+    Browser,
 }
 
 pub(super) struct Login {
@@ -41,6 +43,11 @@ fn login_failure(value: &Value) -> Status {
 
 fn login_url(s: &str) -> bool {
     s.len() <= 8192 && syntra_ui::effect::web_link(s) && ["https://auth.openai.com/", "https://chatgpt.com/"].iter().any(|prefix| s.starts_with(prefix))
+}
+
+fn zcode_login_url(line: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(line).ok()?.trim();
+    (text.len() <= 8192 && syntra_ui::effect::web_link(text) && text.starts_with("https://chat.z.ai/api/oauth/authorize?")).then(|| text.to_owned())
 }
 
 pub(super) const LOGIN_PENDING: &str = syntra_core::phrase!("Sign-in is in progress for this profile. Wait for it to finish or cancel it before sending.", "Для этого профиля выполняется вход. Дождитесь завершения или отмените вход перед отправкой.");
@@ -118,6 +125,7 @@ impl Engine {
         }
         let phase = match (&method, scope.provider) {
             (AuthMethod::Browser, ProviderKind::Codex) | (AuthMethod::Agent(_), ProviderKind::Acp(_)) => Phase::Initialize,
+            (AuthMethod::Browser, ProviderKind::ZCode) if scope.target.is_local() => Phase::Link,
             (AuthMethod::Terminal, ProviderKind::Claude) | (AuthMethod::Device, ProviderKind::Codex) => Phase::Status(false),
             (AuthMethod::Terminal, ProviderKind::Acp(agent)) if !matches!(agent, AcpAgent::DeepSeek | AcpAgent::Vibe) => Phase::Terminal,
             _ => {
@@ -130,7 +138,7 @@ impl Engine {
             self.emit(Update::Authentication { request, result: Status::Changed });
             return;
         }
-        if login.scope.provider == ProviderKind::ANTIGRAVITY {
+        if matches!(login.scope.provider, ProviderKind::ZCode | ProviderKind::ANTIGRAVITY) {
             let connections: Vec<_> = self.processes.iter().filter_map(|(&id, p)| (p.scope == login.scope).then_some(id)).collect();
             for id in connections {
                 self.stop(id, DisconnectReason::Requested, String::new());
@@ -160,6 +168,9 @@ impl Engine {
         if let Phase::Status(_) = login.phase {
             login.deadline = self.now + Duration::from_secs(30);
             plan.args = if provider == ProviderKind::Codex { vec!["login".into(), "status".into()] } else { vec!["auth".into(), "status".into()] };
+        }
+        if login.phase == Phase::Link {
+            plan.args = ["login", "zai", "--no-browser"].map(str::to_owned).into();
         }
         let result = if login.phase == Phase::Terminal {
             login.deadline = self.now + Duration::from_secs(300);
@@ -250,7 +261,10 @@ impl Engine {
                     self.send_login_frame(id, frame).err().map(|_| Status::Failed)
                 }
                 Spawned { .. } | Written { .. } => None,
-                Line { .. } if matches!(a.phase, Phase::Status(_)) => None,
+                Line { .. } if matches!(a.phase, Phase::Status(_) | Phase::Browser) => None,
+                Line { bytes, .. } if a.phase == Phase::Link => zcode_login_url(bytes).and_then(|url| self.open_login(id, url, Phase::Browser)),
+                Exited { code: Some(0), .. } if a.phase == Phase::Browser => Some(Status::Recheck),
+                SpawnFailed { error, .. } if error.kind == syntra_host::proto::HostErrorKind::Unsupported => Some(Status::Unsupported),
                 Line { bytes, .. } if bytes.len() <= 256 * 1024 => match serde_json::from_slice(bytes) {
                     Ok(v) => self.login_frame(id, v),
                     Err(_) => Some(Status::Failed),
@@ -270,6 +284,18 @@ impl Engine {
             self.finish_auth(id, status);
         }
         true
+    }
+
+    fn open_login(&mut self, id: ConnectionId, url: String, phase: Phase) -> Option<Status> {
+        self.auth.get_mut(&id)?.phase = phase;
+        let port = self.ports.work.clone();
+        self.pool
+            .login_worker(id, move |cancel| {
+                cancel.check()?;
+                port.open_url(&url, cancel)
+            })
+            .err()
+            .map(|_| Status::BrowserFailed)
     }
 
     fn login_frame(&mut self, id: ConnectionId, v: Value) -> Option<Status> {
@@ -315,19 +341,12 @@ impl Engine {
                 let Some(token) = result["loginId"].as_str().filter(|s| !s.is_empty() && s.len() <= 128) else {
                     return Some(Status::Unsupported);
                 };
-                login.phase = Phase::Waiting(token.into());
+                let waiting = Phase::Waiting(token.into());
                 let Some(url) = result["authUrl"].as_str().filter(|s| login_url(s)).map(str::to_owned) else {
+                    login.phase = waiting;
                     return Some(Status::BrowserFailed);
                 };
-                let port = self.ports.work.clone();
-                return self
-                    .pool
-                    .login_worker(id, move |cancel| {
-                        cancel.check()?;
-                        port.open_url(&url, cancel)
-                    })
-                    .err()
-                    .map(|_| Status::BrowserFailed);
+                return self.open_login(id, url, waiting);
             }
             (Phase::Waiting(token), None) if v["method"] == "account/login/completed" && v["params"]["loginId"].as_str() == Some(token) => {
                 login.phase = Phase::Verify;

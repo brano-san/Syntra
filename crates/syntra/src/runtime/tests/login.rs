@@ -571,9 +571,12 @@ fn sign_in_blocks_new_turns_only_in_the_authenticating_profile() {
 }
 
 #[test]
-fn zcode_never_starts_a_sign_in_or_names_a_login_command() {
+fn zcode_starts_only_the_local_account_sign_in() {
     for target in [Target::Local, Target::wsl("guid", "Ubuntu", "user")] {
         for method in [AuthMethod::Terminal, AuthMethod::Browser, AuthMethod::Device] {
+            if target.is_local() && method == AuthMethod::Browser {
+                continue;
+            }
             let (mut e, log, scope) = auth_engine(target.clone(), ProviderKind::ZCode);
             e.settings.zcode = true;
             log.host.lock().unwrap().clear();
@@ -583,4 +586,41 @@ fn zcode_never_starts_a_sign_in_or_names_a_login_command() {
             assert!(!log.host.lock().unwrap().iter().any(|cmd| matches!(cmd, HostCommand::Spawn { .. })));
         }
     }
+}
+
+#[test]
+fn zcode_account_login_follows_only_its_own_sign_in_page_and_rechecks_after_success() {
+    const PAGE: &str = "https://chat.z.ai/api/oauth/authorize?client_id=fixture";
+    let exit = |connection, code| HostEvent::Exited { connection, code: Some(code), signal: None, stderr_tail: String::new(), truncated: false, cleanup: Cleanup::Complete };
+    for (page, code, expected) in [(PAGE, 0, AuthResult::Recheck), (PAGE, 1, AuthResult::Failed), ("https://chat.z.ai.example.invalid/api/oauth/authorize?client_id=fixture", 0, AuthResult::Failed)] {
+        let (mut e, log, scope) = auth_engine(Target::Local, ProviderKind::ZCode);
+        e.settings.zcode = true;
+        let id = begin(&mut e, &scope, AuthMethod::Browser);
+        assert!(log.host.lock().unwrap().iter().any(|cmd| matches!(cmd, HostCommand::Spawn { connection, launch, .. } if *connection == id && launch.args == ["login", "zai", "--no-browser"])));
+        for line in ["Open this URL to sign in:", page, ""] {
+            e.host_event(HostEvent::Line { connection: id, bytes: line.as_bytes().to_vec() });
+        }
+        assert!(e.auth.contains_key(&id) && log.lines().is_empty());
+        e.host_event(exit(id, code));
+        assert!(e.auth.is_empty());
+        let shown = log.ui.lock().unwrap();
+        assert!(shown.iter().any(|u| matches!(u, Update::Authentication { request: 90, result } if *result == expected)), "{expected:?}");
+        assert!(!format!("{shown:?}").contains("client_id"));
+    }
+}
+
+#[test]
+fn zcode_account_login_is_refused_in_wsl_and_without_the_desktop_application() {
+    let (mut e, log, scope) = auth_engine(Target::wsl("guid", "Ubuntu", "user"), ProviderKind::ZCode);
+    e.settings.zcode = true;
+    e.authenticate(90, scope, AuthMethod::Browser, "/opt/cli".into());
+    assert!(e.auth.is_empty());
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Authentication { request: 90, result: AuthResult::Unsupported })));
+    let (mut e, log, scope) = auth_engine(Target::Local, ProviderKind::ZCode);
+    e.settings.zcode = true;
+    e.authenticate(90, scope, AuthMethod::Browser, "/opt/cli".into());
+    let id = *e.auth.keys().next().unwrap();
+    e.host_event(HostEvent::SpawnFailed { connection: id, error: syntra_host::proto::HostError { kind: syntra_host::proto::HostErrorKind::Unsupported, message: "zcode account unavailable".into() } });
+    assert!(e.auth.is_empty());
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Authentication { request: 90, result: AuthResult::Unsupported })));
 }

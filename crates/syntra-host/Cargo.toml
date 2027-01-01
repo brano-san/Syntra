@@ -15,6 +15,8 @@ serde_json.workspace = true
 memchr.workspace = true
 
 [target.'cfg(not(target_env = "musl"))'.dependencies]
+base64.workspace = true
+ring.workspace = true
 rustls.workspace = true
 ureq.workspace = true
 

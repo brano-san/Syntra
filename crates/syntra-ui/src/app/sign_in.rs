@@ -121,6 +121,8 @@ impl State {
             Offline => say("Offline. Reconnect and check again.", "Нет сети. Подключитесь и повторите проверку."),
             Changed => say("CLI or profile changed. Check again.", "CLI или профиль изменился. Проверьте снова."),
             TimedOut => say("Sign-in timed out. Check again.", "Время входа истекло. Проверьте снова."),
+            Unsupported if scope.provider == ProviderKind::ZCode => say("Sign-in needs ZCode Desktop installed on this computer.", "Для входа нужен ZCode Desktop, установленный на этом компьютере."),
+            BrowserFailed if scope.provider == ProviderKind::ZCode => say("The browser did not open. Try again.", "Браузер не открылся. Повторите попытку."),
             Unsupported => say("Login method unavailable. Check for CLI updates.", "Способ входа недоступен. Проверьте обновления CLI."),
             BrowserFailed => say("Browser unavailable. Try device sign-in.", "Браузер недоступен. Войдите по коду устройства."),
             Expired => say("Authorization expired.", "Срок авторизации истёк."),
@@ -176,13 +178,15 @@ impl App {
         }
         let setup = self.setup.get(&(scope.provider, scope.target.clone(), scope.login));
         let (executable, signed_in) = match setup {
+            _ if scope.provider == ProviderKind::ZCode && !scope.target.is_local() => return rows,
             Some(ProviderSetup::SignedOut { executable, .. }) => (executable, false),
+            Some(ProviderSetup::Ready { executable, .. }) if scope.provider == ProviderKind::ZCode => (executable, self.zcode_account(scope)),
             Some(ProviderSetup::Ready { executable, .. }) if scope.provider.is_acp() => (executable, !self.sign_in.lapsed(scope)),
             _ => return rows,
         };
         if signed_in {
             let changing = self.sign_in.changing.contains(scope);
-            let name = if scope.provider == ProviderKind::ANTIGRAVITY { say("Signed in", "Вход выполнен") } else { say("ACP connected", "ACP подключён") };
+            let name = if matches!(scope.provider, ProviderKind::ZCode | ProviderKind::ANTIGRAVITY) { say("Signed in", "Вход выполнен") } else { say("ACP connected", "ACP подключён") };
             let value = if changing { say("Hide", "Скрыть") } else { say("Change sign-in…", "Сменить вход…") };
             rows.push(Item::new(name, Action::Account(accounts::Edit::ChangeSignIn(scope.clone()))).value(value));
             if !changing {
@@ -195,7 +199,15 @@ impl App {
         let terminal = say("Continue in the official CLI. Close it to verify.", "Продолжите в официальном CLI. Закройте его для проверки.");
         match scope.provider {
             ProviderKind::Claude => rows.push(Item::new(title(say("Sign in to Claude", "Войти в Claude")), action(AuthMethod::Terminal)).help(terminal)),
-            ProviderKind::ZCode => {}
+            ProviderKind::ZCode => {
+                rows.push(
+                    Item::new(title(say("Sign in with Z.ai", "Войти через Z.ai")), action(AuthMethod::Browser))
+                        .help(say("Start Plan or Coding Plan. Finish in your browser. ZCode Desktop keeps its own sign-in.", "Start Plan или Coding Plan. Завершите вход в браузере. Вход в ZCode Desktop не изменится.")),
+                );
+                if signed_in && scope.login.is_none() {
+                    rows.push(Item::new(say("To sign out, enter /logout in a ZCode chat.", "Чтобы выйти из аккаунта, введите /logout в чате ZCode."), Action::Disabled).decor(Decor::Footnote));
+                }
+            }
             ProviderKind::Codex => {
                 rows.push(Item::new(title(say("Sign in with ChatGPT", "Войти через ChatGPT")), action(AuthMethod::Browser)));
                 rows.push(Item::new(say("Sign in with device code", "Войти по коду устройства"), action(AuthMethod::Device)).help(say("Requires device login enabled in the CLI and workspace.", "Вход по коду должен быть разрешён в CLI и рабочей области.")));

@@ -82,6 +82,11 @@ pub(super) fn choice_label(l: Lang, provider: ProviderKind, model: &ModelInfo) -
     let name = label(l, provider, model);
     if provider == ProviderKind::ZCode && name != model.id {
         if let Some((source, _)) = model.id.split_once('/') {
+            let source = match source {
+                "account:zai-start-plan" => "Start Plan",
+                "account:zai-individual-coding-plan" => "Coding Plan",
+                _ => source,
+            };
             return format!("{name} · {source}");
         }
     }
@@ -318,7 +323,8 @@ impl App {
             rows.push(Item::new(hint, Action::Disabled).decor(Decor::Footnote));
         }
         if unconfigured {
-            rows.insert(0, Item::new(l.t(L::ModelProviderNeeded), Action::Disabled).tip(l.t(L::ModelProviderHelp)).decor(Decor::Diagnostic));
+            rows.insert(0, Item::new(l.t(L::ModelProviderNeeded), Action::Disabled).tip(self.model_provider_help(&m.root.target)).decor(Decor::Diagnostic));
+            rows.extend(self.sign_in_rows(&m.quota_scope()));
             rows.push(Item::new(l.t(L::CheckAgain), Action::LoginRefresh(m.quota_scope())));
             rows.push(self.model_provider_guide());
         } else if m.provider == ProviderKind::ZCode && next.model.is_none() {

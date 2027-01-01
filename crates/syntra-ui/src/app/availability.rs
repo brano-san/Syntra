@@ -116,6 +116,14 @@ impl App {
             }
     }
 
+    pub(super) fn model_provider_help(&self, target: &Target) -> &'static str {
+        self.lang().t(if target.is_local() { L::ModelProviderHelp } else { L::ModelProviderHelpWsl })
+    }
+
+    pub(super) fn zcode_account(&self, scope: &QuotaScope) -> bool {
+        scope.provider == ProviderKind::ZCode && matches!(self.setup.get(&(scope.provider, scope.target.clone(), scope.login)), Some(ProviderSetup::Ready { models, .. }) if models.iter().any(|m| !m.unavailable && m.id.starts_with("account:")))
+    }
+
     pub(super) fn model_provider_guide(&self) -> Item {
         Item::new(self.lang().t(L::ModelProviderGuide), Action::AuthGuide("https://zcode.z.ai/en/docs/configuration"))
     }
@@ -324,7 +332,8 @@ impl App {
         }
         let scope = QuotaScope { provider, target: target.clone(), login: chat.meta.history.login };
         if self.needs_model_provider(&scope) && !review.as_ref().is_some_and(|r| matches!(r.reason, L::HostUnavailable | L::HostMismatch | L::NoDistro)) {
-            rows.push(row(L::ModelProviderHelp, Action::Disabled).decor(Decor::Diagnostic));
+            rows.push(Item::new(self.model_provider_help(target), Action::Disabled).decor(Decor::Diagnostic));
+            rows.extend(self.sign_in_rows(&scope));
             let check = review.map_or(Action::LoginRefresh(scope), |r| Action::Diagnose(r, Step::Check));
             rows.push(if self.checking_install(target) { row(L::Checking, Action::Disabled) } else { row(L::CheckAgain, check) });
             rows.push(self.model_provider_guide());

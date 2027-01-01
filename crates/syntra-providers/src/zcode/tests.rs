@@ -730,6 +730,16 @@ fn compaction_can_be_stopped() {
 }
 
 #[test]
+fn a_security_check_and_a_lost_sign_in_have_their_own_explanations() {
+    for (text, expected) in [("ZCode security verification is required.", VERIFICATION), ("ZCode account unavailable. Please sign in to ZCode again.", AUTH)] {
+        let mut a = active();
+        event(&mut a, 3, "turn.failed", json!({"error":{"code":"unknown","message":text}}));
+        let out = state(&mut a, "prompt_failed");
+        assert!(matches!(kinds(&out)[..], [AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { message }, .. }] if message == expected), "{out:?}");
+    }
+}
+
+#[test]
 fn a_missing_or_malformed_key_asks_to_check_the_key() {
     for error in [json!({"code":"provider_not_configured","message":"x"}), json!({"code":"unknown","message":"Model provider is missing an API key, or the API key format is invalid."})] {
         let mut a = active();

@@ -62,12 +62,12 @@ fn unconfigured() -> [ProviderSetup; 3] {
 fn offers_sign_in(rows: &[Item]) -> bool {
     rows.iter().any(|r| {
         let text = format!("{} {} {}", r.name, r.detail, r.value.as_deref().unwrap_or_default());
-        matches!(r.action, Action::Authenticate(..)) || ["Sign in", "sign-in required", "zcode login", "Войдите", "Войти", "Требуется вход"].iter().any(|part| text.contains(part))
+        matches!(r.action, Action::Authenticate(..)) || ["Sign in with", "sign-in required", "zcode login", "Войдите", "Войти", "Требуется вход"].iter().any(|part| text.contains(part))
     })
 }
 
 #[test]
-fn an_account_only_zcode_profile_asks_for_an_api_key_provider_and_never_offers_sign_in() {
+fn zcode_without_models_offers_the_account_sign_in_only_outside_wsl() {
     for language in [Language::Russian, Language::English] {
         for target in [Target::Local, Target::wsl("guid", "Ubuntu", "dev")] {
             for state in unconfigured() {
@@ -75,6 +75,8 @@ fn an_account_only_zcode_profile_asks_for_an_api_key_provider_and_never_offers_s
                 a.settings.language = language;
                 a.settings.zcode = true;
                 let l = a.lang();
+                let local = target.is_local();
+                let help = l.t(if local { L::ModelProviderHelp } else { L::ModelProviderHelpWsl });
                 let scope = QuotaScope { provider: Z, target: target.clone(), login: None };
                 let index = a.targets.iter().position(|t| t == &target).unwrap();
                 a.show(Panel::Settings, Rect::default());
@@ -85,13 +87,14 @@ fn an_account_only_zcode_profile_asks_for_an_api_key_provider_and_never_offers_s
                 a.update(Update::Setup { provider: Z, target: target.clone(), login: None, setup: state });
                 frame(&mut a, 1060.);
                 let page = a.popup.as_ref().unwrap().entries.clone();
-                assert!(page.iter().any(|r| matches!(r.decor, Decor::ProviderStatus(false)) && r.name.contains(l.t(L::ModelProviderNeeded)) && r.detail == l.t(L::ModelProviderHelp)));
+                assert!(page.iter().any(|r| matches!(r.decor, Decor::ProviderStatus(false)) && r.name.contains(l.t(L::ModelProviderNeeded)) && r.detail == help));
                 assert!(page.iter().any(|r| matches!(r.action, Action::AuthGuide(url) if url.starts_with("https://zcode.z.ai/"))));
-                assert!(!offers_sign_in(&page));
+                assert_eq!(offers_sign_in(&page), local);
                 let account = a.login_rows(&scope);
-                assert!(account.iter().any(|r| r.name == l.t(L::ModelProviderHelp)));
+                assert!(account.iter().any(|r| r.name == help));
                 assert!(account.iter().any(|r| r.name == l.t(L::CheckAgain) && r.action == Action::LoginRefresh(scope.clone())));
-                assert!(!offers_sign_in(&account) && !offers_sign_in(&a.account_rows(None).into_iter().filter(|r| matches!(&r.action, Action::Open(Panel::Login(s)) if *s == scope)).collect::<Vec<_>>()));
+                assert_eq!(offers_sign_in(&account), local);
+                assert!(!offers_sign_in(&a.account_rows(None).into_iter().filter(|r| matches!(&r.action, Action::Open(Panel::Login(s)) if *s == scope)).collect::<Vec<_>>()));
                 a.setting(Setting::Page(Page::Hosts));
                 assert!(a.popup.as_ref().unwrap().entries.iter().any(|r| r.detail.contains(l.t(L::ModelProviderNeeded))));
                 let id = a.current().unwrap();
@@ -100,17 +103,43 @@ fn an_account_only_zcode_profile_asks_for_an_api_key_provider_and_never_offers_s
                 c.meta.root.target = target.clone();
                 c.meta.settings = ProviderSettings::default();
                 let popup = a.setup_items(&a.chats[&id]);
-                assert!(popup.iter().any(|r| r.name == l.t(L::ModelProviderHelp)) && popup.iter().any(|r| r.name == l.t(L::CheckAgain) && r.action != Action::Disabled));
-                assert!(!offers_sign_in(&popup));
+                assert!(popup.iter().any(|r| r.name == help) && popup.iter().any(|r| r.name == l.t(L::CheckAgain) && r.action != Action::Disabled));
+                assert_eq!(offers_sign_in(&popup), local);
                 assert_eq!(a.sign_in_title(id), None);
                 let models = a.model_choices(&a.chats[&id], Selector::Model);
-                assert!(models.iter().any(|r| r.name == l.t(L::ModelProviderNeeded)) && !offers_sign_in(&models));
+                assert!(models.iter().any(|r| r.name == l.t(L::ModelProviderNeeded)));
+                assert_eq!(offers_sign_in(&models), local);
                 a.take_effects();
-                a.authenticate(scope, AuthMethod::Terminal);
+                a.authenticate(scope.clone(), AuthMethod::Terminal);
                 assert!(a.take_effects().is_empty());
+                a.authenticate(scope.clone(), AuthMethod::Browser);
+                let started = a.take_effects();
+                assert_eq!(started.len(), usize::from(local));
+                assert!(started.iter().all(|e| matches!(e, Effect::Authenticate { scope: s, method: AuthMethod::Browser, .. } if *s == scope)));
             }
         }
     }
+}
+
+#[test]
+fn a_signed_in_zcode_account_is_shown_with_its_plan_and_can_be_changed() {
+    let mut a = scene(0);
+    a.settings.zcode = true;
+    let scope = QuotaScope { provider: Z, target: Target::Local, login: None };
+    let mut state = setup();
+    let ProviderSetup::Ready { models, .. } = &mut state else { panic!("ready setup expected") };
+    models[0].id = "account:zai-start-plan/GLM-5.3-Flash".into();
+    models[0].label = "GLM-5.3-Flash".into();
+    let model = models[0].clone();
+    a.setup.insert((Z, Target::Local, None), state);
+    assert_eq!(super::super::models::choice_label(a.lang(), Z, &model), "GLM-5.3-Flash · Start Plan");
+    let rows = a.sign_in_rows(&scope);
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0].action, Action::Account(super::super::accounts::Edit::ChangeSignIn(_))));
+    a.sign_in.toggle_change(scope.clone());
+    let rows = a.sign_in_rows(&scope);
+    assert!(rows.iter().any(|r| r.action == Action::Authenticate(Box::new(scope.clone()), AuthMethod::Browser)));
+    assert!(rows.iter().any(|r| r.name.contains("/logout")));
 }
 
 #[test]
@@ -317,10 +346,10 @@ fn only_advertised_compaction_reaches_the_agent_and_never_as_a_prompt() {
     let conn = c.status.connection.unwrap();
     c.commands = Some((conn, vec!["compact".into(), "logout".into(), "unsafe".into()]));
     let help = a.command_entries(id, suggestions::Listing::Help);
-    for cmd in ["/logout", "/unsafe", "/btw", "/fast", "/usage", "/fork"] {
+    for cmd in ["/unsafe", "/btw", "/fast", "/usage", "/fork"] {
         assert!(!help.iter().any(|i| i.name == cmd));
     }
-    for cmd in ["/compact", "/plan", "/context", "/resume", "/clear", "/agents", "/tasks"] {
+    for cmd in ["/logout", "/compact", "/plan", "/context", "/resume", "/clear", "/agents", "/tasks"] {
         assert!(help.iter().any(|i| i.name == cmd), "{cmd}");
     }
     for command in ["/logout", "/unsafe", "/compact bad", "/compact"] {
