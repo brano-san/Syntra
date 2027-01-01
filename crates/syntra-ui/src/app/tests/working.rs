@@ -794,3 +794,68 @@ fn the_remainder_names_requests_that_do_not_fit() {
     assert_eq!(text(true, 30, [21, 0]), "Ещё 30 · 21 ждёт разрешения");
     assert_eq!(text(true, 9, [0, 3]), "Ещё 9 · 3 ждут ответа");
 }
+
+#[test]
+fn a_viewed_stop_leaves_working_unless_messages_are_still_queued() {
+    use crate::effect::{QueuePause, QueueView};
+    use syntra_core::records::{QueueItem, WorkResult};
+    for queued in [false, true] {
+        let (mut a, [active, inactive, ..]) = panes();
+        frame(&mut a, 1280.);
+        let stopped = || Change::Status(Box::new(SessionStatus { finished_turns: 1, last_finished_turn: Some("turn".into()), last_outcome: Some(TurnOutcome::Interrupted), ..Default::default() }));
+        let queue = |items| QueueView { items, pause: Some(QueuePause::Stop), ..Default::default() };
+        let item = Arc::new(QueueItem { message: "next".into(), draft: Draft { text: "Continue".into(), ..Default::default() }, answers: None });
+        for id in [active, inactive] {
+            if queued {
+                a.update(Update::Queue { session: id, state: queue(vec![item.clone()]) });
+            }
+            update(&mut a, id, vec![stopped()]);
+        }
+        frame(&mut a, 1280.);
+        assert_eq!(a.chats[&inactive].work_result, Some(WorkResult::Stopped));
+        assert!(a.navigation.working.contains(&inactive));
+        assert_eq!(a.navigation.working.contains(&active), queued);
+        let tab = a.layout.session_tab(inactive).unwrap();
+        click(&mut a, &mut Window::default(), Action::Close(tab));
+        frame(&mut a, 1280.);
+        assert_eq!(a.navigation.working.contains(&inactive), queued);
+        for id in [active, inactive] {
+            a.update(Update::Queue { session: id, state: queue(vec![]) });
+        }
+        a.drain();
+        a.run(Action::Working(inactive), Rect::default(), &mut Window::default());
+        frame(&mut a, 1280.);
+        frame(&mut a, 1280.);
+        assert!(!a.navigation.working.contains(&inactive));
+        assert_eq!(a.chats[&inactive].saved.work_result, Some(WorkResult::Dismissed));
+    }
+}
+
+#[test]
+fn a_failure_below_the_visible_text_stays_in_working_until_it_is_reached() {
+    use syntra_core::failure::FailureKind;
+    let (mut a, [active, ..]) = panes();
+    let blocks = (0..40).map(|i| {
+        let body = Body::Assistant { key: format!("answer-{i}").as_str().into(), text: "A line of the answer.\n\nAnother line.".into(), complete: true, summary: None, duration_ms: None };
+        let block = Arc::new(Block { id: BlockId(i), at_ms: 20, revision: 1, body });
+        Change::Block { stream: Scope::Foreground, patch: Patch::Put { meta: BlockMeta::of(&block), block } }
+    });
+    update(&mut a, active, blocks.collect());
+    frame(&mut a, 1280.);
+    a.chats.get_mut(&active).unwrap().current_mut().unwrap().view.reveal(BlockId(0));
+    frame(&mut a, 1280.);
+    assert!(!a.chats[&active].current().unwrap().view.following());
+    let failed = SessionStatus { finished_turns: 1, failure: Some(FailureKind::Provider), last_outcome: Some(TurnOutcome::Failed { message: "private".into() }), ..Default::default() };
+    update(&mut a, active, vec![Change::Status(Box::new(failed))]);
+    for _ in 0..3 {
+        frame(&mut a, 1280.);
+    }
+    assert_eq!(a.current(), Some(active));
+    assert_eq!(a.navigation.working, vec![active]);
+    assert_eq!(a.chats[&active].notice.mark(), Some(attention::Mark::Failed));
+    a.run(Action::Latest(active), Rect::default(), &mut Window::default());
+    frame(&mut a, 1280.);
+    frame(&mut a, 1280.);
+    assert!(a.navigation.working.is_empty());
+    assert!(a.chats[&active].notice.mark().is_none());
+}
