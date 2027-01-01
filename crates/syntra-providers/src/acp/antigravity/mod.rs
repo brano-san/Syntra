@@ -11,6 +11,7 @@ pub(super) use modes::Modes;
 
 pub(super) const WRONG_CLI: &str = phrase!("The selected CLI did not identify itself as Antigravity ACP Server. Check its path and version.", "Выбранный CLI не представился как Antigravity ACP Server. Проверьте путь и версию.");
 pub(super) const NO_PROBE: &str = phrase!("This Antigravity version cannot check sessions without opening a new chat. Update the CLI.", "Эта версия Antigravity не может проверить сессии без создания чата. Обновите CLI.");
+const STEER_GRACE: Duration = Duration::from_secs(5);
 const UNSUPPORTED_STEER: &str = phrase!("This Antigravity version does not have verified steering support. Queue the message.", "Для этой версии Antigravity не подтверждена поддержка уточнений во время ответа. Добавьте сообщение в очередь.");
 const MEDIA: &str = phrase!("Antigravity cannot use this attachment. Check the file type, environment and CLI capabilities.", "Antigravity не может использовать это вложение. Проверьте тип файла, среду и возможности CLI.");
 
@@ -27,6 +28,13 @@ pub(super) fn identified(response: &Value) -> bool {
     agent["name"] == "Antigravity ACP Server" && identifier(field(agent, "version")).is_some()
 }
 
+fn steers(version: &str) -> bool {
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let version = version.split_once('+').map_or(version, |(version, _)| version);
+    let (release, preview) = version.split_once('-').map_or((version, false), |(release, _)| (release, true));
+    syntra_core::maintenance::version(release).is_some_and(|release| release > [1, 6, 7] || release == [1, 6, 7] && !preview)
+}
+
 impl Features {
     pub(super) fn negotiate(&mut self, response: &Value, caps: &mut Capabilities, out: &mut Outbox) -> bool {
         let agent = &response["agentInfo"];
@@ -41,7 +49,7 @@ impl Features {
         self.audio = capabilities["promptCapabilities"]["audio"] == true;
         self.embedded = capabilities["promptCapabilities"]["embeddedContext"] == true;
         caps.images = capabilities["promptCapabilities"]["image"] == true;
-        caps.steer = agent["version"] == "1.6.7";
+        caps.steer = agent["version"].as_str().is_some_and(steers);
         out.version = agent["version"].as_str().map(str::to_string);
         true
     }
@@ -65,6 +73,7 @@ impl Features {
 pub struct AntigravityAdapter {
     acp: AcpAdapter,
     steering: HashMap<u64, NativeId>,
+    grace: Option<Instant>,
 }
 
 pub(super) struct Media {
@@ -96,7 +105,7 @@ impl AntigravityAdapter {
     pub fn new(connection: ConnectionId, id: SessionId, spec: SessionSpec) -> Self {
         let mut acp = AcpAdapter::new(AcpAgent::Antigravity, connection, id, spec);
         acp.google = Some(Features::default());
-        Self { acp, steering: HashMap::new() }
+        Self { acp, steering: HashMap::new(), grace: None }
     }
 
     pub fn probe(connection: ConnectionId, id: SessionId, spec: SessionSpec) -> Self {
@@ -155,10 +164,19 @@ impl AntigravityAdapter {
     }
 
     fn reconcile(&mut self, out: &mut Outbox) {
-        if self.acp.turn.is_none() {
-            for (_, key) in self.steering.drain() {
-                self.acp.emit(out, AgentEvent::MessageUnconfirmed { key });
-            }
+        if self.steering.is_empty() || self.acp.turn.is_some() {
+            self.grace = None;
+        } else if self.acp.closed {
+            self.abandon(out);
+        } else if self.grace.is_none() {
+            self.grace = Some(Instant::now() + STEER_GRACE);
+        }
+    }
+
+    fn abandon(&mut self, out: &mut Outbox) {
+        self.grace = None;
+        for (_, key) in self.steering.drain() {
+            self.acp.emit(out, AgentEvent::MessageUnconfirmed { key });
         }
     }
 }
@@ -237,6 +255,10 @@ impl Adapter for AntigravityAdapter {
                 return;
             }
         }
+        let prompt = matches!(command, AgentCommand::Send { .. } | AgentCommand::ConfirmedSlash { .. });
+        if prompt && self.acp.turn.is_none() && !self.steering.is_empty() {
+            self.abandon(out);
+        }
         self.acp.command(now_ms, session, command, out);
         self.acp.media = None;
     }
@@ -268,15 +290,18 @@ impl Adapter for AntigravityAdapter {
     }
 
     fn response_deadline(&self) -> Option<Instant> {
-        self.acp.response_deadline()
+        self.acp.response_deadline().into_iter().chain(self.grace).min()
     }
 
     fn expire_response(&mut self, now: Instant, out: &mut Outbox) {
         self.acp.expire_response(now, out);
+        if self.grace.is_some_and(|end| now >= end) {
+            self.abandon(out);
+        }
         self.reconcile(out);
     }
 
     fn is_idle(&self) -> bool {
-        self.acp.is_idle()
+        self.acp.is_idle() && (self.acp.closed || self.steering.is_empty())
     }
 }

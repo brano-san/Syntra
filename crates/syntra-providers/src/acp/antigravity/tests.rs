@@ -211,7 +211,8 @@ fn steering_is_turn_bound_and_has_independent_request_ids() {
     assert!(frame(&mut a, ack).events.is_empty());
     let end = reply(&mut a, json!({"stopReason":"end_turn","usage":{"inputTokens":7,"outputTokens":5,"totalTokens":12}}));
     assert_eq!(end.events.iter().filter(|e| matches!(e.event, AgentEvent::TurnEnded { .. })).count(), 1);
-    assert!(end.events.iter().any(|e| matches!(&e.event,AgentEvent::MessageUnconfirmed {key} if key.as_str()=="clarify")));
+    assert!(!end.events.iter().any(|e| matches!(e.event, AgentEvent::MessageUnconfirmed { .. })));
+    assert!(matches!(&expire(&mut a).events[0].event,AgentEvent::MessageUnconfirmed {key} if key.as_str()=="clarify"));
     assert!(end.events.iter().any(|e| matches!(&e.event,AgentEvent::TurnUsage {usage,..} if usage.total==Some(12))));
     assert!(frame(&mut a, json!({"id":wire(&first)["id"],"result":{}})).events.is_empty());
     assert!(a.is_idle());
@@ -372,6 +373,57 @@ fn expire(a: &mut AntigravityAdapter) -> Outbox {
     let end = a.response_deadline().unwrap();
     a.expire_response(end, &mut out);
     out
+}
+
+#[test]
+fn late_steering_reply_is_accepted_within_a_bounded_wait() {
+    let mut a = active();
+    let sent = steer(&mut a, "clarify", "clarify");
+    let end = reply(&mut a, json!({"stopReason":"end_turn"}));
+    assert!(!end.events.iter().any(|e| matches!(e.event, AgentEvent::MessageUnconfirmed { .. })));
+    assert!(!a.is_idle() && a.response_deadline().unwrap() <= Instant::now() + Duration::from_secs(5));
+    let late = frame(&mut a, json!({"id":wire(&sent)["id"],"result":{"stopReason":"end_turn"}}));
+    assert!(matches!(&late.events[0].event, AgentEvent::MessageAccepted { key } if key.as_str() == "clarify"));
+    assert!(a.is_idle() && a.response_deadline().is_none());
+    let mut a = active();
+    let sent = steer(&mut a, "clarify", "clarify");
+    reply(&mut a, json!({"stopReason":"end_turn"}));
+    let expired = expire(&mut a);
+    assert!(expired.lines.is_empty());
+    assert!(matches!(&expired.events[0].event, AgentEvent::MessageUnconfirmed { key } if key.as_str() == "clarify"));
+    assert!(frame(&mut a, json!({"id":wire(&sent)["id"],"result":{"stopReason":"end_turn"}})).events.is_empty());
+    assert!(a.is_idle());
+    let mut a = active();
+    steer(&mut a, "clarify", "clarify");
+    reply(&mut a, json!({"stopReason":"end_turn"}));
+    let mut lost = Outbox::default();
+    a.exited(Some(1), "", &mut lost);
+    assert!(lost.events.iter().any(|e| matches!(e.event, AgentEvent::MessageUnconfirmed { .. })));
+}
+
+#[test]
+fn steering_follows_the_verified_version_and_newer() {
+    for (version, expected) in [
+        ("1.6.7", true),
+        ("1.6.8", true),
+        ("1.6.10", true),
+        ("1.10.0", true),
+        ("2.0.0", true),
+        ("v1.7.0", true),
+        ("1.6.8-rc.1", true),
+        ("1.6.7+build", true),
+        ("1.6.7-rc.1", false),
+        ("1.6.6", false),
+        ("1.5.99", false),
+        ("0.9.9", false),
+        ("1.6", false),
+        ("latest", false),
+    ] {
+        let mut hello = init();
+        hello["agentInfo"]["version"] = json!(version);
+        let (_, ready) = open(hello, json!({}));
+        assert!(ready.events.iter().any(|e| matches!(&e.event, AgentEvent::Ready(ready) if ready.capabilities.steer == expected)), "{version}");
+    }
 }
 
 #[test]
