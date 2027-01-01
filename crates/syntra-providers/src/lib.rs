@@ -126,6 +126,9 @@ impl fmt::Debug for Line {
 
 impl Outbox {
     pub fn emit(&mut self, session: SessionId, scope: Scope, event: AgentEvent) {
+        if self.events.capacity() == 0 {
+            self.events.reserve_exact(1);
+        }
         self.events.push(Routed { session, scope, event });
     }
 

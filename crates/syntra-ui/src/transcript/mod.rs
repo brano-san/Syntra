@@ -339,6 +339,7 @@ pub struct TranscriptView {
     pub(crate) zone: crate::zone::Zone,
     tab_focus: Option<u64>,
     idle: Option<frame::Idle>,
+    idle_instances: Vec<syntra_gfx::render::Instance>,
     progress: Option<progress::Progress>,
     pub(crate) hidden: bool,
     scroll: scroll::Controller,
@@ -435,6 +436,7 @@ impl TranscriptView {
             zone: Default::default(),
             tab_focus: None,
             idle: None,
+            idle_instances: vec![],
             progress: None,
             flights: vec![],
             airborne: vec![],
@@ -595,6 +597,7 @@ impl TranscriptView {
     }
     pub fn release_layout(&mut self) {
         self.idle = None;
+        self.idle_instances = Vec::new();
         self.flights.clear();
         self.airborne.clear();
         cache::release(self.id);
@@ -609,16 +612,8 @@ impl TranscriptView {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        let animation = self.flights.iter().map(Flight::bytes).sum::<usize>() + self.airborne.capacity() * size_of::<syntra_gfx::render::Instance>();
-        animation
-            + self.idle.as_ref().map_or(0, frame::Idle::bytes)
-            + self.heights.bytes()
-            + self.navigator.bytes()
-            + self.scroll.bytes()
-            + cache::bytes(self.id)
-            + self.interact.bytes()
-            + self.state.expanded.capacity() * size_of::<Expanded>()
-            + (self.requests.capacity() + self.failed_blocks.capacity()) * 8
+        let animation = self.flights.iter().map(Flight::bytes).sum::<usize>() + (self.airborne.capacity() + self.idle_instances.capacity()) * size_of::<syntra_gfx::render::Instance>();
+        animation + self.heights.bytes() + self.navigator.bytes() + self.scroll.bytes() + cache::bytes(self.id) + self.interact.bytes() + self.state.expanded.capacity() * size_of::<Expanded>() + (self.requests.capacity() + self.failed_blocks.capacity()) * 8
     }
 
     pub(crate) fn nodes(&self) -> &[Node] {
