@@ -50,7 +50,11 @@ fn frame(out: &Outbox) -> Value {
 }
 
 fn event(a: &mut ZCode, seq: u64, kind: &str, payload: Value) -> Outbox {
-    receive(a, json!({"method":"session/event","params":{"sessionId":"session","turnId":"turn","seq":seq,"eventId":format!("event-{seq}"),"type":kind,"payload":payload}}))
+    event_in(a, "turn", seq, kind, payload)
+}
+
+fn event_in(a: &mut ZCode, turn: &str, seq: u64, kind: &str, payload: Value) -> Outbox {
+    receive(a, json!({"method":"session/event","params":{"sessionId":"session","turnId":turn,"seq":seq,"eventId":format!("event-{seq}"),"type":kind,"payload":payload}}))
 }
 
 fn start(a: &mut ZCode) -> Outbox {
@@ -88,7 +92,6 @@ fn active() -> ZCode {
     assert_eq!(wire["method"], "v4/command");
     assert_eq!(wire["params"]["type"], "sendText");
     assert_eq!(wire["params"]["payload"]["modelSelection"], json!({"providerId":"fixture","modelId":"glm-test","options":{"reasoningLevel":"max"}}));
-    assert!(event(&mut a, 1, "turn.started", json!({"inputId":"wrong"})).events.is_empty());
     let out = event(&mut a, 2, "turn.started", json!({"inputId":"message","foregroundExecutionId":"runtime_command_1"}));
     assert!(out.events.iter().any(|r| matches!(&r.event,AgentEvent::TurnStarted{turn,..} if turn.as_str()=="turn")));
     let ack = reply(&mut a, 4, json!({"status":"accepted","commandId":"message","result":{"type":"inputAccepted","delivery":"startNow","inputId":"message"}}));
@@ -469,6 +472,315 @@ fn exit_during_a_turn_leaves_one_unknown_record() {
     crate::tests::assert_exit_closes_the_turn_once(CHAT, ConnectionId(3), vec![sent, began, exited]);
 }
 
+fn background() -> Value {
+    json!({"input":"task finished","inputId":"bg","inputSource":"background_task","backgroundSource":"bash","originMeta":{"backgroundSource":"bash","workId":"exec_1"},"foregroundExecutionId":"runtime_command_9"})
+}
+
+fn queued_ack(a: &mut ZCode, delivery: &str) -> Outbox {
+    reply(a, 4, json!({"status":"accepted","commandId":"message","result":{"type":"inputAccepted","delivery":delivery,"inputId":"message"}}))
+}
+
+fn expire(a: &mut ZCode, seconds: u64) -> Outbox {
+    let mut out = Outbox::default();
+    a.expire_response(Instant::now() + Duration::from_secs(seconds), &mut out);
+    out
+}
+
+fn state(a: &mut ZCode, reason: &str) -> Outbox {
+    receive(a, json!({"method":"state.updated","params":{"sessionId":"session","scope":"session","reason":reason}}))
+}
+
+fn kinds(out: &Outbox) -> Vec<&AgentEvent> {
+    out.events.iter().map(|r| &r.event).collect()
+}
+
+#[test]
+fn background_turn_is_shown_stoppable_and_asks_for_permission() {
+    let mut a = ready();
+    let started = event(&mut a, 1, "turn.started", background());
+    assert!(matches!(kinds(&started)[..], [AgentEvent::TurnStarted { turn, origin: TurnOrigin::Worker { id } }] if turn.as_str() == "turn" && id.as_str() == "exec_1"));
+    assert!(!a.is_idle());
+    let text = event(&mut a, 2, "model.streaming", json!({"kind":"text_delta","delta":"AUTONOMOUS"}));
+    assert!(matches!(kinds(&text)[..], [AgentEvent::TextDelta { .. }]));
+    let id = approval(&receive(&mut a, permission(json!("server-8")))).id;
+    assert_eq!(frame(&command(&mut a, resolve(id, "deny")))["result"]["decision"], "deny");
+    let stop = frame(&command(&mut a, AgentCommand::Interrupt { turn: "turn".into() }));
+    assert_eq!(stop["params"]["type"], "stop");
+    assert_eq!(stop["params"]["payload"], json!({"expectedForegroundExecutionId":"runtime_command_9"}));
+    event(&mut a, 3, "turn.completed", json!({"resultType":"cancelled","inputId":"bg"}));
+    let out = expire(&mut a, 1);
+    assert!(matches!(kinds(&out)[..], [AgentEvent::TurnEnded { outcome: TurnOutcome::Interrupted, .. }]));
+    assert_eq!(frame(&out)["method"], "session/read");
+    assert!(a.is_idle());
+}
+
+#[test]
+fn message_queued_behind_a_background_turn_waits_for_its_own_turn() {
+    for (delivery, acknowledged_first) in [("queue", false), ("queue", true), ("guide", false)] {
+        let mut a = ready();
+        command(&mut a, send(settings()));
+        if acknowledged_first {
+            assert!(queued_ack(&mut a, delivery).events.is_empty());
+        }
+        let started = event_in(&mut a, "bg-turn", 1, "turn.started", background());
+        assert!(matches!(kinds(&started)[..], [AgentEvent::TurnStarted { origin: TurnOrigin::Unknown, .. }, AgentEvent::BackgroundTurn { turn, id: Some(id), pending }] if turn.as_str() == "bg-turn" && id.as_str() == "exec_1" && pending.as_str() == "message"));
+        if !acknowledged_first {
+            assert!(queued_ack(&mut a, delivery).events.is_empty());
+        }
+        let quiet = expire(&mut a, 3600);
+        assert!(quiet.events.is_empty() && quiet.lines.is_empty(), "{quiet:?}");
+        event_in(&mut a, "bg-turn", 2, "turn.completed", json!({"resultType":"success","inputId":"bg"}));
+        let own = event(&mut a, 3, "turn.started", json!({"inputId":"message","foregroundExecutionId":"runtime_command_10"}));
+        assert!(own.lines.is_empty());
+        assert!(matches!(
+            kinds(&own)[..],
+            [AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed }, AgentEvent::SettingsApplied(_), AgentEvent::TurnStarted { origin: TurnOrigin::User { message }, .. }] if turn.as_str() == "bg-turn" && message.as_str() == "message"
+        ));
+        let stop = frame(&command(&mut a, AgentCommand::Interrupt { turn: "turn".into() }));
+        assert_eq!(stop["params"]["payload"]["expectedForegroundExecutionId"], "runtime_command_10");
+    }
+}
+
+#[test]
+fn message_held_behind_a_stopped_turn_is_rejected_and_never_resent() {
+    for acknowledged_first in [false, true] {
+        let mut a = ready();
+        let wire = frame(&command(&mut a, send(settings())));
+        assert_eq!(wire["params"]["payload"]["heldQueueDisposition"], "clearQueueAndSend");
+        event_in(&mut a, "bg-turn", 1, "turn.started", background());
+        if acknowledged_first {
+            queued_ack(&mut a, "queue");
+        }
+        event_in(&mut a, "bg-turn", 2, "turn.completed", json!({"resultType":"cancelled","inputId":"bg"}));
+        let mut out = expire(&mut a, 1);
+        assert!(matches!(kinds(&out)[..], [AgentEvent::TurnEnded { outcome: TurnOutcome::Interrupted, .. }]));
+        if !acknowledged_first {
+            queued_ack(&mut a, "queue");
+        }
+        reply(&mut a, 5, snapshot());
+        out = expire(&mut a, 4);
+        assert!(matches!(kinds(&out)[..], [AgentEvent::CommandRejected { message: Some(key), reason: RejectReason::Busy, detail: Some(detail) }] if key.as_str() == "message" && detail == HELD), "{out:?}");
+        assert!(out.lines.is_empty());
+        assert!(!a.closed && a.is_idle());
+    }
+}
+
+#[test]
+fn acknowledged_message_may_start_late_but_not_never() {
+    let mut a = ready();
+    command(&mut a, send(settings()));
+    queued_ack(&mut a, "startNow");
+    assert!(expire(&mut a, 120).events.is_empty());
+    let out = expire(&mut a, 301);
+    assert!(matches!(kinds(&out)[..], [AgentEvent::MessageUnconfirmed { .. }, AgentEvent::Disconnected { .. }]));
+    assert!(out.lines.is_empty());
+}
+
+fn background_agent(a: &mut ZCode, seq: u64, status: &str) -> Outbox {
+    event(a, seq, "session.updated", json!({"taskId":"worker","toolCallId":"call","toolName":"Agent","taskKind":"subagent","childSessionId":"sub","status":status}))
+}
+
+fn child_permission() -> Value {
+    let mut v = permission(json!("server-9"));
+    v["params"]["turnId"] = json!("child");
+    v["params"]["origin"] = json!({"kind":"subagent","agentId":"worker","childSessionId":"sub","childTurnId":"child","parentTurnId":"turn","parentSessionId":"session"});
+    v
+}
+
+#[test]
+fn background_agent_can_ask_after_its_parent_turn_ended() {
+    for asked_during_turn in [false, true] {
+        let mut a = active();
+        background_agent(&mut a, 3, "running");
+        let mut asked = asked_during_turn.then(|| receive(&mut a, child_permission()));
+        event(&mut a, 4, "turn.completed", json!({"resultType":"success"}));
+        let ended = state(&mut a, "prompt_completed");
+        assert!(!ended.events.iter().any(|r| matches!(r.event, AgentEvent::ApprovalResolved { .. })));
+        assert!(a.is_idle());
+        let asked = asked.take().unwrap_or_else(|| receive(&mut a, child_permission()));
+        assert_eq!(asked.events[0].scope, Scope::Worker("worker".into()));
+        let request = approval(&asked);
+        assert!(request.operation.is_none());
+        assert!(!request.options.iter().any(|o| o.kind == ApprovalChoice::DenyAndStop));
+        let answer = command(&mut a, resolve(request.id, "allow_once"));
+        assert_eq!(answer.lines[0].only_during, None);
+        assert_eq!(frame(&answer)["id"], "server-9");
+        assert_eq!(frame(&answer)["result"]["decision"], "allow");
+    }
+}
+
+#[test]
+fn only_a_known_running_background_agent_can_ask_after_the_turn() {
+    for change in ["finished", "agent", "child", "turn", "session"] {
+        let mut a = active();
+        background_agent(&mut a, 3, "running");
+        event(&mut a, 4, "turn.completed", json!({"resultType":"success"}));
+        state(&mut a, "prompt_completed");
+        let mut v = child_permission();
+        match change {
+            "finished" => drop(background_agent(&mut a, 5, "completed")),
+            "agent" => v["params"]["origin"]["agentId"] = json!("stranger"),
+            "child" => v["params"]["origin"]["childSessionId"] = json!("other"),
+            "turn" => v["params"]["origin"]["parentTurnId"] = json!("old"),
+            _ => v["params"]["origin"]["parentSessionId"] = json!("other"),
+        }
+        assert_eq!(frame(&receive(&mut a, v))["result"]["decision"], "deny", "{change}");
+    }
+}
+
+#[test]
+fn late_agent_request_closes_when_answered_elsewhere_or_when_the_agent_ends() {
+    for resolved in [true, false] {
+        let mut a = active();
+        background_agent(&mut a, 3, "running");
+        event(&mut a, 4, "turn.completed", json!({"resultType":"success"}));
+        state(&mut a, "prompt_completed");
+        let id = approval(&receive(&mut a, child_permission())).id;
+        let out = if resolved { event(&mut a, 5, "permission.resolved", json!({"requestId":"perm","decision":"allow"})) } else { background_agent(&mut a, 5, "cancelled") };
+        assert!(matches!(kinds(&out)[..], [AgentEvent::ApprovalResolved { id: closed, resolution: ApprovalResolution::Withdrawn }] if *closed == id));
+        assert!(command(&mut a, resolve(id, "allow_once")).lines.is_empty());
+    }
+}
+
+#[test]
+fn optional_context_read_timeout_keeps_the_turn() {
+    let mut a = active();
+    let mut out = Outbox::default();
+    a.jobs(&json!([{"taskId":"job","status":"running"}]), &mut out);
+    assert!(a.refresh_context(CHAT, &mut out));
+    let out = expire(&mut a, 31);
+    assert!(!a.closed);
+    assert!(out.events.iter().any(|r| matches!(r.event, AgentEvent::ContextUnavailable)));
+    assert!(!out.events.iter().any(|r| matches!(r.event, AgentEvent::TurnEnded { .. } | AgentEvent::Disconnected { .. })));
+    assert!(reply(&mut a, 5, snapshot()).events.is_empty());
+    command(&mut a, AgentCommand::Interrupt { turn: "turn".into() });
+    assert!(expire(&mut a, 31).events.iter().any(|r| matches!(r.event, AgentEvent::Disconnected { .. })));
+}
+
+#[test]
+fn model_retries_are_shown_once_per_streak() {
+    let mut a = active();
+    let retry = |attempt: u64| json!({"type":"model_retry_scheduled","modelRequestSessionType":"main","attempt":attempt,"delayMs":2000,"reason":"rate_limited","statusCode":429,"message":"private-text"});
+    let first = event(&mut a, 3, "session.updated", retry(1));
+    assert!(matches!(kinds(&first)[..], [AgentEvent::Notice { severity: Severity::Warning, text, detail: Some(detail) }] if text.contains("ZCode") && text.contains("429") && !detail.contains("private-text")));
+    assert!(event(&mut a, 4, "session.updated", retry(2)).events.is_empty());
+    event(&mut a, 5, "model.streaming", json!({"kind":"text_delta","delta":"x"}));
+    assert_eq!(event(&mut a, 6, "session.updated", retry(1)).events.len(), 1);
+    event(&mut a, 7, "model.streaming", json!({"kind":"reasoning_delta","delta":"x"}));
+    let mut child = retry(1);
+    child["modelRequestSessionType"] = json!("subagent");
+    assert!(event(&mut a, 8, "session.updated", child).events.is_empty());
+}
+
+#[test]
+fn turn_usage_counts_the_main_agent_and_is_partial_with_subagents() {
+    for agents in [false, true] {
+        let mut a = active();
+        if agents {
+            event(&mut a, 3, "tool.updated", json!({"kind":"started","toolCallId":"c","toolName":"Agent","input":{"prompt":"x"}}));
+        }
+        let out = event(&mut a, 4, "turn.completed", json!({"resultType":"success","usage":{"source":"provider","inputTokens":2,"outputTokens":1,"totalTokens":3}}));
+        let usage = out.events.iter().find_map(|r| if let AgentEvent::TurnUsage { usage, .. } = &r.event { Some(*usage) } else { None }).unwrap();
+        assert_eq!(usage.usage_source, Some(UsageSource::MainAgent));
+        assert_eq!((usage.total, usage.partial), (Some(3), agents));
+    }
+}
+
+#[test]
+fn stop_that_loses_the_race_with_completion_is_silent() {
+    let noop = || json!({"status":"noop","reasonCode":"guard.stopTargetChanged"});
+    let stop = || AgentCommand::Interrupt { turn: "turn".into() };
+    let mut a = active();
+    command(&mut a, stop());
+    assert!(reply(&mut a, 5, noop()).events.is_empty());
+    event(&mut a, 3, "turn.completed", json!({"resultType":"success"}));
+    let late = command(&mut a, stop());
+    assert!(late.events.is_empty() && late.lines.is_empty());
+    assert!(matches!(kinds(&state(&mut a, "prompt_completed"))[..], [AgentEvent::TurnEnded { outcome: TurnOutcome::Completed, .. }]));
+    let mut a = active();
+    command(&mut a, stop());
+    event(&mut a, 3, "turn.completed", json!({"resultType":"success"}));
+    assert!(reply(&mut a, 5, json!({"status":"failed","reasonCode":"fault"})).events.is_empty());
+    let mut a = active();
+    command(&mut a, stop());
+    assert!(matches!(kinds(&reply(&mut a, 5, json!({"status":"failed","reasonCode":"fault"})))[..], [AgentEvent::InterruptRejected { .. }]));
+}
+
+fn compacting() -> (ZCode, String) {
+    let mut a = ready();
+    let wire = frame(&command(&mut a, AgentCommand::Compact));
+    let key = wire["params"]["commandId"].as_str().unwrap().to_owned();
+    reply(&mut a, 4, json!({"status":"accepted","commandId":key}));
+    let out = event(&mut a, 1, "turn.started", json!({"input":"/compact","inputId":key}));
+    assert!(matches!(kinds(&out)[..], [AgentEvent::TurnStarted { origin: TurnOrigin::Worker { .. }, .. }]));
+    (a, key)
+}
+
+#[test]
+fn compaction_can_be_stopped() {
+    let (mut a, key) = compacting();
+    assert!(expire(&mut a, 3600).events.is_empty());
+    let stop = frame(&command(&mut a, AgentCommand::Interrupt { turn: "turn".into() }));
+    assert_eq!(stop["params"]["type"], "stop");
+    assert_eq!(stop["params"]["payload"], json!({}));
+    event(&mut a, 2, "turn.completed", json!({"resultType":"cancelled","inputId":key}));
+    let out = state(&mut a, "session_compact_cancelled");
+    assert!(matches!(kinds(&out)[..], [AgentEvent::TurnEnded { outcome: TurnOutcome::Interrupted, .. }, AgentEvent::Compacting(false)]));
+    assert!(a.is_idle());
+}
+
+#[test]
+fn compaction_reports_success_and_its_own_failure() {
+    let (mut a, key) = compacting();
+    let out = event(&mut a, 2, "turn.completed", json!({"resultType":"success","response":"Compacted","inputId":key}));
+    assert!(out.events.is_empty());
+    let out = state(&mut a, "session_compacted");
+    assert!(matches!(kinds(&out)[..], [AgentEvent::HistoryBoundary { compacted: true, automatic: false }, AgentEvent::TurnEnded { outcome: TurnOutcome::Completed, .. }, AgentEvent::Compacting(false)]));
+    let (mut a, key) = compacting();
+    event(&mut a, 2, "turn.failed", json!({"inputId":key,"error":{"code":"invalid_model_request","message":"Provider rejected the model request."}}));
+    let out = state(&mut a, "session_compact_failed");
+    assert!(matches!(kinds(&out)[..], [AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { message }, .. }, AgentEvent::Compacting(false)] if message == COMPACT));
+    let mut a = ready();
+    command(&mut a, AgentCommand::Compact);
+    let out = state(&mut a, "session_compact_failed");
+    assert!(matches!(kinds(&out)[..], [AgentEvent::Compacting(false), AgentEvent::CommandRejected { detail: Some(detail), .. }] if detail == COMPACT));
+}
+
+#[test]
+fn outgoing_frames_are_ascii_with_exact_text() {
+    let mut a = ready();
+    let original = "Привет 🙂 \u{2028} \"quoted\" \\ é\n";
+    let mut input = send(settings());
+    if let AgentCommand::Send { text, .. } = &mut input {
+        *text = original.into();
+    }
+    let out = command(&mut a, input);
+    assert!(out.lines[0].bytes.is_ascii());
+    assert_eq!(frame(&out)["params"]["payload"]["text"], original);
+    assert!(String::from_utf8_lossy(&out.lines[0].bytes).contains("\\ud83d\\ude42"));
+}
+
+#[test]
+fn text_deltas_read_directly_match_the_general_parser() {
+    for (turn, seq, delta) in [("turn", 3, "plain"), ("turn", 3, "line\n\"🙂\" \u{1e}"), ("other", 3, "x"), ("turn", 2, "x"), ("turn", 3, "")] {
+        let line = encode(json!({"method":"session/event","params":{"sessionId":"session","turnId":turn,"seq":seq,"type":"model.streaming","payload":{"kind":"text_delta","delta":delta}}}));
+        let text = |out: &Outbox| out.events.iter().map(|r| if let AgentEvent::TextDelta { text, .. } = &r.event { text.to_string() } else { panic!("{out:?}") }).collect::<Vec<_>>();
+        let (mut fast, mut general) = (active(), active());
+        let (mut a, mut b) = (Outbox::default(), Outbox::default());
+        assert!(fast.text_frame(&line, &mut a));
+        general.receive(serde_json::from_slice(&line).unwrap(), &mut b);
+        assert_eq!(text(&a), text(&b));
+        assert_eq!(fast.last_seq, general.last_seq);
+    }
+    let mut a = active();
+    for line in [
+        json!({"id":1,"method":"session/event","params":{"sessionId":"session","turnId":"turn","seq":3,"type":"model.streaming","payload":{"kind":"text_delta","delta":"x"}}}),
+        json!({"method":"session/event","params":{"sessionId":"foreign","turnId":"turn","seq":3,"type":"model.streaming","payload":{"kind":"text_delta","delta":"x"}}}),
+    ] {
+        assert!(!a.text_frame(&encode(line), &mut Outbox::default()));
+    }
+}
+
 fn refusal(out: &Outbox) -> &str {
     let notices: Vec<_> = out.events.iter().filter_map(|r| if let AgentEvent::Notice { severity: Severity::Warning, text, .. } = &r.event { Some(text.as_str()) } else { None }).collect();
     assert_eq!(notices.len(), 1, "{out:?}");
@@ -689,4 +1001,68 @@ fn finished_edit_closes_its_card_before_the_turn_ends() {
     let out = event(&mut a, 5, "part.upserted", part.clone());
     assert!(matches!(&out.events[0].event, AgentEvent::EditChanges { changes, .. } if changes[0].diff.as_deref() == Some("@@ -0,0 +1,1 @@\n+x\n")));
     assert!(event(&mut a, 6, "part.upserted", part).events.is_empty());
+}
+
+fn elicitation() -> Value {
+    json!({"method":"interaction/requestUserInput","id":"server-7","params":{
+        "sessionId":"session","toolCallId":"mcp-elicit-1","toolName":"McpElicitation","requestId":"mcp-elicit-1",
+        "schema":{"interaction":"mcp_elicitation","serverName":"tracker"},
+        "questions":[{"header":"Issue","question":"Which project?","options":[{"label":"A","value":"a"}]}]
+    }})
+}
+
+#[test]
+fn mcp_question_without_a_turn_belongs_to_the_running_turn_of_this_session() {
+    let mut a = active();
+    let asked = receive(&mut a, elicitation());
+    let id = approval(&asked).id;
+    let answers = Answers(BTreeMap::from([("0".into(), vec!["A".into()])]));
+    let answer = command(&mut a, AgentCommand::ResolveApproval { id, option: "zcode-input".into(), answers, note: None });
+    assert_eq!(answer.lines[0].only_during, Some("turn".into()));
+    assert_eq!(frame(&answer)["result"]["content"]["answers"]["Which project?"], "a");
+
+    let mut idle = ready();
+    let out = receive(&mut idle, elicitation());
+    assert_eq!(frame(&out)["result"]["action"], "cancel");
+    assert!(refusal(&out).contains("outside the current turn"));
+
+    let mut foreign = elicitation();
+    foreign["params"]["sessionId"] = json!("foreign");
+    let out = receive(&mut active(), foreign);
+    assert_eq!(frame(&out)["result"]["action"], "cancel");
+    assert!(out.events.is_empty());
+
+    let mut ordinary = elicitation();
+    ordinary["params"]["toolName"] = json!("AskUserQuestion");
+    assert!(refusal(&receive(&mut active(), ordinary)).contains("outside the current turn"));
+}
+
+#[test]
+fn stale_request_is_declined_with_one_visible_reason() {
+    let mut a = active();
+    let mut stale = permission(json!("server-8"));
+    stale["params"]["turnId"] = json!("old");
+    let out = receive(&mut a, stale.clone());
+    assert_eq!(frame(&out)["result"]["decision"], "deny");
+    assert!(refusal(&out).contains("outside the current turn"));
+    stale["id"] = json!("server-9");
+    let again = receive(&mut a, stale);
+    assert_eq!(frame(&again)["id"], "server-9");
+    assert!(again.events.is_empty());
+}
+
+#[test]
+fn requests_from_a_turn_the_user_stopped_are_declined_quietly() {
+    for child in [false, true] {
+        let mut a = active();
+        command(&mut a, AgentCommand::Interrupt { turn: "turn".into() });
+        event(&mut a, 3, "turn.completed", json!({"resultType":"cancelled"}));
+        let request = if child { child_permission() } else { permission(json!("server-8")) };
+        let early = receive(&mut a, request.clone());
+        state(&mut a, "prompt_completed");
+        for out in [early, receive(&mut a, request)] {
+            assert_eq!(frame(&out)["result"]["decision"], "deny");
+            assert!(out.events.is_empty());
+        }
+    }
 }

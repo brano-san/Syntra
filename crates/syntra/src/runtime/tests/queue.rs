@@ -2595,3 +2595,69 @@ fn a_follow_up_that_arrives_after_the_first_turn_is_sent_only_when_that_turn_com
         }
     }
 }
+
+fn background_turn(e: &mut Engine, waiting: bool) {
+    let origin = if waiting { TurnOrigin::Unknown } else { TurnOrigin::Worker { id: "job".into() } };
+    event(e, A, AgentEvent::TurnStarted { turn: "background".into(), origin });
+    if waiting {
+        event(e, A, AgentEvent::BackgroundTurn { turn: "background".into(), id: Some("job".into()), pending: "msg".into() });
+    }
+}
+
+#[test]
+fn zcode_message_sent_as_a_background_turn_starts_keeps_its_place_and_the_queue() {
+    for queued_first in [false, true] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, ProviderKind::ZCode);
+        e.effect(Effect::Submit(submit(A)));
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        e.written(connection, Some("msg".into()));
+        if queued_first {
+            follow_up(&mut e, &log);
+        }
+        background_turn(&mut e, true);
+        if !queued_first {
+            follow_up_during(&mut e, &log, Some((connection, "background".into())));
+        }
+        assert_eq!(view(&log, A).pause, None);
+        finish(&mut e, A, "background", TurnOutcome::Completed);
+        assert_eq!(sends(&log), ["msg"]);
+        assert_eq!(view(&log, A).pause, None);
+        begin(&mut e, A, "own", "msg");
+        finish(&mut e, A, "own", TurnOutcome::Completed);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        assert_eq!(sends(&log), ["msg", "beta"]);
+        assert_eq!(e.sessions[&A].connection(), Some(connection));
+    }
+}
+
+#[test]
+fn zcode_message_rejected_behind_a_stopped_background_turn_pauses_the_queue() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::ZCode);
+    e.effect(Effect::Submit(submit(A)));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.written(connection, Some("msg".into()));
+    background_turn(&mut e, true);
+    follow_up_during(&mut e, &log, Some((connection, "background".into())));
+    e.command(CommandEnvelope { session: A, connection, command: AgentCommand::Interrupt { turn: "background".into() } });
+    assert_eq!(log.lines().last(), Some(&(connection, b"stop".to_vec())));
+    finish(&mut e, A, "background", TurnOutcome::Interrupted);
+    event(&mut e, A, AgentEvent::CommandRejected { message: Some("msg".into()), reason: RejectReason::Busy, detail: None });
+    assert_eq!(sends(&log), ["msg"]);
+    assert_eq!(view(&log, A).pause, Some(QueuePause::Stop));
+    assert_eq!(view(&log, A).items.len(), 1);
+    assert_eq!(e.sessions[&A].connection(), Some(connection));
+}
+
+#[test]
+fn zcode_queue_follows_a_background_turn_that_started_by_itself() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::ZCode);
+    background_turn(&mut e, false);
+    follow_up_during(&mut e, &log, Some((connection, "background".into())));
+    assert!(sends(&log).is_empty());
+    finish(&mut e, A, "background", TurnOutcome::Completed);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(sends(&log), ["beta"]);
+}

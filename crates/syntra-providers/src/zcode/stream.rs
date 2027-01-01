@@ -1,7 +1,21 @@
 use super::*;
+use crate::diagnostic::warnings;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    User,
+    Background,
+    Compaction,
+}
+
+pub(super) struct Agent {
+    pub turn: String,
+    pub child: String,
+}
 
 pub(super) struct Turn {
     pub id: NativeId,
+    pub kind: Kind,
     pub execution: Option<String>,
     pub terminal: Option<(TurnOutcome, Instant)>,
     pub tools: HashMap<String, Operation>,
@@ -11,7 +25,8 @@ pub(super) struct Turn {
     pub message_id: Option<String>,
     text: Option<NativeId>,
     emitted: bool,
-    input: NativeId,
+    retrying: bool,
+    input: Option<NativeId>,
 }
 
 impl Turn {
@@ -54,19 +69,28 @@ impl ZCode {
         }
         match field(state, "reason") {
             "prompt_completed" | "prompt_failed" => {
-                let Some((outcome, _)) = self.turn.as_mut().and_then(|turn| turn.terminal.take()) else {
-                    return;
-                };
-                self.finish(outcome, out);
-                self.refresh_context(self.session, out);
+                if self.settle(out) {
+                    self.refresh_context(self.session, out);
+                }
             }
-            "session_compacted" | "session_compact_cancelled" | "session_compact_failed" if self.compact_until.is_some() => {
-                self.compact_until = None;
-                self.emit(out, AgentEvent::Compacting(false));
-                if state["reason"] == "session_compacted" {
-                    self.emit(out, AgentEvent::HistoryBoundary { compacted: true, automatic: false });
-                } else if state["reason"] == "session_compact_failed" {
-                    self.reject(None, RejectReason::Refused, Some(MODEL), out);
+            reason @ ("session_compacted" | "session_compact_cancelled" | "session_compact_failed") if self.compaction.is_some() => {
+                if self.turn.as_ref().is_some_and(|turn| turn.kind == Kind::Compaction) {
+                    if !self.settle(out) {
+                        let outcome = match reason {
+                            "session_compacted" => TurnOutcome::Completed,
+                            "session_compact_cancelled" => TurnOutcome::Interrupted,
+                            _ => TurnOutcome::Failed { message: COMPACT.into() },
+                        };
+                        self.finish(outcome, out);
+                    }
+                } else {
+                    self.compaction = None;
+                    self.emit(out, AgentEvent::Compacting(false));
+                    if reason == "session_compacted" {
+                        self.emit(out, AgentEvent::HistoryBoundary { compacted: true, automatic: false });
+                    } else if reason == "session_compact_failed" {
+                        self.reject(None, RejectReason::Refused, Some(COMPACT), out);
+                    }
                 }
                 self.refresh_context(self.session, out);
             }
@@ -75,21 +99,27 @@ impl ZCode {
     }
 
     fn begin(&mut self, id: &str, payload: &Value, out: &mut Outbox) {
-        if self.turn.is_some() || !valid(id) {
+        if !valid(id) || self.turn.as_ref().is_some_and(|turn| turn.id.as_str() == id) {
             return;
         }
-        let Some((message, _)) = self.waiting.as_ref() else {
-            return;
-        };
-        if payload["inputId"] != message.as_str() {
-            return;
+        if !self.settle(out) {
+            self.finish(TurnOutcome::Unknown, out);
         }
-        let message = message.clone();
-        self.waiting = None;
-        self.materialized();
         let turn = NativeId::from(id);
+        let named = |value: &Value| value.as_str().filter(|id| valid(id)).map(NativeId::from);
+        let input = named(&payload["inputId"]);
+        let message = self.waiting.take_if(|waiting| input.as_ref() == Some(&waiting.key)).map(|waiting| waiting.key);
+        let kind = if message.is_some() {
+            Kind::User
+        } else if input.is_some() && input.as_ref() == self.compaction.as_ref().map(|(command, _)| command) {
+            Kind::Compaction
+        } else {
+            Kind::Background
+        };
+        self.materialized();
         self.turn = Some(Turn {
             id: turn.clone(),
+            kind,
             execution: payload["foregroundExecutionId"].as_str().filter(|s| valid(s)).map(str::to_owned),
             terminal: None,
             tools: HashMap::new(),
@@ -99,26 +129,39 @@ impl ZCode {
             message_id: payload["messageId"].as_str().filter(|s| valid(s)).map(str::to_owned),
             text: None,
             emitted: false,
-            input: message.clone(),
+            retrying: false,
+            input: input.clone(),
         });
-        self.emit(out, AgentEvent::SettingsApplied(self.spec.settings.clone()));
-        self.emit(out, AgentEvent::TurnStarted { turn, origin: TurnOrigin::User { message } });
+        if let Some(message) = message {
+            self.emit(out, AgentEvent::SettingsApplied(self.spec.settings.clone()));
+            return self.emit(out, AgentEvent::TurnStarted { turn, origin: TurnOrigin::User { message } });
+        }
+        let id = named(&payload["originMeta"]["workId"]).or(input).unwrap_or_else(|| turn.clone());
+        match self.waiting.as_ref().map(|waiting| waiting.key.clone()) {
+            Some(pending) => {
+                self.emit(out, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::Unknown });
+                self.emit(out, AgentEvent::BackgroundTurn { turn, id: Some(id), pending });
+            }
+            None => self.emit(out, AgentEvent::TurnStarted { turn, origin: TurnOrigin::Worker { id } }),
+        }
+    }
+
+    pub(super) fn text_delta(&mut self, delta: &str, out: &mut Outbox) {
+        let Some(turn) = self.turn.as_mut().filter(|turn| !delta.is_empty() && turn.kind != Kind::Compaction) else {
+            return;
+        };
+        turn.retrying = false;
+        let key = turn.text.get_or_insert_with(NativeId::unique).clone();
+        turn.emitted = true;
+        self.emit(out, AgentEvent::TextDelta { key, text: display_text(delta) });
     }
 
     fn model_stream(&mut self, payload: &Value, out: &mut Outbox) {
+        if let Some(turn) = &mut self.turn {
+            turn.retrying = false;
+        }
         match field(payload, "kind") {
-            "text_delta" => {
-                let delta = field(payload, "delta");
-                if delta.is_empty() {
-                    return;
-                }
-                let Some(turn) = &mut self.turn else {
-                    return;
-                };
-                let key = turn.text.get_or_insert_with(NativeId::unique).clone();
-                turn.emitted = true;
-                self.emit(out, AgentEvent::TextDelta { key, text: display_text(delta) });
-            }
+            "text_delta" => self.text_delta(field(payload, "delta"), out),
             "tool_call" => self.tool(payload, out),
             _ => {}
         }
@@ -128,12 +171,12 @@ impl ZCode {
         let Some(turn) = &mut self.turn else {
             return;
         };
-        if payload.get("inputId").is_some_and(|v| v != turn.input.as_str()) {
+        if payload.get("inputId").is_some_and(|v| turn.input.as_ref().is_some_and(|input| v != input.as_str())) {
             return;
         }
         let id = turn.id.clone();
         let response = field(payload, "response");
-        if !turn.emitted && !response.is_empty() && !failed {
+        if !turn.emitted && !response.is_empty() && !failed && turn.kind != Kind::Compaction {
             out.emit(self.session, Scope::Foreground, AgentEvent::TextFinished { key: NativeId::unique(), text: display_text(response) });
         }
         turn.close_text(self.session, out);
@@ -146,8 +189,8 @@ impl ZCode {
                 cache_write: usage["cacheWriteTokens"].as_u64(),
                 total: usage["totalTokens"].as_u64(),
                 reasoning: usage["reasoningTokens"].as_u64(),
-                usage_source: Some(UsageSource::ModelTotals),
-                partial: !usage["inputTokens"].is_u64() || !usage["outputTokens"].is_u64(),
+                usage_source: Some(UsageSource::MainAgent),
+                partial: !usage["inputTokens"].is_u64() || !usage["outputTokens"].is_u64() || turn.tools.values().any(|operation| operation.kind == OperationKind::SpawnAgent),
                 ..Default::default()
             };
             out.emit(self.session, Scope::Foreground, AgentEvent::TurnUsage { turn: id.clone(), usage });
@@ -160,24 +203,85 @@ impl ZCode {
                 if syntra_core::failure::FailureKind::classify(field(error, "message")) == syntra_core::failure::FailureKind::Quota {
                     out.emit(self.session, Scope::Foreground, AgentEvent::UsageLimit(UsageLimit { turn: id, account: None, limit_id: "zcode".into(), resets_at_ms: None, resumable: false, windows: vec![], blocking_ids: vec![] }));
                 }
-                TurnOutcome::Failed { message: failure(error).into() }
+                TurnOutcome::Failed { message: if turn.kind == Kind::Compaction { compaction_failure(error) } else { failure(error) }.into() }
             }
         };
-        turn.terminal = Some((outcome, Instant::now() + Duration::from_secs(3)));
-        self.clear_requests(out);
+        let grace = if turn.kind == Kind::Background { Duration::from_millis(500) } else { Duration::from_secs(3) };
+        turn.terminal = Some((outcome, Instant::now() + grace));
+        self.clear_requests(|agent| agent.is_none(), out);
+    }
+
+    pub(super) fn settle(&mut self, out: &mut Outbox) -> bool {
+        let Some((outcome, _)) = self.turn.as_mut().and_then(|turn| turn.terminal.take()) else { return false };
+        self.finish(outcome, out);
+        true
     }
 
     pub(super) fn finish(&mut self, outcome: TurnOutcome, out: &mut Outbox) {
-        self.clear_requests(out);
+        self.clear_requests(|agent| agent.is_none(), out);
         let Some(mut turn) = self.turn.take() else {
             return;
         };
         self.pending.retain(|_, (request, _)| !matches!(request,Request::Stop(id) if *id==turn.id));
         turn.edits.flush(self.session, out);
         turn.close_text(self.session, out);
-        if !self.closed {
-            self.emit(out, AgentEvent::TurnEnded { turn: turn.id, outcome });
+        if let Some(waiting) = &mut self.waiting {
+            waiting.held |= !matches!(outcome, TurnOutcome::Completed | TurnOutcome::Unknown);
+            waiting.deadline = Instant::now() + if waiting.queued && waiting.held { HOLD } else { ACKNOWLEDGED };
         }
+        if turn.kind != Kind::Compaction {
+            if let Some((_, deadline)) = &mut self.compaction {
+                *deadline = Instant::now() + ACKNOWLEDGED;
+            }
+            return self.end(turn.id, outcome, out);
+        }
+        if outcome == TurnOutcome::Completed {
+            self.emit(out, AgentEvent::HistoryBoundary { compacted: true, automatic: false });
+        }
+        self.end(turn.id, outcome, out);
+        if self.compaction.take().is_some() {
+            self.emit(out, AgentEvent::Compacting(false));
+        }
+    }
+
+    fn end(&self, turn: NativeId, outcome: TurnOutcome, out: &mut Outbox) {
+        if !self.closed {
+            self.emit(out, AgentEvent::TurnEnded { turn, outcome });
+        }
+    }
+
+    pub(super) fn advance(&mut self, seq: u64) -> bool {
+        let fresh = seq > self.last_seq;
+        self.last_seq = self.last_seq.max(seq);
+        fresh
+    }
+
+    pub(super) fn streaming(&self, turn: &str) -> bool {
+        self.turn.as_ref().is_some_and(|active| active.id.as_str() == turn && active.terminal.is_none())
+    }
+
+    fn agent(&mut self, turn: &str, payload: &Value, out: &mut Outbox) {
+        let Some(id) = payload["taskId"].as_str().filter(|id| valid(id)).map(NativeId::from) else { return };
+        let child = field(payload, "childSessionId");
+        if payload["status"] != "running" {
+            self.agents.remove(&id);
+            self.clear_requests(|agent| agent == Some(&id), out);
+        } else if valid(turn) && valid(child) && (self.agents.len() < 256 || self.agents.contains_key(&id)) {
+            self.agents.insert(id, Agent { turn: turn.into(), child: child.into() });
+        }
+    }
+
+    fn retry(&mut self, payload: &Value, out: &mut Outbox) {
+        let reason = field(payload, "reason");
+        if payload["modelRequestSessionType"] != "main" || matches!(reason, "reasoning_signature_repair" | "auth_refresh") {
+            return;
+        }
+        let Some(turn) = self.turn.as_mut().filter(|turn| turn.terminal.is_none() && !turn.retrying) else { return };
+        if self.pending.values().any(|(request, _)| matches!(request, Request::Stop(id) if *id == turn.id)) {
+            return;
+        }
+        turn.retrying = true;
+        self.emit(out, warnings::retry("ZCode", payload["statusCode"].as_u64(), Some(reason), payload["attempt"].as_u64(), payload["delayMs"].as_u64()));
     }
 
     pub(super) fn event(&mut self, event: &Value, out: &mut Outbox) {
@@ -188,10 +292,9 @@ impl ZCode {
             self.unread.malformed = self.unread.malformed.saturating_add(1);
             return;
         };
-        if seq <= self.last_seq {
+        if !self.advance(seq) {
             return;
         }
-        self.last_seq = seq;
         let payload = &event["payload"];
         let kind = field(event, "type");
         let turn_id = field(event, "turnId");
@@ -201,11 +304,21 @@ impl ZCode {
         if kind == "session.closed" {
             return self.disconnect(DisconnectReason::ProcessExited, LOST, out);
         }
+        if kind == "session.updated" && payload["taskKind"] == "subagent" {
+            return self.agent(turn_id, payload, out);
+        }
         if kind == "session.updated" && self.turn.as_ref().is_some_and(|t| t.id.as_str() == turn_id) {
-            self.file_changes(payload);
+            if payload["type"] == "model_retry_scheduled" {
+                self.retry(payload, out);
+            } else {
+                self.file_changes(payload);
+            }
             return;
         }
-        if !self.turn.as_ref().is_some_and(|t| t.id.as_str() == turn_id && t.terminal.is_none()) {
+        if !self.streaming(turn_id) {
+            if matches!(kind, "permission.resolved" | "userInput.resolved") {
+                self.withdraw(field(payload, "requestId"), out);
+            }
             return;
         }
         match kind {

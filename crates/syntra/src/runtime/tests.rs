@@ -1551,10 +1551,6 @@ fn approval_delivery_ignores_stale_writes_retries_and_competing_decisions_on_dis
                 e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
             }
             let request = approval_request(&mut e, connection, provider);
-            if provider == ProviderKind::ZCode {
-                let ticket = log.ticket(|w| matches!(w, Write::History { meta, .. } if meta.history.zcode_turn.is_some()));
-                ack(&mut e, ticket);
-            }
             let block = e.sessions[&A].state.status().approvals[0].block;
             let response = |id, choice| {
                 let option = request.options.iter().find(|o| o.kind == choice).unwrap().id.clone();
