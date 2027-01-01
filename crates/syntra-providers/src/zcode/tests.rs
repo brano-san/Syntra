@@ -750,3 +750,24 @@ fn outgoing_frames_are_ascii_with_exact_text() {
     assert_eq!(frame(&out)["params"]["payload"]["text"], original);
     assert!(String::from_utf8_lossy(&out.lines[0].bytes).contains("\\ud83d\\ude42"));
 }
+
+#[test]
+fn text_deltas_read_directly_match_the_general_parser() {
+    for (turn, seq, delta) in [("turn", 3, "plain"), ("turn", 3, "line\n\"🙂\" \u{1e}"), ("other", 3, "x"), ("turn", 2, "x"), ("turn", 3, "")] {
+        let line = encode(json!({"method":"session/event","params":{"sessionId":"session","turnId":turn,"seq":seq,"type":"model.streaming","payload":{"kind":"text_delta","delta":delta}}}));
+        let text = |out: &Outbox| out.events.iter().map(|r| if let AgentEvent::TextDelta { text, .. } = &r.event { text.to_string() } else { panic!("{out:?}") }).collect::<Vec<_>>();
+        let (mut fast, mut general) = (active(), active());
+        let (mut a, mut b) = (Outbox::default(), Outbox::default());
+        assert!(fast.text_frame(&line, &mut a));
+        general.receive(serde_json::from_slice(&line).unwrap(), &mut b);
+        assert_eq!(text(&a), text(&b));
+        assert_eq!(fast.last_seq, general.last_seq);
+    }
+    let mut a = active();
+    for line in [
+        json!({"id":1,"method":"session/event","params":{"sessionId":"session","turnId":"turn","seq":3,"type":"model.streaming","payload":{"kind":"text_delta","delta":"x"}}}),
+        json!({"method":"session/event","params":{"sessionId":"foreign","turnId":"turn","seq":3,"type":"model.streaming","payload":{"kind":"text_delta","delta":"x"}}}),
+    ] {
+        assert!(!a.text_frame(&encode(line), &mut Outbox::default()));
+    }
+}

@@ -43,6 +43,32 @@ struct Frame {
     error: Option<Value>,
 }
 
+#[derive(Deserialize)]
+struct TextFrame<'a> {
+    id: Option<serde::de::IgnoredAny>,
+    method: &'a str,
+    #[serde(borrow)]
+    params: TextEvent<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TextEvent<'a> {
+    session_id: &'a str,
+    turn_id: &'a str,
+    seq: u64,
+    r#type: &'a str,
+    #[serde(borrow)]
+    payload: TextDelta<'a>,
+}
+
+#[derive(Deserialize)]
+struct TextDelta<'a> {
+    kind: &'a str,
+    #[serde(borrow)]
+    delta: std::borrow::Cow<'a, str>,
+}
+
 struct Waiting {
     key: NativeId,
     deadline: Instant,
@@ -527,6 +553,21 @@ impl ZCode {
         replies.chain(next.filter(|_| self.turn.is_none())).min()
     }
 
+    fn text_frame(&mut self, line: &[u8], out: &mut Outbox) -> bool {
+        const MARK: &[u8] = b"\"text_delta\"";
+        if !self.ready || line.len() > 4096 || !line.windows(MARK.len()).any(|part| part == MARK) {
+            return false;
+        }
+        let Ok(TextFrame { id: None, method: "session/event", params }) = serde_json::from_slice::<TextFrame>(line) else { return false };
+        if params.r#type != "model.streaming" || params.payload.kind != "text_delta" || self.external.as_ref().is_none_or(|id| id.as_str() != params.session_id) {
+            return false;
+        }
+        if self.advance(params.seq) && self.streaming(params.turn_id) {
+            self.text_delta(&params.payload.delta, out);
+        }
+        true
+    }
+
     fn receive(&mut self, frame: Frame, out: &mut Outbox) {
         if let Some(method) = frame.method {
             if !frame.id.is_null() {
@@ -628,6 +669,9 @@ impl Adapter for ZCode {
     }
     fn line(&mut self, _: i64, line: &[u8], out: &mut Outbox) {
         if self.closed || line.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        if self.text_frame(line, out) {
             return;
         }
         if line.len() <= 32 << 20 {
