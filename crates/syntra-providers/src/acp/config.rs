@@ -356,6 +356,7 @@ impl AcpAdapter {
                 let mut turn = stream::Turn::new(prompt.message, self.config.settings.permissions);
                 turn.slash = prompt.slash;
                 self.turn = Some(turn);
+                self.prompted = true;
                 self.call(Request::Prompt, "session/prompt", params, out)
             }
             other => self.reject(out, Some(prompt.message), RejectReason::Refused, Some(other.err().unwrap_or(MISMATCH))),

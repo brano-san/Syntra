@@ -361,12 +361,18 @@ fn every_agent_uses_isolated_stdio_and_survives_two_turns_in_session_state() {
             }
             apply(result(&mut a, json!({"stopReason":"end_turn"})));
             assert!(result(&mut a, json!({"stopReason":"end_turn"})).events.is_empty());
-            assert!(update(&mut a, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"late"}})).events.is_empty());
+            assert!(a.is_idle());
+            apply(update(&mut a, told("late")));
+            assert!(!a.is_idle());
+            let mut settled = Outbox::default();
+            let end = a.response_deadline().unwrap();
+            a.expire_response(end, &mut settled);
+            apply(settled);
             assert!(a.is_idle());
         }
-        assert_eq!(state.status().finished_turns, 2);
+        assert_eq!(state.status().finished_turns, 4);
         let answers = state.transcript().live().filter_map(|b| if let Body::Assistant { text, complete: true, .. } = &b.body { Some(text.as_str()) } else { None }).collect::<Vec<_>>();
-        assert_eq!(answers, ["ok0", "ok1"]);
+        assert_eq!(answers, ["ok0", "late", "ok1", "late"]);
     }
 }
 
@@ -1862,6 +1868,50 @@ fn each_acp_agent_can_explain_warnings_and_refusals_without_exposing_inputs() {
 
 fn told(text: &str) -> Value {
     json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}})
+}
+
+#[test]
+fn every_agent_shows_work_that_arrives_after_its_turn() {
+    for &agent in AcpAgent::ALL {
+        let (mut a, _) = ready(agent, config("ollama/qwen:14b"));
+        let sent = command(&mut a, send(Some("ollama/qwen:14b")));
+        a.written(sent.lines[0].message.as_ref().unwrap(), &mut Outbox::default());
+        update(&mut a, told("first"));
+        result_frame(&mut a);
+        let mut state = SessionState::new(SID, Default::default());
+        state.connecting(LINK);
+        for event in update(&mut a, told("later")).events.into_iter().chain(frame(&mut a, permission(json!(3))).events) {
+            assert!(state.apply(SessionEvent { session: event.session, scope: event.scope, event: event.event, connection: LINK, at_ms: 1 }));
+        }
+        assert_eq!(state.status().approvals.len(), 1, "{agent:?}");
+        assert!(matches!(state.status().turn.as_ref().unwrap().origin, TurnOrigin::Worker { .. }));
+        assert!(a.response_deadline().is_none());
+        assert!(command(&mut a, send(None)).lines.is_empty());
+    }
+}
+
+#[test]
+fn replay_that_trails_a_loaded_session_is_not_output() {
+    let mut a = AcpAdapter::new(AcpAgent::Kimi, LINK, SID, SessionSpec { open: Open::Resume("chat".into()), ..spec() });
+    assert_eq!(wire(&initialize(&mut a, json!({"loadSession":true})))["method"], "session/load");
+    assert!(update(&mut a, told("history")).events.is_empty());
+    result(&mut a, json!({}));
+    assert!(update(&mut a, told("history")).events.is_empty());
+    assert!(a.is_idle());
+    let sent = command(&mut a, send(None));
+    a.written(sent.lines[0].message.as_ref().unwrap(), &mut Outbox::default());
+    result_frame(&mut a);
+    assert!(!update(&mut a, told("new")).events.is_empty());
+}
+
+#[test]
+fn late_subagent_output_of_a_finished_parent_opens_no_turn() {
+    let mut a = active();
+    result_frame(&mut a);
+    let mut child = told("child");
+    child["_meta"] = json!({"parentToolCallId":"gone","agent":{"kind":"subagent"}});
+    assert!(update(&mut a, child).events.is_empty());
+    assert!(a.is_idle());
 }
 
 #[test]

@@ -376,6 +376,98 @@ fn expire(a: &mut AntigravityAdapter) -> Outbox {
 }
 
 #[test]
+fn work_after_a_turn_opens_an_agent_turn_and_asks_the_user() {
+    let mut a = finished(PermissionMode::Ask);
+    let late = say(&mut a, None, "background task finished");
+    assert!(matches!(&late.events[0].event, AgentEvent::TurnStarted { origin: TurnOrigin::Worker { .. }, .. }));
+    assert!(!late.events.iter().any(|e| matches!(e.event, AgentEvent::MessageAccepted { .. })));
+    assert!(late.events.iter().any(|e| matches!(&e.event, AgentEvent::TextDelta { text, .. } if &**text == "background task finished")));
+    let quiet = a.response_deadline().unwrap();
+    assert!(quiet <= Instant::now() + Duration::from_secs(10));
+    let tool = session_update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"bg","kind":"execute","title":"run","rawInput":{"command":"echo"},"status":"in_progress"}));
+    assert!(tool.events.iter().any(|e| matches!(e.event, AgentEvent::OperationStarted { .. })));
+    assert!(a.response_deadline().unwrap() > quiet + Duration::from_secs(60));
+    let ask = frame(&mut a, command_request(77, "bg"));
+    assert!(ask.lines.is_empty());
+    let id = requested(&ask).unwrap().id;
+    assert!(a.response_deadline().is_none() && !a.is_idle());
+    let allow = command(&mut a, AgentCommand::ResolveApproval { id, option: "y".into(), answers: Answers::default(), note: None });
+    assert_eq!(wire(&allow)["result"]["outcome"]["optionId"], "y");
+    let busy = command(&mut a, send(PermissionMode::Ask));
+    assert!(matches!(busy.events[0].event, AgentEvent::CommandRejected { reason: RejectReason::Busy, .. }));
+    assert!(steer(&mut a, "second", "clarify").lines.is_empty());
+    session_update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"bg","status":"completed"}));
+    let end = expire(&mut a);
+    assert!(matches!(end.events.last().unwrap().event, AgentEvent::TurnEnded { outcome: TurnOutcome::Completed, .. }));
+    assert!(a.is_idle() && a.response_deadline().is_none());
+    assert_eq!(wire(&command(&mut a, send(PermissionMode::Ask)))["method"], "session/prompt");
+}
+
+#[test]
+fn a_permission_alone_opens_an_agent_turn_even_for_a_tool_left_running() {
+    let mut a = active();
+    session_update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"left","kind":"execute","title":"run","rawInput":{"command":"echo"},"status":"in_progress"}));
+    session_update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"done","kind":"execute","title":"run","rawInput":{"command":"echo"},"status":"completed"}));
+    reply(&mut a, json!({"stopReason":"end_turn"}));
+    let ask = frame(&mut a, command_request(5, "left"));
+    assert!(matches!(ask.events[0].event, AgentEvent::TurnStarted { .. }));
+    let id = requested(&ask).unwrap().id;
+    let turn = a.acp.turn.as_ref().unwrap().id.clone();
+    let stop = command(&mut a, AgentCommand::Interrupt { turn });
+    let lines = stop.lines.iter().map(|line| serde_json::from_slice::<Value>(&line.bytes).unwrap()).collect::<Vec<_>>();
+    assert_eq!(lines[0]["method"], "session/cancel");
+    assert_eq!(lines[1]["result"]["outcome"]["outcome"], "cancelled");
+    assert!(stop.events.iter().any(|e| matches!(&e.event, AgentEvent::ApprovalResolved { id: closed, resolution: ApprovalResolution::Withdrawn } if *closed == id)));
+    assert!(a.response_deadline().unwrap() <= Instant::now() + Duration::from_secs(2));
+    let end = expire(&mut a);
+    assert!(matches!(end.events.last().unwrap().event, AgentEvent::TurnEnded { outcome: TurnOutcome::Interrupted, .. }));
+    assert!(requested(&frame(&mut a, command_request(6, "done"))).is_none());
+}
+
+#[test]
+fn trailing_bookkeeping_after_a_turn_opens_nothing() {
+    let mut a = active();
+    session_update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"left","kind":"execute","title":"run","rawInput":{"command":"echo"},"status":"in_progress"}));
+    reply(&mut a, json!({"stopReason":"end_turn"}));
+    for update in [
+        json!({"sessionUpdate":"plan","entries":[{"content":"Done","status":"completed"}]}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"left","status":"completed"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"left","title":"run","status":"completed"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"unknown","status":"completed"}),
+        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n"}}),
+        json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"echo"}}),
+    ] {
+        assert!(session_update(&mut a, update.clone()).events.is_empty(), "{update}");
+    }
+    assert!(a.is_idle());
+}
+
+#[test]
+fn background_work_during_settings_is_kept_until_the_prompt_is_written() {
+    for accepted in [true, false] {
+        let mut a = finished(PermissionMode::Ask);
+        let setting = command(&mut a, send(PermissionMode::Plan));
+        assert_eq!(wire(&setting)["params"]["value"], "plan");
+        assert!(say(&mut a, None, "late").events.is_empty());
+        let held = frame(&mut a, command_request(8, "bg"));
+        assert!(held.events.is_empty() && held.lines.is_empty());
+        let answered = reply(&mut a, options("alpha", "low", if accepted { "plan" } else { "default" }));
+        let mut shown = Outbox::default();
+        if accepted {
+            assert_eq!(wire(&answered)["method"], "session/prompt");
+            a.written(&NativeId::from("first"), &mut shown);
+        } else {
+            assert!(answered.events.iter().any(|e| matches!(e.event, AgentEvent::CommandRejected { .. })));
+            shown = answered;
+        }
+        assert!(shown.events.iter().any(|e| matches!(&e.event, AgentEvent::TextDelta { text, .. } if &**text == "late")));
+        assert!(requested(&shown).is_some());
+        let agent = shown.events.iter().any(|e| matches!(e.event, AgentEvent::TurnStarted { origin: TurnOrigin::Worker { .. }, .. }));
+        assert_eq!(agent, !accepted);
+    }
+}
+
+#[test]
 fn late_steering_reply_is_accepted_within_a_bounded_wait() {
     let mut a = active();
     let sent = steer(&mut a, "clarify", "clarify");

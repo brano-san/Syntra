@@ -386,7 +386,7 @@ impl AcpAdapter {
             return;
         }
         self.remember_rpc(rpc, out);
-        if self.probe || !self.same_session(params) || self.turn.as_ref().is_none_or(|t| t.cancelling) {
+        if self.probe || !self.same_session(params) || !self.accepts_requests() {
             out.write_urgent(self.session, None, cancelled(rpc, is_form));
             return;
         }
@@ -398,6 +398,8 @@ impl AcpAdapter {
             out.write_urgent(self.session, None, invalid(rpc, -32602));
             return;
         }
+        self.open_background();
+        self.touch();
         self.begin(out);
         let tool = &params["toolCall"];
         let Some(scope) = self.scope(if is_form { params } else { tool }, out) else {
@@ -497,6 +499,7 @@ impl AcpAdapter {
                 tool.denied = true
             }
         }
+        self.touch();
         let bytes = encode(json!({"jsonrpc":"2.0","id":p.rpc,"result":result}));
         self.remember_rpc(&p.rpc, out);
         self.approvals.queued.insert(p.rpc.clone(), p.operation);
@@ -513,6 +516,7 @@ impl AcpAdapter {
         }
         let Some(id) = self.approvals.active.iter().find_map(|(&id, p)| (p.rpc == *rpc).then_some(id)) else { return };
         if let Some(p) = self.approvals.active.remove(&id) {
+            self.touch();
             out.emit(self.session, p.scope, AgentEvent::ApprovalResolved { id, resolution: ApprovalResolution::Withdrawn });
             out.write_urgent(self.session, None, invalid(rpc, -32800));
         }

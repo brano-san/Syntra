@@ -7,6 +7,7 @@ pub(super) struct Turn {
     pub started: bool,
     pub slash: Option<(String, u64)>,
     pub cancelling: bool,
+    pub activity: Option<Instant>,
     pub access: PermissionMode,
     pub tools: HashMap<String, tools::Tool>,
     pub(super) streams: HashMap<Scope, Stream>,
@@ -35,7 +36,7 @@ impl Stream {
 
 impl Turn {
     pub(super) fn new(message: NativeId, access: PermissionMode) -> Self {
-        Self { id: NativeId::unique(), message, slash: None, started: false, cancelling: false, access, tools: HashMap::new(), streams: HashMap::new(), children: HashMap::new(), compactions: HashSet::new(), retrying: false }
+        Self { id: NativeId::unique(), message, slash: None, started: false, cancelling: false, activity: None, access, tools: HashMap::new(), streams: HashMap::new(), children: HashMap::new(), compactions: HashSet::new(), retrying: false }
     }
 }
 
@@ -50,7 +51,7 @@ fn context(v: &Value) -> Option<ContextUsage> {
     Some(ContextUsage { used_tokens: v["used"].as_u64()?, window_tokens: v["size"].as_u64().filter(|n| *n > 0) })
 }
 
-fn parent_update(v: &Value) -> bool {
+pub(super) fn parent_update(v: &Value) -> bool {
     let meta = &v["_meta"];
     meta["opencode/child-session"].is_null() && meta["parentToolCallId"].is_null() && meta["agent"]["kind"] != "subagent"
 }
@@ -102,8 +103,13 @@ impl AcpAdapter {
         if let Some(turn) = self.turn.as_mut().filter(|t| !t.started) {
             turn.started = true;
             self.notices.clear();
-            out.emit(self.session, Scope::Foreground, AgentEvent::MessageAccepted { key: turn.message.clone() });
-            out.emit(self.session, Scope::Foreground, AgentEvent::TurnStarted { turn: turn.id.clone(), origin: TurnOrigin::User { message: turn.message.clone() } });
+            let origin = if turn.activity.is_some() {
+                TurnOrigin::Worker { id: turn.message.clone() }
+            } else {
+                out.emit(self.session, Scope::Foreground, AgentEvent::MessageAccepted { key: turn.message.clone() });
+                TurnOrigin::User { message: turn.message.clone() }
+            };
+            out.emit(self.session, Scope::Foreground, AgentEvent::TurnStarted { turn: turn.id.clone(), origin });
             if let Some(model) = &self.config.settings.model {
                 self.emit(out, AgentEvent::EffectiveModel(model.clone()));
             }
@@ -185,9 +191,10 @@ impl AcpAdapter {
                 _ => {}
             }
         }
-        if self.turn.is_none() {
+        if !self.wake(v) {
             return;
         }
+        self.touch();
         self.begin(out);
         let Some(scope) = self.scope(v, out) else { return };
         let Some(turn) = self.turn.as_mut() else { return };
@@ -274,6 +281,9 @@ impl AcpAdapter {
             return;
         }
         active.cancelling = true;
+        if let Some(activity) = active.activity.as_mut() {
+            *activity = Instant::now();
+        }
         self.deadline = None;
         out.write_urgent(self.session, Some(turn), encode(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.external}})));
         self.cancel_requests(true, out)
@@ -327,6 +337,7 @@ impl AcpAdapter {
             stream.close(self.session, &scope, out)
         }
         let status = if outcome == TurnOutcome::Interrupted { OperationStatus::Cancelled } else { OperationStatus::Unknown };
+        self.detached_tools = if outcome == TurnOutcome::Completed { turn.tools.iter().filter(|(_, tool)| !tool.denied).map(|(raw, _)| raw.clone()).collect() } else { HashSet::new() };
         for (raw, tool) in turn.tools {
             self.completed_tools.insert(raw);
             out.emit(self.session, tool.scope.clone(), tool.finish(status));

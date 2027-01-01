@@ -11,6 +11,7 @@ pub(super) use modes::Modes;
 
 pub(super) const WRONG_CLI: &str = phrase!("The selected CLI did not identify itself as Antigravity ACP Server. Check its path and version.", "Выбранный CLI не представился как Antigravity ACP Server. Проверьте путь и версию.");
 pub(super) const NO_PROBE: &str = phrase!("This Antigravity version cannot check sessions without opening a new chat. Update the CLI.", "Эта версия Antigravity не может проверить сессии без создания чата. Обновите CLI.");
+const BACKGROUND_STEER: &str = phrase!("The agent is finishing background work. Queue the message.", "Агент завершает фоновую работу. Добавьте сообщение в очередь.");
 const STEER_GRACE: Duration = Duration::from_secs(5);
 const UNSUPPORTED_STEER: &str = phrase!("This Antigravity version does not have verified steering support. Queue the message.", "Для этой версии Antigravity не подтверждена поддержка уточнений во время ответа. Добавьте сообщение в очередь.");
 const MEDIA: &str = phrase!("Antigravity cannot use this attachment. Check the file type, environment and CLI capabilities.", "Antigravity не может использовать это вложение. Проверьте тип файла, среду и возможности CLI.");
@@ -122,6 +123,10 @@ impl AntigravityAdapter {
         };
         if !acp.capabilities.steer {
             acp.reject(out, Some(message), RejectReason::Unsupported, Some(UNSUPPORTED_STEER));
+            return;
+        }
+        if active.activity.is_some() {
+            acp.reject(out, Some(message), RejectReason::Busy, Some(BACKGROUND_STEER));
             return;
         }
         if active.slash.is_some() || claude_slash_name(text.trim_start()).is_some() {
