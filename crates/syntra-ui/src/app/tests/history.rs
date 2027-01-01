@@ -980,7 +980,7 @@ fn an_unavailable_reviewer_stays_listed_with_the_reason() {
     assert_eq!(reviewer(&a).action, Action::PeerReview(id, ProviderKind::Claude));
     a.settings.claude = false;
     let row = reviewer(&a);
-    assert_eq!((row.action, row.value.as_deref()), (Action::Disabled, Some("Off")));
+    assert_eq!((row.action, row.value.as_deref()), (Action::Disabled, Some("Turned off")));
     assert!(row.detail.contains("Settings → Providers"));
     a.settings.claude = true;
     a.projects[0].archived = true;

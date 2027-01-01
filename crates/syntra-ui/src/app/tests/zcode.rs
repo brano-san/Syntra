@@ -181,7 +181,7 @@ fn a_zcode_message_without_a_usable_model_keeps_its_text_and_explains_why() {
 
 #[test]
 fn an_unselected_zcode_model_is_named_without_an_effort() {
-    for (language, name) in [(Language::Russian, "Выберите модель"), (Language::English, "Choose model")] {
+    for (language, name) in [(Language::Russian, "Выбрать модель"), (Language::English, "Choose model")] {
         let mut a = scene(0);
         a.settings.language = language;
         a.settings.zcode = true;

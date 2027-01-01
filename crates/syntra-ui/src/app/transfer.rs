@@ -137,7 +137,7 @@ impl App {
                     return Item::new(name, Action::PeerReview(id, provider));
                 }
                 let (reason, hint) = if !self.settings.enabled(provider) {
-                    (say("Off", "Выключен"), say("Turn this provider on in Settings → Providers.", "Включите провайдера в разделе «Настройки → Провайдеры»."))
+                    (say("Turned off", "Выключен"), say("Turn this provider on in Settings → Providers.", "Включите провайдера в разделе «Настройки → Провайдеры»."))
                 } else if self.settings.hidden_logins.contains(&scope) || !self.settings.accepts_login(&scope) {
                     (say("No profile", "Нет профиля"), say("Restore or add a profile in Settings → Accounts.", "Верните или добавьте профиль в разделе «Настройки → Аккаунты»."))
                 } else {

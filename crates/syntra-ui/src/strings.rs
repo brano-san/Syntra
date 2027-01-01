@@ -407,7 +407,7 @@ ModelProviderNeeded:"API-key provider needed","Нужен провайдер с 
 ModelProviderHelp:"ZCode has no model provider with an API key here, so the model list is empty. Add one in ZCode in this environment, then check again. A ZCode account alone gives Syntra no models.","В ZCode нет провайдера моделей с ключом API, поэтому список моделей пуст. Добавьте его в ZCode в этой среде и проверьте снова. Одного аккаунта ZCode для Syntra недостаточно.";
 ModelProviderGuide:"How to add a provider in ZCode…","Как добавить провайдера в ZCode…";
 CheckAgain:"Check again","Проверить снова";
-PickModel:"Choose model","Выберите модель";
+PickModel:"Choose model","Выбрать модель";
 LastKnown:"last known","последняя";
 UnverifiedModel:"Model not verified","Модель не проверена";
 Login:"Sign in on this target, then reconnect","Войдите в этой среде и переподключитесь";
