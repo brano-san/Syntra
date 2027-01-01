@@ -52,13 +52,22 @@ fn options(params: &Value) -> Option<Vec<ApprovalOption>> {
             "reject_always" => ApprovalChoice::DenyAlways,
             _ => continue,
         };
+        let repeats = |name: &str| {
+            let words = name.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase();
+            match kind {
+                ApprovalChoice::AllowOnce => matches!(words.as_str(), "allow" | "allow once" | "once" | "yes" | "approve" | "approve once"),
+                ApprovalChoice::Deny => matches!(words.as_str(), "deny" | "deny once" | "reject" | "reject once" | "no" | "decline"),
+                _ => matches!(words.as_str(), "always deny" | "deny always" | "always reject" | "reject always"),
+            }
+        };
         let Some(name) = identifier(field(option, "name")) else {
             if kind == ApprovalChoice::DenyAlways {
                 continue;
             }
             return None;
         };
-        choices.push(ApprovalOption { id: id.into(), kind, detail: Some(name.into()) });
+        let detail = (!repeats(name)).then(|| name.to_owned());
+        choices.push(ApprovalOption { id: id.into(), kind, detail });
     }
     (choices.len() <= 8 && choices.iter().any(|o| matches!(o.kind, ApprovalChoice::Deny | ApprovalChoice::DenyAlways))).then_some(choices)
 }

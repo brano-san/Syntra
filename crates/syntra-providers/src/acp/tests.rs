@@ -1863,3 +1863,26 @@ fn each_acp_agent_can_explain_warnings_and_refusals_without_exposing_inputs() {
 fn told(text: &str) -> Value {
     json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}})
 }
+
+#[test]
+fn approval_labels_repeat_only_when_they_add_information() {
+    for (kind, name, shown) in [
+        ("allow_once", "Allow once", false),
+        ("allow_once", "Allow", false),
+        ("allow_once", "Allow once for src/", true),
+        ("reject_once", "Deny once", false),
+        ("reject_once", "Reject", false),
+        ("reject_once", "Reject and explain", true),
+        ("reject_always", "Always deny", false),
+    ] {
+        let mut a = active();
+        let mut req = permission(json!(1));
+        let mut choices = vec![json!({"optionId":"x","kind":kind,"name":name})];
+        if kind == "allow_once" {
+            choices.push(json!({"optionId":"no","kind":"reject_once","name":"Reject"}));
+        }
+        req["params"]["options"] = json!(choices);
+        let out = frame(&mut a, req);
+        assert_eq!(question(&out).options[0].detail.as_deref(), shown.then_some(name), "{name}");
+    }
+}
