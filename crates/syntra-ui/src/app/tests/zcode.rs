@@ -134,14 +134,14 @@ fn zcode_is_labelled_as_a_preview_in_the_provider_list() {
 
 #[test]
 fn a_zcode_message_with_a_saved_model_is_handed_over_once_while_the_catalogue_loads() {
-    for state in [None, Some(ProviderSetup::Checking), Some(ProviderSetup::Unknown)] {
+    for (state, awaiting_catalog) in [None, Some(ProviderSetup::Checking), Some(ProviderSetup::Unknown)].into_iter().flat_map(|state| [(state.clone(), false), (state, true)]) {
         let mut a = scene(0);
         a.settings.zcode = true;
         let mut cx = Window::default();
         let id = a.current().unwrap();
         let c = a.chats.get_mut(&id).unwrap();
         c.meta.provider = Z;
-        c.meta.settings = ProviderSettings { model: Some(MODEL.into()), ..Default::default() };
+        c.meta.settings = ProviderSettings { model: Some(MODEL.into()), awaiting_catalog, ..Default::default() };
         a.setup.remove(&(Z, Target::Local, None));
         if let Some(state) = state {
             a.setup.insert((Z, Target::Local, None), state);
@@ -153,8 +153,9 @@ fn a_zcode_message_with_a_saved_model_is_handed_over_once_while_the_catalogue_lo
         frame(&mut a, 1060.);
         key(&mut a, &mut cx, Key::Enter, Mods::NONE);
         assert!(a.popup.is_none());
-        let sent = a.take_effects().into_iter().filter(|e| matches!(e, Effect::Submit(s) if s.session == id && s.text.as_ref() == "once" && s.settings.model.as_deref() == Some(MODEL))).count();
+        let sent = a.take_effects().into_iter().filter(|e| matches!(e, Effect::Submit(s) if s.session == id && s.text.as_ref() == "once" && s.settings.model.as_deref() == Some(MODEL) && !s.settings.awaiting_catalog)).count();
         assert_eq!(sent, 1);
+        assert!(!a.chats[&id].meta.settings.awaiting_catalog);
     }
 }
 

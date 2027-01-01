@@ -234,6 +234,15 @@ impl App {
         let settings = &c.meta.settings;
         let missing = c.meta.provider == ProviderKind::ZCode && models.iter().all(|m| m.unavailable);
         if missing && settings.model.is_some() && self.catalogue_loading(&c.meta) {
+            if settings.awaiting_catalog {
+                if let Some(c) = self.chats.get_mut(&id) {
+                    c.meta.settings.awaiting_catalog = false;
+                    if c.persisted {
+                        c.saving_settings += 1;
+                        self.effects.push(Effect::EditSession { session: id, edit: SessionEdit::Settings(c.meta.settings.clone()) });
+                    }
+                }
+            }
             return true;
         }
         if (settings.awaiting_catalog || missing) && self.catalogue_loading(&c.meta) {

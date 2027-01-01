@@ -730,6 +730,16 @@ fn compaction_can_be_stopped() {
 }
 
 #[test]
+fn a_missing_or_malformed_key_asks_to_check_the_key() {
+    for error in [json!({"code":"provider_not_configured","message":"x"}), json!({"code":"unknown","message":"Model provider is missing an API key, or the API key format is invalid."})] {
+        let mut a = active();
+        event(&mut a, 3, "turn.failed", json!({"error":error}));
+        let out = state(&mut a, "prompt_failed");
+        assert!(matches!(kinds(&out)[..], [AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { message }, .. }] if message == AUTH), "{out:?}");
+    }
+}
+
+#[test]
 fn compaction_reports_success_and_its_own_failure() {
     let (mut a, key) = compacting();
     let out = event(&mut a, 2, "turn.completed", json!({"resultType":"success","response":"Compacted","inputId":key}));

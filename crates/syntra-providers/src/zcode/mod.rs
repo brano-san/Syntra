@@ -202,7 +202,7 @@ fn catalog(settings: &Value) -> Vec<Model> {
 fn failure(error: &Value) -> &'static str {
     let code = field(&error["data"], "code");
     let msg = field(error, "message");
-    if error["data"]["status"] == 401 || code.contains("Auth") || msg.to_ascii_lowercase().contains("sign in") {
+    if error["data"]["status"] == 401 || code.contains("Auth") || [code, field(error, "code")].contains(&"provider_not_configured") || msg.contains("missing an API key") || msg.to_ascii_lowercase().contains("sign in") {
         return AUTH;
     }
     match syntra_core::failure::FailureKind::classify(msg) {
