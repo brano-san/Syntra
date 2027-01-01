@@ -36,6 +36,10 @@ impl App {
         scope
     }
 
+    fn peers(&self, current: ProviderKind) -> impl Iterator<Item = ProviderKind> + '_ {
+        ProviderKind::ALL.into_iter().chain([ProviderKind::ANTIGRAVITY]).filter(move |&p| p != current && (!matches!(p, ProviderKind::ZCode | ProviderKind::ANTIGRAVITY) || self.settings.enabled(p)))
+    }
+
     pub(super) fn transfer_items(&self, id: SessionId) -> Vec<Item> {
         let Some(c) = self.chats.get(&id).filter(|c| self.current() == Some(id) && c.started && c.scope == Scope::Foreground && !c.meta.archived) else { return Vec::new() };
         if !c.meta.provider.managed_cli() {
@@ -47,12 +51,7 @@ impl App {
             Item::new(name, action)
         };
         let target = &c.meta.root.target;
-        let mut rows: Vec<_> = ProviderKind::ALL
-            .into_iter()
-            .chain([ProviderKind::ANTIGRAVITY])
-            .filter(|&p| p != c.meta.provider && (!matches!(p, ProviderKind::ZCode | ProviderKind::ANTIGRAVITY) || self.settings.enabled(p)))
-            .map(|provider| row(provider.label().into(), self.transfer_scope(provider, target)))
-            .collect();
+        let mut rows: Vec<_> = self.peers(c.meta.provider).map(|provider| row(provider.label().into(), self.transfer_scope(provider, target))).collect();
         let accounts = self.login_scopes(c.meta.provider, target).into_iter().map(|scope| row(format!("{} · {}", scope.provider.label(), self.login_name(&scope)), scope));
         rows.extend(accounts.filter(|item| item.action != Action::Disabled));
         rows
@@ -100,7 +99,7 @@ impl App {
         settings.permissions = PermissionMode::Ask;
         let mut name = models::names(self.lang(), provider, models, &settings).0;
         if provider == ProviderKind::ZCode && settings.model.is_none() {
-            name = self.lang().t(L::ChooseModel).into();
+            name = self.lang().t(L::PickModel).into();
         } else if provider == ProviderKind::ZCode {
             if let Some(model) = ModelInfo::lookup(models, settings.model.as_deref()) {
                 name = models::choice_label(self.lang(), provider, model);
@@ -126,16 +125,25 @@ impl App {
 
     pub(super) fn peer_review_items(&self, id: SessionId) -> Vec<Item> {
         let Some(chat) = self.chats.get(&id) else { return Vec::new() };
-        self.transfer_items(id)
-            .into_iter()
-            .filter_map(|item| {
-                let Action::Open(Panel::Transfer(_, scope)) = item.action else { return None };
-                if chat.meta.provider == scope.provider {
-                    return None;
+        if self.transfer_items(id).is_empty() {
+            return Vec::new();
+        }
+        let say = |en, ru| if self.lang().0 { ru } else { en };
+        self.peers(chat.meta.provider)
+            .map(|provider| {
+                let name = format!("{}: {}…", say("Check with another agent", "Проверить другим агентом"), provider.label());
+                let scope = self.transfer_scope(provider, &chat.meta.root.target);
+                if self.transfer_recipient(id, &scope).is_some() {
+                    return Item::new(name, Action::PeerReview(id, provider));
                 }
-                let dest = scope.provider.label();
-                let name = if self.lang().0 { format!("Проверить другим агентом: {dest}…") } else { format!("Check with another agent: {dest}…") };
-                Some(Item::new(name, Action::PeerReview(id, scope.provider)))
+                let (reason, hint) = if !self.settings.enabled(provider) {
+                    (say("Off", "Выключен"), say("Turn this provider on in Settings → Providers.", "Включите провайдера в разделе «Настройки → Провайдеры»."))
+                } else if self.settings.hidden_logins.contains(&scope) || !self.settings.accepts_login(&scope) {
+                    (say("No profile", "Нет профиля"), say("Restore or add a profile in Settings → Accounts.", "Верните или добавьте профиль в разделе «Настройки → Аккаунты»."))
+                } else {
+                    (say("Project unavailable", "Проект недоступен"), say("The chat’s project or environment is no longer available.", "Проект или среда этого чата больше недоступны."))
+                };
+                Item::new(name, Action::Disabled).value(reason).tip(hint)
             })
             .collect()
     }
