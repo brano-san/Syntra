@@ -1,0 +1,156 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod stage;
+
+use serde_json::json;
+use stage::*;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use syntra::owner::Owner;
+use syntra::shell::Shell;
+use syntra_core::event::ProviderKind;
+use syntra_core::records::{DefaultModel, ProviderDefaults};
+use syntra_core::target::Target;
+use syntra_gfx::a11y::{Role, Tree};
+use syntra_gfx::input::Event;
+use syntra_store::Store;
+
+const LOST: [&str; 2] = ["connection lost", "Delivery is uncertain"];
+
+fn wait(s: &mut Stage, what: &str, ready: impl Fn(&Tree) -> bool) {
+    let start = Instant::now();
+    loop {
+        s.step(Duration::from_millis(50));
+        let tree = s.tree();
+        for text in LOST {
+            assert!(!tree.nodes.iter().any(|n| shows(n, text)), "{text} while waiting for {what}");
+        }
+        if ready(&tree) {
+            return;
+        }
+        if start.elapsed().as_secs() >= 45 {
+            s.shot("zcode-background-timeout");
+            panic!("Timed out waiting for {what}\n{}", describe(&tree));
+        }
+    }
+}
+
+fn text(t: &Tree, expected: &str) -> bool {
+    t.nodes.iter().any(|n| shows(n, expected))
+}
+
+fn running(t: &Tree) -> bool {
+    has(t, Role::Button, "Stop")
+}
+
+fn launch_job(s: &mut Stage, job: u32) {
+    s.say(0, &format!("launch job {job}"));
+    wait(s, "launched job", |t| text(t, &format!("Started number {job}")) && !running(t));
+    wait(s, "approval inside the background turn", |t| has(t, Role::Button, "Allow once"));
+    assert!(running(&s.tree()));
+}
+
+#[test]
+#[ignore = "Needs Node 24, Git Bash and a compatible ZCode CLI. Uses a loopback model and a fresh profile."]
+fn background_turns_are_visible_stoppable_and_keep_sent_messages() {
+    let cli = PathBuf::from(std::env::var_os("SYNTRA_TEST_ZCODE").unwrap());
+    assert!(cli.is_absolute() && cli.is_file());
+    let node = PathBuf::from(std::env::var_os("SYNTRA_TEST_NODE").unwrap());
+    assert!(node.is_absolute() && node.is_file());
+    let shop = Workshop::new();
+    let mut folders = vec![shop.0.join(".local/bin"), node.parent().unwrap().to_owned()];
+    folders.extend(if cfg!(windows) { ["C:/Program Files/Git/bin", "C:/Program Files/Git/usr/bin", "C:/Windows/System32"].map(PathBuf::from).to_vec() } else { ["/usr/bin", "/bin"].map(PathBuf::from).to_vec() });
+    let path = std::env::join_paths(folders).unwrap();
+    // SAFETY: This single-test binary configures its isolated profile before starting the desktop or any worker threads.
+    unsafe {
+        std::env::set_var("PATH", path);
+        std::env::set_var("ZCODE_DATA_BASE_DIR", &shop.0);
+        std::env::set_var("ZCODE_STORAGE_DIR", shop.0.join(".zcode"));
+        for var in [
+            "ZCODE_HOME",
+            "ZCODE_CREDENTIALS_FILE",
+            "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE",
+            "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE",
+            "ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE",
+            "ZAI_API_KEY",
+            "ZHIPUAI_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+        ] {
+            std::env::remove_var(var);
+        }
+    }
+    let mut server = Command::new(node).args(["-e", include_str!("zcode/background.cjs")]).current_dir(&shop.0).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut port = String::new();
+    BufReader::new(server.stdout.take().unwrap()).read_line(&mut port).unwrap();
+    let port = port.trim().parse::<u16>().unwrap();
+    let config = shop.0.join(".zcode/v2");
+    std::fs::create_dir_all(&config).unwrap();
+    let personal = json!({"schemaVersion":1,"config":{
+        "providerConfigRules":{"providerRules":[{"providerId":"fixture","config":{"group":"standard-personal","personalModelIds":["glm-test"],
+        "access":{"type":"api-key","apiKey":"loopback-only"},"api":{"type":"openai-chat-completions","baseUrl":format!("http://127.0.0.1:{port}/v1")}}}]},
+        "modelConfigRules":{"providerModelRules":[],"manualProviderModelRules":[]},
+        "defaultModelSelection":{"providerId":"fixture","modelId":"glm-test"}}});
+    std::fs::write(config.join("provider_config.json"), personal.to_string()).unwrap();
+    shop.use_provider_defaults();
+    {
+        let store = Store::open(shop.0.join("data/syntra.db")).unwrap();
+        let mut settings = store.snapshot().unwrap().wait().unwrap().settings;
+        settings.claude = false;
+        settings.codex = false;
+        settings.zcode = true;
+        settings.preferred = ProviderKind::ZCode;
+        settings.provider_paths.push((ProviderKind::ZCode, Target::Local, cli.into_os_string().into_string().unwrap()));
+        settings.provider_defaults.insert(ProviderKind::ZCode, ProviderDefaults { model: DefaultModel::Id("fixture/glm-test".into()), effort: None });
+        store.save_settings(settings).unwrap().wait().unwrap();
+    }
+    let owner = Owner::claim().unwrap().unwrap();
+    let mut s = Stage::open_shell(Shell::new(false).with_owner(Some(owner)), false, 1440, 1000, 1.25);
+    s.wait("initial tab", |t| has(t, Role::Edit, ""));
+    shop.add(&mut s, "Orchard");
+    wait(&mut s, "model catalog", |t| nodes(t, Role::Button).iter().any(|n| n.name.contains("glm-test") && n.name.contains("Max")));
+    let project = shop.0.join("Orchard");
+
+    launch_job(&mut s, 1);
+    s.shot("zcode-background-approval");
+    assert!(!project.join("autonomous-1.txt").exists());
+    s.click(Role::Button, "Allow once");
+    wait(&mut s, "background file", |_| project.join("autonomous-1.txt").exists());
+    assert!(running(&s.tree()));
+    wait(&mut s, "background answer", |t| text(t, "Autonomous result 1") && !running(t));
+    s.shot("zcode-background-finished");
+
+    launch_job(&mut s, 2);
+    s.click(Role::Button, "Allow once");
+    wait(&mut s, "second background file", |_| project.join("autonomous-2.txt").exists());
+    s.say(0, "question second");
+    assert!(running(&s.tree()));
+    s.shot("zcode-background-sent-during");
+    wait(&mut s, "both answers", |t| text(t, "Autonomous result 2") && text(t, "Answer to second") && !running(t));
+    s.shot("zcode-background-answered");
+
+    launch_job(&mut s, 3);
+    s.click(Role::Button, "Stop");
+    wait(&mut s, "stopped background turn", |t| text(t, "Stopped") && !running(t));
+    assert!(!project.join("autonomous-3.txt").exists());
+    s.say(0, "question third");
+    wait(&mut s, "answer after stop", |t| text(t, "Answer to third") && !running(t));
+
+    s.say(0, "launch agent");
+    wait(&mut s, "agent launch", |t| text(t, "Agent started") && !running(t));
+    wait(&mut s, "approval after the parent turn", |t| has(t, Role::Button, "Allow once"));
+    assert!(!project.join("child.txt").exists());
+    s.shot("zcode-background-agent-approval");
+    s.click(Role::Button, "Allow once");
+    wait(&mut s, "agent report", |t| text(t, "Agent report received") && !running(t));
+    assert!(project.join("child.txt").exists());
+    s.shot("zcode-background-agent-finished");
+
+    s.event(Event::SessionEnding);
+    s.close();
+    drop(server.stdin.take());
+    assert!(server.wait().unwrap().success());
+}
