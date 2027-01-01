@@ -22,10 +22,12 @@ pub(super) struct Turn {
     pub running: HashSet<String>,
     pub finished: HashSet<String>,
     pub edits: tools::Edits,
+    pub live: HashMap<String, tools::Live>,
     pub message_id: Option<String>,
     text: Option<NativeId>,
     emitted: bool,
     retrying: bool,
+    compacting: bool,
     input: Option<NativeId>,
 }
 
@@ -126,10 +128,12 @@ impl ZCode {
             running: HashSet::new(),
             finished: HashSet::new(),
             edits: tools::Edits::default(),
+            live: HashMap::new(),
             message_id: payload["messageId"].as_str().filter(|s| valid(s)).map(str::to_owned),
             text: None,
             emitted: false,
             retrying: false,
+            compacting: false,
             input: input.clone(),
         });
         if let Some(message) = message {
@@ -233,7 +237,11 @@ impl ZCode {
             if let Some((_, deadline)) = &mut self.compaction {
                 *deadline = Instant::now() + ACKNOWLEDGED;
             }
-            return self.end(turn.id, outcome, out);
+            self.end(turn.id, outcome, out);
+            if turn.compacting {
+                self.emit(out, AgentEvent::Compacting(false));
+            }
+            return;
         }
         if outcome == TurnOutcome::Completed {
             self.emit(out, AgentEvent::HistoryBoundary { compacted: true, automatic: false });
@@ -284,6 +292,31 @@ impl ZCode {
         self.emit(out, warnings::retry("ZCode", payload["statusCode"].as_u64(), Some(reason), payload["attempt"].as_u64(), payload["delayMs"].as_u64()));
     }
 
+    fn superseded(&mut self, payload: &Value, out: &mut Outbox) {
+        if payload["discardedTextBytes"].as_u64().is_none_or(|bytes| bytes == 0) {
+            return;
+        }
+        let Some(turn) = &mut self.turn else { return };
+        if let Some(key) = turn.text.clone() {
+            turn.close_text(self.session, out);
+            out.emit(self.session, Scope::Foreground, AgentEvent::AssistantSuperseded { turn: turn.id.clone(), key });
+        }
+    }
+
+    fn compacted(&mut self, payload: &Value, out: &mut Outbox) {
+        let Some(turn) = self.turn.as_mut().filter(|turn| turn.kind != Kind::Compaction) else { return };
+        let compacting = matches!(field(payload, "status"), "started" | "retrying");
+        let changed = std::mem::replace(&mut turn.compacting, compacting) != compacting;
+        if payload["status"] == "completed" {
+            turn.close_text(self.session, out);
+            self.emit(out, AgentEvent::HistoryBoundary { compacted: true, automatic: true });
+            self.workers.soon();
+        }
+        if changed {
+            self.emit(out, AgentEvent::Compacting(compacting));
+        }
+    }
+
     fn guidance_queued(&mut self, payload: &Value) {
         if let Some(waiting) = self.waiting.as_mut().filter(|waiting| payload["inputId"] == waiting.key.as_str()) {
             if let Some(input) = &mut waiting.guidance {
@@ -326,12 +359,18 @@ impl ZCode {
         if kind == "session.closed" {
             return self.disconnect(DisconnectReason::ProcessExited, LOST, out);
         }
-        if kind == "session.updated" && payload["taskKind"] == "subagent" {
-            return self.agent(turn_id, payload, out);
+        if kind == "session.updated" && payload["taskId"].is_string() {
+            self.workers.soon();
+            if payload["taskKind"] == "subagent" {
+                self.agent(turn_id, payload, out);
+            }
+            return;
         }
         if kind == "session.updated" && self.turn.as_ref().is_some_and(|t| t.id.as_str() == turn_id) {
             if payload["type"] == "model_retry_scheduled" {
                 self.retry(payload, out);
+            } else if payload["operationId"].is_string() && matches!(field(payload, "trigger"), "auto" | "reactive") {
+                self.compacted(payload, out);
             } else {
                 self.file_changes(payload);
             }
@@ -346,6 +385,7 @@ impl ZCode {
         match kind {
             "model.streaming" => self.model_stream(payload, out),
             "tool.updated" => self.tool(payload, out),
+            "streamRecovery.updated" => self.superseded(payload, out),
             "turn.steerQueued" => self.guidance_queued(payload),
             "turn.steerDrained" => self.guidance_read(payload, out),
             "permission.resolved" | "userInput.resolved" => {

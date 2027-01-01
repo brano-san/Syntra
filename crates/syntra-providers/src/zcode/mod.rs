@@ -33,6 +33,7 @@ const VERIFICATION: &str = phrase!(
     "ZCode запросил проверку безопасности, которую нельзя пройти в Syntra. Отправьте сообщение в ZCode Desktop, пройдите её там и повторите попытку здесь."
 );
 const REJECTED: &str = phrase!("ZCode rejected the request. Check the Agent CLI and model configuration.", "ZCode отклонил запрос. Проверьте Agent CLI и настройки модели.");
+const WORKER: &str = phrase!("ZCode did not stop this background work. Check the refreshed list.", "ZCode не остановил эту фоновую работу. Проверьте обновлённый список.");
 const COMPACT: &str = phrase!("ZCode could not compact the conversation. The history is unchanged. Retry or start a new chat.", "Не удалось сжать переписку в ZCode. История не изменилась. Повторите попытку или начните новый чат.");
 const HELD: &str = phrase!(
     "This message was waiting in ZCode behind work that was stopped or failed, so it was not run. Send it again if you still need it.",
@@ -97,6 +98,13 @@ enum Request {
     Stop(NativeId),
     Compact,
     Context,
+    StopWorker(WorkerRun),
+}
+
+impl Request {
+    fn optional(&self) -> bool {
+        matches!(self, Self::Context | Self::StopWorker(_))
+    }
 }
 
 struct Model {
@@ -324,6 +332,7 @@ impl ZCode {
                 out.write_message(self.session, message.clone(), guided.map(|turn| turn.id.clone()), bytes)
             }
             Request::Stop(turn) => out.write_urgent(self.session, Some(turn.clone()), bytes),
+            Request::StopWorker(run) => out.write_stop(self.session, run.clone(), bytes),
             _ => out.write((!self.probe).then_some(self.session), bytes),
         }
         self.pending.insert(self.serial, (request, Instant::now() + Duration::from_secs(30)));
@@ -399,7 +408,7 @@ impl ZCode {
                 cwd: self.spec.cwd.path.to_string(),
                 executable: None,
                 provider_version: Some(VERSION.into()),
-                capabilities: Capabilities { interrupt: true, steer: true, resume: true, approvals: true, images: self.models.iter().any(|m| m.vision && !m.info.unavailable), ..Default::default() },
+                capabilities: Capabilities { interrupt: true, steer: true, stop_worker: true, resume: true, approvals: true, images: self.models.iter().any(|m| m.vision && !m.info.unavailable), ..Default::default() },
             }),
         );
     }
@@ -548,6 +557,12 @@ impl ZCode {
             Request::Compact if result["status"] != "accepted" => self.failed(Request::Compact, result, out),
             Request::Stop(_) | Request::Compact => {}
             Request::Context if self.valid_snapshot(result) => self.context(result, out),
+            Request::StopWorker(_) => {
+                if result["cancelled"] != true && result["status"] == "running" {
+                    self.reject(None, RejectReason::Refused, Some(WORKER), out);
+                }
+                self.workers.soon();
+            }
             _ => self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out),
         }
     }
@@ -585,6 +600,10 @@ impl ZCode {
                 self.jobs_unavailable(out);
                 self.emit(out, AgentEvent::ContextUnavailable);
             }
+            Request::StopWorker(_) => {
+                self.reject(None, RejectReason::Refused, Some(WORKER), out);
+                self.workers.soon();
+            }
             _ if detail == AUTH => self.disconnect(DisconnectReason::PermissionDenied, AUTH, out),
             Request::Open if matches!(self.spec.open, Open::Resume(_)) && error["code"] == -32004 => self.disconnect(DisconnectReason::MissingHistory, HISTORY, out),
             _ => self.disconnect(DisconnectReason::ProtocolError, detail, out),
@@ -592,7 +611,7 @@ impl ZCode {
     }
 
     fn required_deadline(&self) -> Option<Instant> {
-        let replies = self.pending.values().filter(|(request, _)| !matches!(request, Request::Context)).map(|(_, deadline)| *deadline);
+        let replies = self.pending.values().filter(|(request, _)| !request.optional()).map(|(_, deadline)| *deadline);
         let next = self.waiting.as_ref().map(|waiting| waiting.deadline).into_iter().chain(self.compaction.as_ref().map(|(_, deadline)| *deadline));
         replies.chain(next.filter(|_| self.turn.is_none())).min()
     }
@@ -703,10 +722,14 @@ impl Adapter for ZCode {
             AgentCommand::Interrupt { turn } => self.interrupt(now, turn, out),
             AgentCommand::ResolveApproval { id, option, answers, note: None } => self.resolve(now, id, &option, answers, out),
             AgentCommand::Compact => self.compact(now, out),
+            AgentCommand::StopWorkers { kind, confirmed } => self.stop_workers(kind, confirmed, out),
             _ => self.reject(message, RejectReason::Unsupported, None, out),
         }
     }
     fn discard(&mut self, line: &crate::Line) {
+        if let Some(stop) = &line.stop {
+            self.pending.retain(|_, (request, _)| !matches!(request, Request::StopWorker(run) if run == stop));
+        }
         if self.waiting.as_ref().is_some_and(|waiting| line.message.as_ref() == Some(&waiting.key)) {
             self.waiting = None;
             self.pending.retain(|_, (request, _)| !matches!(request, Request::Send(_)));
@@ -736,6 +759,7 @@ impl Adapter for ZCode {
         if self.session != id || self.closed || !self.ready || self.pending.values().any(|(r, _)| matches!(r, Request::Context)) {
             return false;
         }
+        self.workers.stale = false;
         self.call(Request::Context, "session/read", json!({"sessionId":self.external,"messageLimit":1,"contentProfile":"index"}), out);
         true
     }
@@ -749,7 +773,7 @@ impl Adapter for ZCode {
         self.turn.is_none() && self.waiting.is_none() && self.compaction.is_none()
     }
     fn response_deadline(&self) -> Option<Instant> {
-        let optional = self.pending.values().filter(|(request, _)| matches!(request, Request::Context)).map(|(_, deadline)| *deadline);
+        let optional = self.pending.values().filter(|(request, _)| request.optional()).map(|(_, deadline)| *deadline);
         self.required_deadline().into_iter().chain(optional).chain(self.workers.refresh).chain(self.turn.as_ref().and_then(|turn| turn.terminal.as_ref().map(|(_, time)| *time))).min()
     }
     fn expire_response(&mut self, now: Instant, out: &mut Outbox) {
@@ -760,9 +784,9 @@ impl Adapter for ZCode {
                 self.refresh_context(self.session, out);
             }
         }
-        if let Some(id) = self.pending.iter().find_map(|(&id, (request, deadline))| (matches!(request, Request::Context) && now >= *deadline).then_some(id)) {
-            self.pending.remove(&id);
-            self.failed(Request::Context, &Value::Null, out);
+        let late: Vec<_> = self.pending.iter().filter(|(_, (request, deadline))| request.optional() && now >= *deadline).map(|(&id, _)| id).collect();
+        for (request, _) in late.into_iter().filter_map(|id| self.pending.remove(&id)).collect::<Vec<_>>() {
+            self.failed(request, &Value::Null, out);
         }
         if self.workers.refresh.is_some_and(|deadline| now >= deadline) {
             self.workers.refresh = None;

@@ -1173,3 +1173,167 @@ fn requests_from_a_turn_the_user_stopped_are_declined_quietly() {
         }
     }
 }
+
+fn texts(out: &Outbox) -> Vec<(&str, &str)> {
+    out.events.iter().filter_map(|r| if let AgentEvent::TextDelta { key, text } = &r.event { Some((key.as_str(), &**text)) } else { None }).collect()
+}
+
+#[test]
+fn text_discarded_by_a_stream_recovery_is_superseded() {
+    let mut a = active();
+    let first = event(&mut a, 3, "model.streaming", json!({"kind":"text_delta","delta":"Partial"}));
+    let old = texts(&first)[0].0.to_owned();
+    assert!(event(&mut a, 4, "streamRecovery.updated", json!({"attemptId":"a","discardedTextBytes":0,"discardedReasoningBytes":9})).events.is_empty());
+    let out = event(&mut a, 5, "streamRecovery.updated", json!({"attemptId":"a","discardedTextBytes":7}));
+    assert!(matches!(kinds(&out)[..], [AgentEvent::TextClosed { .. }, AgentEvent::AssistantSuperseded { turn, key }] if turn.as_str() == "turn" && key.as_str() == old));
+    let second = event(&mut a, 6, "model.streaming", json!({"kind":"text_delta","delta":"Whole"}));
+    assert_ne!(texts(&second)[0].0, old);
+    assert!(event(&mut a, 7, "tool.updated", json!({"kind":"started","toolCallId":"c","toolName":"Read","input":{}})).events.len() == 2);
+    assert!(event(&mut a, 8, "streamRecovery.updated", json!({"attemptId":"b","discardedTextBytes":5})).events.is_empty());
+    assert_eq!(a.unread.unknown, 0);
+}
+
+#[test]
+fn tool_errors_keep_their_reason_unless_it_may_hold_a_secret() {
+    for (message, expected) in [("File does not exist: missing.txt", "File does not exist: missing.txt"), ("Rejected Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz", "ZCode tool failed."), ("  ", "ZCode tool failed.")] {
+        let mut a = active();
+        event(&mut a, 3, "tool.updated", json!({"kind":"started","toolCallId":"c","toolName":"Read","input":{"file_path":"missing.txt"}}));
+        let out = event(&mut a, 4, "tool.updated", json!({"kind":"error","toolCallId":"c","error":{"type":"ToolError","message":message}}));
+        let AgentEvent::OperationFinished { result, .. } = &out.events[0].event else { panic!("missing result") };
+        assert_eq!(result.status, OperationStatus::Failed);
+        assert!(result.error.as_deref().unwrap().contains(expected), "{message}");
+    }
+}
+
+#[test]
+fn automatic_compaction_is_visible_and_never_outlives_its_turn() {
+    let compact = |trigger: &str, status: &str| json!({"operationId":"cmp_1","trigger":trigger,"phase":"mid_turn","status":status});
+    for (status, boundary) in [("completed", true), ("failed", false), ("skipped", false), ("interrupted", false)] {
+        let mut a = active();
+        assert!(event(&mut a, 3, "session.updated", compact("manual", "started")).events.is_empty());
+        assert!(matches!(kinds(&event(&mut a, 4, "session.updated", compact("auto", "started")))[..], [AgentEvent::Compacting(true)]));
+        assert!(event(&mut a, 5, "session.updated", compact("auto", "retrying")).events.is_empty());
+        let out = event(&mut a, 6, "session.updated", compact("auto", status));
+        assert!(matches!(kinds(&out).last(), Some(AgentEvent::Compacting(false))), "{status}");
+        assert_eq!(out.events.iter().any(|r| matches!(r.event, AgentEvent::HistoryBoundary { compacted: true, automatic: true })), boundary);
+    }
+    let mut a = active();
+    event(&mut a, 3, "session.updated", compact("reactive", "started"));
+    event(&mut a, 4, "turn.completed", json!({"inputId":"message","resultType":"cancelled"}));
+    let out = state(&mut a, "prompt_completed");
+    assert!(matches!(kinds(&out)[..2], [AgentEvent::TurnEnded { .. }, AgentEvent::Compacting(false)]), "{out:?}");
+}
+
+#[test]
+fn a_new_background_command_is_listed_without_waiting_for_the_turn() {
+    let mut a = active();
+    let started = |seq, a: &mut ZCode| event(a, seq, "session.updated", json!({"taskId":"job","taskKind":"bash","status":"running"}));
+    assert!(started(3, &mut a).events.is_empty());
+    let mut out = Outbox::default();
+    a.expire_response(Instant::now() + Duration::from_secs(1), &mut out);
+    let asked = frame(&out);
+    assert_eq!(asked["method"], "session/read");
+    started(4, &mut a);
+    let mut s = snapshot();
+    s["projection"]["backgroundJobs"] = json!([]);
+    reply(&mut a, asked["id"].as_u64().unwrap(), s);
+    let mut again = Outbox::default();
+    a.expire_response(Instant::now() + Duration::from_secs(1), &mut again);
+    assert_eq!(frame(&again)["method"], "session/read");
+}
+
+fn stop_worker(kind: WorkerKind, run: u32) -> AgentCommand {
+    AgentCommand::StopWorkers { kind, confirmed: vec![WorkerRun { id: "job".into(), run }] }
+}
+
+fn working() -> ZCode {
+    let mut a = ready();
+    let mut out = Outbox::default();
+    a.jobs(&json!([{"taskId":"job","taskKind":"bash","status":"running","cancellable":true},{"taskId":"fixed","taskKind":"bash","status":"running","cancellable":false}]), &mut out);
+    let stoppable: Vec<_> = out.events.iter().filter_map(|r| if let AgentEvent::WorkerUpserted(w) = &r.event { Some((w.id.as_str(), w.can_stop)) } else { None }).collect();
+    assert_eq!(stoppable, [("job", true), ("fixed", false)]);
+    a
+}
+
+#[test]
+fn background_work_is_stopped_once_and_only_when_it_is_the_listed_run() {
+    let mut a = working();
+    for command_ in [stop_worker(WorkerKind::Agent, 1), stop_worker(WorkerKind::Task, 7), AgentCommand::StopWorkers { kind: WorkerKind::Task, confirmed: vec![WorkerRun { id: "fixed".into(), run: 2 }] }] {
+        let out = command(&mut a, command_);
+        assert!(out.lines.is_empty());
+        assert!(matches!(&out.events[0].event, AgentEvent::CommandRejected { reason: RejectReason::StaleWorker, .. }));
+    }
+    let out = command(&mut a, stop_worker(WorkerKind::Task, 1));
+    let sent = frame(&out);
+    assert_eq!((&sent["method"], &sent["params"]), (&json!("session/cancelBackgroundTask"), &json!({"sessionId":"session","taskId":"job"})));
+    assert!(out.lines[0].urgent && out.lines[0].stop == Some(WorkerRun { id: "job".into(), run: 1 }));
+    assert!(command(&mut a, stop_worker(WorkerKind::Task, 1)).lines.is_empty());
+    let done = reply(&mut a, sent["id"].as_u64().unwrap(), json!({"cancelled":true,"status":"cancelled","taskId":"job"}));
+    assert!(done.events.is_empty());
+    let mut refresh = Outbox::default();
+    a.expire_response(Instant::now() + Duration::from_secs(1), &mut refresh);
+    assert_eq!(frame(&refresh)["method"], "session/read");
+}
+
+#[test]
+fn a_background_stop_that_fails_is_reported_and_keeps_the_session() {
+    for case in ["running", "error", "silent", "discarded"] {
+        let mut a = working();
+        let asked = command(&mut a, stop_worker(WorkerKind::Task, 1));
+        let id = frame(&asked)["id"].as_u64().unwrap();
+        let mut out = Outbox::default();
+        match case {
+            "running" => out = reply(&mut a, id, json!({"cancelled":false,"status":"running","taskId":"job"})),
+            "error" => out = receive(&mut a, json!({"id":id,"error":{"code":-32031,"message":"unsupported"}})),
+            "silent" => {
+                a.workers.refresh = None;
+                a.expire_response(Instant::now() + Duration::from_secs(31), &mut out);
+            }
+            _ => a.discard(&asked.lines[0]),
+        }
+        assert!(!a.closed, "{case}");
+        let refused = out.events.iter().any(|r| matches!(&r.event, AgentEvent::CommandRejected { reason: RejectReason::Refused, detail: Some(detail), .. } if detail == WORKER));
+        assert_eq!(refused, case != "discarded", "{case}");
+        assert_eq!(command(&mut a, stop_worker(WorkerKind::Task, 1)).lines.len(), 1, "{case}");
+    }
+}
+
+#[test]
+fn the_main_agent_task_list_is_shown_as_a_plan() {
+    let todos = json!({"todos":[{"content":"Read","status":"completed","priority":"high"},{"content":"Fix","status":"in_progress","priority":"high"},{"content":"Test","status":"pending","priority":"low"}]});
+    let mut a = active();
+    event(&mut a, 3, "tool.updated", json!({"kind":"tool_call","toolCallId":"t","toolName":"TodoWrite","input":todos}));
+    let out = event(&mut a, 4, "tool.updated", json!({"kind":"started","toolCallId":"t"}));
+    let [AgentEvent::Plan { steps, .. }] = kinds(&out)[..] else { panic!("{out:?}") };
+    assert_eq!(steps.iter().map(|s| (s.text.as_str(), s.status)).collect::<Vec<_>>(), [("Read", PlanStatus::Done), ("Fix", PlanStatus::Active), ("Test", PlanStatus::Pending)]);
+    for (seq, kind) in [(5, "scheduled"), (6, "result")] {
+        assert!(event(&mut a, seq, "tool.updated", json!({"kind":kind,"toolCallId":"t","toolName":"TodoWrite","result":{"success":true}})).events.is_empty());
+    }
+    let out = event(&mut a, 7, "tool.updated", json!({"kind":"scheduled","toolCallId":"s","toolName":"TodoWrite","source":"subagent","input":todos}));
+    assert!(matches!(kinds(&out)[..], [AgentEvent::OperationStarted { .. }]));
+    let secret = json!({"todos":[{"content":"Use Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz","status":"pending","priority":"low"}]});
+    let out = event(&mut a, 8, "tool.updated", json!({"kind":"scheduled","toolCallId":"x","toolName":"TodoWrite","input":secret}));
+    assert!(matches!(kinds(&out)[..], [AgentEvent::OperationStarted { operation, .. }] if operation.input.is_none()));
+}
+
+#[test]
+fn running_commands_show_each_finished_line_once() {
+    let mut a = active();
+    let progress = |a: &mut ZCode, seq: u64, call: &str, bytes: usize, tail: &str| {
+        let out = event(a, seq, "tool.updated", json!({"kind":"progress","toolCallId":call,"stdoutBytes":bytes,"stdoutTail":tail}));
+        out.events.iter().map(|r| if let AgentEvent::OperationOutput { chunk, .. } = &r.event { chunk.to_string() } else { panic!("{r:?}") }).collect::<String>()
+    };
+    assert_eq!(progress(&mut a, 3, "c", 4, "one\n"), "");
+    for (seq, call) in [(4, "c"), (5, "s"), (6, "l")] {
+        event(&mut a, seq, "tool.updated", json!({"kind":"started","toolCallId":call,"toolName":"Bash","input":{"command":"build"}}));
+    }
+    assert_eq!(progress(&mut a, 7, "c", 7, "one\ntwo"), "one\n");
+    assert_eq!(progress(&mut a, 8, "c", 7, "one\ntwo"), "");
+    assert_eq!(progress(&mut a, 9, "c", 15, "one\ntwo\nтри\n"), "two\nтри\n");
+    assert_eq!(progress(&mut a, 10, "c", 20, "o\nтри\nfour\n"), "four\n");
+    assert_eq!(progress(&mut a, 11, "l", 6, "a\nb\nc\n"), "a\nb\nc\n");
+    assert_eq!(progress(&mut a, 12, "l", 10, "c\nd\ne\n"), "d\ne\n");
+    assert_eq!(progress(&mut a, 13, "l", 1000, "cut\nlast\n"), "…\nlast\n");
+    assert_eq!(progress(&mut a, 14, "s", 60, "ok\nAuthorization: Bearer sk-abcdefghijklmnopqrstuvwxyz\nmore\n"), "");
+    assert_eq!(progress(&mut a, 15, "s", 65, "more\nsafe\n"), "");
+}

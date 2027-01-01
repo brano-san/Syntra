@@ -40,6 +40,10 @@ fn text(t: &Tree, expected: &str) -> bool {
     t.nodes.iter().any(|n| shows(n, expected))
 }
 
+fn printed(t: &Tree, output: &str, command: &str) -> bool {
+    t.nodes.iter().any(|n| shows(n, output) && !shows(n, command))
+}
+
 fn running(t: &Tree) -> bool {
     has(t, Role::Button, "Stop")
 }
@@ -87,6 +91,53 @@ fn guided_turns(s: &mut Stage) {
     s.click(Role::Button, "Stop and send");
     wait(s, "answer after the stopped turn", |t| text(t, "Answer to sixth") && !running(t));
     assert!(!text(&s.tree(), "Long task finished"));
+}
+
+fn live_details(s: &mut Stage) {
+    s.say(0, "todo list");
+    wait(s, "task list", |t| text(t, "List is ready") && text(t, "Write report") && !running(t));
+    s.shot("zcode-task-list");
+    s.say(0, "missing file");
+    wait(s, "missing file", |t| text(t, "File is missing") && !running(t));
+    s.click(Role::ToggleButton, "no-such-file.txt");
+    let step = nodes(&s.tree(), Role::ToggleButton).iter().find(|n| n.name.starts_with("Read · ")).unwrap().bounds;
+    s.hit(step);
+    wait(s, "reason of the failed read", |t| text(t, "not exist") || text(t, "not found"));
+    s.shot("zcode-tool-error");
+    s.click(Role::ToggleButton, "Action · Read");
+    s.say(0, "live output");
+    wait(s, "running command", |t| has(t, Role::ToggleButton, "echo early line"));
+    s.click(Role::ToggleButton, "echo early line");
+    wait(s, "output of the running command", |t| printed(t, "early line", "echo"));
+    assert!(running(&s.tree()) && !printed(&s.tree(), "late line", "echo"));
+    s.shot("zcode-live-output");
+    wait(s, "finished command", |t| text(t, "Output is over") && !running(t));
+    assert!(printed(&s.tree(), "late line", "echo"));
+    s.click(Role::ToggleButton, "echo early line");
+    if has(&s.tree(), Role::Button, "Jump to latest") {
+        s.click(Role::Button, "Jump to latest");
+    }
+    s.say(0, "endless job");
+    wait(s, "listed background command", |t| has(t, Role::Button, "1 task") && text(t, "Endless started") && !running(t));
+    s.click(Role::Button, "1 task");
+    wait(s, "stop of one background command", |t| has(t, Role::MenuItem, "Stop · "));
+    s.shot("zcode-background-job");
+    s.click(Role::MenuItem, "Stop · ");
+    wait(s, "stopped background command", |t| !has(t, Role::Button, "1 task"));
+    if has(&s.tree(), Role::Menu, "") {
+        s.key(Key::Escape, Mods::NONE);
+    }
+    s.shot("zcode-background-job-stopped");
+    s.say(0, "drop stream");
+    wait(s, "partial answer", |t| text(t, "Broken beginning"));
+    wait(s, "recovered answer", |t| text(t, "Whole answer") && !running(t));
+    assert!(!text(&s.tree(), "Broken beginning"));
+    s.say(0, "fill context");
+    wait(s, "full context", |t| text(t, "Context is full") && !running(t));
+    s.say(0, "question seventh");
+    wait(s, "answer after compaction", |t| text(t, "Answer to seventh") && !running(t));
+    assert!(text(&s.tree(), "Context automatically compacted"));
+    s.shot("zcode-auto-compaction");
 }
 
 #[test]
@@ -152,10 +203,14 @@ fn background_turns_are_visible_stoppable_and_keep_sent_messages() {
     wait(&mut s, "model catalog", |t| nodes(t, Role::Button).iter().any(|n| n.name.contains("glm-test") && n.name.contains("Max")));
     let project = shop.0.join("Orchard");
 
-    if std::env::var_os("SYNTRA_TEST_BACKGROUND_ONLY").is_none() {
+    let part = std::env::var("SYNTRA_TEST_ZCODE_PART").unwrap_or_default();
+    if matches!(part.as_str(), "" | "guidance") {
         guided_turns(&mut s);
     }
-    if std::env::var_os("SYNTRA_TEST_GUIDANCE_ONLY").is_some() {
+    if matches!(part.as_str(), "" | "details") {
+        live_details(&mut s);
+    }
+    if matches!(part.as_str(), "guidance" | "details") {
         s.event(Event::SessionEnding);
         s.close();
         drop(server.stdin.take());

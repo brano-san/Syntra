@@ -5,9 +5,58 @@ use std::fmt::Write;
 pub(super) struct Workers {
     pub floor: u32,
     pub refresh: Option<Instant>,
+    pub stale: bool,
     running: HashMap<NativeId, Worker>,
     misses: u8,
     known: HashMap<NativeId, u32>,
+}
+
+impl Workers {
+    pub(super) fn soon(&mut self) {
+        self.stale = true;
+        let at = Instant::now() + Duration::from_millis(200);
+        self.refresh = Some(self.refresh.map_or(at, |known| known.min(at)));
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Live {
+    end: u64,
+    last: String,
+    muted: bool,
+}
+
+impl Live {
+    fn advance(&mut self, bytes: u64, text: &str) -> Option<String> {
+        if self.muted || credential_marker(text) || text.contains(['\u{1e}', '\u{1f}']) {
+            self.muted = true;
+            return None;
+        }
+        let lines = text.rfind('\n')? + 1;
+        let end = bytes.max(text.len() as u64) - (text.len() - lines) as u64;
+        let fresh = end.checked_sub(self.end).filter(|fresh| *fresh > 0)?;
+        let chunk = match usize::try_from(fresh).ok().and_then(|fresh| lines.checked_sub(fresh)) {
+            Some(at) => {
+                let (before, known) = (&text.as_bytes()[..at], self.last.as_bytes());
+                let shared = before.len().min(known.len());
+                if !text.is_char_boundary(at) || before[at - shared..] != known[known.len() - shared..] {
+                    self.muted = true;
+                    return None;
+                }
+                text[at..lines].to_owned()
+            }
+            None => {
+                let from = text.find('\n')? + 1;
+                if from >= lines {
+                    return None;
+                }
+                format!("…\n{}", &text[from..lines])
+            }
+        };
+        self.end = end;
+        self.last = chunk[chunk.ceil_char_boundary(chunk.len().saturating_sub(64))..].to_owned();
+        Some(chunk)
+    }
 }
 
 #[derive(Default)]
@@ -88,6 +137,26 @@ fn change(display: &Value) -> Option<FileChange> {
     Some(FileChange { path: path.into(), kind: ChangeKind::Modify, moved_to: None, added: display["additions"].as_u64()?.try_into().ok()?, removed: display["deletions"].as_u64()?.try_into().ok()?, diff: complete.then(|| diff.into()) })
 }
 
+fn steps(operation: &Operation) -> Option<Vec<PlanStep>> {
+    let input: Value = serde_json::from_str(operation.input.as_deref().filter(|_| operation.title == "TodoWrite")?).ok()?;
+    let step = |todo: &Value| {
+        let text = todo["content"].as_str()?;
+        let status = match field(todo, "status") {
+            "completed" => PlanStatus::Done,
+            "in_progress" => PlanStatus::Active,
+            _ => PlanStatus::Pending,
+        };
+        Some(PlanStep { text: text[..text.floor_char_boundary(1024.min(text.len()))].to_owned(), status })
+    };
+    input["todos"].as_array()?.iter().take(1024).map(step).collect()
+}
+
+fn tool_error(error: &Value) -> Option<String> {
+    let text = error["message"].as_str()?.trim();
+    let hidden = credential_marker(text) || crate::hidden_text(&error["message"]) || text.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t'));
+    (!text.is_empty() && !hidden).then(|| text[..text.floor_char_boundary(2048.min(text.len()))].to_owned())
+}
+
 fn command_report(result: &Value) -> &Value {
     &result["perf"]["detail"]["command"]
 }
@@ -162,9 +231,21 @@ impl ZCode {
                 let Some(operation) = turn.tools.get(call).cloned() else {
                     return;
                 };
+                if let Some(steps) = steps(&operation).filter(|_| p["source"] != "subagent" && !turn.running.contains(call)) {
+                    turn.finished.insert(call.to_owned());
+                    turn.close_text(self.session, out);
+                    out.emit(self.session, Scope::Foreground, AgentEvent::Plan { key, steps });
+                    return;
+                }
                 if turn.running.insert(call.to_owned()) {
                     turn.close_text(self.session, out);
                     out.emit(self.session, Scope::Foreground, AgentEvent::OperationStarted { key, operation });
+                }
+            }
+            "progress" if turn.running.contains(call) && turn.tools.get(call).is_some_and(|operation| operation.kind == OperationKind::Command) => {
+                let (Some(bytes), Some(text)) = (p["stdoutBytes"].as_u64(), p["stdoutTail"].as_str()) else { return };
+                if let Some(chunk) = turn.live.entry(call.to_owned()).or_default().advance(bytes, text) {
+                    out.emit(self.session, Scope::Foreground, AgentEvent::OperationOutput { key, chunk: chunk.into() });
                 }
             }
             "error" | "result" => {
@@ -177,7 +258,7 @@ impl ZCode {
                     "" if exited => OperationStatus::Failed,
                     _ => OperationStatus::Succeeded,
                 };
-                self.tool_end(call, status, &p["result"], p["duration"].as_f64(), out);
+                self.tool_end(call, status, &p["result"], tool_error(&p["error"]), p["duration"].as_f64(), out);
             }
             _ => {}
         }
@@ -198,15 +279,15 @@ impl ZCode {
                 }
             }
             let result = json!({"content":part["state"]["output"],"display":part["metadata"]["display"]});
-            self.tool_end(call, OperationStatus::Succeeded, &result, None, out);
+            self.tool_end(call, OperationStatus::Succeeded, &result, None, None, out);
         }
     }
 
     pub(super) fn denied(&mut self, call: &str, out: &mut Outbox) {
-        self.tool_end(call, OperationStatus::Denied, &Value::Null, None, out);
+        self.tool_end(call, OperationStatus::Denied, &Value::Null, None, None, out);
     }
 
-    fn tool_end(&mut self, call: &str, status: OperationStatus, result: &Value, duration: Option<f64>, out: &mut Outbox) {
+    fn tool_end(&mut self, call: &str, status: OperationStatus, result: &Value, reason: Option<String>, duration: Option<f64>, out: &mut Outbox) {
         let Some(turn) = &mut self.turn else {
             return;
         };
@@ -214,6 +295,7 @@ impl ZCode {
             return;
         }
         turn.finished.insert(call.into());
+        turn.live.remove(call);
         let key = turn.tool_key(call);
         let display = &result["display"];
         let changes = change(display).into_iter().collect();
@@ -222,7 +304,7 @@ impl ZCode {
         let output = bounded_output(field(result, "content"));
         let error = match status {
             OperationStatus::Failed if command["status"] == "timed_out" => Some(phrase!("The command timed out.", "Время выполнения команды истекло.").to_owned()),
-            OperationStatus::Failed if exit_code.is_none_or(|code| code == 0) => Some(phrase!("ZCode tool failed.", "Ошибка инструмента ZCode.").to_owned()),
+            OperationStatus::Failed if exit_code.is_none_or(|code| code == 0) => Some(reason.unwrap_or_else(|| phrase!("ZCode tool failed.", "Ошибка инструмента ZCode.").to_owned())),
             _ => None,
         };
         let result = OperationResult { status, streams: None, exit_code, duration_ms: duration.filter(|n| *n >= 0.).map(|n| n.round() as u64), output, changes, error };
@@ -242,7 +324,7 @@ impl ZCode {
     }
 
     pub(super) fn jobs_unavailable(&mut self, out: &mut Outbox) {
-        if self.workers.running.is_empty() {
+        if self.workers.running.is_empty() && !self.workers.stale {
             return;
         }
         self.workers.misses = self.workers.misses.saturating_add(1);
@@ -296,7 +378,22 @@ impl ZCode {
             }
             let kind = if job["taskKind"] == "subagent" { WorkerKind::Agent } else { WorkerKind::Task };
             let title = job["description"].as_str().or_else(|| job["command"].as_str()).filter(|s| valid(s)).unwrap_or(id.as_str()).to_owned();
-            let worker = Worker { id, run, kind, operation: None, parent: None, title, role: None, status, started_ms: timestamp(&job["startedAt"]), ended_ms: timestamp(&job["completedAt"]), summary: None, output_path: None, can_stop: false, can_message: false };
+            let worker = Worker {
+                id,
+                run,
+                kind,
+                operation: None,
+                parent: None,
+                title,
+                role: None,
+                status,
+                started_ms: timestamp(&job["startedAt"]),
+                ended_ms: timestamp(&job["completedAt"]),
+                summary: None,
+                output_path: None,
+                can_stop: status == WorkerStatus::Running && job["cancellable"] == true,
+                can_message: false,
+            };
             self.workers.running.remove(&worker.id);
             if status == WorkerStatus::Running {
                 running.insert(worker.id.clone(), worker.clone());
@@ -305,5 +402,24 @@ impl ZCode {
         }
         self.lose_workers(out);
         self.workers.running = running;
+        if self.workers.stale {
+            self.workers.soon();
+        }
+    }
+
+    pub(super) fn stop_workers(&mut self, kind: WorkerKind, confirmed: Vec<WorkerRun>, out: &mut Outbox) {
+        let mut sent = false;
+        for run in confirmed {
+            let known = self.workers.running.get(&run.id).is_some_and(|worker| worker.run == run.run && worker.kind == kind && worker.can_stop);
+            if !known || self.pending.values().any(|(request, _)| matches!(request, Request::StopWorker(asked) if *asked == run)) {
+                continue;
+            }
+            let params = json!({"sessionId":self.external,"taskId":run.id});
+            self.call(Request::StopWorker(run), "session/cancelBackgroundTask", params, out);
+            sent = true;
+        }
+        if !sent {
+            self.reject(None, RejectReason::StaleWorker, None, out);
+        }
     }
 }
