@@ -167,8 +167,8 @@ fn isolated_wsl_probe_publishes_only_after_verified_snapshot_and_close() {
         respond(&mut e, 3, json!({"closed":true}));
         assert!(e.processes.is_empty());
         assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u,Update::Setup{provider:ProviderKind::ZCode,login:Some(73),target:t,setup} if t==&target && match setup{
-            ProviderSetup::Ready{models,capabilities,..}=>configured&&models[0].id=="fixture/glm-test"&&capabilities.images,
-            ProviderSetup::SignedOut{..}=>!configured,
+            ProviderSetup::Ready{models,capabilities,..} if configured=>models[0].id=="fixture/glm-test"&&capabilities.images,
+            ProviderSetup::Ready{models,..}=>models.iter().all(|m| m.unavailable),
             _=>false
         })));
     }

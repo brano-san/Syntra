@@ -18,10 +18,7 @@ impl App {
             return None;
         }
         let lower = executable.to_ascii_lowercase();
-        if provider == ProviderKind::ZCode && matches!(lower.rsplit('/').next(), Some("node" | "nodejs" | "zcode.cjs" | "zcode.mjs")) {
-            return None;
-        }
-        if [".exe", ".cmd", ".bat", ".ps1"].iter().any(|ext| lower.ends_with(ext)) {
+        if provider == ProviderKind::ZCode || [".exe", ".cmd", ".bat", ".ps1"].iter().any(|ext| lower.ends_with(ext)) {
             return None;
         }
         let distro = powershell_literal(&wsl.distro)?;
@@ -34,7 +31,7 @@ impl App {
     pub(super) fn login_item(&self, target: &Target, provider: ProviderKind, executable: &str, command: &str) -> Item {
         let l = self.lang();
         if provider == ProviderKind::ZCode {
-            Item::new(if l.0 { "После входа проверьте список моделей." } else { "Check the model list after signing in." }, A::Disabled).decor(Decor::Footnote)
+            Item::new(l.t(L::ModelProviderHelp), A::Disabled).decor(Decor::Footnote)
         } else if target.is_local() {
             Item::new(command, A::CopyCommand(command.into())).value(l.t(L::Copy)).decor(Decor::Command)
         } else if !provider.managed_cli() {

@@ -44,6 +44,12 @@ pub(super) fn usage_status(app: &App, scope: &QuotaScope, q: Option<&QuotaEntry>
     if matches!(app.hosts.get(&scope.target), Some(HostStatus::Lost { .. } | HostStatus::Idle)) || (matches!(scope.target, Target::Wsl(_)) && !app.hosts.contains_key(&scope.target)) {
         return say("Not connected", "Нет подключения");
     }
+    if app.needs_model_provider(scope) {
+        return l.t(L::ModelProviderNeeded);
+    }
+    if scope.provider == ProviderKind::ZCode && matches!(setup, Some(ProviderSetup::Ready { .. })) {
+        return say("Ready, usage not provided", "Готов, лимиты не передаются");
+    }
     if matches!(setup, Some(ProviderSetup::SignedOut { .. })) || matches!(availability, Some(QuotaAvailability::SignedOut)) {
         return l.t(L::SignedOut);
     }
@@ -57,9 +63,6 @@ pub(super) fn usage_status(app: &App, scope: &QuotaScope, q: Option<&QuotaEntry>
     }
     if matches!(availability, Some(QuotaAvailability::Unlimited)) {
         return l.t(L::Unlimited);
-    }
-    if scope.provider == ProviderKind::ZCode && matches!(setup, Some(ProviderSetup::Ready { .. })) {
-        return say("Protocol ready", "Протокол готов");
     }
     if q.is_none() {
         return say("Never checked", "Ещё не проверяли");

@@ -569,3 +569,18 @@ fn sign_in_blocks_new_turns_only_in_the_authenticating_profile() {
     e.effect(Effect::Submit(submit(A)));
     assert!(e.sessions[&A].connection().is_some());
 }
+
+#[test]
+fn zcode_never_starts_a_sign_in_or_names_a_login_command() {
+    for target in [Target::Local, Target::wsl("guid", "Ubuntu", "user")] {
+        for method in [AuthMethod::Terminal, AuthMethod::Browser, AuthMethod::Device] {
+            let (mut e, log, scope) = auth_engine(target.clone(), ProviderKind::ZCode);
+            e.settings.zcode = true;
+            log.host.lock().unwrap().clear();
+            e.authenticate(90, scope, method, "/opt/cli".into());
+            assert!(e.auth.is_empty());
+            assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Authentication { request: 90, result: AuthResult::Unsupported })));
+            assert!(!log.host.lock().unwrap().iter().any(|cmd| matches!(cmd, HostCommand::Spawn { .. })));
+        }
+    }
+}

@@ -218,8 +218,9 @@ impl App {
         let target = &meta.root.target;
         match self.setup.get(&(meta.provider, target.clone(), meta.history.login)) {
             Some(ProviderSetup::Checking) => true,
+            Some(ProviderSetup::Unknown) if meta.provider == ProviderKind::ZCode => true,
             Some(_) => false,
-            None => meta.history.login.is_none() && self.hosts.get(target).map_or(target.is_local(), |status| matches!(status, HostStatus::Connecting | HostStatus::Ready(_))),
+            None => (meta.history.login.is_none() || meta.provider == ProviderKind::ZCode) && self.hosts.get(target).map_or(target.is_local(), |status| matches!(status, HostStatus::Connecting | HostStatus::Ready(_))),
         }
     }
 
@@ -231,8 +232,16 @@ impl App {
         }
         let models = catalogue(&self.setup, &c.meta);
         let settings = &c.meta.settings;
-        if settings.awaiting_catalog && self.catalogue_loading(&c.meta) {
+        let missing = c.meta.provider == ProviderKind::ZCode && models.iter().all(|m| m.unavailable);
+        if missing && settings.model.is_some() && self.catalogue_loading(&c.meta) {
+            return true;
+        }
+        if (settings.awaiting_catalog || missing) && self.catalogue_loading(&c.meta) {
             self.error(self.lang().t(L::ModelsLoading));
+            return false;
+        }
+        if missing {
+            self.show(Panel::Setup(id), Rect::default());
             return false;
         }
         if settings.awaiting_catalog || !models.is_empty() && !settings.available(models) || c.meta.provider == ProviderKind::ZCode && (settings.model.is_none() || models.is_empty()) {
@@ -279,7 +288,8 @@ impl App {
         for model in models.iter().filter(|v| !v.unavailable && (m.provider.requires_model() || !is_default(v) || separate_default && v.id != "default")) {
             add(choice_label(l, m.provider, model), Choice::Model(m.provider, Some(model.id.clone())), current == Some(&model.id), &model.description)
         }
-        if models.is_empty() {
+        let unconfigured = self.needs_model_provider(&m.quota_scope());
+        if models.is_empty() && !unconfigured {
             let status = match self.setup.get(&(m.provider, m.root.target.clone(), m.history.login)) {
                 Some(ProviderSetup::SignedOut { .. }) => L::SignedOut,
                 Some(ProviderSetup::Desktop { .. }) => L::DesktopDetected,
@@ -294,12 +304,16 @@ impl App {
             let check = if m.provider.is_acp() || m.history.login.is_some() { Action::LoginRefresh(m.quota_scope()) } else { Action::Check(m.root.target.clone()) };
             rows.push(Item::new(l.t(L::Setup), check));
         }
-        if m.provider == ProviderKind::ZCode && !models.is_empty() {
+        if m.provider == ProviderKind::ZCode && models.iter().any(|m| !m.unavailable) {
             let hint = if l.0 { "Проверьте источник оплаты в ZCode перед отправкой." } else { "Check the billing source in ZCode before sending." };
             rows.push(Item::new(hint, Action::Disabled).decor(Decor::Footnote));
         }
-        if m.provider == ProviderKind::ZCode && next.model.is_none() {
-            rows.insert(0, Item::new(l.t(L::ChooseModel), Action::Disabled).decor(Decor::Diagnostic));
+        if unconfigured {
+            rows.insert(0, Item::new(l.t(L::ModelProviderNeeded), Action::Disabled).tip(l.t(L::ModelProviderHelp)).decor(Decor::Diagnostic));
+            rows.push(Item::new(l.t(L::CheckAgain), Action::LoginRefresh(m.quota_scope())));
+            rows.push(self.model_provider_guide());
+        } else if m.provider == ProviderKind::ZCode && next.model.is_none() {
+            rows.insert(0, Item::new(l.t(L::PickModel), Action::Disabled).decor(Decor::Diagnostic));
         } else if next.awaiting_catalog || next.model.is_some() && models.is_empty() || !models.is_empty() && !next.available(models) {
             let (name, level) = self.model_names(c);
             rows.insert(0, Item::new(l.t(L::ChooseModel), Action::Disabled).decor(Decor::Diagnostic));

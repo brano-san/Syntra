@@ -189,19 +189,24 @@ impl App {
             }
             let hint = if busy {
                 say("Finish active turns, subagents and background tasks before signing in again.", "Перед повторным входом завершите активные ходы, работу подагентов и фоновые задачи.")
+            } else if self.needs_model_provider(scope) {
+                l.t(L::ModelProviderHelp)
             } else if scope.provider == ProviderKind::ZCode {
-                say("Sign in through ZCode in this environment, then check the model list.", "Войдите через ZCode в этой среде, затем проверьте список моделей.")
+                say("Uses the model providers with API keys configured in ZCode in this environment.", "Используются провайдеры моделей с ключами API, настроенные в ZCode в этой среде.")
             } else if scope.login.is_none() {
                 say("Uses the existing CLI login. Add an isolated profile for another account.", "Используется текущий вход CLI. Для другого аккаунта добавьте отдельный профиль.")
             } else {
                 say("Run in the specified environment, sign in through the CLI, then check sign-in.", "Выполните команду в указанной среде, войдите через CLI и нажмите «Проверить вход».")
             };
             rows.push(Item::new(hint, Action::Disabled).decor(Decor::Footnote));
+            if self.needs_model_provider(scope) {
+                rows.push(self.model_provider_guide());
+            }
             let mut item = Item::new(say("Default for new chats", "По умолчанию для новых чатов"), Action::Account(Edit::Prefer(scope.clone())));
             item.checked = Some(self.settings.default_login(scope.provider, &scope.target) == scope.login);
             rows.push(item);
             rows.push(row(L::Rename, Action::Open(Panel::RenameLogin(scope.clone()))));
-            rows.push(row(L::CheckLogin, Action::LoginRefresh(scope.clone())));
+            rows.push(row(if scope.provider == ProviderKind::ZCode { L::CheckAgain } else { L::CheckLogin }, Action::LoginRefresh(scope.clone())));
             if scope.provider == ProviderKind::ZCode {
                 let inspect = self.targets.iter().position(|t| t == &scope.target).map_or(Action::Disabled, |index| Action::Setting(Setting::InspectHost(scope.provider, index)));
                 rows.push(

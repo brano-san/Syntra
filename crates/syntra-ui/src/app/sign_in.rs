@@ -164,7 +164,7 @@ impl App {
         let terminal = say("Continue in the official CLI. Close it to verify.", "Продолжите в официальном CLI. Закройте его для проверки.");
         match scope.provider {
             ProviderKind::Claude => rows.push(Item::new(title(say("Sign in to Claude", "Войти в Claude")), action(AuthMethod::Terminal)).help(terminal)),
-            ProviderKind::ZCode => rows.push(Item::new(title(say("Sign in to ZCode", "Войти в ZCode")), action(AuthMethod::Terminal)).help(terminal)),
+            ProviderKind::ZCode => {}
             ProviderKind::Codex => {
                 rows.push(Item::new(title(say("Sign in with ChatGPT", "Войти через ChatGPT")), action(AuthMethod::Browser)));
                 rows.push(Item::new(say("Sign in with device code", "Войти по коду устройства"), action(AuthMethod::Device)).help(say("Requires device login enabled in the CLI and workspace.", "Вход по коду должен быть разрешён в CLI и рабочей области.")));

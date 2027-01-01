@@ -371,7 +371,7 @@ impl App {
         }
         if website {
             let Some(url) = desktop_url(provider) else { return };
-            let Some(entry) = self.maintenance.0.get_mut(&(provider, target)).filter(|e| e.expanded && e.website && !e.opening) else { return };
+            let Some(entry) = self.maintenance.0.get_mut(&(provider, target)).filter(|e| (provider == ProviderKind::ZCode || e.expanded && e.website) && !e.opening) else { return };
             entry.opening = true;
             entry.browser = true;
             entry.waiting = true;
@@ -540,7 +540,9 @@ impl App {
             .unwrap_or_else(|| "—".into());
         let (mut title, mut reason) = match result {
             Some(ProviderSetup::Ready { .. }) if self.sign_in.not_required(&QuotaScope { provider, target: target.clone(), login }) => (l.t(L::Ready), say("No sign-in required", "Вход не требуется").into()),
-            Some(ProviderSetup::Ready { .. }) if provider.is_acp() || provider == ProviderKind::ZCode => (l.t(L::Ready), say("Protocol ready", "Протокол готов").into()),
+            _ if self.needs_model_provider(&QuotaScope { provider, target: target.clone(), login }) => (l.t(L::ModelProviderNeeded), l.t(L::ModelProviderHelp).into()),
+            Some(ProviderSetup::Ready { .. }) if provider == ProviderKind::ZCode => (l.t(L::Ready), say("Protocol ready · Preview", "Протокол готов · Пробная версия").into()),
+            Some(ProviderSetup::Ready { .. }) if provider.is_acp() => (l.t(L::Ready), say("Protocol ready", "Протокол готов").into()),
             Some(ProviderSetup::Ready { .. }) => (l.t(L::Ready), say("Protocol ready · Signed in", "Протокол готов · Вход выполнен").to_owned()),
             Some(ProviderSetup::SignedOut { executable, version, .. }) => {
                 let note = say("CLI installed. Sign in to continue.", "CLI установлен. Войдите, чтобы продолжить.");
@@ -634,11 +636,13 @@ impl App {
                 rows.push(item);
             }
             if target.is_local() {
-                rows.push(Item::new(say("Choose executable…", "Выбрать исполняемый файл…"), A::ConfigureProvider(provider, false)).value(say("Browse…", "Обзор…")));
+                if installed || provider != ProviderKind::ZCode {
+                    rows.push(self.executable_row(provider));
+                }
             } else if matches!(provider, ProviderKind::ZCode | ProviderKind::ANTIGRAVITY) {
                 rows.push(Item::new(l.t(L::WslProgram), A::Open(Panel::WslProgram(provider, target.clone()))).value(say("Edit…", "Изменить…")));
             }
-            if let Some(ProviderSetup::SignedOut { executable, command, .. }) = result {
+            if let Some(ProviderSetup::SignedOut { executable, command, .. }) = result.filter(|_| provider != ProviderKind::ZCode) {
                 rows.push(self.login_item(target, provider, executable, command));
             }
             if let Some(info) = entry.inventory.as_ref() {
@@ -648,6 +652,11 @@ impl App {
             }
         }
         rows
+    }
+
+    fn executable_row(&self, provider: ProviderKind) -> Item {
+        let (name, value) = if self.lang().0 { ("Выбрать исполняемый файл…", "Обзор…") } else { ("Choose executable…", "Browse…") };
+        Item::new(name, A::ConfigureProvider(provider, false)).value(value)
     }
 
     pub(super) fn installation_rows(&self, provider: ProviderKind, target: &Target) -> Vec<Item> {
@@ -661,9 +670,19 @@ impl App {
         let recovering = recovery.is_some();
         let current = self.setup.get(&(provider, target.clone(), None));
         if !entry.expanded && entry.installer.is_none() || entry.updating() {
-            let fresh = self.can_install(provider, target) && (provider != ProviderKind::ZCode || target.is_local());
+            let fresh = self.can_install(provider, target) && provider != ProviderKind::ZCode;
             if provider == ProviderKind::ZCode && !matches!(current, Some(ProviderSetup::Ready { .. } | ProviderSetup::SignedOut { .. })) {
                 self.install_rows(&mut rows, provider, target, None);
+                if entry.waiting {
+                    rows.push(Item::new(say("Waiting for installation", "Ожидание установки"), A::Disabled).help(say("Return here after installation to check the CLI.", "После установки вернитесь для проверки CLI.")));
+                }
+                let absent = matches!(current, Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Foreign { .. }));
+                if let Some(url) = desktop_url(provider).filter(|_| target.is_local() && absent) {
+                    rows.push(Item::new(say("Get ZCode…", "Скачать ZCode…"), A::ConfigureProvider(provider, true)).value(say("Open website ↗", "Открыть сайт ↗")).help(url));
+                }
+                if target.is_local() {
+                    rows.push(self.executable_row(provider));
+                }
             }
             if fresh {
                 rows.push(Item::new(format!("{} {}", say("Install", "Установить"), provider.display_name()), A::Setting(Setting::ExpandInstall)).value(say("Install", "Установить")));

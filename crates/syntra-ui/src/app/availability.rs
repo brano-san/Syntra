@@ -76,6 +76,7 @@ impl App {
             (_, Some(HostStatus::Lost { .. } | HostStatus::Idle)) => L::HostUnavailable,
             (_, Some(HostStatus::Connecting)) => return None,
             (Some(t), Some(HostStatus::Ready(f))) if t.accepts(c.meta.facts.as_deref(), f).is_err() => L::HostMismatch,
+            _ if self.needs_model_provider(&scope) => L::ModelProviderNeeded,
             _ => match self.setup.get(&(provider, original.clone(), c.meta.history.login)) {
                 Some(ProviderSetup::Desktop { .. }) => L::DesktopDetected,
                 Some(ProviderSetup::Incompatible { .. }) => L::IncompatibleCli,
@@ -104,6 +105,19 @@ impl App {
             },
         };
         Some(Arc::new(Review { id: c.meta.id, model: c.meta.settings.model.clone(), profile: self.quota.profile(&scope), scope, generation: self.availability.generation, reason }))
+    }
+
+    pub(super) fn needs_model_provider(&self, scope: &QuotaScope) -> bool {
+        scope.provider == ProviderKind::ZCode
+            && match self.setup.get(&(scope.provider, scope.target.clone(), scope.login)) {
+                Some(ProviderSetup::Ready { models, .. }) => models.iter().all(|m| m.unavailable),
+                Some(ProviderSetup::SignedOut { .. }) => true,
+                _ => false,
+            }
+    }
+
+    pub(super) fn model_provider_guide(&self) -> Item {
+        Item::new(self.lang().t(L::ModelProviderGuide), Action::AuthGuide("https://zcode.z.ai/en/docs/configuration"))
     }
 
     fn unexpected_model(&self, c: &Chat, models: &[ModelInfo]) -> Option<L> {
@@ -157,7 +171,7 @@ impl App {
         match step {
             Step::Connect => self.effects.push(Effect::ConnectTarget { target }),
             Step::Check if review.scope.login.is_some() => self.check_login(review.scope.clone()),
-            Step::Check if matches!(review.reason, L::DesktopDetected | L::IncompatibleCli | L::CliMissing | L::CliForeign | L::CheckFailed) => self.recheck_provider(review.scope.provider, target),
+            Step::Check if matches!(review.reason, L::DesktopDetected | L::IncompatibleCli | L::CliMissing | L::CliForeign | L::CheckFailed | L::ModelProviderNeeded) => self.recheck_provider(review.scope.provider, target),
             Step::Check if review.scope.provider.is_acp() => self.check_login(review.scope.clone()),
             Step::Check => self.check_install(target),
             Step::Model => self.show(Panel::Select(id, Selector::Model), Rect::default()),
@@ -308,6 +322,15 @@ impl App {
                 return rows;
             }
         }
+        let scope = QuotaScope { provider, target: target.clone(), login: chat.meta.history.login };
+        if self.needs_model_provider(&scope) && !review.as_ref().is_some_and(|r| matches!(r.reason, L::HostUnavailable | L::HostMismatch | L::NoDistro)) {
+            rows.push(row(L::ModelProviderHelp, Action::Disabled).decor(Decor::Diagnostic));
+            let check = review.map_or(Action::LoginRefresh(scope), |r| Action::Diagnose(r, Step::Check));
+            rows.push(if self.checking_install(target) { row(L::Checking, Action::Disabled) } else { row(L::CheckAgain, check) });
+            rows.push(self.model_provider_guide());
+            rows.push(Item::new(if l.0 { "Настроить провайдера" } else { "Configure provider" }, Action::Setting(Setting::Inspect(provider))));
+            return rows;
+        }
         if self.checking_install(target) {
             rows.push(row(L::Checking, Action::Disabled));
             rows.push(row(L::Settings, Action::OpenSettings(preferences::Page::Hosts)));
@@ -340,7 +363,7 @@ impl App {
             Some(ProviderSetup::SignedOut { executable, command, .. }) => {
                 rows.extend(self.sign_in_rows(&chat.meta.quota_scope()));
                 let login = self.login_item(target, provider, executable, command);
-                if target.is_local() && provider != ProviderKind::ZCode {
+                if target.is_local() {
                     rows.push(row(L::LoginThenCheck, Action::Disabled));
                 } else if login.action != Action::Disabled {
                     rows.push(row(L::PowerShellLogin, Action::Disabled));

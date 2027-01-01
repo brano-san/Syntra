@@ -234,7 +234,7 @@ fn auth_quota_throttling_and_billing_never_trigger_replay() {
     let mut a = ZCode::session(ConnectionId(1), CHAT, spec(true));
     start(&mut a);
     let response = receive(&mut a, json!({"id":2,"error":{"data":{"status":401}}}));
-    assert!(matches!(response.events[0].event, AgentEvent::Disconnected { reason: DisconnectReason::SignedOut, .. }));
+    assert!(matches!(response.events[0].event, AgentEvent::Disconnected { reason: DisconnectReason::PermissionDenied, .. }));
     let mut diagnostics = HashSet::new();
     for message in ["model quota exhausted", "insufficient_quota", "rate limit", "network connection reset"] {
         let mut a = active();

@@ -77,24 +77,14 @@ fn invoking_diagnostics_in_another_visible_pane_focuses_that_chat_only() {
 
 #[test]
 fn login_is_provider_specific_and_check_is_explicit() {
-    for provider in ProviderKind::ALL {
+    for (provider, command) in [(ProviderKind::Claude, "claude auth login"), (ProviderKind::Codex, "codex login")] {
         let target = Target::Local;
         let (mut a, id) = fresh(provider, &target);
-        let command = match provider {
-            ProviderKind::Claude => "claude auth login",
-            ProviderKind::ZCode => "zcode login",
-            _ => "codex login",
-        };
         let setup = ProviderSetup::SignedOut { version: None, executable: "cli".into(), command: command.into() };
         a.update(Update::Setup { login: None, provider, target: target.clone(), setup: setup.clone() });
         inspect(&mut a, id, L::LoginRequired);
         let entries = &a.popup.as_ref().unwrap().entries;
-        if provider == ProviderKind::ZCode {
-            assert!(entries.iter().any(|i| matches!(&i.action, Action::Authenticate(scope, AuthMethod::Terminal) if scope.provider == provider && scope.target == target)));
-            assert!(!entries.iter().any(|i| matches!(i.action, Action::CopyCommand(_))));
-        } else {
-            assert!(entries.iter().any(|i| i.action == Action::CopyCommand(command.into())));
-        }
+        assert!(entries.iter().any(|i| i.action == Action::CopyCommand(command.into())));
         let mut cx = Window::default();
         let check = action(&a, Step::Check);
         a.update(Update::Setup { login: None, provider, target: target.clone(), setup });
