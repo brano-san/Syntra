@@ -970,3 +970,20 @@ fn import_disambiguates_identical_titles_and_tracks_wsl_and_local_sources() {
         assert!(has(&a, "Clear selection"));
     }
 }
+
+#[test]
+fn an_unavailable_reviewer_stays_listed_with_the_reason() {
+    let (mut a, id) = imported();
+    a.settings.language = Language::English;
+    a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Codex;
+    let reviewer = |a: &App| a.peer_review_items(id).into_iter().find(|r| r.name == "Check with another agent: Claude…").unwrap();
+    assert_eq!(reviewer(&a).action, Action::PeerReview(id, ProviderKind::Claude));
+    a.settings.claude = false;
+    let row = reviewer(&a);
+    assert_eq!((row.action, row.value.as_deref()), (Action::Disabled, Some("Off")));
+    assert!(row.detail.contains("Settings → Providers"));
+    a.settings.claude = true;
+    a.projects[0].archived = true;
+    let row = reviewer(&a);
+    assert_eq!((row.action, row.value.as_deref()), (Action::Disabled, Some("Project unavailable")));
+}

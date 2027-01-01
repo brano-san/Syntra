@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 use std::process::{Command, ExitCode, Stdio};
 
-fn agy(args: &[String], workers: bool) -> io::Result<ExitCode> {
+fn agy(args: &[String], stem: &str) -> io::Result<ExitCode> {
     if std::env::var("AGY_CLI_DISABLE_AUTO_UPDATE").as_deref() != Ok("true") {
         return Ok(ExitCode::FAILURE);
     }
@@ -11,10 +11,15 @@ fn agy(args: &[String], workers: bool) -> io::Result<ExitCode> {
         writeln!(log, "{}", args.join(" "))?;
     }
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["--version"] if stem == "agy-old" => println!("1.0.3"),
         ["--version"] => println!("{}", std::fs::read_to_string(beside("version")?).unwrap_or_else(|_| "1.6.7".into())),
+        ["acp", ..] if stem == "agy-old" => {
+            eprintln!("Error: unknown command \"acp\" for \"agy\"");
+            return Ok(ExitCode::FAILURE);
+        }
         ["acp", "--help"] => {
             eprintln!("Usage: agy acp [flags]");
-            if workers {
+            if stem == "agy" {
                 eprintln!("      --process-per-session  Enable workers");
             }
         }
@@ -56,8 +61,8 @@ fn main() -> io::Result<ExitCode> {
         return Ok(code);
     }
     let executable = std::env::current_exe()?;
-    if let Some(stem @ ("agy" | "agy-legacy")) = executable.file_stem().and_then(|s| s.to_str()) {
-        return agy(&std::env::args().skip(1).collect::<Vec<_>>(), stem == "agy");
+    if let Some(stem @ ("agy" | "agy-legacy" | "agy-old")) = executable.file_stem().and_then(|s| s.to_str()) {
+        return agy(&std::env::args().skip(1).collect::<Vec<_>>(), stem);
     }
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {

@@ -44,7 +44,7 @@ impl App {
         if c.meta.provider != ProviderKind::Codex || mode.is_empty() {
             return title;
         }
-        let model = || models::names(l, models::catalogue(&self.setup, &c.meta), &c.meta.settings).0;
+        let model = || models::names(l, c.meta.provider, models::catalogue(&self.setup, &c.meta), &c.meta.settings).0;
         match mode {
             "model" => format!("{} · {title}", model()).into(),
             "target" => format!("{} · {title}", l.target(&c.meta.root.target)).into(),
@@ -67,7 +67,7 @@ impl App {
         }
         let footer = self.settings.footer;
         if footer.status && matches!(ui.statusline.as_str(), "model" | "all") {
-            let (model, effort) = models::names(l, models::catalogue(&self.setup, &c.meta), c.applied());
+            let (model, effort) = models::names(l, c.meta.provider, models::catalogue(&self.setup, &c.meta), c.applied());
             if footer.model {
                 parts.push(model);
             }

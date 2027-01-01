@@ -438,7 +438,7 @@ impl App {
 
     pub(super) fn working_detail(&self, c: &Chat, location: &str, now: i64) -> String {
         let l = self.lang();
-        let (model, effort) = models::names(l, models::catalogue(&self.setup, &c.meta), c.applied());
+        let (model, effort) = models::names(l, c.meta.provider, models::catalogue(&self.setup, &c.meta), c.applied());
         let model = c.status.effective_model.as_deref().filter(|s| !s.is_empty()).unwrap_or(&model);
         let provider = c.meta.provider.label();
         let state = self.limit_for(c.meta.id).map(|w| format!("{} · {}", continuation::stage(w.phase, l), self.reset_time(w, now))).unwrap_or_else(|| c.failure_label(l).filter(|_| c.work_state() == L::ChatFailed).unwrap_or_else(|| l.t(c.work_state()).to_owned()));

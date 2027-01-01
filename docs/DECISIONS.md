@@ -179,6 +179,6 @@ The Windows text provider uses the same unicode-segmentation package (MIT OR Apa
 
 В Wayland окно нельзя вывести вперёд без протокола `xdg-activation-v1`, а winit 0.31.0-beta.5 не позволяет применить чужое разрешение к своему окну. Поэтому `syntra-linux` напрямую использует `wayland-client` 0.31 и `wayland-protocols` 0.32 (обе MIT). Они уже входили в Cargo.lock через winit, новых пакетов нет.
 
-## Google Antigravity · 2027-01-01
+## Antigravity · 2027-01-01
 
 [Process ownership decision](providers/antigravity-server.md) and [coverage matrix](providers/antigravity.md). Keep the existing identity for serialized settings and store keys. The dedicated adapter uses the existing ACP implementation. The lab adds the workspace's own `syntra-providers` as a development dependency solely to run the real adapter against isolated subprocesses. No third-party package or new license is introduced.

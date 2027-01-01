@@ -261,7 +261,7 @@ impl Engine {
                 buckets: Vec::new(),
                 coverage: QuotaCoverage::Full { asked_ms },
                 blocked: None,
-                availability: QuotaAvailability::Failed { reason: self.local(syntra_core::phrase!("Could not verify agy usage.", "Не удалось проверить лимиты agy.")) },
+                availability: QuotaAvailability::Failed { reason: self.local(syntra_core::phrase!("Could not verify Antigravity usage.", "Не удалось проверить лимиты Antigravity.")) },
             }
         };
         let known = self.quota.entry(&scope).and_then(|entry| entry.account.clone());
@@ -274,7 +274,7 @@ impl Engine {
             seen.account = known;
         }
         if let QuotaAvailability::Failed { reason } = &mut seen.availability {
-            *reason = self.local(syntra_core::phrase!("Could not verify agy usage.", "Не удалось проверить лимиты agy."));
+            *reason = self.local(syntra_core::phrase!("Could not verify Antigravity usage.", "Не удалось проверить лимиты Antigravity."));
         }
         let tag = seen.account.as_deref().and_then(|s| s.strip_prefix("agy:")).and_then(|s| u64::from_str_radix(s, 16).ok());
         for other in self.processes.values_mut().filter(|other| other.scope == scope && other.probe_until.is_none()) {

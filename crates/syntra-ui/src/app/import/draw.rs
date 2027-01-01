@@ -451,8 +451,8 @@ impl App {
         }
         let info = if self.importing.provider == Some(ProviderKind::ANTIGRAVITY) {
             say(
-                "Read-only copies of CLI sessions listed by agy. App and IDE history is unavailable. Loading a legacy CLI session may migrate it in agy.",
-                "Копии сеансов CLI из списка agy доступны для чтения. История App и IDE недоступна. При загрузке старого сеанса agy может перенести его в новый формат.",
+                "Read-only copies of sessions listed by the Antigravity CLI. App and IDE history is unavailable. Loading a legacy CLI session may migrate it in the CLI.",
+                "Копии сеансов из списка Antigravity CLI доступны для чтения. История App и IDE недоступна. При загрузке старого сеанса CLI может перенести его в новый формат.",
             )
         } else if self.importing.provider.is_some_and(ProviderKind::is_acp) {
             say("Only local CLI messages are available, without tools or attachments.", "Только локальные реплики CLI, без инструментов и вложений.")

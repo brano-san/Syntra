@@ -2,7 +2,7 @@
 
 ## Native renderer
 
-[Before](before.png) shows the archived baseline at `c11cbe58`. The updated [provider list](agy-providers.png) and [setup](agy-setup.png) use an isolated test profile with Google Antigravity enabled. The different preferred provider in these two snapshots comes from the test profiles. The migration test separately verifies that the user's preference survives.
+[Before](before.png) shows the archived baseline at `c11cbe58`. The updated [provider list](agy-providers.png) and [setup](agy-setup.png) use an isolated test profile with Antigravity enabled. The different preferred provider in these two snapshots comes from the test profiles. The migration test separately verifies that the user's preference survives.
 
 [Approval](agy-approve.png) · [Queue and running tool](agy-queue.png) · [Steering followed by queued delivery](agy-steered.png) · [Restored conversation in Russian at 125%](agy-restored-ru.png) · [Narrow pane at 150%](agy-narrow-ru.png)
 

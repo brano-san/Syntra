@@ -85,7 +85,7 @@ impl Process {
     pub(super) fn setup_status(&self) -> ProviderSetup {
         if self.signed_out {
             let command = match self.scope.provider {
-                ProviderKind::ZCode => "zcode login".into(),
+                ProviderKind::ZCode => String::new(),
                 ProviderKind::Acp(a) => a.login_command(),
                 ProviderKind::Claude => "claude auth login".into(),
                 ProviderKind::Codex => "codex login".into(),
@@ -1104,12 +1104,12 @@ impl Engine {
             }
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && p.probe_until.is_some()) {
                 syntra_gfx::diagnostics::warn_about("provider.probe.timeout", conn.0);
-                let reason = format!(
-                    "{} {} {}",
-                    phrase!("The provider did not respond within", "Провайдер не ответил за"),
-                    self.now.saturating_duration_since(p.probe_since).as_secs(),
+                let advice = if p.scope.provider == ProviderKind::ZCode {
+                    phrase!("s. Check network access and the provider settings in ZCode, then retry.", "с. Проверьте сеть и настройки провайдера в ZCode, затем повторите попытку.")
+                } else {
                     phrase!("s. Check network access and CLI sign-in, then retry.", "с. Проверьте сеть и вход в CLI, затем повторите попытку.")
-                );
+                };
+                let reason = format!("{} {} {advice}", phrase!("The provider did not respond within", "Провайдер не ответил за"), self.now.saturating_duration_since(p.probe_since).as_secs());
                 self.emit(Update::Setup { login: p.scope.login, target: p.scope.target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason } });
             }
             self.stop(conn, DisconnectReason::Requested, String::new());

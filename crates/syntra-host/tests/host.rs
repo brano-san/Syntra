@@ -779,6 +779,28 @@ fn antigravity_chats_reuse_checks_of_the_same_executable_and_repeat_them_after_a
 }
 
 #[test]
+fn an_agy_without_acp_reports_its_version_and_stays_available_for_maintenance() {
+    use syntra_core::event::{AcpAgent, ProviderKind};
+    let temp = Temp::new("agy-old");
+    let (host, rx) = start(true);
+    let project = temp.0.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let old = temp.0.join(format!("agy-old{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(child_path(), &old).unwrap();
+    let launch = Launch { program: Program::Named("agy".into()), cwd: project.to_string_lossy().into(), args: vec!["acp".into()], env: vec![("SYNTRA_AGY_PATH".into(), Some(old.to_string_lossy().into()))] };
+    let error = reply(&rx, host.request(Request::Resolve { launch: launch.clone() })).unwrap_err();
+    assert_eq!(error.kind, HostErrorKind::Unsupported);
+    for russian in [false, true] {
+        let text = syntra_core::phrase::pick(&error.to_string(), russian).into_owned();
+        assert!(text.contains("Antigravity CLI 1.0.3") && text.contains("agy acp"), "{text}");
+    }
+    let provider = ProviderKind::Acp(AcpAgent::Antigravity);
+    let Reply::Maintenance(report) = reply(&rx, host.request(Request::Maintenance { launch, provider, install: None })).unwrap() else { panic!("wrong reply") };
+    assert_eq!(report.installed.as_deref(), Some("1.0.3"));
+    shutdown(&host, &rx);
+}
+
+#[test]
 fn every_acp_program_uses_the_same_absolute_search_and_rejects_project_copies() {
     let temp = Temp::new("acp");
     let (host, rx) = start(true);

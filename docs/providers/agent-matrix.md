@@ -1,6 +1,6 @@
 # Агенты Syntra на 28 декабря 2026 года
 
-Обновление от 1 января 2027 года. Для [Google Antigravity](antigravity.md) действует отдельная матрица с проверкой agy 1.6.7. [Исследование общего сервера](antigravity-server.md) описывает выбор фонового процесса и измерения в WSL.
+Обновление от 1 января 2027 года. Для [Antigravity](antigravity.md) действует отдельная матрица с проверкой agy 1.6.7. [Исследование общего сервера](antigravity-server.md) описывает выбор фонового процесса и измерения в WSL.
 
 Матрица ниже фиксирует результаты проверки 28 декабря. Актуальная проверка [нативной интеграции ZCode (GLM)](zcode.md) охватывает app-server, согласование разрешений, возобновление чата и импорт. Выбор GLM в OpenCode запускает другой агент.
 
@@ -41,7 +41,7 @@ The checks use the lab's stand-in CLI. An isolated run with a real CLI is still 
 
 | Агент и поставка | Команда и версия | Вход в той же среде | Решение |
 | --- | --- | --- | --- |
-| [Google Antigravity](https://antigravity.google/docs/getting-started/?tab=cli) · W L M | [`agy acp`](https://antigravity.google/docs/ide/extensions/acp/) · каталог `antigravity-acp` 1.6.2 | Вход в интерактивном `agy`, в том числе через Google. Кэш общий с CLI. | ACP. Реестр добавляет `--process-per-session`. Syntra сама запускает отдельный процесс на беседу. |
+| [Antigravity](https://antigravity.google/docs/getting-started/?tab=cli) · W L M | [`agy acp`](https://antigravity.google/docs/ide/extensions/acp/) · каталог `antigravity-acp` 1.6.2 | Вход в интерактивном `agy`, в том числе через Google. Кэш общий с CLI. | ACP. Реестр добавляет `--process-per-session`. Syntra сама запускает отдельный процесс на беседу. |
 | [Kimi Code](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started) · W L M | [`kimi acp`](https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-acp) · каталог `kimi-code` 2.11.1 | `/login` в Kimi, OAuth с кодом устройства. | ACP. Исключить путаницу с устаревшим `kimi` 1.52.0 с тем же именем команды. |
 | [Devin CLI](https://docs.devin.ai/work-with-devin/devin-cli) · W L M WSL | [`devin acp`](https://docs.devin.ai/cli/reference/commands) · каталог `devin` 3000.18.13 | `devin auth login`. У CLI переменная `WINDSURF_API_KEY` имеет приоритет над сохранённым входом. | Только локальный ACP. Не подключать Devin Cloud и Local Hands. |
 | [Grok Build](https://docs.grok.com/build/overview) · W L M WSL | [`grok agent stdio`](https://docs.grok.com/build/cli/headless-scripting) · каталог `grok-build` 1.0.122 | Локальный вход Grok Build, у CLI есть также путь через `XAI_API_KEY`. | ACP. Сверить подкоманду установленного `grok` и условия тарификации. |

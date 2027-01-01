@@ -2,6 +2,9 @@ use super::*;
 use crate::app::paint::wrap_line;
 use syntra_core::update::{Phase, Request as UpdateRequest};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cursor {
     Away,
@@ -29,6 +32,17 @@ fn wrap<'a, B: TextBackend>(ui: &mut Ui<'_, B>, mut value: &'a str, w: f32, styl
 fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, top: f32) -> Card<'a> {
     let k = ui.scale;
     let large = ui.text_scale.max(1.);
+    if matches!(item.action, A::Authenticate(..)) {
+        let inner = (width - 32. * k - item.indent as f32 * 14. * k).max(40. * k);
+        let control = (ui.measure(&item.name, Style::Control) + 32. * k).min(inner);
+        let beside = inner - control - 14. * k;
+        let stack = !item.detail.is_empty() && beside < 240. * k * large;
+        let hint = wrap(ui, &item.detail, if stack { inner } else { beside }, Style::Caption, 6);
+        let text = ui.line_height(Style::Caption) * hint.len() as f32;
+        let button = 32. * k * large;
+        let height = if stack { text + button + 28. * k } else { text.max(button) + 16. * k };
+        return Card { name: Vec::new(), hint, control, top, height: height.round(), stack };
+    }
     let control = if matches!(item.decor, Decor::InstallCommand | Decor::InstallLog) {
         96.
     } else if item.checked.is_some() {
@@ -630,16 +644,20 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     at.w -= inset;
     let height = 32. * k * ui.text_scale.max(1.);
     if matches!(item.action, A::Authenticate(..)) {
-        let w = (ui.measure(&item.name, Style::Control) + 32. * k).min(at.w);
-        let area = Rect::new(at.right() - w, row.y + (row.h - height) * 0.5, w, height);
-        let tone = if matches!(item.action, A::Authenticate(_, AuthMethod::Device)) { paint::ButtonTone::Secondary } else { paint::ButtonTone::Primary };
+        let w = card.control;
+        let area = Rect::new(at.right() - w, if card.stack { row.bottom() - 8. * k - height } else { row.y + (row.h - height) * 0.5 }, w, height);
+        let tone = if matches!(item.decor, Decor::Secondary) { paint::ButtonTone::Secondary } else { paint::ButtonTone::Primary };
         paint::dialog_button(ui, area, &item.name, tone, active);
         if let Some(node) = sf.put(area, item.action.clone(), Role::MenuItem, &item.name) {
             node.help = Some(item.detail.clone());
             node.show_help = !item.detail.is_empty();
         }
-        if area.x > at.x + 100. * k {
-            ui.label(Rect { w: area.x - at.x - 10. * k, ..at }, &item.detail, Style::Caption, p.secondary);
+        let line = ui.line_height(Style::Caption);
+        let width = if card.stack { at.w } else { area.x - at.x - 10. * k };
+        let mut y = if card.stack { row.y + 8. * k } else { row.y + (row.h - line * card.hint.len() as f32) * 0.5 };
+        for hint in &card.hint {
+            ui.label(Rect::new(at.x, y, width, line), hint, Style::Caption, p.secondary);
+            y += line;
         }
         return area;
     }

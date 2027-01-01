@@ -19,9 +19,9 @@ mod tests;
 const PROTOCOL: &str = phrase!("Incompatible ZCode app-server. Check the Agent CLI path and version.", "Несовместимый ZCode app-server. Проверьте путь и версию Agent CLI.");
 const HISTORY: &str = phrase!("Cannot resume this ZCode session. The local transcript is still available.", "Не удалось возобновить эту сессию ZCode. Локальная переписка сохранена.");
 const LOST: &str = phrase!("ZCode connection lost. Delivery is uncertain. Check the session before retrying.", "Связь с ZCode потеряна. Доставка не подтверждена. Проверьте сессию перед повтором.");
-const MODEL: &str = phrase!("Choose a configured ZCode model and check sign-in in this environment.", "Выберите настроенную модель ZCode и проверьте вход в этой среде.");
+const MODEL: &str = phrase!("Choose a configured ZCode model. It needs a provider with an API key in ZCode in this environment.", "Выберите настроенную модель ZCode. Для неё в ZCode в этой среде нужен провайдер с ключом API.");
 const ACCESS: &str = phrase!("ZCode did not confirm the requested permission mode.", "ZCode не подтвердил выбранный режим доступа.");
-const AUTH: &str = phrase!("Sign in using ZCode in this environment and reconnect.", "Войдите в ZCode в этой среде и подключитесь заново.");
+const AUTH: &str = phrase!("The model provider rejected the request. Check its API key in ZCode, then reconnect.", "Поставщик модели отклонил запрос. Проверьте его ключ API в ZCode и подключитесь заново.");
 const REJECTED: &str = phrase!("ZCode rejected the request. Check the Agent CLI and model configuration.", "ZCode отклонил запрос. Проверьте Agent CLI и настройки модели.");
 const COMPACT: &str = phrase!("ZCode could not compact the conversation. The history is unchanged. Retry or start a new chat.", "Не удалось сжать переписку в ZCode. История не изменилась. Повторите попытку или начните новый чат.");
 const HELD: &str = phrase!(
@@ -378,18 +378,7 @@ impl ZCode {
     fn probe_result(&mut self, out: &mut Outbox) {
         self.refresh_models(out);
         self.announce(out);
-        let configured = self.models.iter().any(|m| !m.info.unavailable);
-        self.emit(
-            out,
-            AgentEvent::Quota(QuotaObservation {
-                account: None,
-                plan: None,
-                availability: if configured { QuotaAvailability::Unsupported } else { QuotaAvailability::SignedOut },
-                buckets: vec![],
-                coverage: QuotaCoverage::Full { asked_ms: self.started_ms },
-                blocked: None,
-            }),
-        );
+        self.emit(out, AgentEvent::Quota(QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Unsupported, buckets: vec![], coverage: QuotaCoverage::Full { asked_ms: self.started_ms }, blocked: None }));
     }
 
     fn selection(&self, settings: &ProviderSettings) -> Option<(&Model, Value)> {
@@ -548,7 +537,7 @@ impl ZCode {
                 self.jobs_unavailable(out);
                 self.emit(out, AgentEvent::ContextUnavailable);
             }
-            _ if detail == AUTH => self.disconnect(DisconnectReason::SignedOut, AUTH, out),
+            _ if detail == AUTH => self.disconnect(DisconnectReason::PermissionDenied, AUTH, out),
             Request::Open if matches!(self.spec.open, Open::Resume(_)) && error["code"] == -32004 => self.disconnect(DisconnectReason::MissingHistory, HISTORY, out),
             _ => self.disconnect(DisconnectReason::ProtocolError, detail, out),
         }

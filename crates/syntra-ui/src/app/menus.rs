@@ -18,10 +18,7 @@ impl App {
             return None;
         }
         let lower = executable.to_ascii_lowercase();
-        if provider == ProviderKind::ZCode && matches!(lower.rsplit('/').next(), Some("node" | "nodejs" | "zcode.cjs" | "zcode.mjs")) {
-            return None;
-        }
-        if [".exe", ".cmd", ".bat", ".ps1"].iter().any(|ext| lower.ends_with(ext)) {
+        if provider == ProviderKind::ZCode || [".exe", ".cmd", ".bat", ".ps1"].iter().any(|ext| lower.ends_with(ext)) {
             return None;
         }
         let distro = powershell_literal(&wsl.distro)?;
@@ -34,7 +31,7 @@ impl App {
     pub(super) fn login_item(&self, target: &Target, provider: ProviderKind, executable: &str, command: &str) -> Item {
         let l = self.lang();
         if provider == ProviderKind::ZCode {
-            Item::new(if l.0 { "После входа проверьте список моделей." } else { "Check the model list after signing in." }, A::Disabled).decor(Decor::Footnote)
+            Item::new(l.t(L::ModelProviderHelp), A::Disabled).decor(Decor::Footnote)
         } else if target.is_local() {
             Item::new(command, A::CopyCommand(command.into())).value(l.t(L::Copy)).decor(Decor::Command)
         } else if !provider.managed_cli() {
@@ -813,17 +810,7 @@ impl App {
                                 rows.push(Item::new(format!("{} · {}", t(L::Applied), l.provider_permission(m.provider.is_acp(), applied)), A::Disabled).decor(Decor::Diagnostic));
                             }
                             if m.provider == ProviderKind::ANTIGRAVITY && c.status.acp_modes.is_empty() {
-                                let hint = if m.settings.permissions != PermissionMode::Ask {
-                                    if l.0 {
-                                        "Режим включится до первого сообщения. Остальные режимы появятся после подключения."
-                                    } else {
-                                        "The mode is set before the first message. Other modes appear after connecting."
-                                    }
-                                } else if l.0 {
-                                    "Действуют правила CLI. Доступные режимы появятся после подключения."
-                                } else {
-                                    "CLI policy applies. Available modes appear after connecting."
-                                };
+                                let hint = if l.0 { "Остальные режимы — после подключения." } else { "More modes after connecting." };
                                 rows.push(Item::new(hint, A::Disabled).decor(Decor::Footnote));
                             }
                             for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Auto, PermissionMode::Plan, PermissionMode::ReadOnly, PermissionMode::Full] {
@@ -1298,9 +1285,11 @@ impl App {
         let r = Rect::new(x.clamp(6. * k, (self.size.w - width - 6. * k).max(6. * k)), y.min(self.size.h - h - 6. * k).max(top), width, h);
         self.surface.disclosures.place(ui, r.y < pop.anchor.y);
         let direct_model = providers.is_some_and(|c| self.direct_model(c));
+        let sign_in = if let Panel::Setup(id) = pop.kind { self.sign_in_title(id) } else { None };
         let sf = &mut self.surface;
         sf.hits.set_layer(3);
-        let name = if let Panel::Stats(menu) = &pop.kind { statistics::menu_title(menu, l.0) } else { l.t(title) };
+        let heading = sign_in.as_deref().unwrap_or_else(|| l.t(title));
+        let name = if let Panel::Stats(menu) = &pop.kind { statistics::menu_title(menu, l.0) } else { heading };
         sf.group(if center { Role::Dialog } else { Role::Menu }, name, r, Region::Menu, pop.field);
         sf.put(self.size, A::Dismiss, Role::Pane, l.t(L::Close));
         let first = ui.gfx.dl.instances.len();
@@ -1409,7 +1398,7 @@ impl App {
             process_usage::header(ui, sf, Rect { h: header, ..r }, pop.process_info);
         } else if header > 10. * k {
             phone::draw(ui, &self.phone, Rect::new(r.x + (r.w - qr_size) * 0.5, r.y + 42. * k, qr_size, qr_size));
-            ui.label(Rect::new(r.x + 16. * k, r.y, r.w - 52. * k, header - qr_size), l.t(title), Style::Strong, p.text);
+            ui.label(Rect::new(r.x + 16. * k, r.y, r.w - 52. * k, header - qr_size), heading, Style::Strong, p.text);
             sf.button(ui, Rect::new(r.right() - 36. * k, r.y + 6. * k, 30. * k, 30. * k), A::Dismiss, l.t(L::Close), "×")
         }
         let viewport = Rect::new(r.x + 6. * k, r.y + header, r.w - 12. * k, h - header - 6. * k);
@@ -1430,6 +1419,8 @@ impl App {
         let first = ui.gfx.dl.instances.len();
         let mut y = viewport.y - pop.scroll;
         let mut drawn = 0..0;
+        let secondary = |item: &Item| matches!(item.decor, Decor::Secondary) || matches!(item.action, A::Disabled | A::Open(Panel::Settings) | A::OpenSettings(_) | A::Dismiss | A::CopyCommand(_) | A::Diff(_, diff::Step::Continue));
+        let main_button = if matches!(pop.kind, Panel::Setup(_)) { pop.entries.iter().position(|item| !secondary(item)) } else { None };
         for (i, item) in pop.entries.iter().enumerate().skip(pinned) {
             if matches!(item.decor, Decor::Stop) {
                 y -= line
@@ -1465,7 +1456,7 @@ impl App {
                 let button = if setup_button { button.inset(10. * k, 0.) } else { Rect::new(button.x, button.y, width, button.h) };
                 let tone = if !enabled {
                     paint::ButtonTone::Busy
-                } else if matches!(item.action, A::Open(Panel::Settings) | A::OpenSettings(_) | A::Dismiss | A::CopyCommand(_) | A::Diff(_, diff::Step::Continue)) {
+                } else if secondary(item) || main_button.is_some_and(|first| first != i) {
                     paint::ButtonTone::Secondary
                 } else {
                     paint::ButtonTone::Primary

@@ -328,7 +328,7 @@ impl<'a> Footer<'a> {
         let applied = c.applied();
         let next = c.next_settings(models);
         let (model, effort) = app.model_names_for(c, models, &next);
-        let running = c.status.turn.as_ref().map(|_| if c.meta.provider == ProviderKind::ZCode { app.model_names_for(c, models, applied) } else { models::names(l, models, applied) });
+        let running = c.status.turn.as_ref().map(|_| if c.meta.provider == ProviderKind::ZCode { app.model_names_for(c, models, applied) } else { models::names(l, c.meta.provider, models, applied) });
         let target = match &c.meta.root.target {
             Target::Local => Cow::Borrowed(l.t(L::Local)),
             t => Cow::Owned(l.target(t)),
@@ -668,7 +668,7 @@ fn compact_model<B: TextBackend>(ui: &mut Ui<'_, B>, name: &str, width: f32, app
     let Some(active) = ModelInfo::lookup(models, c.next_settings(models).model.as_deref()) else { return compact.into_owned() };
     let (left, right) = compact.split_once('…').unwrap_or((&compact, ""));
     let conflict = models.iter().filter(|model| model.id != active.id).any(|model| {
-        let other = abbreviate(&models::label(app.lang(), model));
+        let other = abbreviate(&models::label(app.lang(), c.meta.provider, model));
         if right.is_empty() {
             other == left
         } else {

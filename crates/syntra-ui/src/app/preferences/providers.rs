@@ -90,7 +90,7 @@ impl App {
                 let current = self.settings.for_new_chat(p, catalogue);
                 let missing = self.settings.suggestion_missing(p, catalogue);
                 let selected = if current.awaiting_catalog || missing {
-                    let name = current.model.as_deref().filter(|_| !missing).map_or_else(|| p.suggested_model().into(), |id| models::names(l, catalogue, &ProviderSettings { model: Some(id.to_owned()), ..Default::default() }).0);
+                    let name = current.model.as_deref().filter(|_| !missing).map_or_else(|| p.suggested_model().into(), |id| models::names(l, p, catalogue, &ProviderSettings { model: Some(id.to_owned()), ..Default::default() }).0);
                     let status = models::catalogue_status(l, catalogue, current.model.as_deref().filter(|_| !missing));
                     choices.push((format!("{name} · {status}"), Value::Retry(p)));
                     Value::Retry(p)
@@ -193,6 +193,7 @@ impl App {
             for target in self.targets.iter().filter(|t| t.is_local() || matches!(self.hosts.get(t), Some(HostStatus::Ready(_)))) {
                 self.effects.push(Effect::RefreshSetup { target: target.clone() });
             }
+            self.inspect_installers();
         } else {
             for chat in self.chats.values_mut().filter(|chat| chat.meta.provider == provider) {
                 chat.prompt_suggestion = None;
@@ -276,15 +277,16 @@ impl App {
                 l.t(L::Off).into()
             } else if let Some(progress) = self.sign_in.status(&scope, l) {
                 progress.into()
-            } else if !matches!(self.hosts.get(&target), Some(HostStatus::Lost { .. } | HostStatus::Idle | HostStatus::Connecting)) && matches!(self.setup.get(&(p, target.clone(), scope.login)), Some(ProviderSetup::Ready { .. })) {
+            } else if !matches!(self.hosts.get(&target), Some(HostStatus::Lost { .. } | HostStatus::Idle | HostStatus::Connecting)) && !self.needs_model_provider(&scope) && matches!(self.setup.get(&(p, target.clone(), scope.login)), Some(ProviderSetup::Ready { .. })) {
                 l.t(L::Ready).into()
             } else {
                 self.provider_summary(&target, p).0
             };
             let name = p.display_name();
             let integration = match p {
-                ProviderKind::ANTIGRAVITY => format!("agy · ACP · {}", say("Preview", "Пробная версия")),
+                ProviderKind::ANTIGRAVITY => format!("ACP · {}", say("Preview", "Пробная версия")),
                 ProviderKind::Acp(a) => format!("ACP · {} · {}", say("Preview", "Пробная версия"), a.program()),
+                ProviderKind::ZCode => format!("{} · {}", say("Native CLI", "Встроенная поддержка CLI"), say("Preview", "Пробная версия")),
                 _ => say("Native CLI", "Встроенная поддержка CLI").to_string(),
             };
             if selected.is_none() {
@@ -303,7 +305,7 @@ impl App {
                 if p == ProviderKind::ZCode {
                     rows.push(Item::new(integration, A::Disabled).help(say("Enable to check the ZCode Agent CLI and its app-server. Desktop alone is insufficient.", "Включите для проверки ZCode Agent CLI и его app-server. Одной установки Desktop недостаточно.")));
                 } else if p == ProviderKind::ANTIGRAVITY {
-                    rows.push(Item::new(integration, A::Disabled).help(say("Enable to check the official agy CLI. The app and IDE alone do not provide ACP.", "Включите для проверки официального CLI agy. Для ACP недостаточно приложения или IDE.")));
+                    rows.push(Item::new(integration, A::Disabled).help(say("Enable to check the Antigravity CLI (agy). The app and IDE alone do not provide ACP.", "Включите для проверки Antigravity CLI (agy). Для ACP недостаточно приложения или IDE.")));
                 } else if p.is_acp() {
                     rows.push(Item::new(integration, A::Disabled).help(say("Enable to check this CLI. Its provider settings and billing apply.", "Включите для проверки CLI. Действуют настройки и тарифы поставщика.")));
                 }
@@ -314,6 +316,10 @@ impl App {
                 rows.extend(self.installation_rows(p, &target));
             }
             rows.extend(self.sign_in_rows(&scope));
+            if self.needs_model_provider(&scope) {
+                rows.push(self.model_provider_guide());
+                continue;
+            }
             if p == ProviderKind::ANTIGRAVITY {
                 rows.push(
                     Item::new(say("Antigravity CLI settings", "Настройки Antigravity CLI"), A::AuthGuide("https://antigravity.google/docs/cli/reference/"))
@@ -326,12 +332,12 @@ impl App {
             rows.push(Item::new(say("Model and effort", "Модель и усилие"), A::Disabled).decor(Decor::Heading));
             let catalogue = self.settings_models(p);
             let current = self.settings.for_new_chat(p, catalogue);
-            let (mut model, level) = models::names(l, catalogue, &current);
+            let (mut model, level) = models::names(l, p, catalogue, &current);
             if let Some(selected) = models::selection(catalogue, current.model.as_deref()).filter(|_| p == ProviderKind::ZCode && current.model.is_some()) {
                 model = models::choice_label(l, p, selected);
             } else if current.model.is_none() {
                 model = if p.requires_model() {
-                    l.t(L::ChooseModel).into()
+                    l.t(L::PickModel).into()
                 } else if current.awaiting_catalog {
                     p.suggested_model().into()
                 } else {

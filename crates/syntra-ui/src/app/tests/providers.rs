@@ -976,3 +976,81 @@ fn antigravity_keeps_plan_and_offers_a_way_back_before_it_connects() {
     a.choose(id, Choice::Permission(PermissionMode::Ask));
     assert_eq!(a.chats[&id].meta.settings.permissions, PermissionMode::Ask);
 }
+
+#[test]
+fn enabling_a_provider_inspects_its_installers_and_reads_checking_until_they_answer() {
+    use syntra_core::maintenance::{Installer, Inventory, Operation};
+    for (language, checking, unavailable) in [(Language::Russian, "Проверка…", "Недоступно"), (Language::English, "Checking…", "Unavailable")] {
+        let mut a = scene(0);
+        a.settings.language = language;
+        let provider = ProviderKind::ANTIGRAVITY;
+        a.show(Panel::Settings, Rect::default());
+        a.category(Page::Providers);
+        a.setting(Setting::Inspect(provider));
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Maintain { .. })));
+        a.setting(Setting::Provider(provider));
+        let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, provider: ProviderKind::ANTIGRAVITY, install: Some(Operation::Inspect), .. } = e { Some(request) } else { None }).unwrap();
+        a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into(), tools: None } });
+        a.setting(Setting::ExpandInstall);
+        frame(&mut a, 1120.);
+        let detail = |a: &App| a.popup.as_ref().unwrap().entries.iter().find(|r| matches!(r.decor, Decor::InstallRadio)).unwrap().detail.clone();
+        assert!(detail(&a).starts_with(checking) && !detail(&a).contains(unavailable));
+        a.update(Update::Inventory { request, inventory: Inventory { commands: vec![(Installer::Npm, "npm".into())], ..Default::default() } });
+        frame(&mut a, 1120.);
+        assert!(detail(&a).starts_with(unavailable));
+    }
+}
+
+#[test]
+fn an_old_antigravity_page_offers_a_version_check_and_an_update() {
+    use syntra_core::maintenance::{Method, Report, Ticket};
+    let mut a = scene(0);
+    a.settings.language = Language::English;
+    let provider = ProviderKind::ANTIGRAVITY;
+    a.settings.acp.insert(AcpAgent::Antigravity);
+    a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Incompatible { reason: "Antigravity CLI 1.0.3 has no ACP mode".into() } });
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Providers);
+    a.setting(Setting::Inspect(provider));
+    let inspect = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, .. } = e { Some(request) } else { None }).unwrap();
+    a.update(Update::Inventory { request: inspect, inventory: Default::default() });
+    frame(&mut a, 1120.);
+    let rows = &a.popup.as_ref().unwrap().entries;
+    assert!(rows.iter().any(|r| r.detail.contains("1.0.3 has no ACP mode")));
+    let check = Action::Setting(Setting::CheckVersion(provider));
+    assert!(rows.iter().any(|r| r.action == check));
+    a.setting(Setting::CheckVersion(provider));
+    let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, install: None, .. } = e { Some(request) } else { None }).unwrap();
+    let ticket = Ticket { executable: "agy".into(), provider, method: Method::Native, installed: "1.0.3".into(), latest: "1.6.7".into(), channel: "latest".into() };
+    let report = Report { executable: "agy".into(), installed: Some("1.0.3".into()), latest: Some("1.6.7".into()), method: Method::Native, channel: Some("latest".into()), ticket: Some(ticket), issue: None };
+    a.update(Update::Maintenance { request, result: Ok(Box::new(report)) });
+    frame(&mut a, 1120.);
+    let rows = &a.popup.as_ref().unwrap().entries;
+    assert!(rows.iter().any(|r| r.detail.contains("1.0.3") && r.value.as_deref().is_some_and(|v| v.starts_with("Update"))), "{:?}", rows.iter().map(|r| (&r.name, &r.detail, &r.value)).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_reopened_antigravity_chat_shows_its_last_known_model_and_context() {
+    use syntra_core::event::ContextUsage;
+    use syntra_core::records::SavedContext;
+    for (provider, shown) in [(ProviderKind::ANTIGRAVITY, true), (ProviderKind::Claude, false)] {
+        for (language, mark) in [(Language::Russian, "последняя"), (Language::English, "last known")] {
+            let mut a = scene(0);
+            a.settings.language = language;
+            let mut meta = a.chats[&a.current().unwrap()].meta.clone();
+            let external = NativeId::unique();
+            let usage = ContextUsage { used_tokens: 9000, window_tokens: Some(10_000) };
+            meta.provider = provider;
+            meta.settings = ProviderSettings::default();
+            meta.external_id = Some(external.clone());
+            Arc::make_mut(&mut meta.history).context = Some(SavedContext { external, model: Some("gemini-3-flash".into()), effective_model: None, usage });
+            let chat = Chat::stored(StoredSession { meta, revision: 1, blocks: 2, workers: Default::default(), draft: Default::default(), view: Default::default() });
+            assert_eq!(chat.context_usage(&[]), shown.then_some(usage));
+            assert_eq!(a.model_names(&chat).0 == format!("gemini-3-flash · {mark}"), shown);
+            let listed = [ModelInfo { id: "gemini-3-flash".into(), label: "Gemini 3 Flash".into(), description: String::new(), aliases: Vec::new(), unavailable: false, efforts: Vec::new(), default_effort: None, supports_fast: false, is_default: false }];
+            assert_eq!(chat.context_usage(&listed), shown.then_some(usage));
+            assert_eq!(a.model_names_for(&chat, &listed, &chat.next_settings(&listed)).0 == format!("Gemini 3 Flash · {mark}"), shown);
+            assert_eq!(chat.meta.settings.model, None);
+        }
+    }
+}

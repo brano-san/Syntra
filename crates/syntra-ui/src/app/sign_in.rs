@@ -9,6 +9,7 @@ pub(super) struct State {
     failures: HashMap<QuotaScope, AuthResult>,
     methods: HashMap<QuotaScope, AgentMethods>,
     health: HashMap<QuotaScope, syntra_core::maintenance::AntigravityHealth>,
+    changing: HashSet<QuotaScope>,
 }
 
 impl State {
@@ -47,6 +48,9 @@ impl State {
     }
 
     pub(super) fn observe(&mut self, scope: &QuotaScope, setup: &ProviderSetup) {
+        if !matches!(setup, ProviderSetup::Ready { .. } | ProviderSetup::Checking) {
+            self.changing.remove(scope);
+        }
         if !matches!(setup, ProviderSetup::Ready { .. }) {
             self.no_login.remove(scope);
             self.health.remove(scope);
@@ -57,6 +61,17 @@ impl State {
         if !matches!(setup, ProviderSetup::SignedOut { .. } | ProviderSetup::Ready { .. }) {
             self.methods.remove(scope);
         }
+    }
+
+    pub(super) fn toggle_change(&mut self, scope: QuotaScope) {
+        if !self.changing.remove(&scope) && self.changing.len() < 128 {
+            self.changing.insert(scope);
+        }
+    }
+
+    fn lapsed(&self, scope: &QuotaScope) -> bool {
+        use syntra_core::maintenance::AntigravityHealth as Health;
+        matches!(self.health.get(scope), Some(Health::SignedOut | Health::Expired)) || self.failures.get(scope) == Some(&AuthResult::Expired)
     }
 
     pub(super) fn finish(&mut self, request: u64, result: AuthResult) {
@@ -128,6 +143,7 @@ impl App {
         let request = token();
         self.sign_in.pending.insert(scope.clone(), request);
         self.sign_in.failures.remove(&scope);
+        self.sign_in.changing.remove(&scope);
         self.effects.push(Effect::Authenticate { request, scope, method, executable: executable.clone() });
     }
 
@@ -136,6 +152,12 @@ impl App {
             self.effects.push(Effect::CancelAuthentication { request });
             self.sign_in.finish(request, AuthResult::Cancelled);
         }
+    }
+
+    pub(super) fn sign_in_title(&self, id: SessionId) -> Option<String> {
+        let scope = self.chats.get(&id)?.meta.quota_scope();
+        let signed_out = scope.provider != ProviderKind::ZCode && matches!(self.setup.get(&(scope.provider, scope.target, scope.login)), Some(ProviderSetup::SignedOut { .. }));
+        signed_out.then(|| format!("{} {}", if self.lang().0 { "Вход в" } else { "Sign in to" }, scope.provider.display_name()))
     }
 
     pub(super) fn sign_in_rows(&self, scope: &QuotaScope) -> Vec<Item> {
@@ -153,18 +175,27 @@ impl App {
             rows.push(Item::new(status, Action::Disabled).decor(Decor::Footnote));
         }
         let setup = self.setup.get(&(scope.provider, scope.target.clone(), scope.login));
-        let executable = match setup {
-            Some(ProviderSetup::SignedOut { executable, .. }) => executable,
-            Some(ProviderSetup::Ready { executable, .. }) if scope.provider.is_acp() || scope.provider == ProviderKind::ZCode => executable,
+        let (executable, signed_in) = match setup {
+            Some(ProviderSetup::SignedOut { executable, .. }) => (executable, false),
+            Some(ProviderSetup::Ready { executable, .. }) if scope.provider.is_acp() => (executable, !self.sign_in.lapsed(scope)),
             _ => return rows,
         };
+        if signed_in {
+            let changing = self.sign_in.changing.contains(scope);
+            let name = if scope.provider == ProviderKind::ANTIGRAVITY { say("Signed in", "Вход выполнен") } else { say("ACP connected", "ACP подключён") };
+            let value = if changing { say("Hide", "Скрыть") } else { say("Change sign-in…", "Сменить вход…") };
+            rows.push(Item::new(name, Action::Account(accounts::Edit::ChangeSignIn(scope.clone()))).value(value));
+            if !changing {
+                return rows;
+            }
+        }
         let busy = self.chats.values().any(|c| c.meta.quota_scope() == *scope && c.using_resources());
         let action = |m| if busy { Action::Disabled } else { Action::Authenticate(Box::new(scope.clone()), m) };
         let title = |name: &str| if self.sign_in.failures.get(scope) == Some(&AuthResult::Expired) { say("Reauthenticate", "Войти повторно").to_owned() } else { name.to_owned() };
         let terminal = say("Continue in the official CLI. Close it to verify.", "Продолжите в официальном CLI. Закройте его для проверки.");
         match scope.provider {
             ProviderKind::Claude => rows.push(Item::new(title(say("Sign in to Claude", "Войти в Claude")), action(AuthMethod::Terminal)).help(terminal)),
-            ProviderKind::ZCode => rows.push(Item::new(title(say("Sign in to ZCode", "Войти в ZCode")), action(AuthMethod::Terminal)).help(terminal)),
+            ProviderKind::ZCode => {}
             ProviderKind::Codex => {
                 rows.push(Item::new(title(say("Sign in with ChatGPT", "Войти через ChatGPT")), action(AuthMethod::Browser)));
                 rows.push(Item::new(say("Sign in with device code", "Войти по коду устройства"), action(AuthMethod::Device)).help(say("Requires device login enabled in the CLI and workspace.", "Вход по коду должен быть разрешён в CLI и рабочей области.")));
@@ -202,6 +233,9 @@ impl App {
                 };
                 rows.push(fallback);
             }
+        }
+        for row in rows.iter_mut().filter(|row| matches!(row.action, Action::Authenticate(..))).skip(usize::from(!signed_in)) {
+            row.decor = Decor::Secondary;
         }
         rows
     }
