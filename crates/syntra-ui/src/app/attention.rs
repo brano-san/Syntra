@@ -78,7 +78,12 @@ impl Notice {
             }
         }
         self.answer = answer;
+        let lost = connection_lost(before, after);
         if replay {
+            if lost {
+                self.fail();
+                new |= prefs.errors;
+            }
             return new;
         }
         let finished = after.finished_turns > before.finished_turns;
@@ -100,7 +105,7 @@ impl Notice {
                 _ => {}
             }
         }
-        if matches!(after.link, Link::Lost { .. }) && before.link != after.link && before.failure.is_none() {
+        if lost {
             self.fail();
             new |= prefs.errors;
         }
@@ -124,6 +129,10 @@ impl Notice {
         self.result = Some(Mark::Finished);
         prefs.replies
     }
+}
+
+pub(super) fn connection_lost(before: &SessionStatus, after: &SessionStatus) -> bool {
+    matches!(after.link, Link::Lost { .. }) && before.link != after.link && before.failure.is_none()
 }
 
 pub(super) fn worker_completed(before: &Workers, after: &Workers, prefs: Notifications) -> bool {

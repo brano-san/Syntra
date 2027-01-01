@@ -297,7 +297,7 @@ impl Chat {
                             Some(TurnOutcome::Interrupted) if st.failure.is_none() => WorkResult::Stopped,
                             _ => WorkResult::Failed,
                         });
-                    } else if !replay && st.failure.is_some() && self.status.failure != st.failure {
+                    } else if !replay && st.failure.is_some() && self.status.failure != st.failure || replay && attention::connection_lost(&self.status, st) {
                         self.work_result = Some(WorkResult::Failed);
                     }
                     if st.turn.is_none() {
