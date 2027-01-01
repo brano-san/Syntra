@@ -143,7 +143,8 @@ impl Chat {
         let usage = self.status.context?;
         let applied = self.status.applied.as_ref().or_else(|| self.status.ready.as_ref().map(|r| &r.settings))?;
         let next = self.next_settings(models);
-        let selected = context_model(models, next.model.as_deref());
+        let last_known = self.last_known_model(&next);
+        let selected = last_known.or_else(|| context_model(models, next.model.as_deref()));
         if next.awaiting_catalog || selected != context_model(models, applied.model.as_deref()) {
             return None;
         }
@@ -153,6 +154,11 @@ impl Chat {
             }
         }
         Some(usage)
+    }
+
+    fn last_known_model(&self, next: &ProviderSettings) -> Option<&str> {
+        let offline = self.meta.provider.is_acp() && next.model.is_none() && self.status.connection.is_none();
+        self.status.applied.as_ref().filter(|_| offline)?.model.as_deref().filter(|id| *id != "default")
     }
 
     pub(super) fn next_settings(&self, models: &[ModelInfo]) -> ProviderSettings {
@@ -190,7 +196,11 @@ impl App {
     pub(super) fn model_names_for(&self, c: &Chat, models: &[ModelInfo], next: &ProviderSettings) -> (String, String) {
         let (mut name, mut level) = names(self.lang(), c.meta.provider, models, next);
         if c.meta.provider == ProviderKind::ZCode && next.model.is_none() {
-            name = self.lang().t(L::ChooseModel).into();
+            name = self.lang().t(L::PickModel).into();
+            level = self.lang().t(L::DefaultEffort).into();
+        } else if let Some(known) = c.last_known_model(next) {
+            let known = find(models, Some(known)).map_or_else(|| display_name(c.meta.provider, known), |m| label(self.lang(), c.meta.provider, m));
+            name = format!("{known} · {}", self.lang().t(L::LastKnown));
         } else if c.meta.provider == ProviderKind::ZCode {
             if let Some(model) = selection(models, next.model.as_deref()) {
                 name = choice_label(self.lang(), c.meta.provider, model);

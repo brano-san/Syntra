@@ -936,3 +936,29 @@ fn the_official_site_opens_in_the_background_and_a_return_checks_the_cli() {
     a.event(Event::Focus(true), &mut Window::default());
     assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::RecheckProvider { target: Target::Local, provider: ProviderKind::Claude })).count(), 1);
 }
+
+#[test]
+fn a_reopened_antigravity_chat_shows_its_last_known_model_and_context() {
+    use syntra_core::event::ContextUsage;
+    use syntra_core::records::SavedContext;
+    for (provider, shown) in [(ProviderKind::ANTIGRAVITY, true), (ProviderKind::Claude, false)] {
+        for (language, mark) in [(Language::Russian, "последняя"), (Language::English, "last known")] {
+            let mut a = scene(0);
+            a.settings.language = language;
+            let mut meta = a.chats[&a.current().unwrap()].meta.clone();
+            let external = NativeId::unique();
+            let usage = ContextUsage { used_tokens: 9000, window_tokens: Some(10_000) };
+            meta.provider = provider;
+            meta.settings = ProviderSettings::default();
+            meta.external_id = Some(external.clone());
+            Arc::make_mut(&mut meta.history).context = Some(SavedContext { external, model: Some("gemini-3-flash".into()), effective_model: None, usage });
+            let chat = Chat::stored(StoredSession { meta, revision: 1, blocks: 2, workers: Default::default(), draft: Default::default(), view: Default::default() });
+            assert_eq!(chat.context_usage(&[]), shown.then_some(usage));
+            assert_eq!(a.model_names(&chat).0 == format!("gemini-3-flash · {mark}"), shown);
+            let listed = [ModelInfo { id: "gemini-3-flash".into(), label: "Gemini 3 Flash".into(), description: String::new(), aliases: Vec::new(), unavailable: false, efforts: Vec::new(), default_effort: None, supports_fast: false, is_default: false }];
+            assert_eq!(chat.context_usage(&listed), shown.then_some(usage));
+            assert_eq!(a.model_names_for(&chat, &listed, &chat.next_settings(&listed)).0 == format!("Gemini 3 Flash · {mark}"), shown);
+            assert_eq!(chat.meta.settings.model, None);
+        }
+    }
+}
