@@ -2,8 +2,6 @@ use super::*;
 use syntra_core::event::ProviderKind;
 use syntra_core::maintenance::{version, Issue, Method, Report, Ticket, NPM_STAGE_TIMEOUT};
 
-const ANTIGRAVITY: ProviderKind = ProviderKind::Acp(syntra_core::event::AcpAgent::Antigravity);
-
 mod install;
 pub(super) use install::{install, inventory};
 mod npm;
@@ -28,9 +26,12 @@ impl Installation {
     }
 
     fn detect(provider: ProviderKind, exe: &str, installed: &str, launch: &Launch) -> Self {
+        if provider.is_opencode() {
+            return Self::Other;
+        }
         let path = Path::new(exe);
         let home = Path::new(&launch.cwd);
-        if provider == ANTIGRAVITY {
+        if provider == ProviderKind::Antigravity {
             #[cfg(windows)]
             let standard = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| p.join("agy/bin/agy.exe"));
             #[cfg(unix)]
@@ -87,8 +88,16 @@ fn prepare(mut launch: Launch, provider: ProviderKind, refresh: bool) -> Result<
 pub(crate) fn parse_version(provider: ProviderKind, output: &[u8]) -> Option<String> {
     let line = std::str::from_utf8(output).ok()?.trim();
     let value = match provider {
-        ANTIGRAVITY => line,
-        ProviderKind::Acp(_) => return None,
+        ProviderKind::Antigravity | ProviderKind::Qwen => line,
+        ProviderKind::Acp(agent) => {
+            let (prefix, number) = line.rsplit_once(' ').unwrap_or(("", line));
+            let prefix = prefix.strip_suffix(", version").or_else(|| prefix.strip_suffix(" version")).unwrap_or(prefix);
+            let prefix = prefix.strip_suffix(".exe").unwrap_or(prefix);
+            if !prefix.is_empty() && !prefix.eq_ignore_ascii_case(agent.program()) && !prefix.eq_ignore_ascii_case(agent.label()) {
+                return None;
+            }
+            number.strip_prefix('v').unwrap_or(number)
+        }
         ProviderKind::ZCode => line,
         ProviderKind::Codex => line.strip_prefix("codex-cli ").or_else(|| line.strip_prefix("codex "))?,
         ProviderKind::Claude => line.strip_suffix(" (Claude Code)")?,
@@ -105,24 +114,38 @@ pub(crate) fn parse_version(provider: ProviderKind, output: &[u8]) -> Option<Str
     version(base).map(|_| value.to_owned())
 }
 
-fn inspect(launch: Launch, provider: ProviderKind, refresh: bool, stop: &AtomicBool) -> Result<(Report, Installation, Launch), HostError> {
+fn probe_version(launch: Launch, provider: ProviderKind, refresh: bool, stop: &AtomicBool) -> Result<(String, Option<String>, Launch), HostError> {
     let (executable, launch) = prepare(launch, provider, refresh)?;
     let mut probe = launch.clone();
     probe.args.push("--version".into());
-    if provider == ANTIGRAVITY {
+    if provider == ProviderKind::Antigravity {
         probe.env.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), Some("true".into())));
     }
     probe.env.push(("DISABLE_UPDATES".into(), Some("1".into())));
     let installed = process::isolated(&executable, &probe, 1024, Duration::from_secs(8), stop).ok().and_then(|output| parse_version(provider, &output));
     check(stop)?;
+    Ok((executable, installed, launch))
+}
+
+pub(super) fn local_version(launch: Launch, provider: ProviderKind, stop: &AtomicBool) -> Result<Reply, HostError> {
+    let program = provider.program();
+    if !matches!(&launch.program, Program::Named(name) if name == program) {
+        return Err(HostError::new(HostErrorKind::Unsupported, "unsupported installation"));
+    }
+    let (executable, installed, launch) = probe_version(launch, provider, false, stop)?;
+    let executable = resolve::launcher(&launch, &executable).to_owned();
+    let issue = installed.is_none().then_some(Issue::Version);
+    Ok(Reply::Maintenance(Box::new(Report { executable, installed, latest: None, method: Method::Other, channel: None, issue, ticket: None })))
+}
+
+fn inspect(launch: Launch, provider: ProviderKind, refresh: bool, stop: &AtomicBool) -> Result<(Report, Installation, Launch), HostError> {
+    let (executable, installed, launch) = probe_version(launch, provider, refresh, stop)?;
+    let executable = resolve::launcher(&launch, &executable).to_owned();
     let installation = installed.as_deref().map_or(Installation::Other, |value| Installation::detect(provider, &executable, value, &launch));
     let method = installation.method();
-    let executable = resolve::launcher(&launch, &executable).to_owned();
     let mut report = Report { executable, installed, latest: None, method, channel: None, issue: None, ticket: None };
     match report.installed.as_deref() {
         None => report.issue = Some(Issue::Version),
-        Some(value) if version(value).is_none() => report.issue = Some(Issue::Channel),
-        Some(_) if method == Method::Other => report.issue = Some(Issue::Manual),
         Some(value) => match source::channel(provider, &launch, value) {
             Some(channel) => report.channel = Some(channel.into()),
             None => report.issue = Some(Issue::Channel),
@@ -169,15 +192,24 @@ fn download_command(exe: &str, cache: &Launch, prefix: &Path, mut report: Report
 }
 
 pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticket>, download: bool, stop: &AtomicBool) -> Result<Reply, HostError> {
-    if provider.is_acp() && (provider != ANTIGRAVITY || !launch.antigravity() || download) || download && install.is_none_or(|t| t.method != Method::Npm) {
+    if provider == ProviderKind::Antigravity && (!launch.antigravity() || download) {
+        return Err(HostError::new(HostErrorKind::Unsupported, "unsupported installation"));
+    }
+    if let ProviderKind::Acp(agent) = provider {
+        if !provider.managed_cli() && (install.is_some() || download) || !matches!(&launch.program, Program::Named(name) if name == agent.program()) {
+            return Err(HostError::new(HostErrorKind::Unsupported, "unsupported installation"));
+        }
+    }
+    if download && install.is_none_or(|t| t.method != Method::Npm) {
         return Err(HostError::new(HostErrorKind::Unsupported, "unsupported installation"));
     }
     let reply = |report| Ok(Reply::Maintenance(Box::new(report)));
     let (mut report, installation, prepared) = inspect(launch.clone(), provider, install.is_none(), stop)?;
+    if install.is_some() && installation == Installation::Other {
+        report.issue = Some(Issue::Changed);
+        return reply(report);
+    }
     let (Some(installed), Some(channel)) = (&report.installed, &report.channel) else {
-        if install.is_some() && report.issue == Some(Issue::Manual) {
-            report.issue = Some(Issue::Changed);
-        }
         return reply(report);
     };
     let Some(latest) = source::latest(provider, report.method, channel, stop) else {
@@ -187,11 +219,11 @@ pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticke
     check(stop)?;
     report.latest = Some(latest.clone());
     let ticket = Ticket { executable: report.executable.clone(), provider, method: report.method, installed: installed.clone(), latest, channel: channel.clone() };
-    if install.is_some_and(|expected| expected != &ticket || !report.available()) {
+    if install.is_some_and(|expected| expected != &ticket || !report.available() || provider.cli_below_minimum(&ticket.latest)) {
         report.issue = Some(Issue::Changed);
         return reply(report);
     }
-    if !report.available() {
+    if !report.available() || provider.cli_below_minimum(&ticket.latest) {
         return reply(report);
     }
     let update = match &installation {

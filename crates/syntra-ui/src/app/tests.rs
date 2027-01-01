@@ -26,6 +26,7 @@ mod interactions;
 mod links;
 mod usage;
 mod updates;
+mod provider_updates;
 mod composer_controls;
 mod worker_overlay;
 mod child_inspector;
@@ -42,6 +43,7 @@ mod gallery;
 mod notification_routes;
 mod icons;
 mod providers;
+mod qwen;
 mod zcode;
 mod accounts;
 mod desktop;
@@ -828,7 +830,7 @@ fn send_and_enter_request_project_without_spending_draft() {
         a.choose(id, Choice::Model(ProviderKind::Claude, None));
         a.event(Event::Text("keep this".into()), &mut cx);
         a.save_due(Instant::now(), true);
-        assert!(a.toast.is_none());
+        assert!(a.notification_host.toast.is_none());
         frame(&mut a, 900.);
         let project_menu = Panel::Select(id, Selector::Project);
         let anchor = button(&a, &Action::Open(project_menu.clone()));
@@ -1082,7 +1084,7 @@ fn workspace_waits_for_discovery_once_and_keeps_original_tab() {
         assert!(a.chats[&id].meta.root.path.is_empty());
         a.run(Action::Submit(id, None), Rect::default(), &mut cx);
         assert!(a.take_effects().is_empty());
-        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::OpeningFolder));
+        assert_eq!(a.notification_host.toast.as_ref().unwrap().0, a.lang().t(L::OpeningFolder));
         let mut pr = project(41, "Мой проект");
         pr.workspaces.remove(0);
         pr.workspaces[0].root.target = target.clone();
@@ -1209,7 +1211,7 @@ fn no_local_fallback_when_discovery_expires() {
     a.event(Event::Picked { token: cx.token, paths: vec![r"\\wsl.localhost\Absent\home".into()] }, &mut cx);
     frame(&mut a, 1280.);
     assert!(a.waiting_folders.is_empty() && a.take_effects().is_empty());
-    assert!(a.toast.as_ref().unwrap().0.contains("Absent"));
+    assert!(a.notification_host.toast.as_ref().unwrap().0.contains("Absent"));
 }
 
 #[test]

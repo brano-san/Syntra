@@ -165,6 +165,10 @@ pub(super) struct Inbox {
 }
 
 impl Inbox {
+    pub(super) fn can_deliver(&self, respect_quiet: bool) -> bool {
+        matches!(self.access, Access::Available | Access::Unknown) || self.access == Access::Quiet && !respect_quiet
+    }
+
     pub(super) fn push(&mut self, r: Request) {
         if self.pending.len() >= 64 {
             self.pending.pop_front();
@@ -211,7 +215,7 @@ impl App {
         }
         if self.popup.as_ref().is_some_and(|p| p.confirmation() || matches!(p.kind, Panel::Confirm(..)) || p.editable() && !p.editor.draft.text.is_empty()) {
             self.desktop.deferred = Some(dest);
-            self.error(if self.lang().0 { "Переход к чату после закрытия диалога." } else { "The chat will open when this dialog closes." });
+            self.inform(if self.lang().0 { "Переход к чату после закрытия диалога." } else { "The chat will open when this dialog closes." });
             return;
         }
         self.open_notification(dest);
@@ -254,7 +258,9 @@ impl App {
 
     pub(super) fn test_notification(&mut self) {
         let prefs = self.settings.notifications;
-        self.desktop.push(Request::Show(Alert { destination: None, title: "Syntra".into(), body: if self.lang().0 { "Тестовое уведомление" } else { "Test notification" }.into(), sound: prefs.sounds, quiet: prefs.quiet }));
+        let mut card = notification::Card::message(notification::Source::Syntra, notification::Level::Info, "Syntra".into(), Instant::now());
+        card.body = Some(if self.lang().0 { "Тестовое уведомление" } else { "Test notification" }.into());
+        self.desktop.push(card.desktop(None, prefs.sounds, prefs.quiet));
     }
 
     pub(super) fn muted(&self, id: ScopeId, now: i64) -> bool {
@@ -369,7 +375,14 @@ impl App {
                 body = format!("{name} · {body}");
             }
         }
-        self.desktop.push(Request::Show(Alert { destination: Some(Destination { session, project, block }), title, body, sound: prefs.sounds, quiet: prefs.quiet }));
+        let level = match kind {
+            Kind::Failure | Kind::Lost => notification::Level::Error,
+            Kind::Question | Kind::Permission | Kind::Quota | Kind::Limit(_) => notification::Level::Warning,
+            Kind::Reply(_) | Kind::Task | Kind::Agent => notification::Level::Success,
+        };
+        let mut card = notification::Card::message(notification::Source::Chat(session), level, title, Instant::now());
+        card.body = Some(body);
+        self.desktop.push(card.desktop(Some(Destination { session, project, block }), prefs.sounds, prefs.quiet));
     }
 
     pub(super) fn delivery_failure(&mut self, id: SessionId, message: NativeId) {

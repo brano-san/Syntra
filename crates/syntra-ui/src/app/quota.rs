@@ -155,7 +155,7 @@ pub(super) fn still_blocked(q: &QuotaEntry, now: i64) -> bool {
 }
 
 fn antigravity_group(app: &App, scope: &QuotaScope) -> Option<&'static str> {
-    if scope.provider != ProviderKind::ANTIGRAVITY {
+    if scope.provider != ProviderKind::Antigravity {
         return None;
     }
     let chat = app.chats.get(&app.current()?).filter(|c| c.meta.quota_scope() == *scope)?;
@@ -535,7 +535,7 @@ impl App {
 
     pub(super) fn refresh_group(&mut self, filter: Option<ProviderKind>) {
         let mut progress = Progress::default();
-        for provider in ProviderKind::ALL.into_iter().chain([ProviderKind::ANTIGRAVITY]).filter(|&p| filter.is_none_or(|f| f == p)) {
+        for provider in ProviderKind::ALL.into_iter().filter(|&p| filter.is_none_or(|f| f == p)) {
             for group in self.usage_groups(provider) {
                 let scope = group[0].clone();
                 if !self.can_check_usage(&scope) {
@@ -841,7 +841,7 @@ impl App {
                     Action::Refresh(provider, target.clone())
                 };
                 rows.push(Item::new(l.t(L::Refresh), action.clone()).tip(format!("{label} · {title}")).decor(Decor::Usage(provider, title)));
-                if provider == ProviderKind::ANTIGRAVITY {
+                if provider == ProviderKind::Antigravity {
                     let manual = if l.0 {
                         "После сброса продолжите вручную. CLI не связывает лимит с конкретным запросом."
                     } else {

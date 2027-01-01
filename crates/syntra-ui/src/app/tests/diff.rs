@@ -257,11 +257,11 @@ fn published_changes_recheck_the_active_quote_without_editing_or_sending_it() {
     }
     assert!(a.take_effects().is_empty());
     reply(&mut a, request, Some(GitData::Diff(Box::new(snapshot.clone()))));
-    assert!(a.toast.is_none());
+    assert!(a.notification_host.toast.is_none());
     let request = read(&mut a, &root, false);
     snapshot.stamp = Some(8);
     reply(&mut a, request, Some(GitData::Diff(Box::new(snapshot))));
-    assert!(a.toast.as_ref().is_some_and(|(message, _)| message.contains("/diff")));
+    assert!(a.notification_host.toast.as_ref().is_some_and(|(message, _)| message.contains("/diff")));
     changes(&mut a, root);
     assert_eq!(a.chats[&id].editor.draft.text, draft);
     assert!(a.take_effects().is_empty());

@@ -193,6 +193,21 @@ impl Session {
                 self.message(msg.for_version(transport.version.load(Ordering::Acquire)))?;
             } else if Some(index) == command {
                 match op.recv(&commands) {
+                    Ok(Action::Frame(ToHost::Spawn { process, ref launch } | ToHost::Probe { process, ref launch })) if launch.args.first().is_some_and(|arg| arg == "--syntra-qwen-http") && transport.version.load(Ordering::Acquire) < QWEN_VERSION => {
+                        self.message(FromHost::SpawnFailed { process, error: HostError::new(HostErrorKind::Unsupported, "incompatible host protocol") })?;
+                    }
+                    Ok(Action::Frame(ToHost::Spawn { process, ref launch } | ToHost::Probe { process, ref launch })) if launch.opencode_native() && transport.version.load(Ordering::Acquire) < OPENCODE_VERSION => {
+                        self.message(FromHost::SpawnFailed { process, error: HostError::new(HostErrorKind::Unsupported, "incompatible host protocol") })?;
+                    }
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::LocalModels { .. } })) if transport.version.load(Ordering::Acquire) < LOCAL_MODELS_VERSION => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) })?;
+                    }
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::QwenHistory(_) })) if transport.version.load(Ordering::Acquire) < QWEN_HISTORY_VERSION => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) })?;
+                    }
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::CliVersion { .. } })) if transport.version.load(Ordering::Acquire) < CLI_VERSION => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) })?;
+                    }
                     Ok(Action::Frame(ToHost::Spawn { process, ref launch } | ToHost::Probe { process, ref launch })) if launch.antigravity() && transport.version.load(Ordering::Acquire) < ANTIGRAVITY_VERSION => {
                         self.message(FromHost::SpawnFailed { process, error: HostError::new(HostErrorKind::Unsupported, "incompatible host protocol") })?;
                     }

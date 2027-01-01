@@ -387,6 +387,7 @@ struct Engine {
     sides: HashMap<ConnectionId, side::Call>,
     reviews: HashMap<SessionId, review::Review>,
     phone: Option<phone::Panel>,
+    opencode_restart: Option<(Instant, u64, Target)>,
     processes: HashMap<ConnectionId, Process>,
     continuation: continuation::Scheduler,
     quota: QuotaCache,
@@ -461,6 +462,7 @@ impl Engine {
             sides: HashMap::new(),
             reviews: HashMap::new(),
             phone: None,
+            opencode_restart: None,
             processes: HashMap::new(),
             continuation: Default::default(),
             quota: snapshot.quota.clone(),
@@ -600,6 +602,7 @@ impl Engine {
         }
         let frames = self.sessions.iter().filter(|(_, s)| s.state.has_changes()).map(|(&id, s)| self.frame_deadline(id, s));
         frames
+            .chain(self.opencode_restart.as_ref().map(|r| r.0))
             .chain(self.phone.as_ref().map(|p| p.next))
             .chain(self.reviews.values().filter_map(|r| r.deadline))
             .chain(self.sides.values().map(|s| s.deadline))
@@ -616,6 +619,11 @@ impl Engine {
     }
 
     fn tick(&mut self) {
+        if self.opencode_restart.as_ref().is_some_and(|r| r.0 <= self.now) {
+            if let Some((_, request, target)) = self.opencode_restart.take() {
+                self.opencode_control(request, target, None, syntra_core::opencode::Control::Inspect)
+            }
+        }
         self.expire_authentication();
         self.expire_sides();
         self.expire_reviews();
@@ -713,7 +721,10 @@ impl Engine {
             Effect::Update(_) => self.failure(None, syntra_core::phrase!("The update service is unavailable. Restart Syntra to check for updates.", "Служба обновлений недоступна. Перезапустите Syntra для проверки обновлений.")),
             Effect::Shutdown => self.shutdown(),
             Effect::BrowseImport { .. } | Effect::ImportOne { .. } | Effect::CompareHistory { .. } | Effect::DiscoverHistory { .. } => self.job(effect),
-            Effect::CancelImport { request } => self.pool.cancel_import(Some(request)),
+            Effect::CancelImport { request } => {
+                self.pool.cancel_import(Some(request));
+                self.cancel_opencode_import(Some(request));
+            }
             Effect::WatchGit { roots, include_untracked } => self.watch_git(roots, include_untracked),
             Effect::ReadGit { .. } | Effect::ReviewEdit { .. } => self.job(effect),
             Effect::ClearSession { session, connection, turn, revision } => self.clear_session(session, connection, turn, revision),
@@ -749,6 +760,8 @@ impl Engine {
             Effect::RecheckProvider { provider, target } => self.recheck_provider(QuotaScope { provider, target, login: None }),
             Effect::Authenticate { request, scope, method, executable } => self.authenticate(request, scope, method, executable),
             Effect::CancelAuthentication { request } => self.cancel_authentication(request),
+            Effect::LocalModels { .. } => self.job(effect),
+            Effect::OpenCodeControl { request, target, expected, action } => self.opencode_control(request, target, expected, action),
             Effect::CheckProfile(scope) => self.check_profile(scope),
             Effect::RefreshQuota { login, target, provider, profile, request } => self.check_usage(QuotaScope { login, provider, target }, profile, request),
             Effect::Submit(sub) => self.direct_submit(sub, None),

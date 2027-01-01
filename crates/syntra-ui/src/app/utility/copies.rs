@@ -129,7 +129,6 @@ impl App {
         edit.output = Some(path.into());
         edit.running = None;
         edit.left = Some(detail.into());
-        self.toast = None;
         self.show(Panel::Utility(d), Rect::default());
     }
 
@@ -299,9 +298,8 @@ impl App {
         let edit = Arc::make_mut(&mut d);
         edit.output = Some(path.clone());
         edit.running = None;
-        self.toast = None;
         if !visible {
-            self.error(format!("{} {path}", if l.0 { "Рабочая копия создана:" } else { "Working copy created:" }));
+            self.success(format!("{} {path}", if l.0 { "Рабочая копия создана:" } else { "Working copy created:" }));
         } else {
             self.offer_result(d);
         }

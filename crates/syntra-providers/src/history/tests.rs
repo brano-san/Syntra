@@ -576,6 +576,23 @@ fn agent_discovery_excludes_other_logs_profiles_and_nested_agents() {
 }
 
 #[test]
+fn qwen_native_archive_deduplicates_visible_tool_pairs_and_omits_hidden_parts() {
+    let file = TargetPath { target: Target::Local, path: format!("projects/-work/chats/{ID}.jsonl").into() };
+    let mut parser = Format::Qwen.preview(file, 1, 0);
+    parser.line(QWEN.lines().next().unwrap().as_bytes()).unwrap();
+    for row in [
+        serde_json::json!({"sessionId":ID,"type":"assistant","provenance":"assistant_output","uuid":"12345678-1000-4000-8000-000000000005","message":{"role":"model","parts":[{"thought":true,"functionCall":{"id":"hidden","name":"read_file","args":{}}},{"functionCall":{"id":"call_0","name":"write_file","args":{"file_path":"demo.txt"}}}]}}),
+        serde_json::json!({"sessionId":ID,"type":"tool_result","provenance":"tool_result","uuid":"12345678-1000-4000-8000-000000000006","message":{"role":"user","parts":[{"functionResponse":{"id":"call_0","name":"write_file","response":{"output":"saved"}}}]}}),
+    ] {
+        for _ in 0..2 {
+            parser.line(&serde_json::to_vec(&row).unwrap()).unwrap();
+        }
+    }
+    let archive = parser.import().unwrap();
+    assert!(matches!(archive.records.as_slice(), [(_, Record::User { .. }), (_, Record::Tool { key, operation }), (_, Record::Result { key: other, result })] if key == other && operation.title == "write_file" && result.output.as_deref() == Some("saved")));
+}
+
+#[test]
 fn kimi_only_publishes_closed_steps_without_replaying_final_messages() {
     for definitive in [false, true] {
         let file = TargetPath { target: Target::Local, path: "sessions/work/session_demo/agents/main/wire.jsonl".into() };
@@ -610,13 +627,18 @@ const VIBE: &str = r#"{"role":"system","content":"private"}
 
 #[test]
 fn every_provider_decides_how_history_is_handled() {
-    for provider in ProviderKind::ALL.into_iter().chain(syntra_core::event::AcpAgent::ALL.iter().copied().map(ProviderKind::Acp)) {
+    for provider in ProviderKind::all_providers() {
         assert_eq!(provider.has_local_history(), matches!(capability(provider), Capability::Local { .. }));
         let Capability::Local { format, resume: Resume::NewThread } = capability(provider) else {
             assert!(matches!(capability(provider), Capability::Unsupported { reason } if !reason.trim().is_empty()));
             continue;
         };
         let (file, data) = match format {
+            Format::OpenCode => {
+                assert!(provider.is_opencode());
+                assert!(!format.discover("session/ses_local", false));
+                continue;
+            }
             Format::Antigravity => {
                 let root = TargetPath { target: Target::Local, path: "/home".into() };
                 let response = serde_json::json!({"sessions":[{"sessionId":"exact","title":"**Hello**","cwd":"/work","updatedAt":"2026-01-01T10:00:00.123Z"}],"nextCursor":"opaque=="});
@@ -684,7 +706,7 @@ fn every_provider_decides_how_history_is_handled() {
         assert_eq!(archive.preview.count, Some(2));
         assert_eq!(archive.preview.at_ms, if format == Format::Vibe { 1767261600000 } else { 1767261600123 });
         assert_eq!(archive.warnings, 1);
-        if provider.is_acp() {
+        if matches!(format, Format::Qwen | Format::Kimi | Format::Vibe) {
             assert_eq!(archive.preview.date.as_deref(), Some("2026-01-01"));
             assert!(matches!(archive.records.as_slice(), [(_,Record::User{text:prompt,attachments,..}),(_,Record::Assistant{text,..})] if &**prompt=="**Hello**" && attachments.is_empty() && text=="_Answer_"));
             continue;

@@ -50,6 +50,7 @@ enum Key {
     Statistics(u64),
     TurnUsage(u64),
     TurnGit(u64),
+    LocalModels(u64),
     Utility(u64),
     Maintenance(u64),
     Download(u64),
@@ -95,6 +96,7 @@ impl Key {
             Effect::ImportOne { request, entry, .. } => Key::Import(*request, entry.provider),
             Effect::Maintain { request, .. } => Key::Maintenance(*request),
             Effect::DownloadNpm { request, .. } => Key::Download(*request),
+            Effect::LocalModels { request, .. } => Key::LocalModels(*request),
             Effect::Utility { request, .. } => Key::Utility(*request),
             Effect::ListFonts(request) => Key::Fonts(*request),
             Effect::FileSuggestions { request, .. } => Key::FileSuggestions(*request),
@@ -125,6 +127,7 @@ impl Key {
 }
 
 enum Check {
+    OpenCode(Box<import::Imported>),
     TurnStart(SessionId, ConnectionId),
     Icon(icons::Task),
     History(Box<import::Check>),
@@ -209,8 +212,9 @@ pub(super) struct Pool {
 
 impl Pool {
     pub(super) fn blocks_restart(&self) -> bool {
-        self.pending.values().any(|(key, _, _)| matches!(key, Key::Capture(_) | Key::Import(..) | Key::Export(_) | Key::Edit(..) | Key::Utility(_) | Key::Maintenance(_) | Key::Authentication(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other(_)))
-            || self.deferred.iter().any(|(_, effect, _)| !matches!(effect, Effect::DownloadNpm { .. }))
+        self.pending.values().any(|(key, _, _)| {
+            matches!(key, Key::Capture(_) | Key::Import(..) | Key::Export(_) | Key::Edit(..) | Key::Utility(_) | Key::LocalModels(_) | Key::Maintenance(_) | Key::Authentication(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other(_))
+        }) || self.deferred.iter().any(|(_, effect, _)| !matches!(effect, Effect::DownloadNpm { .. }))
     }
 
     pub(super) fn depths(&self) -> [usize; 4] {
@@ -392,6 +396,10 @@ impl Pool {
         self.queue_with_check(effect, root, targets, None)
     }
 
+    pub(super) fn queue_opencode(&mut self, imported: import::Imported) -> Result<()> {
+        let effect = Effect::ImportOne { request: imported.request, entry: Arc::new(imported.archive.preview.clone()), project: imported.project, workspace: imported.workspace.clone() };
+        self.queue_with_check(effect, None, &[], Some(Check::OpenCode(Box::new(imported))))
+    }
     fn queue_with_check(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target], check: Option<Check>) -> Result<()> {
         let key = match (&effect, &check) {
             (_, Some(Check::TurnStart(id, connection))) => Key::TurnStart(*id, *connection),
@@ -406,6 +414,7 @@ impl Pool {
             self.cancel(key);
         }
         let bytes = match &effect {
+            Effect::ImportOne { entry, .. } if entry.provider.is_opencode() => 16 << 20,
             Effect::CheckAttachments { .. } if matches!(key, Key::Media(..)) => 30 << 20,
             Effect::ReviewEdit { .. } => 160 << 10,
             Effect::StorePastedImage { png, .. } => png.len(),
@@ -425,6 +434,7 @@ impl Pool {
             _ => Vec::new(),
         };
         let utility = match &effect {
+            Effect::LocalModels { target, task, .. } if task.exclusive() => Some((ProviderKind::Acp(AcpAgent::OpenCode), target.clone())),
             Effect::Utility { provider, root, .. } => Some((*provider, root.target.clone())),
             _ => None,
         };
@@ -527,6 +537,15 @@ impl Engine {
             Key::Maintenance(request) | Key::Download(request) => {
                 self.maintenance_error(request, error);
                 return;
+            }
+            Key::LocalModels(request) => {
+                use syntra_core::opencode::Failure;
+                let failure = match error {
+                    Error::Cancelled | Error::Closed => Failure::Unknown,
+                    Error::Busy => Failure::Busy,
+                    _ => Failure::Unavailable,
+                };
+                self.emit(Update::LocalModels { request, result: Err(failure) });
             }
             Key::Utility(request) => {
                 self.emit(Update::Utility { request, result: Err(error.to_string()), logout: None });
@@ -724,6 +743,13 @@ impl Engine {
             }
             return;
         }
+        if let Effect::LocalModels { target, request, task, port } = &effect {
+            let provider = ProviderKind::Acp(AcpAgent::OpenCode);
+            if !self.settings.enabled(provider) || self.settings.opencode.endpoint(target).port != *port || self.closing.is_some() || self.updating(provider, target) || task.exclusive() && self.opencode_active(target) {
+                self.emit(Update::LocalModels { request: *request, result: Err(syntra_core::opencode::Failure::Busy) });
+                return;
+            }
+        }
         if let Effect::Utility { root, provider, profile, operation, .. } = &effect {
             let scope = QuotaScope { login: None, provider: *provider, target: root.target.clone() };
             let logout = matches!(operation, syntra_core::command::Utility::Logout(_));
@@ -770,7 +796,7 @@ impl Engine {
             _ => None,
         };
         let needs_host = match &effect {
-            Effect::Maintain { target, .. } | Effect::DownloadNpm { target, .. } | Effect::CheckAttachments { target, .. } => Some(target),
+            Effect::LocalModels { target, .. } | Effect::Maintain { target, .. } | Effect::DownloadNpm { target, .. } | Effect::CheckAttachments { target, .. } => Some(target),
             Effect::BrowseImport { target, .. } => Some(target),
             Effect::ImportOne { entry, .. } => Some(&entry.file.target),
             Effect::Utility { root, .. } | Effect::FileSuggestions { root, .. } | Effect::ReadGit { root, .. } => Some(&root.target),
@@ -803,9 +829,20 @@ impl Engine {
             }
             return;
         }
+        if let Key::Import(request, provider) = key {
+            self.cancel_opencode_import(None);
+            if provider.is_opencode() {
+                if let Some(home) = root {
+                    self.start_opencode_import(request, effect, home.target);
+                } else {
+                    self.work_failed(key, Error::Closed);
+                }
+                return;
+            }
+        }
         let read = read_failure(&effect);
         let launcher = match (&root, key) {
-            (Some(root), Key::Import(_, provider @ (ProviderKind::ZCode | ProviderKind::ANTIGRAVITY))) => self.settings.provider_path(provider, &root.target).map(|path| Check::HistoryLauncher(path.to_owned())),
+            (Some(root), Key::Import(_, provider @ (ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Qwen))) => self.settings.provider_path(provider, &root.target).map(|path| Check::HistoryLauncher(path.to_owned())),
             _ => None,
         };
         if let Err(e) = self.pool.queue_with_check(effect, root, &self.targets, launcher) {
@@ -886,6 +923,9 @@ impl Engine {
                 Ok(output) if cancel.check().is_ok() => {
                     pending.media = MediaPreparation::Ready(output.media);
                     self.dispatch(id);
+                }
+                Err(Error::TooLarge) if self.sessions.get(&id).is_some_and(|s| s.meta.provider == ProviderKind::Qwen) => {
+                    self.cancel_unwritten_because(id, phrase!("Reduce Qwen Code image attachments to 6 MiB per message.", "Уменьшите суммарный размер изображений Qwen Code до 6 МиБ на сообщение."))
                 }
                 Err(Error::TooLarge) => self.cancel_unwritten_because(id, phrase!("Antigravity accepts 20 MiB per media file and 30 MiB per message.", "Antigravity принимает до 20 МиБ на медиафайл и до 30 МиБ на сообщение.")),
                 _ => self.cancel_unwritten_because(id, phrase!("Cannot read this attachment or verify its type. Check the original file.", "Не удалось прочитать вложение или проверить его тип. Проверьте исходный файл.")),
@@ -997,7 +1037,7 @@ impl Engine {
                     self.emit(update);
                 }
             }
-            Err(Error::Cancelled) if !matches!(key, Key::Export(_) | Key::Edit(..) | Key::FileSuggestions(_) | Key::Utility(_) | Key::ReadGit(_)) => {}
+            Err(Error::Cancelled) if !matches!(key, Key::Export(_) | Key::Edit(..) | Key::FileSuggestions(_) | Key::Utility(_) | Key::LocalModels(_) | Key::ReadGit(_)) => {}
             Err(e) => self.work_failed(key, e),
         }
     }
@@ -1097,12 +1137,12 @@ fn device(part: &str) -> bool {
 }
 
 fn image_path<'a>(target: &Target, path: &'a str) -> Result<std::borrow::Cow<'a, str>> {
-    let invalid = || Error::Service(phrase!("The image path is incomplete or invalid. Use a project-relative path or a local file URL.", "Путь к изображению неполный или некорректный. Укажите путь от папки проекта или локальную ссылку на файл.").into());
+    let invalid = || Error::Service(phrase!("The image path is incomplete or invalid. Use a local path or file URL.", "Путь к изображению неполный или некорректный. Укажите локальный путь или ссылку на файл.").into());
     if path.len() > 32768 || path.is_empty() {
         return Err(invalid());
     }
     if path.starts_with("sandbox:") {
-        return Err(Error::Service(phrase!("This image belongs to a remote sandbox. Save a copy in the project folder.", "Изображение находится в удалённой среде. Сохраните копию в папке проекта.").into()));
+        return Err(Error::Service(phrase!("This image belongs to a remote sandbox. Save a local copy.", "Изображение находится в удалённой среде. Сохраните локальную копию.").into()));
     }
     if path.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
         return file_uri(target, path).map(std::borrow::Cow::Owned).ok_or_else(invalid);
@@ -1126,7 +1166,7 @@ fn image_path<'a>(target: &Target, path: &'a str) -> Result<std::borrow::Cow<'a,
 fn inline_image_error(error: Error) -> Error {
     let message = match &error {
         Error::Host(host) if host.kind == HostErrorKind::NotFound => phrase!("Image not found. Check the path or restore the file and retry.", "Изображение не найдено. Проверьте путь или восстановите файл и повторите попытку."),
-        Error::Host(host) if host.kind == HostErrorKind::PermissionDenied => phrase!("Access denied. Check image permissions and project location.", "Нет доступа к изображению. Проверьте права и расположение файла в проекте."),
+        Error::Host(host) if host.kind == HostErrorKind::PermissionDenied => phrase!("Access denied. Check the file permissions.", "Нет доступа к изображению. Проверьте права доступа к файлу."),
         Error::TargetMismatch => phrase!("The image belongs to a different environment.", "Файл изображения находится в другой среде."),
         Error::TooLarge => phrase!("The image exceeds 64 MiB. Compress the file to preview it.", "Изображение больше 64 МиБ. Сожмите файл для предпросмотра."),
         Error::Service(_) => return error,
@@ -1154,30 +1194,33 @@ fn same_windows_image(path: &str, resolved: &str) -> bool {
     len > 0 && len < expanded.len() && String::from_utf16(&expanded[..len]).is_ok_and(|long| long.eq_ignore_ascii_case(&resolved))
 }
 
-enum ImageAccess {
-    Allowed(TargetPath, String, u64),
-    External(TargetPath),
-}
-
-impl ImageAccess {
-    fn inside(self) -> Result<(TargetPath, String, u64)> {
-        match self {
-            Self::Allowed(root, name, size) => Ok((root, name, size)),
-            Self::External(_) => Err(Error::Service(syntra_ui::effect::EXTERNAL_IMAGE.into())),
+fn normalized_image_path(target: &Target, base: &str, path: &str) -> Result<String> {
+    let absolute = path.starts_with('/') || Path::new(path).is_absolute();
+    let joined = if absolute { path.to_owned() } else { format!("{base}/{path}") };
+    let mut parts = Vec::new();
+    for part in joined.split(slash(target)) {
+        match part {
+            "." | "" => {}
+            ".." => {
+                parts.pop().ok_or(Error::InvalidData)?;
+            }
+            name => parts.push(name),
         }
     }
+    let prefix = if joined.starts_with('/') { "/" } else { "" };
+    Ok(format!("{prefix}{}", parts.join("/")))
 }
 
-fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limit: usize, cancel: &Cancellation) -> Result<ImageAccess> {
+fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limit: usize, cancel: &Cancellation) -> Result<(TargetPath, String, u64)> {
     let name = image_path(target, path)?;
     let path = name.as_ref();
+    let invalid = || Error::Service(phrase!("Invalid image path. Check the file location.", "Недопустимый путь к изображению. Проверьте расположение файла.").into());
     if !valid_path(target, path) || !valid_path(target, base) {
-        return Err(Error::Service(phrase!("Invalid image path. Use a file in the project folder.", "Недопустимый путь к изображению. Выберите файл в папке проекта.").into()));
+        return Err(invalid());
     }
     let info = stat(port, target, path.into(), Some(base.to_owned()), cancel)?;
-    let root = if within(target, base, &info.path) { base.to_owned() } else { stat(port, target, base.to_owned(), None, cancel)?.path };
-    if !valid_path(target, &info.path) || !valid_path(target, &root) {
-        return Err(Error::Service(phrase!("Syntra could not verify that this image is inside the project. Copy it into the project folder.", "Не удалось подтвердить, что изображение находится внутри проекта. Скопируйте его в папку проекта.").into()));
+    if !valid_path(target, &info.path) {
+        return Err(invalid());
     }
     if info.directory {
         return Err(Error::Service(phrase!("The image path points to a folder. Specify an image file.", "Путь к изображению указывает на папку. Укажите файл изображения.").into()));
@@ -1185,70 +1228,56 @@ fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limi
     if info.size > limit as u64 {
         return Err(Error::TooLarge);
     }
-    if !within(target, &root, &info.path) {
-        #[cfg(windows)]
-        let same_file = if target.is_local() { same_windows_image(path, &info.path) } else { path == info.path };
-        #[cfg(not(windows))]
-        let same_file = path == info.path;
-        if !same_file || !syntra_ui::effect::image_path(path) {
-            return Err(Error::Service(phrase!("This image path points outside the project. Use the full path to the image.", "Путь ведёт за пределы проекта. Укажите полный путь к изображению.").into()));
-        }
-        return Ok(ImageAccess::External(TargetPath { target: target.clone(), path: info.path.into() }));
+    let file = |root: String, name| (TargetPath { target: target.clone(), path: root.into() }, name, info.size);
+    if path == base {
+        return Ok(file(info.path.clone(), info.path));
     }
-    let relative = if path == base {
-        root.clone()
-    } else {
-        let absolute = path.starts_with('/') || Path::new(path).is_absolute();
-        let textual = [base, root.as_str()].into_iter().find_map(|root| below(target, root, path));
-        match textual {
-            Some(textual) => textual,
-            None if absolute => aliased(port, target, &root, path, cancel)?.unwrap_or_else(|| path.to_owned()),
-            None => path.to_owned(),
-        }
+    let absolute = normalized_image_path(target, base, path)?;
+    #[cfg(windows)]
+    let direct = if target.is_local() { same_windows_image(&absolute, &info.path) } else { absolute == info.path };
+    #[cfg(not(windows))]
+    let direct = absolute == info.path;
+    if let Some(name) = below(target, base, &info.path).filter(|_| direct) {
+        return Ok(file(base.to_owned(), name));
+    }
+    let root = match stat(port, target, base.to_owned(), None, cancel) {
+        Ok(root) if valid_path(target, &root.path) => Some(root.path),
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        _ => None,
     };
-    let name = if relative.split(['/', '\\']).any(|s| s == "..") {
-        let mut parts = Vec::new();
-        for part in relative.split(['/', '\\']) {
-            match part {
-                "." | "" => {}
-                ".." => {
-                    parts.pop().ok_or(Error::InvalidData)?;
-                }
-                name => parts.push(name),
-            }
+    let Some(root) = root.filter(|dir| within(target, dir, &info.path)) else {
+        if direct && syntra_ui::effect::image_path(&info.path) {
+            return Ok(file(info.path.clone(), info.path));
         }
-        parts.join("/")
-    } else {
-        relative
+        return Err(invalid());
     };
-    Ok(ImageAccess::Allowed(TargetPath { target: target.clone(), path: root.into() }, name, info.size))
+    let name = match [base, root.as_str()].into_iter().find_map(|dir| below(target, dir, &absolute)) {
+        Some(name) => name,
+        None => aliased(port, target, &root, &absolute, cancel)?.ok_or_else(invalid)?,
+    };
+    Ok(file(root, name))
 }
 
 fn image_bytes(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limit: usize, cancel: &Cancellation) -> Result<(Vec<u8>, syntra_host::proto::ImageStamp)> {
-    let (root, name, _) = image_file(port, target, base, path, limit, cancel)?.inside()?;
+    let (root, name, _) = image_file(port, target, base, path, limit, cancel)?;
     capture::read_stamped(port, &root, &name, None, i64::MAX, limit, cancel)
 }
 
 fn decode_file(port: &dyn WorkPort, key: u64, target: Target, base: String, path: String, max_side: u32, c: &Cancellation) -> Result<Update> {
-    match image_file(port, &target, &base, &path, LIMIT, c)? {
-        ImageAccess::External(file) => Ok(Update::ExternalImage { key, file }),
-        ImageAccess::Allowed(root, name, _) => {
-            let (bytes, info) = capture::read_stamped(port, &root, &name, None, i64::MAX, LIMIT, c)?;
-            let image = image::for_display(&bytes, max_side).map_err(|e| e.to_string());
-            Ok(match image {
-                Ok(image) if max_side <= 640 => {
-                    let file = Arc::new(syntra_ui::effect::ImageFile { target, base, path, identity: info.id, modified_ns: info.modified_ns, bytes: info.size, max_side });
-                    Update::FileImage { key, file, image }
-                }
-                image if path == base && max_side == 480 => Update::AttachmentPreview { key, bytes: bytes.len(), image },
-                image => Update::Image { key, image },
-            })
+    let (bytes, info) = image_bytes(port, &target, &base, &path, LIMIT, c)?;
+    let image = image::for_display(&bytes, max_side).map_err(|e| e.to_string());
+    Ok(match image {
+        Ok(image) if max_side <= 640 => {
+            let file = Arc::new(syntra_ui::effect::ImageFile { target, base, path, identity: info.id, modified_ns: info.modified_ns, bytes: info.size, max_side });
+            Update::FileImage { key, file, image }
         }
-    }
+        image if path == base && max_side == 480 => Update::AttachmentPreview { key, bytes: bytes.len(), image },
+        image => Update::Image { key, image },
+    })
 }
 
 fn image_changed(port: &dyn WorkPort, file: &syntra_ui::effect::ImageFile, cancel: &Cancellation) -> Result<bool> {
-    let (root, path, size) = image_file(port, &file.target, &file.base, &file.path, LIMIT, cancel)?.inside()?;
+    let (root, path, size) = image_file(port, &file.target, &file.base, &file.path, LIMIT, cancel)?;
     if size != file.bytes {
         return Ok(true);
     }
@@ -1461,7 +1490,7 @@ impl Job {
             effect => effect,
         };
         let update = match effect {
-            Effect::RefreshQuota { target, provider: ProviderKind::ANTIGRAVITY, .. } => {
+            Effect::RefreshQuota { target, provider: ProviderKind::Antigravity, .. } => {
                 let Some(Check::Antigravity(_, request)) = self.check else { return Err(Error::InvalidData) };
                 let identity = matches!(*request, Request::AntigravityIdentity { .. });
                 return match port.request(&target, *request, c)? {
@@ -1485,6 +1514,10 @@ impl Job {
                 Update::ImportListing { request, listing }
             }
             Effect::ImportOne { request, entry, project, workspace } => {
+                if let Some(Check::OpenCode(mut imported)) = self.check {
+                    imported.verify_opencode(port, c)?;
+                    return Ok(Output { archive: Some(imported), ..Output::default() });
+                }
                 let launcher = if let Some(Check::HistoryLauncher(path)) = self.check { Some(path) } else { None };
                 let (mut archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider, port, c)?.with_launcher(launcher).for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
                 if archive.preview.title.is_empty() {
@@ -1545,6 +1578,10 @@ impl Job {
                 }
                 let update = Update::GitData { request, data: Ok(GitData::Edit(result)) };
                 return Ok(Output { update: Some(update), edit: Some((session, connection, turn, path)), ..Output::default() });
+            }
+            Effect::LocalModels { target, request, task, port: number } => {
+                let Reply::LocalModels(result) = port.request(&target, Request::LocalModels { port: number, task }, c)? else { return Err(Error::Busy) };
+                Update::LocalModels { request, result }
             }
             Effect::Utility { request, root, operation, .. } => {
                 let logout = if let syntra_core::command::Utility::Logout(provider) = &operation { Some(QuotaScope { login: None, provider: *provider, target: root.target.clone() }) } else { None };

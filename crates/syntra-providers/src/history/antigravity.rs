@@ -88,7 +88,7 @@ fn emit(parser: &mut Parser, message: Message) -> Result<(), Issue> {
     parser.push(0, record)
 }
 
-fn tool(parser: &mut Parser, update: &Value, outputs: &mut HashMap<String, String>) -> Result<(), Issue> {
+pub(super) fn tool(parser: &mut Parser, update: &Value, outputs: &mut HashMap<String, String>, at: i64) -> Result<(), Issue> {
     let call = id(update, "toolCallId")?;
     let key = format!("archive/tool/{call}");
     if parser.seen.insert(key.clone()) {
@@ -113,7 +113,7 @@ fn tool(parser: &mut Parser, update: &Value, outputs: &mut HashMap<String, Strin
         });
         parser.bytes += title.len() + input.as_ref().map_or(0, String::len);
         let operation = Operation { invocation: None, kind, title, input: input.map(Into::into), cwd: None, paths: vec![], background: false };
-        parser.push(0, Record::Tool { key: key.clone().into(), operation })?;
+        parser.push(at, Record::Tool { key: key.clone().into(), operation })?;
     }
     if let Some(content) = update["content"].as_array() {
         let mut output = String::new();
@@ -142,13 +142,13 @@ fn tool(parser: &mut Parser, update: &Value, outputs: &mut HashMap<String, Strin
         let output = outputs.remove(&key).map(|s| sanitized(&s, &mut parser.warnings));
         parser.bytes += output.as_ref().map_or(0, String::len);
         let result = OperationResult { streams: None, output: output.map(Into::into), status, exit_code: None, duration_ms: None, changes: vec![], error: None };
-        parser.push(0, Record::Result { key: key.into(), result })?;
+        parser.push(at, Record::Result { key: key.into(), result })?;
     }
     Ok(())
 }
 
 pub fn replay(row: &Preview, bytes: &[u8]) -> Result<Archive, Issue> {
-    if row.provider != ProviderKind::ANTIGRAVITY || bytes.len() > MAX_CONTENT {
+    if row.provider != ProviderKind::Antigravity || bytes.len() > MAX_CONTENT {
         return Err(Issue::Invalid);
     }
     let mut parser = Format::Antigravity.preview(row.file.clone(), row.source.profile, bytes.len() as u64);
@@ -185,7 +185,7 @@ pub fn replay(row: &Preview, bytes: &[u8]) -> Result<Archive, Issue> {
                 if let Some(previous) = current.take() {
                     emit(&mut parser, previous)?;
                 }
-                tool(&mut parser, update, &mut outputs)?;
+                tool(&mut parser, update, &mut outputs, 0)?;
             }
             _ => parser.warnings += 1,
         }

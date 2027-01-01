@@ -41,7 +41,7 @@ fn saves(a: &mut App) -> Vec<String> {
 }
 fn refused(a: &mut App) -> bool {
     let notice = a.lang().t(L::PastePending);
-    a.toast.take().is_some_and(|t| t.0 == notice)
+    a.notification_host.toast.take().is_some_and(|t| t.0 == notice)
 }
 pub(super) fn answers(a: &mut App) -> Vec<Vec<String>> {
     let resolved = |c: CommandEnvelope| if let AgentCommand::ResolveApproval { answers, .. } = c.command { Some(answers.0.into_values().flatten().collect()) } else { None };
@@ -962,7 +962,7 @@ fn enter_during_a_paste_is_refused_and_nothing_is_sent_later() {
     write(&mut a, &mut cx, "see: ");
     key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
-    assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::PastePending));
+    assert_eq!(a.notification_host.toast.take().unwrap().0, a.lang().t(L::PastePending));
     assert_eq!(text(&a, id), "see: ");
     pasted(&mut a, &mut cx, Some("link"));
     assert!(sent(&mut a).is_empty());
@@ -1034,7 +1034,7 @@ fn a_failed_paste_is_reported_and_keeps_the_text() {
         assert!(refused(&mut a));
         let token = cx.token;
         a.event(Event::Clipboard { token, content: ClipboardContent { failed: true, ..Default::default() } }, &mut cx);
-        assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
+        assert_eq!(a.notification_host.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
         assert!(sent(&mut a).is_empty());
         assert_eq!(text(&a, id), "see");
         key(&mut a, &mut cx, Key::Enter, Mods::NONE);
@@ -1103,7 +1103,7 @@ fn the_queue_does_not_continue_until_the_paste_arrives() {
     a.take_effects();
     a.queue_action(id, "one".into(), QueueAction::Continue);
     assert_eq!(continued(&mut a), 0);
-    assert!(a.toast.is_some());
+    assert!(a.notification_host.toast.is_some());
     pasted(&mut a, &mut cx, None);
     assert_eq!(continued(&mut a), 0);
     a.queue_action(id, "one".into(), QueueAction::Continue);
@@ -1121,7 +1121,7 @@ fn a_queue_edit_is_not_saved_until_its_paste_arrives() {
         key(&mut a, &mut cx, Key::Home, Mods::NONE);
         key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
         key(&mut a, &mut cx, Key::Enter, Mods::NONE);
-        assert!(a.toast.is_some());
+        assert!(a.notification_host.toast.is_some());
         write(&mut a, &mut cx, "next ");
         let save = finish_edit(&a, id, true);
         a.run(save, Rect::default(), &mut cx);
@@ -1149,7 +1149,7 @@ fn a_side_question_is_not_sent_until_its_paste_arrives() {
     a.take_effects();
     key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
-    assert!(a.toast.is_some());
+    assert!(a.notification_host.toast.is_some());
     assert_eq!(side_requests(&mut a), 0);
     pasted(&mut a, &mut cx, Some("this"));
     assert_eq!(side_requests(&mut a), 0);
@@ -1190,7 +1190,7 @@ fn enter_after_a_pasted_file_mention_sends_when_no_file_matches() {
     let id = a.current().unwrap();
     key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
-    assert!(a.toast.is_some());
+    assert!(a.notification_host.toast.is_some());
     pasted(&mut a, &mut cx, Some("ask @alice"));
     let requests: Vec<_> = a.take_effects().into_iter().filter_map(|e| if let Effect::FileSuggestions { request, .. } = e { Some(request) } else { None }).collect();
     a.update(Update::FileSuggestions { request: *requests.last().unwrap(), paths: Some(vec![]), truncated: false });
@@ -1212,7 +1212,7 @@ fn a_dialog_is_not_confirmed_until_its_paste_arrives() {
     key(&mut a, &mut cx, Key::Char('a'), Mods::CTRL);
     key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
-    assert!(a.popup.is_some() && a.toast.is_some());
+    assert!(a.popup.is_some() && a.notification_host.toast.is_some());
     assert_eq!(a.chats[&id].meta.title, before);
     pasted(&mut a, &mut cx, Some("name"));
     assert_eq!(a.chats[&id].meta.title, before);
@@ -1630,14 +1630,14 @@ fn late_text_lands_only_in_the_editor_it_was_requested_for() {
                 if old.iter().any(|(place, _)| *place == own) == gone(kind, before) && !matches!(kind, Kind::Answer(_)) {
                     problems.push("unexpected editor state".into());
                 }
-                a.toast = None;
+                a.notification_host.toast = None;
                 match way {
                     Way::Composition => commit(&mut a, &mut cx, "late"),
                     _ => pasted(&mut a, &mut cx, Some("late")),
                 }
                 let new = places(&mut a);
                 let changed: Vec<_> = new.iter().filter(|v| !old.contains(v)).collect();
-                let lost = a.toast.take().is_some_and(|t| t.0 == a.lang().t(L::PasteLost));
+                let lost = a.notification_host.toast.take().is_some_and(|t| t.0 == a.lang().t(L::PasteLost));
                 if gone(kind, before) {
                     if !changed.is_empty() || lost != (way != Way::Composition) {
                         problems.push(format!("closed editor: {changed:?}, notice {lost}"));
@@ -1752,7 +1752,7 @@ fn an_unfinished_composition_blocks_sending_from_its_own_editor() {
     let send = middle(button(&a, &Action::Submit(id, None)));
     press(&mut a, &mut cx, send, MouseButton::Left, 1);
     release(&mut a, &mut cx, send, MouseButton::Left);
-    assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::Composing));
+    assert_eq!(a.notification_host.toast.take().unwrap().0, a.lang().t(L::Composing));
     assert!(sent(&mut a).is_empty());
     assert_eq!(cx.compositions_cancelled, 0);
     commit(&mut a, &mut cx, "你");
@@ -1778,7 +1778,7 @@ fn clicking_reply_during_a_composition_keeps_the_answer_open() {
     compose(&mut a, &mut cx, "ni");
     press(&mut a, &mut cx, reply, MouseButton::Left, 1);
     release(&mut a, &mut cx, reply, MouseButton::Left);
-    assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::Composing));
+    assert_eq!(a.notification_host.toast.take().unwrap().0, a.lang().t(L::Composing));
     assert!(answers(&mut a).is_empty());
     assert_eq!(cx.compositions_cancelled, 0);
     commit(&mut a, &mut cx, "你");
@@ -1860,7 +1860,7 @@ fn a_composition_without_an_end_event_never_blocks_sending_for_good() {
                 } else {
                     assert_eq!(sent(&mut a), [(id, expected.into())], "{case:?}");
                 }
-                assert!(a.toast.is_none(), "{case:?}");
+                assert!(a.notification_host.toast.is_none(), "{case:?}");
             }
         }
     }

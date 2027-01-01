@@ -135,18 +135,18 @@ fn directory(raw: &Value, root: &str, old: Option<&Operation>) -> Option<String>
     Some(root.to_owned())
 }
 
-fn operation(agent: AcpAgent, v: &Value, cwd: &str, old: Option<&Operation>) -> Operation {
+pub(crate) fn operation(agent: ProviderKind, v: &Value, cwd: &str, old: Option<&Operation>) -> Operation {
     let meta = &v["_meta"];
     let named = match agent {
-        AcpAgent::Qwen if meta["provenance"] != "mcp" => field(meta, "toolName"),
-        AcpAgent::Vibe => field(meta, "effect_kind"),
+        ProviderKind::Acp(AcpAgent::Qwen) if meta["provenance"] != "mcp" => field(meta, "toolName"),
+        ProviderKind::Acp(AcpAgent::Vibe) => field(meta, "effect_kind"),
         _ => "",
     };
     let kind = match (agent, named) {
         _ if v["kind"] == "execute" => OperationKind::Command,
-        (AcpAgent::Qwen, "agent" | "Agent") | (AcpAgent::Vibe, "subagent") => OperationKind::SpawnAgent,
-        (AcpAgent::Qwen | AcpAgent::Vibe, "web_search" | "WebSearch") => OperationKind::WebSearch,
-        (AcpAgent::Qwen, "list_directory") => OperationKind::List,
+        (ProviderKind::Acp(AcpAgent::Qwen), "agent" | "Agent") | (ProviderKind::Acp(AcpAgent::Vibe), "subagent") => OperationKind::SpawnAgent,
+        (ProviderKind::Acp(AcpAgent::Qwen) | ProviderKind::Acp(AcpAgent::Vibe), "web_search" | "WebSearch") => OperationKind::WebSearch,
+        (ProviderKind::Acp(AcpAgent::Qwen), "list_directory") => OperationKind::List,
         _ => v["kind"].as_str().map(operation_kind).or_else(|| old.map(|op| op.kind)).unwrap_or(OperationKind::Tool),
     };
     let title = v["title"].as_str().filter(|s| !s.is_empty()).or_else(|| old.map(|op| op.title.as_str())).unwrap_or("ACP");
@@ -159,9 +159,9 @@ fn operation(agent: AcpAgent, v: &Value, cwd: &str, old: Option<&Operation>) -> 
     let paths = if v["locations"].is_array() { locations(v).take(PATH_PREVIEW).map(str::to_owned).collect() } else { old.map(|op| op.paths.clone()).unwrap_or_default() };
     let cwd = directory(&v["rawInput"], cwd, old);
     let title = if credentials(title) { phrase!("Hidden tool input", "Параметры инструмента скрыты") } else { title };
-    let title = if agent == AcpAgent::Vibe && named == "skill" {
+    let title = if agent == ProviderKind::Acp(AcpAgent::Vibe) && named == "skill" {
         identifier(field(meta, "skill_name")).map(|skill| format!("{} · {skill}", phrase!("Skill", "Навык")))
-    } else if agent == AcpAgent::Qwen && meta["provenance"] == "mcp" {
+    } else if agent == ProviderKind::Acp(AcpAgent::Qwen) && meta["provenance"] == "mcp" {
         identifier(field(meta, "serverId")).filter(|_| v["title"].is_string()).map(|server| format!("MCP · {server} · {title}"))
     } else {
         None
@@ -212,7 +212,7 @@ fn change(diff: &Value, deleted: bool) -> Option<FileChange> {
     Some(FileChange { path: path.into(), kind, moved_to: None, added: added as u32, removed: removed as u32, diff: Some(patch.into()) })
 }
 
-fn changes(v: &Value, kind: OperationKind) -> Vec<FileChange> {
+pub(crate) fn changes(v: &Value, kind: OperationKind) -> Vec<FileChange> {
     items(&v["content"]).iter().filter(|part| part["type"] == "diff").filter_map(|part| change(part, kind == OperationKind::Delete)).take(128).collect()
 }
 
@@ -245,7 +245,7 @@ fn description(v: &Value) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-fn output(v: &Value) -> Option<Arc<str>> {
+pub(crate) fn output(v: &Value) -> Option<Arc<str>> {
     let raw = &v["rawOutput"];
     if let Some(text) = raw.as_str() {
         return Some(text.into());
@@ -445,11 +445,11 @@ impl AcpAdapter {
             }
             return valid.then_some(key);
         }
-        if self.agent == AcpAgent::Qwen {
+        if self.agent == ProviderKind::Acp(AcpAgent::Qwen) {
             tool.duration_ms = v["_meta"]["durationMs"].as_u64().or(tool.duration_ms);
         }
         let status = match field(v, "status") {
-            "failed" if self.agent == AcpAgent::Qwen && v["_meta"]["wasCancelled"] == true => Some(OperationStatus::Cancelled),
+            "failed" if self.agent == ProviderKind::Acp(AcpAgent::Qwen) && v["_meta"]["wasCancelled"] == true => Some(OperationStatus::Cancelled),
             "completed" => Some(OperationStatus::Succeeded),
             "failed" => Some(OperationStatus::Failed),
             "cancelled" => Some(OperationStatus::Cancelled),
@@ -460,7 +460,7 @@ impl AcpAdapter {
             tool.exit_code = Some(code);
         }
         if let Some(mut snapshot) = output(v).or_else(|| v["content"].is_array().then(|| Arc::from(""))) {
-            let delta = self.agent == AcpAgent::Vibe && v["_meta"]["effect_kind"] == "shell" && v["sessionUpdate"] == "tool_call_update" && raw_output.is_null();
+            let delta = self.agent == ProviderKind::Acp(AcpAgent::Vibe) && v["_meta"]["effect_kind"] == "shell" && v["sessionUpdate"] == "tool_call_update" && raw_output.is_null();
             if delta {
                 if let Some(previous) = &tool.snapshot {
                     snapshot = format!("{previous}{snapshot}").into();

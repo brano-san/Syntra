@@ -226,7 +226,9 @@ impl App {
             }
             Choice::ResetModel => {
                 let access = settings.permissions;
+                let agent = settings.opencode_agent.take();
                 settings = self.settings.for_project(&binding, models);
+                settings.opencode_agent = agent;
                 if binding.provider.pin_default() && settings.model.is_none() && !settings.awaiting_catalog {
                     settings.model = models::default_model(models);
                 }
@@ -249,6 +251,13 @@ impl App {
                     settings.model = next.model.or_else(|| models::default_model(models));
                 }
                 settings.fast = enabled;
+            }
+            Choice::OpenCodeAgent(connection, agent) => {
+                let agents = self.sign_in.chat_agents(c);
+                if !binding.provider.is_opencode() || !self.settings.enabled(binding.provider) || c.status.connection != connection || c.scope != Scope::Foreground || agents.is_empty() || agent.as_ref().is_some_and(|name| !agents.contains(name)) {
+                    return;
+                }
+                settings.opencode_agent = agent;
             }
             Choice::Permission(v) => {
                 if !binding.provider.supports_permission(v) {
@@ -407,7 +416,7 @@ impl App {
             self.effects.push(Effect::SaveDraft { session: id, draft: c.stored_draft() });
         }
         let d = &c.editor.draft;
-        let p = Submission { answers: None, session: id, message: NativeId::unique(), draft_revision: d.revision, text: d.text.as_str().into(), attachments: d.attachments.clone(), settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer };
+        let p = Submission { answers: None, session: id, message: NativeId::unique(), draft_revision: d.revision, text: d.text.as_str().into(), attachments: d.attachments.clone(), settings: c.next_settings(models::chat_catalogue(&self.setup, c)), steer };
         if c.clearing.is_some() {
             c.pending = Some(p);
             return;
@@ -494,7 +503,7 @@ impl App {
                         p.draft_revision = 0;
                     }
                     p.message = native();
-                    p.settings = c.next_settings(models::catalogue(&self.setup, &c.meta));
+                    p.settings = c.next_settings(models::chat_catalogue(&self.setup, c));
                     p.steer = None;
                     c.follow_on_submit();
                     c.pending = Some(p.clone());
@@ -645,8 +654,10 @@ impl App {
         } else {
             ("Syntra is still running", "Chats are still running, so the window stays open. To stop all sessions, go to Settings → General.")
         };
-        self.error(body);
-        let notify = self.settings.notifications.desktop;
+        let notify = self.settings.notifications.desktop && self.attention.background() && self.desktop.can_deliver(self.settings.notifications.quiet);
+        if !notify {
+            self.warn(body);
+        }
         self.leave_window(title, body, notify);
     }
 
@@ -670,13 +681,15 @@ impl App {
         self.save_due(Instant::now(), true);
         self.save_layout();
         if notify {
-            self.desktop.push(notifications::Request::Show(notifications::Alert { destination: None, title: title.into(), body: body.into(), sound: false, quiet: self.settings.notifications.quiet }));
+            let mut card = notification::Card::message(notification::Source::Syntra, notification::Level::Info, title.into(), Instant::now());
+            card.body = Some(body.into());
+            self.desktop.push(card.desktop(None, false, self.settings.notifications.quiet));
         }
     }
 
     pub(super) fn shutdown(&mut self) {
         if self.maintenance.installing() {
-            self.error(if self.lang().0 { "Обновление провайдера ещё идёт. Дождитесь завершения перед выходом." } else { "A provider update is in progress. Wait for it to finish before closing Syntra." });
+            self.warn(if self.lang().0 { "Обновление провайдера ещё идёт. Дождитесь завершения перед выходом." } else { "A provider update is in progress. Wait for it to finish before closing Syntra." });
             return;
         }
         self.finish_shutdown();
@@ -853,6 +866,7 @@ impl App {
                 | A::About(..)
                 | A::ConfigureProvider(..)
                 | A::UpdateNotice(..)
+                | A::CloseNotification(_)
                 | A::Setting(_)
                 | A::Connect(_)
                 | A::Check(_)
@@ -980,6 +994,7 @@ impl App {
                     self.changed_layout(old)
                 }
             }
+            A::OpenCode(op) => self.control_action(&op),
             A::Open(p) => self.show(p, anchor),
             A::ApprovalMode(id) => self.show(Panel::Select(id, Selector::Permission), anchor),
             A::Grant(session, approval, turn) => {
@@ -1237,6 +1252,7 @@ impl App {
             A::LimitChoice(session, generation, choice) => self.effects.push(Effect::LimitChoice { session, generation, choice }),
             A::CheckReset(reset) => self.check_reset(reset),
             A::UpdateNotice(version, op) => self.notice_action(&version, op),
+            A::CloseNotification(id) => self.close_notification(&id),
             A::Reload(id) => {
                 if let Some(c) = self.chats.get_mut(&id) {
                     c.show(&mut self.effects)

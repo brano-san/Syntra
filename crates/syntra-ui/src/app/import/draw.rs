@@ -449,12 +449,19 @@ impl App {
         if let Some(label) = &found {
             self.import_dropdown(ui, Rect::new(panel.right() - found_width - 4. * k, y, found_width, 28. * k), Menu::Discovered, label, None);
         }
-        let info = if self.importing.provider == Some(ProviderKind::ANTIGRAVITY) {
+        let info = if self.importing.provider.is_some_and(ProviderKind::is_opencode) {
+            say("Read-only copies from the local OpenCode server. Up to 1,000 recent sessions. Import never sends a prompt.", "Копии для чтения с локального сервера OpenCode. До 1000 последних сессий. Импорт не отправляет сообщения.")
+        } else if self.importing.provider == Some(ProviderKind::Antigravity) {
             say(
                 "Read-only copies of CLI sessions listed by agy. App and IDE history is unavailable. Loading a legacy CLI session may migrate it in agy.",
                 "Копии сеансов CLI из списка agy доступны для чтения. История App и IDE недоступна. При загрузке старого сеанса agy может перенести его в новый формат.",
             )
-        } else if self.importing.provider.is_some_and(ProviderKind::is_acp) {
+        } else if self.importing.provider == Some(ProviderKind::Qwen) {
+            say(
+                "Read-only copies from connected Qwen Code workspaces and local CLI history. Import never starts a session or sends a prompt.",
+                "Копии для чтения из подключённых папок Qwen Code и локальной истории CLI. Импорт не запускает сеансы и не отправляет сообщения.",
+            )
+        } else if self.importing.provider.is_some_and(ProviderKind::uses_acp) {
             say("Only local CLI messages are available, without tools or attachments.", "Только локальные реплики CLI, без инструментов и вложений.")
         } else {
             say("Cloud chats without local CLI history are unavailable.", "Облачные чаты без локальной истории CLI недоступны.")
@@ -895,8 +902,15 @@ impl App {
         let say = |en, ru| if self.lang().0 { ru } else { en };
         wrap(&e.title, p.text);
         wrap(&format!("{} · {}", say("Original folder", "Исходная папка"), if e.source.directory.is_empty() { "—" } else { &e.source.directory }), p.secondary);
-        wrap(&e.file.path, p.secondary);
+        if e.provider == ProviderKind::Qwen && e.file.path.contains("/@qwen/") {
+            wrap(say("Qwen Code · Read-only daemon history", "Qwen Code · История сервера только для чтения"), p.secondary);
+        } else {
+            wrap(&e.file.path, p.secondary);
+        }
         wrap(&format!("{} · {} {}", e.source.session.as_str(), e.count.map_or_else(|| "—".into(), |n| n.to_string()), say("messages", "сообщений")), p.secondary);
+        if let Some(parent) = &e.lineage.parent {
+            wrap(&format!("{} · {}", say("Parent conversation", "Родительский чат"), parent.as_str()), p.secondary);
+        }
         if let Some(id) = &e.lineage.forked_from {
             wrap(&format!("{} · {}", say("Fork of", "Ветка чата"), id.as_str()), p.secondary);
         }

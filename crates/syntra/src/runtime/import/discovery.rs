@@ -136,7 +136,7 @@ impl Engine {
         }
         let mut launchers = HashMap::new();
         for target in targets {
-            for provider in [ProviderKind::ZCode, ProviderKind::ANTIGRAVITY] {
+            for provider in [ProviderKind::ZCode, ProviderKind::Antigravity] {
                 if let Some(path) = self.settings.provider_path(provider, target) {
                     launchers.insert((target.clone(), provider), path.to_owned());
                 }

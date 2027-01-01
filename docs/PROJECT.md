@@ -1,5 +1,9 @@
 # Syntra project overview
 
+[OpenCode](providers/opencode.md) requires stable CLI 2.7.0 or later and uses an authenticated local server. See the [release contract](providers/opencode-server.md) for version requirements and the migration path from ACP.
+
+[Qwen Code Preview](providers/qwen.md) uses the official CLI's authenticated local HTTP and SSE interfaces. The compatibility matrix covers setup, recovery and migration from the earlier ACP adapter.
+
 [ZCode (GLM)](providers/zcode.md) is an opt-in native app-server integration. See the compatibility matrix for setup, tested versions and remaining gaps.
 
 [Русская версия](PROJECT.ru.md)

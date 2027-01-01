@@ -113,7 +113,7 @@ pub(super) fn execute(cwd: &str, operation: Utility, stop: &AtomicBool) -> Resul
         Utility::Report { provider, description } => save(Path::new(&home), provider, &description)?,
         Utility::Logout(provider) => {
             match provider {
-                ProviderKind::ZCode | ProviderKind::Acp(_) => return Err(invalid("unsupported logout")),
+                ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Acp(_) => return Err(invalid("unsupported logout")),
                 ProviderKind::Codex => run(&home, "codex", &["logout"], None, stop)?,
                 ProviderKind::Claude => run(&home, "claude", &["auth", "logout"], None, stop)?,
             };

@@ -665,7 +665,11 @@ impl App {
         s.frozen = s.frozen.drain().filter_map(|(i, value)| Some((remap(i)?, value))).collect();
         s.manual = s.manual.drain().filter_map(|(i, value)| Some((remap(i)?, value))).collect();
         let mut known = HashMap::new();
+        let mut native = HashSet::<&syntra_core::ids::NativeId>::new();
         for meta in self.chats.values().map(|c| &c.meta).filter(|m| Some(m.provider) == s.provider && &m.root.target == s.target()) {
+            if meta.provider == ProviderKind::Qwen {
+                native.extend(meta.external_id.iter().chain(meta.history.previous.iter().map(|(id, _)| id)));
+            }
             if let Some(source) = &meta.history.source {
                 let recovered = meta.history.import_stamp.as_ref().is_some_and(|stamp| stamp.recovered);
                 *known.entry((source.profile, &source.session)).or_insert(false) |= recovered;
@@ -673,7 +677,9 @@ impl App {
         }
         s.existing.clear();
         for (i, row) in listing.rows.iter_mut().enumerate() {
-            if let Some(recovered) = row.profiles().filter_map(|id| known.get(&(id, &row.source.session))).copied().max() {
+            if native.contains(&row.source.session) {
+                s.existing.insert(i, true);
+            } else if let Some(recovered) = row.profiles().filter_map(|id| known.get(&(id, &row.source.session))).copied().max() {
                 s.existing.insert(i, recovered);
             }
             let item = Arc::make_mut(row);

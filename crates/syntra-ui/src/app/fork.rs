@@ -87,7 +87,13 @@ impl App {
             rows.push(disabled(say("The fork will ask for approval.", "Ветка будет запрашивать разрешения.")));
         }
         if info.point.native {
-            rows.push(disabled(say("Codex will fork this thread when you send the first message.", "Codex создаст ветку при отправке первого сообщения.")));
+            rows.push(disabled(if chat.meta.provider == syntra_core::event::ProviderKind::Qwen {
+                say("Qwen Code will branch at this turn when you send the first message. Files stay unchanged.", "При отправке первого сообщения Qwen Code создаст ветку до этого хода включительно. Файлы останутся без изменений.")
+            } else if chat.meta.provider.is_opencode() {
+                say("OpenCode will copy the conversation and verify approval rules before the first message.", "Перед первым сообщением OpenCode скопирует чат и проверит правила разрешений.")
+            } else {
+                say("Codex will fork this thread when you send the first message.", "Codex создаст ветку при отправке первого сообщения.")
+            }));
         } else {
             rows.push(disabled(say("New session. Send the draft manually after review.", "Новая сессия. Проверьте черновик и отправьте его вручную.")));
             if info.included < info.point.messages {

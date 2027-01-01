@@ -89,15 +89,6 @@ fn adaptive_drawer_reflows_and_returns_without_touching_input() {
     assert_eq!(a.chats[&id].editor.draft.text, "draft");
 }
 #[test]
-fn copy_crossfade_holds_then_reverses() {
-    let opacity = |ms| paint::copy_alpha(Duration::from_millis(ms), true);
-    assert!(opacity(0) < opacity(60) && opacity(60) < opacity(120));
-    assert_eq!(opacity(120), opacity(1220));
-    assert!(opacity(1220) > opacity(1300) && opacity(1300) > opacity(1419));
-    assert_eq!(opacity(1420), 0.);
-    assert_eq!(paint::copy_alpha(Duration::ZERO, false), 1.);
-}
-#[test]
 fn rail_drag_persists_last_width_and_cancel_is_lossless() {
     let mut a = scene(1);
     let mut cx = Window::default();
@@ -146,6 +137,10 @@ fn unsupported_commands_keep_the_draft_without_a_turn_or_interrupt() {
     for provider in ProviderKind::ALL {
         let mut a = scene(1);
         a.settings.zcode = provider == ProviderKind::ZCode;
+        a.settings.antigravity = provider == ProviderKind::Antigravity;
+        if let ProviderKind::Acp(agent) = provider {
+            a.settings.acp.insert(agent);
+        }
         let id = a.current().unwrap();
         let mut cx = Window::default();
         a.chats.get_mut(&id).unwrap().workers = Workers::default();
@@ -191,7 +186,7 @@ fn side_validation_explains_local_rejections_without_contacting_the_provider() {
         let id = a.current().unwrap();
         a.take_effects();
         assert!(!a.open_side(id, &"й".repeat(4097)));
-        assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::SideTooLong));
+        assert_eq!(a.notification_host.toast.take().unwrap().0, a.lang().t(L::SideTooLong));
         let question = "token=private-value";
         assert!(a.open_side(id, question));
         assert_eq!(a.sides[&id].editor.draft.text, question);
@@ -199,7 +194,7 @@ fn side_validation_explains_local_rejections_without_contacting_the_provider() {
         assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Status && n.name == a.lang().t(L::SideSensitive)));
         assert!(!a.open_side(id, "new question"));
         assert_eq!(a.sides[&id].editor.draft.text, question);
-        assert!(!a.toast.as_ref().unwrap().0.contains("private-value"));
+        assert!(!a.notification_host.toast.as_ref().unwrap().0.contains("private-value"));
         assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SideAsk { .. } | Effect::Submit(..) | Effect::Enqueue { .. } | Effect::Agent(..))));
     }
 }

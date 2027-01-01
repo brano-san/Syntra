@@ -62,7 +62,7 @@ pub(crate) fn at(db: &Connection, session: SessionId, block: BlockId) -> Result<
 pub(crate) fn preview(db: &Connection, parent: SessionId, block: BlockId, native: bool, russian: bool) -> Result<Option<TurnPreview>> {
     let Some(record) = at(db, parent, block)? else { return Ok(None) };
     let meta = catalog::metadata(db, parent)?;
-    let native = native && meta.provider == ProviderKind::Codex && meta.external_id.is_some() && meta.external_id == record.source;
+    let native = native && (matches!(meta.provider, ProviderKind::Codex | ProviderKind::Qwen) || meta.provider.is_opencode()) && meta.external_id.is_some() && meta.external_id == record.source;
     let stream = encode(&Scope::Foreground)?;
     let ordinal = db.query_row("SELECT count(*) FROM finished_turns WHERE session=? AND next_block<=?", (parent.0, record.end), |r| r.get(0))?;
     let messages = db.query_row("SELECT count(*) FROM blocks WHERE session=? AND stream=? AND block<? AND kind IN (0,1) AND pending=0", (parent.0, &stream, record.end), |r| r.get(0))?;
@@ -101,7 +101,14 @@ pub(crate) fn preview(db: &Connection, parent: SessionId, block: BlockId, native
 pub(crate) fn copy(db: &Connection, parent: SessionId, child: SessionId, count: u32, point: &BranchPoint) -> Result<()> {
     let record = at(db, parent, BlockId(point.through.checked_sub(1).ok_or(Error::InvalidPatch)?))?.ok_or(Error::InvalidPatch)?;
     let meta = catalog::metadata(db, parent)?;
-    if !record.completed || record.end != point.through || point.turn != record.turn || point.parent != parent || count == 0 || count != point.messages || point.native && (meta.provider != ProviderKind::Codex || record.source != meta.external_id) {
+    if !record.completed
+        || record.end != point.through
+        || point.turn != record.turn
+        || point.parent != parent
+        || count == 0
+        || count != point.messages
+        || point.native && (!meta.provider.is_opencode() && !matches!(meta.provider, ProviderKind::Codex | ProviderKind::Qwen) || record.source != meta.external_id)
+    {
         return Err(Error::InvalidPatch);
     }
     let stream = encode(&Scope::Foreground)?;

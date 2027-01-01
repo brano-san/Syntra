@@ -1,17 +1,34 @@
 use super::*;
+mod opencode;
 
 type AgentMethods = (String, Vec<(String, String)>);
 
+struct Inventory {
+    tools: Option<Vec<String>>,
+    skills: Option<Vec<String>>,
+    mcp: Option<Vec<(String, String)>>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
+    qwen: HashMap<QuotaScope, syntra_core::records::QwenInventory>,
+    inventory: HashMap<QuotaScope, Inventory>,
     pending: HashMap<QuotaScope, u64>,
     no_login: HashSet<QuotaScope>,
     failures: HashMap<QuotaScope, AuthResult>,
     methods: HashMap<QuotaScope, AgentMethods>,
+    agents: HashMap<QuotaScope, Vec<String>>,
     health: HashMap<QuotaScope, syntra_core::maintenance::AntigravityHealth>,
 }
 
 impl State {
+    pub(super) fn qwen_inventory(&mut self, scope: QuotaScope, inventory: syntra_core::records::QwenInventory) {
+        if self.qwen.len() >= 128 {
+            self.qwen.clear();
+        }
+        self.qwen.insert(scope, inventory);
+    }
+
     pub(super) fn busy(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -25,7 +42,7 @@ impl State {
     }
 
     pub(super) fn methods(&mut self, scope: QuotaScope, executable: String, mut methods: Vec<(String, String)>) {
-        if scope.provider == ProviderKind::ANTIGRAVITY {
+        if scope.provider == ProviderKind::Antigravity {
             methods.sort_by_key(|(id, _)| id != "oauth-personal");
         }
         if self.methods.len() >= 128 {
@@ -46,8 +63,40 @@ impl State {
         self.no_login.contains(scope)
     }
 
+    pub(super) fn invalidate_opencode(&mut self, target: &Target) {
+        let scope = QuotaScope { provider: ProviderKind::Acp(AcpAgent::OpenCode), target: target.clone(), login: None };
+        self.observe(&scope, &ProviderSetup::Unknown);
+    }
+
+    pub(super) fn opencode_inventory(&mut self, scope: QuotaScope, tools: Option<Vec<String>>, skills: Option<Vec<String>>, mcp: Option<Vec<(String, String)>>) {
+        if self.inventory.len() >= 128 {
+            self.inventory.clear();
+        }
+        self.inventory.insert(scope, Inventory { tools, skills, mcp });
+    }
+
+    pub(super) fn opencode_agents(&mut self, scope: QuotaScope, agents: Vec<String>) {
+        if self.agents.len() >= 128 {
+            self.agents.clear();
+        }
+        self.agents.insert(scope, agents);
+    }
+
+    pub(super) fn chat_agents<'a>(&'a self, chat: &'a Chat) -> &'a [String] {
+        if chat.status.connection.is_some() {
+            return if chat.status.link == Link::Ready { &chat.status.opencode_agents } else { &[] };
+        }
+        if chat.started {
+            return &[];
+        }
+        self.agents.get(&chat.meta.quota_scope()).map_or(&[], Vec::as_slice)
+    }
+
     pub(super) fn observe(&mut self, scope: &QuotaScope, setup: &ProviderSetup) {
         if !matches!(setup, ProviderSetup::Ready { .. }) {
+            self.agents.remove(scope);
+            self.inventory.remove(scope);
+            self.qwen.remove(scope);
             self.no_login.remove(scope);
             self.health.remove(scope);
         }
@@ -94,7 +143,7 @@ impl State {
                 _ => {}
             }
         }
-        if self.not_required(scope) {
+        if self.not_required(scope) && !scope.provider.is_opencode() {
             return Some(say("No sign-in required", "Вход не требуется"));
         }
         use AuthResult::*;
@@ -115,8 +164,46 @@ impl State {
 }
 
 impl App {
+    pub(super) fn qwen_inventory_rows(&self, scope: &QuotaScope) -> Vec<Item> {
+        let Some(data) = self.sign_in.qwen.get(scope) else { return Vec::new() };
+        if !matches!(self.setup.get(&(scope.provider, scope.target.clone(), scope.login)), Some(ProviderSetup::Ready { .. })) {
+            return Vec::new();
+        }
+        let ru = self.lang().0;
+        let say = |en, ru_text| if ru { ru_text } else { en };
+        let mut rows = vec![Item::new(say("Qwen Code in the home folder", "Qwen Code в домашней папке"), Action::Disabled)
+            .help(say("Project settings can differ. Manage tools, hooks and extensions in Qwen Code.", "Настройки проектов могут отличаться. Управляйте инструментами, хуками и расширениями в Qwen Code."))
+            .decor(Decor::Footnote)];
+        rows.extend(self.qwen_workspace_rows(data).into_iter().map(|mut row| {
+            row.value = None;
+            row.decor(Decor::Footnote)
+        }));
+        rows
+    }
+
+    pub(super) fn qwen_workspace_rows(&self, data: &syntra_core::records::QwenInventory) -> Vec<Item> {
+        let ru = self.lang().0;
+        let say = |en, ru_text| if ru { ru_text } else { en };
+        let mut rows = Vec::new();
+        for (label, names) in [(say("Tools", "Инструменты"), &data.tools), (say("Skills", "Навыки"), &data.skills), (say("MCP servers", "Серверы MCP"), &data.mcp), (say("Agents", "Агенты"), &data.agents), (say("Extensions", "Расширения"), &data.extensions)]
+        {
+            let detail = match names.as_deref() {
+                None => say("Unavailable", "Недоступно").to_owned(),
+                Some([]) => say("None found", "Не найдены").to_owned(),
+                Some(names) => names.join(" · "),
+            };
+            rows.push(Item::new(label, Action::Disabled).value(&detail).help(detail));
+        }
+        for (label, count) in [(say("Hooks", "Хуки"), data.hooks), (say("Instruction files", "Файлы инструкций"), data.instruction_files)] {
+            let detail = count.map_or_else(|| say("Unavailable", "Недоступно").to_owned(), |count| count.to_string());
+            rows.push(Item::new(label, Action::Disabled).value(&detail).help(detail));
+        }
+        rows
+    }
+
     pub(super) fn authenticate(&mut self, scope: QuotaScope, method: AuthMethod) {
-        if !self.sign_in_rows(&scope).iter().any(|i| i.action == Action::Authenticate(Box::new(scope.clone()), method.clone()))
+        let rows = if scope.provider.is_opencode() && matches!(method, AuthMethod::OpenCode(_)) { self.opencode_account_rows(&scope) } else { self.sign_in_rows(&scope) };
+        if !rows.iter().any(|i| i.action == Action::Authenticate(Box::new(scope.clone()), method.clone()))
             || !self.settings.enabled(scope.provider)
             || !self.settings.accepts_login(&scope)
             || self.settings.hidden_logins.contains(&scope)
@@ -142,7 +229,7 @@ impl App {
         let l = self.lang();
         let say = |en, ru| if l.0 { ru } else { en };
         let mut rows = Vec::new();
-        if self.settings.hidden_logins.contains(scope) || self.sign_in.not_required(scope) {
+        if self.settings.hidden_logins.contains(scope) || self.sign_in.not_required(scope) && !scope.provider.is_opencode() && scope.provider != ProviderKind::Qwen {
             return rows;
         }
         if let Some(status) = self.sign_in.status(scope, l) {
@@ -155,24 +242,43 @@ impl App {
         let setup = self.setup.get(&(scope.provider, scope.target.clone(), scope.login));
         let executable = match setup {
             Some(ProviderSetup::SignedOut { executable, .. }) => executable,
-            Some(ProviderSetup::Ready { executable, .. }) if scope.provider.is_acp() || scope.provider == ProviderKind::ZCode => executable,
+            Some(ProviderSetup::Ready { executable, .. }) if scope.provider.uses_cli_policy() || scope.provider == ProviderKind::ZCode => executable,
             _ => return rows,
         };
         let busy = self.chats.values().any(|c| c.meta.quota_scope() == *scope && c.using_resources());
+        if scope.provider.is_opencode() {
+            if busy {
+                rows.push(Item::new(say("Finish active chats and tasks before changing model access.", "Завершите активные чаты и задачи перед сменой доступа к моделям."), Action::Disabled).decor(Decor::Footnote));
+                return rows;
+            }
+            if self.opencode_unavailable(scope) || self.maintenance.provider_busy(scope.provider) {
+                return rows;
+            }
+        }
         let action = |m| if busy { Action::Disabled } else { Action::Authenticate(Box::new(scope.clone()), m) };
         let title = |name: &str| if self.sign_in.failures.get(scope) == Some(&AuthResult::Expired) { say("Reauthenticate", "Войти повторно").to_owned() } else { name.to_owned() };
         let terminal = say("Continue in the official CLI. Close it to verify.", "Продолжите в официальном CLI. Закройте его для проверки.");
         match scope.provider {
             ProviderKind::Claude => rows.push(Item::new(title(say("Sign in to Claude", "Войти в Claude")), action(AuthMethod::Terminal)).help(terminal)),
+            p if p.is_opencode() => {
+                let hint = say("Choose a provider in opencode auth login. Close the CLI to recheck.", "Выберите поставщика в opencode auth login. Закройте CLI для проверки.");
+                rows.push(Item::new(title(say("Sign in to a model provider", "Войти у поставщика модели")), action(AuthMethod::Terminal)).help(hint));
+            }
+            ProviderKind::Qwen => {
+                if self.sign_in.qwen.get(scope).is_some_and(|data| data.browser) && self.settings.qwen_daemon != syntra_core::records::QwenDaemonMode::Existing {
+                    rows.push(Item::new(title(say("Sign in to Qwen", "Войти в Qwen")), action(AuthMethod::Browser)).help(say("Continue in your browser. Qwen Code manages the sign-in.", "Продолжите в браузере. Входом управляет Qwen Code.")));
+                }
+                rows.push(Item::new(say("Set up model access", "Доступ к модели"), action(AuthMethod::Terminal)).help(say("Run /auth in Qwen Code, then exit to recheck.", "Выполните /auth в Qwen Code и выйдите для проверки.")));
+            }
             ProviderKind::ZCode => rows.push(Item::new(title(say("Sign in to ZCode", "Войти в ZCode")), action(AuthMethod::Terminal)).help(terminal)),
             ProviderKind::Codex => {
                 rows.push(Item::new(title(say("Sign in with ChatGPT", "Войти через ChatGPT")), action(AuthMethod::Browser)));
                 rows.push(Item::new(say("Sign in with device code", "Войти по коду устройства"), action(AuthMethod::Device)).help(say("Requires device login enabled in the CLI and workspace.", "Вход по коду должен быть разрешён в CLI и рабочей области.")));
             }
-            ProviderKind::Acp(agent) => {
+            ProviderKind::Antigravity | ProviderKind::Acp(_) => {
                 if let Some((_, methods)) = self.sign_in.methods.get(scope).filter(|(path, _)| path == executable) {
                     for (id, name) in methods {
-                        let (name, help) = if agent == AcpAgent::Antigravity {
+                        let (name, help) = if scope.provider == ProviderKind::Antigravity {
                             match id.as_str() {
                                 "oauth-personal" => (say("Continue with Google", "Продолжить с Google"), say("Personal or eligible enterprise account. Complete sign-in in your browser.", "Личный или корпоративный аккаунт. Завершите вход в браузере.")),
                                 "gemini-api-key" => {
@@ -187,14 +293,13 @@ impl App {
                         rows.push(Item::new(name, action(AuthMethod::Agent(id.clone()))).help(help));
                     }
                 }
-                let fallback = match agent {
-                    AcpAgent::DeepSeek => Item::new(say("Configure a model provider", "Настроить поставщика модели"), Action::AuthGuide("https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md"))
+                let fallback = match scope.provider {
+                    ProviderKind::Acp(AcpAgent::DeepSeek) => Item::new(say("Configure a model provider", "Настроить поставщика модели"), Action::AuthGuide("https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md"))
                         .help(say("Configure credentials in DSH for the acp profile, then check again.", "Укажите данные в DSH для профиля acp и повторите проверку.")),
-                    AcpAgent::Vibe => Item::new(say("Vibe authentication guide", "Инструкция по входу в Vibe"), Action::AuthGuide("https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides")),
+                    ProviderKind::Acp(AcpAgent::Vibe) => Item::new(say("Vibe authentication guide", "Инструкция по входу в Vibe"), Action::AuthGuide("https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides")),
                     _ => {
-                        let hint = match agent {
-                            AcpAgent::Qwen => "/auth",
-                            AcpAgent::Kimi | AcpAgent::Muse => "/login",
+                        let hint = match scope.provider {
+                            ProviderKind::Acp(AcpAgent::Kimi | AcpAgent::Muse) => "/login",
                             _ => terminal,
                         };
                         Item::new(say("Sign in via CLI", "Войти через CLI"), action(AuthMethod::Terminal)).help(hint)

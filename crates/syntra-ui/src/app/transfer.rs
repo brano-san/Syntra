@@ -49,8 +49,7 @@ impl App {
         let target = &c.meta.root.target;
         let mut rows: Vec<_> = ProviderKind::ALL
             .into_iter()
-            .chain([ProviderKind::ANTIGRAVITY])
-            .filter(|&p| p != c.meta.provider && (!matches!(p, ProviderKind::ZCode | ProviderKind::ANTIGRAVITY) || self.settings.enabled(p)))
+            .filter(|&p| p != c.meta.provider && (!p.is_opencode() && !matches!(p, ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Qwen) || self.settings.enabled(p)))
             .map(|provider| row(provider.label().into(), self.transfer_scope(provider, target)))
             .collect();
         let accounts = self.login_scopes(c.meta.provider, target).into_iter().map(|scope| row(format!("{} · {}", scope.provider.label(), self.login_name(&scope)), scope));

@@ -323,7 +323,7 @@ fn import_context_invalidates_review_on_recipient_profile_or_draft_changes() {
         a.run(confirm, Rect::default(), &mut cx);
         assert!(a.take_effects().is_empty());
         assert_eq!(a.chats[&id].editor.draft, before);
-        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::ContextChanged));
+        assert_eq!(a.notification_host.toast.as_ref().unwrap().0, a.lang().t(L::ContextChanged));
     }
 }
 
@@ -652,7 +652,7 @@ fn peer_review_opens_an_editable_request_and_never_sends_it() {
         a.drain();
         if case != 0 {
             assert!(!a.popup.as_ref().is_some_and(|p| p.kind == panel));
-            assert_eq!(a.toast.is_some(), case != 3);
+            assert_eq!(a.notification_host.toast.is_some(), case != 3);
             continue;
         }
         let popup = a.popup.as_ref().unwrap();

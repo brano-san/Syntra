@@ -50,8 +50,8 @@ impl App {
     }
     pub(super) fn finish_discovery(&mut self) {
         self.discovery = None;
-        if self.toast.as_ref().is_some_and(|(m, _)| m == self.lang().t(L::Discover)) {
-            self.toast = None
+        if self.notification_host.label == Some(L::Discover) {
+            self.notification_host.toast = None
         }
         for (project, session, path) in std::mem::take(&mut self.waiting_folders) {
             self.add_folder(project, session, path);
@@ -67,7 +67,7 @@ impl App {
             Err(PickError::UnknownDistro(name)) => {
                 if self.discovery.is_some() {
                     self.waiting_folders.push((project, session, path));
-                    self.error(self.lang().t(L::Discover));
+                    self.hint(L::Discover);
                 } else {
                     let name: String = name.chars().filter(|ch| !ch.is_control()).take(64).collect();
                     self.error(if self.lang().0 {
@@ -117,7 +117,7 @@ impl App {
             return self.persist(id);
         }
         if let Some(status) = self.folder_status(id) {
-            self.error(self.lang().t(status));
+            self.hint(status);
         } else {
             self.focus_field(Field::Composer(id));
             self.show(Panel::Select(id, Selector::Project), Rect::default());
@@ -131,7 +131,7 @@ impl App {
         if self.attachment_root(id) {
             self.attach(id, effect);
         } else if self.hold_attachment(id, Some(effect)) && self.folder_status(id).is_none() {
-            self.error(self.lang().t(L::AttachAfterProject));
+            self.hint(L::AttachAfterProject);
         }
     }
     pub(super) fn hold_attachment(&mut self, id: SessionId, effect: Option<Effect>) -> bool {
@@ -156,7 +156,7 @@ impl App {
             let (kept, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting_attachments).into_iter().partition(|(id, _)| self.choosing_project(*id));
             self.waiting_attachments = kept;
             let l = self.lang();
-            if dropped.iter().any(|(_, held)| held.is_some()) && self.toast.as_ref().is_none_or(|(text, _)| text == l.t(L::AttachAfterProject)) {
+            if dropped.iter().any(|(_, held)| held.is_some()) && (self.notification_host.toast.is_none() || self.notification_host.label == Some(L::AttachAfterProject)) {
                 self.error(l.t(L::AttachCancelled));
                 cx.request_frame();
             }
@@ -190,7 +190,7 @@ impl App {
             return;
         }
         if let Some(status) = self.folder_status(id) {
-            self.error(self.lang().t(status));
+            self.hint(status);
             return;
         }
         if let Some(chat) = self.chats.get_mut(&id) {
@@ -911,9 +911,6 @@ impl App {
                 return;
             }
         }
-        if self.notice_key(k, m, repeat) {
-            return;
-        }
         if self.process_tip_key(k, repeat) {
             return;
         }
@@ -1621,7 +1618,7 @@ impl App {
             c.outbox.adding = Some(item.clone());
             self.effects.push(Effect::Enqueue { session: id, item, during: c.live(), settings: c.meta.settings.clone() });
         } else {
-            let submission = Submission { answers, session: id, message, draft_revision: 0, text: text.into(), attachments: vec![], settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer: c.live() };
+            let submission = Submission { answers, session: id, message, draft_revision: 0, text: text.into(), attachments: vec![], settings: c.next_settings(models::chat_catalogue(&self.setup, c)), steer: c.live() };
             c.follow_on_submit();
             c.pending = Some(submission.clone());
             self.effects.push(Effect::Submit(submission));
@@ -1709,17 +1706,8 @@ impl App {
                 stream.view.dismiss_navigation();
             }
         }
-        self.copied = None;
         let owner = self.popup.as_ref().map(|p| p.field);
-        if self.notice_contains(x, y) {
-            if button == MouseButton::Left && clicks == 1 {
-                if let Some((a @ Action::UpdateNotice(..), ..)) = self.surface.at(x, y) {
-                    self.capture = Some(Capture::OverlayButton(Box::new(a)));
-                    cx.capture_pointer(true);
-                }
-            }
-            return;
-        }
+        self.copied = None;
         if button == MouseButton::Left && self.grab_choice_scrollbar(x, y) {
             cx.capture_pointer(true);
             return;
@@ -2057,7 +2045,7 @@ impl App {
         self.pointer = self.size.contains(x, y).then_some((x, y));
         match self.capture.take() {
             Some(Capture::OverlayButton(action)) => {
-                if self.popup.is_none() {
+                if self.popup.is_none() || self.notification_host.owns(&action) {
                     if let Some((hit, rect, _)) = self.surface.at(x, y).filter(|(hit, _, _)| hit == action.as_ref()) {
                         self.run(hit, rect, cx);
                     }
@@ -2140,6 +2128,42 @@ impl App {
             }
         }
     }
+    fn notification_event(&mut self, e: &Event, cx: &mut dyn WindowCx) -> bool {
+        let held = matches!(&self.capture, Some(Capture::OverlayButton(a)) if self.notification_host.owns(a));
+        match *e {
+            Event::MouseDown { x, y, button, clicks, .. } if self.capture.is_none() && self.notice_contains(x, y) => {
+                self.pointer = Some((x, y));
+                if button == MouseButton::Left && clicks == 1 {
+                    if let Some(action) = self.notice_hit(x, y) {
+                        self.capture = Some(Capture::OverlayButton(Box::new(action)));
+                        cx.capture_pointer(true);
+                    }
+                }
+            }
+            Event::MouseUp { button: MouseButton::Left, .. } if held => self.up(e, cx),
+            Event::MouseMove { x, y, .. } if held || self.capture.is_none() && self.notice_contains(x, y) => {
+                self.pointer = Some((x, y));
+                self.hover = None;
+                self.hover_id = None;
+            }
+            Event::Wheel { x, y, .. } | Event::MouseUp { x, y, .. } if self.capture.is_none() && self.notice_contains(x, y) => {}
+            Event::A11yFocus(id) | Event::A11yInvoke(id) => {
+                let Some((_, action, region)) = self.surface.actions.iter().find(|(node, a, _)| *node == id && self.notification_host.owns(a)).cloned() else { return false };
+                if matches!(e, Event::A11yFocus(_)) {
+                    self.focus = region;
+                    self.focused = Some(action);
+                    self.focus_node = Some(id);
+                } else {
+                    let anchor = self.surface.tree.nodes.iter().find(|n| n.id == id).map_or(Rect::default(), |n| n.bounds);
+                    self.run(action, anchor, cx);
+                }
+            }
+            Event::Key { key, mods, pressed: true, repeat, .. } => return self.notice_key(key, mods, repeat, cx),
+            _ => return false,
+        }
+        true
+    }
+
     fn dispatch(&mut self, e: Event, cx: &mut dyn WindowCx) {
         if matches!(e, Event::Key { key: Key::Escape, pressed: true, .. }) && self.cancel_update_timer() {
             cx.request_frame();
@@ -2205,6 +2229,10 @@ impl App {
                 return;
             }
             _ => {}
+        }
+        if self.notification_event(&e, cx) {
+            cx.request_frame();
+            return;
         }
         if self.autoscroll_event(&e, cx) {
             return;
@@ -2290,11 +2318,6 @@ impl App {
                     return;
                 }
                 let by = -(if dy != 0. { dy } else { dx }) * if precise { 1. } else { 34. * self.scale };
-                if self.notice_contains(x, y) {
-                    self.update_notice.scroll(by);
-                    cx.request_frame();
-                    return;
-                }
                 if let Some((Action::Side(id, side::Op::Body), ..)) = self.surface.at(x, y) {
                     self.side_event(id, &e, cx);
                 } else if self.import_wheel(by) || self.settings_wheel(x, y, by) || self.suggestion_wheel(x, y, by) {
@@ -2567,7 +2590,7 @@ impl App {
                 if settings {
                     self.refresh_choices()
                 }
-                redraw = settings || !self.queue.is_empty() || self.toast.is_some() || !self.failures.is_empty()
+                redraw = settings || !self.queue.is_empty() || self.notification_host.toast.is_some() || !self.notification_host.failures.is_empty()
             }
             Event::Resized { .. } | Event::ScaleChanged(_) => {
                 if let Some(Capture::Drag(d)) = &mut self.capture {

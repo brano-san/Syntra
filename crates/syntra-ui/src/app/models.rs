@@ -7,6 +7,15 @@ pub(super) fn catalogue<'a>(setup: &'a HashMap<(ProviderKind, Target, Option<u64
     }
 }
 
+pub(super) fn chat_catalogue<'a>(setup: &'a HashMap<(ProviderKind, Target, Option<u64>), ProviderSetup>, chat: &'a Chat) -> &'a [ModelInfo] {
+    if chat.meta.provider.is_opencode() {
+        if let Some(models) = &chat.status.opencode_models {
+            return models;
+        }
+    }
+    catalogue(setup, &chat.meta)
+}
+
 fn is_default(m: &ModelInfo) -> bool {
     m.is_default || m.id.eq_ignore_ascii_case("default")
 }
@@ -181,13 +190,18 @@ impl App {
     }
 
     pub(super) fn model_names(&self, c: &Chat) -> (String, String) {
-        let models = catalogue(&self.setup, &c.meta);
+        let models = chat_catalogue(&self.setup, c);
         self.model_names_for(c, models, &c.next_settings(models))
     }
 
     pub(super) fn model_names_for(&self, c: &Chat, models: &[ModelInfo], next: &ProviderSettings) -> (String, String) {
         let (mut name, level) = names(self.lang(), models, next);
-        if c.meta.provider == ProviderKind::ZCode && next.model.is_none() {
+        if c.meta.provider.is_opencode() {
+            if let Some(label) = name.strip_prefix("OpenCode · ") {
+                name = label.to_owned();
+            }
+        }
+        if c.meta.provider.requires_model() && next.model.is_none() {
             name = self.lang().t(L::ChooseModel).into();
         } else if c.meta.provider == ProviderKind::ZCode {
             if let Some(model) = selection(models, next.model.as_deref()) {
@@ -217,13 +231,13 @@ impl App {
             self.manage_providers();
             return false;
         }
-        let models = catalogue(&self.setup, &c.meta);
+        let models = chat_catalogue(&self.setup, c);
         let settings = &c.meta.settings;
-        if settings.awaiting_catalog && self.catalogue_loading(&c.meta) {
+        if (settings.awaiting_catalog || c.meta.provider.is_opencode() && models.is_empty()) && self.catalogue_loading(&c.meta) {
             self.error(self.lang().t(L::ModelsLoading));
             return false;
         }
-        if settings.awaiting_catalog || !models.is_empty() && !settings.available(models) || c.meta.provider == ProviderKind::ZCode && (settings.model.is_none() || models.is_empty()) {
+        if settings.awaiting_catalog || !models.is_empty() && !settings.available(models) || c.meta.provider.requires_model() && (settings.model.is_none() || models.is_empty()) {
             self.show(Panel::Select(id, Selector::Effort), Rect::default());
             return false;
         }
@@ -233,7 +247,7 @@ impl App {
     pub(super) fn model_choices(&self, c: &Chat, selector: Selector) -> Vec<Item> {
         let l = self.lang();
         let m = &c.meta;
-        let models = catalogue(&self.setup, m);
+        let models = chat_catalogue(&self.setup, c);
         let mut rows = vec![];
         let default = |name: String| if name.is_empty() { l.t(L::ProviderDefault).into() } else { format!("{} · {name}", l.t(L::ProviderDefault)) };
         let mut add = |name: String, choice, checked, help: &str| {
@@ -279,14 +293,26 @@ impl App {
                 _ => L::NoData,
             };
             rows.insert(0, Item::new(l.t(status), Action::Disabled).decor(Decor::Diagnostic));
-            let check = if m.provider.is_acp() || m.history.login.is_some() { Action::LoginRefresh(m.quota_scope()) } else { Action::Check(m.root.target.clone()) };
+            let check = if m.provider.uses_acp() || m.provider.is_opencode() || m.history.login.is_some() { Action::LoginRefresh(m.quota_scope()) } else { Action::Check(m.root.target.clone()) };
             rows.push(Item::new(l.t(L::Setup), check));
+        }
+        if m.provider.is_opencode() {
+            rows.insert(0, self.open_control_item(&m.root.target, Some(c)));
+        }
+        if m.provider.is_opencode() && !models.is_empty() {
+            if c.status.turn.is_some() && (next.model != c.applied().model || next.effort != c.applied().effort) {
+                let (active, level) = self.model_names_for(c, models, c.applied());
+                rows.insert(0, Item::new(format!("{} · {active} · {level}", l.t(L::Applied)), Action::Disabled).decor(Decor::Diagnostic));
+                rows.insert(1, Item::new(if l.0 { "Для следующего хода" } else { "For the next turn" }, Action::Disabled).decor(Decor::Heading));
+            }
+            let hint = if l.0 { "Оплата зависит от выбранного поставщика модели в OpenCode." } else { "Billing depends on the selected OpenCode model provider." };
+            rows.push(Item::new(hint, Action::Disabled).decor(Decor::Footnote));
         }
         if m.provider == ProviderKind::ZCode && !models.is_empty() {
             let hint = if l.0 { "Проверьте источник оплаты в ZCode перед отправкой." } else { "Check the billing source in ZCode before sending." };
             rows.push(Item::new(hint, Action::Disabled).decor(Decor::Footnote));
         }
-        if m.provider == ProviderKind::ZCode && next.model.is_none() {
+        if m.provider.requires_model() && next.model.is_none() {
             rows.insert(0, Item::new(l.t(L::ChooseModel), Action::Disabled).decor(Decor::Diagnostic));
         } else if next.awaiting_catalog || next.model.is_some() && models.is_empty() || !models.is_empty() && !next.available(models) {
             let (name, level) = self.model_names(c);
@@ -295,7 +321,14 @@ impl App {
             rows.insert(0, Item::new(format!("{name} · {level} · {diagnosis}"), Action::Disabled).decor(Decor::Heading));
         }
         rows.extend(self.project_model_items(c));
-        if m.provider == ProviderKind::ANTIGRAVITY {
+        if m.provider == ProviderKind::Qwen {
+            rows.push(Item::new(if l.0 { "Выбор применяется со следующего хода. Проверьте тариф модели в Qwen Code." } else { "Changes apply next turn. Check the model’s billing plan in Qwen Code." }, Action::Disabled).decor(Decor::Footnote));
+        }
+        if m.provider.is_opencode() {
+            let scope = m.quota_scope();
+            rows.push(Item::new(format!("{} · {}", l.t(L::Accounts), l.target(&scope.target)), Action::Open(Panel::Login(scope.clone()))).value(self.opencode_status(&scope)));
+        }
+        if matches!(m.provider, ProviderKind::Antigravity | ProviderKind::Qwen) {
             if let Some(index) = self.targets.iter().position(|t| t == &m.root.target) {
                 let scope = m.quota_scope();
                 let status = self.sign_in.status(&scope, l).unwrap_or_else(|| match self.setup.get(&(m.provider, scope.target.clone(), scope.login)) {
@@ -308,7 +341,7 @@ impl App {
                 rows.push(self.account_link());
             }
         }
-        if m.provider.is_acp() {
+        if !m.provider.supports_profiles() {
             return rows;
         }
         rows.push(Item::new(format!("{} · {}", l.t(L::Accounts), self.login_name(&m.quota_scope())), Action::Open(Panel::Accounts(Some(m.id)))));
@@ -323,7 +356,7 @@ impl App {
             return rows;
         }
         let l = self.lang();
-        let models = catalogue(&self.setup, m);
+        let models = chat_catalogue(&self.setup, chat);
         let next = chat.next_settings(models);
         let saved = self.settings.project_model(m);
         let context = format!("{} · {} · {}", project.name, l.target(&m.root.target), m.provider.label());

@@ -27,6 +27,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod opencode;
 mod questions;
 mod queue;
 mod resend;
@@ -37,6 +38,7 @@ mod export;
 mod statistics;
 mod disclosure;
 mod update_notice;
+mod notification;
 mod comparison;
 mod fork;
 mod turn_usage;
@@ -187,9 +189,11 @@ enum Choice {
     Fast(bool),
     ResetModel,
     Permission(PermissionMode),
+    OpenCodeAgent(Option<ConnectionId>, Option<String>),
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Panel {
+    OpenCode(Arc<opencode::Page>),
     QuitAll,
     TableCopy(u64),
     Stats(statistics::Menu),
@@ -255,6 +259,7 @@ enum Panel {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
+    OpenCode(Arc<opencode::Operation>),
     About(preferences::Destination, bool),
     ConfigureProvider(ProviderKind, bool),
     ProcessInfo,
@@ -360,7 +365,8 @@ enum Action {
     LimitChoice(SessionId, NativeId, LimitChoice),
     LimitText(SessionId),
     CheckReset(Arc<quota::Reset>),
-    UpdateNotice(String, update_notice::Op),
+    UpdateNotice(update_notice::Subject, update_notice::Op),
+    CloseNotification(notification::Id),
     Reconnect(SessionId),
     OpenImport(Option<ProjectId>),
     OpenDiscovered,
@@ -514,6 +520,7 @@ impl Popup {
             || matches!(&self.kind, Panel::Stats(m) if m.editable())
             || self.viewer.as_ref().is_some_and(|v| v.find)
             || matches!(&self.kind,Panel::Turn(r) if r.editable())
+            || matches!(&self.kind,Panel::OpenCode(page) if page.editable())
             || matches!(&self.kind,Panel::Utility(d) if d.input)
             || matches!(self.kind, Panel::Context(_) | Panel::Transfer(..) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_) | Panel::WslProgram(..))
     }
@@ -779,6 +786,7 @@ pub struct App {
     hosts: HashMap<Target, HostStatus>,
     targets: Vec<Target>,
     maintenance: preferences::Applications,
+    provider_scan: Option<Instant>,
     sign_in: sign_in::State,
     installation: HashMap<(ProviderKind, Target), Option<Instant>>,
     setup: HashMap<(ProviderKind, Target, Option<u64>), ProviderSetup>,
@@ -827,6 +835,7 @@ pub struct App {
     focus_node: Option<u64>,
     popup: Option<Popup>,
     parked: HashMap<(SessionId, Scope), side::Thread>,
+    opencode: opencode::State,
     utilities: utility::State,
     sides: HashMap<SessionId, side::Thread>,
     suggestions: Option<suggestions::Suggestions>,
@@ -862,8 +871,7 @@ pub struct App {
     discovery: Option<Instant>,
     waiting_folders: Vec<(Option<ProjectId>, Option<SessionId>, String)>,
     folders: VecDeque<PendingFolder>,
-    toast: Option<(String, Instant)>,
-    failures: VecDeque<(Option<SessionId>, String, Instant)>,
+    notification_host: notification::Host,
     waiting_attachments: Vec<(SessionId, Option<Effect>)>,
     choosing_files: Option<SessionId>,
     held: Option<String>,
@@ -914,6 +922,7 @@ impl App {
             hosts: HashMap::new(),
             targets: vec![Target::Local],
             maintenance: preferences::Applications::default(),
+            provider_scan: None,
             sign_in: sign_in::State::default(),
             installation: Default::default(),
             setup: HashMap::new(),
@@ -962,6 +971,7 @@ impl App {
             focus_node: None,
             popup: None,
             parked: HashMap::new(),
+            opencode: Default::default(),
             utilities: utility::State::default(),
             sides: HashMap::new(),
             suggestions: None,
@@ -997,8 +1007,7 @@ impl App {
             discovery: cfg!(windows).then(|| Instant::now() + Duration::from_secs(30)),
             waiting_folders: vec![],
             folders: VecDeque::new(),
-            toast: None,
-            failures: VecDeque::new(),
+            notification_host: notification::Host::default(),
             waiting_attachments: Vec::new(),
             choosing_files: None,
             held: None,
@@ -1023,35 +1032,6 @@ impl App {
     }
     fn current(&self) -> Option<SessionId> {
         self.session(self.active()?)
-    }
-    fn error(&mut self, message: impl Into<String>) {
-        let message = message.into();
-        let message = match self.lang().pick(&message) {
-            std::borrow::Cow::Owned(text) => text,
-            std::borrow::Cow::Borrowed(_) => message,
-        };
-        let seconds = if message.chars().nth(90).is_some() { 10 } else { 6 };
-        self.toast = Some((message, Instant::now() + Duration::from_secs(seconds)))
-    }
-    fn session_error(&mut self, session: Option<SessionId>, message: String) {
-        let l = self.lang();
-        let background = session.filter(|&id| self.current() != Some(id)).and_then(|id| self.chats.get(&id));
-        let message = match background {
-            Some(c) => {
-                let title = l.pick(&c.meta.title);
-                let title = if title.trim().is_empty() { l.t(L::New).to_owned() } else { title.chars().take(60).collect() };
-                format!("{title}: {}", l.pick(&message))
-            }
-            None => message,
-        };
-        self.error(message);
-        if let Some((message, until)) = self.toast.clone() {
-            self.failures.retain(|(id, text, _)| *id != session || *text != message);
-            if self.failures.len() >= 3 {
-                self.failures.pop_front();
-            }
-            self.failures.push_back((session, message, until));
-        }
     }
     pub fn hold(&mut self, message: Option<String>) {
         self.held = message

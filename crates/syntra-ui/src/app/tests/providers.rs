@@ -13,7 +13,9 @@ fn discovery(kind: ProviderKind) -> ProviderSetup {
 
 fn new_chat(a: &mut App, cx: &mut Window, p: ProviderKind) -> SessionId {
     a.settings.provider_defaults.clear();
-    a.settings.zcode |= p == ProviderKind::ZCode;
+    if !a.settings.enabled(p) {
+        a.settings.toggle_provider(p);
+    }
     a.settings.preferred = p;
     key(a, cx, Key::Char('t'), Mods::CTRL);
     a.current().unwrap()
@@ -654,10 +656,258 @@ fn review_npm_repair_survives_missing_check_and_restart_until_cli_works() {
 }
 
 #[test]
+fn opencode_retains_legacy_identity_and_has_one_native_entry() {
+    use syntra_core::records::OpenCodeServer;
+    let provider = ProviderKind::Acp(AcpAgent::OpenCode);
+    let mut a = scene(0);
+    assert!(provider.managed_cli() && !provider.uses_acp() && !provider.supports_permission(PermissionMode::Full));
+    assert_eq!(ProviderKind::all_providers().filter(|p| *p == provider).count(), 1);
+    a.manage_providers();
+    let action = Action::Setting(Setting::Inspect(provider));
+    assert_eq!(a.popup.as_ref().unwrap().entries.iter().filter(|row| row.action == action).count(), 1);
+    a.setting(Setting::Catalog);
+    assert!(!a.popup.as_ref().unwrap().entries.iter().any(|row| row.action == action));
+    let mut legacy: Settings = serde_json::from_str(r#"{"acp":["open_code","kimi"],"preferred":"open_code","provider_defaults":{"open_code":{"model":{"id":"local/m"},"effort":"high"}}}"#).unwrap();
+    for _ in 0..2 {
+        assert_eq!(legacy.preferred_provider(), Some(provider));
+        assert_eq!(legacy.enabled_providers().filter(|p| *p == provider).count(), 1);
+        assert!(legacy.enabled(ProviderKind::Acp(AcpAgent::Kimi)));
+        assert_eq!(legacy.defaults(provider).model, DefaultModel::Id("local/m".into()));
+        assert_eq!(legacy.defaults(provider).effort.as_deref(), Some("high"));
+        assert_eq!(legacy.opencode_server, OpenCodeServer::Auto);
+        legacy = serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn opencode_setup_advanced_modes_and_interactive_login() {
+    use syntra_core::records::OpenCodeServer;
+    let provider = ProviderKind::Acp(AcpAgent::OpenCode);
+    let menu = Select::Provider(preferences::FieldKind::OpenCodeServer);
+    for (language, scale, width) in [(Language::English, 1., 1140.), (Language::Russian, 1.25, 930.), (Language::Russian, 1.5, 410.)] {
+        let mut a = scene(0);
+        a.settings.language = language;
+        a.settings.reduce_motion = true;
+        a.settings.acp.insert(AcpAgent::OpenCode);
+        let mut setup = model_setup("OpenCode");
+        if let ProviderSetup::Ready { models, version, executable, .. } = &mut setup {
+            *version = Some("2.7.0".into());
+            *executable = "C:/Tools/opencode.exe".into();
+            models.truncate(1);
+            models[0].id = "local/demo".into();
+            models[0].label = "OpenCode · local · demo".into();
+        }
+        a.setup.insert((provider, Target::Local, None), setup);
+        a.manage_providers();
+        a.setting(Setting::InspectHost(provider, 0));
+        a.setting(Setting::ProviderDiagnostics);
+        let mut gfx = Gfx::new(TestText, 1024);
+        apply_all(&mut a);
+        a.frame(&mut gfx, FrameInfo { scale, ..info(width * scale, 930. * scale) });
+        let rows = &a.popup.as_ref().unwrap().entries;
+        assert!(rows.iter().any(|row| row.detail.contains("opencode serve 2.7.0")));
+        assert!(rows.iter().any(|row| matches!(&row.action, Action::Authenticate(scope, AuthMethod::Terminal) if scope.provider == provider) && row.detail.contains("opencode auth login")));
+        assert!(rows.iter().any(|row| row.action == Action::Setting(Setting::Menu(menu))));
+        #[cfg(windows)]
+        if let Some(dir) = std::env::var_os("SYNTRA_SHOTS") {
+            a = opencode_screenshot(a, std::path::Path::new(&dir), "setup", (width * scale) as u32, (930. * scale) as u32, scale);
+        }
+        let mut cx = Window::default();
+        for _ in 0..2 {
+            a.setting(Setting::Menu(menu));
+            a.frame(&mut gfx, FrameInfo { scale, ..info(width * scale, 930. * scale) });
+            let external = a.surface.tree.nodes.iter().find(|node| node.role == Role::MenuItem && (node.name.contains("Connect to existing") || node.name.contains("Подключиться к локальному"))).unwrap();
+            assert!(!external.enabled && !external.focusable && external.help.is_some());
+            key(&mut a, &mut cx, Key::Down, Mods::NONE);
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+            assert_eq!(a.settings.opencode_server, OpenCodeServer::Managed);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn opencode_screenshot(app: App, dir: &std::path::Path, name: &str, width: u32, height: u32, scale: f32) -> App {
+    use syntra_gfx::shell::{Application, Waker};
+    struct Gallery(App);
+    impl Application for Gallery {
+        fn start(&mut self, _: Arc<dyn Waker>, _: &mut dyn WindowCx) {}
+        fn stop(&mut self) {}
+        fn event(&mut self, event: Event, cx: &mut dyn WindowCx) {
+            self.0.event(event, cx)
+        }
+        fn hit_area(&self, x: f32, y: f32) -> HitArea {
+            self.0.hit_area(x, y)
+        }
+        fn accessibility(&mut self) -> Option<Tree> {
+            self.0.accessibility()
+        }
+        fn frame<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
+            self.0.frame(gfx, info)
+        }
+    }
+    let mut gallery = Gallery(app);
+    let frame = syntra_windows::render_offscreen(&mut gallery, width, height, scale, false).unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    let mut png = png::Encoder::new(std::fs::File::create(dir.join(format!("opencode-{name}-{width}.png"))).unwrap(), width, height);
+    png.set_color(png::ColorType::Rgba);
+    png.set_depth(png::BitDepth::Eight);
+    png.write_header().unwrap().write_image_data(&frame.rgba).unwrap();
+    gallery.0
+}
+
+#[test]
+fn opencode_accounts_distinguish_server_and_model_access_and_preserve_scope() {
+    let provider = ProviderKind::Acp(AcpAgent::OpenCode);
+    for (language, scale, width) in [(Language::English, 1., 1190.), (Language::Russian, 1.5, 420.)] {
+        let mut a = scene(0);
+        a.settings.acp.insert(AcpAgent::OpenCode);
+        a.settings.language = language;
+        a.settings.reduce_motion = true;
+        let scope = QuotaScope { provider, target: Target::Local, login: None };
+        let mut setup = model_setup("OpenCode");
+        if let ProviderSetup::Ready { models, .. } = &mut setup {
+            models.truncate(3);
+            models[0].id = "alpha/demo".into();
+            models[1].id = "beta/demo".into();
+            models[2].id = "alpha/other".into();
+        }
+        let update = |setup| Update::Setup { provider, target: Target::Local, login: None, setup };
+        let methods = |path: &str| Update::AuthMethods { scope: scope.clone(), executable: path.into(), methods: vec![("beta".into(), "beta · OAuth".into()), ("alpha".into(), "alpha · API".into())] };
+        a.update(update(setup.clone()));
+        a.update(methods("obsolete"));
+        apply_all(&mut a);
+        assert!(a.account_rows(None).iter().any(|item| item.action == Action::Open(Panel::Login(scope.clone()))));
+        assert!(!a.login_rows(&scope).iter().any(|item| item.name.contains("OAuth")));
+        a.update(methods("demo"));
+        apply_all(&mut a);
+        let mut cx = Window::default();
+        a.run(Action::Open(Panel::Login(scope.clone())), Rect::default(), &mut cx);
+        let mut gfx = Gfx::new(TestText, 1024);
+        a.frame(&mut gfx, FrameInfo { scale, ..info(width * scale, 930. * scale) });
+        let rows = &a.popup.as_ref().unwrap().entries;
+        assert!(rows.iter().any(|item| item.detail == "alpha (2) · beta (1)"));
+        assert!(rows.iter().any(|item| item.name == "beta · OAuth" && item.action == Action::Authenticate(Box::new(scope.clone()), AuthMethod::OpenCode("beta".into()))));
+        assert!(rows.iter().any(|item| item.action == Action::Authenticate(Box::new(scope.clone()), AuthMethod::Terminal)));
+        assert!(rows.iter().all(|item| !matches!(item.action, Action::Account(_) | Action::Authenticate(_, AuthMethod::Agent(_)))));
+        #[cfg(windows)]
+        if let Some(dir) = std::env::var_os("SYNTRA_SHOTS") {
+            a = opencode_screenshot(a, std::path::Path::new(&dir), "accounts", (width * scale) as u32, (930. * scale) as u32, scale);
+        }
+        a.take_effects();
+        a.run(Action::LoginRefresh(scope.clone()), Rect::default(), &mut cx);
+        assert!(a.take_effects().contains(&Effect::CheckProfile(scope.clone())));
+        if let ProviderSetup::Ready { models, .. } = &mut setup {
+            models.clear();
+        }
+        a.update(update(setup));
+        apply_all(&mut a);
+        assert_eq!(a.opencode_status(&scope), if language == Language::Russian { "Нет моделей" } else { "No models" });
+        a.update(Update::Host { target: Target::Local, status: HostStatus::Lost { reason: "offline".into() } });
+        apply_all(&mut a);
+        assert!(a.login_rows(&scope).iter().all(|item| !item.name.contains("OAuth") && !matches!(item.action, Action::Authenticate(..))));
+    }
+}
+
+#[test]
+fn opencode_profile_inventory_is_localized_and_cleared_on_recheck() {
+    let mut a = scene(0);
+    a.settings.acp.insert(AcpAgent::OpenCode);
+    a.settings.language = Language::Russian;
+    let provider = ProviderKind::Acp(AcpAgent::OpenCode);
+    let scope = QuotaScope { provider, target: Target::Local, login: None };
+    a.update(Update::Setup { provider, target: Target::Local, login: None, setup: model_setup("OpenCode") });
+    a.update(Update::OpenCodeAgents { scope: scope.clone(), agents: vec!["plan".into()] });
+    a.update(Update::OpenCodeInventory { scope: scope.clone(), tools: Some(vec!["read".into(), "write".into()]), skills: None, mcp: Some(vec![("local".into(), syntra_core::phrase!("Connected", "Подключено").into())]) });
+    apply_all(&mut a);
+    let rows = a.opencode_inventory_rows(&scope);
+    assert!(rows.iter().any(|r| r.detail.contains("домашней папке")));
+    assert!(rows.iter().any(|r| r.detail == "read · write"));
+    assert!(rows.iter().any(|r| r.detail == "plan"));
+    assert!(rows.iter().any(|r| r.detail == "local (Подключено)"));
+    assert!(rows.iter().any(|r| r.name == "Навыки" && r.detail == "Недоступно"));
+    assert!(a.opencode_inventory_rows(&QuotaScope { target: Target::wsl("guid", "Ubuntu", "dev"), ..scope.clone() }).is_empty());
+    a.update(Update::Setup { provider, target: Target::Local, login: None, setup: ProviderSetup::Checking });
+    a.update(Update::Setup { provider, target: Target::Local, login: None, setup: model_setup("OpenCode") });
+    apply_all(&mut a);
+    assert!(a.opencode_inventory_rows(&scope).is_empty());
+}
+
+#[test]
+fn opencode_agents_are_scoped_and_independent_from_variants_and_permissions() {
+    let provider = ProviderKind::Acp(AcpAgent::OpenCode);
+    for (language, width) in [(Language::Russian, 390.), (Language::English, 1080.)] {
+        let mut a = scene(0);
+        a.settings.language = language;
+        a.settings.sidebar_open = false;
+        let id = new_chat(&mut a, &mut Window::default(), provider);
+        let scope = a.chats[&id].meta.quota_scope();
+        let mut setup = model_setup("OpenCode");
+        if let ProviderSetup::Ready { models, version, .. } = &mut setup {
+            *version = Some("2.7.0".into());
+            models.truncate(2);
+            models[0].id = "alpha/same".into();
+            models[0].label = "OpenCode · alpha · same".into();
+            models[1].id = "beta/same".into();
+            models[1].label = "OpenCode · beta · same".into();
+        }
+        let defaults = a.settings.for_new_chat(
+            provider,
+            match &setup {
+                ProviderSetup::Ready { models, .. } => models,
+                _ => &[],
+            },
+        );
+        assert_eq!(defaults.model.as_deref(), Some("alpha/same"));
+        a.update(Update::Setup { provider, login: None, target: scope.target.clone(), setup });
+        a.update(Update::OpenCodeAgents { scope: scope.clone(), agents: vec!["build".into(), "plan".into(), "custom".into()] });
+        a.update(Update::OpenCodeAgents { scope: QuotaScope { target: Target::wsl("other", "Other", "user"), ..scope.clone() }, agents: vec!["other".into()] });
+        frame(&mut a, width);
+        let models = a.model_choices(&a.chats[&id], Selector::Model);
+        for id_part in ["alpha", "beta"] {
+            assert!(models.iter().any(|row| row.name == format!("OpenCode · {id_part} · same")));
+        }
+        a.choose(id, Choice::Model(provider, Some("beta/same".into())));
+        a.choose(id, Choice::Effort(Some("low".into())));
+        a.show(Panel::Select(id, Selector::Permission), Rect::default());
+        frame(&mut a, width);
+        let entries = &a.popup.as_ref().unwrap().entries;
+        assert!(entries.iter().any(|item| item.name == "custom"));
+        assert!(entries.iter().all(|item| item.name != "other" && !matches!(item.action, Action::Pick(_, Choice::Permission(_)))));
+        a.choose(id, Choice::OpenCodeAgent(None, Some("custom".into())));
+        a.choose(id, Choice::OpenCodeAgent(Some(ConnectionId(17)), Some("plan".into())));
+        a.choose(id, Choice::OpenCodeAgent(None, Some("other".into())));
+        let chosen = &a.chats[&id].meta.settings;
+        assert_eq!(chosen.opencode_agent.as_deref(), Some("custom"));
+        assert_eq!(chosen.permissions, PermissionMode::Ask);
+        assert_eq!(chosen.model.as_deref(), Some("beta/same"));
+        assert_eq!(chosen.effort.as_deref(), Some("low"));
+        assert!(a.sign_in_rows(&scope).iter().any(|row| matches!(row.action, Action::Authenticate(_, AuthMethod::Terminal))));
+        assert!(!a.take_effects().iter().any(|effect| matches!(effect, Effect::Agent(_) | Effect::Submit(_) | Effect::Enqueue { .. })));
+    }
+}
+
+#[test]
+fn antigravity_is_a_primary_provider_outside_the_experimental_catalog() {
+    let mut a = scene(0);
+    let provider = ProviderKind::Antigravity;
+    assert!(ProviderKind::ALL.contains(&provider));
+    assert!(provider.managed_cli() && provider.uses_acp() && !provider.supports_profiles());
+    assert!(!a.settings.enabled(provider));
+    a.manage_providers();
+    let action = Action::Setting(Setting::Inspect(provider));
+    assert_eq!(a.popup.as_ref().unwrap().entries.iter().filter(|row| row.action == action).count(), 1);
+    a.setting(Setting::Catalog);
+    assert!(!a.popup.as_ref().unwrap().entries.iter().any(|row| row.action == action));
+    let agents = a.settings.acp.clone();
+    a.settings.toggle_provider(provider);
+    assert_eq!(a.settings.enabled_providers().filter(|p| *p == provider).count(), 1);
+    assert_eq!(a.settings.acp, agents);
+}
+
+#[test]
 fn acp_opt_in_keeps_stored_effort_and_uses_conservative_access() {
     let mut s: Settings = serde_json::from_str("{}").unwrap();
-    for &agent in syntra_core::event::AcpAgent::ALL {
-        let p = ProviderKind::Acp(agent);
+    for p in ProviderKind::all_providers().filter(|p| p.uses_acp()) {
         assert!(!s.enabled(p));
         s.toggle_provider(p);
         let mut defaults = s.defaults(p);
@@ -667,7 +917,7 @@ fn acp_opt_in_keeps_stored_effort_and_uses_conservative_access() {
         s.preferred = p;
         let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(restored.preferred_provider(), Some(p));
-        assert_eq!(restored.quota_providers().any(|q| q == p), p == ProviderKind::ANTIGRAVITY);
+        assert_eq!(restored.quota_providers().any(|q| q == p), p == ProviderKind::Antigravity);
         assert_eq!(restored.for_new_chat(p, &[]).effort.as_deref(), Some("medium"));
         assert_eq!(p.switched_access(PermissionMode::Full, true), PermissionMode::Ask);
     }
@@ -718,30 +968,31 @@ fn review_acp_popup_separates_command_details() {
 
 #[test]
 fn acp_permissions_explain_cli_policy_before_and_during_turns() {
-    let agent = syntra_core::event::AcpAgent::Qwen;
+    let agent = syntra_core::event::AcpAgent::Kimi;
     for (language, label, warning) in [(Language::Russian, "По правилам CLI", "CLI может действовать без запроса"), (Language::English, "CLI policy", "The CLI may act without asking")] {
         for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::ZCode, ProviderKind::Acp(agent)] {
             for (scene_id, width) in [(0, 360.), (1, 960.)] {
                 let mut a = scene(scene_id);
                 a.settings.zcode = provider == ProviderKind::ZCode;
+                a.settings.antigravity = provider == ProviderKind::Antigravity;
                 a.settings.language = language;
                 a.settings.sidebar_open = false;
                 a.settings.acp.insert(agent);
                 let id = a.current().unwrap();
                 let chat = a.chats.get_mut(&id).unwrap();
                 chat.meta.provider = provider;
-                chat.status.acp_mode = provider.is_acp().then(|| "build".to_owned());
+                chat.status.acp_mode = provider.uses_acp().then(|| "build".to_owned());
                 frame(&mut a, width);
                 let panel = Panel::Select(id, Selector::Permission);
                 let anchor = button(&a, &Action::Open(panel.clone()));
                 a.show(panel, anchor);
                 frame(&mut a, width);
                 let entries = &a.popup.as_ref().unwrap().entries;
-                let expected = if provider.is_acp() { label } else { a.lang().permission(PermissionMode::Ask) };
+                let expected = if provider.uses_acp() { label } else { a.lang().permission(PermissionMode::Ask) };
                 assert!(entries.iter().any(|e| e.name == expected && e.checked == Some(true)));
-                assert_eq!(entries.iter().any(|e| e.name == warning), provider.is_acp());
-                assert_eq!(entries.iter().any(|e| e.name.contains("build")), provider.is_acp());
-                if provider.is_acp() {
+                assert_eq!(entries.iter().any(|e| e.name == warning), provider.uses_acp());
+                assert_eq!(entries.iter().any(|e| e.name.contains("build")), provider.uses_acp());
+                if provider.uses_acp() {
                     assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains(warning)));
                 }
             }
@@ -935,4 +1186,71 @@ fn the_official_site_opens_in_the_background_and_a_return_checks_the_cli() {
     a.event(Event::Focus(false), &mut Window::default());
     a.event(Event::Focus(true), &mut Window::default());
     assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::RecheckProvider { target: Target::Local, provider: ProviderKind::Claude })).count(), 1);
+}
+
+#[test]
+fn opencode_management_scopes_model_actions_and_ignores_stale_replies() {
+    use syntra_core::opencode::{Inventory, Model, Memory, Task};
+    let mut a = scene(0);
+    a.settings.language = Language::English;
+    let provider = ProviderKind::Acp(AcpAgent::OpenCode);
+    let id = new_chat(&mut a, &mut Window::default(), provider);
+    let mut cx = Window::default();
+    let mut setup = model_setup("OpenCode");
+    if let ProviderSetup::Ready { models, .. } = &mut setup {
+        models[0].id = "ollama/local:latest".into();
+        models[1].id = "remote/other".into();
+    }
+    a.update(Update::Setup { provider, login: None, target: Target::Local, setup });
+    frame(&mut a, 1100.);
+    a.choose(id, Choice::Model(provider, Some("ollama/local:latest".into())));
+    let open = a.open_control_item(&Target::Local, Some(&a.chats[&id])).action;
+    a.run(open.clone(), Rect::default(), &mut cx);
+    let request = a.take_effects().iter().find_map(|e| if let Effect::LocalModels { request, task: Task::Scan, .. } = e { Some(*request) } else { None }).unwrap();
+    let data = Inventory { version: Some("1.0".into()), port: 11434, models: vec![Model { name: "local:latest".into(), digest: "abc".into(), bytes: 16 << 30, memory: Some(Memory { size: 18 << 30, vram: 10 << 30, context: Some(262144) }) }] };
+    a.local_result(request + 1, Ok(data.clone()));
+    assert!(!a.popup.as_ref().unwrap().entries.iter().any(|r| r.name == "Unload model"));
+    let usage = TurnUsage { output: Some(5), ..Default::default() };
+    let summary = syntra_core::transcript::TurnSummary { usage: Some(usage), started_ms: 1000, ended_ms: 215000, ..Default::default() };
+    let patch = Patch::FinishReply { block: BlockId(77), revision: 1, duration: 214000, summary: Arc::new(summary) };
+    a.opencode_metrics(&Batch { session: id, from: 0, through: 1, changes: Arc::new(vec![Change::Block { stream: Scope::Foreground, patch }]) });
+    a.local_result(request, Ok(data));
+    for (language, rate) in [(Language::Russian, "<0,1 ток/с"), (Language::English, "<0.1 tokens/s")] {
+        a.settings.language = language;
+        a.refresh_choices();
+        assert!(a.popup.as_ref().unwrap().entries.iter().any(|r| r.value.as_deref() == Some(rate)));
+    }
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("SYNTRA_SHOTS") {
+        a.settings.language = Language::Russian;
+        a.settings.reduce_motion = true;
+        a.refresh_choices();
+        a = opencode_screenshot(a, std::path::Path::new(&dir), "memory", 630, 1110, 1.5);
+        a.settings.language = Language::English;
+        a.refresh_choices();
+    }
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|r| r.name == "Unload model" && r.action != Action::Disabled));
+    let c = a.chats.get_mut(&id).unwrap();
+    c.status.compacting = true;
+    a.refresh_choices();
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|r| r.name == "Unload model" && r.action == Action::Disabled));
+    a.chats.get_mut(&id).unwrap().status.compacting = false;
+    a.choose(id, Choice::Model(provider, Some("remote/other".into())));
+    a.run(open, Rect::default(), &mut cx);
+    assert!(!a.popup.as_ref().unwrap().entries.iter().any(|r| r.name.contains("Ollama") || r.name.contains("load model") || r.name.contains("memory")));
+}
+
+#[test]
+fn opencode_provider_summary_has_no_preview_label() {
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(0);
+        a.settings.language = language;
+        a.settings.acp.remove(&AcpAgent::OpenCode);
+        a.show(Panel::Settings, Rect::default());
+        a.category(Page::Providers);
+        frame(&mut a, 1120.);
+        let row = a.popup.as_ref().unwrap().entries.iter().find(|r| r.name == "OpenCode").unwrap();
+        assert!(row.detail.contains("opencode serve"));
+        assert!(!row.detail.contains("Preview") && !row.detail.contains("Пробная версия"));
+    }
 }

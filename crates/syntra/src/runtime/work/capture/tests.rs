@@ -208,11 +208,14 @@ fn feedback08_local_file_url_decodes_existing_screenshot_only_when_present() {
     let project = tmp.join("project");
     fs::create_dir(&project).unwrap();
     let decode = |root: &str, path: &str, side| super::super::decode_file(&desk, 97, Target::Local, root.into(), path.into(), side, &Cancellation::default()).unwrap();
-    for link in [&url, &path.to_str().unwrap().replace('\\', "/")] {
+    for link in [&url, &path.to_str().unwrap().replace('\\', "/"), "../Окно JEMU.png"] {
         let project = project.to_str().unwrap();
-        let Update::ExternalImage { file, .. } = decode(project, link, 640) else { panic!() };
-        assert!(super::super::image_bytes(&desk, &Target::Local, project, link, 1 << 20, &Cancellation::default()).is_err());
-        assert!(matches!(decode(&file.path, &file.path, u32::MAX), Update::Image { key: 97, image: Ok(_) }));
+        let Update::FileImage { key: 97, file, .. } = decode(project, link, 640) else { panic!() };
+        assert_eq!(file.base, project);
+        assert_eq!(file.path, link);
+        assert!(!super::super::image_changed(&desk, &file, &Cancellation::default()).unwrap());
+        assert_eq!(super::super::image_bytes(&desk, &Target::Local, project, link, 1 << 20, &Cancellation::default()).unwrap().0, bytes);
+        assert!(matches!(decode(project, link, u32::MAX), Update::Image { key: 97, image: Ok(_) }));
     }
     let root = TargetPath { target: Target::Local, path: base.into() };
     assert_eq!(read_source(&desk, &root, &url, None, i64::MAX, &Cancellation::default()).unwrap(), bytes);

@@ -40,7 +40,7 @@ impl App {
             Panel::Commands(_, suggestions::Listing::Codex(_)) => ui.say("Run Codex command?", "Выполнить команду Codex?"),
             Panel::ClaudeExtra(_, claude_extra::View::ConfirmRemote(_)) => ui.say("Change Remote Control?", "Изменить удалённое управление?"),
             Panel::CodexExtra(_, L::CodexVoice) => ui.say("Start voice dictation?", "Начать диктовку?"),
-            Panel::ConfirmedSlash(ref review) if review.provider.is_acp() => ui.say("Run agent command?", "Выполнить команду агента?"),
+            Panel::ConfirmedSlash(ref review) if review.provider.uses_cli_policy() => ui.say("Run agent command?", "Выполнить команду агента?"),
             Panel::ConfirmedSlash(_) => ui.say("Run Claude command?", "Выполнить команду Claude?"),
             Panel::QuitAll => ui.say("Stop all and quit?", "Остановить всё и выйти?"),
             Panel::EndUnconfirmed(..) => ui.say("Stop this session?", "Остановить сеанс?"),

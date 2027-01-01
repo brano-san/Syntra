@@ -94,7 +94,7 @@ impl ModelInfo {
 impl ProviderKind {
     pub fn has_local_history(self) -> bool {
         use crate::event::AcpAgent;
-        matches!(self, Self::Claude | Self::Codex | Self::ZCode | Self::Acp(AcpAgent::Antigravity | AcpAgent::Qwen | AcpAgent::Kimi | AcpAgent::Vibe))
+        matches!(self, Self::Claude | Self::Codex | Self::ZCode | Self::Antigravity | Self::Acp(AcpAgent::OpenCode | AcpAgent::Qwen | AcpAgent::Kimi | AcpAgent::Vibe))
     }
 
     pub fn display_name(self) -> &'static str {
@@ -102,7 +102,7 @@ impl ProviderKind {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
             Self::ZCode => self.label(),
-            Self::ANTIGRAVITY => "Google Antigravity",
+            Self::Antigravity => "Google Antigravity",
             Self::Acp(a) => a.label(),
         }
     }
@@ -110,7 +110,9 @@ impl ProviderKind {
     pub fn login_args(self) -> &'static str {
         match self {
             Self::Claude => "auth login",
-            Self::Codex | Self::ZCode | Self::ANTIGRAVITY => "login",
+            Self::Codex | Self::ZCode | Self::Antigravity => "login",
+            Self::Qwen => "",
+            Self::Acp(crate::event::AcpAgent::OpenCode) => "auth login",
             Self::Acp(_) => "--help",
         }
     }
@@ -119,7 +121,8 @@ impl ProviderKind {
         match self {
             Self::Claude => Some("npm install -g @anthropic-ai/claude-code@latest"),
             Self::Codex => Some("npm install -g @openai/codex"),
-            Self::ZCode | Self::Acp(_) => None,
+            Self::Qwen => Some("npm install -g @qwen-code/qwen-code@latest"),
+            Self::ZCode | Self::Antigravity | Self::Acp(_) => None,
         }
     }
 
@@ -127,7 +130,7 @@ impl ProviderKind {
         match self {
             Self::Claude => Some("winget install --id Anthropic.ClaudeCode -e"),
             Self::Codex => Some("winget install --id OpenAI.Codex -e"),
-            Self::ZCode | Self::Acp(_) => None,
+            Self::ZCode | Self::Antigravity | Self::Acp(_) => None,
         }
     }
 
@@ -135,25 +138,28 @@ impl ProviderKind {
         match self {
             Self::Claude => RECOMMENDATIONS_V1[0],
             Self::Codex => RECOMMENDATIONS_V1[1],
-            Self::ZCode | Self::Acp(_) => "",
+            Self::ZCode | Self::Antigravity | Self::Acp(_) => "",
         }
     }
 
     pub fn supports_permission(self, permission: PermissionMode) -> bool {
-        if self == Self::ANTIGRAVITY {
+        if self == Self::Qwen {
+            return matches!(permission, PermissionMode::Ask | PermissionMode::Plan);
+        }
+        if self == Self::Antigravity {
             return matches!(permission, PermissionMode::Ask | PermissionMode::Plan | PermissionMode::AcceptEdits | PermissionMode::Auto);
         }
         if permission == PermissionMode::Auto {
             return false;
         }
-        if self.is_acp() {
+        if self.uses_cli_policy() {
             return permission == PermissionMode::Ask;
         }
         !matches!((self, permission), (Self::Claude | Self::ZCode, PermissionMode::ReadOnly))
     }
 
     pub fn switched_access(self, current: PermissionMode, inherited_full: bool) -> PermissionMode {
-        if self.is_acp() || current == PermissionMode::Full && !inherited_full {
+        if self.uses_cli_policy() || current == PermissionMode::Full && !inherited_full {
             PermissionMode::Ask
         } else if self.supports_permission(current) {
             current
@@ -167,7 +173,7 @@ impl ProviderKind {
     }
 
     pub fn suggestion(self, models: &[ModelInfo]) -> Option<&ModelInfo> {
-        if self.is_acp() || self == Self::ZCode {
+        if self.suggested_model().is_empty() {
             return None;
         }
         let normalize = |value: &str| {
@@ -185,11 +191,15 @@ impl ProviderKind {
 
 impl Settings {
     pub fn enabled_providers(&self) -> impl Iterator<Item = ProviderKind> + Clone + '_ {
-        ProviderKind::ALL.into_iter().filter(|p| self.enabled(*p)).chain(self.acp.iter().copied().map(ProviderKind::Acp))
+        ProviderKind::ALL.into_iter().filter(|p| self.enabled(*p)).chain(self.acp.iter().copied().map(ProviderKind::Acp).filter(|p| p.uses_acp()))
+    }
+
+    pub fn check_provider_updates(&self) -> bool {
+        self.provider_updates.unwrap_or(self.auto_updates)
     }
 
     pub fn quota_providers(&self) -> impl Iterator<Item = ProviderKind> + Clone + '_ {
-        [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::ANTIGRAVITY].into_iter().filter(|p| self.enabled(*p))
+        [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Antigravity].into_iter().filter(|p| self.enabled(*p))
     }
 
     pub fn preferred_provider(&self) -> Option<ProviderKind> {
@@ -201,6 +211,7 @@ impl Settings {
             ProviderKind::Claude => &mut self.claude,
             ProviderKind::Codex => &mut self.codex,
             ProviderKind::ZCode => &mut self.zcode,
+            ProviderKind::Antigravity => &mut self.antigravity,
             ProviderKind::Acp(agent) => {
                 if !self.acp.remove(&agent) {
                     self.acp.insert(agent);
@@ -216,7 +227,7 @@ impl Settings {
     }
 
     pub fn defaults(&self, provider: ProviderKind) -> ProviderDefaults {
-        self.provider_defaults.get(&provider).cloned().unwrap_or_else(|| if provider.is_acp() || provider == ProviderKind::ZCode { ProviderDefaults { model: DefaultModel::Provider, effort: None } } else { ProviderDefaults::default() })
+        self.provider_defaults.get(&provider).cloned().unwrap_or_else(|| if provider.suggested_model().is_empty() { ProviderDefaults { model: DefaultModel::Provider, effort: None } } else { ProviderDefaults::default() })
     }
 
     pub fn suggestion_missing(&self, provider: ProviderKind, models: &[ModelInfo]) -> bool {
@@ -239,6 +250,7 @@ impl Settings {
 
     fn initial_settings(&self, provider: ProviderKind, profile: ProviderDefaults, models: &[ModelInfo]) -> ProviderSettings {
         let mut settings = ProviderSettings {
+            opencode_agent: None,
             resume_window: None,
             awaiting_catalog: !matches!(profile.model, DefaultModel::Provider),
             model: match profile.model {
@@ -246,15 +258,29 @@ impl Settings {
                 _ => None,
             },
             effort: profile.effort,
-            permissions: if provider.is_acp() { PermissionMode::Ask } else { self.default_access.into() },
+            permissions: if provider.uses_cli_policy() { PermissionMode::Ask } else { self.default_access.into() },
             fast: false,
         };
         settings.resolve_model(provider, models);
+        settings.pin_opencode_default(provider, models);
         settings
     }
 }
 
 impl ProviderSettings {
+    pub fn pin_opencode_default(&mut self, provider: ProviderKind, models: &[ModelInfo]) -> bool {
+        if !provider.is_opencode() || self.awaiting_catalog || self.model.is_some() {
+            return false;
+        }
+        let mut defaults = models.iter().filter(|model| model.is_default && !model.unavailable && model.id.contains('/'));
+        let Some(model) = defaults.next() else { return false };
+        if defaults.next().is_some() {
+            return false;
+        }
+        self.model = Some(model.id.clone());
+        true
+    }
+
     pub fn resolve_model(&mut self, provider: ProviderKind, models: &[ModelInfo]) -> bool {
         if !self.awaiting_catalog {
             return false;
@@ -268,7 +294,7 @@ impl ProviderSettings {
             self.awaiting_catalog = false;
             return true;
         }
-        if self.model.is_some() || provider.is_acp() {
+        if self.model.is_some() || provider.uses_cli_policy() {
             return false;
         }
         let Some(model) = ModelInfo::flagged_default(models).filter(|m| !m.unavailable) else { return false };

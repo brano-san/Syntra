@@ -242,7 +242,7 @@ fn render(with_question: bool) {
                 external_id: Some(NativeId::unique()),
                 title: title.into(),
                 titled_by_user: true,
-                settings: ProviderSettings { resume_window: None, awaiting_catalog: false, model: Some(model.into()), effort: Some("high".into()), permissions: if i == 1 { PermissionMode::AcceptEdits } else { PermissionMode::Ask }, fast: false },
+                settings: ProviderSettings { opencode_agent: None, resume_window: None, awaiting_catalog: false, model: Some(model.into()), effort: Some("high".into()), permissions: if i == 1 { PermissionMode::AcceptEdits } else { PermissionMode::Ask }, fast: false },
                 pinned: i == 0 && j == 0,
                 archived: false,
                 created_ms: 0,

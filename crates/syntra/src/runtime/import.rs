@@ -1,11 +1,13 @@
 use super::*;
 use sha2::{Digest, Sha256};
 mod comparison;
+mod opencode;
 mod continued;
 mod discovery;
 pub(super) use discovery::{Discovery, PreviewCache};
 mod lineage;
 mod antigravity;
+mod qwen;
 mod zcode;
 #[cfg(test)]
 mod tests;
@@ -184,6 +186,9 @@ fn observe_tail(port: &dyn WorkPort, cancel: &Cancellation, file: &TargetPath, s
 impl Roots {
     pub(super) fn new(home: TargetPath, provider: ProviderKind, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Self> {
         let Capability::Local { format, .. } = capability(provider) else { return Err(Error::Unsupported) };
+        if format == Format::OpenCode {
+            return Err(Error::Unsupported);
+        }
         if format == Format::Antigravity {
             if !profile_path(&home.target, &home.path) {
                 return Err(Error::InvalidData);
@@ -227,7 +232,14 @@ impl Roots {
 
     pub(super) fn browse(home: TargetPath, provider: ProviderKind, launcher: Option<String>, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Listing> {
         match Self::new(home, provider, port, cancel) {
-            Ok(roots) => roots.with_launcher(launcher).scan(port, cancel),
+            Ok(roots) => {
+                let roots = roots.with_launcher(launcher);
+                let mut listing = roots.scan(port, cancel)?;
+                if roots.format == Format::Qwen {
+                    roots.merge_qwen(port, cancel, &mut listing)?;
+                }
+                Ok(listing)
+            }
             Err(Error::Host(e)) if e.kind == HostErrorKind::NotFound => Ok(Listing::default()),
             Err(error) => Err(error),
         }
@@ -476,6 +488,9 @@ impl Roots {
         if self.format == Format::ZCode {
             return self.zcode_load(port, cancel, row);
         }
+        if self.format == Format::Qwen && self.relative(&row.file)?.starts_with("@qwen/") {
+            return self.qwen_load(port, cancel, row);
+        }
         self.load_group(port, cancel, row)
     }
 }
@@ -519,8 +534,8 @@ impl Engine {
             self.emit(Update::ImportFailed { request, message: Error::TargetMismatch.to_string() });
             return;
         }
-        if provider == ProviderKind::ANTIGRAVITY {
-            let launcher = self.settings.provider_path(provider, target).unwrap_or("antigravity");
+        if provider == ProviderKind::Antigravity || provider.is_opencode() {
+            let launcher = self.settings.provider_path(provider, target).unwrap_or(if provider.is_opencode() { "opencode" } else { "antigravity" });
             let valid = self.facts.get(target).is_some_and(|facts| {
                 let home = TargetPath { target: target.clone(), path: facts.home.as_str().into() };
                 profile_id(&home, launcher) == preview.source.profile
@@ -541,7 +556,13 @@ impl Engine {
             workspace: workspace.id,
             root: workspace.root,
             facts: self.facts.get(target).cloned().map(Arc::new),
-            history: Arc::new(SessionHistory { source: Some(preview.source), import_stamp: Some(stamp), ..Default::default() }),
+            history: Arc::new(SessionHistory {
+                opencode_parent: if provider.is_opencode() { preview.lineage.parent.clone() } else { None },
+                qwen_parent: if provider == ProviderKind::Qwen { preview.lineage.parent.or(preview.lineage.forked_from) } else { None },
+                source: Some(preview.source),
+                import_stamp: Some(stamp),
+                ..Default::default()
+            }),
             provider,
             external_id: None,
             title,

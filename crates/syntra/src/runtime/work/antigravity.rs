@@ -39,7 +39,7 @@ impl Engine {
     }
 
     pub(in crate::runtime) fn agy_identity(&mut self, conn: ConnectionId, identity: Result<Option<u64>>) {
-        let Some(p) = self.processes.get_mut(&conn).filter(|p| p.scope.provider == ProviderKind::ANTIGRAVITY) else { return };
+        let Some(p) = self.processes.get_mut(&conn).filter(|p| p.scope.provider == ProviderKind::Antigravity) else { return };
         if p.account_until.take().is_none() {
             return;
         }

@@ -9,7 +9,8 @@ pub(in crate::runtime) fn maintenance_message() -> &'static str {
 
 impl Engine {
     pub(in crate::runtime) fn updating(&self, provider: ProviderKind, target: &Target) -> bool {
-        self.pool.maintenance.values().any(|(scope, installing)| *installing && scope.provider == provider && &scope.target == target)
+        provider.is_opencode() && self.pool.utilities.iter().any(|(id, (p, t))| *p == provider && t == target && matches!(self.pool.pending.get(id), Some((Key::LocalModels(_), ..))))
+            || self.pool.maintenance.values().any(|(scope, installing)| *installing && scope.provider == provider && &scope.target == target)
     }
 
     fn installation_busy(&self, scope: &QuotaScope) -> bool {
@@ -66,12 +67,16 @@ impl Engine {
         let operation = match effect {
             Effect::DownloadNpm { ticket, .. } => Request::NpmDownload { launch, ticket },
             Effect::Maintain { install: Some(Operation::Inspect), .. } => Request::InspectInstall(provider),
+            Effect::Maintain { install: Some(Operation::Version), .. } => Request::CliVersion { launch, provider },
             Effect::Maintain { install: Some(Operation::Install(installer, preview)), .. } => {
                 let windows = cfg!(windows) && scope.target.is_local();
                 if preview.is_empty()
                     || self.settings.provider_path(provider, &scope.target).is_some()
                     || installer.command(provider, windows).is_none()
-                    || !matches!((provider, plan.program.as_str()), (ProviderKind::Codex, "codex") | (ProviderKind::Claude, "claude") | (ProviderKind::ANTIGRAVITY, "agy"))
+                    || !matches!(
+                        (provider, plan.program.as_str()),
+                        (ProviderKind::Codex, "codex") | (ProviderKind::Claude, "claude") | (ProviderKind::Antigravity, "agy") | (ProviderKind::Acp(syntra_core::event::AcpAgent::OpenCode), "opencode") | (ProviderKind::Qwen, "qwen")
+                    )
                     || plan.env.iter().any(|(key, _)| key.eq_ignore_ascii_case("PATH"))
                 {
                     return Err(Error::Unsupported);

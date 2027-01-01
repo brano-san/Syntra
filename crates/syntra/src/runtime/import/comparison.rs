@@ -64,7 +64,7 @@ impl Engine {
         if self.quota.profile(&scope) != profile || meta.history.issue == Some(DisconnectReason::AccountMismatch) {
             return Err(Problem::AccountChanged);
         }
-        if let Some(known) = meta.history.import_stamp.as_ref().and_then(|s| s.account).filter(|_| provider != ProviderKind::ANTIGRAVITY) {
+        if let Some(known) = meta.history.import_stamp.as_ref().and_then(|s| s.account).filter(|_| provider != ProviderKind::Antigravity) {
             if self.history_account(&scope).ok_or(Problem::UnverifiedAccount)? != known {
                 return Err(Problem::AccountChanged);
             }
@@ -149,9 +149,10 @@ impl Roots {
         if self.profile != source.profile && !self.legacy.contains(&source.profile) {
             return Err(Problem::ProfileChanged);
         }
-        if matches!(self.format, Format::ZCode | Format::Antigravity) {
+        if matches!(self.format, Format::ZCode | Format::Antigravity) || self.format == Format::Qwen && stamp.is_some_and(|s| s.relative.starts_with("@qwen/")) {
             let listing = match self.format {
                 Format::ZCode => self.zcode_listing(port, cancel, Some(source.session.as_str())),
+                Format::Qwen => self.qwen_listing(port, cancel, Some(&source.directory)).map(|(listing, _)| listing),
                 _ => self.antigravity_pages(port, cancel, &mut ScanBudget::default(), Some(source.session.as_str())),
             }
             .map_err(read_problem)?;
@@ -209,7 +210,7 @@ impl Roots {
 fn comparison(port: &dyn WorkPort, cancel: &Cancellation, session: SessionId, stamp: Option<&ImportStamp>, (archive, size, modified_ms, digest): (Archive, u64, i64, [u8; 32])) -> ComparisonResult {
     let (difference, first) = match stamp {
         None => legacy_messages(port, cancel, session, &archive),
-        Some(s) if archive.preview.provider == ProviderKind::ANTIGRAVITY => match archive.records.get(..s.records) {
+        Some(s) if archive.preview.provider == ProviderKind::Antigravity || archive.preview.provider == ProviderKind::Qwen && s.relative.starts_with("@qwen/") => match archive.records.get(..s.records) {
             Some(prefix) if Some(antigravity::record_digest(prefix).map_err(read_problem)?) == s.record_digest => {
                 if s.records == archive.records.len() {
                     (Difference::Identical, s.records)

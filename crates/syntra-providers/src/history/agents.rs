@@ -148,10 +148,16 @@ impl Parser {
         if self.preview.source.directory.is_empty() {
             self.preview.source.directory = field(v, "cwd").filter(|s| !crate::acp::credentials(s)).map(|s| short(s, 1024)).unwrap_or_default();
         }
+        if self.preview.lineage.parent.is_none() {
+            self.preview.lineage.parent = field(v, "parentSessionId").filter(|s| uuid(s) && *s != session).map(Into::into);
+        }
         if kind == "system" && v["subtype"] == "custom_title" {
             if let Some(title) = field(&v["systemPayload"], "customTitle") {
                 self.preview.title = super::redaction::title(&clean(title)).unwrap_or_default();
             }
+        }
+        if kind == "tool_result" && v["provenance"] == "tool_result" && v["message"]["role"] == "user" {
+            return self.qwen_tools(&v["message"], at, true);
         }
         let user = kind == "user";
         if (!user && kind != "assistant") || !v["subtype"].is_null() || !v["provenance"].is_null() && v["provenance"] != if user { "real_user" } else { "assistant_output" } {
@@ -165,12 +171,49 @@ impl Parser {
         if user && msg["role"] != "user" || !user && msg["role"] != "model" {
             return Ok(());
         }
-        if user {
-            if let Some(display) = field(&v["systemPayload"], "displayText") {
-                return self.emit_text(true, display, at);
+        let display = field(&v["systemPayload"], "displayText").filter(|_| user);
+        let text = display.map(str::to_owned).unwrap_or_else(|| parts(&msg["parts"], true));
+        self.emit_text(user, &text, at)?;
+        let mut image_only = text.trim().is_empty();
+        for (index, part) in msg["parts"].as_array().into_iter().flatten().enumerate() {
+            if part.get("thought").is_some_and(|v| v != false) || part.get("functionCall").is_some() || part.get("functionResponse").is_some() {
+                continue;
+            }
+            if let Some(inline) = part.get("inlineData") {
+                if let Some(image) = field(inline, "data").and_then(|data| crate::images::encoded(data, field(inline, "mimeType")?)) {
+                    self.picture(at, format!("archive/image/{id}/{index}"), image, None)?;
+                    if image_only {
+                        *self.preview.count.get_or_insert(0) += 1;
+                        image_only = false;
+                    }
+                } else {
+                    self.warnings += 1;
+                }
             }
         }
-        self.emit_text(user, &parts(&msg["parts"], true), at)
+        if !user {
+            self.qwen_tools(msg, at, false)?;
+        }
+        Ok(())
+    }
+
+    fn qwen_tools(&mut self, message: &Value, at: i64, result: bool) -> Result<(), Issue> {
+        for part in message["parts"].as_array().into_iter().flatten().filter(|p| p.get("thought").is_none_or(|v| v == false)) {
+            let item = &part[if result { "functionResponse" } else { "functionCall" }];
+            let Some(id) = field(item, "id").filter(|id| id.len() <= 192 && !id.chars().any(char::is_control) && !crate::acp::credentials(id)) else { continue };
+            if result && !self.seen.contains(&format!("false/archive/tool/{id}")) {
+                continue;
+            }
+            let data = if result {
+                let response = &item["response"];
+                serde_json::json!({"id":id, "output":response["output"], "error":response["error"], "exit_code":response["exitCode"]})
+            } else {
+                let Some(name) = field(item, "name").filter(|s| !crate::acp::credentials(s)) else { continue };
+                serde_json::json!({"id":id, "name":name, "input":item["args"]})
+            };
+            self.tool(at, &data, result, &Value::Null)?;
+        }
+        Ok(())
     }
 
     fn vibe(&mut self, v: &Value) -> Result<(), Issue> {

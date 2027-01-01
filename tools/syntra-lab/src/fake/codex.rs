@@ -118,7 +118,7 @@ impl Driver for Codex {
             return Ok(());
         };
         match method {
-            "initialize" => return reply(rpc, json!({"userAgent":"syntra_lab/0.177.4","codexHome":self.cwd,"platformFamily":std::env::consts::FAMILY,"platformOs":std::env::consts::OS})),
+            "initialize" => return reply(rpc, json!({"userAgent":format!("syntra_lab/{}", super::codex_version()),"codexHome":self.cwd,"platformFamily":std::env::consts::FAMILY,"platformOs":std::env::consts::OS})),
             "feedback/upload" if p["includeLogs"] == false && p.get("threadId").is_none() && p["reason"] == "fixture only" => return reply(rpc, json!({"threadId":"feedback-id"})),
             "initialized" => return Ok(()),
             "plugin/installed" => return reply(rpc, json!({"marketplaces":[{"plugins":[{"name":"Lab plugin","enabled":true}]}]})),

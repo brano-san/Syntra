@@ -7,13 +7,13 @@ use syntra_core::event::{
 
 #[test]
 fn antigravity_only_offers_the_reviewed_official_installer() {
-    assert_eq!(Installer::Official.command(ANTIGRAVITY, true), Some("irm https://antigravity.google/cli/install.ps1 | iex"));
-    assert_eq!(Installer::Official.command(ANTIGRAVITY, false), Some("curl -q -fsSL --proto =https https://antigravity.google/cli/install.sh | bash"));
+    assert_eq!(Installer::Official.command(ProviderKind::Antigravity, true), Some("irm https://antigravity.google/cli/install.ps1 | iex"));
+    assert_eq!(Installer::Official.command(ProviderKind::Antigravity, false), Some("curl -q -fsSL --proto =https https://antigravity.google/cli/install.sh | bash"));
     for windows in [false, true] {
-        assert!(Installer::Npm.command(ANTIGRAVITY, windows).is_none());
-        assert!(Installer::WinGet.command(ANTIGRAVITY, windows).is_none());
+        assert!(Installer::Npm.command(ProviderKind::Antigravity, windows).is_none());
+        assert!(Installer::WinGet.command(ProviderKind::Antigravity, windows).is_none());
     }
-    assert!(install(ANTIGRAVITY, Installer::Official, None, &AtomicBool::new(false), &mut |_| {}).is_err());
+    assert!(install(ProviderKind::Antigravity, Installer::Official, None, &AtomicBool::new(false), &mut |_| {}).is_err());
 }
 
 #[test]
@@ -27,12 +27,23 @@ fn installer_commands_stay_in_the_selected_environment() {
         for windows in [false, true] {
             assert_eq!(Installer::Npm.command(provider, windows), provider.install_command());
             for method in Installer::ALL {
-                assert!(method.command(ProviderKind::Acp(AcpAgent::OpenCode), windows).is_none());
+                assert!(method.command(ProviderKind::Acp(AcpAgent::Kimi), windows).is_none());
             }
         }
         let stopped = AtomicBool::new(true);
         assert_eq!(install(provider, Installer::Official, None, &stopped, &mut |_| {}).unwrap_err().kind, HostErrorKind::Cancelled);
     }
+}
+
+#[test]
+fn opencode_uses_manual_installation_and_cannot_install_the_legacy_package() {
+    let provider = ProviderKind::Acp(AcpAgent::OpenCode);
+    for windows in [false, true] {
+        assert_eq!(Installer::Npm.command(provider, windows), None);
+        assert!(Installer::Official.command(provider, windows).is_none());
+        assert!(Installer::WinGet.command(provider, windows).is_none());
+    }
+    assert!(install(provider, Installer::Npm, None, &AtomicBool::new(false), &mut |_| {}).is_err());
 }
 
 #[test]

@@ -2043,7 +2043,9 @@ dependencies = [
 name = "syntra-host"
 version = "0.7.0"
 dependencies = [
+ "base64 0.22.1",
  "crossbeam-channel",
+ "getrandom 0.4.4",
  "libc",
  "memchr",
  "postcard",
@@ -2125,6 +2127,7 @@ dependencies = [
  "smallvec",
  "syntra-core",
  "syntra-gfx",
+ "syntra-windows",
  "tiny-skia",
  "unicode-segmentation",
 ]

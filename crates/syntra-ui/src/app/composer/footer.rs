@@ -49,7 +49,14 @@ fn draw_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: Icon, x: f32, y: f32, col
         Icon::Model(ProviderKind::ZCode) => {
             dl.polyline(&[(-5., -5.5), (5., -5.5), (-5., 5.5), (5., 5.5)].map(pt), 1.8 * k, color);
         }
-        Icon::Model(ProviderKind::Acp(_)) => {
+        Icon::Model(ProviderKind::Qwen) => {
+            for i in 0..3 {
+                let (s, c) = (i as f32 * std::f32::consts::TAU / 3.).sin_cos();
+                let rotate = |(a, b): (f32, f32)| pt((a * c - b * s, a * s + b * c));
+                dl.polyline(&[(4.9, -3.8), (-1.9, -3.8), (-0.5, -6.3)].map(rotate), 2.7 * k, color);
+            }
+        }
+        Icon::Model(ProviderKind::Antigravity | ProviderKind::Acp(_)) => {
             dl.polyline(&[(-3., -4.), (-7., 0.), (-3., 4.)].map(pt), stroke, color);
             dl.polyline(&[(3., -4.), (7., 0.), (3., 4.)].map(pt), stroke, color);
             dl.polyline(&[(1.5, -6.), (-1.5, 6.)].map(pt), stroke, color);
@@ -322,23 +329,31 @@ fn width(controls: &[Control]) -> f32 {
 
 impl<'a> Footer<'a> {
     fn controls(app: &App, c: &Chat, project: &'a str, now: i64) -> Self {
-        let models = models::catalogue(&app.setup, &c.meta);
+        let models = models::chat_catalogue(&app.setup, c);
         let l = app.lang();
         let id = c.meta.id;
         let applied = c.applied();
         let next = c.next_settings(models);
         let (model, effort) = app.model_names_for(c, models, &next);
-        let running = c.status.turn.as_ref().map(|_| if c.meta.provider == ProviderKind::ZCode { app.model_names_for(c, models, applied) } else { models::names(l, models, applied) });
+        let running = c.status.turn.as_ref().map(|_| if c.meta.provider == ProviderKind::ZCode || c.meta.provider.is_opencode() { app.model_names_for(c, models, applied) } else { models::names(l, models, applied) });
         let target = match &c.meta.root.target {
             Target::Local => Cow::Borrowed(l.t(L::Local)),
             t => Cow::Owned(l.target(t)),
         };
         let current_mode = if c.status.turn.is_some() || !c.status.approvals.is_empty() { applied.permissions } else { next.permissions };
-        let permission = l.provider_permission(c.meta.provider.is_acp(), current_mode);
-        let mode_name = if let Some((_, _, mode)) = c.changing_mode {
-            Some(format!("{permission} · {} {}", if l.0 { "ожидается" } else { "pending" }, l.provider_permission(c.meta.provider.is_acp(), mode)))
+        let permission = l.provider_permission(c.meta.provider.uses_cli_policy(), current_mode);
+        let mode_name = if c.meta.provider.is_opencode() {
+            let agent = next.opencode_agent.as_deref().unwrap_or("OpenCode");
+            if c.status.turn.is_some() && applied.opencode_agent != next.opencode_agent {
+                let active = applied.opencode_agent.as_deref().unwrap_or("OpenCode");
+                Some(format!("{active} · {} {agent}", if l.0 { "далее" } else { "next" }))
+            } else {
+                Some(format!("{agent} · {permission}"))
+            }
+        } else if let Some((_, _, mode)) = c.changing_mode {
+            Some(format!("{permission} · {} {}", if l.0 { "ожидается" } else { "pending" }, l.provider_permission(c.meta.provider.uses_cli_policy(), mode)))
         } else if current_mode != next.permissions {
-            Some(format!("{permission} · {} {}", if l.0 { "далее" } else { "next" }, l.provider_permission(c.meta.provider.is_acp(), next.permissions)))
+            Some(format!("{permission} · {} {}", if l.0 { "далее" } else { "next" }, l.provider_permission(c.meta.provider.uses_cli_policy(), next.permissions)))
         } else {
             None
         };
@@ -403,6 +418,17 @@ impl<'a> Footer<'a> {
             let usage = c.context_usage(models);
             if c.meta.provider != ProviderKind::Codex || matches!(app.settings.codex_ui.statusline.as_str(), "context" | "all" | "auto") {
                 right.insert(1, Control::context(id, l, usage));
+            }
+            if app.settings.footer.model && c.meta.provider.is_opencode() {
+                if let Some(mark) = app.local_indicator(c) {
+                    let item = app.open_control_item(&c.meta.root.target, Some(c));
+                    right.insert(
+                        1,
+                        Control {
+                            visible: true, icon: None, label: mark.into(), name: item.name, action: item.action, help: Some(if l.0 { "Память модели и настройки OpenCode" } else { "Model memory and OpenCode controls" }.to_owned()), width: 0.
+                        },
+                    );
+                }
             }
         }
         if !app.settings.enabled(c.meta.provider) {
@@ -507,7 +533,7 @@ impl<'a> Footer<'a> {
                         row.left[1].label = l.t(L::LocalShort).into();
                         row.left[1].measure(ui);
                     }
-                    if enabled && c.meta.settings.permissions == PermissionMode::Ask {
+                    if enabled && !c.meta.provider.is_opencode() && c.meta.settings.permissions == PermissionMode::Ask {
                         if let Some(permission) = row.right.last_mut() {
                             permission.label = l.t(L::ShortAsk).into();
                             permission.measure(ui);
@@ -664,7 +690,7 @@ fn compact_model<B: TextBackend>(ui: &mut Ui<'_, B>, name: &str, width: f32, app
     };
     let short = abbreviate(name);
     let compact = rows::middle(ui, &short, width, Style::Control);
-    let models = models::catalogue(&app.setup, &c.meta);
+    let models = models::chat_catalogue(&app.setup, c);
     let Some(active) = ModelInfo::lookup(models, c.next_settings(models).model.as_deref()) else { return compact.into_owned() };
     let (left, right) = compact.split_once('…').unwrap_or((&compact, ""));
     let conflict = models.iter().filter(|model| model.id != active.id).any(|model| {

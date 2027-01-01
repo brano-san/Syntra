@@ -23,6 +23,9 @@ pub(super) struct Host {
 }
 
 pub(super) struct Process {
+    pub opencode_path: Option<String>,
+    pub control: Option<(u64, Option<syntra_core::opencode::Control>)>,
+    pub opencode_import: Option<(u64, Box<Effect>, bool)>,
     pub scope: QuotaScope,
     pub adapter: Box<dyn Adapter>,
     pub members: HashSet<SessionId>,
@@ -49,7 +52,7 @@ pub(super) struct Process {
     pub initialized: bool,
     pub catalog_owner: bool,
     pub probe_authenticated: bool,
-    retired: bool,
+    pub(super) retired: bool,
 }
 
 #[derive(Default)]
@@ -82,6 +85,7 @@ impl Process {
         if self.signed_out {
             let command = match self.scope.provider {
                 ProviderKind::ZCode => "zcode login".into(),
+                ProviderKind::Antigravity => "agy login".into(),
                 ProviderKind::Acp(a) => a.login_command(),
                 ProviderKind::Claude => "claude auth login".into(),
                 ProviderKind::Codex => "codex login".into(),
@@ -292,7 +296,7 @@ impl Engine {
 
     pub(super) fn setup_providers(&mut self, target: Target, refresh_path: bool) {
         syntra_gfx::diagnostics::event(if target.is_local() { "provider.check" } else { "wsl.provider_check" }, 0);
-        for provider in ProviderKind::ALL.into_iter().chain([ProviderKind::ANTIGRAVITY]) {
+        for provider in ProviderKind::ALL {
             if !self.settings.enabled(provider) {
                 continue;
             }
@@ -382,6 +386,20 @@ impl Engine {
     }
 
     fn start_process(&mut self, scope: QuotaScope, session: Option<SessionId>, mode: StartMode) {
+        if let Some(id) = session.filter(|id| self.sessions.get(id).is_some_and(|s| s.meta.provider == ProviderKind::Qwen && matches!(s.open, Open::Resume(_)) && !s.meta.history.qwen_native && s.meta.history.qwen_legacy.is_none())) {
+            if let Some(s) = self.sessions.get_mut(&id) {
+                Arc::make_mut(&mut s.meta.history).issue = Some(DisconnectReason::HistoryUnverified);
+            }
+            self.save_history(id);
+            self.abort_resume(id);
+            self.reject_with(
+                id,
+                None,
+                RejectReason::Refused,
+                phrase!("This older Qwen Code session cannot be verified. Keep the local history and start a new thread.", "Не удалось подтвердить старую сессию Qwen Code. Сохраните локальную историю и начните новую ветку."),
+            );
+            return;
+        }
         let prepare = mode == StartMode::Prepare;
         let fresh = mode == StartMode::Recheck;
         if self.closing.is_some() || !self.settings.enabled(scope.provider) {
@@ -403,8 +421,31 @@ impl Engine {
             }
             return;
         }
+        if scope.provider.is_opencode() {
+            if let Some((&conn, p)) = self.processes.iter().find(|(_, p)| p.scope == scope && p.opencode_path.as_deref() != self.settings.provider_path(scope.provider, &scope.target)) {
+                let active = p.opencode_import.is_some()
+                    || !p.adapter.is_idle()
+                    || p.members.iter().any(|id| self.sessions.get(id).is_some_and(|s| s.pending.is_some() || s.waiting.is_some() || !s.state.status().approvals.is_empty() || s.state.workers().active() != Default::default()));
+                if active {
+                    let detail = phrase!("OpenCode is still using the previous CLI path. Finish active work, then check again.", "OpenCode ещё использует прежний путь к CLI. Завершите активные задачи и повторите проверку.");
+                    if let Some(id) = session {
+                        self.reject_with(id, None, RejectReason::Busy, detail)
+                    } else {
+                        self.emit(Update::Setup { provider: scope.provider, target: scope.target, login: scope.login, setup: ProviderSetup::Failed { reason: detail.into() } })
+                    }
+                    return;
+                }
+                self.stop(conn, DisconnectReason::Requested, String::new());
+            }
+        }
         let isolated = session.and_then(|id| self.sessions.get(&id)).is_some_and(|s| s.meta.history.issue == Some(DisconnectReason::StopUnconfirmed));
-        let shared = self.processes.iter().find(|(_, p)| !isolated && !fresh && scope.provider == ProviderKind::Codex && !p.retired && p.scope == scope && p.catalog_owner).map(|(c, _)| *c);
+        let shared = self.processes.iter().find(|(_, p)| (scope.provider.is_opencode() || !isolated && !fresh && scope.provider == ProviderKind::Codex) && !p.retired && p.scope == scope && p.catalog_owner).map(|(c, _)| *c);
+        if scope.provider.is_opencode() && session.is_none() {
+            if let Some(conn) = shared {
+                self.call(conn, |adapter, out| adapter.refresh_models(out));
+                return;
+            }
+        }
         let conn = shared.unwrap_or_else(ConnectionId::fresh);
         let spec = session.and_then(|id| {
             self.sessions.get_mut(&id).map(|slot| {
@@ -431,6 +472,9 @@ impl Engine {
                 conn,
                 Process {
                     scope: scope.clone(),
+                    opencode_path: self.settings.provider_path(scope.provider, &scope.target).map(String::from),
+                    control: None,
+                    opencode_import: None,
                     adapter,
                     members: HashSet::new(),
                     launched: false,
@@ -507,6 +551,9 @@ impl Engine {
 
     pub(super) fn profile_launch(&self, p: &Process) -> Option<syntra_providers::LaunchPlan> {
         let mut launch = p.adapter.launch();
+        if p.scope.provider == ProviderKind::Qwen {
+            launch.args.push(self.settings.qwen_daemon.as_arg().to_owned());
+        }
         self.apply_provider_override(&p.scope, &mut launch);
         if p.scope.login.is_some() {
             if !self.settings.accepts_login(&p.scope) {
@@ -542,12 +589,12 @@ impl Engine {
         }
         let Some(p) = self.processes.get_mut(&conn) else { return };
         p.launched = true;
-        if p.probe_until.is_some() {
+        if p.probe_until.is_some() || p.scope.provider.is_opencode() {
             if let Some(facts) = self.facts.get(&p.scope.target) {
                 p.adapter.set_probe_cwd(&facts.home);
             }
         }
-        if p.scope.provider == ProviderKind::ANTIGRAVITY {
+        if p.scope.provider == ProviderKind::Antigravity {
             p.agy_override = self.settings.provider_path(p.scope.provider, &p.scope.target).map(str::to_owned);
         }
         if p.scope.provider == ProviderKind::Claude && p.probe_until.is_none() {
@@ -586,8 +633,17 @@ impl Engine {
         }
         let spec = slot.spec();
         let prior = slot.state.workers().all().iter().map(|worker| worker.run).max().unwrap_or_default();
+        let recovery = slot.meta.history.opencode_recovery.clone().filter(|r| slot.meta.provider.is_opencode() && matches!(&spec.open,Open::Resume(external) if *external==r.external));
+        if let Some(saved) = &recovery {
+            if let Some(slot) = self.sessions.get_mut(&id) {
+                slot.state.index_interrupted_replies(saved);
+            }
+        }
         self.call(conn, |a, out| {
             a.attach(id, spec, out);
+            if let Some(saved) = recovery {
+                a.opencode_recovery(id, saved.message.clone());
+            }
             a.set_worker_run_floor(id, prior);
         });
     }
@@ -648,7 +704,7 @@ impl Engine {
                 });
             }
             if p.members.is_empty() && reason != DisconnectReason::StopUnconfirmed {
-                if reason == DisconnectReason::Requested && p.scope.provider == ProviderKind::ANTIGRAVITY && p.executable.is_some() && p.adapter.is_idle() {
+                if reason == DisconnectReason::Requested && p.scope.provider == ProviderKind::Antigravity && p.executable.is_some() && p.adapter.is_idle() {
                     self.call(conn, |adapter, out| adapter.detach(id, out));
                 }
                 self.stop(conn, reason, String::new());
@@ -667,7 +723,7 @@ impl Engine {
             && self
                 .sessions
                 .get(&id)
-                .is_some_and(|s| s.meta.provider == ProviderKind::ANTIGRAVITY && (s.state.status().turn.is_some() || writes.in_flight == Some(id) || s.state.status().last_finished_turn.is_some() && s.state.status().last_outcome == Some(TurnOutcome::Unknown)))
+                .is_some_and(|s| s.meta.provider == ProviderKind::Antigravity && (s.state.status().turn.is_some() || writes.in_flight == Some(id) || s.state.status().last_finished_turn.is_some() && s.state.status().last_outcome == Some(TurnOutcome::Unknown)))
         {
             if !detail.is_empty() {
                 detail.push(' ');
@@ -713,7 +769,7 @@ impl Engine {
     pub(super) fn stop(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
         if !matches!(reason, DisconnectReason::Requested | DisconnectReason::SignedOut) && !detail.is_empty() {
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && (p.probe_until.is_some() || p.account_until.is_some())) {
-                let setup = if reason == DisconnectReason::ProtocolError && (p.scope.provider.is_acp() || p.scope.provider == ProviderKind::ZCode) && !p.initialized {
+                let setup = if reason == DisconnectReason::ProtocolError && (p.scope.provider.uses_acp() || p.scope.provider == ProviderKind::ZCode) && !p.initialized {
                     ProviderSetup::Incompatible { reason: detail.clone() }
                 } else {
                     ProviderSetup::Failed { reason: detail.clone() }
@@ -731,8 +787,14 @@ impl Engine {
 
     fn remove(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
         let Some(process) = self.processes.remove(&conn) else { return };
-        if process.scope.provider == ProviderKind::ANTIGRAVITY {
+        if process.scope.provider == ProviderKind::Antigravity {
             self.pool.cancel_antigravity(conn);
+        }
+        if let Some((request, _)) = process.control {
+            self.emit(Update::OpenCodeControl { request, result: None });
+        }
+        if let Some((request, _, _)) = &process.opencode_import {
+            self.emit(Update::ImportFailed { request: *request, message: self.local(phrase!("OpenCode import interrupted. Reconnect and refresh.", "Импорт OpenCode прерван. Переподключитесь и обновите список.")) });
         }
         let unread = process.adapter.unread();
         for (code, amount) in [("provider.unknown", unread.unknown), ("provider.malformed", unread.malformed)] {
@@ -741,7 +803,7 @@ impl Engine {
             }
         }
         if process.catalog_owner
-            && (process.scope.provider.is_acp() || process.scope.provider == ProviderKind::ZCode)
+            && (process.scope.provider.uses_acp() || process.scope.provider == ProviderKind::ZCode)
             && !process.initialized
             && !process.signed_out
             && process.executable.is_some()
@@ -826,7 +888,7 @@ impl Engine {
         let Some(p) = self.processes.get_mut(&conn).filter(|p| p.launched && p.executable.is_none()) else { return };
         p.executable = Some(executable.clone());
         p.setup = ProviderSetup::Ready { executable, version: None, models: Vec::new(), capabilities: Capabilities::default() };
-        if p.scope.provider == ProviderKind::ANTIGRAVITY && p.probe_until.is_none() {
+        if p.scope.provider == ProviderKind::Antigravity && p.probe_until.is_none() {
             let scope = p.scope.clone();
             p.account_until = Some(self.now + PROBE);
             if self.check_antigravity(conn, &scope, true).is_err() {
@@ -842,7 +904,13 @@ impl Engine {
         let scope = p.scope.clone();
         let sessions: Vec<_> = p.members.iter().copied().collect();
         let now = self.ms;
-        self.call(conn, |a, out| a.started(now, out));
+        let recovery = sessions.first().and_then(|id| self.sessions.get(id)).filter(|s| scope.provider == ProviderKind::Qwen && matches!(s.open, Open::Resume(_))).map(|s| s.meta.history.clone());
+        self.call(conn, |a, out| {
+            if let Some(history) = recovery {
+                a.qwen_recovery(&history);
+            }
+            a.started(now, out)
+        });
         for id in sessions {
             self.attach(conn, id);
         }
@@ -899,7 +967,9 @@ impl Engine {
                 };
                 let (reason, setup) = match error.kind {
                     HostErrorKind::NotFound if matches!(error.message.as_str(), "claude desktop only" | "codex desktop only" | "zcode desktop only" | "agy desktop only") => (DisconnectReason::ExecutableMissing, ProviderSetup::Desktop { reason: error.to_string() }),
-                    HostErrorKind::Unsupported if matches!(error.message.as_str(), "incompatible provider executable" | "zcode incompatible" | "invalid provider override" | "missing native program" | "expected ELF or interpreter directive") => {
+                    HostErrorKind::Unsupported
+                        if matches!(error.message.as_str(), "opencode protocol" | "opencode probe" | "incompatible provider executable" | "zcode incompatible" | "invalid provider override" | "missing native program" | "expected ELF or interpreter directive") =>
+                    {
                         (DisconnectReason::ExecutableMissing, ProviderSetup::Incompatible { reason: error.to_string() })
                     }
                     HostErrorKind::NotFound | HostErrorKind::CliMissing(_) => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.to_string(), tools }),
@@ -1103,5 +1173,60 @@ impl Engine {
             }
             self.stop(conn, DisconnectReason::Requested, String::new());
         }
+    }
+}
+
+impl Engine {
+    pub(super) fn opencode_active(&self, target: &Target) -> bool {
+        self.sessions.values().any(|s| {
+            s.meta.provider.is_opencode()
+                && &s.meta.root.target == target
+                && (s.pending.is_some() || s.waiting.is_some() || s.state.status().turn.is_some() || s.state.status().compacting || s.state.workers().has_running_agents() || !s.state.status().approvals.is_empty() || s.state.status().stop_unconfirmed)
+        }) || self.processes.values().any(|p| p.scope.provider.is_opencode() && &p.scope.target == target && (p.opencode_import.is_some() || p.control.is_some() || !p.adapter.is_idle()))
+    }
+
+    pub(super) fn opencode_control(&mut self, request: u64, target: Target, expected: Option<ConnectionId>, action: syntra_core::opencode::Control) {
+        use syntra_core::opencode::Control;
+        let scope = QuotaScope { provider: ProviderKind::Acp(AcpAgent::OpenCode), target: target.clone(), login: None };
+        let fail = Update::OpenCodeControl { request, result: None };
+        let existing = self.processes.iter().find(|(_, p)| p.scope == scope && !p.retired && p.catalog_owner).map(|(id, _)| *id);
+        if self.closing.is_some()
+            || !self.settings.enabled(scope.provider)
+            || self.signing_in(&scope)
+            || self.updating(scope.provider, &target)
+            || self.opencode_restart.is_some()
+            || action != Control::Inspect && (expected.is_none() || expected != existing || self.opencode_active(&target))
+        {
+            self.emit(fail);
+            return;
+        }
+        if action == Control::Restart {
+            if let Some(conn) = existing {
+                self.stop(conn, DisconnectReason::Requested, String::new());
+                self.opencode_restart = Some((self.now + GRACE + Duration::from_millis(250), request, target));
+            }
+            return;
+        }
+        if existing.is_none() {
+            self.start(scope.clone(), None);
+        }
+        let Some((&conn, p)) = self.processes.iter_mut().find(|(_, p)| p.scope == scope && !p.retired && p.catalog_owner && p.control.is_none() && p.opencode_path.as_deref() == self.settings.provider_path(p.scope.provider, &target)) else {
+            self.emit(fail);
+            return;
+        };
+        p.control = Some((request, Some(action)));
+        if p.initialized {
+            self.dispatch_opencode_control(conn)
+        }
+    }
+
+    pub(super) fn dispatch_opencode_control(&mut self, conn: ConnectionId) {
+        let Some(p) = self.processes.get_mut(&conn) else { return };
+        let Some((id, action)) = p.control.as_mut() else { return };
+        let Some(action) = action.take() else { return };
+        let request = *id;
+        p.probe_until = None;
+        p.idle_since = Some(self.now);
+        self.call(conn, |a, out| a.opencode_control(request, action, out));
     }
 }

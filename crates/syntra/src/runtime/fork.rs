@@ -91,7 +91,7 @@ impl Engine {
                     && !self.storage.deleting(parent)
                     && !background
                     && name.is_empty()
-                    && (!point.native || m.provider == ProviderKind::Codex && prompt.is_empty() && connection.is_some())
+                    && (!point.native || (matches!(m.provider, ProviderKind::Codex | ProviderKind::Qwen) || m.provider.is_opencode()) && prompt.is_empty() && connection.is_some())
                     && prompt.len() <= 64 << 10
                     && !prompt.contains(['\0', '\u{1e}', '\u{1f}'])
                     && !prompt.trim_start().starts_with('/')

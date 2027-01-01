@@ -224,7 +224,7 @@ macro_rules! profiles {
     };
 }
 
-profiles!(profile_opencode => OpenCode, profile_qwen => Qwen, profile_kimi => Kimi, profile_vibe => Vibe, profile_antigravity => Antigravity, profile_devin => Devin, profile_grok => Grok, profile_mimo => Mimo, profile_minimax => MiniMax, profile_deepseek => DeepSeek, profile_muse => Muse);
+profiles!(profile_opencode => OpenCode, profile_qwen => Qwen, profile_kimi => Kimi, profile_vibe => Vibe, profile_devin => Devin, profile_grok => Grok, profile_mimo => Mimo, profile_minimax => MiniMax, profile_deepseek => DeepSeek, profile_muse => Muse);
 
 fn spec() -> SessionSpec {
     SessionSpec { cwd: TargetPath { target: Target::Local, path: "C:/work tree".into() }, settings: ProviderSettings::default(), open: Open::New { wanted: "local".into() } }
@@ -1689,7 +1689,7 @@ fn slash(connection: ConnectionId, text: &str, model: Option<&str>) -> AgentComm
 
 #[test]
 fn acp_slash_needs_current_parent_catalog_and_reviewed_connection() {
-    let (mut a, _) = ready(AcpAgent::Qwen, json!({}));
+    let (mut a, _) = ready(AcpAgent::Kimi, json!({}));
     let catalog = json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"login"},{"name":"compact"},{"name":"exit"},{"name":"review"},{"name":"review"},{"name":"web\n"}]});
     frame(&mut a, json!({"method":"session/update","params":{"sessionId":"unrelated","update":catalog}}));
     assert!(!a.supports_slash("review"));
@@ -1711,7 +1711,7 @@ fn acp_slash_needs_current_parent_catalog_and_reviewed_connection() {
 
 #[test]
 fn acp_slash_withdrawn_while_applying_model_never_reaches_prompt() {
-    let (mut a, _) = ready(AcpAgent::OpenCode, config("lmstudio/local"));
+    let (mut a, _) = ready(AcpAgent::Kimi, config("lmstudio/local"));
     update(&mut a, json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact"}]}));
     let out = command(&mut a, slash(LINK, "/compact", Some("ollama/qwen:14b")));
     assert_eq!(wire(&out)["method"], "session/set_config_option");
@@ -1805,11 +1805,7 @@ fn advertised_authentication_uses_only_agent_methods_and_probes_status_before_se
         a.started(0, &mut start);
         let out = result(&mut a, json!({"protocolVersion":1,"agentCapabilities":{"auth":{"status":{}}},"authMethods":[{"id":"interactive","name":"Login"},{"id":"terminal","name":"Shell","type":"terminal"},{"id":"link","name":"https://example.invalid/"}]}));
         assert_eq!(wire(&out)["method"], "auth/status");
-        if agent == AcpAgent::Antigravity {
-            assert!(out.auth_methods.is_none());
-        } else {
-            assert_eq!(out.auth_methods.unwrap(), [("interactive".to_string(), "Login".to_string())]);
-        }
+        assert_eq!(out.auth_methods.unwrap(), [("interactive".to_string(), "Login".to_string())]);
         let out = result(&mut a, json!({"state":"unauthenticated"}));
         assert!(out.lines.is_empty());
         assert!(matches!(out.account.as_slice(), [AgentEvent::Disconnected { reason: DisconnectReason::SignedOut, .. }]));

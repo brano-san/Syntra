@@ -6,9 +6,13 @@ fn pair(provider: ProviderKind) -> (App, Window, SessionId, SessionId) {
     let owner = a.current().unwrap();
     a.settings.preferred = provider;
     a.settings.zcode = provider == ProviderKind::ZCode;
+    a.settings.antigravity = provider == ProviderKind::Antigravity;
+    if let ProviderKind::Acp(agent) = provider {
+        a.settings.acp.insert(agent);
+    }
     key(&mut a, &mut cx, Key::Char('t'), Mods::CTRL);
     let id = a.current().unwrap();
-    if provider == ProviderKind::ZCode {
+    if provider.requires_model() {
         a.setup.insert((provider, Target::Local, None), model_setup("GLM"));
         a.choose(id, Choice::Model(provider, Some("id1".into())));
     }

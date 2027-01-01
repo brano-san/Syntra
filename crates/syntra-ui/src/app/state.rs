@@ -445,6 +445,8 @@ impl App {
                     self.worktree_result(request, data, reason);
                 }
             }
+            Update::LocalModels { request, result } => self.local_result(request, result),
+            Update::OpenCodeControl { request, result } => self.server_result(request, result),
             Update::Utility { request, result, .. } => self.utility_result(request, result),
             Update::Fonts { request, families } => self.receive_fonts(request, families),
             Update::FileSuggestions { request, paths, truncated } => self.file_results(request, paths, truncated),
@@ -618,6 +620,7 @@ impl App {
                 if self.chats.get(&id).is_some_and(|c| b.through <= c.waiting.back().map_or(c.revision, |last| last.through)) {
                     return;
                 }
+                self.opencode_metrics(&b);
                 self.desktop_events(&b);
                 if let Some(p) = self.popup.as_mut().filter(|p| matches!(p.kind,Panel::Workers(s,_) if id==s) || matches!(p.kind, Panel::AllWorkers { .. })) {
                     for change in b.changes.iter() {
@@ -705,7 +708,7 @@ impl App {
             }
             Update::TuningRejected { session, connection, requested, accepted } => {
                 let Some(chat) = self.chats.get(&session).filter(|c| c.status.connection == Some(connection)) else { return };
-                let current = chat.next_settings(models::catalogue(&self.setup, &chat.meta));
+                let current = chat.next_settings(models::chat_catalogue(&self.setup, chat));
                 if current.permissions == requested.permissions && requested.permissions != accepted.permissions {
                     let mut restore = chat.meta.settings.clone();
                     restore.permissions = accepted.permissions;
@@ -932,6 +935,11 @@ impl App {
                 }
             }
             Update::Host { target, status } => {
+                if !matches!(status, HostStatus::Ready(_)) {
+                    self.maintenance.invalidate_target(&target, &mut self.effects);
+                    self.sign_in.invalidate_opencode(&target);
+                }
+                self.schedule_provider_checks();
                 if !target.is_local() && matches!(status, HostStatus::Ready(_)) && self.current().and_then(|id| self.chats.get(&id)).is_some_and(|c| c.meta.root.target == target) {
                     self.prepare_composer = true;
                 }
@@ -944,6 +952,7 @@ impl App {
             }
             Update::Targets(t) => {
                 self.set_targets(t);
+                self.schedule_provider_checks();
                 self.prune_discovered();
                 self.finish_discovery();
             }
@@ -951,12 +960,28 @@ impl App {
             Update::AccountRequired { scope, required } => self.sign_in.requirement(scope, required),
             Update::CodexDeprecation { scope, summary, detail } => self.maintenance.deprecation(scope, summary, detail),
             Update::AntigravityHealth { scope, health } => self.sign_in.antigravity(scope, health),
+            Update::OpenCodeAgents { scope, agents } => {
+                if scope.provider.is_opencode() && self.settings.enabled(scope.provider) {
+                    self.sign_in.opencode_agents(scope, agents);
+                }
+            }
+            Update::QwenInventory { scope, inventory } => {
+                if scope.provider == ProviderKind::Qwen && self.settings.enabled(scope.provider) && self.targets.contains(&scope.target) {
+                    self.sign_in.qwen_inventory(scope, inventory);
+                }
+            }
+            Update::OpenCodeInventory { scope, tools, skills, mcp } => {
+                if scope.provider.is_opencode() && self.settings.enabled(scope.provider) && self.targets.contains(&scope.target) {
+                    self.sign_in.opencode_inventory(scope, tools, skills, mcp);
+                }
+            }
             Update::AuthMethods { scope, executable, methods } => self.sign_in.methods(scope, executable, methods),
             Update::Setup { provider, .. } if !self.settings.enabled(provider) => {}
             Update::Setup { login, provider, target, setup } => {
                 self.sign_in.observe(&QuotaScope { provider, target: target.clone(), login }, &setup);
                 if login.is_none() && !matches!(setup, ProviderSetup::Checking) {
                     self.maintenance.observed(provider, &target, &setup);
+                    self.schedule_provider_checks();
                     self.installation.remove(&(provider, target.clone()));
                 }
                 let online = !matches!(self.hosts.get(&target), Some(HostStatus::Lost { .. } | HostStatus::Idle));
@@ -974,6 +999,8 @@ impl App {
                         let settings = &mut chat.meta.settings;
                         let changed = if settings.awaiting_catalog {
                             !chat.started && settings.resolve_model(provider, models)
+                        } else if !chat.started && chat.inherited_model && settings.pin_opencode_default(provider, models) {
+                            true
                         } else if let Some(resolved) = settings.model.as_deref().filter(|id| *id != "default").and_then(|id| models::selection(models, Some(id))).filter(|m| Some(&m.id) != settings.model.as_ref()) {
                             settings.model = Some(resolved.id.clone());
                             true
@@ -1030,8 +1057,6 @@ impl App {
                     self.gallery.stored(session, &key, &mut self.effects);
                 }
             }
-            Update::ExternalImage { key, file } if self.gallery.owns(key) => self.gallery.external(key, file, &mut self.effects),
-            Update::ExternalImage { key, .. } => self.apply_image(key, Err(EXTERNAL_IMAGE.into())),
             Update::Image { key, image } if self.gallery.owns(key) => self.gallery.receive(key, image),
             Update::FileImage { key, file, image } => {
                 if file.path == file.base && file.max_side == 480 {
@@ -1104,6 +1129,10 @@ impl App {
             t.insert(0, Target::Local)
         }
         self.availability.targets_changed(&t);
+        for removed in self.targets.iter().filter(|target| !t.contains(target)) {
+            self.maintenance.invalidate_target(removed, &mut self.effects);
+            self.sign_in.invalidate_opencode(removed);
+        }
         self.targets = t
     }
     pub(super) fn ensure_tabs(&mut self) {
@@ -1418,6 +1447,11 @@ fn weight(u: &Update) -> usize {
         Update::NpmDownloaded { prefix, .. } => prefix.capacity(),
         Update::CodexDeprecation { summary, detail, .. } => summary.capacity() + detail.as_ref().map_or(0, String::capacity),
         Update::AntigravityHealth { .. } => 0,
+        Update::OpenCodeAgents { agents, .. } => agents.iter().map(|name| size_of::<String>() + name.capacity()).sum(),
+        Update::QwenInventory { inventory, .. } => inventory.names().flatten().map(|name| size_of::<String>() + name.capacity()).sum(),
+        Update::OpenCodeInventory { tools, skills, mcp, .. } => {
+            tools.iter().chain(skills).flatten().map(|name| size_of::<String>() + name.capacity()).sum::<usize>() + mcp.iter().flatten().map(|(key, value)| size_of::<(String, String)>() + key.capacity() + value.capacity()).sum::<usize>()
+        }
         Update::AuthMethods { executable, methods, .. } => executable.capacity() + methods.iter().map(|(id, name)| size_of::<(String, String)>() + id.capacity() + name.capacity()).sum::<usize>(),
         Update::HistoryReloaded { stored, streams, .. } => stored_weight(stored) + streams.iter().map(|(id, _)| id.as_str().len() + 32).sum::<usize>(),
         Update::Leaf { text, .. } | Update::Copied { text, .. } | Update::Utility { result: Ok(text), .. } => text.len(),
@@ -1442,6 +1476,8 @@ fn weight(u: &Update) -> usize {
         Update::Queue { state, .. } => state.items.iter().map(|i| draft_weight(&i.draft)).sum(),
         Update::QueueRemoved { item, .. } | Update::QueueEditStarted { item, .. } => draft_weight(&item.draft),
         Update::Taken { draft, .. } => draft_weight(draft),
+        Update::LocalModels { result, .. } => result.as_ref().map_or(0, |i| i.models.iter().map(|m| m.name.capacity() + m.digest.capacity() + 160).sum()),
+        Update::OpenCodeControl { result, .. } => result.as_ref().map_or(0, |(_, s)| s.agents.iter().map(String::capacity).sum::<usize>() + s.mcp.iter().map(|(k, v)| k.capacity() + v.capacity() + 64).sum::<usize>() + 128),
         Update::Session(b) => b.weight(),
         Update::CommandResult { rows, .. } => rows.iter().flatten().map(|s| s.capacity() + 24).sum(),
         Update::ProviderCommands { names, .. } => names.iter().map(|name| name.capacity() + 24).sum(),
@@ -1453,7 +1489,6 @@ fn weight(u: &Update) -> usize {
         Update::ProjectIcon { icon, .. } => icon_weight(icon),
         Update::IconChoices { choices, .. } => choices.iter().map(|choice| choice.preview.rgba.len() + choice.info.path.len() + choice.info.format.len()).sum(),
         Update::IconSource { info: Some(info), .. } => info.path.len() + info.format.len() + size_of::<IconInfo>(),
-        Update::ExternalImage { file, .. } => file.path.len(),
         Update::FileImage { image, file, .. } => image.rgba.len() + file.path.len() + file.base.len(),
         Update::AttachmentPreview { image: Ok(i), .. } | Update::Image { image: Ok(i), .. } => i.rgba.len(),
         Update::Index { metas, .. } => metas.capacity() * size_of::<syntra_core::document::BlockMeta>(),

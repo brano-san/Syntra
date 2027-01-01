@@ -263,3 +263,18 @@ fn zcode_desktop_alone_is_never_an_agent() {
     fs::remove_dir_all(&home).unwrap();
     assert_eq!(result.unwrap_err().message, "zcode desktop only");
 }
+
+#[cfg(windows)]
+#[test]
+fn opencode_desktop_cli_is_found_without_a_path_entry() {
+    let home = env::temp_dir().join(format!("syntra-opencode-desktop-{}", std::process::id()));
+    let file = home.join("Programs/ai.opencode.desktop/opencode-cli.exe");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, program(3)).unwrap();
+    let mut places = places(&home);
+    places.local = Some(home.clone());
+    let mut launch = Launch { program: Program::Named("opencode".into()), args: vec![], cwd: home.to_string_lossy().into(), env: vec![] };
+    let result = prepare_with(&mut launch, &SearchPaths::default(), true, || Some(String::new()), &places);
+    fs::remove_dir_all(&home).unwrap();
+    assert_eq!(Path::new(&result.unwrap()), file);
+}

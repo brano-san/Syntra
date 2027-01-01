@@ -255,6 +255,10 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
             } else {
                 rows.push(Item::new(t(L::Workers), Action::Open(Panel::Workers(id, Some(WorkerKind::Agent)))));
             }
+            if let Some(agents) = c.status.qwen_workspace.as_ref().and_then(|data| data.agents.as_ref()).filter(|names| !names.is_empty()) {
+                let names = agents.join(" · ");
+                rows.push(Item::new(if l.0 { "Доступны в проекте" } else { "Available in this project" }, Action::Disabled).value(&names).help(names));
+            }
         }
         Report::Configuration => {
             rows.push(Item::new(t(L::Target), Action::Disabled).value(&l.target(&c.meta.root.target)));
@@ -265,17 +269,23 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
             let mut settings = |heading: &str, s: &ProviderSettings| {
                 rows.push(Item::new(heading, Action::Disabled).decor(Decor::Heading));
                 rows.push(Item::new(t(L::Model), Action::Disabled).value(s.model.as_deref().unwrap_or(t(L::ProviderDefault))));
-                rows.push(Item::new(t(L::Effort), Action::Disabled).value(s.effort.as_deref().unwrap_or(t(L::ProviderDefault))));
-                if c.meta.provider != ProviderKind::ZCode {
+                if c.meta.provider != ProviderKind::Qwen || c.applied().effort.is_some() {
+                    rows.push(Item::new(t(L::Effort), Action::Disabled).value(s.effort.as_deref().unwrap_or(t(L::ProviderDefault))));
+                }
+                if !matches!(c.meta.provider, ProviderKind::ZCode | ProviderKind::Qwen) {
                     rows.push(Item::new("Fast", Action::Disabled).value(t(if s.fast { L::On } else { L::Off })));
                 }
-                rows.push(Item::new(t(L::Permissions), Action::Disabled).value(l.provider_permission(c.meta.provider.is_acp(), s.permissions)));
+                rows.push(Item::new(t(L::Permissions), Action::Disabled).value(l.provider_permission(c.meta.provider.uses_cli_policy(), s.permissions)));
             };
             if c.status.applied.is_some() || c.status.ready.is_some() {
                 settings(t(L::Applied), c.applied());
             }
             settings(t(L::SlashSavedConfig), &c.meta.settings);
             rows.push(Item::new(if l.0 { "Модель по данным провайдера" } else { "Provider-reported model" }, Action::Disabled).value(c.status.effective_model.as_deref().unwrap_or(t(L::NoData))));
+            if let Some(data) = &c.status.qwen_workspace {
+                rows.push(Item::new(if l.0 { "Qwen Code в рабочей папке" } else { "Qwen Code in the working folder" }, Action::Disabled).decor(Decor::Heading));
+                rows.extend(app.qwen_workspace_rows(data));
+            }
         }
         Report::Recap | Report::Warnings => {
             let warnings = report == Report::Warnings;

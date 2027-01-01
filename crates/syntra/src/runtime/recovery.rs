@@ -61,7 +61,9 @@ impl Engine {
         let history = Arc::make_mut(&mut s.meta.history);
         let migrate = current.is_some() && current != history.account && (history.account.is_none() || history.account == legacy);
         let cleared_turn = s.meta.provider == ProviderKind::ZCode && history.zcode_turn.take().is_some();
-        let changed = history.issue.take().is_some() || migrate || cleared_turn;
+        let verified_qwen = s.meta.provider == ProviderKind::Qwen && matches!(s.open, Open::Resume(_)) && !history.qwen_native && history.qwen_legacy.take().is_some();
+        history.qwen_native |= verified_qwen;
+        let changed = history.issue.take().is_some() || migrate || cleared_turn || verified_qwen;
         if migrate {
             history.account = current;
         }
@@ -85,6 +87,9 @@ impl Engine {
         let history = Arc::make_mut(&mut meta.history);
         history.deferred_creation = matches!(meta.provider, ProviderKind::Claude | ProviderKind::ZCode);
         history.zcode_turn = None;
+        history.qwen_native = meta.provider == ProviderKind::Qwen;
+        history.qwen_legacy = None;
+        history.qwen_cursor = None;
         history.previous.push((expected.clone(), history.account));
         history.account = current;
         history.issue = None;

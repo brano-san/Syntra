@@ -34,7 +34,7 @@ fn managed(path: &Path, provider: ProviderKind, session: &str, login: Option<u64
         return false;
     }
     let (var, folder, images) = match provider {
-        ProviderKind::ZCode | ProviderKind::Acp(_) => return false,
+        ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Acp(_) => return false,
         ProviderKind::Codex => ("CODEX_HOME", ".codex", "generated_images"),
         ProviderKind::Claude => ("CLAUDE_CONFIG_DIR", ".claude", "image-cache"),
     };
@@ -89,7 +89,7 @@ fn authorized(root: &str, path: &str, live: Option<(ProviderKind, Option<String>
         part => part != Component::ParentDir,
     });
     let project = plain && relative.is_some_and(|relative| safe(&relative)) && !profiled(&full);
-    let allowed = project || safe(&full) && (full == base || live.is_some() && full.starts_with(std::env::temp_dir()));
+    let allowed = project || safe(&full) && (full == base && !profiled(&full) || live.is_some() && full.starts_with(std::env::temp_dir()));
     let artifact = matches!(live, Some((provider, Some(ref session))) if managed(&full, provider, session, login));
     if !allowed && !artifact {
         return Err(denied());

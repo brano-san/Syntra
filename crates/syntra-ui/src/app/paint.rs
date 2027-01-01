@@ -210,11 +210,11 @@ impl Surface {
 impl App {
     pub fn frame<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
         let focused = self.attention.frame_focus(info.focused);
-        self.update_notice.bounds = None;
         self.drain();
         self.resume_notification();
         self.usage_tick(info.now);
         self.maintenance.verification_timeout(info.now);
+        self.notification_host.expire(info.now);
         let k = info.scale.max(0.5);
         self.scale = k;
         let (w, h) = (info.width, info.height);
@@ -642,52 +642,19 @@ impl App {
             ime = None;
             ui.pointer = self.pointer;
             self.draw_gallery(&mut ui, info.maximized);
-        } else {
-            self.draw_update_notice(&mut ui);
+        }
+        self.draw_notifications(&mut ui);
+        if !self.gallery.visible() {
             self.focus_and_tip(&mut ui, entering_clip);
-            self.copy_notice(&mut ui);
         }
         self.finish_frame(ui, ime)
     }
 
     fn finish_frame<B: TextBackend>(&mut self, mut ui: Ui<'_, B>, ime: Option<Rect>) -> FrameOutcome {
-        let (p, k, l, w, h, now) = (ui.palette, ui.scale, self.lang(), self.size.w, self.size.h, ui.now);
-        self.toast = self.toast.take().filter(|(_, until)| *until > now);
-        self.failures.retain(|(.., until)| *until > now);
-        let shown = self.toast.as_ref().and_then(|(text, _)| self.failures.iter().rposition(|(_, failure, _)| failure == text));
-        let mut notices: Vec<_> = self.failures.iter().enumerate().filter(|(index, _)| Some(*index) != shown).map(|(_, (_, text, until))| (text.clone(), *until)).collect();
-        notices.extend(self.toast.clone());
-        let mut above = None;
-        for (index, (msg, until)) in notices.iter().rev().enumerate() {
-            let width = (w - 48. * k).min(600. * k).max(1.);
-            let line = ui.line_height(Style::Control).max(20. * k);
-            let mut lines = [""; 8];
-            let limit = (((h - 52. * k) / line) as usize).clamp(1, lines.len());
-            let count = notice_lines(&mut ui, msg, width, Style::Control, &mut lines[..limit]);
-            let longest = lines[..count].iter().map(|text| ui.measure(text, Style::Control)).fold(0., f32::max);
-            let rw = (longest.min(width) + 32. * k).min((w - 16. * k).max(1.));
-            let rh = line * count.max(1) as f32 + 18. * k;
-            if above.is_some_and(|bottom| bottom < rh) {
-                break;
-            }
-            let first = ui.gfx.dl.instances.len();
-            let (dy, opacity) = if index == 0 { self.transitions.toast(&mut ui, *until) } else { (0., 1.) };
-            let bottom = above.unwrap_or_else(|| self.surface.tree.nodes.iter().filter(|node| node.role == Role::Edit && node.name == l.t(L::Prompt) && node.bounds.y > rh + 24. * k).map(|node| node.bounds.y - 12. * k).fold(h - 24. * k, f32::min));
-            let top = (bottom - rh).max(0.);
-            above = Some(top - 8. * k);
-            let r = Rect::new((w - rw) / 2., top + dy, rw, rh);
-            ui.gfx.dl.shadow(r, p.shadow, 8. * k, 12. * k);
-            ui.gfx.dl.round_rect(r, p.input, 8. * k);
-            ui.gfx.dl.outline(r, p.red, 8. * k, k);
-            for (i, text) in lines[..count].iter().enumerate() {
-                let row = Rect::new(r.x, r.y + 9. * k + i as f32 * line, rw, line);
-                center(&mut ui, row.inset(8. * k, 0.), text, Style::Control, p.text);
-            }
-            ui.gfx.dl.fade(first, opacity);
-            self.surface.node(3 | (index as u64) << 56, Some(1), Role::Alert, msg, r);
-            ui.wake_in(*until - now)
+        let (l, now) = (self.lang(), ui.now);
+        if let Some(delay) = self.provider_update_tick(now) {
+            ui.wake_in(delay);
         }
-        self.reset_notice(&mut ui);
         if let Some(deadline) = self.discovery.filter(|_| !self.waiting_folders.is_empty()) {
             if now >= deadline {
                 self.finish_discovery();
@@ -704,6 +671,9 @@ impl App {
         if let Some(folder) = self.folders.front() {
             ui.wake_in(folder.deadline - now)
         }
+        if let Some(delay) = self.control_tick(now) {
+            ui.wake_in(delay)
+        }
         if let Some(next) = self.save_due(now, false) {
             ui.wake_in(next)
         }
@@ -719,57 +689,6 @@ impl App {
         self.surface.node_names.clear();
         FrameOutcome { next: ui.next_frame, ime }
     }
-    fn copy_notice<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
-        let Some((anchor, start)) = self.copied else { return };
-        let elapsed = ui.now.saturating_duration_since(start);
-        let duration = Duration::from_millis(1420);
-        if elapsed >= duration {
-            self.copied = None;
-            return;
-        }
-        let (p, k) = (ui.palette, ui.scale);
-        let anchor = if let Some((id, scope, key)) = &self.copy_source {
-            let Some(s) = self.chats.get(id).filter(|c| &c.scope == scope).and_then(|c| c.streams.get(scope)) else {
-                self.copied = None;
-                return;
-            };
-            let Some(mut bounds) = s.view.control_bounds(*key) else {
-                self.copied = None;
-                return;
-            };
-            bounds.x += s.shift;
-            self.copied = Some((bounds, start));
-            bounds
-        } else {
-            anchor
-        };
-        let label = self.lang().t(L::Copied);
-        let width = (ui.measure(label, Style::Caption) + 20. * k).min(self.size.w);
-        let x = (anchor.x + (anchor.w - width) / 2.).clamp(0., (self.size.w - width).max(0.));
-        let y = if anchor.y >= 40. * k { anchor.y - 36. * k } else { anchor.bottom() + 6. * k };
-        let r = Rect::new(x, y.min((self.size.h - 30. * k).max(0.)), width, 30. * k);
-        let t = copy_alpha(elapsed, ui.animate);
-        let first = ui.gfx.dl.instances.len();
-        let icon = anchor.w <= 36. * k && anchor.h <= 36. * k && anchor.w.min(anchor.h) >= 16. * k;
-        if !icon {
-            ui.gfx.dl.shadow(r, p.shadow, 8. * k, 9. * k);
-            ui.gfx.dl.round_rect(r, p.input, 8. * k);
-            ui.gfx.dl.outline(r, p.border, 8. * k, k);
-            center(ui, r, label, Style::Caption, p.text);
-        } else {
-            ui.gfx.dl.round_rect(anchor, p.input, 5. * k);
-            ui.gfx.dl.check(Rect::new(anchor.x + (anchor.w - 15. * k) / 2., anchor.y + (anchor.h - 15. * k) / 2., 15. * k, 15. * k), p.green);
-        }
-        ui.gfx.dl.fade(first, t);
-        let out = Duration::from_millis(1220);
-        if !ui.animate {
-            ui.wake_in(duration - elapsed)
-        } else if elapsed < Duration::from_millis(120) || elapsed >= out {
-            ui.animate()
-        } else {
-            ui.wake_in(out - elapsed)
-        }
-    }
     fn focus_and_tip<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, entering_clip: Option<(Range<usize>, Rect)>) {
         let k = ui.scale;
         let p = ui.palette;
@@ -781,7 +700,7 @@ impl App {
         };
         if let Some((id, a, _)) = self.surface.actions.iter().filter(|(_, a, _)| Some(a) == desired.as_ref()).max_by_key(|(id, _, _)| Some(*id) == self.focus_node) {
             self.surface.tree.focus = Some(*id);
-            if self.focused.as_ref() == Some(a) && !matches!(a, Action::Field(_)) && (self.tabbed || !matches!(a, Action::Doc(_))) && self.popup.is_none() {
+            if self.focused.as_ref() == Some(a) && !matches!(a, Action::Field(_)) && (self.tabbed || !matches!(a, Action::Doc(_))) && self.popup.is_none() && !self.notification_host.owns(a) {
                 if let Some((index, n)) = self.surface.tree.nodes.iter().enumerate().find(|(_, n)| n.id == *id) {
                     let first = ui.gfx.dl.instances.len();
                     ui.gfx.dl.outline(n.bounds.inset(1., 1.), p.focus, 4. * k, 1.5 * k);
@@ -1122,19 +1041,6 @@ impl App {
         center(ui, ghost.inset(8. * k, 0.), &title, Style::Control, if d.unavailable { p.red } else { p.text })
     }
 }
-pub(super) fn copy_alpha(elapsed: Duration, animate: bool) -> f32 {
-    let ms = elapsed.as_secs_f32() * 1000.;
-    if ms >= 1420. {
-        0.
-    } else if !animate {
-        1.
-    } else if ms < 120. {
-        1. - (1. - ms / 120.).powi(3)
-    } else {
-        ((1420. - ms) / 200.).min(1.).powi(3)
-    }
-}
-
 pub(super) fn brand<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect) {
     let (key, data): (u64, &[u8]) = if r.w > 96. { (0xd9c7_99a3_2b59_8ff1, include_bytes!(concat!(env!("OUT_DIR"), "/about.png"))) } else { (0xf867_bb96_41c5_09a7, include_bytes!("../../../../assets/icon/hicolor/96x96/apps/syntra.png")) };
     if ui.gfx.image(key, r) {

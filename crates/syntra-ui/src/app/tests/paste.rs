@@ -4,7 +4,7 @@ fn fail_paste(a: &mut App, cx: &mut Window) {
     key(a, cx, Key::Char('v'), Mods::CTRL);
     assert_ne!(cx.token, 0);
     a.event(Event::Clipboard { token: cx.token, content: ClipboardContent { failed: true, ..Default::default() } }, cx);
-    assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
+    assert_eq!(a.notification_host.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
     cx.held_after_failed_paste = true;
 }
 
@@ -22,7 +22,7 @@ fn failed_paste_keeps_line_breaks_and_requires_a_new_send() {
         key(&mut a, &mut cx, Key::Enter, newline);
         a.event(Event::Text("second".into()), &mut cx);
         key(&mut a, &mut cx, Key::Enter, send);
-        assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
+        assert_eq!(a.notification_host.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
         assert_eq!(a.chats[&id].editor.draft.text, "first\nsecond");
         assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_) | Effect::Enqueue { .. })));
         cx.held_after_failed_paste = false;
@@ -53,7 +53,7 @@ fn failed_paste_click_routes_typing_to_the_other_chat_but_blocks_submission() {
     frame(&mut a, 1600.);
     let node = a.surface.actions.iter().find(|(_, action, _)| *action == Action::Submit(other, None)).unwrap().0;
     a.event(Event::A11yInvoke(node), &mut cx);
-    assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
+    assert_eq!(a.notification_host.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_) | Effect::Enqueue { .. })));
     cx.held_after_failed_paste = false;
     a.event(Event::A11yInvoke(node), &mut cx);
@@ -79,7 +79,7 @@ fn failed_paste_preserves_side_queue_and_dialog_text() {
         a.event(Event::Text("keep".into()), &mut cx);
         fail_paste(&mut a, &mut cx);
         key(&mut a, &mut cx, Key::Enter, Mods::NONE);
-        assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
+        assert_eq!(a.notification_host.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
         assert_eq!(a.field(), Some(field));
         let text = match field {
             Field::Side(_) => &a.sides[&id].editor.draft.text,
@@ -104,7 +104,7 @@ fn pending_paste_refuses_side_send_without_losing_text() {
     assert_ne!(cx.token, 0);
     a.run(Action::Side(id, side::Op::Send), Rect::default(), &mut cx);
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SideAsk { .. })));
-    assert!(a.toast.is_some());
+    assert!(a.notification_host.toast.is_some());
     assert_eq!(a.sides[&id].editor.draft.text, "ask: ");
     a.event(Event::Clipboard { token: cx.token, content: ClipboardContent { text: Some("why".into()), ..Default::default() } }, &mut cx);
     assert_eq!(a.sides[&id].editor.draft.text, "ask: why");
@@ -127,7 +127,7 @@ fn pending_paste_refuses_queue_finish_without_losing_text() {
     a.run(save, Rect::default(), &mut cx);
     let finished = |e: &Effect| matches!(e, Effect::Queue { action: QueueAction::Finish(_), .. });
     assert!(!a.take_effects().iter().any(finished));
-    assert!(a.toast.is_some());
+    assert!(a.notification_host.toast.is_some());
     a.event(Event::Clipboard { token: cx.token, content: ClipboardContent { text: Some("this".into()), ..Default::default() } }, &mut cx);
     assert!(!a.take_effects().iter().any(finished));
     let save = finish_edit(&a, id, true);
@@ -148,7 +148,7 @@ fn pending_paste_refuses_rename_and_keeps_dialog_open() {
     a.run(Action::Save, Rect::default(), &mut cx);
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::EditSession { .. })));
     assert_eq!(a.popup.as_ref().unwrap().editor.draft.text, "title");
-    assert!(a.toast.is_some());
+    assert!(a.notification_host.toast.is_some());
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn a_failed_paste_holds_its_own_chat_after_the_focus_moved_and_survives_wakeups(
     cx.held_after_failed_paste = true;
     assert_eq!(a.current(), Some(other));
     a.event(Event::A11yInvoke(node), &mut cx);
-    assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
+    assert_eq!(a.notification_host.toast.take().unwrap().0, a.lang().t(L::ClipboardRead));
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_) | Effect::Enqueue { .. })));
     cx.held_after_failed_paste = false;
     a.event(Event::A11yInvoke(node), &mut cx);

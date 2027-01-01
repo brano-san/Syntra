@@ -417,10 +417,11 @@ impl App {
             return;
         }
         self.utilities.pending.insert(request, d);
-        self.error(if l.0 { "Команда выполняется…" } else { "Running command…" });
+        self.operation(request, if l.0 { "Команда выполняется…" } else { "Running command…" });
     }
     pub(super) fn utility_result(&mut self, request: u64, result: Result<Arc<str>, String>) {
         let Some(mut d) = self.utilities.pending.remove(&request) else { return };
+        self.notification_host.finish_operation(request);
         if matches!(self.popup.as_ref().map(|p| &p.kind), Some(Panel::Utility(open)) if open.running.is_some_and(|(id, _)| id == request)) {
             self.popup = None;
         }
@@ -475,20 +476,18 @@ impl App {
                 }
             };
             self.set_utility_draft(d.id, &prompt);
-            self.toast = None;
             return;
         }
         if !matches!(d.operation, Utility::Prompt(_)) && d.unchanged(self) {
             self.set_utility_draft(d.id, "")
         }
         if text.is_empty() && !matches!(d.operation, Utility::Prompt(_)) {
-            self.error(if l.0 { "Команда выполнена" } else { "Command completed" });
+            self.success(if l.0 { "Команда выполнена" } else { "Command completed" });
             return;
         }
         let edit = Arc::make_mut(&mut d);
         edit.output = Some(text);
         edit.input = false;
-        self.toast = None;
         self.offer_result(d);
     }
 
@@ -501,7 +500,7 @@ impl App {
                 self.utilities.results.pop_front();
             }
             self.utilities.results.push_back(d);
-            self.error(if l.0 { "Результат готов. Повторно откройте команду для просмотра." } else { "Result ready. Reopen the command to view it." });
+            self.inform(if l.0 { "Результат готов. Повторно откройте команду для просмотра." } else { "Result ready. Reopen the command to view it." });
         }
     }
 }

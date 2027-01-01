@@ -35,7 +35,7 @@ impl Review {
             } else {
                 "Claude saves the window in user settings for other chats using this model. Before 2.1.288 this affects all models. It may sync to your account. Claude caps the window at the model limit and compacts earlier. Policy and environment settings may affect the result."
             }
-        } else if self.provider.is_acp() {
+        } else if self.provider.uses_cli_policy() {
             if l.0 {
                 "Агент получит команду и аргументы в этом чате. Возможны расходы, правки файлов и обращения к внешним сервисам."
             } else {
@@ -48,7 +48,7 @@ impl Review {
         };
         let mut rows = vec![
             Item::new(format!("/{} · {}", self.name, self.provider.label()), Action::Disabled),
-            Item::new(format!("{} · {} · {}", l.target(&self.root.target), self.model, l.provider_permission(self.provider.is_acp(), self.settings.permissions)), Action::Disabled),
+            Item::new(format!("{} · {} · {}", l.target(&self.root.target), self.model, l.provider_permission(self.provider.uses_cli_policy(), self.settings.permissions)), Action::Disabled),
             Item::new(self.root.path.as_ref(), Action::Disabled),
             Item::new(warning, Action::Disabled),
         ];

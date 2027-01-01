@@ -1,7 +1,7 @@
 use super::*;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
-use syntra_core::event::{AcpAgent, BucketStatus, ModelInfo, ProviderKind, QuotaAvailability, QuotaBucket, QuotaCoverage, QuotaObservation};
+use syntra_core::event::{BucketStatus, ModelInfo, ProviderKind, QuotaAvailability, QuotaBucket, QuotaCoverage, QuotaObservation};
 use syntra_core::maintenance::{AntigravityHealth as Health, AntigravityProbe, timestamp};
 
 #[cfg(test)]
@@ -92,7 +92,12 @@ fn version(exe: &str, launch: &Launch, timeout: Duration, stop: &AtomicBool) -> 
     let mut command = launch.clone();
     command.args = vec!["--version".into()];
     let bytes = process::isolated(exe, &command, 1024, timeout, stop)?;
-    parse_version(ProviderKind::Acp(AcpAgent::Antigravity), &bytes).ok_or_else(invalid)
+    parse_version(ProviderKind::Antigravity, &bytes).ok_or_else(invalid)
+}
+
+fn acp_usage(line: &str) -> bool {
+    let mut parts = line.split_ascii_whitespace();
+    parts.next() == Some("Usage:") && matches!(parts.next(), Some("agy" | "agy.exe")) && parts.next() == Some("acp")
 }
 
 pub(crate) fn supports_workers(exe: &str, path: &str, home: &Path, timeout: Duration) -> Option<bool> {
@@ -101,7 +106,7 @@ pub(crate) fn supports_workers(exe: &str, path: &str, home: &Path, timeout: Dura
     let launch = Launch { program: Program::Path(exe.into()), args: Vec::new(), cwd: home.to_str()?.into(), env: vec![("PATH".into(), Some(path.into())), ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), Some("true".into()))] };
     version(exe, &launch, timeout, &stop).ok()?;
     let help = capture(exe, &launch, &["acp", "--help"], timeout.checked_sub(start.elapsed())?, &stop, true).ok()?;
-    (help.code == Some(0) && help.lines().any(|line| line.starts_with("Usage: agy acp ") || line == "Usage: agy acp")).then(|| help.flag("--process-per-session"))
+    (help.code == Some(0) && help.lines().any(acp_usage)).then(|| help.flag("--process-per-session"))
 }
 
 fn account(line: &str) -> Option<String> {

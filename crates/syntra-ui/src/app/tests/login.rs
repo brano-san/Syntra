@@ -162,6 +162,7 @@ fn providers_and_accounts_share_one_pending_sign_in_across_navigation() {
     for (provider, method) in [(ProviderKind::Claude, AuthMethod::Terminal), (ProviderKind::Codex, AuthMethod::Browser), (ProviderKind::Codex, AuthMethod::Device), (ProviderKind::ZCode, AuthMethod::Terminal)] {
         let mut a = scene(0);
         a.settings.zcode = provider == ProviderKind::ZCode;
+        a.settings.antigravity = provider == ProviderKind::Antigravity;
         let scope = QuotaScope { provider, login: None, target: Target::Local };
         signed_out(&mut a, &Target::Local, provider, "fixture");
         a.drain();

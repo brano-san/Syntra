@@ -5,6 +5,8 @@ use syntra_ui::effect::{AuthMethod, AuthResult as Status};
 
 #[derive(PartialEq, Eq)]
 enum Phase {
+    QwenStart,
+    QwenPending,
     Initialize,
     Account,
     Start,
@@ -108,6 +110,7 @@ impl Engine {
         };
         if self.auth.len() >= 4
             || self.auth.values().any(|a| a.scope == scope || a.request == request)
+            || scope.provider.is_opencode() && self.processes.values().any(|p| p.scope == scope && (!p.adapter.is_idle() || p.opencode_import.is_some()))
             || self.updating(scope.provider, &scope.target)
             || self.sides.values().any(|side| self.sessions.get(&side.session).is_some_and(|s| s.scope() == scope))
             || self.reviews.values().any(|review| review.uses_profile(&scope))
@@ -117,9 +120,12 @@ impl Engine {
             return;
         }
         let phase = match (&method, scope.provider) {
-            (AuthMethod::Browser, ProviderKind::Codex) | (AuthMethod::Agent(_), ProviderKind::Acp(_)) => Phase::Initialize,
+            (AuthMethod::Browser, ProviderKind::Codex) => Phase::Initialize,
+            (AuthMethod::Browser, ProviderKind::Qwen) if self.settings.qwen_daemon != syntra_core::records::QwenDaemonMode::Existing => Phase::QwenStart,
+            (AuthMethod::OpenCode(id), provider) if provider.is_opencode() && syntra_core::opencode::integration_id(id) => Phase::Terminal,
+            (AuthMethod::Agent(_), provider) if provider.uses_acp() => Phase::Initialize,
             (AuthMethod::Terminal, ProviderKind::Claude) | (AuthMethod::Device, ProviderKind::Codex) => Phase::Status(false),
-            (AuthMethod::Terminal, ProviderKind::ZCode) => Phase::Terminal,
+            (AuthMethod::Terminal, ProviderKind::ZCode | ProviderKind::Antigravity) => Phase::Terminal,
             (AuthMethod::Terminal, ProviderKind::Acp(agent)) if !matches!(agent, AcpAgent::DeepSeek | AcpAgent::Vibe) => Phase::Terminal,
             _ => {
                 self.emit(Update::Authentication { request, result: Status::Unsupported });
@@ -131,7 +137,7 @@ impl Engine {
             self.emit(Update::Authentication { request, result: Status::Changed });
             return;
         }
-        if login.scope.provider == ProviderKind::ANTIGRAVITY {
+        if login.scope.provider.is_opencode() || matches!(login.scope.provider, ProviderKind::Antigravity | ProviderKind::Qwen) {
             let connections: Vec<_> = self.processes.iter().filter_map(|(&id, p)| (p.scope == login.scope).then_some(id)).collect();
             for id in connections {
                 self.stop(id, DisconnectReason::Requested, String::new());
@@ -164,16 +170,19 @@ impl Engine {
         }
         let result = if login.phase == Phase::Terminal {
             login.deadline = self.now + Duration::from_secs(300);
-            let args = match provider {
-                ProviderKind::ZCode => vec!["login"],
+            let mut args = match provider {
+                ProviderKind::ZCode | ProviderKind::Antigravity => vec!["login"],
                 ProviderKind::Claude => vec!["auth", "login"],
                 ProviderKind::Codex => vec!["login", "--device-auth"],
                 ProviderKind::Acp(AcpAgent::OpenCode | AcpAgent::Devin | AcpAgent::Mimo) => vec!["auth", "login"],
-                ProviderKind::Acp(AcpAgent::MiniMax | AcpAgent::Grok | AcpAgent::Antigravity) => vec!["login"],
+                ProviderKind::Acp(AcpAgent::MiniMax | AcpAgent::Grok) => vec!["login"],
                 ProviderKind::Acp(_) => vec![],
             };
-            if provider == ProviderKind::ANTIGRAVITY && !scope.target.is_local() {
+            if provider == ProviderKind::Antigravity && !scope.target.is_local() {
                 plan.env.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), Some("true".into())));
+            }
+            if let AuthMethod::OpenCode(id) = &login.method {
+                args.push(id.as_str())
             }
             let launch = Launch { program: Program::Named(plan.program), cwd: plan.cwd, env: plan.env, args: args.into_iter().map(str::to_owned).collect() };
             let expected = login.executable.clone();
@@ -217,7 +226,7 @@ impl Engine {
         } else if a.phase == Phase::Terminal {
             if !success {
                 self.finish_auth(connection, Status::Failed);
-            } else if a.scope.provider.is_acp() || a.scope.provider == ProviderKind::ZCode {
+            } else if a.scope.provider.uses_acp() || a.scope.provider.is_opencode() || matches!(a.scope.provider, ProviderKind::ZCode | ProviderKind::Qwen) {
                 self.finish_auth(connection, Status::Recheck);
             } else if let Some(mut login) = self.auth.remove(&connection) {
                 login.phase = Phase::Status(true);
@@ -248,9 +257,10 @@ impl Engine {
         } else {
             match event {
                 Spawned { executable, .. } if executable != &a.executable => Some(Status::Changed),
+                Spawned { .. } if a.phase == Phase::QwenStart => self.send_login_frame(id, json!({"op":"login"})).err().map(|_| Status::Failed),
                 Spawned { .. } if a.phase == Phase::Initialize => {
                     let client = json!({"name":"syntra","version":env!("CARGO_PKG_VERSION")});
-                    let frame = if a.scope.provider.is_acp() {
+                    let frame = if a.scope.provider.uses_acp() {
                         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":client}})
                     } else {
                         json!({"id":1,"method":"initialize","params":{"clientInfo":client,"capabilities":{}}})
@@ -282,19 +292,54 @@ impl Engine {
 
     fn login_frame(&mut self, id: ConnectionId, v: Value) -> Option<Status> {
         let login = self.auth.get_mut(&id)?;
+        if login.scope.provider == ProviderKind::Qwen {
+            if v["type"] == "error" {
+                return Some(match v["code"].as_str() {
+                    Some("busy") => Status::Busy,
+                    Some("unsupported") => Status::Unsupported,
+                    Some("offline" | "daemon_lost") => Status::Offline,
+                    Some("expired") => Status::Expired,
+                    _ => Status::Failed,
+                });
+            }
+            if v["type"] != "login" {
+                return Some(Status::Failed);
+            }
+            if login.phase == Phase::QwenStart && v["status"] == "pending" {
+                let Some(url) = v["url"].as_str().filter(|url| syntra_core::records::QwenInventory::verification_url(url)).map(str::to_owned) else { return Some(Status::BrowserFailed) };
+                login.phase = Phase::QwenPending;
+                let port = self.ports.work.clone();
+                return self
+                    .pool
+                    .login_worker(id, move |cancel| {
+                        cancel.check()?;
+                        port.open_url(&url, cancel)
+                    })
+                    .err()
+                    .map(|_| Status::BrowserFailed);
+            }
+            return Some(match (&login.phase, v["status"].as_str()) {
+                (Phase::QwenPending, Some("authorized")) => Status::Recheck,
+                (_, Some("expired")) => Status::Expired,
+                (_, Some("denied")) => Status::Denied,
+                (_, Some("cancelled")) => Status::Cancelled,
+                (_, Some("offline")) => Status::Offline,
+                _ => Status::Failed,
+            });
+        }
         let result = &v["result"];
         let rpc = v["id"].as_u64();
         if let Some(error) = v.get("error") {
             return Some(login_failure(error));
         }
-        if let ProviderKind::Acp(agent) = login.scope.provider {
+        if login.scope.provider.uses_acp() {
             if v["jsonrpc"] != "2.0" {
                 return Some(Status::Unsupported);
             }
             match (&login.phase, rpc) {
                 (Phase::Initialize, Some(1)) => {
                     let AuthMethod::Agent(method) = &login.method else { return Some(Status::Unsupported) };
-                    if !syntra_providers::acp::auth_methods(result, agent).is_some_and(|m| m.iter().any(|(i, _)| i == method)) {
+                    if !syntra_providers::acp::auth_methods(result, login.scope.provider).is_some_and(|m| m.iter().any(|(i, _)| i == method)) {
                         return Some(Status::Changed);
                     }
                     login.phase = Phase::Start;

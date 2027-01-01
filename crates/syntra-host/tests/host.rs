@@ -1042,7 +1042,8 @@ fn qwen_npm_uses_node_and_never_executes_the_command_script() {
     assert!(node.is_absolute() && node.is_file());
     let package = temp.0.join("node_modules/@qwen-code/qwen-code");
     fs::create_dir_all(&package).unwrap();
-    fs::write(package.join("cli-entry.js"), "console.log(JSON.stringify(process.argv.slice(2)))").unwrap();
+    fs::write(package.join("package.json"), br#"{"name":"@qwen-code/qwen-code","bin":{"qwen":"cli-entry.js"}}"#).unwrap();
+    fs::write(package.join("cli-entry.js"), "console.log(process.argv[2] === '--version' ? '0.36.0' : JSON.stringify(process.argv.slice(2)))").unwrap();
     fs::write(
         temp.0.join("qwen.cmd"),
         r#"@exit /b 92
@@ -1055,7 +1056,7 @@ fn qwen_npm_uses_node_and_never_executes_the_command_script() {
     let path = std::env::join_paths([temp.0.as_path(), node.parent().unwrap()]).unwrap();
     plan.env.push(("Path".into(), Some(path.into_string().unwrap())));
     let id = host.spawn(plan);
-    assert!(matches!(next(&rx),HostEvent::Spawned{process,executable,..} if process==id && std::path::Path::new(executable.as_str())==node));
+    assert!(matches!(next(&rx),HostEvent::Spawned{process,executable,..} if process==id && std::path::Path::new(executable.as_str())==package.join("cli-entry.js")));
     assert!(matches!(next(&rx),HostEvent::Line{bytes,..} if bytes==br#"["--acp"]"#));
     assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), .. }));
     shutdown(&host, &rx);

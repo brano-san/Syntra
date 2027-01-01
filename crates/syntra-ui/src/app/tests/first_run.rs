@@ -258,7 +258,7 @@ fn sending_before_the_catalogue_explains_the_wait_and_keeps_the_draft() {
         a.event(Event::Text("early".into()), &mut cx);
         key(&mut a, &mut cx, Key::Enter, Mods::NONE);
         assert!(a.popup.is_none());
-        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::ModelsLoading));
+        assert_eq!(a.notification_host.toast.as_ref().unwrap().0, a.lang().t(L::ModelsLoading));
         assert_eq!(a.chats[&id].editor.draft.text, "early");
         assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_))));
     }
@@ -412,7 +412,7 @@ fn a_pasted_file_is_forgotten_when_the_project_choice_is_cancelled() {
             a.event(Event::Focus(false), &mut cx);
         }
         assert!(a.popup.is_none() && a.waiting_attachments.is_empty());
-        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::AttachCancelled));
+        assert_eq!(a.notification_host.toast.as_ref().unwrap().0, a.lang().t(L::AttachCancelled));
         a.event(Event::Text("another request".into()), &mut cx);
         a.run(Action::Pick(id, Choice::Workspace(ProjectId(1), WorkspaceId(11))), Rect::default(), &mut cx);
         a.flush_window(&mut cx);
@@ -441,7 +441,7 @@ fn a_pasted_file_is_attached_once_after_the_project_is_chosen() {
     let mut cx = Window::default();
     paste_file(&mut a, &mut cx);
     assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Select(id, Selector::Project));
-    assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::AttachAfterProject));
+    assert_eq!(a.notification_host.toast.as_ref().unwrap().0, a.lang().t(L::AttachAfterProject));
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::AttachFiles { .. })));
     for expected in [1, 0] {
         a.run(Action::Pick(id, Choice::Workspace(ProjectId(1), WorkspaceId(11))), Rect::default(), &mut cx);
@@ -525,16 +525,16 @@ fn background_failures_are_named_and_stay_visible_together() {
         assert!(alerts[1].1.bottom() < alerts[0].1.y);
         a.update(Update::Failure { session: Some(current), message: "own failure".into() });
         settle(&mut a);
-        assert_eq!(a.toast.as_ref().unwrap().0, "own failure");
+        assert_eq!(a.notification_host.toast.as_ref().unwrap().0, "own failure");
         for i in 0..5 {
             a.update(Update::Failure { session: Some(ids[0]), message: format!("error {i}") });
         }
         settle(&mut a);
-        assert_eq!(a.failures.len(), 3);
+        assert_eq!(a.notification_host.failures.len(), 3);
         let expired = Instant::now() - Duration::from_millis(1);
-        a.failures.iter_mut().for_each(|(.., until)| *until = expired);
-        a.toast = None;
+        a.notification_host.failures.iter_mut().for_each(|(.., until)| *until = expired);
+        a.notification_host.toast = None;
         frame(&mut a, 1280.);
-        assert!(a.failures.is_empty() && !a.surface.tree.nodes.iter().any(|n| n.role == Role::Alert));
+        assert!(a.notification_host.failures.is_empty() && !a.surface.tree.nodes.iter().any(|n| n.role == Role::Alert));
     }
 }

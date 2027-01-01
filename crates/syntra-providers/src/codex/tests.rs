@@ -60,7 +60,7 @@ fn send() -> AgentCommand {
         message: "client".into(),
         text: "hello".into(),
         attachments: vec![],
-        settings: ProviderSettings { resume_window: None, awaiting_catalog: false, model: Some("m".into()), effort: Some("low".into()), permissions: PermissionMode::AcceptEdits, fast: false },
+        settings: ProviderSettings { opencode_agent: None, resume_window: None, awaiting_catalog: false, model: Some("m".into()), effort: Some("low".into()), permissions: PermissionMode::AcceptEdits, fast: false },
     }
 }
 

@@ -19,6 +19,14 @@ pub enum Provider {
     Codex,
 }
 
+pub fn codex_version() -> &'static str {
+    if std::env::current_exe().is_ok_and(|path| path.with_file_name(".syntra-lab-old-codex").is_file()) {
+        "0.176.0"
+    } else {
+        "0.177.4"
+    }
+}
+
 pub fn executable(provider: Provider) -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     run(provider, &args.iter().map(String::as_str).collect::<Vec<_>>())

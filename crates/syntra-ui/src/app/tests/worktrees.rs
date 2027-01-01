@@ -175,7 +175,7 @@ fn a_running_copy_can_be_reopened_and_cancelled_once() {
     assert_eq!(a.take_effects(), [Effect::CancelUtility(request)]);
     a.utility_result(request, Err(syntra_core::git::COPY_CANCELLED.into()));
     assert!(a.popup.is_none() && a.folders.is_empty());
-    assert_eq!(a.toast.as_ref().unwrap().0, syntra_core::phrase::pick(syntra_core::git::COPY_CANCELLED, true));
+    assert_eq!(a.notification_host.toast.as_ref().unwrap().0, syntra_core::phrase::pick(syntra_core::git::COPY_CANCELLED, true));
     assert!(!a.creating_copy());
 }
 
@@ -196,7 +196,7 @@ fn lost_creation_reply_offers_manual_recovery_without_repeating_checkout() {
     let effects = a.take_effects();
     let [Effect::Utility { request, operation: Utility::Worktree(_), .. }] = effects.as_slice() else { panic!() };
     a.utility_result(*request, Err(String::new()));
-    assert!(a.toast.as_ref().unwrap().0.contains("Git"));
+    assert!(a.notification_host.toast.as_ref().unwrap().0.contains("Git"));
     dispatch(&mut a);
     a.take_effects();
     let path = if cfg!(windows) { "D:/Projects/Syntra-test" } else { "/Projects/Syntra-test" };
@@ -205,7 +205,7 @@ fn lost_creation_reply_offers_manual_recovery_without_repeating_checkout() {
     let request = verify(&mut a, &source, &tree);
     a.update(Update::GitData { request, data: Err("Git is missing".into()) });
     a.drain();
-    assert_eq!(a.toast.as_ref().unwrap().0, "Git is missing");
+    assert_eq!(a.notification_host.toast.as_ref().unwrap().0, "Git is missing");
     assert!(a.popup.as_ref().unwrap().entries.iter().any(|row| row.name == a.lang().t(L::TreeVerify)));
     assert!(a.take_effects().is_empty());
     load(&mut a, &source, project, &tree);
@@ -401,7 +401,7 @@ fn a_stopped_creation_names_the_copy_that_stays_on_disk() {
         let request = create(&mut a, id, "topic");
         a.reveal(owner, None);
         a.utility_result(request, Err(detail.into()));
-        let toast = &a.toast.as_ref().unwrap().0;
+        let toast = &a.notification_host.toast.as_ref().unwrap().0;
         assert!(toast.ends_with(&expected), "{toast}");
     }
 }

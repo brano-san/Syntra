@@ -25,7 +25,6 @@ pub(crate) struct Tween {
     start: Option<(Instant, f32)>,
 }
 impl Tween {
-    #[cfg(test)]
     pub(super) fn value(&self) -> f32 {
         self.shown
     }
@@ -74,7 +73,6 @@ pub(super) struct Transitions {
     pub(super) work_rows: WorkingRows,
     projects: HashMap<ProjectId, Tween>,
     popup: Option<(u64, Instant)>,
-    toast: Option<(Instant, Instant)>,
 }
 
 impl Transitions {
@@ -186,25 +184,6 @@ impl Transitions {
             let t = progress(ui, since, REVEAL);
             ui.gfx.dl.fade(first, 0.55 + 0.45 * t);
         }
-    }
-
-    pub(super) fn toast<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, until: Instant) -> (f32, f32) {
-        if self.toast.is_none_or(|(end, _)| end != until) {
-            self.toast = Some((until, ui.now));
-        }
-        let entry = self.toast.map_or(1., |(_, since)| progress(ui, since, REVEAL));
-        let exit = if let Some(since) = until.checked_sub(Duration::from_millis(150)).filter(|_| ui.animate) {
-            if ui.now < since {
-                ui.wake_in(since - ui.now);
-                0.
-            } else {
-                progress(ui, since, 150)
-            }
-        } else {
-            0.
-        };
-        let opacity = entry * (1. - exit);
-        ((10. * ui.scale * (1. - opacity)).round(), opacity)
     }
 }
 

@@ -46,6 +46,9 @@ fn feedback35_acp_histories_are_read_only_imported_without_cli_or_live_owner() {
         };
         s.wait("one saved chat", |t| count(t, Role::ToggleButton, title) == 1);
         s.click(Role::ToggleButton, title);
+        if agent == AcpAgent::Qwen {
+            s.shot("qwen-import-selected");
+        }
         s.click(Role::Button, "Import selected");
         s.wait_text("1 imported");
         assert_eq!(fs::read_to_string(root.join(path)).unwrap(), data);

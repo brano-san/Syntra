@@ -2,6 +2,8 @@ use super::*;
 use crate::process::{Exit, Tree};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering};
+mod opencode;
+mod qwen_bridge;
 #[cfg(test)]
 mod tests;
 
@@ -184,15 +186,20 @@ fn guard_claude_window(executable: &str, launch: &mut Launch) {
 }
 
 fn supervise(process: ProcessId, (mut launch, refresh_path): (Launch, bool), out: &Outbox, shared: Arc<Shared>, wake: Receiver<()>, kill: Receiver<()>, settled: &mut bool) -> Result<(), HostError> {
+    let existing_only = launch.args.get(1).is_some_and(|mode| mode == "existing");
+    let qwen = qwen::managed(&mut launch)?;
+    let native = launch.opencode_native();
     let own_path = resolve::own_path(&launch.env);
     let executable = resolve::prepare_default(&mut launch, refresh_path).map_err(|mut error| {
         let provider = match &launch.program {
-            Program::Named(name) => Some(name.strip_suffix(".exe").unwrap_or(name)).filter(|name| matches!(*name, "claude" | "codex" | "zcode" | "agy")),
+            Program::Named(name) => Some(name.strip_suffix(".exe").unwrap_or(name)).filter(|name| matches!(*name, "claude" | "codex" | "zcode" | "agy" | "qwen" | "opencode")),
             Program::Path(_) => None,
         };
         if let Some(name) = provider.filter(|_| out.version >= 11) {
             error.kind = match error.kind {
-                HostErrorKind::NotFound if matches!(error.message.as_str(), "codex not found on PATH" | "claude not found on PATH" | "zcode not found on PATH" | "agy not found on PATH") => HostErrorKind::CliMissing(resolve::install_tools(name, own_path)),
+                HostErrorKind::NotFound if matches!(error.message.as_str(), "codex not found on PATH" | "claude not found on PATH" | "zcode not found on PATH" | "agy not found on PATH" | "qwen not found on PATH" | "opencode not found on PATH") => {
+                    HostErrorKind::CliMissing(resolve::install_tools(name, own_path))
+                }
                 HostErrorKind::ForeignExecutable => HostErrorKind::CliForeign(resolve::install_tools(name, own_path)),
                 kind => kind,
             };
@@ -212,17 +219,25 @@ fn supervise(process: ProcessId, (mut launch, refresh_path): (Launch, bool), out
     if shared.state().stop.is_some() {
         return Err(HostError::cancelled());
     }
-    let mut tree = Tree::start(&executable, &launch, false, false)?;
+    if qwen {
+        return qwen_bridge::supervise(process, (launch, executable, existing_only), out, shared, wake, kill, settled);
+    }
+    let managed = native.then(|| opencode::Managed::prepare(&mut launch)).transpose()?;
+    let mut tree = Tree::start(&executable, &launch, native, false)?;
     *settled = false;
     let _registration = out.usage.register(process, &tree);
     let missing = || io::Error::other("missing child pipe");
-    let stdin = tree.child.stdin.take().ok_or_else(missing)?;
     let stdout = tree.child.stdout.take().ok_or_else(missing)?;
-    let stderr = tree.child.stderr.take().ok_or_else(missing)?;
+    let pipes = if let Some(server) = &managed {
+        server.connect(stdout, tree.pid, shared.clone(), &kill)?
+    } else {
+        Pipes { stdin: Box::new(tree.child.stdin.take().ok_or_else(missing)?), stdout: Box::new(stdout), stderr: Box::new(tree.child.stderr.take().ok_or_else(missing)?) }
+    };
+    let Pipes { stdin, stdout, stderr } = pipes;
     let (abort, stopped) = bounded(0);
     let (done, drain) = bounded(3);
     let (start, started) = bounded::<()>(3);
-    for (pipe, reader) in [(Pipe::Stdout, Box::new(stdout) as Box<dyn Read + Send>), (Pipe::Stderr, Box::new(stderr))] {
+    for (pipe, reader) in [(Pipe::Stdout, stdout), (Pipe::Stderr, stderr)] {
         let (tx, shared, stopped, done, started) = (out.bulk.clone(), shared.clone(), stopped.clone(), done.clone(), started.clone());
         thread::Builder::new().name("host-output".into()).spawn(move || {
             if started.recv().is_err() {
@@ -272,6 +287,7 @@ fn supervise(process: ProcessId, (mut launch, refresh_path): (Launch, bool), out
         }
     };
     shared.state().closed = true;
+    drop(managed);
     let _ = shared.wake.try_send(());
     let until = Instant::now() + Duration::from_millis(400);
     let mut truncated = false;
@@ -288,4 +304,10 @@ fn supervise(process: ProcessId, (mut launch, refresh_path): (Launch, bool), out
     drop(abort);
     *settled = out.notify(FromHost::Exited { process, code: exit.code, signal: exit.signal, truncated, cleanup: exit.cleanup }).is_ok();
     Ok(())
+}
+
+struct Pipes {
+    stdin: Box<dyn Write + Send>,
+    stdout: Box<dyn Read + Send>,
+    stderr: Box<dyn Read + Send>,
 }

@@ -42,14 +42,14 @@ pub struct SavedLogin {
 
 impl crate::records::Settings {
     pub fn default_login(&self, provider: ProviderKind, target: &Target) -> Option<u64> {
-        if provider.is_acp() {
+        if !provider.supports_profiles() {
             return None;
         }
         self.logins.iter().find(|p| p.scope.provider == provider && &p.scope.target == target && p.preferred).and_then(|p| p.scope.login)
     }
 
     pub fn accepts_login(&self, scope: &QuotaScope) -> bool {
-        scope.login.is_none() || !scope.provider.is_acp() && self.logins.iter().any(|entry| entry.scope == *scope)
+        scope.login.is_none() || scope.provider.supports_profiles() && self.logins.iter().any(|entry| entry.scope == *scope)
     }
 }
 
@@ -63,7 +63,7 @@ impl QuotaScope {
     pub fn config_dir(&self) -> Option<String> {
         let id = self.login?;
         let name = match self.provider {
-            ProviderKind::Acp(_) => return None,
+            ProviderKind::Antigravity | ProviderKind::Acp(_) => return None,
             ProviderKind::ZCode => "zcode",
             ProviderKind::Codex => "codex",
             ProviderKind::Claude => "claude",
@@ -73,7 +73,7 @@ impl QuotaScope {
 
     pub fn home_var(&self) -> &'static str {
         match self.provider {
-            ProviderKind::Acp(_) => "",
+            ProviderKind::Antigravity | ProviderKind::Acp(_) => "",
             ProviderKind::ZCode => "ZCODE_DATA_BASE_DIR",
             ProviderKind::Codex => "CODEX_HOME",
             ProviderKind::Claude => "CLAUDE_CONFIG_DIR",
@@ -96,7 +96,7 @@ impl QuotaScope {
 
     fn overrides(&self) -> &'static [&'static str] {
         match self.provider {
-            ProviderKind::Acp(_) => &[],
+            ProviderKind::Antigravity | ProviderKind::Acp(_) => &[],
             ProviderKind::ZCode => {
                 &["ZCODE_CREDENTIALS_FILE", "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE", "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", "ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE", "ZCODE_HOME", "ZAI_API_KEY", "ZHIPUAI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
             }
@@ -122,6 +122,7 @@ impl QuotaScope {
         let login = match self.provider {
             ProviderKind::Acp(a) => return a.login_command(),
             ProviderKind::ZCode => "zcode login",
+            ProviderKind::Antigravity => "agy login",
             ProviderKind::Codex => "codex login",
             ProviderKind::Claude => "claude auth login",
         };

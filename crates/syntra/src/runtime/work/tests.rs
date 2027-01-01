@@ -128,7 +128,7 @@ fn confirmed_project_images_keep_their_path_below_the_real_root() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let resolved = stat(&Disk, &Target::Local, real.to_str().unwrap().into(), None, &Cancellation::default()).unwrap().path;
-    let file = |base: &Path, path: &Path| image_file(&Disk, &Target::Local, base.to_str().unwrap(), path.to_str().unwrap(), 64, &Cancellation::default()).and_then(ImageAccess::inside).map(|(root, name, _)| (root.path.to_string(), name.replace('\\', "/")));
+    let file = |base: &Path, path: &Path| image_file(&Disk, &Target::Local, base.to_str().unwrap(), path.to_str().unwrap(), 64, &Cancellation::default()).map(|(root, name, _)| (root.path.to_string(), name.replace('\\', "/")));
     for (base, path) in [(&link, link.join("Art/one.png")), (&link, real.join("Art/one.png")), (&real, link.join("Art/one.png")), (&link, "Art/one.png".into())] {
         let (root, name) = file(base, &path).unwrap();
         assert!(root == resolved || root == real.to_str().unwrap(), "{root}");

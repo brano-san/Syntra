@@ -16,6 +16,20 @@ On Linux and WSL, reading the login-shell PATH is limited to two seconds. After 
 
 The host remembers the PATH and the launcher selected for each provider. An ordinary start reuses that launcher without another version probe. **Check installation** refreshes the PATH, verifies the launcher and selects again if the file disappeared, stopped responding or came from the fallback PATH.
 
+## Provider update notices
+
+Syntra checks enabled CLIs at startup and once a day while open. Checks run serially in connected environments using the default installation for each provider and target. They use the maintenance worker and a bounded `--version` probe. A check never starts an ACP session, installs packages or sends the installed version to a registry. Settings → Providers controls these checks independently once the user selects a preference. Until then, they follow the Syntra update preference.
+
+The notice shows the environment and both versions. Later dismisses that release for that provider and target until restart. Open settings selects the same installation. Only verified installation methods can offer an update inside Syntra, and the user still confirms it. Missing binaries, ambiguous version output and unavailable metadata produce no notice.
+
+Codex uses the CLI package that supplies app-server. Claude Code uses its configured release channel. ZCode uses the CLI manifest at the published desktop tag. Antigravity uses the platform manifest. Other ACP providers use their ACP registry entry or a named npm package. Registry metadata can lag vendor releases. Stable installations never receive preview offers.
+
+Syntra also compares the installed CLI with its support baseline. A version below the baseline gets a higher-priority warning even when release metadata is unavailable. With online checks disabled, host protocol 14 supports a local-only `CliVersion` request for detected providers. Older hosts decline that request. The check never substitutes a protocol version for a CLI version. Protocol negotiation and feature-specific capability checks still determine which operations are allowed. A warning alone never disconnects a chat.
+
+The baselines in [ProviderKind::cli_support](../../crates/syntra-core/src/maintenance.rs) reflect the versions used for the integration. See the [provider matrix](agent-matrix.md), [Codex and Claude checks](slash-commands.md), [ZCode](zcode.md) and [Antigravity](antigravity.md). For experimental agents without a tested CLI, the baseline is the catalog or package version reviewed during integration. MiMo uses the first package version checked by Syntra, 0.1.18. These are support targets. Older releases may still work. ZCode Desktop may ship a newer CLI than the latest GitHub release. Syntra never offers an older package or suggests an update below the baseline.
+
+When adding a provider, extend the exhaustive `ProviderKind::cli_support` match in `syntra-core/src/maintenance.rs`. Supply both a minimum CLI version and a release feed. Verify that the feed and CLI use the same version scheme. Cover actual version output and release identity in the host fixtures and run the UI provider update tests. The UI enumerates enabled providers automatically.
+
 ## Verification matrix
 
 The Windows checks used installed CLI processes and isolated synthetic HTTP responses. The Windows Desktop-only scenario used a fixture, then added a simulated CLI outside the process PATH and rechecked without restarting. The installed Windows profile had both the GUI and standalone CLIs. No clean-machine installer or external account was tested.
@@ -25,7 +39,7 @@ The Windows checks used installed CLI processes and isolated synthetic HTTP resp
 | [Claude Code](https://code.claude.com/docs/en/cli-reference) | `claude` with stream-json input and output | Real npm CLI 2.1.358. Windows package Claude 20.3155.1.0 registered `claude-desktop.exe` and helper aliases, with no public `claude.exe` CLI alias. Its GUI executable was identified without launching it. |
 | [Codex](https://github.com/openai/codex) | `codex app-server` | Real npm CLI 0.177.4 and `app/resources/codex.exe` 0.180.0-alpha.5.1 in OpenAI.Codex 26.1218.14179.0 completed local test turns. The observed package layout may change. |
 | [OpenCode](https://opencode.ai/docs/cli/acp/) | `opencode acp` | Fixture, PATH and `~/.opencode/bin` lookup |
-| [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/developers/architecture/) | `qwen --acp` | Fixture, native and recognized npm entry point support |
+| [Qwen Code Preview](qwen.md) | `qwen serve` | Official npm 0.36.0, local HTTP and SSE, Windows loopback model, resume after restart |
 | [Kimi Code](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/ides) | `kimi acp` | Fixture, native and recognized npm entry point support |
 | [Mistral Vibe](https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides) | `vibe-acp` | Fixture, PATH and user bins |
 | [Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp/) | `agy acp` | Fixture, PATH and [Windows local agy/bin](https://antigravity.google/docs/cli/troubleshooting/) |

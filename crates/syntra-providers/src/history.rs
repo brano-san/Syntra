@@ -16,6 +16,7 @@ mod agents;
 mod chain;
 mod redaction;
 pub mod antigravity;
+pub mod qwen;
 pub mod zcode;
 use redaction::visible;
 #[cfg(test)]
@@ -41,11 +42,13 @@ pub enum Format {
     Vibe,
     ZCode,
     Antigravity,
+    OpenCode,
 }
 
 pub fn capability(provider: ProviderKind) -> Capability {
     match provider {
-        ProviderKind::ANTIGRAVITY => crate::acp::antigravity::AntigravityAdapter::history(),
+        ProviderKind::Acp(AcpAgent::OpenCode) => crate::opencode::OpenCode::history(),
+        ProviderKind::Antigravity => crate::acp::antigravity::AntigravityAdapter::history(),
         ProviderKind::Acp(AcpAgent::Qwen) => Capability::Local { format: Format::Qwen, resume: Resume::NewThread },
         ProviderKind::Acp(AcpAgent::Kimi) => Capability::Local { format: Format::Kimi, resume: Resume::NewThread },
         ProviderKind::Acp(AcpAgent::Vibe) => Capability::Local { format: Format::Vibe, resume: Resume::NewThread },
@@ -70,7 +73,7 @@ pub enum Issue {
 impl Format {
     pub fn location(self) -> (&'static str, &'static str, &'static [&'static str]) {
         match self {
-            Self::Antigravity => ("", "", &[]),
+            Self::Antigravity | Self::OpenCode => ("", "", &[]),
             Self::ZCode => ("ZCODE_DATA_BASE_DIR", ".zcode", &[]),
             Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude", &["projects"]),
             Self::Codex => ("CODEX_HOME", ".codex", &["sessions", "archived_sessions"]),
@@ -108,7 +111,8 @@ impl Format {
         let provider = match self {
             Self::Claude => ProviderKind::Claude,
             Self::ZCode => ProviderKind::ZCode,
-            Self::Antigravity => ProviderKind::ANTIGRAVITY,
+            Self::Antigravity => ProviderKind::Antigravity,
+            Self::OpenCode => ProviderKind::Acp(AcpAgent::OpenCode),
             Self::Codex => ProviderKind::Codex,
             Self::Qwen => ProviderKind::Acp(AcpAgent::Qwen),
             Self::Kimi => ProviderKind::Acp(AcpAgent::Kimi),
@@ -262,7 +266,7 @@ impl Parser {
     }
 
     pub fn line(&mut self, line: &[u8]) -> Result<(), Issue> {
-        if matches!(self.format, Format::ZCode | Format::Antigravity) {
+        if matches!(self.format, Format::ZCode | Format::Antigravity | Format::OpenCode) {
             return Err(Issue::Invalid);
         }
         self.lines += 1;
@@ -278,7 +282,7 @@ impl Parser {
         };
         let at = self.activity(&raw);
         let kind = field(&raw, "type").unwrap_or_default();
-        if self.preview.provider.is_acp() {
+        if matches!(self.format, Format::Qwen | Format::Kimi | Format::Vibe) {
             return self.agent_line(kind, &raw);
         }
         let codex = self.format == Format::Codex;
@@ -555,6 +559,11 @@ impl Parser {
                 }
             }
             let kind = match title.as_str() {
+                "write_file" if self.format == Format::Qwen => OperationKind::Create,
+                "edit" if self.format == Format::Qwen => OperationKind::Edit,
+                "run_shell_command" if self.format == Format::Qwen => OperationKind::Command,
+                "grep_search" | "glob" if self.format == Format::Qwen => OperationKind::Search,
+                "agent" if self.format == Format::Qwen => OperationKind::SpawnAgent,
                 "Bash" | "exec_command" | "shell" | "shell_command" | "write_stdin" => OperationKind::Command,
                 "Read" | "read_file" | "view_image" => OperationKind::Read,
                 "list_dir" => OperationKind::List,
@@ -592,7 +601,7 @@ impl Parser {
 
     pub fn preview_directory(&self) -> Option<&str> {
         let directory = &self.preview.source.directory;
-        (!directory.is_empty() && (!self.preview.provider.is_acp() || self.preview.count != Some(0))).then_some(directory)
+        (!directory.is_empty() && (!matches!(self.format, Format::Qwen | Format::Kimi | Format::Vibe) || self.preview.count != Some(0))).then_some(directory)
     }
 
     pub fn content_bytes(&self) -> usize {
@@ -625,7 +634,7 @@ impl Parser {
         if self.mixed || key.is_empty() || !self.preview.file.path.ends_with(&self.format.suffix(key)) {
             return Err(Issue::Invalid);
         }
-        if self.preview.provider.is_acp() {
+        if matches!(self.format, Format::Qwen | Format::Kimi | Format::Vibe) {
             self.finish_agent()?;
         }
         if self.format == Format::Claude {

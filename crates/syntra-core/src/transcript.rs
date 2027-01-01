@@ -1024,6 +1024,17 @@ impl Transcript {
         }
     }
 
+    pub(crate) fn index_interrupted_reply(&mut self, reply: &crate::records::OpenCodeReply) {
+        if reply.block.0 >= self.next || self.index.contains_key(&slot(Domain::Message, &reply.key)) || self.live.contains_key(&reply.block.0) {
+            return;
+        }
+        self.index.insert(slot(Domain::Message, &reply.key), reply.block);
+        self.settled_keys.push_back(slot(Domain::Message, &reply.key));
+        if !reply.complete {
+            self.cut.insert(reply.block.0, Some((reply.at_ms, reply.revision)));
+        }
+    }
+
     pub fn text_finished(&mut self, at_ms: i64, key: &NativeId, full: &str) {
         let at = slot(Domain::Message, key);
         self.pending_text.remove(&at);

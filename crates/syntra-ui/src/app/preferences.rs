@@ -15,7 +15,7 @@ pub(super) use providers::FieldKind;
 use providers::Value;
 mod shortcuts;
 mod updates;
-pub(super) use updates::{failure as update_failure, progress as update_progress, recovery as update_recovery};
+pub(super) use updates::{failure as update_failure, recovery as update_recovery};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) enum Page {
@@ -277,6 +277,7 @@ pub(super) enum Setting {
     Limits,
     AutoRefresh,
     AutoUpdates,
+    ProviderUpdates,
     Notes(usize),
     Update(syntra_core::update::Request),
     Countdown,
@@ -577,7 +578,14 @@ impl App {
                 return;
             }
             AutoUpdates if self.updates.managed => return,
-            AutoUpdates => v.auto_updates = !v.auto_updates,
+            AutoUpdates => {
+                v.auto_updates = !v.auto_updates;
+                self.schedule_provider_checks();
+            }
+            ProviderUpdates => {
+                v.provider_updates = Some(!v.check_provider_updates());
+                self.schedule_provider_checks();
+            }
             Update(request) => return self.request_update(request),
             Pick(Select::LimitPolicy, n) => {
                 v.limit_policy = match n {
@@ -631,8 +639,14 @@ impl App {
                 self.preferences.menu = None;
                 return true;
             }
+            let server = kind == Select::Provider(FieldKind::OpenCodeServer);
             match k {
                 Key::Escape => self.preferences.menu = None,
+                Key::Up | Key::Left if server => self.preferences.menu = Some((kind, selected.saturating_sub(1))),
+                Key::Down | Key::Right | Key::Tab if server => {
+                    let last = self.preferences.choices.iter().rposition(|(_, v)| !matches!(v, Value::NoAction)).unwrap_or_default();
+                    self.preferences.menu = Some((kind, (selected + 1).min(last)));
+                }
                 Key::Up | Key::Left => self.preferences.menu = Some((kind, (selected + n - 1) % n)),
                 Key::Down | Key::Right | Key::Tab => self.preferences.menu = Some((kind, (selected + 1) % n)),
                 Key::Enter | Key::Space if !repeat => self.setting(Setting::Pick(kind, selected)),

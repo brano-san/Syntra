@@ -3,6 +3,79 @@ use serde::{Deserialize, Serialize};
 
 pub const NPM_STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+#[derive(Clone, Copy, Debug)]
+pub enum Feed {
+    Codex,
+    Claude,
+    Antigravity,
+    ZCode,
+    OpenCode,
+    Registry(&'static str),
+    Package(&'static str, &'static str),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CliSupport {
+    pub minimum: &'static str,
+    pub feed: Feed,
+}
+
+pub fn supported_opencode_version(text: &str) -> bool {
+    let provider = ProviderKind::Acp(AcpAgent::OpenCode);
+    version(text).is_some() && !provider.cli_below_minimum(text)
+}
+
+impl ProviderKind {
+    pub fn update_name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex CLI",
+            Self::ZCode => "ZCode CLI",
+            _ => self.display_name(),
+        }
+    }
+
+    pub fn cli_support(self) -> CliSupport {
+        let (minimum, feed) = match self {
+            Self::Codex => ("0.177.4", Feed::Codex),
+            Self::Claude => ("2.1.347", Feed::Claude),
+            Self::ZCode => ("0.18.4", Feed::ZCode),
+            Self::Antigravity => ("1.6.7", Feed::Antigravity),
+            Self::Acp(agent) => match agent {
+                AcpAgent::OpenCode => ("2.7.0", Feed::OpenCode),
+                AcpAgent::Qwen => ("0.36.0", Feed::Package("@qwen-code/qwen-code", "qwen")),
+                AcpAgent::Kimi => ("2.11.1", Feed::Registry("kimi-code")),
+                AcpAgent::Vibe => ("3.2.8", Feed::Registry("mistral-vibe")),
+                AcpAgent::Devin => ("3000.18.13", Feed::Registry("devin")),
+                AcpAgent::Grok => ("1.0.122", Feed::Registry("grok-build")),
+                AcpAgent::Mimo => ("0.1.18", Feed::Package("@mimo-ai/cli", "mimo")),
+                AcpAgent::MiniMax => ("0.9.3", Feed::Registry("minimax-code")),
+                AcpAgent::DeepSeek => ("0.4.0-rc.1", Feed::Package("@deepseek-ai/dsh", "dsh")),
+                AcpAgent::Muse => ("1.5.5", Feed::Registry("muse-code")),
+            },
+        };
+        CliSupport { minimum, feed }
+    }
+
+    pub fn cli_below_minimum(self, installed: &str) -> bool {
+        let minimum = self.cli_support().minimum;
+        matches!((cli_version(installed), cli_version(minimum)), (Some(actual), Some(required)) if actual < required)
+    }
+}
+
+fn cli_version(text: &str) -> Option<([u32; 3], u8, u32)> {
+    if let Some(stable) = version(text) {
+        return Some((stable, 3, 0));
+    }
+    let (tag, base, number) = preview_version(text)?;
+    let rank = match tag {
+        "alpha" => 0,
+        "beta" => 1,
+        "rc" => 2,
+        _ => return None,
+    };
+    Some((base, rank, number))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum AntigravityHealth {
     Ready,
@@ -81,11 +154,33 @@ pub struct Report {
 }
 
 impl Report {
+    pub fn requires_update(&self, provider: ProviderKind) -> bool {
+        self.installed.as_deref().is_some_and(|v| provider.cli_below_minimum(v))
+    }
+
     pub fn available(&self) -> bool {
+        if self.method == Method::Other && self.ticket.is_none() {
+            if let Some((channel, base, number)) = self.installed.as_deref().and_then(preview_version) {
+                if self.channel.as_deref() != Some(channel) {
+                    return false;
+                }
+                return self.latest.as_deref().is_some_and(|latest| version(latest).is_some_and(|stable| stable >= base) || preview_version(latest).is_some_and(|(tag, release, revision)| tag == channel && (release, revision) > (base, number)));
+            }
+        }
         let installed = self.installed.as_deref().and_then(version);
         let latest = self.latest.as_deref().and_then(version);
         matches!((installed, latest), (Some(old), Some(new)) if old < new)
     }
+}
+
+pub fn preview_version(text: &str) -> Option<(&'static str, [u32; 3], u32)> {
+    let (base, suffix) = text.split_once('-')?;
+    let (tag, number) = suffix.split_once('.')?;
+    let tag = ["rc", "beta", "alpha"].into_iter().find(|candidate| *candidate == tag)?;
+    if number.len() > 1 && number.starts_with('0') || !number.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((tag, version(base)?, number.parse().ok()?))
 }
 
 pub fn codex_supports_177(version: &str) -> bool {
@@ -107,6 +202,7 @@ pub fn version(text: &str) -> Option<[u32; 3]> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Operation {
+    Version,
     Inspect,
     Install(Installer, String),
     Update(Box<Ticket>),
@@ -125,15 +221,15 @@ impl Installer {
 
     pub fn command(self, provider: ProviderKind, windows: bool) -> Option<&'static str> {
         match (self, provider, windows) {
-            (Self::Official, ProviderKind::Acp(AcpAgent::Antigravity), true) => Some("irm https://antigravity.google/cli/install.ps1 | iex"),
-            (Self::Official, ProviderKind::Acp(AcpAgent::Antigravity), false) => Some("curl -q -fsSL --proto =https https://antigravity.google/cli/install.sh | bash"),
+            (Self::Official, ProviderKind::Antigravity, true) => Some("irm https://antigravity.google/cli/install.ps1 | iex"),
+            (Self::Official, ProviderKind::Antigravity, false) => Some("curl -q -fsSL --proto =https https://antigravity.google/cli/install.sh | bash"),
             (Self::Official, ProviderKind::Codex, true) => Some("irm https://chatgpt.com/codex/install.ps1 | iex"),
             (Self::Official, ProviderKind::Claude, true) => Some("irm https://claude.ai/install.ps1 | iex"),
             (Self::Official, ProviderKind::Codex, false) => Some("curl -q -fsSL --proto =https https://chatgpt.com/codex/install.sh | sh"),
             (Self::Official, ProviderKind::Claude, false) => Some("curl -q -fsSL --proto =https https://claude.ai/install.sh | bash"),
             (Self::WinGet, ProviderKind::Codex, true) => Some("winget install --id OpenAI.Codex --exact --source winget --no-upgrade --disable-interactivity"),
             (Self::WinGet, ProviderKind::Claude, true) => Some("winget install --id Anthropic.ClaudeCode --exact --source winget --no-upgrade --disable-interactivity"),
-            (Self::Npm, ProviderKind::Claude | ProviderKind::Codex, _) => provider.install_command(),
+            (Self::Npm, _, _) => provider.install_command(),
             _ => None,
         }
     }
@@ -144,7 +240,7 @@ pub fn desktop_url(provider: ProviderKind) -> Option<&'static str> {
         ProviderKind::Claude => Some("https://claude.com/download"),
         ProviderKind::Codex => Some("https://developers.openai.com/codex/app/"),
         ProviderKind::ZCode => Some("https://zcode.z.ai/en/docs/install"),
-        ProviderKind::Acp(_) => None,
+        ProviderKind::Antigravity | ProviderKind::Acp(_) => None,
     }
 }
 

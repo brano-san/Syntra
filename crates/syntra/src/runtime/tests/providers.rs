@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn ollama_host_timeout_clears_the_pending_operation_without_retrying() {
+    use syntra_core::event::AcpAgent;
+    use syntra_core::opencode::{Failure, Task};
+    let (mut e, log) = engine();
+    e.settings.acp.insert(AcpAgent::OpenCode);
+    e.connect(Target::Local);
+    ready(&mut e);
+    e.effect(Effect::LocalModels { target: Target::Local, request: 91, task: Task::Load("timeout:latest".into(), None), port: 0 });
+    let done = e.pool.results.recv_timeout(Duration::from_secs(3)).unwrap();
+    e.completed(done);
+    assert_eq!(log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::LocalModels { request: 91, result: Err(Failure::Unknown) })).count(), 1);
+    assert!(!e.updating(ProviderKind::Acp(AcpAgent::OpenCode), &Target::Local));
+}
+
+#[test]
 fn followup_check_button_refreshes_path_for_new_and_live_providers_without_retargeting_chats() {
     let (mut e, log) = engine();
     let connection = start(&mut e, &log, A, ProviderKind::Codex);

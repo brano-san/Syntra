@@ -96,7 +96,7 @@ fn unfinished_text(a: &mut App, cx: &mut Window, composing: bool) {
     } else {
         key(a, cx, Key::Char('v'), Mods::CTRL);
     }
-    a.toast = None;
+    a.notification_host.toast = None;
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn statistics_menus_wait_for_an_unfinished_paste_or_composition() {
             unfinished_text(&mut a, &mut cx, composing);
             a.take_effects();
             key(&mut a, &mut cx, Key::Enter, Mods::NONE);
-            assert!(a.popup.is_some() && a.toast.is_some(), "{menu:?} {composing}");
+            assert!(a.popup.is_some() && a.notification_host.toast.is_some(), "{menu:?} {composing}");
             assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Statistics { .. })));
         }
     }
@@ -136,7 +136,7 @@ fn import_fields_wait_for_an_unfinished_paste_or_composition() {
         key(&mut a, &mut cx, Key::Down, Mods::NONE);
         key(&mut a, &mut cx, Key::Enter, Mods::NONE);
         frame(&mut a, 1280.);
-        assert!(a.toast.is_some());
+        assert!(a.notification_host.toast.is_some());
         node(&a, &Action::Import(Pick::Set(None, Folder::None)));
     }
 }
@@ -228,7 +228,7 @@ fn a_chat_from_a_folder_of_two_projects_is_imported_only_after_a_choice() {
             a.take_effects();
             a.choose_import(Pick::Import);
             assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ImportOne { .. })));
-            let notice = a.toast.take().unwrap().0;
+            let notice = a.notification_host.toast.take().unwrap().0;
             assert!(notice.contains(if russian { "Без проекта" } else { "No project" }), "{notice}");
             frame(&mut a, 1280.);
             assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains(if russian { "Несколько совпадений" } else { "Several matches" })));

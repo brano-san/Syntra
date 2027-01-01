@@ -78,7 +78,7 @@ impl App {
         if chat.is_some_and(|c| c.started) {
             rows.push(Item::new(say("This session is bound to its profile. Choose another profile in a new chat.", "Сессия закреплена за профилем. Сменить его можно в новом чате."), Action::Disabled).decor(Decor::Footnote));
         }
-        for provider in self.settings.enabled_providers().filter(|p| !p.is_acp() && chat.is_none_or(|c| c.meta.provider == *p)) {
+        for provider in self.settings.enabled_providers().filter(|p| p.supports_profiles() && chat.is_none_or(|c| c.meta.provider == *p)) {
             for target in &targets {
                 let scopes = self.login_scopes(provider, target);
                 let preferred = self.settings.default_login(provider, target);
@@ -137,13 +137,18 @@ impl App {
             }
         }
         if chat.is_none() {
-            for provider in self.settings.enabled_providers().filter(|p| p.is_acp()) {
+            for provider in self.settings.enabled_providers().filter(|p| !p.supports_profiles()) {
                 for target in &targets {
                     let scope = QuotaScope { provider, target: target.clone(), login: None };
                     let name = format!("{} · {}", provider.display_name(), l.target(target));
+                    if provider.is_opencode() {
+                        let status = self.opencode_status(&scope);
+                        rows.push(Item::new(name, Action::Open(Panel::Login(scope))).value(status).help(say("Model providers and sign-in methods", "Поставщики моделей и способы входа")));
+                        continue;
+                    }
                     let status = self.sign_in.status(&scope, l).unwrap_or_else(|| match self.setup.get(&(provider, target.clone(), None)) {
                         Some(ProviderSetup::SignedOut { .. }) => l.t(L::LoginRequired),
-                        Some(ProviderSetup::Ready { .. }) if provider == ProviderKind::ANTIGRAVITY => l.t(L::Ready),
+                        Some(ProviderSetup::Ready { .. }) if provider.managed_cli() => l.t(L::Ready),
                         Some(ProviderSetup::Ready { .. }) => say("ACP connected", "ACP подключён"),
                         _ => l.t(L::Setup),
                     });
@@ -166,6 +171,9 @@ impl App {
     }
 
     pub(super) fn login_rows(&self, scope: &QuotaScope) -> Vec<Item> {
+        if scope.provider.is_opencode() {
+            return self.opencode_account_rows(scope);
+        }
         let l = self.lang();
         let say = |en, ru| if l.0 { ru } else { en };
         let row = |key, action| Item::new(l.t(key), action);

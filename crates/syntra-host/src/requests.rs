@@ -12,6 +12,7 @@ use std::sync::{
 use std::time::{Duration, UNIX_EPOCH};
 
 mod utility;
+mod ollama;
 pub(crate) mod antigravity;
 mod antigravity_history;
 mod zcode;
@@ -43,6 +44,7 @@ struct Pending {
 
 pub(crate) struct Pool {
     pub usage: crate::usage::Registry,
+    pub qwen: crate::server::qwen::Registry,
     tasks: Sender<Task>,
     uploads: Sender<Task>,
     utilities: Sender<Task>,
@@ -59,8 +61,10 @@ impl Pool {
         let files = Arc::new(files::Cache::default());
         let changes = Arc::new(changes::Cache::default());
         let usage = crate::usage::Registry::default();
+        let qwen = crate::server::qwen::Registry::default();
         for rx in [rx.clone(), rx, uploads_rx.clone(), uploads_rx, utility_rx.clone(), utility_rx] {
             let usage = usage.clone();
+            let qwen = qwen.clone();
             let files = files.clone();
             let changes = changes.clone();
             let tx = tx.clone();
@@ -69,14 +73,14 @@ impl Pool {
                     let mut progress = |event| {
                         let _ = tx.send((task.id, Ok(Reply::InstallProgress(event))));
                     };
-                    let result = run(task.request, &task.stop, task.chunks, &files, &changes, &usage, &mut progress);
+                    let result = run(task.request, &task.stop, task.chunks, &files, &changes, (&usage, &qwen), &mut progress);
                     if tx.send((task.id, result)).is_err() {
                         break;
                     }
                 }
             })?;
         }
-        Ok(Self { usage, tasks, uploads, utilities, pending: HashMap::new(), results })
+        Ok(Self { usage, qwen, tasks, uploads, utilities, pending: HashMap::new(), results })
     }
     pub fn submit(&mut self, id: RequestId, request: Request) -> Result<(), HostError> {
         let write = matches!(request, Request::Write { .. });
@@ -91,7 +95,10 @@ impl Pool {
         let (tx, chunks) = bounded(if write { (64 << 20) / MAX_CHUNK } else { 0 });
         let queue = if write {
             &self.uploads
-        } else if matches!(request, Request::Utility { .. } | Request::ZCodeHistory { .. } | Request::PrepareZCodeLogin(_) | Request::AntigravityProbe { .. } | Request::AntigravityIdentity { .. } | Request::AntigravityHistory { .. }) {
+        } else if matches!(
+            request,
+            Request::LocalModels { .. } | Request::Utility { .. } | Request::ZCodeHistory { .. } | Request::QwenHistory(_) | Request::PrepareZCodeLogin(_) | Request::AntigravityProbe { .. } | Request::AntigravityIdentity { .. } | Request::AntigravityHistory { .. }
+        ) {
             &self.utilities
         } else {
             &self.tasks
@@ -143,10 +150,20 @@ fn check(stop: &AtomicBool) -> Result<(), HostError> {
     }
 }
 
-fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, files: &files::Cache, changes: &changes::Cache, usage: &crate::usage::Registry, progress: &mut dyn FnMut(syntra_core::maintenance::InstallProgress)) -> Result<Reply, HostError> {
+fn run(
+    request: Request,
+    stop: &AtomicBool,
+    chunks: Receiver<(u64, Payload)>,
+    files: &files::Cache,
+    changes: &changes::Cache,
+    (usage, qwen): (&crate::usage::Registry, &crate::server::qwen::Registry),
+    progress: &mut dyn FnMut(syntra_core::maintenance::InstallProgress),
+) -> Result<Reply, HostError> {
     check(stop)?;
     let result = match request {
+        Request::LocalModels { port, task } => Reply::LocalModels(ollama::handle(port, task, stop)),
         Request::ProcessUsage => Reply::ProcessUsage(usage.snapshot(stop)),
+        Request::QwenHistory(query) => qwen.history(query, stop)?,
         Request::AntigravityIdentity { launch, executable } => antigravity::identity(launch, &executable, stop)?,
         Request::AntigravityProbe { launch, executable, asked_ms } => antigravity::probe(launch, &executable, asked_ms, stop)?,
         Request::AntigravityHistory { launcher, query } => antigravity_history::history(launcher, query, stop)?,
@@ -164,6 +181,7 @@ fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, fi
             Reply::Resolved { executable: resolve::launcher(&launch, &executable).to_owned(), version: None }
         }
         Request::InspectInstall(provider) => Reply::Inventory(maintenance::inventory(provider, stop)?),
+        Request::CliVersion { launch, provider } => maintenance::local_version(launch, provider, stop)?,
         Request::ReviewedInstall { provider, installer, preview } => maintenance::install(provider, installer, Some(&preview), stop, progress)?,
         Request::Install { provider, installer } => maintenance::install(provider, installer, None, stop, &mut |_| {})?,
         Request::Maintenance { launch, provider, install } => maintenance::run(launch, provider, install.as_deref(), false, stop)?,

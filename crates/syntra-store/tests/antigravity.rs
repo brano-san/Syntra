@@ -11,6 +11,18 @@ use syntra_core::{
 use syntra_store::Store;
 
 #[test]
+fn stored_provider_keys_and_statistics_discriminants_stay_stable() {
+    let keys = ["claude", "codex", "open_code", "qwen", "kimi", "vibe", "antigravity", "devin", "grok", "mimo", "mini_max", "deep_seek", "muse", "zcode"];
+    for (index, key) in keys.into_iter().enumerate() {
+        let provider: ProviderKind = serde_json::from_value(json!(key)).unwrap();
+        assert_eq!(postcard::to_stdvec(&provider).unwrap(), [index as u8]);
+        assert_eq!(postcard::from_bytes::<ProviderKind>(&[index as u8]).unwrap(), provider);
+        assert_eq!(serde_json::to_value(provider).unwrap(), key);
+        assert_eq!(ProviderKind::all_providers().filter(|p| *p == provider).count(), 1);
+    }
+}
+
+#[test]
 fn antigravity_preview_catalog_and_usage_open_twice_with_unchanged_identity() {
     let dir = std::env::temp_dir().join(format!("syntra-upgrade-{}", SessionId::fresh().0));
     fs::create_dir(&dir).unwrap();
@@ -41,15 +53,20 @@ fn antigravity_preview_catalog_and_usage_open_twice_with_unchanged_identity() {
         db.execute("UPDATE statistics SET data=? WHERE session=3 AND block=?", (legacy, block)).unwrap();
     }
     drop(db);
-    for _ in 0..2 {
+    for pass in 0..2 {
         let (db, snapshot) = Store::open_catalog(&path).unwrap();
         assert_eq!(snapshot.sessions.len(), 1);
         assert!(snapshot.unreadable_sessions.is_empty() && !snapshot.recovered_settings);
         let settings = snapshot.settings;
-        let agy = ProviderKind::ANTIGRAVITY;
+        let agy = ProviderKind::Antigravity;
         assert_eq!(postcard::to_stdvec(&agy).unwrap(), [6]);
         assert_eq!(serde_json::to_value(agy).unwrap(), "antigravity");
         assert_eq!(settings.enabled_providers().filter(|p| *p == agy).count(), 1);
+        assert!(settings.antigravity);
+        assert_eq!(settings.acp, [AcpAgent::Qwen].into());
+        if pass == 0 {
+            db.save_settings(settings.clone()).unwrap().wait().unwrap();
+        }
         assert_eq!(settings.preferred, ProviderKind::Codex);
         assert_eq!(settings.last_import_provider, Some(agy));
         assert_eq!(settings.provider_path(agy, &Target::Local), Some("/opt/agy"));
@@ -69,5 +86,11 @@ fn antigravity_preview_catalog_and_usage_open_twice_with_unchanged_identity() {
         assert_eq!(report.providers.len(), 1);
         assert!(report.providers.contains_key(agy.label()));
     }
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let saved = db.query_row("SELECT data FROM settings WHERE id=1", [], |row| row.get::<_, Vec<u8>>(0)).unwrap();
+    let saved: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved["antigravity"], true);
+    assert_eq!(saved["acp"], json!(["qwen"]));
+    drop(db);
     fs::remove_dir_all(dir).unwrap();
 }

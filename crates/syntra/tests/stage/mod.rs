@@ -356,6 +356,7 @@ impl Workshop {
         let initial = !data.join("syntra.db").exists();
         let store = syntra_store::Store::open(data.join("syntra.db")).unwrap();
         let mut settings = store.snapshot().unwrap().wait().unwrap().settings;
+        settings.provider_updates = Some(false);
         if initial && !auto_titles {
             settings.model_titles = false;
             settings.claude_model_titles = false;

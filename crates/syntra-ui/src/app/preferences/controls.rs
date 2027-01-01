@@ -29,7 +29,10 @@ fn wrap<'a, B: TextBackend>(ui: &mut Ui<'_, B>, mut value: &'a str, w: f32, styl
 fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, top: f32) -> Card<'a> {
     let k = ui.scale;
     let large = ui.text_scale.max(1.);
-    let control = if matches!(item.decor, Decor::InstallCommand | Decor::InstallLog) {
+    let login = matches!(&item.action, A::Authenticate(scope, _) if scope.provider.is_opencode() || scope.provider == ProviderKind::Qwen);
+    let control = if login {
+        (ui.measure(&item.name, Style::Control) + 32. * k) / (k * large)
+    } else if matches!(item.decor, Decor::InstallCommand | Decor::InstallLog) {
         96.
     } else if item.checked.is_some() {
         60.
@@ -40,11 +43,23 @@ fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, 
     } else {
         0.
     };
-    let stack = (width < 420. * k * large || matches!(item.action, A::Setting(Setting::Menu(Select::LimitPolicy))) && control * k * large > width * 0.45) && control > 90.;
+    let stack = (width < 420. * k * large || (login || matches!(item.action, A::Setting(Setting::Menu(Select::LimitPolicy)))) && control * k * large > width * 0.45) && control > 90.;
     let control = (control * k * large).min(width * if stack { 0.94 } else { 0.45 }).round();
     let w = (width - 32. * k - item.indent as f32 * 14. * k - if !stack && control > 0. { control + 18. * k } else { 0. }).max(40. * k);
     let w = if matches!(item.decor, Decor::ProviderStatus(_)) { (w - 16. * k).max(k) } else { w };
-    let name = wrap(ui, if matches!(item.action, A::Connect(_) | A::Check(_)) { item.value.as_deref().unwrap_or_default() } else { &item.name }, w, Style::Control, 4);
+    let name = wrap(
+        ui,
+        if login {
+            ""
+        } else if matches!(item.action, A::Connect(_) | A::Check(_)) {
+            item.value.as_deref().unwrap_or_default()
+        } else {
+            &item.name
+        },
+        w,
+        Style::Control,
+        4,
+    );
     let detail = if item.tip && matches!(item.action, A::Setting(Setting::Provider(_)) | A::Disabled) && item.checked.is_some() { "" } else { &item.detail };
     let hint = wrap(ui, detail, w, fonts::preview_style(item), if matches!(item.decor, Decor::Footnote | Decor::InstallCommand | Decor::InstallLog) { 640 } else { 4 });
     let lines = if matches!(item.decor, Decor::InstallLog) { hint.len().min(LOG_LINES) } else { hint.len() };
@@ -491,7 +506,7 @@ impl App {
         let rows_y = y + if bottom_search { 0. } else { head } + 4. * k;
         let desired = if model || fonts.is_some() {
             308. * k
-        } else if kind == Select::LimitPolicy {
+        } else if matches!(kind, Select::LimitPolicy | Select::Provider(FieldKind::OpenCodeServer | FieldKind::QwenDaemon)) {
             options.iter().map(|option| ui.measure(option, Style::Control) + 46. * k).fold(0., f32::max)
         } else {
             0.
@@ -544,10 +559,11 @@ impl App {
         let option = |i: usize| if let Some(search) = fonts { search.matches[i].checked_sub(1).map_or(default, |n| self.preferences.font_names[n].as_str()) } else { options[i] };
         for i in start..(start + count).min(length) {
             let value = option(i);
+            let unavailable = kind == Select::Provider(FieldKind::OpenCodeServer) && self.preferences.choices.get(i).is_some_and(|(_, v)| matches!(v, Value::NoAction));
             let row = Rect::new(b.x + 4. * k, rows_y + step * (i - start) as f32, (b.w - 8. * k - gutter).max(k), step);
-            if i == selected {
+            if i == selected && !unavailable {
                 ui.gfx.dl.round_rect(row, p.selected, 5. * k)
-            } else if let Some(color) = sf.feedback.hover(ui, row, ui.hovered(row)) {
+            } else if let Some(color) = sf.feedback.hover(ui, row, !unavailable && ui.hovered(row)) {
                 ui.gfx.dl.round_rect(row, color, 5. * k)
             }
             let mut label = row.inset(8. * k, 0.);
@@ -567,11 +583,17 @@ impl App {
                 label.w -= 22. * k;
             }
             label.w -= 20. * k;
-            ui.label(label, value, Style::Control, p.text);
+            ui.label(label, value, Style::Control, if unavailable { p.secondary } else { p.text });
             if i == index {
                 ui.gfx.dl.check(Rect::new(row.right() - 21. * k, row.y + step / 2. - 7. * k, 14. * k, 14. * k), p.accent)
             }
-            if let Some(n) = sf.put(row, A::Setting(Setting::Pick(kind, i)), Role::MenuItem, value) {
+            let action = if unavailable { A::Disabled } else { A::Setting(Setting::Pick(kind, i)) };
+            if let Some(n) = sf.put(row, action, Role::MenuItem, value) {
+                if unavailable {
+                    n.show_help = true;
+                    n.help = Some(ui.say("OpenCode cannot verify the server owner and profile. Use Auto.", "OpenCode не подтверждает владельца и профиль сервера. Выберите «Авто».").into());
+                    continue;
+                }
                 n.selected = Some(i == selected);
                 n.mark = Some(Mark::Choice(i == index));
                 if kind == Select::Provider(FieldKind::Access) {
@@ -631,14 +653,24 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     let height = 32. * k * ui.text_scale.max(1.);
     if matches!(item.action, A::Authenticate(..)) {
         let w = (ui.measure(&item.name, Style::Control) + 32. * k).min(at.w);
-        let area = Rect::new(at.right() - w, row.y + (row.h - height) * 0.5, w, height);
-        let tone = if matches!(item.action, A::Authenticate(_, AuthMethod::Device)) { paint::ButtonTone::Secondary } else { paint::ButtonTone::Primary };
+        let area = if card.stack { Rect::new(at.x, row.bottom() - 10. * k - height, at.w, height) } else { Rect::new(at.right() - w, row.y + (row.h - height) * 0.5, w, height) };
+        let secondary = matches!(item.action, A::Authenticate(_, AuthMethod::Device)) || matches!(&item.action, A::Authenticate(scope, AuthMethod::Terminal) if scope.provider == ProviderKind::Qwen);
+        let tone = if secondary { paint::ButtonTone::Secondary } else { paint::ButtonTone::Primary };
         paint::dialog_button(ui, area, &item.name, tone, active);
         if let Some(node) = sf.put(area, item.action.clone(), Role::MenuItem, &item.name) {
             node.help = Some(item.detail.clone());
             node.show_help = !item.detail.is_empty();
         }
-        if area.x > at.x + 100. * k {
+        if card.control > 0. {
+            let width = if card.stack { at.w } else { area.x - at.x - 10. * k };
+            let bottom = if card.stack { area.y - 5. * k } else { row.bottom() };
+            let line = ui.line_height(Style::Caption);
+            let mut y = (row.y + bottom - line * card.hint.len() as f32) * 0.5;
+            for hint in &card.hint {
+                ui.label(Rect::new(at.x, y, width, line), hint, Style::Caption, p.secondary);
+                y += line;
+            }
+        } else if area.x > at.x + 100. * k {
             ui.label(Rect { w: area.x - at.x - 10. * k, ..at }, &item.detail, Style::Caption, p.secondary);
         }
         return area;

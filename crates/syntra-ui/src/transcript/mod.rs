@@ -388,12 +388,12 @@ impl TranscriptView {
         }
         let codex = provider == ProviderKind::Codex;
         let can_grant = provider.supports_permission(syntra_core::command::PermissionMode::Full);
-        if self.interact.codex == codex && self.interact.acp == provider.is_acp() && self.interact.can_grant == can_grant {
+        if self.interact.codex == codex && self.interact.acp == provider.uses_cli_policy() && self.interact.can_grant == can_grant {
             return false;
         }
         self.release_layout();
         self.interact.codex = codex;
-        self.interact.acp = provider.is_acp();
+        self.interact.acp = provider.uses_cli_policy();
         self.interact.can_grant = can_grant;
         true
     }

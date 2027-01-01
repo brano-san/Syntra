@@ -97,7 +97,7 @@ impl Roots {
     pub(super) fn antigravity_load(&self, port: &dyn WorkPort, cancel: &Cancellation, row: &Preview) -> Result<(Archive, ImportStamp)> {
         let id = row.source.session.as_str();
         let relative = self.format.suffix(id);
-        if row.source.profile != self.profile || row.provider != ProviderKind::ANTIGRAVITY || row.file != self.file(&relative) {
+        if row.source.profile != self.profile || row.provider != ProviderKind::Antigravity || row.file != self.file(&relative) {
             return Err(Error::TargetMismatch);
         }
         let (executable, account) = self.antigravity_identity(port, cancel, None)?;

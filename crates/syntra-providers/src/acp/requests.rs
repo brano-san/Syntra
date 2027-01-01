@@ -432,7 +432,7 @@ impl AcpAdapter {
         let options = options(params)?;
         let tool = &params["toolCall"];
         let bare = params.get("toolCallId").is_some();
-        if bare && (self.agent != AcpAgent::DeepSeek || params.get("toolCall").is_some() || ["rawInput", "kind", "locations", "content"].iter().any(|field| params.get(*field).is_some())) {
+        if bare && (self.agent != ProviderKind::Acp(AcpAgent::DeepSeek) || params.get("toolCall").is_some() || ["rawInput", "kind", "locations", "content"].iter().any(|field| params.get(*field).is_some())) {
             return None;
         }
         let by_id = bare || tool.as_object().is_some_and(|obj| obj.len() == 1 && obj.contains_key("toolCallId"));

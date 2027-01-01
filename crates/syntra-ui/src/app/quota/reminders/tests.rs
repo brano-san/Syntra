@@ -26,6 +26,7 @@ fn sleep_and_clock_changes_trigger_one_notice_and_no_automatic_request() {
     app.set_reminder(key.clone(), true, 20);
     assert_eq!(app.resets.pending.len(), 1);
     assert_eq!(app.poll_resets(9990, now, true), Some(Duration::from_millis(10)));
+    app.notification_access(notifications::Access::Unavailable);
     app.attention.event(&Event::Focus(false));
     assert_eq!(app.poll_resets(20_000, now, true), None);
     assert!(app.resets.notice.is_none());
@@ -147,8 +148,8 @@ fn a_background_window_sends_one_system_notification_per_deadline() {
     assert!(sent[0].body.contains("estimated") && sent[0].body.contains("not been checked"));
     assert!(app.attention_pending());
     app.attention.event(&Event::Visible(true));
-    assert!(app.poll_resets(90_001, Instant::now(), true).is_some());
-    assert!(app.resets.notice.is_some());
+    assert!(app.poll_resets(90_001, Instant::now(), true).is_none());
+    assert!(app.resets.notice.is_none());
     assert!(app.take_effects().is_empty());
 }
 

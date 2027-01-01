@@ -40,6 +40,22 @@ impl From<FrameError> for HostError {
 impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self.message.as_str() {
+            "opencode not found on PATH" => phrase!("Install OpenCode or select its executable in this environment.", "Установите OpenCode или выберите исполняемый файл в этой среде."),
+            "opencode profile busy" => phrase!("Another Syntra server is using this OpenCode profile. Finish its work and check again.", "Этот профиль OpenCode уже использует другой сервер Syntra. Дождитесь завершения работы и повторите проверку."),
+            "opencode service registered" => phrase!("OpenCode has a registered service. Stop it through OpenCode before starting the Syntra server.", "Зарегистрирована служба OpenCode. Остановите её через OpenCode перед запуском сервера Syntra."),
+            "opencode profile mismatch" => phrase!("OpenCode reported a different profile. Check XDG_STATE_HOME and reconnect.", "OpenCode сообщил о другом профиле. Проверьте XDG_STATE_HOME и подключитесь снова."),
+            "opencode custom database" => {
+                phrase!("A custom OPENCODE_DB prevents Syntra from verifying exclusive access. Use an environment with the default database.", "Из-за настройки OPENCODE_DB нельзя подтвердить монопольный доступ. Выберите среду со стандартной базой OpenCode.")
+            }
+            "opencode port" => phrase!("The local OpenCode port is unavailable. Check loopback access and try again.", "Локальный порт OpenCode недоступен. Проверьте доступ к 127.0.0.1 и повторите попытку."),
+            "opencode startup timeout" => phrase!("OpenCode did not become ready in 18 seconds. Check CLI startup and try again.", "OpenCode не ответил за 18 секунд. Проверьте запуск CLI и повторите попытку."),
+            "opencode profile unavailable" => phrase!("Cannot lock the OpenCode profile. Check directory access in this environment.", "Не удалось заблокировать профиль OpenCode. Проверьте доступ к папке в этой среде."),
+            "opencode authentication" => phrase!("OpenCode failed private server authentication. Verify the CLI version and reconnect.", "Ошибка авторизации на локальном сервере OpenCode. Проверьте версию CLI и подключитесь снова."),
+            "opencode probe" => {
+                phrase!("OpenCode 2.7.0 or later is required. Check opencode --version in this environment.", "Требуется OpenCode 2.7.0 или новее. Проверьте opencode --version в выбранной среде.")
+            }
+            "opencode protocol" => phrase!("Incompatible OpenCode API. Use OpenCode 2.7.0 or later.", "Несовместимый API OpenCode. Используйте OpenCode 2.7.0 или новее."),
+            "opencode unavailable" => phrase!("OpenCode did not start a local server. Check the installation and available loopback ports.", "OpenCode не запустил локальный сервер. Проверьте установку и доступность локальных портов."),
             "CLI maintenance requires host protocol 7" => phrase!("Update the Syntra helper to check CLI versions.", "Обновите помощник Syntra для проверки версий CLI."),
             "review base unavailable" => {
                 phrase!("Could not find the commit to compare with. The project needs a main or master branch that shares history with the current one.", "Не удалось определить коммит для сравнения. В проекте нужна ветка main или master с общей историей.")
@@ -65,6 +81,18 @@ impl fmt::Display for HostError {
             "agy not found on PATH" => phrase!("Antigravity CLI was not found. Install agy or select its executable.", "Antigravity CLI не найден. Установите agy или укажите путь к исполняемому файлу."),
             "agy history unavailable" => phrase!("Antigravity CLI did not provide session history. Check its ACP support.", "Antigravity CLI не предоставил историю чатов. Проверьте поддержку ACP."),
             "agy history sign in" => phrase!("Sign in to Antigravity CLI in this environment, then refresh the list.", "Войдите в Antigravity CLI в этой среде и обновите список."),
+            "qwen not found on PATH" => phrase!("Qwen Code was not found. Install qwen or select its executable.", "Qwen Code не найден. Установите qwen или укажите путь к исполняемому файлу."),
+            "qwen incompatible" => phrase!("Check the Qwen Code CLI version (0.36.0 or later) and Node.js 22+ for npm installations.", "Проверьте версию Qwen Code CLI (0.36.0 или новее) и Node.js 22+ для установок через npm."),
+            "qwen daemon startup failed" => phrase!(
+                "Qwen Code could not start a local authenticated server. Check workspace access and update the CLI for qwen serve --require-auth.",
+                "Не удалось запустить локальный сервер Qwen Code с авторизацией. Проверьте доступ к рабочей папке и обновите CLI для поддержки qwen serve --require-auth."
+            ),
+            "qwen daemon not running" => phrase!("No Syntra Qwen Code daemon is running for this folder and installation. Select Auto to start one.", "Для этой папки и установки нет запущенного сервера Qwen Code под управлением Syntra. Выберите «Авто» для запуска."),
+            "qwen external daemon unverified" => phrase!(
+                "Syntra cannot verify the owner and profile of an external Qwen Code server. Select Auto or Managed by Syntra.",
+                "Syntra не может проверить владельца и профиль внешнего сервера Qwen Code. Выберите автоматический запуск или управление через Syntra."
+            ),
+            "qwen daemon capacity" => phrase!("Qwen Code server limit reached. Disconnect unused Qwen Code sessions.", "Достигнут лимит серверов Qwen Code. Отключите неиспользуемые сеансы Qwen Code."),
             "zcode desktop only" => phrase!(
                 "ZCode Desktop was found without a usable Agent CLI. Select a compatible zcode.cjs and install Node.js 24 in this environment.",
                 "Обнаружен ZCode Desktop без подходящего Agent CLI. Укажите совместимый zcode.cjs и установите Node.js 24 в этой среде."

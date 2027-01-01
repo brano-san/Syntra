@@ -369,7 +369,6 @@ fn screenshot_and_completed_chat() {
     let mut desk = stage::Desk::default();
     scene.event(Event::ReducedMotion(true), &mut desk);
     let path = "D:/screenshots/notice-1400-offer.png";
-    let file = TargetPath { target: Target::Local, path: path.into() };
     let text = format!("![Update notification]({path})\n\n[Release notes](D:/screenshots/notice-1400-notes.png)");
     let block = Arc::new(Block { id: BlockId(0), revision: 1, at_ms: 0, body: Body::Assistant { key: "image".into(), text, complete: true, summary: None, duration_ms: None } });
     let changes = [
@@ -394,23 +393,19 @@ fn screenshot_and_completed_chat() {
             .unwrap()
     };
     let key = image_key(&mut scene, "C:/work/Atlas");
-    scene.0.update(Update::ExternalImage { key, file: file.clone() });
+    let bytes = std::fs::read(env::var_os("SYNTRA_TEST_SCREENSHOT").unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/screenshots/syntra_main.png").into())).unwrap();
+    let preview = syntra::runtime::decode_image(&bytes, 640).unwrap();
+    scene.0.update(Update::Image { key, image: Ok(preview) });
     frame(&mut scene, &mut screen);
     let tree = scene.accessibility().unwrap();
     assert!(stage::has(&tree, Role::Button, "Working  0"));
     assert!(!tree.nodes.iter().any(|n| n.name.starts_with("Done ·")));
     shot(&mut screen, "chat-screenshot", w, h);
-    invoke(&mut scene, &mut desk, Role::Button, "View image");
+    invoke(&mut scene, &mut desk, Role::Image, "Update notification");
     let key = image_key(&mut scene, "C:/work/Atlas");
-    scene.0.update(Update::ExternalImage { key, file });
+    let image = syntra::runtime::decode_image(&bytes, u32::MAX).unwrap();
+    scene.0.update(Update::Image { key, image: Ok(image) });
     frame(&mut scene, &mut screen);
-    assert_eq!(image_key(&mut scene, path), key);
-    if let Some(source) = env::var_os("SYNTRA_TEST_SCREENSHOT") {
-        let bytes = std::fs::read(source).unwrap();
-        let image = syntra::runtime::decode_image(&bytes, u32::MAX).unwrap();
-        scene.0.update(Update::Image { key, image: Ok(image) });
-        frame(&mut scene, &mut screen);
-        assert!(scene.accessibility().unwrap().nodes.iter().any(|n| n.role == Role::Image));
-        shot(&mut screen, "chat-gallery", w, h);
-    }
+    assert!(scene.accessibility().unwrap().nodes.iter().any(|n| n.role == Role::Image));
+    shot(&mut screen, "chat-gallery", w, h);
 }

@@ -56,6 +56,9 @@ pub struct HistoryBackup {
 
 impl SessionMeta {
     pub fn bind_external(&mut self, external: NativeId) {
+        if self.provider == ProviderKind::Qwen && self.external_id.is_none() && self.history.source.is_none() {
+            Arc::make_mut(&mut self.history).qwen_native = true;
+        }
         if self.external_id.is_none() && matches!(self.provider, ProviderKind::Claude | ProviderKind::ZCode) && self.history.source.is_none() && (self.history.forked_from.is_none() || self.history.branch.as_ref().is_some_and(|point| !point.native)) {
             Arc::make_mut(&mut self.history).deferred_creation = true;
         }
@@ -459,6 +462,76 @@ pub struct WindowState {
     pub dpi: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QwenDaemonMode {
+    #[default]
+    Auto,
+    Managed,
+    Existing,
+}
+
+impl QwenDaemonMode {
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Managed => "managed",
+            Self::Existing => "existing",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QwenInventory {
+    pub browser: bool,
+    pub tools: Option<Vec<String>>,
+    pub skills: Option<Vec<String>>,
+    pub mcp: Option<Vec<String>>,
+    pub agents: Option<Vec<String>>,
+    pub extensions: Option<Vec<String>>,
+    pub hooks: Option<usize>,
+    pub instruction_files: Option<usize>,
+}
+
+impl QwenInventory {
+    pub fn verification_url(url: &str) -> bool {
+        let Some(query) = url.strip_prefix("https://chat.qwen.ai/authorize?").filter(|query| query.len() <= 1024) else {
+            return false;
+        };
+        let mut code = false;
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                return false;
+            };
+            if value.is_empty() || value.len() > 128 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                return false;
+            }
+            match key {
+                "user_code" if !code => code = true,
+                "client" | "entry" | "paywallScene" => {}
+                _ => return false,
+            }
+        }
+        code
+    }
+
+    pub fn valid_name(name: &str) -> bool {
+        !name.is_empty() && name.len() <= 96 && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ')) && !crate::command::credential_marker(name)
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &Vec<String>> {
+        [&self.tools, &self.skills, &self.mcp, &self.agents, &self.extensions].into_iter().flatten()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenCodeServer {
+    #[default]
+    Auto,
+    Managed,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -496,8 +569,12 @@ pub struct Settings {
     pub text_scale: f32,
     pub claude: bool,
     pub acp: std::collections::BTreeSet<crate::event::AcpAgent>,
+    pub opencode_server: OpenCodeServer,
+    pub opencode: crate::opencode::Preferences,
+    pub qwen_daemon: QwenDaemonMode,
     pub codex: bool,
     pub zcode: bool,
+    pub antigravity: bool,
     pub codex_ui: CodexUi,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_import_provider: Option<ProviderKind>,
@@ -526,6 +603,8 @@ pub struct Settings {
     pub reset_times: bool,
     pub auto_refresh: bool,
     pub auto_updates: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_updates: Option<bool>,
     pub refresh_minutes: u8,
     pub project_icons: bool,
     pub always_close: bool,
@@ -604,8 +683,12 @@ impl Default for Settings {
             text_scale: 1.0,
             claude: true,
             acp: Default::default(),
+            opencode_server: OpenCodeServer::Auto,
+            opencode: Default::default(),
+            qwen_daemon: QwenDaemonMode::Auto,
             codex: true,
             zcode: false,
+            antigravity: false,
             codex_ui: CodexUi::default(),
             last_import_provider: None,
             preferred: ProviderKind::Claude,
@@ -633,6 +716,7 @@ impl Default for Settings {
             reset_times: true,
             auto_refresh: true,
             auto_updates: true,
+            provider_updates: None,
             refresh_minutes: 15,
             project_icons: true,
             always_close: false,
@@ -746,6 +830,7 @@ impl Settings {
             ProviderKind::Claude => self.claude,
             ProviderKind::Codex => self.codex,
             ProviderKind::ZCode => self.zcode,
+            ProviderKind::Antigravity => self.antigravity,
             ProviderKind::Acp(agent) => self.acp.contains(&agent),
         }
     }
@@ -796,9 +881,35 @@ pub struct SavedContext {
     pub usage: crate::event::ContextUsage,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenCodeRecovery {
+    pub external: NativeId,
+    pub message: NativeId,
+    pub replies: Vec<OpenCodeReply>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenCodeReply {
+    pub key: NativeId,
+    pub block: BlockId,
+    pub revision: u32,
+    pub at_ms: i64,
+    pub complete: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionHistory {
+    #[serde(skip)]
+    pub qwen_cursor: Option<Arc<crate::session::QwenCursor>>,
+    #[serde(skip)]
+    pub qwen_legacy: Option<Arc<[String; 2]>>,
+    #[serde(skip)]
+    pub opencode_recovery: Option<Arc<OpenCodeRecovery>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_parent: Option<NativeId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub qwen_native: bool,
     #[serde(rename = "claude_unwritten", skip_serializing_if = "std::ops::Not::not")]
     pub deferred_creation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -817,6 +928,8 @@ pub struct SessionHistory {
     pub source: Option<HistorySource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub import_stamp: Option<ImportStamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qwen_parent: Option<NativeId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
