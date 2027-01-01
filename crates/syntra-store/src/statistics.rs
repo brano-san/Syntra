@@ -107,7 +107,10 @@ pub(crate) fn clear(db: &Connection) -> Result<()> {
 }
 
 pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn() -> bool) -> Result<Report> {
-    let now = Zoned::now();
+    query_at(db, q, task, Zoned::now(), cancelled)
+}
+
+fn query_at(db: &Connection, q: &Query, task: &Task, now: Zoned, cancelled: impl Fn() -> bool) -> Result<Report> {
     let first: Option<i64> = db.query_row("SELECT started FROM statistics_coverage WHERE id=1", [], |row| row.get(0)).optional()?;
     let window = dates::window(q, now.clone(), first.unwrap_or(dates::day(&now)))?;
     let zone = &window.zone;
