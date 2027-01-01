@@ -13,6 +13,8 @@ pub(super) fn explanation(l: Lang, reason: DisconnectReason) -> &'static str {
     }
 }
 
+const CONTINUE_PAUSE: Duration = Duration::from_secs(3);
+
 pub(super) const CONTEXT_LIMIT: usize = 64 << 10;
 
 #[derive(PartialEq)]
@@ -38,6 +40,10 @@ impl Chat {
         self.meta.root.path.is_empty() && self.imported_copy()
     }
 
+    pub(super) fn continuable_import(&self) -> bool {
+        self.meta.provider == ProviderKind::Kimi && self.imported_copy() && !self.meta.root.path.is_empty() && self.meta.history.source.as_ref().is_some_and(|source| source.agent.is_none())
+    }
+
     pub(super) fn imported_copy(&self) -> bool {
         self.meta.history.source.is_some()
             && self.meta.history.issue.is_none()
@@ -61,6 +67,29 @@ pub(super) fn message(body: &Body, provider: ProviderKind, l: Lang) -> Option<(&
 }
 
 impl App {
+    pub(super) fn continue_import(&mut self, id: SessionId, original: bool) {
+        let enabled = self.settings.enabled(ProviderKind::Kimi);
+        let now = Instant::now();
+        let Some(chat) = self.chats.get_mut(&id).filter(|chat| enabled && chat.continuable_import() && chat.continued.is_none_or(|at| now.saturating_duration_since(at) >= CONTINUE_PAUSE)) else { return };
+        chat.continued = Some(now);
+        self.effects.push(Effect::ContinueImport { session: id, original });
+        self.focus_field(Field::Composer(id));
+    }
+
+    pub(super) fn continue_original_rows(&self, id: SessionId) -> Vec<Item> {
+        let l = self.lang();
+        let say = |en, ru| if l.0 { ru } else { en };
+        let Some(chat) = self.chats.get(&id).filter(|chat| chat.continuable_import()) else { return vec![Item::new(l.t(L::ContextChanged), Action::Disabled)] };
+        vec![
+            Item::new(format!("{} · {}", chat.meta.provider.label(), chat.title(l)), Action::Disabled).decor(Decor::Heading),
+            Item::new(say("Other Kimi apps cannot use this session while Syntra has it open.", "Другие приложения Kimi не смогут работать с этой сессией, пока она открыта в Syntra."), Action::Disabled),
+            Item::new(say("The session leaves the Kimi archive. An old session file may be rewritten in the new format.", "Сессия будет убрана из архива Kimi. Старый файл сессии может быть перезаписан в новом формате."), Action::Disabled),
+            Item::new(say("To leave the original untouched, continue as a copy.", "Чтобы не менять исходную сессию, продолжите как копию."), Action::Disabled),
+            Item::new(l.t(L::Cancel), Action::Dismiss),
+            Item::new(say("Continue the original", "Продолжить исходную"), Action::ContinueImport(id, true)),
+        ]
+    }
+
     pub(super) fn context_review(&self, panel: &Panel) -> Option<Review> {
         let (id, recipient) = match panel {
             Panel::Context(id) => (*id, None),

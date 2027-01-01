@@ -402,7 +402,7 @@ impl Store {
                 if batch.session != meta.id || batch.from != through || batch.through <= through {
                     return Err(Error::InvalidPatch);
                 }
-                if !batch.changes.iter().all(|change| imported_change(change, workers)) {
+                if !batch.changes.iter().all(|change| imported_change(change, workers) || meta.provider == syntra_core::event::ProviderKind::Kimi && imported_turn(change, workers)) {
                     return Err(Error::InvalidPatch);
                 }
                 through = batch.through;
@@ -423,7 +423,7 @@ impl Store {
                 }
                 validate(db, std::slice::from_ref(batch), &mut HashMap::new())?;
                 blocks::apply(db, std::iter::once(batch))?;
-            } else if meta.external_id != expected {
+            } else if meta.external_id != expected && !(expected.is_none() && catalog::adopts_import(&meta)) {
                 return Err(Error::InvalidPatch);
             }
             catalog::history(db, meta, expected)
@@ -541,6 +541,25 @@ fn imported_change(change: &syntra_core::session::Change, workers: Option<&syntr
             )
         }
         Change::Block { patch: Patch::Output { .. }, .. } => true,
+        _ => false,
+    }
+}
+
+fn imported_turn(change: &syntra_core::session::Change, workers: Option<&syntra_core::workers::Workers>) -> bool {
+    use syntra_core::{
+        event::ApprovalSubject,
+        session::Change,
+        transcript::{Body, Patch},
+    };
+    match change {
+        Change::Turn(turn) => statistics::imported(turn) && turn.source.is_none() && turn.first < turn.end && turn.git.is_none(),
+        Change::Block { stream: Scope::Worker(id), .. } if workers.and_then(|w| w.get(id)).is_none() => false,
+        Change::Block { patch: Patch::FinishReply { .. }, .. } => true,
+        Change::Block { patch: Patch::Put { block, .. }, .. } => match &block.body {
+            Body::Plan { .. } | Body::Boundary { .. } => true,
+            Body::Approval { request, worker: None, resolution: Some(_), .. } => request.id.connection.0 == 0 && matches!(request.subject, ApprovalSubject::Questions(_)),
+            _ => false,
+        },
         _ => false,
     }
 }

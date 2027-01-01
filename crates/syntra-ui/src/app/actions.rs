@@ -806,7 +806,7 @@ impl App {
                 return;
             }
         }
-        if matches!(a, A::Grant(..) | A::QuitAll | A::StopGroup(..) | A::EndUnconfirmed(..) | A::Clear(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..) | A::CopyLocation | A::CopyLink | A::Visit)
+        if matches!(a, A::Grant(..) | A::QuitAll | A::StopGroup(..) | A::EndUnconfirmed(..) | A::ContinueImport(_, true) | A::Clear(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..) | A::CopyLocation | A::CopyLink | A::Visit)
             && !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a))
         {
             return;
@@ -875,6 +875,8 @@ impl App {
                 | A::Authenticate(..)
                 | A::CancelAuthentication(_)
                 | A::AuthGuide(_)
+                | A::OpenSignIn(_)
+                | A::SignOut(..)
                 | A::LoginRefresh(_)
                 | A::RefreshContext(..)
                 | A::Refresh(..)
@@ -1237,6 +1239,8 @@ impl App {
             A::Account(edit) => self.edit_account(edit),
             A::Authenticate(scope, method) => self.authenticate(*scope, method),
             A::CancelAuthentication(request) => self.cancel_authentication(request),
+            A::OpenSignIn(request) => self.open_sign_in(request),
+            A::SignOut(scope, switch, confirmed) => self.sign_out(*scope, switch, confirmed),
             A::AuthGuide(url) => self.effects.push(Effect::OpenUrl { url: url.into() }),
             A::LoginRefresh(scope) => self.check_login(scope),
             A::ProfileQuota(scope) => self.request_scope(scope),
@@ -1317,6 +1321,7 @@ impl App {
             A::Submit(id, steer) => self.submit(id, steer, cx),
             A::SendShared(review) => self.run(A::Submit(review.session, None), r, cx),
             A::CancelWakeupWait(session, connection, at_ms) => self.effects.push(Effect::CancelWakeupWait { session, connection, at_ms }),
+            A::ContinueImport(session, original) => self.continue_import(session, original),
             A::EndUnconfirmed(session, connection, turn) => self.effects.push(Effect::EndUnconfirmed { session, connection, turn }),
             A::RefreshContext(session, Some(connection)) => self.effects.push(Effect::RefreshContext { session, connection }),
             A::RefreshContext(session, None) => {

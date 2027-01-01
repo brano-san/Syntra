@@ -57,12 +57,34 @@ fn every_provider_has_a_version_source_and_non_installable_feeds_require_matchin
 
 #[test]
 fn acp_launcher_versions_match_the_selected_cli() {
-    let kimi = ProviderKind::Acp(AcpAgent::Kimi);
+    let kimi = ProviderKind::Kimi;
     let vibe = ProviderKind::Acp(AcpAgent::Vibe);
-    assert_eq!(parse_version(kimi, b"kimi, version 2.12.0\n").as_deref(), Some("2.12.0"));
+    assert_eq!(parse_version(kimi, b"2.12.0\n").as_deref(), Some("2.12.0"));
+    assert_eq!(parse_version(kimi, b"2.12.1-canary.20270101000000-0abc123\n").as_deref(), Some("2.12.1-canary.20270101000000-0abc123"));
+    for text in ["kimi, version 1.52.0", "kimi 2.12.0", "v24.15.0", "2.12.0\nextra", "2.12.0-canary.a b", "2.12"] {
+        assert_eq!(parse_version(kimi, text.as_bytes()), None, "{text}");
+    }
     assert_eq!(parse_version(vibe, b"vibe-acp.exe 3.2.10\r\n").as_deref(), Some("3.2.10"));
     assert_eq!(parse_version(vibe, b"kimi, version 2.12.0"), None);
     assert_eq!(parse_version(kimi, b"vibe-acp.exe 3.2.10"), None);
+}
+
+#[test]
+fn kimi_reads_the_release_from_the_channel_that_installed_it() {
+    let kimi = ProviderKind::Kimi;
+    assert_eq!(kimi.cli_support().minimum, "2.12.0");
+    let native = lookup(kimi, Method::Native, "latest", |url| (url == "https://cdn.kimi.com/kimi-code/latest").then(|| b"2.13.0\n".to_vec()));
+    assert_eq!(native.as_deref(), Some("2.13.0"));
+    assert_eq!(lookup(kimi, Method::Native, "latest", |_| Some(b"<html>".to_vec())), None);
+    let package = |entry: &str| serde_json::to_vec(&serde_json::json!({"name":"@moonshot-ai/kimi-code","version":"2.13.0","bin":{"kimi":entry}})).unwrap();
+    for (entry, expected) in [("dist/main.mjs", Some("2.13.0")), ("other.mjs", None)] {
+        let release = lookup(kimi, Method::Npm, "latest", |url| (url == "https://registry.npmjs.org/@moonshot-ai%2fkimi-code/latest").then(|| package(entry)));
+        assert_eq!(release.as_deref(), expected);
+    }
+    let listing = |truncated| serde_json::to_vec(&serde_json::json!({"truncated":truncated,"tree":[{"path":"2.9.0","type":"tree"},{"path":"2.12.0","type":"tree"},{"path":"2.11.1","type":"tree"},{"path":"9.9.9","type":"blob"},{"path":"notes","type":"tree"}]})).unwrap();
+    assert_eq!(winget_release(&listing(false)).as_deref(), Some("2.12.0"));
+    assert_eq!(winget_release(&listing(true)), None);
+    assert_eq!(channel(kimi, &Launch { program: Program::Named("kimi".into()), args: vec![], cwd: "/".into(), env: vec![] }, "2.12.1-canary.1"), None);
 }
 
 #[test]

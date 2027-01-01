@@ -14,6 +14,7 @@ mod activity;
 pub use activity::{Activity, Entry, EntryKind, Turn};
 mod agents;
 mod chain;
+pub mod kimi;
 mod redaction;
 pub mod antigravity;
 pub mod qwen;
@@ -68,6 +69,7 @@ const MAX_CONTENT: usize = 16 << 20;
 pub enum Issue {
     Limit,
     Invalid,
+    Newer,
 }
 
 impl Format {
@@ -81,6 +83,11 @@ impl Format {
             Self::Kimi => ("KIMI_CODE_HOME", ".kimi-code", &["sessions"]),
             Self::Vibe => ("VIBE_HOME", ".vibe", &["logs/session"]),
         }
+    }
+
+    pub fn journal(self, folder: &str) -> Option<String> {
+        let (parent, name) = folder.rsplit_once('/')?;
+        (self == Self::Kimi && parent.contains('/')).then(|| format!("{parent}/{}", kimi::suffix(name))).filter(|journal| self.discover(journal, false))
     }
 
     pub fn discover(self, relative: &str, directory: bool) -> bool {
@@ -99,7 +106,7 @@ impl Format {
         match (self, root) {
             (Self::Claude, Some("projects")) => rest.len() == 1 && file.is_none_or(uuid),
             (Self::Qwen, Some("projects")) => agents::qwen_path(&rest, file),
-            (Self::Kimi, Some("sessions")) => agents::kimi_path(&rest, file),
+            (Self::Kimi, Some("sessions")) => kimi::path(&rest, file),
             (Self::Vibe, Some("logs")) => agents::vibe_path(&rest, file),
             (Self::Codex, Some("archived_sessions")) => rest.is_empty() && file.is_some_and(rollout),
             (Self::Codex, Some("sessions")) => rest.len() <= 3 && rest.iter().zip([4, 2, 2]).all(|(p, width)| p.len() == width && p.bytes().all(|n| n.is_ascii_digit())) && file.is_none_or(|name| rest.len() == 3 && rollout(name)),
@@ -144,7 +151,7 @@ impl Format {
             metadata_seen: false,
             explicit_title: false,
             chain: Default::default(),
-            wire: Default::default(),
+            kimi: Default::default(),
         }
     }
 
@@ -231,7 +238,7 @@ fn append_refs(attachments: &mut Vec<Attachment>, refs: Vec<Attachment>) -> Resu
 }
 
 pub struct Parser {
-    wire: agents::Wire,
+    kimi: kimi::Log,
     format: Format,
     preview: Preview,
     records: Vec<(i64, Record)>,
@@ -592,7 +599,9 @@ impl Parser {
     pub fn matches_source(&self, source: &HistorySource) -> bool {
         let session = self.preview.source.session.as_str();
         let matching = session == source.session.as_str() || session.is_empty() && self.format == Format::Codex && rollout_session(&self.preview.file.path) == Some(source.session.as_str());
-        !self.mixed && matching && self.preview.source.directory == source.directory && self.preview.source.profile == source.profile
+        let directory = &self.preview.source.directory;
+        let unrecorded = self.format == Format::Kimi && (directory.is_empty() || source.directory.is_empty());
+        !self.mixed && matching && (unrecorded || *directory == source.directory) && self.preview.source.profile == source.profile
     }
 
     pub fn has_title(&self) -> bool {
@@ -601,16 +610,21 @@ impl Parser {
 
     pub fn preview_directory(&self) -> Option<&str> {
         let directory = &self.preview.source.directory;
-        (!directory.is_empty() && (!matches!(self.format, Format::Qwen | Format::Kimi | Format::Vibe) || self.preview.count != Some(0))).then_some(directory)
+        (!directory.is_empty() && (!matches!(self.format, Format::Qwen | Format::Vibe) || self.preview.count != Some(0))).then_some(directory)
     }
 
     pub fn content_bytes(&self) -> usize {
         self.bytes
     }
 
-    pub fn segment(mut self) -> Result<Archive, Issue> {
+    pub fn segment(self) -> Result<Archive, Issue> {
+        Ok(self.finish_with_extras()?.0)
+    }
+
+    pub fn finish_with_extras(mut self) -> Result<(Archive, kimi::Extras), Issue> {
         self.validate()?;
-        Ok(Archive { preview: self.preview, records: self.records, warnings: self.warnings, agents: Vec::new() })
+        let extras = self.extras();
+        Ok((Archive { preview: self.preview, records: self.records, warnings: self.warnings, agents: Vec::new() }, extras))
     }
 
     pub fn finish_preview(mut self, complete: bool) -> Result<Preview, Issue> {
@@ -618,8 +632,12 @@ impl Parser {
             let file = self.preview.file.path.rsplit(['/', '\\']).next().and_then(|s| s.strip_suffix(".jsonl")).filter(|id| uuid(id)).ok_or(Issue::Invalid)?;
             self.preview.source.session = file.into();
         }
-        self.validate()?;
-        if !complete {
+        let newer = self.kimi.newer;
+        if !newer {
+            self.validate()?;
+        }
+        self.preview.damaged |= newer;
+        if !complete || newer {
             self.preview.count = None;
         }
         Ok(self.preview)

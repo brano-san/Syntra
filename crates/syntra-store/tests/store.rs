@@ -938,6 +938,20 @@ fn turn_usage_joins_the_prompt_and_answer_after_reopening_and_never_leaks_into_n
     let page = run(db.blocks(S, MAIN, 0..4));
     assert!(matches!(&page.blocks[1].body, Body::Assistant { summary: Some(stats), .. } if stats.usage == Some(usage)));
     assert!(matches!(&page.blocks[3].body, Body::Assistant { summary: Some(stats), .. } if stats.usage.is_none()));
+
+    let tokens = |db: &Store| db.statistics(&syntra_core::statistics::Query { range: syntra_core::statistics::Range::All, ..Default::default() }, &syntra_core::statistics::Task::Load, || false).unwrap().total.tokens;
+    assert_eq!(tokens(&db), Some(720));
+    let late = TurnUsage { input: Some(30), output: Some(2), total: Some(32), ..Default::default() };
+    assert!(s.late_usage(&"t-1".into(), late));
+    commit(&db, &mut s);
+    drop(db);
+    let db = tmp.open();
+    for index in 0..4 {
+        assert_eq!(run(db.usage(S, BlockId(index))), Some(if index < 2 { usage } else { late }));
+    }
+    let page = run(db.blocks(S, MAIN, 0..4));
+    assert!(matches!(&page.blocks[3].body, Body::Assistant { summary: Some(stats), .. } if stats.usage == Some(late)));
+    assert_eq!(tokens(&db), Some(752));
 }
 
 #[test]
@@ -2553,4 +2567,52 @@ fn membership_migration_preserves_related_records_and_search_index() {
     assert_eq!(after.blocks, 3);
     assert_eq!(after.draft, before.draft);
     assert!(!run(db.search("migratedhistory", 10)).is_empty());
+}
+
+#[test]
+fn only_finished_kimi_turns_are_imported_and_they_stay_out_of_the_totals() {
+    use syntra_core::{
+        command::PermissionMode,
+        event::TurnUsage,
+        records::HistorySource,
+        session::TurnRecord,
+        statistics::{Query, Range, Task},
+        transcript::TurnSummary,
+    };
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let source = HistorySource { session: "session_a".into(), directory: "/work".into(), profile: 1, agent: None };
+    let usage = Some(TurnUsage { input: Some(10), output: Some(1), total: Some(11), ..Default::default() });
+    let summary = Some(Arc::new(TurnSummary { started_ms: 1000, ended_ms: 2000, usage, ..Default::default() }));
+    let turn = |id: &str| Change::Turn(TurnRecord { git: None, turn: id.into(), source: None, first: 0, end: 1, completed: true, usage, summary: summary.clone(), interrupted: false, failed: false, user_prompt: Some(true) });
+    let chat = |id: u64, provider| {
+        let mut meta = SessionMeta { id: SessionId(id), provider, ..meta() };
+        meta.settings.permissions = PermissionMode::Ask;
+        Arc::make_mut(&mut meta.history).source = Some(source.clone());
+        meta
+    };
+    let import = |meta: &SessionMeta, turn: Change| {
+        let mut batch = Batch { session: meta.id, ..batch(0, 1, "answer") };
+        Arc::make_mut(&mut batch.changes).push(turn);
+        db.import_session(meta.clone(), vec![batch]).unwrap().wait()
+    };
+    let kimi = chat(91, ProviderKind::Kimi);
+    assert!(import(&chat(90, ProviderKind::Claude), turn("archive/turn/a")).is_err());
+    assert!(import(&kimi, turn("live")).is_err());
+    import(&kimi, turn("archive/turn/a")).unwrap();
+    assert_eq!(db.usage(kimi.id, BlockId(0)).unwrap().wait().unwrap(), usage);
+    let query = Query { range: Range::All, ..Default::default() };
+    assert_eq!(db.statistics(&query, &Task::Load, || false).unwrap().history_count, 0);
+
+    let linked = |external: Option<&str>, forked: Option<&str>| {
+        let mut meta = kimi.clone();
+        meta.external_id = external.map(Into::into);
+        Arc::make_mut(&mut meta.history).forked_from = forked.map(Into::into);
+        db.set_history(meta, None, None).unwrap().wait()
+    };
+    for (external, forked) in [(Some("session_b"), None), (None, Some("session_b")), (Some("session_a"), Some("session_a"))] {
+        assert!(linked(external, forked).is_err());
+    }
+    linked(None, Some("session_a")).unwrap();
+    assert!(linked(Some("session_a"), None).is_err());
 }

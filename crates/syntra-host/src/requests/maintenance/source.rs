@@ -147,6 +147,19 @@ pub(super) fn latest(provider: ProviderKind, method: Method, channel: &str, stop
     lookup(provider, method, channel, |url| metadata(url, stop))
 }
 
+pub(super) fn winget_latest(stop: &AtomicBool) -> Option<String> {
+    winget_release(&metadata("https://api.github.com/repos/microsoft/winget-pkgs/git/trees/master:manifests/m/MoonshotAI/KimiCodeCLI", stop)?)
+}
+
+fn winget_release(bytes: &[u8]) -> Option<String> {
+    let listing: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if listing["truncated"] != false {
+        return None;
+    }
+    let releases = listing["tree"].as_array()?.iter().filter(|entry| entry["type"] == "tree").filter_map(|entry| entry["path"].as_str());
+    releases.filter_map(|path| Some((version(path)?, path))).max().map(|(_, path)| path.to_owned())
+}
+
 fn lookup(provider: ProviderKind, method: Method, channel: &str, fetch: impl Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
     let url = match (provider.cli_support().feed, method, channel) {
         (Feed::OpenCode, Method::Other, "latest") => {
@@ -158,6 +171,8 @@ fn lookup(provider: ProviderKind, method: Method, channel: &str, fetch: impl Fn(
             return syntra_core::maintenance::supported_opencode_version(tag).then(|| tag.to_owned());
         }
         (Feed::Package("@qwen-code/qwen-code", "qwen"), Method::Npm, "latest") => "https://registry.npmjs.org/@qwen-code%2fqwen-code/latest",
+        (Feed::Package("@moonshot-ai/kimi-code", "kimi"), Method::Npm, "latest") => "https://registry.npmjs.org/@moonshot-ai%2fkimi-code/latest",
+        (Feed::Package("@moonshot-ai/kimi-code", "kimi"), Method::Native, "latest") => "https://cdn.kimi.com/kimi-code/latest",
         (Feed::Registry(id), Method::Other, "latest") => {
             let url = format!("https://raw.githubusercontent.com/agentclientprotocol/registry/main/{id}/agent.json");
             return manifest_version(&fetch(&url)?, "id", id, None, channel);

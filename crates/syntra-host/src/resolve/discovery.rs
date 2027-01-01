@@ -1,10 +1,11 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
-use syntra_core::event::ProviderKind;
+use syntra_core::event::{AcpAgent, ProviderKind};
 
 const MAX_DIRS: usize = 384;
 const MAX_CHECKS: usize = 5;
+pub(crate) const KIMI_MANUAL_UPDATES: &str = "KIMI_CODE_NO_AUTO_UPDATE";
 
 pub(super) struct Places {
     pub home: PathBuf,
@@ -13,7 +14,7 @@ pub(super) struct Places {
     #[cfg(windows)]
     pub roaming: Option<PathBuf>,
     pub system: bool,
-    pub usable: fn(&Probe) -> bool,
+    pub usable: fn(&Probe) -> Result<(), &'static str>,
 }
 
 impl Places {
@@ -41,8 +42,38 @@ pub(super) struct Probe<'a> {
     pub timeout: Duration,
 }
 
-fn responds(probe: &Probe) -> bool {
-    let Some(provider) = probe.provider else { return true };
+const INCOMPATIBLE: &str = "incompatible provider executable";
+pub(crate) const KIMI_LEGACY: &str = "kimi legacy";
+
+fn rejection(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::Acp(AcpAgent::OpenCode) => "opencode probe",
+        ProviderKind::Qwen => "qwen incompatible",
+        ProviderKind::Kimi => "kimi incompatible",
+        ProviderKind::ZCode => "zcode incompatible",
+        _ => INCOMPATIBLE,
+    }
+}
+
+fn python_kimi(file: &Path) -> bool {
+    let limit = if cfg!(windows) { 256 << 10 } else { 4096 };
+    let read = || -> io::Result<Vec<u8>> {
+        let file = std::fs::File::open(file)?;
+        let mut bytes = Vec::new();
+        if file.metadata()?.len() <= 1 << 20 {
+            file.take(limit).read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    };
+    read().is_ok_and(|bytes| bytes.windows(8).any(|part| part == b"kimi_cli"))
+}
+
+fn python_version(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).ok().and_then(|text| text.trim().strip_prefix("kimi, version ")).is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+fn responds(probe: &Probe) -> Result<(), &'static str> {
+    let Some(provider) = probe.provider else { return Ok(()) };
     let mut launch = Launch { program: Program::Path(probe.executable.into()), args: vec!["--version".into()], cwd: probe.home.to_string_lossy().into_owned(), env: vec![("PATH".into(), Some(probe.path.into())), ("DISABLE_UPDATES".into(), Some("1".into()))] };
     if let Some(script) = probe.script {
         launch.args.insert(0, script.to_string_lossy().into_owned());
@@ -50,10 +81,18 @@ fn responds(probe: &Probe) -> bool {
             launch.env.push(("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE".into(), Some(config.to_string_lossy().into_owned())));
         }
     }
-    crate::process::isolated(probe.executable, &launch, 1024, probe.timeout, &AtomicBool::new(false))
-        .ok()
-        .and_then(|bytes| crate::requests::parse_version(provider, &bytes))
-        .is_some_and(|version| !provider.is_opencode() || syntra_core::maintenance::supported_opencode_version(&version))
+    if provider == ProviderKind::Kimi {
+        launch.env.push((KIMI_MANUAL_UPDATES.into(), Some("1".into())));
+    }
+    let output = crate::process::isolated(probe.executable, &launch, 1024, probe.timeout, &AtomicBool::new(false)).map_err(|_| rejection(provider))?;
+    if provider == ProviderKind::Kimi && python_version(&output) {
+        return Err(KIMI_LEGACY);
+    }
+    let version = crate::requests::parse_version(provider, &output).ok_or(rejection(provider))?;
+    if provider.is_opencode() && !syntra_core::maintenance::supported_opencode_version(&version) {
+        return Err(rejection(provider));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -83,6 +122,7 @@ impl Sources {
                 "grok" => Some(".grok/bin"),
                 "mimo" => Some(".mimocode/bin"),
                 "mcode" => Some(".minimax-code/bin"),
+                "kimi" => Some(".kimi-code/bin"),
                 _ => None,
             };
             if let Some(vendor) = vendor {
@@ -95,6 +135,7 @@ impl Sources {
                 "grok" => env::var_os("GROK_HOME").map(|p| PathBuf::from(p).join("bin")),
                 "mimo" => env::var_os("MIMOCODE_INSTALL_DIR").map(PathBuf::from),
                 "mcode" => env::var_os("MCODE_INSTALL_DIR").map(|p| PathBuf::from(p).join("bin")),
+                "kimi" => env::var_os("KIMI_INSTALL_DIR").map(|p| PathBuf::from(p).join("bin")),
                 _ => None,
             } {
                 sources.dirs.insert(0, configured);
@@ -148,8 +189,9 @@ impl Sources {
                     for p in ["Programs/OpenAI/Codex/Codex.exe", "Programs/Codex/Codex.exe", "Microsoft/WindowsApps/chatgpt-desktop.exe"] {
                         self.desktop_path(local.join(p));
                     }
-                    self.files.extend(winget(local, cwd));
+                    self.files.extend(winget(name, local, cwd));
                 }
+                "kimi" => self.files.extend(winget(name, local, cwd)),
                 "claude" => {
                     for p in ["AnthropicClaude/Claude.exe", "Programs/Claude/Claude.exe", "Claude/Claude.exe", "Microsoft/WindowsApps/claude-desktop.exe"] {
                         self.desktop_path(local.join(p));
@@ -221,6 +263,7 @@ impl Sources {
             (_, "agy") => "agy not found on PATH",
             (_, "opencode") => "opencode not found on PATH",
             (_, "qwen") => "qwen not found on PATH",
+            (_, "kimi") => "kimi not found on PATH",
             (true, "zcode") => "zcode desktop only",
             (_, "zcode") => "zcode not found on PATH",
             (true, "claude") => "claude desktop only",
@@ -296,7 +339,7 @@ fn local_modules(path: &Path) -> bool {
 }
 
 fn incompatible() -> HostError {
-    HostError::new(HostErrorKind::Unsupported, "incompatible provider executable")
+    HostError::new(HostErrorKind::Unsupported, INCOMPATIBLE)
 }
 
 pub(super) fn override_error() -> HostError {
@@ -373,7 +416,7 @@ pub(super) struct Search<'a> {
     cwd: &'a Path,
     pub dirs: Vec<PathBuf>,
     sources: Sources,
-    usable: fn(&Probe) -> bool,
+    usable: fn(&Probe) -> Result<(), &'static str>,
     deadline: Instant,
     probes: usize,
     pub path: String,
@@ -471,8 +514,12 @@ impl<'a> Search<'a> {
             }
         }
         if verify {
+            if self.name == "kimi" && python_kimi(Path::new(&executable)) {
+                return Err(HostError::new(HostErrorKind::Unsupported, KIMI_LEGACY));
+            }
             let provider = match self.name {
-                "opencode" => Some(ProviderKind::Acp(syntra_core::event::AcpAgent::OpenCode)),
+                "opencode" => Some(ProviderKind::Acp(AcpAgent::OpenCode)),
+                "kimi" => Some(ProviderKind::Kimi),
                 "qwen" => Some(ProviderKind::Qwen),
                 "zcode" => Some(ProviderKind::ZCode),
                 "claude" => Some(ProviderKind::Claude),
@@ -481,16 +528,8 @@ impl<'a> Search<'a> {
             };
             self.probes += usize::from(provider.is_some());
             let remaining = self.deadline.saturating_duration_since(Instant::now());
-            let timeout = if matches!(provider, Some(ProviderKind::ZCode | ProviderKind::Qwen)) || provider.is_some_and(ProviderKind::is_opencode) { remaining } else { remaining.min(Duration::from_secs(3)) };
-            if !(self.usable)(&Probe { provider, executable: &executable, script: script.as_deref(), path: &self.path, home: &self.scope.home, timeout }) {
-                if self.name == "opencode" {
-                    return Err(HostError::new(HostErrorKind::Unsupported, "opencode probe"));
-                }
-                if self.name == "qwen" {
-                    return Err(HostError::new(HostErrorKind::Unsupported, "qwen incompatible"));
-                }
-                return Err(if self.name == "zcode" { HostError::new(HostErrorKind::Unsupported, "zcode incompatible") } else { incompatible() });
-            }
+            let timeout = if matches!(provider, Some(ProviderKind::ZCode | ProviderKind::Qwen | ProviderKind::Kimi)) || provider.is_some_and(ProviderKind::is_opencode) { remaining } else { remaining.min(Duration::from_secs(3)) };
+            (self.usable)(&Probe { provider, executable: &executable, script: script.as_deref(), path: &self.path, home: &self.scope.home, timeout }).map_err(|reason| HostError::new(HostErrorKind::Unsupported, reason))?;
         }
         if let Some(script) = script {
             args.insert(0, script.into_os_string().into_string().map_err(|_| incompatible())?);
@@ -522,7 +561,7 @@ impl<'a> Search<'a> {
             }
             match self.candidate(&file, true, args) {
                 Ok(exe) => return Ok((exe, file)),
-                Err(e) if error.as_ref().is_none_or(|old: &HostError| old.kind == HostErrorKind::ForeignExecutable) => error = Some(e),
+                Err(e) if error.as_ref().is_none_or(|old: &HostError| old.kind == HostErrorKind::ForeignExecutable || old.message == KIMI_LEGACY) => error = Some(e),
                 Err(_) => {}
             }
         }
@@ -551,7 +590,7 @@ pub(super) fn places(home: &Path) -> Places {
         #[cfg(windows)]
         roaming: None,
         system: false,
-        usable: |_| true,
+        usable: |_| Ok(()),
     }
 }
 

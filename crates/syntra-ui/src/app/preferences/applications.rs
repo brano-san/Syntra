@@ -353,6 +353,7 @@ impl App {
         }
         match self.setup.get(&(provider, target.clone(), None)) {
             Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Foreign { .. }) => true,
+            Some(ProviderSetup::Incompatible { .. }) => provider == ProviderKind::Kimi,
             Some(ProviderSetup::Unknown) | None => entry.is_some_and(|e| matches!(e.failure, Some(MaintenanceFailure::Missing))),
             _ => false,
         }
@@ -437,7 +438,7 @@ impl App {
         if !matches!(self.preferences.route,Route::Provider(p) if p==provider)
             || !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings)
             || self.settings_target() != target
-            || !target.is_local() && (!matches!(provider, ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Qwen | ProviderKind::Acp(AcpAgent::OpenCode)) || !self.targets.contains(&target))
+            || !target.is_local() && (!matches!(provider, ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Qwen | ProviderKind::Kimi | ProviderKind::Acp(AcpAgent::OpenCode)) || !self.targets.contains(&target))
             || !self.settings.enabled(provider)
             || self.maintenance.provider_busy(provider)
             || self.sign_in.provider_busy(provider)
@@ -460,7 +461,7 @@ impl App {
             self.settings.provider_paths.push((provider, target.clone(), path.to_string_lossy().into_owned()));
         }
         self.save_settings();
-        if provider.is_opencode() || matches!(provider, ProviderKind::ZCode | ProviderKind::Qwen) {
+        if provider.is_opencode() || matches!(provider, ProviderKind::ZCode | ProviderKind::Qwen | ProviderKind::Kimi) {
             self.setup.retain(|(kind, environment, _), _| *kind != provider || *environment != target);
         }
         self.installation.remove(&(provider, target.clone()));
@@ -612,7 +613,13 @@ impl App {
             }
             Some(ProviderSetup::Ready { .. }) if self.maintenance.limited(provider, target) => (say("Limited support", "Ограниченная поддержка"), say("Connected. Update the CLI for full support.", "Подключено. Для полной поддержки обновите CLI.").into()),
             Some(ProviderSetup::Ready { .. }) if self.sign_in.not_required(&QuotaScope { provider, target: target.clone(), login }) => (l.t(L::Ready), say("No sign-in required", "Вход не требуется").into()),
-            Some(ProviderSetup::Ready { .. }) if provider.uses_acp() || provider == ProviderKind::ZCode => (l.t(L::Ready), say("Protocol ready", "Протокол готов").into()),
+            Some(ProviderSetup::Ready { models, .. })
+                if provider.uses_acp()
+                    || provider == ProviderKind::ZCode
+                    || provider.device_login() && !(self.sign_in.access(provider, target).is_some_and(|access| access.subscription) && models.iter().any(|model| model.is_default && provider.account_model(&model.id))) =>
+            {
+                (l.t(L::Ready), say("Protocol ready", "Протокол готов").into())
+            }
             Some(ProviderSetup::Ready { .. }) => (l.t(L::Ready), say("Protocol ready · Signed in", "Протокол готов · Вход выполнен").to_owned()),
             Some(ProviderSetup::SignedOut { executable, version, .. }) => {
                 let note = say("CLI installed. Sign in to continue.", "CLI установлен. Войдите, чтобы продолжить.");
@@ -655,6 +662,10 @@ impl App {
             (ProviderKind::Antigravity, None | Some(ProviderSetup::Unknown)) if self.settings.enabled(provider) => {
                 reason = say("Checks the CLI, ACP, sign-in and usage without sending a prompt.", "Проверка CLI, ACP, входа и лимитов без отправки сообщения.").into();
                 format!("{} · agy", l.t(L::Setup))
+            }
+            (ProviderKind::Kimi, None | Some(ProviderSetup::Unknown)) if self.settings.enabled(provider) => {
+                reason = say("Checks the CLI, sign-in and models without sending a prompt.", "Проверка CLI, входа и моделей без отправки сообщения.").into();
+                format!("{} · kimi", l.t(L::Setup))
             }
             (ProviderKind::Acp(agent), None | Some(ProviderSetup::Unknown)) if self.settings.enabled(provider) => {
                 reason = say("Checks CLI and models. May create an empty session.", "Проверка CLI и моделей может создать пустую сессию.").into();
@@ -724,10 +735,10 @@ impl App {
             }
             if target.is_local() {
                 rows.push(Item::new(say("Choose executable…", "Выбрать исполняемый файл…"), A::ConfigureProvider(provider, false)).value(say("Browse…", "Обзор…")));
-            } else if matches!(provider, ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Qwen | ProviderKind::Acp(AcpAgent::OpenCode)) {
+            } else if matches!(provider, ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Qwen | ProviderKind::Kimi | ProviderKind::Acp(AcpAgent::OpenCode)) {
                 rows.push(Item::new(l.t(L::WslProgram), A::Open(Panel::WslProgram(provider, target.clone()))).value(say("Edit…", "Изменить…")));
             }
-            if let Some(ProviderSetup::SignedOut { executable, command, .. }) = result {
+            if let Some(ProviderSetup::SignedOut { executable, command, .. }) = result.filter(|_| !provider.device_login()) {
                 rows.push(self.login_item(target, provider, executable, command));
             }
             if provider.is_opencode() {
@@ -781,6 +792,7 @@ impl App {
                     Installer::Official => (say("Official installer", "Официальный установщик"), say("bash + curl · Install the vendor’s CLI for this user", "bash и curl · Установить CLI разработчика для текущего пользователя")),
                     Installer::WinGet => ("WinGet", say("App Installer · Install the CLI package from WinGet", "Установщик приложений · Получить пакет CLI из WinGet")),
                     Installer::Npm if provider == ProviderKind::Qwen => ("npm", say("Node.js 22+, npm < 12 · Install @qwen-code/qwen-code for this user", "Node.js 22+, npm < 12 · Установить @qwen-code/qwen-code для этого пользователя")),
+                    Installer::Npm if provider == ProviderKind::Kimi => ("npm", say("Node.js 24.15+, npm < 12 · Install @moonshot-ai/kimi-code for this user", "Node.js 24.15+, npm < 12 · Установить @moonshot-ai/kimi-code для этого пользователя")),
                     Installer::Npm => ("npm", say("Node.js 18+, npm < 12 · Install in the user prefix with the public registry", "Node.js 18+, npm < 12 · Установить для пользователя из публичного реестра")),
                 };
                 let preview = entry.inventory.as_ref().and_then(|i| i.commands.iter().find(|(k, _)| *k == method)).filter(|_| method != Installer::Npm || !recovering);
@@ -804,7 +816,7 @@ impl App {
                 })
                 .decor(Decor::InstallRadio);
             row.checked = Some(entry.website);
-            if !provider.is_opencode() && !matches!(provider, ProviderKind::Antigravity | ProviderKind::Qwen) {
+            if !provider.is_opencode() && !matches!(provider, ProviderKind::Antigravity | ProviderKind::Qwen | ProviderKind::Kimi) {
                 rows.push(row);
             }
         }
@@ -905,6 +917,9 @@ impl App {
         } else if let Some((_, preview)) = selected.filter(|_| self.can_install(provider, target)) {
             let role = if windows { "PowerShell" } else { "bash" };
             rows.push(Item::new(format!("{} · {role}", self.install_target(target)), A::CopyCommand(preview.clone())).help(preview).value(l.t(L::Copy)).decor(Decor::InstallCommand));
+            if let Some(effect) = entry.choice.and_then(|method| method.side_effect(provider, windows)) {
+                rows.push(Item::new(say("Also changes this PC", "Также изменит на этом ПК"), A::Disabled).help(l.pick(effect)).decor(Decor::Warning));
+            }
             let title = if entry.failure.is_some() { say("Retry and verify", "Повторить и проверить") } else { say("Install and verify", "Установить и проверить") };
             rows.push(Item::new(title, A::Setting(Setting::ConfirmInstall)).value(title));
         }

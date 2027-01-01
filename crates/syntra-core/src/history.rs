@@ -30,6 +30,8 @@ pub struct Lineage {
     pub agents: Vec<Preview>,
     pub recovered: bool,
     pub outcome: Option<crate::event::WorkerStatus>,
+    pub archived: bool,
+    pub client: Option<String>,
 }
 
 impl Preview {

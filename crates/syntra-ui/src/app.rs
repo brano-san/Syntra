@@ -79,6 +79,7 @@ mod continuation;
 mod process_usage;
 mod accounts;
 mod sign_in;
+mod skills;
 mod models;
 mod availability;
 mod tuning;
@@ -237,6 +238,7 @@ enum Panel {
     RenameLogin(QuotaScope),
     WslProgram(ProviderKind, Target),
     EndUnconfirmed(SessionId, ConnectionId, NativeId),
+    ContinueOriginal(SessionId),
     Clear(SessionId),
     Delete(SessionId),
     DeleteProject(ProjectId),
@@ -357,6 +359,9 @@ enum Action {
     Authenticate(Box<QuotaScope>, AuthMethod),
     CancelAuthentication(u64),
     AuthGuide(&'static str),
+    OpenSignIn(u64),
+    ContinueImport(SessionId, bool),
+    SignOut(Box<QuotaScope>, bool, bool),
     ProfileQuota(QuotaScope),
     PinQuota(Option<QuotaPin>),
     Refresh(ProviderKind, Target),
@@ -428,6 +433,8 @@ enum Decor {
     InstallCommand,
     InstallLog,
     Footnote,
+    Warning,
+    SignInCode,
     Worker {
         state: WorkerStatus,
         started: Option<i64>,
@@ -665,6 +672,8 @@ struct Chat {
     commands_closed: bool,
     effort_before_persistent: Option<(String, String)>,
     commands: Option<(ConnectionId, Vec<String>)>,
+    command_help: Vec<CommandHelp>,
+    continued: Option<Instant>,
     command_revision: u64,
     workers: Workers,
     editor: Editor,
@@ -788,6 +797,7 @@ pub struct App {
     maintenance: preferences::Applications,
     provider_scan: Option<Instant>,
     sign_in: sign_in::State,
+    skills: skills::State,
     installation: HashMap<(ProviderKind, Target), Option<Instant>>,
     setup: HashMap<(ProviderKind, Target, Option<u64>), ProviderSetup>,
     availability: availability::State,
@@ -924,6 +934,7 @@ impl App {
             maintenance: preferences::Applications::default(),
             provider_scan: None,
             sign_in: sign_in::State::default(),
+            skills: Default::default(),
             installation: Default::default(),
             setup: HashMap::new(),
             availability: availability::State::default(),
@@ -1039,6 +1050,10 @@ impl App {
     pub fn take_effects(&mut self) -> Vec<Effect> {
         if std::mem::take(&mut self.prepare_composer) && !self.closing {
             self.prepare_current_composer();
+        }
+        if !self.closing {
+            self.tend_providers();
+            self.look_for_skills();
         }
         std::mem::take(&mut self.effects)
     }

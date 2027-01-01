@@ -33,6 +33,26 @@ fn four_silent_lines_never_block_twenty_other_processes() {
 }
 
 #[test]
+fn a_long_line_is_not_copied_again_for_every_chunk() {
+    let mut lines = lines::Lines::default();
+    lines.open(ProcessId(1));
+    let chunk = vec![b'a'; MAX_CHUNK];
+    let (mut reserved, mut moves) = (0, 0);
+    for _ in 0..480 {
+        lines.output(ProcessId(1), Pipe::Stdout, &chunk, |_| panic!());
+        moves += usize::from(std::mem::replace(&mut reserved, lines.used) != lines.used);
+    }
+    assert!(moves < 24, "{moves}");
+    let mut received = 0;
+    lines.output(ProcessId(1), Pipe::Stdout, b"end\n", |event| {
+        if let HostEvent::Line { bytes, .. } = event {
+            received = bytes.len()
+        }
+    });
+    assert_eq!((received, lines.used), (480 * MAX_CHUNK + 3, 0));
+}
+
+#[test]
 fn generations_reject_late_events() {
     let (tx, rx) = bounded(2);
     let gate = Generations::default();
@@ -116,8 +136,12 @@ fn installation_keeps_its_released_wire_positions_and_versions() {
     let zcode = Request::InspectInstall(syntra_core::event::ProviderKind::ZCode);
     let agy_history = Request::AntigravityHistory { launcher: None, query: AntigravityHistory::List { cursor: None } };
     let agy = Request::InspectInstall(syntra_core::event::ProviderKind::Antigravity);
+    let access = Request::ProviderAccess { launch: Launch { program: Program::Named("kimi".into()), cwd: "/tmp".into(), args: vec![], env: vec![] }, provider: syntra_core::event::ProviderKind::Kimi };
+    let kimi_home = Request::ProviderHome { provider: syntra_core::event::ProviderKind::Kimi };
+    let logout = Request::ProviderLogout { launch: Launch { program: Program::Named("kimi".into()), cwd: "/tmp".into(), args: vec![], env: vec![] }, provider: syntra_core::event::ProviderKind::Kimi };
+    assert_eq!([&access, &kimi_home, &logout].map(|request| postcard::to_stdvec(request).unwrap()[0]), [29, 30, 31]);
     let probe = Request::AntigravityProbe { launch: Launch { program: Program::Named("agy".into()), cwd: "/tmp".into(), args: vec![], env: vec![] }, executable: "/bin/agy".into(), asked_ms: 10 };
-    for (request, needed) in [(install, 9), (inspect, 10), (reviewed, 10), (history, 12), (zcode, 12), (agy_history, 13), (agy, 13), (probe, 13)] {
+    for (request, needed) in [(install, 9), (inspect, 10), (reviewed, 10), (history, 12), (zcode, 12), (agy_history, 13), (agy, 13), (probe, 13), (access, 19), (kimi_home, 19), (logout, 19)] {
         negotiated.store(needed - 1, Ordering::Release);
         let id = host.request(request.clone());
         assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
@@ -158,6 +182,21 @@ fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspecti
         assert!(host.send(action));
         assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::SpawnFailed { process: got, error: HostError { kind: HostErrorKind::Unsupported, .. } }) if got == process));
         assert!(commands.is_empty());
+    }
+    let mut ids = 40..;
+    for args in [vec!["login"], vec!["login", "--region", "cn"], vec!["acp"]] {
+        for (version, probe) in [(ACCESS_VERSION - 1, true), (ACCESS_VERSION - 1, false), (ACCESS_VERSION, true), (ACCESS_VERSION, false)] {
+            negotiated.store(version, Ordering::Release);
+            let process = ProcessId(ids.next().unwrap());
+            let launch = Launch { program: Program::Named("kimi".into()), cwd: "/repo".into(), args: args.iter().map(|arg| (*arg).to_owned()).collect(), env: vec![] };
+            let action = if probe { ToHost::Probe { process, launch } } else { ToHost::Spawn { process, launch } };
+            assert!(host.send(action.clone()));
+            if args[0] == "login" && version < ACCESS_VERSION {
+                assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::SpawnFailed { process: got, error: HostError { kind: HostErrorKind::Unsupported, .. } }) if got == process));
+            } else {
+                assert_eq!(commands.recv_timeout(wait).unwrap(), action);
+            }
+        }
     }
     negotiated.store(13, Ordering::Release);
     let id = host.request(Request::CliVersion { launch: launch.clone(), provider: syntra_core::event::ProviderKind::Codex });

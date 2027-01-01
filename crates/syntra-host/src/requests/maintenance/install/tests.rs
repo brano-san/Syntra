@@ -27,12 +27,31 @@ fn installer_commands_stay_in_the_selected_environment() {
         for windows in [false, true] {
             assert_eq!(Installer::Npm.command(provider, windows), provider.install_command());
             for method in Installer::ALL {
-                assert!(method.command(ProviderKind::Acp(AcpAgent::Kimi), windows).is_none());
+                assert!(method.command(ProviderKind::Acp(AcpAgent::Vibe), windows).is_none());
             }
         }
         let stopped = AtomicBool::new(true);
         assert_eq!(install(provider, Installer::Official, None, &stopped, &mut |_| {}).unwrap_err().kind, HostErrorKind::Cancelled);
     }
+}
+
+#[test]
+fn kimi_offers_every_official_channel_and_names_its_side_effects() {
+    let kimi = ProviderKind::Kimi;
+    assert_eq!(Installer::Official.command(kimi, true), Some("irm https://code.kimi.com/kimi-code/install.ps1 | iex"));
+    assert_eq!(Installer::Official.command(kimi, false), Some("curl -q -fsSL --proto =https https://code.kimi.com/kimi-code/install.sh | bash"));
+    assert!(Installer::WinGet.command(kimi, true).unwrap().contains("--id MoonshotAI.KimiCodeCLI --exact"));
+    assert!(Installer::WinGet.command(kimi, false).is_none());
+    for windows in [false, true] {
+        assert_eq!(Installer::Npm.command(kimi, windows), Some("npm install -g @moonshot-ai/kimi-code@latest"));
+        assert!(Installer::Npm.side_effect(kimi, windows).is_none());
+        for installer in Installer::ALL {
+            assert!(installer.side_effect(Codex, windows).is_none());
+        }
+    }
+    assert!(Installer::Official.side_effect(kimi, true).unwrap().contains("kimi-legacy"));
+    assert!(Installer::Official.side_effect(kimi, false).is_none());
+    assert!(install(kimi, Installer::Official, None, &AtomicBool::new(false), &mut |_| {}).is_err());
 }
 
 #[test]

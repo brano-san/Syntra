@@ -31,6 +31,11 @@ pub(super) fn selection<'a>(models: &'a [ModelInfo], id: Option<&str>) -> Option
     ModelInfo::lookup(models, id).filter(|m| !m.unavailable)
 }
 
+pub(super) fn other_source<'a>(provider: ProviderKind, models: &'a [ModelInfo], settings: &ProviderSettings) -> Option<&'a str> {
+    let model = selection(models, settings.model.as_deref()).filter(|_| provider == ProviderKind::Kimi)?;
+    Some(model.description.as_str()).filter(|source| !source.trim().is_empty())
+}
+
 fn display_name(name: &str) -> String {
     let name = name.strip_prefix("Claude · ").or_else(|| name.strip_prefix("Codex · ")).or_else(|| name.strip_prefix("Claude ")).unwrap_or(name);
     if let Some(id) = name.strip_prefix("claude-") {
@@ -293,7 +298,7 @@ impl App {
                 _ => L::NoData,
             };
             rows.insert(0, Item::new(l.t(status), Action::Disabled).decor(Decor::Diagnostic));
-            let check = if m.provider.uses_acp() || m.provider.is_opencode() || m.history.login.is_some() { Action::LoginRefresh(m.quota_scope()) } else { Action::Check(m.root.target.clone()) };
+            let check = if m.provider.uses_acp() || m.provider.starts_on_demand() || m.provider.is_opencode() || m.history.login.is_some() { Action::LoginRefresh(m.quota_scope()) } else { Action::Check(m.root.target.clone()) };
             rows.push(Item::new(l.t(L::Setup), check));
         }
         if m.provider.is_opencode() {
@@ -324,11 +329,14 @@ impl App {
         if m.provider == ProviderKind::Qwen {
             rows.push(Item::new(if l.0 { "Выбор применяется со следующего хода. Проверьте тариф модели в Qwen Code." } else { "Changes apply next turn. Check the model’s billing plan in Qwen Code." }, Action::Disabled).decor(Decor::Footnote));
         }
+        if m.provider == ProviderKind::Kimi && models.iter().any(|model| !model.description.is_empty()) {
+            rows.push(Item::new(if l.0 { "Другие поставщики могут списывать отдельно" } else { "Other providers may charge separately" }, Action::Disabled).decor(Decor::Footnote));
+        }
         if m.provider.is_opencode() {
             let scope = m.quota_scope();
             rows.push(Item::new(format!("{} · {}", l.t(L::Accounts), l.target(&scope.target)), Action::Open(Panel::Login(scope.clone()))).value(self.opencode_status(&scope)));
         }
-        if matches!(m.provider, ProviderKind::Antigravity | ProviderKind::Qwen) {
+        if matches!(m.provider, ProviderKind::Antigravity | ProviderKind::Qwen | ProviderKind::Kimi) {
             if let Some(index) = self.targets.iter().position(|t| t == &m.root.target) {
                 let scope = m.quota_scope();
                 let status = self.sign_in.status(&scope, l).unwrap_or_else(|| match self.setup.get(&(m.provider, scope.target.clone(), scope.login)) {

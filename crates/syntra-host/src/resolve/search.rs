@@ -129,6 +129,9 @@ pub(super) fn prepare_with(launch: &mut Launch, cache: &SearchPaths, refresh: bo
         if name == "agy" {
             launch.env.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), Some("true".into())));
         }
+        if name == "kimi" {
+            launch.env.push((discovery::KIMI_MANUAL_UPDATES.into(), Some("1".into())));
+        }
         if name == "zcode" && launch.args.len() > args {
             if let Some(config) = launch.args.first().and_then(|s| discovery::zcode_config(Path::new(s))) {
                 launch.env.push(("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE".into(), Some(config.to_string_lossy().into_owned())));
@@ -182,7 +185,7 @@ fn prepare_provider(name: &str, cwd: &Path, launch: &mut Launch, cache: &SearchP
         launch.env.retain(|(k, _)| !is_path(k));
         launch.env.push(("PATH".into(), Some(search.path.clone())));
         if let Some(file) = &explicit {
-            return search.candidate(file, true, &mut launch.args).map_err(|error| if error.message == "opencode probe" { error } else { discovery::override_error() });
+            return search.candidate(file, true, &mut launch.args).map_err(|error| if matches!(error.message.as_str(), "opencode probe" | discovery::KIMI_LEGACY) { error } else { discovery::override_error() });
         }
         let result = match &selected {
             Some(file) if !file.is_file() || !search.trusts(file) => Err(search.missing()),

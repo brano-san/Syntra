@@ -82,7 +82,7 @@ fn operation_kind(kind: &str) -> OperationKind {
 
 pub(super) const DIRECTORIES: [&str; 3] = ["cwd", "directory", "workdir"];
 
-fn location(path: &str) -> Option<&str> {
+pub(super) fn location(path: &str) -> Option<&str> {
     (!path.is_empty() && path.len() <= 8192 && !path.contains(char::is_control) && !credentials(path)).then_some(path)
 }
 
@@ -94,7 +94,7 @@ fn command_text(raw: &Value) -> Option<&str> {
     raw["command"].as_str().or_else(|| raw.as_str()).filter(|s| !s.trim().is_empty())
 }
 
-fn directory(raw: &Value, root: &str, old: Option<&Operation>) -> Option<String> {
+pub(super) fn directory(raw: &Value, root: &str, old: Option<&Operation>) -> Option<String> {
     if raw.is_null() {
         return old.map_or_else(|| Some(root.into()), |op| op.cwd.clone());
     }
@@ -188,6 +188,10 @@ fn change(diff: &Value, deleted: bool) -> Option<FileChange> {
     if credentials(old) || credentials(new) {
         return None;
     }
+    Some(patch(path, kind, old, new))
+}
+
+pub(super) fn patch(path: &str, kind: ChangeKind, old: &str, new: &str) -> FileChange {
     let mut before = old.split_inclusive('\n');
     let mut after = new.split_inclusive('\n');
     let prefix = before.clone().zip(after.clone()).take_while(|(a, b)| a == b).count();
@@ -209,14 +213,14 @@ fn change(diff: &Value, deleted: bool) -> Option<FileChange> {
             }
         }
     }
-    Some(FileChange { path: path.into(), kind, moved_to: None, added: added as u32, removed: removed as u32, diff: Some(patch.into()) })
+    FileChange { path: path.into(), kind, moved_to: None, added: added as u32, removed: removed as u32, diff: Some(patch.into()) }
 }
 
 pub(crate) fn changes(v: &Value, kind: OperationKind) -> Vec<FileChange> {
     items(&v["content"]).iter().filter(|part| part["type"] == "diff").filter_map(|part| change(part, kind == OperationKind::Delete)).take(128).collect()
 }
 
-fn text_part(part: &Value) -> Option<&str> {
+pub(super) fn text_part(part: &Value) -> Option<&str> {
     if part["type"] == "content" && part["content"]["type"] == "text" {
         part["content"]["text"].as_str()
     } else {

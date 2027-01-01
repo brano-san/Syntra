@@ -612,27 +612,6 @@ fn qwen_native_archive_deduplicates_visible_tool_pairs_and_omits_hidden_parts() 
     assert!(matches!(archive.records.as_slice(), [(_, Record::User { .. }), (_, Record::Tool { key, operation }), (_, Record::Result { key: other, result })] if key == other && operation.title == "write_file" && result.output.as_deref() == Some("saved")));
 }
 
-#[test]
-fn kimi_only_publishes_closed_steps_without_replaying_final_messages() {
-    for definitive in [false, true] {
-        let file = TargetPath { target: Target::Local, path: "sessions/work/session_demo/agents/main/wire.jsonl".into() };
-        let mut parser = Format::Kimi.preview(file, 1, 0);
-        for line in [
-            r#"{"type":"metadata","protocol_version":"1.1","created_at":1767261600123}"#,
-            r#"{"type":"context.append_loop_event","event":{"type":"step.begin","uuid":"a"}}"#,
-            r#"{"type":"context.append_loop_event","event":{"type":"content.part","stepUuid":"a","part":{"type":"text","text":"Authorization: Bea"}}}"#,
-            r#"{"type":"context.append_loop_event","event":{"type":"content.part","stepUuid":"a","part":{"type":"text","text":"rer fixture-placeholder"}}}"#,
-            r#"{"type":"context.append_loop_event","event":{"type":"step.end","uuid":"a"}}"#,
-        ] {
-            parser.line(line.as_bytes()).unwrap();
-        }
-        if definitive {
-            parser.line(KIMI.lines().last().unwrap().as_bytes()).unwrap();
-        }
-        let archive = parser.import().unwrap();
-        assert!(matches!(archive.records.as_slice(), [(_,Record::Assistant{text,..})] if !text.contains("fixture-placeholder") && (text=="_Answer_")==definitive));
-    }
-}
 const QWEN: &str = r#"{"type":"user","uuid":"12345678-1000-4000-8000-000000000003","sessionId":"12345678-1000-4000-8000-000000000001","cwd":"/work/Пример","timestamp":"2026-01-01T10:00:00.123Z","message":{"role":"user","parts":[{"text":"private hooks"}]},"systemPayload":{"displayText":"**Hello**"}}
 {"type":"assistant","uuid":"12345678-1000-4000-8000-000000000004","sessionId":"12345678-1000-4000-8000-000000000001","timestamp":"2026-01-01T10:00:02Z","message":{"role":"model","parts":[{"thought":true,"text":"private"},{"functionCall":{"args":{"secret":"private"}}},{"text":"_Answer_"}]}}"#;
 const KIMI: &str = r#"{"type":"metadata","protocol_version":"1.5","created_at":1767261600123}

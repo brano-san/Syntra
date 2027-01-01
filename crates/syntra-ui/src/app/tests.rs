@@ -43,6 +43,7 @@ mod gallery;
 mod notification_routes;
 mod icons;
 mod providers;
+mod kimi;
 mod qwen;
 mod zcode;
 mod accounts;

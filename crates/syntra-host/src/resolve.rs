@@ -9,6 +9,7 @@ mod discovery;
 #[cfg(windows)]
 mod registry;
 mod search;
+pub(crate) use discovery::{KIMI_LEGACY, KIMI_MANUAL_UPDATES};
 pub(crate) use search::{Installation, own_path, prepare, prepare_default};
 
 pub fn facts() -> TargetFacts {
@@ -21,8 +22,13 @@ pub fn facts() -> TargetFacts {
 
 pub(crate) fn launcher<'a>(launch: &'a Launch, executable: &'a str) -> &'a str {
     #[cfg(windows)]
-    if matches!(&launch.program, Program::Named(name) if name == "qwen" || name == "qwen.exe") && Path::new(executable).file_name().is_some_and(|s| s.eq_ignore_ascii_case("node.exe")) {
-        if let Some(script) = launch.args.first().filter(|arg| Path::new(arg).is_absolute() && Path::new(arg).ends_with("node_modules/@qwen-code/qwen-code/cli-entry.js")) {
+    if let Some(entry) = match &launch.program {
+        Program::Named(name) if name == "qwen" || name == "qwen.exe" => Some("node_modules/@qwen-code/qwen-code/cli-entry.js"),
+        Program::Named(name) if name == "kimi" || name == "kimi.exe" => Some("node_modules/@moonshot-ai/kimi-code/dist/main.mjs"),
+        _ => None,
+    } {
+        let node = Path::new(executable).file_name().is_some_and(|s| s.eq_ignore_ascii_case("node.exe"));
+        if let Some(script) = launch.args.first().filter(|arg| node && Path::new(arg).is_absolute() && Path::new(arg).ends_with(entry)) {
             return script;
         }
     }
@@ -167,7 +173,7 @@ fn check(file: &Path, _dirs: &[PathBuf], _cwd: &Path, _depth: u8) -> Result<Path
         let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
         let triple = if arch == "arm64" { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" };
         if stem.eq_ignore_ascii_case("codex") {
-            if let Some(exe) = winget_binary(base) {
+            if let Some(exe) = winget_binary("codex", base) {
                 return Ok(exe);
             }
         }
@@ -356,25 +362,44 @@ mod linux {
 }
 
 #[cfg(windows)]
-fn winget_binary(dir: &Path) -> Option<PathBuf> {
-    let dir = dir.canonicalize().ok()?;
-    let package = dir.file_name()?.to_str()?.to_ascii_lowercase();
-    let suffix = package.strip_prefix("openai.codex_microsoft.winget.source_")?;
-    if suffix.is_empty() || !suffix.bytes().all(|c| c.is_ascii_alphanumeric()) || !dir.parent()?.ends_with("WinGet/Packages") {
-        return None;
-    }
-    let exe = dir.join(if cfg!(target_arch = "aarch64") { "codex-aarch64-pc-windows-msvc.exe" } else { "codex-x86_64-pc-windows-msvc.exe" });
-    (exe.is_file() && exe.canonicalize().ok()?.parent() == Some(&dir)).then_some(exe)
+fn winget_package(name: &str) -> Option<(&'static str, &'static [&'static str])> {
+    let arm = cfg!(target_arch = "aarch64");
+    Some(match name {
+        "codex" if arm => ("openai.codex_", &["codex-aarch64-pc-windows-msvc.exe"]),
+        "codex" => ("openai.codex_", &["codex-x86_64-pc-windows-msvc.exe"]),
+        "kimi" if arm => ("moonshotai.kimicodecli_", &["kimi.exe", "kimi-code-win32-arm64.exe"]),
+        "kimi" => ("moonshotai.kimicodecli_", &["kimi.exe", "kimi-code-win32-x64.exe"]),
+        _ => return None,
+    })
 }
 
 #[cfg(windows)]
-fn winget(local: &Path, cwd: &Path) -> Option<PathBuf> {
+pub(crate) fn winget_owns(name: &str, exe: &Path) -> bool {
+    exe.canonicalize().is_ok_and(|exe| exe.parent().and_then(|dir| winget_binary(name, dir)) == Some(exe))
+}
+
+#[cfg(windows)]
+fn winget_binary(name: &str, dir: &Path) -> Option<PathBuf> {
+    let (prefix, files) = winget_package(name)?;
+    let dir = dir.canonicalize().ok()?;
+    let package = dir.file_name()?.to_str()?.to_ascii_lowercase();
+    let suffix = package.strip_prefix(prefix)?.strip_prefix("microsoft.winget.source_")?;
+    if suffix.is_empty() || !suffix.bytes().all(|c| c.is_ascii_alphanumeric()) || !dir.parent()?.ends_with("WinGet/Packages") {
+        return None;
+    }
+    let exe = files.iter().map(|file| dir.join(file)).find(|exe| exe.is_file())?;
+    (exe.canonicalize().ok()?.parent() == Some(&dir)).then_some(exe)
+}
+
+#[cfg(windows)]
+fn winget(name: &str, local: &Path, cwd: &Path) -> Option<PathBuf> {
+    let (prefix, _) = winget_package(name)?;
     if !local.is_absolute() {
         return None;
     }
     let root = local.join("Microsoft/WinGet");
     let cwd = cwd.canonicalize().ok()?;
-    let link = root.join("Links/codex.exe");
+    let link = root.join("Links").join(format!("{name}.exe"));
     if link.is_file() && link.canonicalize().is_ok_and(|p| p.parent() != Some(&cwd)) {
         return Some(link);
     }
@@ -382,8 +407,8 @@ fn winget(local: &Path, cwd: &Path) -> Option<PathBuf> {
         .ok()?
         .take(512)
         .filter_map(Result::ok)
-        .filter(|p| p.file_type().is_ok_and(|t| t.is_dir()) && p.file_name().to_string_lossy().to_ascii_lowercase().starts_with("openai.codex_"))
-        .filter_map(|p| winget_binary(&p.path()))
+        .filter(|p| p.file_type().is_ok_and(|t| t.is_dir()) && p.file_name().to_string_lossy().to_ascii_lowercase().starts_with(prefix))
+        .filter_map(|p| winget_binary(name, &p.path()))
         .filter(|p| p.parent() != Some(&cwd));
     let path = candidates.next()?;
     candidates.next().is_none().then_some(path)

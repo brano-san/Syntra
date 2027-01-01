@@ -10,6 +10,7 @@ pub(super) enum Route {
     Accounts(Option<SessionId>),
     Login(QuotaScope),
     Confirm(QuotaScope),
+    SignOut(QuotaScope, bool),
 }
 
 #[derive(Default)]
@@ -205,6 +206,30 @@ impl App {
 
     pub(in crate::app) fn confirm_remove(&mut self, scope: QuotaScope) {
         self.settings_route(Page::Accounts, Route::Confirm(scope));
+    }
+
+    pub(in crate::app) fn confirm_sign_out(&mut self, scope: QuotaScope, switch: bool) {
+        self.settings_route(Page::Providers, Route::SignOut(scope, switch));
+    }
+
+    pub(in crate::app) fn leave_sign_out(&mut self) {
+        while matches!(self.preferences.route, Route::SignOut(..)) && self.settings_back() {}
+        self.preferences.history.forward.clear();
+        self.refresh_choices();
+    }
+
+    pub(in crate::app) fn settings_provider(&self) -> Option<ProviderKind> {
+        match self.preferences.route {
+            Route::Provider(provider) => Some(provider),
+            _ => None,
+        }
+    }
+
+    pub(in crate::app) fn settings_login(&self) -> Option<&QuotaScope> {
+        match &self.preferences.route {
+            Route::Login(scope) => Some(scope),
+            _ => None,
+        }
     }
 
     pub(in crate::app) fn removal_allowed(&self, scope: &QuotaScope) -> bool {

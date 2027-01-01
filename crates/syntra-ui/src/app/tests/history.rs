@@ -43,7 +43,7 @@ fn focus_discovery_is_opt_in_and_discards_late_results_after_opt_out() {
         damaged: false,
     }));
     let groups = vec![crate::effect::CliHistory { provider: ProviderKind::Claude, workspace, listing }];
-    app.update(Update::DiscoveredHistory { request, groups });
+    app.update(Update::DiscoveredHistory { request, groups, cut: Vec::new() });
     app.drain();
     assert!(app.discovery_label().is_none());
     assert!(focus(&mut app, &mut window).is_none());
@@ -68,7 +68,7 @@ fn found_chats_open_on_the_import_page_and_go_to_the_folder_they_were_found_in()
             crate::effect::CliHistory { provider: ProviderKind::Codex, workspace: workspace.clone(), listing: import_listing_rows(&["", &nested]) }
         })
         .collect();
-    app.update(Update::DiscoveredHistory { request, groups });
+    app.update(Update::DiscoveredHistory { request, groups, cut: Vec::new() });
     app.drain();
     app.run(Action::OpenDiscovered, Rect::default(), &mut cx);
     assert!(app.import_active());
@@ -113,7 +113,7 @@ fn found_chats_of_a_folder_in_two_projects_wait_for_a_choice_and_the_last_group_
     let groups = [&shared, &other].map(|workspace| crate::effect::CliHistory { provider: ProviderKind::Codex, workspace: workspace.clone(), listing: import_listing_rows(&[&workspace.root.path]) });
     let mut groups = groups;
     Arc::make_mut(&mut groups[1].listing.rows[0]).source.session = "other".into();
-    app.update(Update::DiscoveredHistory { request, groups: groups.into() });
+    app.update(Update::DiscoveredHistory { request, groups: groups.into(), cut: Vec::new() });
     app.drain();
     app.run(Action::OpenDiscovered, Rect::default(), &mut cx);
     frame(&mut app, 1200.);
@@ -969,4 +969,28 @@ fn import_disambiguates_identical_titles_and_tracks_wsl_and_local_sources() {
         frame(&mut a, 1280.);
         assert!(has(&a, "Clear selection"));
     }
+}
+
+#[test]
+fn a_partly_checked_history_is_announced_until_it_is_opened() {
+    let mut app = scene(1);
+    let mut cx = Window::default();
+    app.setting(preferences::Setting::DiscoverHistory);
+    app.hosts.clear();
+    let mut check = |app: &mut App| {
+        app.event(Event::Focus(false), &mut cx);
+        app.event(Event::Focus(true), &mut cx);
+        let request = app.take_effects().into_iter().find_map(|effect| if let Effect::DiscoverHistory { request, .. } = effect { Some(request) } else { None }).unwrap();
+        app.update(Update::DiscoveredHistory { request, groups: Vec::new(), cut: vec![(ProviderKind::Codex, Target::Local)] });
+        app.drain();
+    };
+    check(&mut app);
+    assert_eq!(app.discovery_label().unwrap(), "История CLI проверена не полностью");
+    app.run(Action::OpenDiscovered, Rect::default(), &mut Window::default());
+    assert!(app.import_active());
+    assert!(app.take_effects().iter().any(|effect| matches!(effect, Effect::BrowseImport { provider: ProviderKind::Codex, target: Target::Local, .. })));
+    app.popup = None;
+    app.importing = Default::default();
+    check(&mut app);
+    assert_eq!(app.discovery_label(), None);
 }

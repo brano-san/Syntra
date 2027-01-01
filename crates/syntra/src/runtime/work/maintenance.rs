@@ -23,6 +23,14 @@ impl Engine {
                 .any(|s| s.meta.provider == scope.provider && s.meta.root.target == scope.target && (s.pending.is_some() || s.waiting.is_some() || s.state.status().turn.is_some() || s.state.workers().has_running_agents() || !s.state.status().approvals.is_empty()))
     }
 
+    pub(super) fn access_launch(&self, provider: ProviderKind, target: &Target) -> Option<Launch> {
+        let scope = QuotaScope { provider, target: target.clone(), login: None };
+        let home = self.facts.get(target)?.home.clone();
+        let mut plan = self.ports.adapters.create(ConnectionId::fresh(), &scope, None).ok()?.launch();
+        self.apply_provider_override(&scope, &mut plan);
+        Some(Launch { program: Program::Named(plan.program), args: Vec::new(), env: plan.env, cwd: home })
+    }
+
     pub(super) fn cancel_install(&mut self, request: u64, target: &Target, provider: ProviderKind) {
         if let Some(i) = self.pool.deferred.iter().position(|(t, e, _)| t == target && matches!(e, Effect::Maintain { request: r, provider: p, install: Some(Operation::Install(..)), .. } if *r == request && *p == provider)) {
             self.pool.deferred.remove(i);
@@ -55,6 +63,9 @@ impl Engine {
         if !self.settings.enabled(provider) {
             return Err(Error::Unsupported);
         }
+        if installing {
+            self.stop_unused(&scope);
+        }
         if installing && self.installation_busy(&scope) {
             self.emit(Update::Maintenance { request, result: Err(MaintenanceFailure::InUse) });
             return Ok(());
@@ -75,7 +86,7 @@ impl Engine {
                     || installer.command(provider, windows).is_none()
                     || !matches!(
                         (provider, plan.program.as_str()),
-                        (ProviderKind::Codex, "codex") | (ProviderKind::Claude, "claude") | (ProviderKind::Antigravity, "agy") | (ProviderKind::Acp(syntra_core::event::AcpAgent::OpenCode), "opencode") | (ProviderKind::Qwen, "qwen")
+                        (ProviderKind::Codex, "codex") | (ProviderKind::Claude, "claude") | (ProviderKind::Antigravity, "agy") | (ProviderKind::Acp(syntra_core::event::AcpAgent::OpenCode), "opencode") | (ProviderKind::Qwen, "qwen") | (ProviderKind::Kimi, "kimi")
                     )
                     || plan.env.iter().any(|(key, _)| key.eq_ignore_ascii_case("PATH"))
                 {

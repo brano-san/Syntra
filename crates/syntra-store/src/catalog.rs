@@ -559,9 +559,25 @@ pub fn snapshot(db: &Connection) -> Result<Snapshot> {
     Ok(out)
 }
 
+pub fn adopts_import(meta: &SessionMeta) -> bool {
+    meta.provider == syntra_core::event::ProviderKind::Kimi && meta.external_id.is_some() && meta.history.forked_from.is_none() && meta.external_id.as_ref() == meta.history.source.as_ref().map(|source| &source.session)
+}
+
+fn continues_import(saved: &SessionMeta, meta: &SessionMeta) -> bool {
+    let source = saved.history.source.as_ref().map(|source| &source.session);
+    saved.provider == syntra_core::event::ProviderKind::Kimi && saved.external_id.is_none() && saved.history.forked_from.is_none() && source.is_some() && meta.external_id.is_none() && meta.history.forked_from.as_ref() == source
+}
+
 pub fn history(db: &Connection, meta: SessionMeta, expected: Option<NativeId>) -> Result<()> {
     let mut m = metadata(db, meta.id)?;
-    if m.external_id != expected || m.provider != meta.provider || meta.root != m.root || m.history.login != meta.history.login || m.history.forked_from != meta.history.forked_from || m.history.branch != meta.history.branch || m.history.source != meta.history.source {
+    if m.external_id != expected
+        || m.provider != meta.provider
+        || meta.root != m.root
+        || m.history.login != meta.history.login
+        || m.history.forked_from != meta.history.forked_from && !continues_import(&m, &meta)
+        || m.history.branch != meta.history.branch
+        || m.history.source != meta.history.source
+    {
         return Err(Error::AlreadyBound);
     }
     if let Some(facts) = meta.facts {

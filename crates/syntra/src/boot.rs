@@ -81,6 +81,7 @@ impl AdapterFactory for Adapters {
                 Some((id, spec)) => syntra_providers::qwen::QwenAdapter::new(connection, id, spec),
                 None => syntra_providers::qwen::QwenAdapter::probe(connection, SessionId::fresh(), probe(&scope.target)),
             }),
+            ProviderKind::Kimi => Box::new(syntra_providers::kimi::KimiAdapter::new(connection, scope.target.clone(), session.is_none())),
             ProviderKind::Acp(agent) => Box::new(match session {
                 Some((id, spec)) => syntra_providers::acp::AcpAdapter::new(agent, connection, id, spec),
                 None => syntra_providers::acp::AcpAdapter::probe(agent, connection, SessionId::fresh(), probe(&scope.target)),

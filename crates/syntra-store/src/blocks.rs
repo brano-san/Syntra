@@ -227,6 +227,11 @@ pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> R
                     turns::insert(db, session, turn)?;
                     crate::statistics::index(db, session, turn, false)?;
                 }
+                Change::TurnUsage { end, usage } => {
+                    if let Some(turn) = turns::meter(db, session, *end, *usage)? {
+                        crate::statistics::meter(db, session, &turn, *usage)?;
+                    }
+                }
                 Change::Workers(w) => {
                     workers.insert(session, w);
                 }

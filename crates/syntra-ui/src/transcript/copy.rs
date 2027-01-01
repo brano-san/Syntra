@@ -230,6 +230,7 @@ pub(super) fn changed_lines(diff: &str) -> &str {
 pub(super) fn approval_text(subject: &ApprovalSubject) -> String {
     match subject {
         ApprovalSubject::Command { command, cwd, extra, .. } => std::iter::once(command).chain(cwd).chain(extra).map(String::as_str).collect::<Vec<_>>().join("\n"),
+        subject if crate::strings::plan(subject).is_some() => crate::strings::plan(subject).unwrap_or_default().to_owned(),
         ApprovalSubject::Tool { name, input } => format!("{name}\n{input}"),
         ApprovalSubject::Edit { changes } => changes.iter().flat_map(|c| std::iter::once(changed_file(c)).chain(c.diff.as_deref().map(|diff| changed_lines(diff).to_owned()))).collect::<Vec<_>>().join("\n"),
         ApprovalSubject::Questions(items) => items.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("\n"),
@@ -282,7 +283,15 @@ pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, ou
                         s.push_str(&crate::strings::Lang(ru).option(opt));
                     }
                 }
-                plain(out, &s)
+                match crate::strings::plan(&request.subject) {
+                    Some(text) => {
+                        markdown_text(&Markdown::parse(text), text, text_range.clone(), out);
+                        if let Some(rest) = s.get(text.len() + 1..) {
+                            write(out, cut(rest, text.len() as u64 + 1, &text_range), "\n");
+                        }
+                    }
+                    None => plain(out, &s),
+                }
             }
             Body::Boundary { .. } => plain(out, "---"),
             Body::Plan { steps, proposal, .. } => {

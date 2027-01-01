@@ -8,6 +8,7 @@ struct Cached {
     format: Format,
     size: u64,
     modified_ms: i64,
+    described: (u64, i64),
     skipped: bool,
     row: Result<Arc<Preview>>,
     bytes: usize,
@@ -63,7 +64,7 @@ impl PreviewCache {
         if let Some(old) = self.entries.remove(&file) {
             self.bytes -= old.bytes;
         }
-        if self.entries.len() < MAX_FILES && self.bytes + item.bytes <= MAX_LIST_BYTES {
+        if self.bytes + item.bytes <= MAX_LIST_BYTES {
             self.bytes += item.bytes;
             self.entries.insert(file, item);
         }
@@ -76,10 +77,11 @@ impl Roots {
         let file = self.file(relative);
         let size = stat.size;
         let modified_ms = stat.modified_ms;
+        let described = self.kimi_stamp(port, cancel, relative)?;
         let in_project = |cwd: &str| workspaces.is_none_or(|projects| projects.iter().any(|w| w.root.target == file.target && path_eq(&file.target, &w.root.path, cwd)));
         if let Some(entry) = cache.as_deref_mut().and_then(|c| c.entries.get_mut(&file)) {
             let reread = entry.skipped && entry.row.as_ref().is_ok_and(|row| in_project(&row.source.directory));
-            if !reread && entry.profile == self.profile && entry.format == self.format && entry.size == size && entry.modified_ms == modified_ms {
+            if !reread && entry.profile == self.profile && entry.format == self.format && entry.size == size && entry.modified_ms == modified_ms && entry.described == described {
                 entry.seen = true;
                 return entry.row.clone();
             }
@@ -95,7 +97,7 @@ impl Roots {
         if let Some(cache) = cache.filter(|_| matches!(row, Ok(_) | Err(Error::InvalidData | Error::TooLarge))) {
             let bytes = row.as_ref().map_or(file.path.len() + 512, |r| weight(r));
             let key = row.as_ref().map_or(file, |r| r.file.clone());
-            cache.insert(key, Cached { profile: self.profile, format: self.format, size, modified_ms, skipped, row: row.clone(), bytes, seen: true });
+            cache.insert(key, Cached { profile: self.profile, format: self.format, size, modified_ms, described, skipped, row: row.clone(), bytes, seen: true });
         }
         row
     }
@@ -106,6 +108,11 @@ pub(crate) struct Discovery {
     launchers: HashMap<(Target, ProviderKind), String>,
     providers: Vec<ProviderKind>,
     known: HashSet<(Target, ProviderKind, Option<u64>, NativeId)>,
+}
+
+pub(crate) struct Found {
+    pub groups: Vec<CliHistory>,
+    pub cut: Vec<(ProviderKind, Target)>,
 }
 
 impl Engine {
@@ -147,9 +154,10 @@ impl Engine {
 }
 
 impl Discovery {
-    pub(crate) fn scan(&self, port: &dyn WorkPort, cancel: &Cancellation, workspaces: &[Workspace], cache: &mut PreviewCache) -> Result<Vec<CliHistory>> {
-        let mut budget = ScanBudget { cache: Some(cache), workspaces: Some(workspaces), ..Default::default() };
+    pub(crate) fn scan(&self, port: &dyn WorkPort, cancel: &Cancellation, workspaces: &[Workspace], cache: &mut PreviewCache) -> Result<Found> {
         let mut groups = Vec::new();
+        let mut cut = Vec::new();
+        let mut kept = 0;
         let mut seen = HashSet::new();
         let mut failure = None;
         for home in &self.homes {
@@ -157,9 +165,7 @@ impl Discovery {
             let folders: HashMap<_, _> = workspaces.iter().filter(|w| &w.root.target == target).map(|w| (normalized(target, &w.root.path), w)).collect();
             for &provider in &self.providers {
                 cancel.check()?;
-                if budget.exhausted() {
-                    break;
-                }
+                let mut budget = ScanBudget { cache: Some(cache), workspaces: Some(workspaces), ..Default::default() };
                 let result = Roots::new(home.clone(), provider, port, cancel).and_then(|roots| roots.with_launcher(self.launchers.get(&(target.clone(), provider)).cloned()).scan_matching(port, cancel, None, &mut budget));
                 let listing = match result {
                     Ok(listing) => listing,
@@ -174,6 +180,7 @@ impl Discovery {
                         continue;
                     }
                 };
+                let mut truncated = listing.truncated;
                 let mut matches = HashMap::new();
                 for row in listing.rows {
                     if row.count == Some(0) && row.lineage.agents.is_empty() || row.source.directory.is_empty() {
@@ -184,10 +191,21 @@ impl Discovery {
                     if std::iter::once(None).chain(row.profiles().map(Some)).any(|profile| self.known.contains(&(target.clone(), provider, profile, session.clone()))) || !seen.insert((target.clone(), provider, row.source.profile, session.clone())) {
                         continue;
                     }
-                    let group = matches.entry(workspace.id).or_insert_with(|| CliHistory { workspace: workspace.clone(), provider, listing: Listing { truncated: listing.truncated, unreadable: listing.unreadable, ..Default::default() } });
+                    kept += weight(&row);
+                    if kept > MAX_LIST_BYTES {
+                        truncated = true;
+                        break;
+                    }
+                    let group = matches.entry(workspace.id).or_insert_with(|| CliHistory { workspace: workspace.clone(), provider, listing: Listing { unreadable: listing.unreadable, ..Default::default() } });
                     group.listing.rows.push(row);
                 }
-                groups.extend(matches.into_values());
+                groups.extend(matches.into_values().map(|mut group| {
+                    group.listing.truncated = truncated;
+                    group
+                }));
+                if truncated {
+                    cut.push((provider, target.clone()));
+                }
             }
         }
         if groups.is_empty() {
@@ -197,10 +215,9 @@ impl Discovery {
         }
         for group in &mut groups {
             group.listing.unreadable += u32::from(failure.is_some());
-            group.listing.truncated |= budget.exhausted();
         }
         cache.retain_seen();
         groups.sort_by_key(|g| (std::cmp::Reverse(g.listing.rows.first().map(|row| row.at_ms)), g.workspace.id, g.provider));
-        Ok(groups)
+        Ok(Found { groups, cut })
     }
 }

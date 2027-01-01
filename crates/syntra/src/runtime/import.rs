@@ -2,9 +2,10 @@ use super::*;
 use sha2::{Digest, Sha256};
 mod comparison;
 mod opencode;
+mod kimi;
 mod continued;
 mod discovery;
-pub(super) use discovery::{Discovery, PreviewCache};
+pub(super) use discovery::{Discovery, Found, PreviewCache};
 mod lineage;
 mod antigravity;
 mod qwen;
@@ -12,6 +13,7 @@ mod zcode;
 #[cfg(test)]
 mod tests;
 pub(super) use comparison::Check;
+pub(super) use kimi::usage::Cursor as KimiUsage;
 pub(super) use continued::{Finding, Look, Probe};
 use std::hash::{Hash, Hasher};
 use syntra_core::{
@@ -53,7 +55,7 @@ pub(super) struct Imported {
     pub request: u64,
     pub project: ProjectId,
     pub workspace: Workspace,
-    pub archive: Archive,
+    pub archive: kimi::Loaded,
     pub stamp: ImportStamp,
 }
 
@@ -141,6 +143,7 @@ fn parse_error(issue: Issue) -> Error {
     match issue {
         Issue::Limit => Error::TooLarge,
         Issue::Invalid => Error::InvalidData,
+        Issue::Newer => Error::Service(syntra_providers::history::kimi::newer().into()),
     }
 }
 
@@ -202,6 +205,7 @@ impl Roots {
         let default = format!("{}/{directory}", home.path.trim_end_matches(['/', '\\']));
         let base = match (format, override_dir) {
             (Format::ZCode, Some(dir)) => format!("{}/{directory}", dir.trim_end_matches(['/', '\\'])),
+            (Format::Kimi, None) => Self::kimi_base(&home, port, cancel)?.unwrap_or(default),
             (_, dir) => dir.unwrap_or(default),
         };
         Self::at(home, format, &base, port, cancel)
@@ -274,7 +278,13 @@ impl Roots {
     }
 
     fn filter_attachments(&self, port: &dyn WorkPort, cancel: &Cancellation, archive: &mut Archive, references: &mut usize) -> Result<()> {
-        for (_, record) in &mut archive.records {
+        archive.warnings += self.filter_records(port, cancel, &archive.preview.source.directory, &mut archive.records, references)?;
+        Ok(())
+    }
+
+    fn filter_records(&self, port: &dyn WorkPort, cancel: &Cancellation, directory: &str, records: &mut [(i64, Record)], references: &mut usize) -> Result<u32> {
+        let mut warnings = 0;
+        for (_, record) in records {
             let Record::User { attachments, text, .. } = record else { continue };
             let count = attachments.len();
             for mut a in std::mem::take(attachments) {
@@ -283,18 +293,18 @@ impl Roots {
                 if *references > 128 {
                     continue;
                 }
-                if let Some(path) = self.attachment(port, cancel, &archive.preview.source.directory, &a.source)? {
+                if let Some(path) = self.attachment(port, cancel, directory, &a.source)? {
                     a.source.path = path.into();
                     attachments.push(a);
                 }
             }
             if count > attachments.len() {
-                archive.warnings += (count - attachments.len()) as u32;
+                warnings += (count - attachments.len()) as u32;
                 let note = syntra_core::phrase!("[Attachment unavailable]", "[Вложение недоступно]");
                 *text = if text.is_empty() { note.into() } else { format!("{text}\n{note}").into() };
             }
         }
-        Ok(())
+        Ok(warnings)
     }
 
     fn file(&self, relative: &str) -> TargetPath {
@@ -365,11 +375,14 @@ impl Roots {
                 after = entries.last().map(|e| e.name.clone());
                 for entry in entries {
                     cancel.check()?;
-                    let relative = format!("{path}/{}", entry.name);
-                    if !self.format.discover(&relative, entry.directory) {
+                    let folder = format!("{path}/{}", entry.name);
+                    if !self.format.discover(&folder, entry.directory) {
                         continue;
                     }
-                    if entry.directory {
+                    let journal = if entry.directory { self.format.journal(&folder) } else { None };
+                    let fixed = journal.is_some();
+                    let relative = journal.unwrap_or(folder);
+                    if entry.directory && !fixed {
                         if paths.len() < MAX_FILES {
                             paths.push(relative);
                         } else {
@@ -386,11 +399,13 @@ impl Roots {
                         continue;
                     }
                     match self.preview(port, cancel, &relative, budget.cache.as_deref_mut(), budget.workspaces) {
+                        Ok(row) if self.format == Format::Kimi && row.count == Some(0) => listing.unreadable += u32::from(row.damaged),
                         Ok(row) => {
                             budget.total += discovery::weight(&row);
                             listing.rows.push(row);
                         }
                         Err(error) if interrupted(&error) => return Err(error),
+                        Err(Error::Host(e)) if fixed && e.kind == HostErrorKind::NotFound => {}
                         Err(error) if suffix.is_some() => return Err(error),
                         Err(error) => {
                             listing.unreadable += 1;
@@ -433,8 +448,16 @@ impl Roots {
         let mut digest = Sha256::new();
         let file = self.file(relative);
         let mut parser = self.format.preview(file.clone(), self.profile, size);
+        self.kimi_describe(port, cancel, relative, &mut parser)?;
+        let elsewhere = |workspaces: &[Workspace], cwd: &str| !workspaces.iter().any(|w| w.root.target == file.target && path_eq(&file.target, &w.root.path, cwd));
+        if let (Some(workspaces), Some(cwd)) = (projects.filter(|_| self.format == Format::Kimi), parser.preview_directory()) {
+            if elsewhere(workspaces, cwd) {
+                return Ok(Parsed { parser, complete: false, stat, digest: [0; 32] });
+            }
+        }
         let mut offset = 0;
         let mut line = Vec::new();
+        let mut oversized = false;
         while offset < size {
             cancel.check()?;
             let Reply::Bytes { bytes, total } = port.request(&file.target, Request::Read { path: file.path.to_string(), offset, limit }, cancel)? else { return Err(Error::InvalidData) };
@@ -451,15 +474,26 @@ impl Roots {
             offset += bytes.0.len() as u64;
             for part in bytes.0.split_inclusive(|c| *c == b'\n') {
                 cancel.check()?;
-                if line.len() + part.len() > LINE_LIMIT {
-                    return Err(Error::TooLarge);
+                if line.len() + part.len() > LINE_LIMIT || oversized {
+                    if self.format != Format::Kimi {
+                        return Err(Error::TooLarge);
+                    }
+                    oversized = !part.ends_with(b"\n");
+                    line = Vec::new();
+                    if !oversized {
+                        parser.skip_line();
+                    }
+                    continue;
                 }
                 line.extend_from_slice(part);
                 if line.ends_with(b"\n") {
-                    parser.line(&line).map_err(parse_error)?;
+                    match parser.line(&line) {
+                        Err(Issue::Newer) if preview => return Ok(Parsed { parser, complete: false, stat, digest: [0; 32] }),
+                        read => read.map_err(parse_error)?,
+                    }
                     line.clear();
                     if let (Some(workspaces), Some(cwd)) = (projects, parser.preview_directory()) {
-                        if !workspaces.iter().any(|w| w.root.target == file.target && path_eq(&file.target, &w.root.path, cwd)) {
+                        if elsewhere(workspaces, cwd) {
                             return Ok(Parsed { parser, complete: false, stat, digest: [0; 32] });
                         }
                         projects = None;
@@ -471,6 +505,9 @@ impl Roots {
                 return Ok(Parsed { parser, complete: false, stat, digest: [0; 32] });
             }
         }
+        if oversized {
+            parser.skip_line();
+        }
         if !line.is_empty() {
             parser.line(&line).map_err(parse_error)?;
         }
@@ -480,8 +517,15 @@ impl Roots {
         Ok(Parsed { parser, complete: true, stat, digest: digest.finalize().into() })
     }
 
-    pub(super) fn load(&self, port: &dyn WorkPort, cancel: &Cancellation, row: &Preview) -> Result<(Archive, ImportStamp)> {
+    pub(super) fn load(&self, port: &dyn WorkPort, cancel: &Cancellation, row: &Preview) -> Result<(kimi::Loaded, ImportStamp)> {
         let _span = syntra_gfx::diagnostics::span("history.load");
+        if self.format == Format::Kimi {
+            return self.kimi_load(port, cancel, row);
+        }
+        self.load_other(port, cancel, row).map(|(archive, stamp)| (archive.into(), stamp))
+    }
+
+    fn load_other(&self, port: &dyn WorkPort, cancel: &Cancellation, row: &Preview) -> Result<(Archive, ImportStamp)> {
         if self.format == Format::Antigravity {
             return self.antigravity_load(port, cancel, row);
         }
@@ -507,7 +551,10 @@ impl Engine {
     }
 
     pub(super) fn import_archive(&mut self, imported: Imported) {
-        let Imported { request, project, workspace, mut stamp, archive: Archive { preview, records, warnings, agents } } = imported;
+        let Imported { request, project, workspace, mut stamp, archive } = imported;
+        let id = SessionId::fresh();
+        let mut state = SessionState::new(id, Resume::default());
+        let (Archive { preview, records, warnings, agents }, mut replay) = kimi::Replay::split(archive, id, &mut state, !stamp.recovered);
         let target = &preview.file.target;
         let provider = preview.provider;
         if !self.settings.enabled(provider) || &workspace.root.target != target || !self.hosts.get(target).is_some_and(|h| h.ready) {
@@ -547,7 +594,6 @@ impl Engine {
         } else {
             stamp.account = self.history_account(&QuotaScope { login: None, provider, target: target.clone() });
         }
-        let id = SessionId::fresh();
         let title = if stamp.recovered { format!("{} · {}", self.local(syntra_core::phrase!("Recovered copy", "Восстановленная копия")), preview.title) } else { preview.title };
         let root_id = preview.source.session.clone();
         let mut meta = SessionMeta {
@@ -573,13 +619,12 @@ impl Engine {
             created_ms: preview.at_ms,
             active_ms: preview.last_activity_ms,
         };
-        let mut state = SessionState::new(id, Resume::default());
         let mut batches = vec![];
         let agent_id = |id: &NativeId| NativeId::from(format!("archive/agent/{}", id.as_str()));
         let mut children = HashMap::<Option<NativeId>, Vec<Worker>>::new();
         for agent in &agents {
             let p = &agent.preview;
-            let worker = Worker {
+            let mut worker = Worker {
                 id: agent_id(&p.source.session),
                 run: 1,
                 kind: WorkerKind::Agent,
@@ -595,6 +640,7 @@ impl Engine {
                 can_stop: false,
                 can_message: false,
             };
+            replay.worker(&p.source.session, &mut worker);
             children.entry(worker.parent.clone()).or_default().push(worker);
         }
         let streams = std::iter::once((Scope::Foreground, records)).chain(agents.into_iter().map(|a| (Scope::Worker(agent_id(&a.preview.source.session)), a.records)));
@@ -606,7 +652,11 @@ impl Engine {
             };
             let mut workers = children.remove(&owner).unwrap_or_default();
             workers.sort_by_key(|w| std::cmp::Reverse(w.started_ms.unwrap_or(i64::MAX)));
-            for (at, mut record) in records {
+            let (foreground, end) = (owner.is_none(), records.len());
+            for (index, (at, mut record)) in records.into_iter().enumerate() {
+                if foreground {
+                    replay.until(index, &mut state, |text| self.local(text));
+                }
                 if !matches!(record, Record::User { .. }) {
                     while workers.last().and_then(|w| w.started_ms).is_some_and(|start| start <= at) {
                         if let Some(worker) = workers.pop() {
@@ -622,13 +672,22 @@ impl Engine {
                     batches.extend(state.take_batch());
                 }
             }
+            if foreground {
+                replay.until(end, &mut state, |text| self.local(text));
+            }
             for worker in workers.into_iter().rev() {
                 state.import_agent(worker);
             }
         }
         state.finish_import();
-        state.note(meta.active_ms, syntra_core::phrase!("Local copy · New messages start a clean thread. Earlier messages are not shared.", "Локальная копия · Новая ветка начнётся без предыдущих сообщений."));
+        let note = if provider == ProviderKind::Kimi {
+            kimi::NOTE
+        } else {
+            syntra_core::phrase!("Local copy · New messages start a clean thread. Earlier messages are not shared.", "Локальная копия · Новая ветка начнётся без предыдущих сообщений.")
+        };
+        state.note(meta.active_ms, note);
         batches.extend(state.take_batch());
+        kimi::stored(&mut batches);
         let session = Box::new(StoredSession { meta, revision: state.revision(), blocks: state.transcript().len() as u32, workers: state.workers().clone(), draft: Default::default(), view: Default::default() });
         self.write(Write::Import { request, session, batches, warnings });
     }

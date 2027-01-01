@@ -149,6 +149,19 @@ pub fn acp_slash_allowed(name: &str) -> bool {
     matches!(name, "compact" | "review" | "usage" | "session-stats" | "stats" | "context" | "summary" | "explain" | "test" | "web")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandHelp {
+    pub name: String,
+    pub description: String,
+    pub hint: String,
+}
+
+pub fn kimi_command_name(name: &str) -> bool {
+    valid_claude_name(name)
+        && !name.starts_with("__")
+        && !matches!(name.to_ascii_lowercase().as_str(), "login" | "logout" | "exit" | "quit" | "upgrade" | "update" | "web" | "server" | "model" | "new" | "sessions" | "resume" | "fork" | "yolo" | "auto" | "plan" | "permission" | "settings" | "editor" | "theme")
+}
+
 pub fn opencode_command_name(name: &str) -> bool {
     valid_claude_name(name)
         && !name.starts_with("__")
@@ -189,6 +202,7 @@ pub fn confirmed_slash_invocation(provider: crate::event::ProviderKind, text: &s
     match provider {
         ProviderKind::Claude => claude_slash_invocation(text),
         p if p.is_opencode() => claude_slash_name(text).filter(|name| opencode_command_name(name) && !text.contains(['\0', '\u{1e}', '\u{1f}'])),
+        ProviderKind::Kimi => claude_slash_name(text).filter(|name| kimi_command_name(name) && !text.contains(['\0', '\u{1e}', '\u{1f}'])),
         ProviderKind::Qwen => claude_slash_name(text).filter(|name| matches!(*name, "compact" | "review") && text.trim() == format!("/{name}")),
         ProviderKind::Antigravity if claude_slash_name(text) == Some("usage") => (text.trim() == "/usage").then_some("usage"),
         ProviderKind::Antigravity | ProviderKind::Acp(_) => claude_slash_name(text).filter(|name| acp_slash_allowed(name) && !text.contains(['\0', '\u{1e}', '\u{1f}'])),

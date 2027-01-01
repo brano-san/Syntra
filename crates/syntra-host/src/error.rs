@@ -82,6 +82,10 @@ impl fmt::Display for HostError {
             "agy history unavailable" => phrase!("Antigravity CLI did not provide session history. Check its ACP support.", "Antigravity CLI не предоставил историю чатов. Проверьте поддержку ACP."),
             "agy history sign in" => phrase!("Sign in to Antigravity CLI in this environment, then refresh the list.", "Войдите в Antigravity CLI в этой среде и обновите список."),
             "qwen not found on PATH" => phrase!("Qwen Code was not found. Install qwen or select its executable.", "Qwen Code не найден. Установите qwen или укажите путь к исполняемому файлу."),
+            "kimi not found on PATH" => phrase!("Kimi Code was not found. Install kimi or select its executable.", "Kimi Code не найден. Установите kimi или укажите путь к исполняемому файлу."),
+            "kimi legacy" => phrase!("This kimi is the old Kimi CLI (kimi-cli on Python), which Syntra does not support. Install Kimi Code.", "Найдена старая программа Kimi CLI (kimi-cli на Python). Syntra её не поддерживает. Установите Kimi Code."),
+            "kimi incompatible" => phrase!("Kimi Code did not report its version. Check the installation; npm installations need Node.js 24.15 or later.", "Kimi Code не сообщил свою версию. Проверьте установку; для установки через npm нужен Node.js 24.15 или новее."),
+            "provider access unreadable" => phrase!("Kimi Code returned an unknown provider list. Update Kimi Code and try again.", "Kimi Code вернул непонятный список провайдеров. Обновите Kimi Code и повторите попытку."),
             "qwen incompatible" => phrase!("Check the Qwen Code CLI version (0.36.0 or later) and Node.js 22+ for npm installations.", "Проверьте версию Qwen Code CLI (0.36.0 или новее) и Node.js 22+ для установок через npm."),
             "qwen daemon startup failed" => phrase!(
                 "Qwen Code could not start a local authenticated server. Check workspace access and update the CLI for qwen serve --require-auth.",

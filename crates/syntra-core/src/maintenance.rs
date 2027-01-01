@@ -1,4 +1,5 @@
 use crate::event::{AcpAgent, ModelInfo, ProviderKind, QuotaObservation};
+use crate::phrase;
 use serde::{Deserialize, Serialize};
 
 pub const NPM_STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
@@ -43,7 +44,7 @@ impl ProviderKind {
             Self::Acp(agent) => match agent {
                 AcpAgent::OpenCode => ("2.7.0", Feed::OpenCode),
                 AcpAgent::Qwen => ("0.36.0", Feed::Package("@qwen-code/qwen-code", "qwen")),
-                AcpAgent::Kimi => ("2.11.1", Feed::Registry("kimi-code")),
+                AcpAgent::Kimi => ("2.12.0", Feed::Package("@moonshot-ai/kimi-code", "kimi")),
                 AcpAgent::Vibe => ("3.2.8", Feed::Registry("mistral-vibe")),
                 AcpAgent::Devin => ("3000.18.13", Feed::Registry("devin")),
                 AcpAgent::Grok => ("1.0.122", Feed::Registry("grok-build")),
@@ -216,8 +217,18 @@ pub enum Installer {
     WinGet,
 }
 
+impl ProviderKind {
+    pub fn update_limit(self) -> std::time::Duration {
+        std::time::Duration::from_secs(if self == Self::Kimi { 600 } else { 120 })
+    }
+}
+
 impl Installer {
     pub const ALL: [Self; 3] = [Self::Official, Self::WinGet, Self::Npm];
+
+    pub fn limit(self, provider: ProviderKind) -> std::time::Duration {
+        provider.update_limit() + std::time::Duration::from_secs(60)
+    }
 
     pub fn command(self, provider: ProviderKind, windows: bool) -> Option<&'static str> {
         match (self, provider, windows) {
@@ -228,8 +239,22 @@ impl Installer {
             (Self::Official, ProviderKind::Codex, false) => Some("curl -q -fsSL --proto =https https://chatgpt.com/codex/install.sh | sh"),
             (Self::Official, ProviderKind::Claude, false) => Some("curl -q -fsSL --proto =https https://claude.ai/install.sh | bash"),
             (Self::WinGet, ProviderKind::Codex, true) => Some("winget install --id OpenAI.Codex --exact --source winget --no-upgrade --disable-interactivity"),
+            (Self::Official, ProviderKind::Kimi, true) => Some("irm https://code.kimi.com/kimi-code/install.ps1 | iex"),
+            (Self::Official, ProviderKind::Kimi, false) => Some("curl -q -fsSL --proto =https https://code.kimi.com/kimi-code/install.sh | bash"),
+            (Self::WinGet, ProviderKind::Kimi, true) => Some("winget install --id MoonshotAI.KimiCodeCLI --exact --source winget --no-upgrade --disable-interactivity"),
+            (Self::Npm, ProviderKind::Kimi, _) => Some("npm install -g @moonshot-ai/kimi-code@latest"),
             (Self::WinGet, ProviderKind::Claude, true) => Some("winget install --id Anthropic.ClaudeCode --exact --source winget --no-upgrade --disable-interactivity"),
             (Self::Npm, _, _) => provider.install_command(),
+            _ => None,
+        }
+    }
+
+    pub fn side_effect(self, provider: ProviderKind, windows: bool) -> Option<&'static str> {
+        match (self, provider, windows) {
+            (Self::Official, ProviderKind::Kimi, true) => {
+                Some(phrase!("If the old Python kimi is on PATH, the installer renames the first copy to kimi-legacy and deletes the others.", "Если в PATH есть старая версия kimi на Python, установщик переименует первую копию в kimi-legacy, а остальные удалит."))
+            }
+            (Self::WinGet, ProviderKind::Kimi, true) => Some(phrase!("WinGet also installs Git if it is missing.", "WinGet также установит Git, если его нет.")),
             _ => None,
         }
     }
@@ -321,4 +346,11 @@ pub fn timestamp(s: &str) -> Option<i64> {
         digits.bytes().take(3).zip([100, 10, 1]).map(|(b, k)| (b - b'0') as i64 * k).sum()
     };
     Some((((d * 24 + h) * 60 + m - offset) * 60 + sec) * 1000 + ms)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAccess {
+    pub subscription: bool,
+    pub others: Vec<String>,
+    pub overrides: Vec<String>,
 }

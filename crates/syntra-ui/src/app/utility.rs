@@ -266,6 +266,7 @@ impl App {
             return rows;
         }
         let (detail, action) = match &d.operation {
+            Utility::Logout(provider) if provider.device_login() => (sign_in::device::shared_account(l), say("Sign out", "Выйти из аккаунта")),
             Utility::Logout(_) => (say("Sign out for all chats of this provider on this host. Idle sessions will disconnect.", "Выйти из аккаунта во всех чатах провайдера в этой среде. Свободные подключения закроются."), say("Sign out", "Выйти из аккаунта")),
             Utility::Report { .. } => (
                 say("Save a Markdown report in your home folder. Only the description, version, OS and provider are included. Nothing is uploaded.", "Сохранить Markdown в домашнюю папку. Только описание, версия, ОС и провайдер. Отправки по сети нет."),
@@ -359,6 +360,16 @@ impl App {
         }
         self.start_utility(d);
     }
+    pub(super) fn sign_out_blocked(&self, provider: ProviderKind, target: &Target) -> Option<&'static str> {
+        let active = self.chats.values().any(|c| c.meta.provider == provider && c.meta.root.target == *target && (c.status.turn.is_some() || c.pending.is_some() || !c.outbox.state.items.is_empty() || c.workers.active() != Default::default()));
+        let reason = if self.lang().0 {
+            "Перед выходом завершите задачи и обработайте очередь во всех чатах этого провайдера в этой среде."
+        } else {
+            "Before signing out, finish tasks and process queued messages for this provider in this environment."
+        };
+        active.then_some(reason)
+    }
+
     fn start_utility(&mut self, d: Arc<Dialog>) {
         let l = self.lang();
         if self.current() != Some(d.id) || !d.unchanged(self) {
@@ -380,11 +391,7 @@ impl App {
             Utility::Report { description, .. } if description.is_empty() || description.len() > 8192 => Some(say("Enter a report description of up to 8 KiB.", "Введите описание отчёта объёмом до 8 КиБ.")),
             Utility::Cloud { prompt, .. } if d.title == L::UtilityEnvironment => (!valid(prompt)).then_some(l.t(L::InvalidUtilityName)),
             Utility::Cloud { prompt, .. } if prompt.is_empty() || prompt.len() > 16384 => Some(say("Enter a Codex Cloud task of up to 16 KiB.", "Введите задачу для Codex Cloud объёмом до 16 КиБ.")),
-            Utility::Logout(_) => self
-                .chats
-                .values()
-                .any(|c| c.meta.provider == d.provider && c.meta.root.target == d.root.target && (c.status.turn.is_some() || c.pending.is_some() || !c.outbox.state.items.is_empty() || c.workers.active() != Default::default()))
-                .then_some(say("Before signing out, finish tasks and process queued messages for this provider in this environment.", "Перед выходом завершите задачи и обработайте очередь во всех чатах этого провайдера в этой среде.")),
+            Utility::Logout(_) => self.sign_out_blocked(d.provider, &d.root.target),
             operation if operation.creates_copy() && self.creating_copy() => Some(l.t(L::CopyBusy)),
             Utility::WorktreeBranch(name) if !syntra_core::git::valid_branch(name) => Some(l.t(L::BranchName)),
             Utility::Worktree(_) if d.root.path.is_empty() => Some(l.t(L::Choose)),
@@ -459,6 +466,9 @@ impl App {
             return;
         }
         let logout = matches!(d.operation, Utility::Logout(_));
+        if logout {
+            self.left_account(&QuotaScope { provider: d.provider, target: d.root.target.clone(), login: None });
+        }
         if !logout && !d.same_source(self) {
             self.error(l.t(L::SlashExpired));
             return;

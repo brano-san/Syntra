@@ -4,6 +4,8 @@
 
 [Qwen Code](providers/qwen.md) uses the official CLI's authenticated local HTTP and SSE interfaces. The compatibility matrix covers setup, recovery and migration from the earlier ACP adapter.
 
+[Kimi Code](providers/kimi.md) uses the official CLI over ACP with the user's Kimi account. One process serves every Kimi chat in an environment. See the document for payment sources, known CLI gaps and what remains unverified.
+
 [ZCode (GLM)](providers/zcode.md) is an opt-in native app-server integration. See the compatibility matrix for setup, tested versions and remaining gaps.
 
 [Русская версия](PROJECT.ru.md)

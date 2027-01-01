@@ -275,7 +275,7 @@ struct OutputPosition {
 struct Interactions {
     dismissed_questions: Vec<BlockId>,
     codex: bool,
-    acp: bool,
+    provider: Option<ProviderKind>,
     can_grant: bool,
     pane_height: f32,
     disclosure: Option<(Expanded, Instant)>,
@@ -388,12 +388,12 @@ impl TranscriptView {
         }
         let codex = provider == ProviderKind::Codex;
         let can_grant = provider.supports_permission(syntra_core::command::PermissionMode::Full);
-        if self.interact.codex == codex && self.interact.acp == provider.uses_cli_policy() && self.interact.can_grant == can_grant {
+        if self.interact.codex == codex && self.interact.provider == Some(provider) && self.interact.can_grant == can_grant {
             return false;
         }
         self.release_layout();
         self.interact.codex = codex;
-        self.interact.acp = provider.uses_cli_policy();
+        self.interact.provider = Some(provider);
         self.interact.can_grant = can_grant;
         true
     }
@@ -605,7 +605,7 @@ impl TranscriptView {
         self.scroll.clear_layout();
         self.navigator = navigator::Navigator::default();
         let questions = std::mem::take(&mut self.interact.questions);
-        self.interact = Interactions { codex: self.interact.codex, acp: self.interact.acp, can_grant: self.interact.can_grant, questions, ..Interactions::default() };
+        self.interact = Interactions { codex: self.interact.codex, provider: self.interact.provider, can_grant: self.interact.can_grant, questions, ..Interactions::default() };
     }
 
     pub fn heap_bytes(&self) -> usize {

@@ -242,7 +242,7 @@ fn settings_retains_focus_selection_query_and_scroll_while_switching_apps() {
     a.setting(Setting::Catalog);
     a.event(Event::Text("code".into()), &mut cx);
     frame(&mut a, 1280.);
-    let agent = ProviderKind::Acp(AcpAgent::Kimi);
+    let agent = ProviderKind::Acp(AcpAgent::Mimo);
     let p = a.popup.as_mut().unwrap();
     let field = p.field;
     p.scroll = 14.;

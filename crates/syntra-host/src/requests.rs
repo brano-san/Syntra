@@ -12,6 +12,7 @@ use std::sync::{
 use std::time::{Duration, UNIX_EPOCH};
 
 mod utility;
+mod kimi;
 mod ollama;
 pub(crate) mod antigravity;
 mod antigravity_history;
@@ -97,7 +98,16 @@ impl Pool {
             &self.uploads
         } else if matches!(
             request,
-            Request::LocalModels { .. } | Request::Utility { .. } | Request::ZCodeHistory { .. } | Request::QwenHistory(_) | Request::PrepareZCodeLogin(_) | Request::AntigravityProbe { .. } | Request::AntigravityIdentity { .. } | Request::AntigravityHistory { .. }
+            Request::LocalModels { .. }
+                | Request::ProviderAccess { .. }
+                | Request::ProviderLogout { .. }
+                | Request::Utility { .. }
+                | Request::ZCodeHistory { .. }
+                | Request::QwenHistory(_)
+                | Request::PrepareZCodeLogin(_)
+                | Request::AntigravityProbe { .. }
+                | Request::AntigravityIdentity { .. }
+                | Request::AntigravityHistory { .. }
         ) {
             &self.utilities
         } else {
@@ -161,6 +171,9 @@ fn run(
 ) -> Result<Reply, HostError> {
     check(stop)?;
     let result = match request {
+        Request::ProviderAccess { launch, provider } => Reply::ProviderAccess(kimi::access(launch, provider, stop)?),
+        Request::ProviderHome { provider } => Reply::ProviderHome(kimi::home(provider)?),
+        Request::ProviderLogout { launch, provider } => kimi::logout(launch, provider, stop)?,
         Request::LocalModels { port, task } => Reply::LocalModels(ollama::handle(port, task, stop)),
         Request::ProcessUsage => Reply::ProcessUsage(usage.snapshot(stop)),
         Request::QwenHistory(query) => qwen.history(query, stop)?,

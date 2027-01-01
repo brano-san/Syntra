@@ -199,6 +199,12 @@ impl Session {
                     Ok(Action::Frame(ToHost::Spawn { process, ref launch } | ToHost::Probe { process, ref launch })) if launch.opencode_native() && transport.version.load(Ordering::Acquire) < OPENCODE_VERSION => {
                         self.message(FromHost::SpawnFailed { process, error: HostError::new(HostErrorKind::Unsupported, "incompatible host protocol") })?;
                     }
+                    Ok(Action::Frame(ToHost::Spawn { process, ref launch } | ToHost::Probe { process, ref launch })) if launch.kimi_login() && transport.version.load(Ordering::Acquire) < ACCESS_VERSION => {
+                        self.message(FromHost::SpawnFailed { process, error: HostError::new(HostErrorKind::Unsupported, "incompatible host protocol") })?;
+                    }
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::ProviderAccess { .. } | Request::ProviderHome { .. } | Request::ProviderLogout { .. } })) if transport.version.load(Ordering::Acquire) < ACCESS_VERSION => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) })?;
+                    }
                     Ok(Action::Frame(ToHost::Request { id, request: Request::LocalModels { .. } })) if transport.version.load(Ordering::Acquire) < LOCAL_MODELS_VERSION => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) })?;
                     }

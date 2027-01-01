@@ -689,6 +689,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                         ApprovalSubject::Command { kind: CommandRequest::WriteStdin, .. } => self.say("Allow input to the command?", "Разрешить ввод в команду?"),
                         ApprovalSubject::Command { .. } => self.say("Allow this command?", "Разрешить запуск команды?"),
                         ApprovalSubject::Edit { .. } => self.say("Allow file changes?", "Разрешить изменение файлов?"),
+                        subject if crate::strings::plan(subject).is_some() => self.say("Approve this plan?", "Одобрить этот план?"),
                         ApprovalSubject::Tool { .. } => self.say("Allow tool use?", "Разрешить вызов инструмента?"),
                         ApprovalSubject::Questions(_) => self.say("Your input is needed", "Нужен ваш ответ"),
                     },
@@ -736,7 +737,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                         let l = Lang(self.ui.russian);
                         let status = self.context.status;
                         let mode = status.applied.as_ref().or_else(|| status.ready.as_ref().map(|ready| &ready.settings)).map(|settings| settings.permissions).unwrap_or_default();
-                        let label = format!("{} · {}", l.t(Label::Permissions), l.provider_permission(self.interact.acp, mode));
+                        let label = format!("{} · {}", l.t(Label::Permissions), self.interact.provider.map_or_else(|| l.permission(mode), |provider| l.provider_permission(provider, mode)));
                         let button = (self.ui.measure(&label, TextRole::Caption) + self.px(32.)).min(width);
                         let stacked = self.ui.measure(&title, TextRole::Strong) + inset + button + gap > width;
                         let top = self.y;
@@ -804,6 +805,16 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     }
                 } else if let ApprovalSubject::Edit { changes } = &request.subject {
                     self.changes(changes, gap);
+                } else if let Some(plan) = crate::strings::plan(&request.subject) {
+                    self.inset(gap, |card| {
+                        let content = card.cache.markdown(plan);
+                        card.markdown(&content, plan);
+                    });
+                    self.y += self.px(6.);
+                    if enabled && self.interact.provider == Some(ProviderKind::Kimi) {
+                        let hint = self.say("After approval Kimi leaves plan mode and asks before edits.", "После одобрения Kimi выйдет из режима плана и будет спрашивать перед правками.");
+                        self.descriptive_text(hint, TextRole::Caption, p.secondary, gap, width);
+                    }
                 } else {
                     self.plain(&pick(&copy::approval_text(&request.subject), self.ui.russian), TextRole::Code, p.text, gap, width, 0)
                 }
@@ -979,11 +990,15 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
     }
 
     fn inset_listing(&mut self, left: f32, list: code::Listing<'_>) {
+        self.inset(left, |card| card.listing(list));
+    }
+
+    fn inset(&mut self, left: f32, draw: impl FnOnce(&mut Self)) {
         let first = self.scene.items.len();
         let bar_start = self.scene.bars.len();
         let full = self.w;
         self.w = (full - 2. * left).max(1.);
-        self.listing(list);
+        draw(self);
         self.w = full;
         for bar in &mut self.scene.bars[bar_start..] {
             bar.area.x += left;
@@ -1035,24 +1050,31 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let mut actions = Vec::new();
         if let Some((_, _, i, option)) = self.interact.questions.review.as_ref().filter(|(b, id, i, o)| *b == block && *id == request.id && request.options.get(*i) == Some(o)) {
             self.y += gap;
-            self.descriptive_text(&l.approval_button(option), TextRole::Strong, p.amber, pad, available);
+            self.descriptive_text(&l.offer_button(self.interact.provider, request, option), TextRole::Strong, p.amber, pad, available);
             self.y += self.px(4.);
             let offset = copy::option_offset(request, *i, self.ui.russian);
             let label = self.say("Review scope", "Область действия");
-            self.preview(&l.option(option), offset, label, self.px(110.));
+            let scope = if self.interact.provider == Some(ProviderKind::Kimi) {
+                self.say("Kimi will not ask again for the same command or path until this chat is closed. Anything else still needs approval.", "Kimi не спросит повторно о той же команде или пути, пока чат открыт. Всё остальное потребует разрешения.").to_owned()
+            } else {
+                l.option(option)
+            };
+            self.preview(&scope, offset, label, self.px(110.));
             actions.push((self.say("Back to choices", "К вариантам").to_owned(), Some(Action::BackToOptions(block, request.id)), p.input));
             actions.push((self.say("Confirm", "Подтвердить").to_owned(), Some(Action::ConfirmRule(block, request.id, *i)), p.input));
         } else {
             let primary = request.options.iter().position(|o| matches!(o.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Answer));
             let questions = matches!(request.subject, ApprovalSubject::Questions(_));
+            let provider = self.interact.provider;
+            let button = |option: &ApprovalOption| l.offer_button(provider, request, option);
             for (i, opt) in request.options.iter().enumerate() {
-                let mut name = if questions && opt.kind == ApprovalChoice::Deny && opt.id != "cancel" { self.say("Skip", "Пропустить").to_owned() } else { l.approval_button(opt) };
-                if !questions && request.options.iter().enumerate().any(|(j, other)| i != j && l.approval_button(other) == name) {
-                    let ordinal = request.options[..i].iter().filter(|other| l.approval_button(other) == name).count() + 1;
+                let mut name = if questions && opt.kind == ApprovalChoice::Deny && opt.id != "cancel" { self.say("Skip", "Пропустить").to_owned() } else { button(opt) };
+                if !questions && request.options.iter().enumerate().any(|(j, other)| i != j && button(other) == name) {
+                    let ordinal = request.options[..i].iter().filter(|other| button(other) == name).count() + 1;
                     name = format!("{name} {ordinal}");
                 }
                 if matches!(opt.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAlways | ApprovalChoice::DenyAndStop) {
-                    if let Some(detail) = &opt.detail {
+                    if let Some(detail) = opt.detail.as_ref().filter(|_| provider != Some(ProviderKind::Kimi)) {
                         self.y += self.px(3.);
                         let text = visible_controls(format!("{name} · {}", l.pick(detail)));
                         self.descriptive_text(&text, TextRole::Caption, p.secondary, pad, available);

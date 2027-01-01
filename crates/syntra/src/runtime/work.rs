@@ -49,8 +49,10 @@ enum Key {
     InspectTurn(u64),
     Statistics(u64),
     TurnUsage(u64),
+    Spend(SessionId),
     TurnGit(u64),
     LocalModels(u64),
+    Access(ProviderKind),
     Utility(u64),
     Maintenance(u64),
     Download(u64),
@@ -58,6 +60,7 @@ enum Key {
     Antigravity(ConnectionId),
     AntigravityIdentity(ConnectionId),
     Media(SessionId, ConnectionId),
+    Skills(SessionId),
     Fonts(u64),
     FileSuggestions(u64),
     Find(SessionId),
@@ -97,6 +100,8 @@ impl Key {
             Effect::Maintain { request, .. } => Key::Maintenance(*request),
             Effect::DownloadNpm { request, .. } => Key::Download(*request),
             Effect::LocalModels { request, .. } => Key::LocalModels(*request),
+            Effect::InspectAccess { provider, .. } => Key::Access(*provider),
+            Effect::ProjectSkills { session, .. } => Key::Skills(*session),
             Effect::Utility { request, .. } => Key::Utility(*request),
             Effect::ListFonts(request) => Key::Fonts(*request),
             Effect::FileSuggestions { request, .. } => Key::FileSuggestions(*request),
@@ -132,6 +137,7 @@ enum Check {
     Icon(icons::Task),
     History(Box<import::Check>),
     HistoryLauncher(String),
+    Access(Box<syntra_host::proto::Launch>),
     Antigravity(ConnectionId, Box<Request>),
     Media(SessionId, ConnectionId, Vec<Attachment>),
     Session(Box<import::Probe>),
@@ -167,6 +173,7 @@ pub(super) fn read_failure(effect: &Effect) -> Option<Update> {
         Effect::LoadBlocks { session, stream, blocks } => Some(Update::BlocksFailed { session: *session, stream: stream.clone(), requested: blocks.clone() }),
         Effect::LoadLeaf { session, stream, block, leaf, from, .. } => Some(Update::LeafFailed { session: *session, stream: stream.clone(), block: *block, leaf: *leaf, from: *from }),
         Effect::LoadTurnGit { request, .. } => Some(Update::TurnGit { request: *request, git: None }),
+        Effect::InspectAccess { provider, target } => Some(Update::ProviderAccess { provider: *provider, target: target.clone(), access: None }),
         _ => None,
     }
 }
@@ -182,7 +189,15 @@ struct Output {
     session: Option<(Box<import::Probe>, import::Finding)>,
     git: Option<Box<Reply>>,
     update: Option<Update>,
+    spent: Vec<(NativeId, syntra_core::event::TurnUsage)>,
+    skills: Option<syntra_core::records::ProjectSkills>,
     icon: Option<(ProjectId, Box<icons::Outcome>)>,
+}
+
+impl Completed {
+    pub(super) fn spent(id: u64, spent: Vec<(NativeId, syntra_core::event::TurnUsage)>) -> Self {
+        Self { id, result: Ok(Output { spent, ..Output::default() }), failed_read: None }
+    }
 }
 
 impl From<Update> for Output {
@@ -195,14 +210,15 @@ pub(super) struct Pool {
     git: git::Monitor,
     turn_heads: Sender<Job>,
     discovery: Option<Sender<DiscoveryJob>>,
+    pub(super) spending: HashMap<Target, Sender<spend::Job>>,
     jobs: Sender<Job>,
     utility_jobs: Sender<Job>,
     captures: Sender<capture::Capture>,
     capture_keys: HashMap<u64, (SessionId, NativeId)>,
     image_requests: VecDeque<(u64, Effect)>,
-    deferred: VecDeque<(Target, Effect, usize)>,
+    pub(super) deferred: VecDeque<(Target, Effect, usize)>,
     pub results: Receiver<Completed>,
-    sender: Sender<Completed>,
+    pub(super) sender: Sender<Completed>,
     maintenance: HashMap<u64, (QuotaScope, bool)>,
     installs: HashSet<u64>,
     utilities: HashMap<u64, (ProviderKind, Target)>,
@@ -257,6 +273,7 @@ impl Pool {
         Ok(Self {
             sender: tx,
             discovery: None,
+            spending: HashMap::new(),
             maintenance: HashMap::new(),
             installs: HashSet::new(),
             utilities: HashMap::new(),
@@ -272,6 +289,20 @@ impl Pool {
             pending: HashMap::new(),
             next: 0,
         })
+    }
+
+    pub(super) fn track_spend(&mut self, session: SessionId, cancel: &Cancellation) -> u64 {
+        self.next += 1;
+        self.pending.insert(self.next, (Key::Spend(session), cancel.clone(), 0));
+        self.next
+    }
+
+    pub(super) fn cancel_spend(&self, session: SessionId) {
+        self.cancel(Key::Spend(session));
+    }
+
+    pub(super) fn forget_spend(&mut self, id: u64) {
+        self.pending.remove(&id);
     }
 
     pub(super) fn cancel_login(&self, connection: ConnectionId) {
@@ -366,8 +397,8 @@ impl Pool {
                     }
                     let result = job.cancel.check().and_then(|_| {
                         next = Instant::now() + Duration::from_secs(1);
-                        let groups = job.check.scan(port.as_ref(), &job.cancel, &job.workspaces, &mut cache)?;
-                        Ok(Update::DiscoveredHistory { request: job.request, groups }.into())
+                        let import::Found { groups, cut } = job.check.scan(port.as_ref(), &job.cancel, &job.workspaces, &mut cache)?;
+                        Ok(Update::DiscoveredHistory { request: job.request, groups, cut }.into())
                     });
                     if results.send(Completed { id: job.id, result, failed_read: None }).is_err() {
                         break;
@@ -410,7 +441,7 @@ impl Pool {
             (_, Some(Check::Session(probe))) => Key::Session(probe.session),
             _ => Key::of(&effect),
         };
-        if !matches!(key, Key::Other(_) | Key::Attach(_) | Key::Transcript(_)) {
+        if !matches!(key, Key::Other(_) | Key::Attach(_) | Key::Transcript(_) | Key::Access(_)) {
             self.cancel(key);
         }
         let bytes = match &effect {
@@ -564,6 +595,7 @@ impl Engine {
                 self.emit(Update::AttachmentsChecked { request, available: false });
                 return;
             }
+            Key::Skills(_) => return,
             Key::Link(request) => {
                 let reason = error.context(phrase!("Could not resolve the link.", "Не удалось определить, куда ведёт ссылка.")).to_string();
                 self.emit(Update::Link { request, link: ResolvedLink::Blocked { reason } });
@@ -759,7 +791,12 @@ impl Engine {
                 Some(phrase!("Enable the provider in Settings and try again.", "Включите провайдер в настройках и повторите попытку."))
             } else if operation.account_bound() && *profile != self.quota.profile(&scope) {
                 Some(phrase!("The account changed. Check the active account and reopen the command.", "Учётная запись изменилась. Проверьте активный аккаунт и откройте команду заново."))
-            } else if logout && self.sessions.values().any(|s| s.meta.provider == *provider && s.meta.root.target == root.target && s.state.status().turn.is_some()) {
+            } else if logout
+                && self
+                    .sessions
+                    .values()
+                    .any(|s| s.meta.provider == *provider && s.meta.root.target == root.target && (s.state.status().turn.is_some() || provider.device_login() && (s.pending.is_some() || s.waiting.is_some() || s.state.workers().active() != Default::default())))
+            {
                 Some(phrase!("A chat is still running. Wait for it to finish or stop it before signing out.", "В одном из чатов идёт работа. Дождитесь завершения или остановите её перед выходом из аккаунта."))
             } else {
                 None
@@ -767,6 +804,12 @@ impl Engine {
             if let Some(message) = blocked {
                 self.work_failed(key, Error::Service(format!("{} · {message}", provider.label())));
                 return;
+            }
+            if logout && provider.device_login() {
+                let connections: Vec<_> = self.processes.iter().filter_map(|(id, p)| (p.scope == scope).then_some(*id)).collect();
+                for connection in connections {
+                    self.stop(connection, DisconnectReason::Requested, String::new());
+                }
             }
         }
         if matches!(effect, Effect::FileSuggestions { refresh: true, .. }) {
@@ -796,7 +839,7 @@ impl Engine {
             _ => None,
         };
         let needs_host = match &effect {
-            Effect::LocalModels { target, .. } | Effect::Maintain { target, .. } | Effect::DownloadNpm { target, .. } | Effect::CheckAttachments { target, .. } => Some(target),
+            Effect::LocalModels { target, .. } | Effect::InspectAccess { target, .. } | Effect::Maintain { target, .. } | Effect::DownloadNpm { target, .. } | Effect::CheckAttachments { target, .. } => Some(target),
             Effect::BrowseImport { target, .. } => Some(target),
             Effect::ImportOne { entry, .. } => Some(&entry.file.target),
             Effect::Utility { root, .. } | Effect::FileSuggestions { root, .. } | Effect::ReadGit { root, .. } => Some(&root.target),
@@ -816,6 +859,9 @@ impl Engine {
                 _ => 0,
             };
             if self.pool.deferred.len() >= 64 || self.pool.deferred.iter().map(|(_, _, bytes)| bytes).sum::<usize>().saturating_add(size) > LIMIT {
+                if let Some(update) = read_failure(&effect) {
+                    self.emit(update);
+                }
                 self.work_failed(key, Error::Busy);
                 return;
             }
@@ -841,7 +887,13 @@ impl Engine {
             }
         }
         let read = read_failure(&effect);
+        let access = match &effect {
+            Effect::InspectAccess { provider, target } => self.access_launch(*provider, target),
+            Effect::Utility { root, operation: syntra_core::command::Utility::Logout(provider), .. } if provider.device_login() => self.access_launch(*provider, &root.target),
+            _ => None,
+        };
         let launcher = match (&root, key) {
+            _ if access.is_some() => access.map(|launch| Check::Access(Box::new(launch))),
             (Some(root), Key::Import(_, provider @ (ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Qwen))) => self.settings.provider_path(provider, &root.target).map(|path| Check::HistoryLauncher(path.to_owned())),
             _ => None,
         };
@@ -878,6 +930,9 @@ impl Engine {
             } else if ready {
                 self.job(effect);
             } else {
+                if let Some(update) = read_failure(&effect) {
+                    self.emit(update);
+                }
                 self.work_failed(Key::of(&effect), Error::Closed);
             }
         }
@@ -929,6 +984,18 @@ impl Engine {
                 }
                 Err(Error::TooLarge) => self.cancel_unwritten_because(id, phrase!("Antigravity accepts 20 MiB per media file and 30 MiB per message.", "Antigravity принимает до 20 МиБ на медиафайл и до 30 МиБ на сообщение.")),
                 _ => self.cancel_unwritten_because(id, phrase!("Cannot read this attachment or verify its type. Check the original file.", "Не удалось прочитать вложение или проверить его тип. Проверьте исходный файл.")),
+            }
+            return;
+        }
+        if let Key::Spend(id) = key {
+            if let Ok(output) = job.result {
+                self.spent(id, output.spent);
+            }
+            return;
+        }
+        if let Key::Skills(id) = key {
+            if let Ok(Output { skills: Some(found), .. }) = job.result {
+                self.warn_about_skills(id, found);
             }
             return;
         }
@@ -1583,9 +1650,25 @@ impl Job {
                 let Reply::LocalModels(result) = port.request(&target, Request::LocalModels { port: number, task }, c)? else { return Err(Error::Busy) };
                 Update::LocalModels { request, result }
             }
+            Effect::ProjectSkills { root, .. } => return Ok(Output { skills: skills::find(port, &root, c)?, ..Output::default() }),
+            Effect::InspectAccess { provider, target } => {
+                let access = match self.check {
+                    Some(Check::Access(launch)) => match port.request(&target, Request::ProviderAccess { launch: *launch, provider }, c) {
+                        Ok(Reply::ProviderAccess(access)) => Some(access),
+                        Err(Error::Cancelled) => return Err(Error::Cancelled),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                Update::ProviderAccess { provider, target, access }
+            }
             Effect::Utility { request, root, operation, .. } => {
                 let logout = if let syntra_core::command::Utility::Logout(provider) = &operation { Some(QuotaScope { login: None, provider: *provider, target: root.target.clone() }) } else { None };
-                let Reply::Text { text, truncated } = port.request(&root.target, Request::Utility { cwd: root.path.to_string(), operation }, c)? else {
+                let request_body = match (self.check, &logout) {
+                    (Some(Check::Access(launch)), Some(scope)) => Request::ProviderLogout { launch: *launch, provider: scope.provider },
+                    _ => Request::Utility { cwd: root.path.to_string(), operation },
+                };
+                let Reply::Text { text, truncated } = port.request(&root.target, request_body, c)? else {
                     return Err(Error::Service(phrase!("The service returned an unexpected response instead of command output.", "Служба вернула неожиданный ответ вместо результата команды.").into()));
                 };
                 if truncated || text.len() > 65536 {

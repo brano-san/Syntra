@@ -72,6 +72,9 @@ pub(super) fn extend(chat: &Chat, _pane: PaneId, l: Lang, query: &str, list: &mu
                 add("clean", L::SlashStopTerminals, confirm);
             }
         }
+    } else if chat.meta.provider.device_login() {
+        add("login", L::SlashLogin, Action::Setting(Setting::Inspect(chat.meta.provider)));
+        add("logout", L::UtilityLogout, Action::Disabled);
     } else {
         add("login", L::SlashLogin, Action::Open(Panel::Setup(id)));
     }
@@ -269,13 +272,13 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
             let mut settings = |heading: &str, s: &ProviderSettings| {
                 rows.push(Item::new(heading, Action::Disabled).decor(Decor::Heading));
                 rows.push(Item::new(t(L::Model), Action::Disabled).value(s.model.as_deref().unwrap_or(t(L::ProviderDefault))));
-                if c.meta.provider != ProviderKind::Qwen || c.applied().effort.is_some() {
+                if !matches!(c.meta.provider, ProviderKind::Qwen | ProviderKind::Kimi) || c.applied().effort.is_some() {
                     rows.push(Item::new(t(L::Effort), Action::Disabled).value(s.effort.as_deref().unwrap_or(t(L::ProviderDefault))));
                 }
-                if !matches!(c.meta.provider, ProviderKind::ZCode | ProviderKind::Qwen) {
+                if !matches!(c.meta.provider, ProviderKind::ZCode | ProviderKind::Qwen | ProviderKind::Kimi) {
                     rows.push(Item::new("Fast", Action::Disabled).value(t(if s.fast { L::On } else { L::Off })));
                 }
-                rows.push(Item::new(t(L::Permissions), Action::Disabled).value(l.provider_permission(c.meta.provider.uses_cli_policy(), s.permissions)));
+                rows.push(Item::new(t(L::Permissions), Action::Disabled).value(l.provider_permission(c.meta.provider, s.permissions)));
             };
             if c.status.applied.is_some() || c.status.ready.is_some() {
                 settings(t(L::Applied), c.applied());

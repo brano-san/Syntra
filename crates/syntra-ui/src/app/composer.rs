@@ -82,13 +82,17 @@ impl App {
         let startup = self.before_send(c);
         let account = self.account_line(c);
         let startup_height = if startup.is_some() || account.is_some() { (ui.line_height(Style::Caption) + 4. * k).max(22. * k) } else { 0. };
+        let skills = self.skills_warning(c);
+        let mut skill_lines = [""; 4];
+        let skill_count = skills.as_ref().map_or(0, |(text, _)| notice_lines(ui, text, w - 12. * k, Style::Caption, &mut skill_lines));
+        let skills_height = if skill_count > 0 { skill_count as f32 * ui.line_height(Style::Caption) + 6. * k } else { 0. };
         let show_prompt = self.prompt_suggestion_visible(id);
         let shared = self.shared_folder(c);
         let queue_steer = self.queue_steer(c);
         let Some(c) = self.chats.get_mut(&id) else { return };
         c.footer_mode = toolbar.mode;
         let chip = c.strip.height(ui, &c.editor.draft.attachments);
-        let footer = toolbar.height(k) + status_height + startup_height;
+        let footer = toolbar.height(k) + skills_height + status_height + startup_height;
         if c.scope != Scope::Foreground {
             let input = Rect::new(x, r.bottom() - toolbar.height(k) - 36. * k, w, 36. * k);
             self.surface.worker_space.insert(id, Rect::new(r.x, r.y, r.w, (input.y - r.y).max(0.)));
@@ -379,6 +383,17 @@ impl App {
             }
         }
         toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref().filter(|_| self.tabbed));
+        if let Some((text, places)) = &skills {
+            let row = Rect::new(x + 6. * k, input.bottom() + footer - status_height - startup_height - skills_height + 3. * k, w - 12. * k, skills_height - 6. * k);
+            let line = row.h / skill_count.max(1) as f32;
+            for (i, part) in skill_lines[..skill_count].iter().enumerate() {
+                ui.label(Rect { y: row.y + i as f32 * line, h: line, ..row }, part, Style::Caption, p.amber);
+            }
+            if let Some(node) = self.surface.put(row, Action::Disabled, Role::Status, text) {
+                node.help = Some(places.clone());
+                node.show_help = true;
+            }
+        }
         let mut startup_row = Rect::new(x, input.bottom() + footer - status_height - startup_height, w, startup_height);
         if let Some(account) = &account {
             let limit = if startup.is_some() { w * 0.5 } else { w };
@@ -557,6 +572,23 @@ impl App {
             let button = Rect::new(x, y, width, 26. * k);
             ui.gfx.dl.outline(button, p.track, 6. * k, k);
             self.surface.button(ui, button, Action::Open(Panel::Context(id)), label, text);
+        }
+        if c.continuable_import() && self.settings.enabled(c.meta.provider) {
+            let choices = [(ui.say("Continue the original…", "Продолжить исходную…"), Action::Open(Panel::ContinueOriginal(id))), (ui.say("Continue as a copy", "Продолжить как копию"), Action::ContinueImport(id, false))];
+            let widths = choices.each_ref().map(|(label, _)| (ui.measure(label, Style::Control) + 20. * k).min(w));
+            let row = widths[0] + widths[1] + 6. * k <= w;
+            for (i, (label, action)) in choices.into_iter().enumerate() {
+                if (i == 0 || !row) && y - r.y < 38. * k {
+                    break;
+                }
+                if i == 0 || !row {
+                    y -= 32. * k;
+                }
+                let left = if row && i == 0 { widths[1] + 6. * k } else { 0. };
+                let button = Rect::new(x + left, y, widths[i], 26. * k);
+                ui.gfx.dl.outline(button, if i == 1 { p.accent } else { p.track }, 6. * k, k);
+                self.surface.button(ui, button, action, label, label);
+            }
         }
         let y = self.limit_card(ui, id, Rect::new(x, r.y, w, (y - r.y).max(0.)));
         self.transcript_area(ui, id, r, y, focused, ime)

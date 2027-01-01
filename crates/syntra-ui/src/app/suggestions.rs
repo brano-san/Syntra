@@ -39,7 +39,7 @@ impl App {
                 let settings = &c.meta.settings;
                 let model = settings.model.as_deref().unwrap_or(c.meta.provider.label());
                 rows.push(Item::new(model, Action::Open(Panel::Select(id, Selector::Effort))).value(settings.effort.as_deref().unwrap_or(l.t(L::Effort))));
-                if self.settings.quota_providers().any(|p| p == c.meta.provider) {
+                if self.bar_providers().any(|p| p == c.meta.provider) {
                     rows.push(Item::new(l.t(L::Quota), Action::Open(Panel::Quota)));
                 }
                 rows.push(Item::new(l.t(L::Setup), Action::Open(Panel::Setup(id))));
@@ -60,7 +60,10 @@ impl App {
                 } else {
                     "Unavailable"
                 };
-                rows.push(Item::new(name, action).value(detail));
+                rows.push(match cmd.help(c) {
+                    Some(help) => Item::new(format!("{name} {}", help.hint).trim_end(), action).value(&help.description).tip(&help.description),
+                    None => Item::new(name, action).value(detail),
+                });
             }
             if rows.is_empty() {
                 rows.push(Item::new(if l.0 { "Провайдер не сообщил о доступных навыках" } else { "No skills reported by provider" }, Action::Disabled));
@@ -220,7 +223,7 @@ impl App {
                 self.error(l.t(L::SlashNoArgs));
                 return true;
             }
-            if !chat.meta.provider.uses_acp() && chat.meta.provider != ProviderKind::Qwen && name == "compact" && args.trim().is_empty() {
+            if !chat.meta.provider.runs_commands_as_turns() && name == "compact" && args.trim().is_empty() {
                 let connection = *connection;
                 let command = if chat.meta.provider.is_opencode() {
                     let Some(model) = chat.meta.settings.model.clone().filter(|_| !chat.meta.settings.awaiting_catalog) else {
@@ -283,6 +286,15 @@ impl App {
                     c.editor.insert("", false);
                 }
             }
+            return true;
+        }
+        if lower == "login" && chat.meta.provider.device_login() {
+            if !args.trim().is_empty() {
+                self.error(l.t(L::SlashNoArgs));
+                return true;
+            }
+            self.suggestions = None;
+            self.run(action, Rect::default(), cx);
             return true;
         }
         let args = args.to_owned();
@@ -402,6 +414,11 @@ impl App {
                 .commands
                 .iter()
                 .map(|command| {
+                    if let Some(help) = command.help(chat) {
+                        let parts = [help.hint.trim(), "·", help.description.trim()];
+                        let parts = if help.description.trim().is_empty() { &parts[..1] } else { &parts[..] };
+                        return std::iter::once(command.trigger().as_str()).chain(parts.iter().copied().filter(|part| !part.is_empty())).collect::<Vec<_>>().join(" ");
+                    }
                     format!(
                         "{} · {}{}",
                         command.trigger(),
@@ -433,6 +450,12 @@ impl App {
                                     " · HTTP · с подтверждением"
                                 } else {
                                     " · HTTP · confirm first"
+                                },
+                            _ if chat.meta.provider.runs_commands_as_turns() && !chat.meta.provider.uses_acp() =>
+                                if l.0 {
+                                    " · с подтверждением"
+                                } else {
+                                    " · confirm first"
                                 },
                             _ if chat.meta.provider.uses_acp() =>
                                 if l.0 {

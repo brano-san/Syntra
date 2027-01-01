@@ -110,7 +110,7 @@ impl ProviderKind {
     pub fn login_args(self) -> &'static str {
         match self {
             Self::Claude => "auth login",
-            Self::Codex | Self::ZCode | Self::Antigravity => "login",
+            Self::Codex | Self::ZCode | Self::Antigravity | Self::Kimi => "login",
             Self::Qwen => "",
             Self::Acp(crate::event::AcpAgent::OpenCode) => "auth login",
             Self::Acp(_) => "--help",
@@ -122,6 +122,7 @@ impl ProviderKind {
             Self::Claude => Some("npm install -g @anthropic-ai/claude-code@latest"),
             Self::Codex => Some("npm install -g @openai/codex"),
             Self::Qwen => Some("npm install -g @qwen-code/qwen-code@latest"),
+            Self::Kimi => Some("npm install -g @moonshot-ai/kimi-code@latest"),
             Self::ZCode | Self::Antigravity | Self::Acp(_) => None,
         }
     }
@@ -130,6 +131,7 @@ impl ProviderKind {
         match self {
             Self::Claude => Some("winget install --id Anthropic.ClaudeCode -e"),
             Self::Codex => Some("winget install --id OpenAI.Codex -e"),
+            Self::Kimi => Some("winget install --id MoonshotAI.KimiCodeCLI -e"),
             Self::ZCode | Self::Antigravity | Self::Acp(_) => None,
         }
     }
@@ -148,6 +150,9 @@ impl ProviderKind {
         }
         if self == Self::Antigravity {
             return matches!(permission, PermissionMode::Ask | PermissionMode::Plan | PermissionMode::AcceptEdits | PermissionMode::Auto);
+        }
+        if self == Self::Kimi {
+            return matches!(permission, PermissionMode::Ask | PermissionMode::Plan | PermissionMode::Auto | PermissionMode::Full);
         }
         if permission == PermissionMode::Auto {
             return false;

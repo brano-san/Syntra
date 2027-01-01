@@ -2,9 +2,9 @@ use super::*;
 use syntra_host::proto::{Launch, Program};
 
 impl Pool {
-    pub(in crate::runtime) fn prepare_media(&mut self, id: SessionId, conn: ConnectionId, target: &Target, attachments: &[Attachment]) -> Result<u64> {
+    pub(in crate::runtime) fn prepare_media(&mut self, id: SessionId, conn: ConnectionId, target: &Target, attachments: Vec<Attachment>) -> Result<u64> {
         let effect = Effect::CheckAttachments { request: 0, target: target.clone(), files: Vec::new() };
-        self.queue_with_check(effect, None, &[], Some(Check::Media(id, conn, attachments.to_vec())))?;
+        self.queue_with_check(effect, None, &[], Some(Check::Media(id, conn, attachments)))?;
         Ok(self.next)
     }
 

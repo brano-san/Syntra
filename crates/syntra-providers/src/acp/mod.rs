@@ -11,6 +11,8 @@ use syntra_core::phrase;
 pub mod antigravity;
 mod config;
 mod delegation;
+pub mod kimi;
+mod modes;
 mod requests;
 mod stream;
 mod tools;
@@ -161,6 +163,8 @@ pub struct AcpAdapter {
     version: Option<String>,
     capabilities: Capabilities,
     google: Option<antigravity::Features>,
+    kimi: Option<kimi::State>,
+    dialect: Option<&'static modes::Dialect>,
     media: Option<antigravity::Media>,
     config: config::Catalog,
     commands: Vec<String>,
@@ -196,6 +200,8 @@ impl AcpAdapter {
             version: None,
             capabilities: Capabilities::default(),
             google: None,
+            kimi: None,
+            dialect: None,
             media: None,
             config: config::Catalog::default(),
             commands: vec![],
@@ -293,6 +299,9 @@ impl AcpAdapter {
                 self.disconnect(DisconnectReason::ProtocolError, antigravity::WRONG_CLI, out);
                 return;
             }
+        }
+        if self.kimi.is_some() {
+            self.capabilities = kimi::capabilities(result);
         }
         let options = session["options"].is_object();
         if self.probe && caps["auth"]["status"].is_object() {
@@ -392,6 +401,10 @@ impl AcpAdapter {
                 _ => {}
             }
             self.disconnect(DisconnectReason::MissingHistory, HISTORY, out);
+            return;
+        }
+        if self.kimi.is_some() {
+            self.kimi_failure(request, error, out);
             return;
         }
         let http = error["data"]["status"].as_u64();
@@ -500,6 +513,10 @@ impl AcpAdapter {
         }
     }
 
+    fn modes_locked(&self) -> bool {
+        self.dialect.is_some_and(|dialect| !dialect.changes_during_turn()) && self.turn.is_some()
+    }
+
     fn same_session(&self, params: &Value) -> bool {
         self.external.as_ref().is_some_and(|id| id.as_str() == field(params, "sessionId"))
     }
@@ -591,6 +608,7 @@ impl Adapter for AcpAdapter {
             }
             AgentCommand::Interrupt { turn } => self.interrupt(turn, out),
             AgentCommand::ResolveApproval { id, option, answers, note } if note.is_none() => self.resolve(id, &option, answers, out),
+            AgentCommand::Steer { turn, message, text, attachments } if self.kimi.is_some() => self.kimi_steer(turn, message, text, &attachments, out),
             AgentCommand::Steer { turn, .. } if !self.turn.as_ref().is_some_and(|t| t.id == turn) => self.reject(out, message, RejectReason::StaleTurn, None),
             _ => self.reject(out, message, RejectReason::Unsupported, None),
         }
@@ -621,6 +639,9 @@ impl Adapter for AcpAdapter {
     }
     fn expire_response(&mut self, now: Instant, out: &mut Outbox) {
         if self.deadline.is_some_and(|end| now >= end) {
+            if self.kimi_stop_expired(out) {
+                return;
+            }
             let detail = match &self.request {
                 Some(Request::Configure(..)) => phrase!("The agent did not confirm the settings in time. No message was sent.", "Агент не подтвердил настройки вовремя. Сообщение не отправлено."),
                 Some(Request::Prompt) => phrase!("The agent did not confirm cancellation. Check the result before continuing.", "Агент не подтвердил отмену. Проверьте результат перед продолжением."),
@@ -630,6 +651,6 @@ impl Adapter for AcpAdapter {
         }
     }
     fn is_idle(&self) -> bool {
-        self.closed || (self.external.is_some() && self.request.is_none() && self.turn.is_none())
+        self.closed || (self.external.is_some() && self.request.is_none() && self.turn.is_none() && self.kimi.as_ref().is_none_or(kimi::State::is_idle))
     }
 }

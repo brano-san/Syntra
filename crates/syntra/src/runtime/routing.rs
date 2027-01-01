@@ -323,10 +323,11 @@ impl Engine {
                 return;
             }
         }
-        if let Some(pending) = s.pending.as_mut().filter(|p| matches!(s.meta.provider, ProviderKind::Antigravity | ProviderKind::Qwen) && !p.submission.attachments.is_empty()) {
+        if let Some(pending) = s.pending.as_mut().filter(|p| p.submission.attachments.iter().any(|file| s.meta.provider.inlines_media(&file.media_type))) {
             match pending.media {
                 MediaPreparation::Initial => {
-                    match self.pool.prepare_media(id, conn, &s.meta.root.target, &pending.submission.attachments) {
+                    let files = pending.submission.attachments.iter().filter(|file| s.meta.provider.inlines_media(&file.media_type)).cloned().collect();
+                    match self.pool.prepare_media(id, conn, &s.meta.root.target, files) {
                         Ok(job) => pending.media = MediaPreparation::Reading(job),
                         Err(_) => self.cancel_unwritten_because(id, syntra_core::phrase!("Attachment checks are busy. Retry when file operations finish.", "Проверка вложений занята. Повторите после завершения операций с файлами.")),
                     }
@@ -357,7 +358,7 @@ impl Engine {
                 settings.effort = None;
             }
             if let Some((connection, revision)) = confirmed_slash {
-                if connection != conn || self.processes.get(&conn).is_none_or(|p| p.adapter.slash_revision() != revision) || s.meta.provider == ProviderKind::Codex || !self.settings.enabled(s.meta.provider) {
+                if connection != conn || self.processes.get(&conn).is_none_or(|p| p.adapter.session_slash_revision(id) != revision) || s.meta.provider == ProviderKind::Codex || !self.settings.enabled(s.meta.provider) {
                     self.reject(id, Some(message), RejectReason::StaleConnection);
                     return;
                 }
@@ -380,7 +381,7 @@ impl Engine {
         let Some(p) = self.processes.get_mut(&conn) else { return };
         let mut out = Outbox::default();
         if let MediaPreparation::Ready(files) = media {
-            p.adapter.stage_media(message.clone(), files);
+            p.adapter.stage_session_media(id, message.clone(), files);
         }
         let mut command = command;
         if p.scope.provider.is_opencode() {
@@ -535,7 +536,7 @@ impl Engine {
         self.write(Write::Decision(Decision { run: self.run_id.clone(), session, id, step }));
     }
 
-    pub(super) fn route(&mut self, conn: ConnectionId, out: Outbox) {
+    pub(super) fn route(&mut self, conn: ConnectionId, mut out: Outbox) {
         if let Some(inventory) = out.qwen_inventory {
             if let Some(p) = self.processes.get(&conn).filter(|p| p.scope.provider == ProviderKind::Qwen && p.catalog_owner && !p.retired && p.opencode_path.as_deref() == self.settings.provider_path(p.scope.provider, &p.scope.target)) {
                 self.emit(Update::QwenInventory { scope: p.scope.clone(), inventory });
@@ -677,7 +678,9 @@ impl Engine {
                     }
                     AgentEvent::CommandsListed { names } => {
                         let Some(p) = self.processes.get(&conn) else { continue };
-                        self.emit(Update::ProviderCommands { session: id, connection: conn, revision: p.adapter.slash_revision(), names });
+                        let help = out.command_help.take().filter(|(session, _)| *session == id).map(|(_, help)| help).unwrap_or_default();
+                        self.emit(Update::ProviderCommands { session: id, connection: conn, revision: p.adapter.session_slash_revision(id), names, help });
+                        self.look_for_skills(conn, id);
                         continue;
                     }
                     AgentEvent::ModelsListed { .. } if self.processes.get(&conn).is_some_and(|p| p.scope.provider.is_opencode()) => {}
@@ -717,6 +720,9 @@ impl Engine {
             if let Some(wait) = interrupted {
                 self.interrupted(wait);
             }
+        }
+        for (id, turn, number) in out.numbered_turns {
+            self.measure(conn, id, turn, number);
         }
         if let Some((id, inventory)) = out.qwen_workspace {
             if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.meta.provider == ProviderKind::Qwen && s.connection() == Some(conn)) {
@@ -847,6 +853,7 @@ impl Engine {
                 return;
             }
             self.describe(conn, &ready);
+            self.meter(conn, id, &external, true);
             self.replace_history(conn, id, ready);
             return;
         }
@@ -860,6 +867,8 @@ impl Engine {
         }
         self.history_ready(conn, id);
         self.describe(conn, &ready);
+        let fresh = self.sessions.get(&id).is_some_and(|slot| matches!(slot.open, Open::New { .. }));
+        self.meter(conn, id, &external, fresh);
         let saved = self.sessions.get(&id).and_then(|s| s.meta.history.context.clone()).filter(|c| c.external == external && c.model == ready.settings.model);
         self.apply(id, Scope::Foreground, AgentEvent::Ready(ready));
         if let Some(saved) = saved {
@@ -898,12 +907,12 @@ impl Engine {
             }
             return;
         }
-        if (scope.provider.uses_acp() || scope.provider == ProviderKind::Qwen) && p.probe_until.is_some() {
+        if (scope.provider.uses_acp() || matches!(scope.provider, ProviderKind::Qwen | ProviderKind::Kimi)) && p.probe_until.is_some() {
             if p.catalog_owner {
                 let setup = p.setup.clone();
                 self.emit(Update::Setup { login: None, target: scope.target, provider: scope.provider, setup });
             }
-            self.finish_probe(conn);
+            self.keep_probe(conn);
             return;
         }
         if p.catalog_owner && p.probe_until.is_none() {
@@ -943,7 +952,7 @@ impl Engine {
             }
             let Some(line) = p.next_write() else { return };
             if let Some((session, (approval, _))) = line.session.zip(line.approval.as_ref()) {
-                if p.signed_out || !self.settings.enabled(p.scope.provider) || !self.sessions.get(&session).is_some_and(|s| !s.failed && !s.meta.archived && s.connection() == Some(conn)) {
+                if p.signed_out && !p.scope.provider.device_login() || !self.settings.enabled(p.scope.provider) || !self.sessions.get(&session).is_some_and(|s| !s.failed && !s.meta.archived && s.connection() == Some(conn)) {
                     p.adapter.discard(&line);
                     if let Some(s) = self.sessions.get_mut(&session).filter(|s| s.connection() == Some(conn)) {
                         s.state.approval_withdrawn(*approval);
@@ -952,7 +961,7 @@ impl Engine {
                     continue;
                 }
             }
-            if line.slash.as_deref().is_some_and(|name| p.signed_out || !p.adapter.supports_slash(name)) {
+            if line.slash.as_deref().is_some_and(|name| p.signed_out || line.session.is_none_or(|id| !p.adapter.session_supports_slash(id, name))) {
                 p.adapter.discard(&line);
                 self.reject_unsent(line, RejectReason::Unsupported, phrase!("This agent command is no longer available. Check sign-in and reopen the command list.", "Эта команда агента больше недоступна. Проверьте вход в аккаунт и заново откройте список команд."));
                 continue;

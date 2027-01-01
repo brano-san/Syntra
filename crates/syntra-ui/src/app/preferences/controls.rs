@@ -26,10 +26,18 @@ fn wrap<'a, B: TextBackend>(ui: &mut Ui<'_, B>, mut value: &'a str, w: f32, styl
     }
     result
 }
+fn name_style(item: &Item) -> Style {
+    if matches!(item.decor, Decor::SignInCode) {
+        Style::Heading(1)
+    } else {
+        Style::Control
+    }
+}
+
 fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, top: f32) -> Card<'a> {
     let k = ui.scale;
     let large = ui.text_scale.max(1.);
-    let login = matches!(&item.action, A::Authenticate(scope, _) if scope.provider.is_opencode() || scope.provider == ProviderKind::Qwen);
+    let login = matches!(&item.action, A::Authenticate(scope, _) if scope.provider.is_opencode() || scope.provider == ProviderKind::Qwen || scope.provider.device_login());
     let control = if login {
         (ui.measure(&item.name, Style::Control) + 32. * k) / (k * large)
     } else if matches!(item.decor, Decor::InstallCommand | Decor::InstallLog) {
@@ -57,13 +65,13 @@ fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, 
             &item.name
         },
         w,
-        Style::Control,
+        name_style(item),
         4,
     );
     let detail = if item.tip && matches!(item.action, A::Setting(Setting::Provider(_)) | A::Disabled) && item.checked.is_some() { "" } else { &item.detail };
-    let hint = wrap(ui, detail, w, fonts::preview_style(item), if matches!(item.decor, Decor::Footnote | Decor::InstallCommand | Decor::InstallLog) { 640 } else { 4 });
+    let hint = wrap(ui, detail, w, fonts::preview_style(item), if matches!(item.decor, Decor::Footnote | Decor::Warning | Decor::InstallCommand | Decor::InstallLog) { 640 } else { 4 });
     let lines = if matches!(item.decor, Decor::InstallLog) { hint.len().min(LOG_LINES) } else { hint.len() };
-    let content = ui.line_height(Style::Control) * name.len() as f32 + ui.line_height(fonts::preview_style(item)) * lines as f32;
+    let content = ui.line_height(name_style(item)) * name.len() as f32 + ui.line_height(fonts::preview_style(item)) * lines as f32;
     let height = if matches!(item.decor, Decor::InstallRadio) {
         (content + 12. * k).max(46. * k)
     } else if matches!(item.decor, Decor::Heading) {
@@ -215,6 +223,8 @@ impl App {
             match self.preferences.route {
                 Route::Catalog => ui.say("Add provider", "Добавить провайдера"),
                 Route::Provider(provider) => provider.display_name(),
+                Route::SignOut(_, true) => ui.say("Switch account", "Сменить аккаунт"),
+                Route::SignOut(_, false) => ui.say("Sign out", "Выйти из аккаунта"),
                 _ if importing => ui.say("Import conversations", "Импорт чатов"),
                 _ => page.label(l),
             }
@@ -654,7 +664,7 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     if matches!(item.action, A::Authenticate(..)) {
         let w = (ui.measure(&item.name, Style::Control) + 32. * k).min(at.w);
         let area = if card.stack { Rect::new(at.x, row.bottom() - 10. * k - height, at.w, height) } else { Rect::new(at.right() - w, row.y + (row.h - height) * 0.5, w, height) };
-        let secondary = matches!(item.action, A::Authenticate(_, AuthMethod::Device)) || matches!(&item.action, A::Authenticate(scope, AuthMethod::Terminal) if scope.provider == ProviderKind::Qwen);
+        let secondary = matches!(&item.action, A::Authenticate(scope, AuthMethod::Device) if !scope.provider.device_login()) || matches!(&item.action, A::Authenticate(scope, AuthMethod::Terminal) if scope.provider == ProviderKind::Qwen);
         let tone = if secondary { paint::ButtonTone::Secondary } else { paint::ButtonTone::Primary };
         paint::dialog_button(ui, area, &item.name, tone, active);
         if let Some(node) = sf.put(area, item.action.clone(), Role::MenuItem, &item.name) {
@@ -685,7 +695,7 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     let mut button = if card.stack { Rect::new(at.x, row.bottom() - 10. * k - height, at.w, height) } else { Rect::new(at.right() - card.control, row.y + (row.h - height) / 2., card.control, height) };
     let width = if radio || card.stack || card.control == 0. { at.w } else { button.x - at.x - 18. * k };
     let text_h = if card.stack { button.y - row.y - 5. * k } else { row.h };
-    let heading = ui.line_height(Style::Control);
+    let heading = ui.line_height(name_style(item));
     let sub = ui.line_height(fonts::preview_style(item));
     let mut y = row.y + (text_h - heading * card.name.len() as f32 - sub * card.hint.len() as f32) * 0.5;
     ui.gfx.dl.round_rect(row, if p.dark { p.sidebar } else { p.input }, 7. * k);
@@ -705,7 +715,7 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
         ui.gfx.dl.outline(row, color, 7. * k, width);
     }
     for label in &card.name {
-        ui.label(Rect::new(at.x, y, width, heading), label, Style::Control, p.text);
+        ui.label(Rect::new(at.x, y, width, heading), label, name_style(item), if matches!(item.decor, Decor::Warning) { p.amber } else { p.text });
         y += heading;
     }
     if matches!(item.decor, Decor::InstallCommand) {

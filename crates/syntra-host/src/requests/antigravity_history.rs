@@ -74,7 +74,7 @@ fn replay_update(params: &mut Value, replay: &mut Vec<u8>) -> Result<(), HostErr
     Ok(())
 }
 
-fn exchange(input: &mut impl Write, output: &mut impl BufRead, frame: &Value, replay: &mut Vec<u8>) -> Result<Value, HostError> {
+pub(super) fn exchange(input: &mut impl Write, output: &mut impl BufRead, frame: &Value, replay: &mut Vec<u8>) -> Result<Value, HostError> {
     writeln!(input, "{frame}")?;
     input.flush()?;
     let mut buffer = Vec::new();

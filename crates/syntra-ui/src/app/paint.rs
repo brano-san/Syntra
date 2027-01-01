@@ -421,6 +421,7 @@ impl App {
         }
         let controls_right = w;
         let available = self.update_available();
+        let limits = self.settings.show_limits && self.bar_providers().next().is_some();
         let surface = &mut self.surface;
         for (i, (hint, a)) in [(L::Sidebar, Action::Sidebar), (L::Settings, Action::Open(Panel::Settings)), (L::Back, Action::Back(true)), (L::Forward, Action::Back(false))].into_iter().enumerate() {
             if i > 1 && controls_right < 395. * k {
@@ -450,7 +451,7 @@ impl App {
         }
         let left = if controls_right < 395. * k { 74. } else { 138. } * k;
         let mut right = controls_right - 146. * k;
-        let reserve = if self.settings.show_limits && self.settings.quota_providers().next().is_some() { 24. * k } else { 0. };
+        let reserve = if limits { 24. * k } else { 0. };
         if self.held.is_none() && right - left >= 126. * k + reserve {
             right -= 30. * k;
             let area = Rect::new(right, 3. * k, 30. * k, 30. * k);

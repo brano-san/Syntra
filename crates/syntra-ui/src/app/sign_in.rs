@@ -1,5 +1,6 @@
 use super::*;
 mod opencode;
+pub(super) mod device;
 
 type AgentMethods = (String, Vec<(String, String)>);
 
@@ -14,11 +15,13 @@ pub(super) struct State {
     qwen: HashMap<QuotaScope, syntra_core::records::QwenInventory>,
     inventory: HashMap<QuotaScope, Inventory>,
     pending: HashMap<QuotaScope, u64>,
+    terminals: HashSet<u64>,
     no_login: HashSet<QuotaScope>,
     failures: HashMap<QuotaScope, AuthResult>,
     methods: HashMap<QuotaScope, AgentMethods>,
     agents: HashMap<QuotaScope, Vec<String>>,
     health: HashMap<QuotaScope, syntra_core::maintenance::AntigravityHealth>,
+    device: device::Device,
 }
 
 impl State {
@@ -93,6 +96,7 @@ impl State {
     }
 
     pub(super) fn observe(&mut self, scope: &QuotaScope, setup: &ProviderSetup) {
+        self.device.observe(scope, setup);
         if !matches!(setup, ProviderSetup::Ready { .. }) {
             self.agents.remove(scope);
             self.inventory.remove(scope);
@@ -111,6 +115,9 @@ impl State {
     pub(super) fn finish(&mut self, request: u64, result: AuthResult) {
         let Some(scope) = self.pending.iter().find_map(|(scope, id)| (*id == request).then(|| scope.clone())) else { return };
         self.pending.remove(&scope);
+        self.terminals.remove(&request);
+        self.device.forget(request);
+        self.device.recheck(&scope);
         if result != AuthResult::Recheck {
             if self.failures.len() >= 128 {
                 self.failures.clear();
@@ -147,7 +154,14 @@ impl State {
             return Some(say("No sign-in required", "Вход не требуется"));
         }
         use AuthResult::*;
+        let device = scope.provider.device_login();
         Some(match self.failures.get(scope)? {
+            Denied if device => say("Sign-in was declined.", "Вход отклонён."),
+            Expired if device => say("The code expired. Sign in again for a new one.", "Код истёк. Войдите снова, чтобы получить новый."),
+            TimedOut if device => say("Sign-in timed out. Try again.", "Время входа истекло. Повторите попытку."),
+            Offline if device => say("No connection to Kimi. Check the network and try again.", "Нет связи с Kimi. Проверьте сеть и повторите попытку."),
+            Unsupported | BrowserFailed if device => say("Update Kimi Code to sign in here.", "Обновите Kimi Code, чтобы войти здесь."),
+            Failed if device => say("Sign-in failed. Try again.", "Не удалось войти. Повторите попытку."),
             Recheck => l.t(L::Checking),
             Busy => say("Finish active work before signing in.", "Дождитесь завершения активных задач."),
             Cancelled => say("Sign-in cancelled", "Вход отменён"),
@@ -211,9 +225,16 @@ impl App {
         {
             return;
         }
+        self.begin_authentication(scope, method);
+    }
+
+    fn begin_authentication(&mut self, scope: QuotaScope, method: AuthMethod) {
         let Some(ProviderSetup::SignedOut { executable, .. } | ProviderSetup::Ready { executable, .. }) = self.setup.get(&(scope.provider, scope.target.clone(), scope.login)) else { return };
         let request = token();
         self.sign_in.pending.insert(scope.clone(), request);
+        if matches!(method, AuthMethod::Terminal | AuthMethod::OpenCode(_)) || method == AuthMethod::Device && !scope.provider.device_login() {
+            self.sign_in.terminals.insert(request);
+        }
         self.sign_in.failures.remove(&scope);
         self.effects.push(Effect::Authenticate { request, scope, method, executable: executable.clone() });
     }
@@ -229,12 +250,18 @@ impl App {
         let l = self.lang();
         let say = |en, ru| if l.0 { ru } else { en };
         let mut rows = Vec::new();
-        if self.settings.hidden_logins.contains(scope) || self.sign_in.not_required(scope) && !scope.provider.is_opencode() && scope.provider != ProviderKind::Qwen {
+        if self.settings.hidden_logins.contains(scope) || self.sign_in.not_required(scope) && !scope.provider.is_opencode() && scope.provider != ProviderKind::Qwen && !scope.provider.device_login() {
             return rows;
         }
         if let Some(status) = self.sign_in.status(scope, l) {
             if let Some(request) = self.sign_in.pending.get(scope) {
-                rows.push(Item::new(status, Action::CancelAuthentication(*request)).help(say("Finish in the provider’s browser or terminal.", "Завершите вход в браузере или терминале провайдера.")).value(l.t(L::Cancel)));
+                let hint = if scope.provider.device_login() {
+                    say("Confirm the code in your browser.", "Подтвердите код в браузере.")
+                } else {
+                    say("Finish in the provider’s browser or terminal.", "Завершите вход в браузере или терминале провайдера.")
+                };
+                rows.push(Item::new(status, Action::CancelAuthentication(*request)).help(hint).value(l.t(L::Cancel)));
+                self.code_rows(*request, &mut rows);
                 return rows;
             }
             rows.push(Item::new(status, Action::Disabled).decor(Decor::Footnote));
@@ -254,6 +281,10 @@ impl App {
             if self.opencode_unavailable(scope) || self.maintenance.provider_busy(scope.provider) {
                 return rows;
             }
+        }
+        if scope.provider.device_login() {
+            rows.extend(self.device_rows(scope, busy));
+            return rows;
         }
         let action = |m| if busy { Action::Disabled } else { Action::Authenticate(Box::new(scope.clone()), m) };
         let title = |name: &str| if self.sign_in.failures.get(scope) == Some(&AuthResult::Expired) { say("Reauthenticate", "Войти повторно").to_owned() } else { name.to_owned() };
@@ -299,7 +330,7 @@ impl App {
                     ProviderKind::Acp(AcpAgent::Vibe) => Item::new(say("Vibe authentication guide", "Инструкция по входу в Vibe"), Action::AuthGuide("https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides")),
                     _ => {
                         let hint = match scope.provider {
-                            ProviderKind::Acp(AcpAgent::Kimi | AcpAgent::Muse) => "/login",
+                            ProviderKind::Acp(AcpAgent::Muse) => "/login",
                             _ => terminal,
                         };
                         Item::new(say("Sign in via CLI", "Войти через CLI"), action(AuthMethod::Terminal)).help(hint)

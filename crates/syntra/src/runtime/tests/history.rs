@@ -235,7 +235,7 @@ fn discovery_stops_reading_at_a_foreign_directory() {
     *log.history_file.lock().unwrap() = Some(Ok(format!("{header}\n{body}\n").into_bytes()));
     let check = e.discovery(&workspaces);
     for _ in 0..2 {
-        assert!(check.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap().is_empty());
+        assert!(check.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap().groups.is_empty());
         assert_eq!(log.history_bytes.load(Ordering::Relaxed), 32 << 10);
     }
     let roots = import::Roots::new(home(), ProviderKind::Claude, log.as_ref(), &cancel).unwrap();
@@ -264,7 +264,7 @@ fn discovery_recovers_the_title_when_a_project_is_added() {
     let header = serde_json::json!({"type":"session_meta","payload":{"id":FILE.trim_end_matches(".jsonl"),"cwd":"/foreign"}});
     let prompt = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Real title"}});
     *log.history_file.lock().unwrap() = Some(Ok(format!("{header}\n{prompt}\n").into_bytes()));
-    let scan = |workspaces: &[Workspace], cache: &mut import::PreviewCache| e.discovery(workspaces).scan(log.as_ref(), &cancel, workspaces, cache).unwrap();
+    let scan = |workspaces: &[Workspace], cache: &mut import::PreviewCache| e.discovery(workspaces).scan(log.as_ref(), &cancel, workspaces, cache).unwrap().groups;
     assert!(scan(&workspaces, &mut cache).is_empty());
     let first = log.history_reads.load(Ordering::Relaxed);
     assert!(first > 0);
@@ -295,7 +295,7 @@ fn discovery_reads_the_last_activity_again_when_the_project_of_a_titled_chat_is_
     let first = serde_json::json!({"type":"user","uuid":"first","sessionId":FILE.trim_end_matches(".jsonl"),"cwd":"/foreign","timestamp":"2026-01-01T00:00:00Z","message":{"content":"Known title"}});
     let last = serde_json::json!({"type":"assistant","uuid":"last","parentUuid":"first","timestamp":"2026-03-01T00:00:00Z","message":{"content":"done"}});
     *log.history_file.lock().unwrap() = Some(Ok(format!("{first}\n{last}\n").into_bytes()));
-    let scan = |workspaces: &[Workspace], cache: &mut import::PreviewCache| e.discovery(workspaces).scan(log.as_ref(), &cancel, workspaces, cache).unwrap();
+    let scan = |workspaces: &[Workspace], cache: &mut import::PreviewCache| e.discovery(workspaces).scan(log.as_ref(), &cancel, workspaces, cache).unwrap().groups;
     assert!(scan(&workspaces, &mut cache).is_empty());
     let skipped = log.history_reads.load(Ordering::Relaxed);
     assert!(scan(&workspaces, &mut cache).is_empty());
@@ -324,7 +324,7 @@ fn history_discovery_requires_consent_and_an_online_project_and_skips_known_sess
     e.settings.discover_cli_history = true;
     e.settings.codex = false;
     let mut cache = import::PreviewCache::default();
-    assert!(e.discovery(&workspaces).scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap().is_empty());
+    assert!(e.discovery(&workspaces).scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap().groups.is_empty());
     assert!(log.host.lock().unwrap().is_empty());
     e.targets.push(target.clone());
     e.connect(target.clone());
@@ -333,10 +333,10 @@ fn history_discovery_requires_consent_and_an_online_project_and_skips_known_sess
     let mut foreign = workspace;
     foreign.root.path = "/other".into();
     let groups = e.discovery(&workspaces);
-    assert!(groups.scan(log.as_ref(), &cancel, &[foreign], &mut cache).unwrap().is_empty());
+    assert!(groups.scan(log.as_ref(), &cancel, &[foreign], &mut cache).unwrap().groups.is_empty());
     let first = log.history_reads.load(Ordering::Relaxed);
     assert!(first > 0);
-    let found = groups.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap();
+    let found = groups.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap().groups;
     let complete = log.history_reads.load(Ordering::Relaxed);
     assert!(complete > first);
     groups.scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap();
@@ -358,7 +358,7 @@ fn history_discovery_requires_consent_and_an_online_project_and_skips_known_sess
     source.profile = row.lineage.legacy_profiles[0];
     stored.history = Arc::new(SessionHistory { source: Some(source), ..Default::default() });
     e.saved.insert(A, (stored, Resume::default()));
-    assert!(e.discovery(&workspaces).scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap().is_empty());
+    assert!(e.discovery(&workspaces).scan(log.as_ref(), &cancel, &workspaces, &mut cache).unwrap().groups.is_empty());
     assert_eq!(resized, log.history_reads.load(Ordering::Relaxed));
     assert!(log.commands.lock().unwrap().is_empty());
     for request in [2, 3] {

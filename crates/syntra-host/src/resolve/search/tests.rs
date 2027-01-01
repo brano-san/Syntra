@@ -188,7 +188,7 @@ fn a_remembered_launcher_that_became_a_desktop_app_is_not_started() {
     let mut places = places(&home);
     places.usable = |_| {
         PROBES.fetch_add(1, Ordering::SeqCst);
-        true
+        Ok(())
     };
     places.local = Some(home.clone());
     let cache = SearchPaths::default();
@@ -215,6 +215,44 @@ fn a_remembered_launcher_that_became_a_desktop_app_is_not_started() {
 }
 
 #[test]
+fn an_old_python_kimi_is_skipped_for_a_valid_install_and_named_when_alone() {
+    let home = env::temp_dir().join(format!("syntra-kimi-legacy-{}", std::process::id()));
+    let old = home.join("old");
+    let current = home.join(".kimi-code/bin");
+    fs::create_dir_all(&old).unwrap();
+    fs::create_dir_all(&current).unwrap();
+    let name = format!("kimi{}", env::consts::EXE_SUFFIX);
+    #[cfg(windows)]
+    fs::write(old.join(&name), [program(3), b"from kimi_cli.__main__ import main".to_vec()].concat()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(old.join(&name), "#!/bin/sh\nfrom kimi_cli.__main__ import main\n").unwrap();
+        fs::set_permissions(old.join(&name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let prepare = |explicit: Option<PathBuf>, cwd: &Path| {
+        let mut launch = Launch { program: Program::Named("kimi".into()), args: vec!["acp".into()], cwd: cwd.to_str().unwrap().into(), env: vec![] };
+        if let Some(path) = explicit {
+            launch.env.push(("SYNTRA_KIMI_PATH".into(), Some(path.to_str().unwrap().into())));
+        }
+        prepare_with(&mut launch, &SearchPaths::default(), true, || Some(old.to_str().unwrap().into()), &places(&home)).map(|exe| (PathBuf::from(exe), launch.env))
+    };
+    let alone = prepare(None, &home);
+    let chosen = prepare(Some(old.join(&name)), &home);
+    fs::copy(fake_cli(&home.join("fake")), current.join(&name)).unwrap();
+    let found = prepare(None, &home);
+    let missing = prepare(Some(home.join("absent")), &home);
+    fs::remove_dir_all(&home).unwrap();
+    for error in [alone.unwrap_err(), chosen.unwrap_err()] {
+        assert_eq!((error.kind, error.message.as_str()), (HostErrorKind::Unsupported, "kimi legacy"));
+    }
+    let (exe, launch_env) = found.unwrap();
+    assert_eq!(exe, current.join(&name));
+    assert!(launch_env.contains(&("KIMI_CODE_NO_AUTO_UPDATE".into(), Some("1".into()))));
+    assert_eq!(missing.unwrap_err().message, "invalid provider override");
+}
+
+#[test]
 fn zcode_script_requires_trusted_node_and_bundle_resources() {
     let home = env::temp_dir().join(format!("syntra-zcode-bundle-{}", std::process::id()));
     let project = home.join("project");
@@ -231,7 +269,7 @@ fn zcode_script_requires_trusted_node_and_bundle_resources() {
     #[cfg(windows)]
     fs::write(&node, program(3)).unwrap();
     let mut places = places(&home);
-    places.usable = |probe| probe.provider == Some(syntra_core::event::ProviderKind::ZCode) && probe.script.is_some_and(|s| s.ends_with("resources/glm/zcode.cjs"));
+    places.usable = |probe| if probe.provider == Some(syntra_core::event::ProviderKind::ZCode) && probe.script.is_some_and(|s| s.ends_with("resources/glm/zcode.cjs")) { Ok(()) } else { Err("zcode incompatible") };
     let prepare = |file: &Path| {
         let mut launch = Launch { program: Program::Named("zcode".into()), args: vec!["app-server".into(), "--stdio".into()], cwd: project.to_string_lossy().into(), env: vec![("SYNTRA_ZCODE_PATH".into(), Some(file.to_string_lossy().into_owned()))] };
         let executable = prepare_with(&mut launch, &SearchPaths::default(), true, || Some(bin.to_string_lossy().into_owned()), &places)?;

@@ -48,12 +48,15 @@ impl Review {
         };
         let mut rows = vec![
             Item::new(format!("/{} · {}", self.name, self.provider.label()), Action::Disabled),
-            Item::new(format!("{} · {} · {}", l.target(&self.root.target), self.model, l.provider_permission(self.provider.uses_cli_policy(), self.settings.permissions)), Action::Disabled),
+            Item::new(format!("{} · {} · {}", l.target(&self.root.target), self.model, l.provider_permission(self.provider, self.settings.permissions)), Action::Disabled),
             Item::new(self.root.path.as_ref(), Action::Disabled),
             Item::new(warning, Action::Disabled),
         ];
         let args = self.text[self.name.len() + 1..].trim_start();
         let extra = match (self.name.as_str(), l.0) {
+            ("undo", true) if self.provider == ProviderKind::Kimi => Some("Kimi забудет последние реплики. Изменённые файлы останутся как есть."),
+            ("undo", false) if self.provider == ProviderKind::Kimi => Some("Kimi forgets the latest messages. Changed files stay as they are."),
+            _ if self.provider != ProviderKind::Claude => None,
             ("ship", true) if args.trim() != "stop" => Some("Может создать коммит, отправить код, открыть пул-реквест и публиковать исправления в ходе наблюдения."),
             ("ship", false) if args.trim() != "stop" => Some("May commit and push code, open a pull request and keep publishing fixes while monitoring it."),
             ("loop", true) => Some("После 10 минут простоя Syntra может остановить Claude. Запланированные запуски могут быть пропущены."),

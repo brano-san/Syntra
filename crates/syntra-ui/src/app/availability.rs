@@ -158,7 +158,7 @@ impl App {
             Step::Connect => self.effects.push(Effect::ConnectTarget { target }),
             Step::Check if review.scope.login.is_some() => self.check_login(review.scope.clone()),
             Step::Check if matches!(review.reason, L::DesktopDetected | L::IncompatibleCli | L::CliMissing | L::CliForeign | L::CheckFailed) => self.recheck_provider(review.scope.provider, target),
-            Step::Check if review.scope.provider.uses_acp() => self.check_login(review.scope.clone()),
+            Step::Check if review.scope.provider.uses_acp() || review.scope.provider.starts_on_demand() => self.check_login(review.scope.clone()),
             Step::Check => self.check_install(target),
             Step::Model => self.show(Panel::Select(id, Selector::Model), Rect::default()),
             Step::Environments => {
@@ -219,20 +219,22 @@ impl App {
             let hint = if l.0 { "Для nvm добавьте папку Node в PATH оболочки входа или разместите CLI в ~/.local/bin." } else { "For nvm, add the Node directory to your login PATH or put the CLI in ~/.local/bin." };
             rows.push(Item::new(hint, Action::Disabled).decor(Decor::Footnote));
         }
-        let Some(npm) = provider.install_command() else { return };
+        use syntra_core::maintenance::Installer;
+        let Some(npm) = Installer::Npm.command(provider, windows) else { return };
+        let winget_command = provider.winget_command().or_else(|| Installer::WinGet.command(provider, windows));
         let copy = |text: &str| Item::new(text, Action::CopyCommand(text.into())).value(l.t(L::Copy)).decor(Decor::Command);
         let repair = self.npm_recovery(provider, target);
         let recovering = repair.is_some();
         rows.extend(repair);
         if let Some(tools) = tools {
-            let winget = tools.winget && windows && provider.winget_command().is_some();
+            let winget = tools.winget && windows && winget_command.is_some();
             if !tools.npm {
                 rows.push(Item::new(if l.0 { "В этой среде не найден npm с Node.js." } else { "npm with Node.js was not found in this environment." }, Action::Disabled).decor(Decor::Footnote));
             } else if winget && !recovering {
                 rows.push(Item::new(if l.0 { "Выберите один способ установки." } else { "Choose one installation method." }, Action::Disabled).decor(Decor::Footnote));
             }
             if winget {
-                if let Some(command) = provider.winget_command() {
+                if let Some(command) = winget_command {
                     rows.push(copy(command));
                 }
             }
@@ -249,6 +251,7 @@ impl App {
             ProviderKind::Claude => "https://code.claude.com/docs/en/setup",
             ProviderKind::Codex => "https://github.com/openai/codex#quickstart",
             ProviderKind::Qwen => "https://github.com/QwenLM/qwen-code",
+            ProviderKind::Kimi => "https://www.kimi.com/code/docs/en/",
             ProviderKind::Antigravity | ProviderKind::Acp(_) | ProviderKind::ZCode => return,
         };
         rows.push(copy(url).help(if l.0 { "Инструкция по установке" } else { "Installation guide" }));
@@ -353,12 +356,16 @@ impl App {
             Some(ProviderSetup::SignedOut { executable, command, .. }) => {
                 rows.extend(self.sign_in_rows(&chat.meta.quota_scope()));
                 let login = self.login_item(target, provider, executable, command);
-                if target.is_local() && provider != ProviderKind::ZCode {
+                if provider.device_login() {
+                    rows.push(row(L::Settings, Action::Setting(Setting::Inspect(provider))));
+                } else if target.is_local() && provider != ProviderKind::ZCode {
                     rows.push(row(L::LoginThenCheck, Action::Disabled));
                 } else if login.action != Action::Disabled {
                     rows.push(row(L::PowerShellLogin, Action::Disabled));
                 }
-                rows.push(login);
+                if !provider.device_login() {
+                    rows.push(login);
+                }
                 check = L::CheckLogin;
             }
             Some(ProviderSetup::Desktop { reason }) => rows.push(row(L::Install, Action::Setting(Setting::Inspect(provider))).help(l.pick(reason))),
@@ -387,7 +394,10 @@ impl App {
         let help = self.install_help(provider, target, setup, review.as_ref());
         let settings = help.is_empty().then(|| row(L::Settings, Action::OpenSettings(preferences::Page::Hosts)));
         rows.extend(help);
-        rows.push(row(check, review.map_or_else(|| if provider.uses_acp() || chat.meta.history.login.is_some() { Action::LoginRefresh(chat.meta.quota_scope()) } else { Action::Check(target.clone()) }, |r| Action::Diagnose(r, Step::Check))));
+        rows.push(row(
+            check,
+            review.map_or_else(|| if provider.uses_acp() || provider.starts_on_demand() || chat.meta.history.login.is_some() { Action::LoginRefresh(chat.meta.quota_scope()) } else { Action::Check(target.clone()) }, |r| Action::Diagnose(r, Step::Check)),
+        ));
         rows.extend(settings);
         rows
     }

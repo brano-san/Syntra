@@ -448,6 +448,9 @@ impl App {
                     rows.push(Item::new(format!("{} · {}", chat.meta.provider.label(), l.target(&chat.meta.root.target)), A::Disabled).decor(Decor::Heading));
                     rows.push(row(L::FullWarning, A::Disabled));
                     rows.push(row(L::FullScope, A::Disabled));
+                    if chat.meta.provider == ProviderKind::Kimi {
+                        rows.push(Item::new(l.provider_permission_help(chat.meta.provider, PermissionMode::Full), A::Disabled));
+                    }
                     let live = chat.live().filter(|_| chat.meta.provider == ProviderKind::Claude);
                     let deferred = chat.status.turn.is_some() && live.is_none();
                     rows.push(Item::new(
@@ -466,6 +469,7 @@ impl App {
                     rows.push(row(L::EnableFull, live.map_or(A::Pick(id, Choice::Permission(PermissionMode::Full)), |(conn, turn)| A::LiveMode(id, conn, turn, PermissionMode::Full))));
                 }
             }
+            Panel::ContinueOriginal(id) => rows.extend(self.continue_original_rows(id)),
             Panel::EndUnconfirmed(id, connection, ref turn) => {
                 if let Some(chat) = self.chats.get(&id).filter(|c| c.status.stop_unconfirmed && c.live().is_some_and(|(conn, current)| conn == connection && current == *turn)) {
                     rows.push(Item::new(format!("{} · {}", chat.meta.provider.label(), chat.title(l)), A::Disabled).decor(Decor::Heading));
@@ -820,6 +824,8 @@ impl App {
                                     ProviderKind::ZCode => "ZCode · next turn in this chat",
                                     ProviderKind::Antigravity | ProviderKind::Qwen if l.0 => "Со следующего хода · действуют ограничения CLI",
                                     ProviderKind::Antigravity | ProviderKind::Qwen => "Next turn · CLI restrictions apply",
+                                    ProviderKind::Kimi if l.0 => "Kimi Code · со следующего хода этого чата",
+                                    ProviderKind::Kimi => "Kimi Code · next turn in this chat",
                                     ProviderKind::Acp(_) if l.0 => "CLI может действовать без запроса",
                                     ProviderKind::Acp(_) => "The CLI may act without asking",
                                 };
@@ -834,12 +840,12 @@ impl App {
                             }
                             let effective = if c.status.turn.is_some() || !c.status.approvals.is_empty() { applied } else { m.settings.permissions };
                             if let Some((_, _, requested)) = c.changing_mode {
-                                rows.push(Item::new(format!("{} · {}", if l.0 { "Ожидает подтверждения" } else { "Awaiting confirmation" }, l.provider_permission(m.provider.uses_cli_policy(), requested)), A::Disabled).decor(Decor::Diagnostic));
+                                rows.push(Item::new(format!("{} · {}", if l.0 { "Ожидает подтверждения" } else { "Awaiting confirmation" }, l.provider_permission(m.provider, requested)), A::Disabled).decor(Decor::Diagnostic));
                             } else if effective != m.settings.permissions {
-                                rows.push(Item::new(format!("{} · {}", if l.0 { "Следующий ход" } else { "Next turn" }, l.provider_permission(m.provider.uses_cli_policy(), m.settings.permissions)), A::Disabled).decor(Decor::Diagnostic));
+                                rows.push(Item::new(format!("{} · {}", if l.0 { "Следующий ход" } else { "Next turn" }, l.provider_permission(m.provider, m.settings.permissions)), A::Disabled).decor(Decor::Diagnostic));
                             }
                             if applied != m.settings.permissions || c.changing_mode.is_some() {
-                                rows.push(Item::new(format!("{} · {}", t(L::Applied), l.provider_permission(m.provider.uses_cli_policy(), applied)), A::Disabled).decor(Decor::Diagnostic));
+                                rows.push(Item::new(format!("{} · {}", t(L::Applied), l.provider_permission(m.provider, applied)), A::Disabled).decor(Decor::Diagnostic));
                             }
                             if m.provider == ProviderKind::Antigravity && c.status.acp_modes.is_empty() {
                                 let hint = if l.0 { "Действует политика CLI. Доступные режимы появятся после подключения." } else { "CLI policy applies. Available modes appear after connecting." };
@@ -859,7 +865,7 @@ impl App {
                                 let mut item = if m.provider == ProviderKind::Antigravity && mode == PermissionMode::Ask {
                                     Item::new(if l.0 { "По умолчанию" } else { "Default" }, action).tip(if l.0 { "Действуют правила и ограничения Antigravity CLI." } else { "Antigravity CLI policy and sandbox restrictions apply." })
                                 } else {
-                                    Item::new(l.provider_permission(m.provider.uses_cli_policy(), mode), action).tip(l.permission_help(mode))
+                                    Item::new(l.provider_permission(m.provider, mode), action).tip(l.provider_permission_help(m.provider, mode))
                                 };
                                 item.checked = Some(active);
                                 rows.push(item);
@@ -870,11 +876,12 @@ impl App {
             }
             Panel::Approval(id, approval) => {
                 if let Some(a) = self.chats.get(&id).and_then(|c| c.status.approvals.iter().find(|a| a.request.id == approval && !a.answered && !c.answered.contains(&approval))) {
-                    let acp = self.chats.get(&id).is_some_and(|chat| chat.meta.provider.uses_cli_policy());
+                    let provider = self.chats.get(&id).map(|chat| chat.meta.provider);
+                    let acp = provider.is_some_and(ProviderKind::uses_cli_policy);
                     rows.extend(self.approval_lines(&a.request, acp).0.into_iter().map(|line| Item::new(line, A::Reveal(id, Some(a.block)))));
                     if !matches!(a.request.subject, ApprovalSubject::Questions(_)) {
                         if let Some(chat) = self.chats.get(&id) {
-                            rows.push(Item::new(t(L::Permissions), A::ApprovalMode(id)).value(l.provider_permission(chat.meta.provider.uses_cli_policy(), chat.applied().permissions)));
+                            rows.push(Item::new(t(L::Permissions), A::ApprovalMode(id)).value(l.provider_permission(chat.meta.provider, chat.applied().permissions)));
                         }
                     }
                     if let Some(reason) = &a.request.reason {
@@ -885,8 +892,8 @@ impl App {
                         rows.push(Item::new(if l.0 { "Открыть запрос полностью" } else { "Open the full request" }, A::Reveal(id, Some(a.block))));
                     } else if decidable {
                         for kind in [ApprovalChoice::AllowOnce, ApprovalChoice::Deny, ApprovalChoice::DenyAndStop] {
-                            for option in a.request.options.iter().filter(|o| o.kind == kind && quick_option(o)) {
-                                rows.push(Item::new(l.approval_button(option), A::Answer(id, approval, option.id.clone())));
+                            for option in a.request.options.iter().filter(|o| o.kind == kind && quick_option(provider, o)) {
+                                rows.push(Item::new(l.offer_button(provider, &a.request, option), A::Answer(id, approval, option.id.clone())));
                                 if option.kind == ApprovalChoice::AllowOnce {
                                     if let Some(turn) = self.chats.get(&id).and_then(|chat| {
                                         let turn = &chat.status.turn.as_ref()?.id;
@@ -912,6 +919,10 @@ impl App {
         let lines = match &request.subject {
             ApprovalSubject::Command { command, cwd, extra, .. } => std::iter::once(command.clone()).chain(cwd.iter().chain(extra).map(|line| l.pick(line).into_owned())).collect(),
             ApprovalSubject::Edit { changes } => vec![changes.iter().map(|v| v.path.as_str()).collect::<Vec<_>>().join(", ")],
+            subject if acp && crate::strings::plan(subject).is_some() => {
+                complete = false;
+                vec![if l.0 { "Одобрить этот план?" } else { "Approve this plan?" }.into()]
+            }
             ApprovalSubject::Tool { name, input } if acp => {
                 let input = l.pick(input);
                 let mut rest = input.lines();
@@ -932,7 +943,7 @@ impl App {
         let width = (480. * ui.scale).min((self.size.w - 16. * ui.scale).max(1.)) - 32. * ui.scale;
         let (lines, complete) = self.approval_lines(request, chat.meta.provider.uses_cli_policy());
         let reason = request.reason.as_ref().map(|reason| crate::transcript::visible_controls(l.pick(reason).into_owned()));
-        let mut texts = lines.into_iter().chain(reason).chain(request.options.iter().filter(|option| quick_option(option)).map(|option| l.approval_button(option)));
+        let mut texts = lines.into_iter().chain(reason).chain(request.options.iter().filter(|option| quick_option(Some(chat.meta.provider), option)).map(|option| l.offer_button(Some(chat.meta.provider), request, option)));
         complete && texts.all(|text| !text.contains(char::is_control) && ui.measure(&text, Style::Control) <= width)
     }
     pub(super) fn draw_popup<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, ime: &mut Option<Rect>) {
@@ -1054,6 +1065,11 @@ impl App {
             }
             if matches!(pop.kind, Panel::Working(_) | Panel::Select(_, Selector::Model | Selector::Effort)) && next.get(pop.selected).is_none_or(|i| i.action == A::Disabled) {
                 pop.selected = next.iter().position(|v| v.checked == Some(true) && v.action != A::Disabled).or_else(|| next.iter().position(|v| v.action != A::Disabled)).unwrap_or_default();
+            }
+            let code = |rows: &[Item]| rows.iter().position(|row| matches!(row.decor, Decor::SignInCode));
+            if let Some(shown) = code(&next).filter(|_| code(&pop.entries).is_none()) {
+                pop.selected = shown;
+                pop.reveal = true;
             }
             pop.entries = next;
             pop.selected = pop.selected.min(pop.entries.len().saturating_sub(1));
@@ -1472,6 +1488,10 @@ impl App {
                 ui.gfx.dl.rect(Rect::new(rr.x + 10. * k, rr.y, rr.w - 20. * k, k), p.border);
             }
             let enabled = item.action != A::Disabled;
+            if matches!(item.decor, Decor::SignInCode) {
+                sign_in_code(ui, sf, rr, item, i == pop.selected && self.tabbed);
+                continue;
+            }
             let setup_button = matches!(pop.kind, Panel::Setup(_)) && (enabled || item.name == l.t(L::Checking));
             if setup_button || matches!(item.action, A::Recover(_, true) | A::AddContext(..) | A::CreateBranch(..) | A::Worktree(_, worktrees::Step::Connect) | A::Diff(_, diff::Step::Insert | diff::Step::Continue)) {
                 let button = rr.inset(6. * k, if setup_button { 5. } else { 1. } * k);
@@ -1609,6 +1629,19 @@ impl App {
     }
 }
 
-fn quick_option(option: &ApprovalOption) -> bool {
-    matches!(option.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAndStop) && option.detail.is_none()
+fn quick_option(provider: Option<ProviderKind>, option: &ApprovalOption) -> bool {
+    matches!(option.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAndStop) && (option.detail.is_none() || provider == Some(ProviderKind::Kimi))
+}
+
+fn sign_in_code<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, item: &Item, focused: bool) {
+    let k = ui.scale;
+    let label = item.value.as_deref().unwrap_or_default();
+    let width = (ui.measure(label, Style::Control) + 32. * k).min(row.w * 0.5);
+    let button = Rect::new(row.right() - width - 16. * k, row.y + 5. * k, width, row.h - 10. * k);
+    ui.label(Rect::new(row.x + 16. * k, row.y, (button.x - row.x - 24. * k).max(k), row.h), &item.name, Style::Heading(1), ui.palette.text);
+    paint::dialog_button(ui, button, label, paint::ButtonTone::Secondary, focused);
+    if let Some(node) = sf.put(button, item.action.clone(), Role::MenuItem, &item.name) {
+        node.value.clone_from(&item.value);
+        node.help = Some(item.detail.clone());
+    }
 }

@@ -10,15 +10,19 @@ fn raw(h: &impl AsRawHandle) -> HANDLE {
     HANDLE(h.as_raw_handle())
 }
 
-fn job() -> io::Result<OwnedHandle> {
+fn limit(job: &OwnedHandle, flags: JOB_OBJECT_LIMIT) -> io::Result<()> {
     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: The unnamed handle is uniquely owned and the limit buffer lives through the call.
-    unsafe {
-        let job = OwnedHandle::from_raw_handle(CreateJobObjectW(None, PCWSTR::null())?.0);
-        SetInformationJobObject(raw(&job), JobObjectExtendedLimitInformation, std::ptr::from_ref(&info).cast(), size_of_val(&info) as u32)?;
-        Ok(job)
-    }
+    info.BasicLimitInformation.LimitFlags = flags;
+    // SAFETY: The job handle is valid and the limit buffer lives through the call.
+    unsafe { SetInformationJobObject(raw(job), JobObjectExtendedLimitInformation, std::ptr::from_ref(&info).cast(), size_of_val(&info) as u32)? };
+    Ok(())
+}
+
+fn job() -> io::Result<OwnedHandle> {
+    // SAFETY: The unnamed handle is uniquely owned.
+    let job = unsafe { OwnedHandle::from_raw_handle(CreateJobObjectW(None, PCWSTR::null())?.0) };
+    limit(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+    Ok(job)
 }
 
 fn primary_thread(child: &Child) -> io::Result<u32> {
@@ -66,6 +70,7 @@ pub(crate) struct Tree {
     pub child: Child,
     pub pid: u32,
     pub(crate) job: OwnedHandle,
+    release: bool,
 }
 
 impl Tree {
@@ -73,7 +78,8 @@ impl Tree {
         let job = job()?;
         let mut cmd = command(exe, launch, isolated);
         piped(&mut cmd, quiet);
-        Self::spawn(cmd, job, (CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP).0)
+        let tree = Self::spawn(cmd, job, (CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP).0)?;
+        Ok(Self { release: launch.kimi_login(), ..tree })
     }
 
     pub(crate) fn interactive(cmd: Command) -> io::Result<Self> {
@@ -87,9 +93,10 @@ impl Tree {
             let _ = child.wait();
             return Err(e);
         }
-        Ok(Self { pid: child.id(), child, job })
+        Ok(Self { pid: child.id(), child, job, release: false })
     }
     pub fn stop(&mut self, force: bool) {
+        self.release = false;
         if force {
             // SAFETY: The job is valid and owns only this process tree.
             unsafe {
@@ -99,6 +106,9 @@ impl Tree {
     }
     pub fn poll(&mut self) -> io::Result<Option<Exit>> {
         let Some(status) = self.child.try_wait()? else { return Ok(None) };
+        if self.release && limit(&self.job, JOB_OBJECT_LIMIT::default()).is_ok() {
+            return Ok(Some(Exit { code: status.code(), signal: None, cleanup: Cleanup::Complete }));
+        }
         self.stop(true);
         let deadline = Instant::now() + Duration::from_millis(400);
         let cleanup = loop {

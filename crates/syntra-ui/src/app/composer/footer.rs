@@ -8,6 +8,7 @@ enum Icon {
     Desktop,
     Terminal,
     Model(ProviderKind),
+    Source,
     Context(Option<f32>),
     Work(bool, bool, bool),
     Shield(bool),
@@ -55,6 +56,17 @@ fn draw_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: Icon, x: f32, y: f32, col
                 let rotate = |(a, b): (f32, f32)| pt((a * c - b * s, a * s + b * c));
                 dl.polyline(&[(4.9, -3.8), (-1.9, -3.8), (-0.5, -6.3)].map(rotate), 2.7 * k, color);
             }
+        }
+        Icon::Model(ProviderKind::Kimi) => {
+            dl.polyline(&[(-5.9, -4.5), (-5.9, 6.7)].map(pt), 2.1 * k, color);
+            dl.polyline(&[(-5.3, 3.), (2.3, -4.5)].map(pt), 2.3 * k, color);
+            dl.polyline(&[(-2.2, 1.7), (1.9, 4.7), (3.7, 5.4), (5.9, 5.6)].map(pt), 2.1 * k, color);
+            dl.circle(rect(4.4, -7., 2.8, 2.8), Color::rgb(0x1783FF));
+        }
+        Icon::Source => {
+            dl.outline(rect(-7., -5., 14., 10.), color, 2. * k, stroke);
+            dl.rect(rect(-6.5, -2.2, 13., 1.6), color);
+            dl.rect(rect(-4.5, 1.8, 3.5, 1.1), color);
         }
         Icon::Model(ProviderKind::Antigravity | ProviderKind::Acp(_)) => {
             dl.polyline(&[(-3., -4.), (-7., 0.), (-3., 4.)].map(pt), stroke, color);
@@ -185,7 +197,7 @@ impl Control<'_> {
     }
 
     fn chevron(&self) -> bool {
-        self.icon.is_some() && !self.label.is_empty() && matches!(self.action, Action::Open(Panel::Select(..) | Panel::Workers(..)))
+        !matches!(self.icon, None | Some(Icon::Source)) && !self.label.is_empty() && matches!(self.action, Action::Open(Panel::Select(..) | Panel::Workers(..)))
     }
 
     fn measure<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
@@ -236,7 +248,7 @@ impl Control<'_> {
                 ui.gfx.dl.round_rect(r.inset(0., k), color, 6. * k);
             }
         }
-        let color = if matches!(self.icon, Some(Icon::Shield(true) | Icon::More(true))) {
+        let color = if matches!(self.icon, Some(Icon::Shield(true) | Icon::More(true) | Icon::Source)) {
             p.amber
         } else if open || hovered || keyboard || matches!(self.icon, Some(Icon::Model(_)) | None) {
             p.text
@@ -341,7 +353,7 @@ impl<'a> Footer<'a> {
             t => Cow::Owned(l.target(t)),
         };
         let current_mode = if c.status.turn.is_some() || !c.status.approvals.is_empty() { applied.permissions } else { next.permissions };
-        let permission = l.provider_permission(c.meta.provider.uses_cli_policy(), current_mode);
+        let permission = l.provider_permission(c.meta.provider, current_mode);
         let mode_name = if c.meta.provider.is_opencode() {
             let agent = next.opencode_agent.as_deref().unwrap_or("OpenCode");
             if c.status.turn.is_some() && applied.opencode_agent != next.opencode_agent {
@@ -351,9 +363,9 @@ impl<'a> Footer<'a> {
                 Some(format!("{agent} · {permission}"))
             }
         } else if let Some((_, _, mode)) = c.changing_mode {
-            Some(format!("{permission} · {} {}", if l.0 { "ожидается" } else { "pending" }, l.provider_permission(c.meta.provider.uses_cli_policy(), mode)))
+            Some(format!("{permission} · {} {}", if l.0 { "ожидается" } else { "pending" }, l.provider_permission(c.meta.provider, mode)))
         } else if current_mode != next.permissions {
-            Some(format!("{permission} · {} {}", if l.0 { "далее" } else { "next" }, l.provider_permission(c.meta.provider.uses_cli_policy(), next.permissions)))
+            Some(format!("{permission} · {} {}", if l.0 { "далее" } else { "next" }, l.provider_permission(c.meta.provider, next.permissions)))
         } else {
             None
         };
@@ -419,6 +431,10 @@ impl<'a> Footer<'a> {
             if c.meta.provider != ProviderKind::Codex || matches!(app.settings.codex_ui.statusline.as_str(), "context" | "all" | "auto") {
                 right.insert(1, Control::context(id, l, usage));
             }
+            if let Some(source) = models::other_source(c.meta.provider, models, &next) {
+                let label = if l.0 { "Другой поставщик" } else { "Other provider" };
+                right.insert(1, Control { visible: true, icon: Some(Icon::Source), label: label.into(), name: l.pick(source).into_owned(), action: Action::Open(Panel::Select(id, Selector::Model)), help: None, width: 0. });
+            }
             if app.settings.footer.model && c.meta.provider.is_opencode() {
                 if let Some(mark) = app.local_indicator(c) {
                     let item = app.open_control_item(&c.meta.root.target, Some(c));
@@ -457,6 +473,7 @@ impl<'a> Footer<'a> {
                 Some(Icon::Desktop | Icon::Terminal) => show.target,
                 Some(Icon::Work(..)) => show.workers,
                 Some(Icon::Model(_)) => show.model || enabled && show.effort,
+                Some(Icon::Source) => show.model,
                 Some(Icon::Shield(_)) => show.permissions,
                 Some(Icon::Context(_)) => show.context,
                 _ => true,
@@ -527,7 +544,12 @@ impl<'a> Footer<'a> {
                 break;
             }
             row.mode = match row.mode {
-                Full => Tight,
+                Full => {
+                    if let Some(source) = row.right.iter_mut().find(|control| matches!(control.icon, Some(Icon::Source))) {
+                        source.icon_only(k);
+                    }
+                    Tight
+                }
                 Tight => {
                     if c.meta.root.target.is_local() {
                         row.left[1].label = l.t(L::LocalShort).into();

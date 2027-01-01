@@ -28,6 +28,10 @@ impl Progress {
     }
 }
 
+fn unmetered(provider: ProviderKind) -> bool {
+    provider == ProviderKind::Kimi
+}
+
 pub(super) fn public_label(s: &str) -> bool {
     let s = s.trim();
     let digits = s.chars().filter(|c| c.is_ascii_hexdigit()).count();
@@ -245,7 +249,7 @@ impl Toolbar {
         }
         let day = |t: i64| self.zone.local(t).div_euclid(86_400_000);
         let follow = !self.pins.iter().take(QUOTA_PIN_LIMIT).any(|p| app.settings.enabled(p.scope.provider));
-        let unchanged = if follow { self.groups.iter().map(|g| g.provider).eq(app.settings.quota_providers()) } else { self.groups.iter().filter_map(|g| g.pin.as_ref()).eq(self.pins.iter().take(QUOTA_PIN_LIMIT).filter(|p| app.settings.enabled(p.scope.provider))) };
+        let unchanged = if follow { self.groups.iter().map(|g| g.provider).eq(app.bar_providers()) } else { self.groups.iter().filter_map(|g| g.pin.as_ref()).eq(self.pins.iter().take(QUOTA_PIN_LIMIT).filter(|p| app.settings.enabled(p.scope.provider))) };
         if day(self.at) != day(now) || !unchanged {
             return false;
         }
@@ -269,7 +273,7 @@ impl Toolbar {
         let pins = &app.settings.quota_pins;
         let mut sources: Vec<_> = pins.iter().take(QUOTA_PIN_LIMIT).filter(|p| app.settings.enabled(p.scope.provider)).map(|p| (p.scope.provider, Some(p))).collect();
         if sources.is_empty() {
-            sources.extend(app.settings.quota_providers().map(|p| (p, None)));
+            sources.extend(app.bar_providers().map(|p| (p, None)));
         }
         for (provider, pin) in sources {
             if !groups.is_empty() {
@@ -296,7 +300,9 @@ impl Toolbar {
             let agy_group = antigravity_group(app, &scope);
             let applicable = |m: &Measured| agy_group.is_none_or(|prefix| m.bucket.id.starts_with(prefix));
             let mut gauges = vec![];
-            if !available {
+            if unmetered(provider) {
+                help.push_str(&format!("{} · {}", provider.label(), if l.0 { "CLI не сообщает лимиты" } else { "limits are not provided by the CLI" }));
+            } else if !available {
                 help.push_str(if l.0 { "Аккаунт недоступен" } else { "Account unavailable" });
             } else if let Some(q) = q.filter(|e| still_blocked(e, now)) {
                 help.push_str(&format!("{} · {}", provider.label(), l.t(L::Blocked)));
@@ -437,6 +443,10 @@ impl Group {
 }
 
 impl App {
+    pub(super) fn bar_providers(&self) -> impl Iterator<Item = ProviderKind> + '_ {
+        self.settings.quota_providers().chain(self.settings.enabled_providers().filter(|provider| unmetered(*provider)))
+    }
+
     fn quota_failed(&self, scope: &QuotaScope) -> bool {
         matches!(self.checks.get(scope), Some(Check::Failed | Check::Cooldown(_))) || matches!(self.quota.entry(scope).map(|e| &e.availability), Some(QuotaAvailability::Failed { .. }))
     }
@@ -631,7 +641,7 @@ impl App {
         let k = ui.scale;
         let settings = &self.settings;
         let title = ui.measure("Syntra", Style::Control) + 24. * k;
-        if self.held.is_some() || !settings.show_limits || settings.quota_providers().next().is_none() || area.w < 24. * k {
+        if self.held.is_some() || !settings.show_limits || self.bar_providers().next().is_none() || area.w < 24. * k {
             if area.w >= title {
                 let x = area.x + 4. * k;
                 paint::brand(ui, Rect::new(x, area.y + (area.h - 17. * k) / 2., 17. * k, 17. * k));
@@ -755,6 +765,10 @@ impl App {
             follow.value = Some(if ru { "Включено" } else { "On" }.into());
         }
         let mut rows = self.quota_rows(None);
+        for provider in self.settings.enabled_providers().filter(|provider| unmetered(*provider)) {
+            rows.push(Item::new("", Action::Disabled).decor(Decor::Usage(provider, provider.display_name().into())));
+            rows.extend(self.unmetered_rows());
+        }
         rows.push(follow);
         for pin in &self.settings.quota_pins {
             if !self.settings.accepts_login(&pin.scope) || !self.settings.enabled(pin.scope.provider) || self.quota.entry(&pin.scope).filter(|q| !q.buckets.is_empty()).and_then(QuotaEntry::pin).as_ref() != Some(pin) {

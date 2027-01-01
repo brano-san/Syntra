@@ -124,7 +124,7 @@ fn qwen_only_offers_advertised_plan_and_never_grants_full_access() {
         let entries = &app.popup.as_ref().unwrap().entries;
         assert_eq!(entries.iter().any(|row| row.action == Action::Pick(id, Choice::Permission(PermissionMode::Plan))), plan);
         assert!(!entries.iter().any(|row| row.action == Action::Open(Panel::FullAccess(id))));
-        assert!(entries.iter().any(|row| row.name == app.lang().provider_permission(true, PermissionMode::Ask)));
+        assert!(entries.iter().any(|row| row.name == app.lang().provider_permission(ProviderKind::Qwen, PermissionMode::Ask)));
     }
 }
 

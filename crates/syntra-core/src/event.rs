@@ -7,7 +7,7 @@ mod agents;
 pub use agents::{AcpAgent, ProviderKind};
 
 impl ProviderKind {
-    pub const ALL: [Self; 6] = [Self::Claude, Self::Codex, Self::ZCode, Self::Antigravity, Self::Acp(AcpAgent::OpenCode), Self::Qwen];
+    pub const ALL: [Self; 7] = [Self::Claude, Self::Codex, Self::ZCode, Self::Antigravity, Self::Acp(AcpAgent::OpenCode), Self::Qwen, Self::Kimi];
 
     pub fn all_providers() -> impl Iterator<Item = Self> + Clone {
         Self::ALL.into_iter().chain(AcpAgent::ALL.iter().copied().map(Self::Acp).filter(|p| p.uses_acp()))

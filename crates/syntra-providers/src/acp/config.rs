@@ -12,7 +12,7 @@ pub(super) struct Catalog {
     effort: Option<String>,
     speed: Option<String>,
     legacy: bool,
-    modes: antigravity::Modes,
+    modes: modes::Modes,
 }
 
 pub(super) struct Prompt {
@@ -76,21 +76,21 @@ fn label(agent: ProviderKind, id: &str, name: &str) -> String {
 }
 
 impl Catalog {
-    fn parse(agent: ProviderKind, google: bool, v: &Value) -> Result<Self, &'static str> {
+    pub(super) fn parse(agent: ProviderKind, dialect: Option<&modes::Dialect>, v: &Value) -> Result<Self, &'static str> {
         let find = |category: &str| items(&v["configOptions"]).iter().find(|c| c["category"] == category || c["category"].is_null() && c["id"] == category);
         let unsafe_option = items(&v["configOptions"]).iter().any(|c| {
-            if google && c["id"] == "mode" && (c["category"].is_null() || c["category"] == "mode") {
+            if dialect.is_some() && c["id"] == "mode" && (c["category"].is_null() || c["category"] == "mode") {
                 return false;
             }
             let access = |s: &str| matches!(s, "mode" | "permission" | "permissions" | "permissionMode" | "permission_mode" | "approval_mode" | "sandbox");
             (access(field(c, "category")) || access(field(c, "id"))) && unsafe_mode(field(c, "currentValue"))
         });
-        if unsafe_option || !google && unsafe_mode(field(&v["modes"], "currentModeId")) {
+        if unsafe_option || dialect.is_none() && unsafe_mode(field(&v["modes"], "currentModeId")) {
             return Err(ACCESS);
         }
         let mut catalog = Self::default();
-        if google {
-            catalog.modes = antigravity::Modes::read(v)?;
+        if let Some(dialect) = dialect {
+            catalog.modes = dialect.read(v)?;
             catalog.settings.permissions = catalog.modes.current;
         }
         let mut efforts = vec![];
@@ -121,11 +121,13 @@ impl Catalog {
                 return Err(PROTOCOL);
             }
             let active = id == current;
+            let name = field(choice, "name");
+            let missing = name.strip_suffix(" (unavailable)").filter(|_| active);
             catalog.models.push(ModelInfo {
                 id: id.to_string(),
-                label: label(agent, id, field(choice, "name")),
+                label: label(agent, id, missing.unwrap_or(name)),
                 aliases: vec![],
-                unavailable: false,
+                unavailable: missing.is_some(),
                 description: identifier(field(choice, "description")).unwrap_or_default().into(),
                 efforts: if active { efforts.clone() } else { vec![] },
                 default_effort: if active { catalog.settings.effort.clone() } else { None },
@@ -136,9 +138,9 @@ impl Catalog {
         Ok(catalog)
     }
 
-    fn next(&self, want: &ProviderSettings) -> Result<Option<(Step, &'static str, Value)>, &'static str> {
+    fn next(&self, dialect: Option<&modes::Dialect>, want: &ProviderSettings) -> Result<Option<(Step, &'static str, Value)>, &'static str> {
         if let Some(id) = &want.model {
-            if !self.models.iter().any(|m| m.id == *id) {
+            if !self.models.iter().any(|m| m.id == *id && !m.unavailable) {
                 return Err(crate::diagnostic::MODEL);
             }
             if self.settings.model.as_ref() != Some(id) {
@@ -163,7 +165,7 @@ impl Catalog {
             if !self.modes.choices.contains(&want.permissions) {
                 return Err(ACCESS);
             }
-            let value = antigravity::Modes::wire(want.permissions)?;
+            let value = dialect.ok_or(ACCESS)?.wire(want.permissions)?;
             if let Some(config) = &self.modes.config {
                 return Ok(Some((Step::Mode, "session/set_config_option", json!({"configId":config,"value":value}))));
             }
@@ -200,18 +202,18 @@ pub(crate) fn resource(a: &Attachment, spec: &SessionSpec) -> Option<Value> {
 
 impl AcpAdapter {
     pub(super) fn catalog(&mut self, v: &Value, out: &mut Outbox) {
-        match Catalog::parse(self.agent, self.google.is_some(), v) {
+        match Catalog::parse(self.agent, self.dialect, v) {
             Ok(catalog) => {
-                if self.google.is_some() && !self.config.modes.choices.is_empty() && catalog.modes.choices.is_empty() {
+                if self.dialect.is_some() && !self.config.modes.choices.is_empty() && catalog.modes.choices.is_empty() {
                     self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
                     return;
                 }
-                if self.google.is_some() && self.turn.is_some() && self.config.settings.permissions != catalog.settings.permissions {
+                if self.modes_locked() && self.config.settings.permissions != catalog.settings.permissions {
                     self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
                     return;
                 }
                 self.config = catalog;
-                if self.google.is_some() && !self.probe {
+                if self.dialect.is_some() && !self.probe {
                     self.emit(out, AgentEvent::AcpModes(self.config.modes.choices.clone()));
                 }
                 let mode = items(&v["configOptions"]).iter().find(|c| c["category"] == "mode" || c["id"] == "mode").map(|c| &c["currentValue"]).or_else(|| v["modes"].get("currentModeId"));
@@ -225,8 +227,8 @@ impl AcpAdapter {
     }
 
     pub(super) fn changed_mode(&mut self, mode: &str, out: &mut Outbox) {
-        if self.google.is_some() {
-            let Some(chosen) = self.config.modes.changed(mode).filter(|chosen| self.turn.is_none() || self.config.settings.permissions == *chosen) else {
+        if let Some(dialect) = self.dialect {
+            let Some(chosen) = dialect.changed(&self.config.modes, mode).filter(|chosen| !self.modes_locked() || self.config.settings.permissions == *chosen) else {
                 self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
                 return;
             };
@@ -248,9 +250,10 @@ impl AcpAdapter {
         let mut budget = 30 << 20;
         let mut content = vec![json!({"type":"text","text":text})];
         for a in attachments {
-            let supported = self.google.map_or_else(|| self.agent == ProviderKind::Acp(AcpAgent::OpenCode) && (!a.image || self.capabilities.images), |g| g.accepts(a, self.capabilities.images));
+            let supported = self.google.map_or_else(|| (self.kimi.is_some() || self.agent.is_opencode()) && (!a.image || self.capabilities.images), |g| g.accepts(a, self.capabilities.images));
             let link = resource(a, &self.spec).filter(|_| supported)?;
-            if self.google.is_some() && (a.image || a.media_type.starts_with("audio/") || a.media_type.starts_with("video/") || a.media_type == "application/pdf") {
+            let staged = self.google.is_some() && (a.media_type.starts_with("audio/") || a.media_type.starts_with("video/") || a.media_type == "application/pdf");
+            if staged || a.image && (self.google.is_some() || self.kimi.is_some()) {
                 let i = files.iter().position(|(source, _)| source == &a.source)?;
                 let (_, bytes) = files.swap_remove(i);
                 if bytes.is_empty() || bytes.len() > (20 << 20) || bytes.len() > budget {
@@ -271,7 +274,7 @@ impl AcpAdapter {
         if self.closed || previous == self.config.settings {
             return;
         }
-        if self.turn.is_some() && self.config.settings.model != previous.model {
+        if self.turn.is_some() && self.config.settings.model != previous.model && self.kimi.is_none() {
             self.disconnect(DisconnectReason::ProtocolError, MODEL_CHANGED, out);
             return;
         }
@@ -283,7 +286,7 @@ impl AcpAdapter {
             self.reject(out, Some(message), RejectReason::Busy, None);
             return;
         }
-        if self.google.is_none() && settings.permissions != PermissionMode::Ask {
+        if self.dialect.is_none() && settings.permissions != PermissionMode::Ask {
             self.reject(out, Some(message), RejectReason::Unsupported, Some(ACCESS));
             return;
         }
@@ -301,7 +304,7 @@ impl AcpAdapter {
 
     pub(super) fn configured(&mut self, step: Step, prompt: Prompt, result: &Value, out: &mut Outbox) {
         if step == Step::Mode && self.config.modes.config.is_none() && result.get("configOptions").is_none() {
-            let Ok(value) = antigravity::Modes::wire(prompt.settings.permissions) else {
+            let Some(Ok(value)) = self.dialect.map(|dialect| dialect.wire(prompt.settings.permissions)) else {
                 self.reject(out, Some(prompt.message), RejectReason::Refused, Some(ACCESS));
                 return;
             };
@@ -344,12 +347,15 @@ impl AcpAdapter {
             self.reject(out, Some(prompt.message), RejectReason::Unsupported, None);
             return;
         }
-        match self.config.next(&prompt.settings) {
+        match self.config.next(self.dialect, &self.wanted(&prompt.settings)) {
             Ok(Some((step, method, mut params))) if last.is_none_or(|s| step > s) => {
                 params["sessionId"] = json!(self.external);
                 self.call(Request::Configure(step, prompt), method, params, out)
             }
             Ok(None) => {
+                if let Some(kimi) = self.kimi.as_mut() {
+                    kimi.prompted(prompt.settings.permissions);
+                }
                 let mut params = json!({"sessionId":self.external});
                 params["prompt"] = Value::Array(prompt.content);
                 let mut turn = stream::Turn::new(prompt.message);

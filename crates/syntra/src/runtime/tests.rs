@@ -3,6 +3,7 @@ use super::*;
 mod queue;
 mod lifecycle;
 mod claude_slash;
+mod kimi;
 mod login;
 mod owner;
 mod profiles;

@@ -29,7 +29,7 @@ impl Popup {
 
     pub(super) fn confirmation(&self) -> bool {
         self.entries.last().is_some_and(|entry| matches!(entry.action, Action::RunCodex(..) | Action::RunSeparateReview(..) | Action::RunRemote(_) | Action::CodexExtra(_, "voice", _)))
-            || matches!(self.kind, Panel::QuitAll | Panel::Grant(..) | Panel::FullDefault | Panel::FullAccess(_) | Panel::EndUnconfirmed(..) | Panel::Clear(_) | Panel::Delete(_) | Panel::DeleteProject(_) | Panel::ConfirmedSlash(_))
+            || matches!(self.kind, Panel::QuitAll | Panel::Grant(..) | Panel::FullDefault | Panel::FullAccess(_) | Panel::EndUnconfirmed(..) | Panel::ContinueOriginal(_) | Panel::Clear(_) | Panel::Delete(_) | Panel::DeleteProject(_) | Panel::ConfirmedSlash(_))
     }
 }
 
@@ -44,6 +44,7 @@ impl App {
             Panel::ConfirmedSlash(_) => ui.say("Run Claude command?", "Выполнить команду Claude?"),
             Panel::QuitAll => ui.say("Stop all and quit?", "Остановить всё и выйти?"),
             Panel::EndUnconfirmed(..) => ui.say("Stop this session?", "Остановить сеанс?"),
+            Panel::ContinueOriginal(_) => ui.say("Continue the original session?", "Продолжить исходную сессию?"),
             Panel::Clear(_) => l.t(L::ClearChat),
             Panel::Delete(_) => ui.say("Delete chat", "Удалить чат"),
             Panel::DeleteProject(_) => l.t(L::RemoveProject),

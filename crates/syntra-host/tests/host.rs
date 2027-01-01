@@ -12,6 +12,8 @@ const WAIT: Duration = Duration::from_secs(10);
 
 #[path = "host/git.rs"]
 mod git;
+#[path = "host/kimi.rs"]
+mod kimi;
 
 fn child_path() -> PathBuf {
     let helper = PathBuf::from(env!("CARGO_BIN_EXE_syntra-hostd"));

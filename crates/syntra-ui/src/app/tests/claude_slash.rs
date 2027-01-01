@@ -115,7 +115,7 @@ fn restored_catalog_does_not_restore_consent() {
     let (mut a, id, confirm) = review();
     let connection = a.chats[&id].status.connection.unwrap();
     for (revision, names) in [(1, vec![]), (2, vec!["orchard:check".into()])] {
-        a.update(Update::ProviderCommands { session: id, connection, revision, names });
+        a.update(Update::ProviderCommands { session: id, connection, revision, names, help: vec![] });
         a.drain();
     }
     a.run(confirm, Rect::default(), &mut Window::default());

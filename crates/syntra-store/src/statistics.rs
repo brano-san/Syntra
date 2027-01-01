@@ -28,7 +28,26 @@ pub(crate) fn begin_coverage(db: &Connection, now: i64) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn imported(turn: &TurnRecord) -> bool {
+    turn.turn.as_str().starts_with("archive/turn/")
+}
+
+pub(crate) fn meter(db: &Connection, session: SessionId, turn: &TurnRecord, usage: syntra_core::event::TurnUsage) -> Result<()> {
+    let block = turn.end.saturating_sub(1);
+    let data: Option<Vec<u8>> = db.prepare_cached("SELECT data FROM statistics WHERE session=? AND block=?")?.query_row((session.0, block), |r| r.get(0)).optional()?;
+    let Some(data) = data else { return Ok(()) };
+    let mut entry = read_entry(&data)?;
+    if entry.summary.usage.is_none() {
+        entry.summary.usage = Some(usage);
+        db.prepare_cached("UPDATE statistics SET data=? WHERE session=? AND block=?")?.execute((encode(&(ENTRY_VERSION, &entry))?, session.0, block))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn index(db: &Connection, session: SessionId, turn: &TurnRecord, history: bool) -> Result<()> {
+    if imported(turn) {
+        return Ok(());
+    }
     let meta = catalog::metadata(db, session)?;
     let copied = match &meta.history.branch {
         Some(branch) => turn.end <= branch.messages,

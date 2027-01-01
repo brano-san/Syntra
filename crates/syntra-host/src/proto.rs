@@ -13,7 +13,8 @@ pub const OPENCODE_VERSION: u16 = 15;
 pub const QWEN_VERSION: u16 = 16;
 pub const QWEN_HISTORY_VERSION: u16 = 17;
 pub const LOCAL_MODELS_VERSION: u16 = 18;
-pub const NEWEST_VERSION: u16 = LOCAL_MODELS_VERSION;
+pub const ACCESS_VERSION: u16 = 19;
+pub const NEWEST_VERSION: u16 = ACCESS_VERSION;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const STDOUT_WINDOW: u32 = 960 << 10;
@@ -132,6 +133,9 @@ pub enum Request {
     CliVersion { launch: Launch, provider: syntra_core::event::ProviderKind },
     QwenHistory(QwenHistory),
     LocalModels { port: u16, task: syntra_core::opencode::Task },
+    ProviderAccess { launch: Launch, provider: syntra_core::event::ProviderKind },
+    ProviderHome { provider: syntra_core::event::ProviderKind },
+    ProviderLogout { launch: Launch, provider: syntra_core::event::ProviderKind },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +177,23 @@ impl Launch {
 
     pub(crate) fn antigravity(&self) -> bool {
         matches!(&self.program, Program::Named(name) if name == "agy" || name == "agy.exe")
+    }
+
+    pub(crate) fn kimi(&self) -> bool {
+        matches!(&self.program, Program::Named(name) if name == "kimi" || name == "kimi.exe")
+    }
+
+    pub(crate) fn kimi_login(&self) -> bool {
+        let args = match self.args.as_slice() {
+            [script, rest @ ..] if script.ends_with(".mjs") => rest,
+            args => args,
+        };
+        let login = match args {
+            [command] => command == "login",
+            [command, option, _] => command == "login" && option == "--region",
+            _ => false,
+        };
+        login && self.kimi()
     }
 
     pub(crate) fn zcode(&self) -> bool {
@@ -248,6 +269,8 @@ pub enum Reply {
     AntigravityProbe(Box<syntra_core::maintenance::AntigravityProbe>),
     AntigravityIdentity(Option<u64>),
     LocalModels(syntra_core::opencode::Report),
+    ProviderAccess(syntra_core::maintenance::ProviderAccess),
+    ProviderHome(Option<String>),
 }
 
 impl FromHost {

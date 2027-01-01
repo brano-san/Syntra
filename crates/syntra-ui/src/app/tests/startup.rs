@@ -90,6 +90,7 @@ fn login_is_provider_specific_and_check_is_explicit() {
             ProviderKind::Antigravity => "agy login",
             p if p.is_opencode() => "opencode auth login",
             ProviderKind::Qwen => "qwen",
+            ProviderKind::Kimi => "kimi login",
             _ => "codex login",
         };
         let setup = ProviderSetup::SignedOut { version: None, executable: "cli".into(), command: command.into() };
@@ -98,6 +99,9 @@ fn login_is_provider_specific_and_check_is_explicit() {
         let entries = &a.popup.as_ref().unwrap().entries;
         if provider == ProviderKind::ZCode {
             assert!(entries.iter().any(|i| matches!(&i.action, Action::Authenticate(scope, AuthMethod::Terminal) if scope.provider == provider && scope.target == target)));
+            assert!(!entries.iter().any(|i| matches!(i.action, Action::CopyCommand(_))));
+        } else if provider.device_login() {
+            assert!(entries.iter().any(|i| matches!(&i.action, Action::Authenticate(scope, AuthMethod::Device) if scope.provider == provider && scope.target == target)));
             assert!(!entries.iter().any(|i| matches!(i.action, Action::CopyCommand(_))));
         } else {
             assert!(entries.iter().any(|i| i.action == Action::CopyCommand(command.into())));
@@ -109,7 +113,7 @@ fn login_is_provider_specific_and_check_is_explicit() {
         a.run(check, Rect::default(), &mut cx);
         assert!(a.take_effects().is_empty());
         a.run(action(&a, Step::Check), Rect::default(), &mut cx);
-        if provider == ProviderKind::Antigravity {
+        if provider == ProviderKind::Antigravity || provider.starts_on_demand() {
             assert!(matches!(a.take_effects().as_slice(), [Effect::CheckProfile(scope)] if scope == &a.chats[&id].meta.quota_scope()));
         } else {
             assert!(matches!(a.take_effects().as_slice(), [Effect::RefreshSetup { target: Target::Local }]));
@@ -331,7 +335,7 @@ fn installation_commands_follow_target_tools_and_never_clear_the_clipboard_for_a
                     continue;
                 }
                 assert_eq!(has("npm "), npm);
-                assert_eq!(has("winget "), winget && target.is_local() && cfg!(windows) && provider.winget_command().is_some());
+                assert_eq!(has("winget "), winget && target.is_local() && cfg!(windows) && (provider.winget_command().is_some() || provider == ProviderKind::Kimi));
                 assert_eq!(rows.iter().any(|r| r.action == Action::Disabled && r.name.contains("npm")), !npm);
                 assert!(npm || has("winget ") || has("https://"));
                 if !target.is_local() {

@@ -5,14 +5,14 @@ impl Format {
         match self {
             Self::ZCode => format!("session/{session}"),
             Self::Antigravity => format!("antigravity/session/{session}"),
-            Self::Kimi => format!("{session}/agents/main/wire.jsonl"),
+            Self::Kimi => kimi::suffix(session),
             Self::Vibe => format!("{session}/messages.jsonl"),
             _ => format!("{session}.jsonl"),
         }
     }
 }
 
-fn safe_name(s: &str) -> bool {
+pub(super) fn safe_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 255 && !s.starts_with('.') && !s.ends_with(['.', ' ']) && !crate::acp::credentials(s)
 }
 
@@ -20,19 +20,6 @@ pub(super) fn qwen_path(rest: &[&str], file: Option<&str>) -> bool {
     match rest {
         [project] => file.is_none() && safe_name(project),
         [project, "chats"] => safe_name(project) && file.is_none_or(uuid),
-        _ => false,
-    }
-}
-
-fn kimi_id(s: &str) -> bool {
-    s.strip_prefix("session_").is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))) && safe_name(s)
-}
-
-pub(super) fn kimi_path(rest: &[&str], file: Option<&str>) -> bool {
-    match rest {
-        [project] => file.is_none() && safe_name(project),
-        [project, id] | [project, id, "agents"] => file.is_none() && safe_name(project) && kimi_id(id),
-        [project, id, "agents", "main"] => safe_name(project) && kimi_id(id) && matches!(file, None | Some("wire")),
         _ => false,
     }
 }
@@ -73,28 +60,16 @@ fn clean(text: &str) -> String {
     }
 }
 
-fn parts(value: &Value, qwen: bool) -> String {
+fn parts(value: &Value) -> String {
     let mut output = String::new();
     for part in value.as_array().into_iter().flatten() {
-        if (qwen && part.get("thought").is_none_or(|v| v == false) || !qwen && part["type"] == "text") && part.get("functionCall").is_none() && part.get("functionResponse").is_none() {
+        if part.get("thought").is_none_or(|v| v == false) && part.get("functionCall").is_none() && part.get("functionResponse").is_none() {
             if let Some(text) = field(part, "text") {
                 output.push_str(text);
             }
         }
     }
     output
-}
-
-#[derive(Default)]
-pub(super) struct Wire {
-    step: Option<Step>,
-}
-
-struct Step {
-    id: String,
-    text: String,
-    at: i64,
-    ended: bool,
 }
 
 impl Parser {
@@ -108,7 +83,9 @@ impl Parser {
     }
 
     pub(super) fn finish_agent(&mut self) -> Result<(), Issue> {
-        self.finish_step()?;
+        if self.format == Format::Kimi {
+            return self.finish_kimi();
+        }
         if self.mixed || self.preview.count == Some(0) {
             return Err(Issue::Invalid);
         }
@@ -178,7 +155,7 @@ impl Parser {
         } else if mid_turn {
             String::new()
         } else {
-            parts(&msg["parts"], true)
+            parts(&msg["parts"])
         };
         let index = self.records.len();
         self.emit_text(user, &text, at)?;
@@ -248,86 +225,6 @@ impl Parser {
         let text = if user { field(v, "input_text").or_else(|| field(v, "content")) } else { field(v, "content") };
         if let Some(text) = text {
             self.emit_text(user, text, self.preview.at_ms)?;
-        }
-        Ok(())
-    }
-
-    fn finish_step(&mut self) -> Result<(), Issue> {
-        if let Some(step) = self.wire.step.take() {
-            if step.ended {
-                self.emit_text(false, &step.text, step.at)?;
-            } else if !step.text.is_empty() {
-                self.warnings += 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn kimi(&mut self, kind: &str, v: &Value) -> Result<(), Issue> {
-        let millis = |key: &str| v[key].as_i64().filter(|n| (1..=253402300799999).contains(n));
-        if self.preview.source.session.as_str().is_empty() {
-            if kind != "metadata" || !matches!(field(v, "protocol_version"), Some("1.0" | "1.1" | "1.2" | "1.3" | "1.4" | "1.5")) {
-                return Err(Issue::Invalid);
-            }
-            let id = self.preview.file.path.rsplit('/').nth(3).filter(|s| kimi_id(s)).ok_or(Issue::Invalid)?;
-            self.preview.source.session = id.into();
-            self.preview.at_ms = millis("created_at").ok_or(Issue::Invalid)?;
-            self.preview.date = Some(date_utc(self.preview.at_ms));
-            return Ok(());
-        }
-        let at = millis("time").unwrap_or(self.preview.at_ms);
-        match kind {
-            "metadata" | "agent.switched" | "context.clear" | "context.undo" | "context.undone" => return Err(Issue::Invalid),
-            "config.update" if self.preview.source.directory.is_empty() => {
-                if let Some(cwd) = field(v, "cwd").filter(|s| !crate::acp::credentials(s)) {
-                    self.preview.source.directory = short(cwd, 1024);
-                }
-            }
-            "context.append_message" | "agent.message.appended" | "human.agent.message.appended" => {
-                let entry = &v["message"];
-                let msg = if entry["role"].is_string() { entry } else { &entry["message"] };
-                let user = match field(msg, "role") {
-                    Some("user") => true,
-                    Some("assistant") => false,
-                    _ => return Ok(()),
-                };
-                if user {
-                    self.finish_step()?;
-                    if [entry, msg].into_iter().any(|e| field(&e["origin"], "kind").is_some_and(|s| s != "user")) {
-                        return Ok(());
-                    }
-                } else {
-                    self.wire.step = None;
-                }
-                self.emit_text(user, &parts(&msg["content"], false), at)?;
-            }
-            "context.append_loop_event" => {
-                let e = &v["event"];
-                match field(e, "type") {
-                    Some("step.begin") => {
-                        self.finish_step()?;
-                        if let Some(id) = field(e, "uuid").filter(|s| s.len() <= 128) {
-                            self.wire.step = Some(Step { id: id.into(), at, text: String::new(), ended: false });
-                        }
-                    }
-                    Some("content.part") if e["part"]["type"] == "text" => {
-                        if let Some(step) = self.wire.step.as_mut().filter(|s| !s.ended && e["stepUuid"] == s.id) {
-                            let text = field(&e["part"], "text").unwrap_or_default();
-                            if step.text.len() + text.len() > LINE_LIMIT {
-                                return Err(Issue::Limit);
-                            }
-                            step.text.push_str(text);
-                        }
-                    }
-                    Some("step.end") => {
-                        if let Some(step) = self.wire.step.as_mut().filter(|s| e["uuid"] == s.id) {
-                            step.ended = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
         }
         Ok(())
     }

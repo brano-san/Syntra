@@ -185,3 +185,21 @@ fn providers_and_accounts_share_one_pending_sign_in_across_navigation() {
         assert!(a.sign_in.running(&scope));
     }
 }
+
+#[test]
+fn a_sign_in_without_a_window_ends_with_its_page_and_a_terminal_one_continues() {
+    for (provider, method, ends) in [(ProviderKind::Codex, AuthMethod::Browser, true), (ProviderKind::Codex, AuthMethod::Device, false), (ProviderKind::Claude, AuthMethod::Terminal, false)] {
+        let mut a = scene(0);
+        let scope = QuotaScope { provider, login: None, target: Target::Local };
+        signed_out(&mut a, &Target::Local, provider, "fixture");
+        a.drain();
+        a.show(Panel::Settings, Rect::default());
+        a.setting(Setting::Inspect(provider));
+        a.take_effects();
+        a.authenticate(scope.clone(), method.clone());
+        assert!(matches!(a.take_effects().as_slice(), [Effect::Authenticate { .. }]));
+        a.popup = None;
+        assert_eq!(a.take_effects().iter().any(|effect| matches!(effect, Effect::CancelAuthentication { .. })), ends, "{provider:?} {method:?}");
+        assert_ne!(a.sign_in.running(&scope), ends);
+    }
+}

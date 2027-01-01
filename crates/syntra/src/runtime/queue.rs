@@ -269,7 +269,9 @@ impl Engine {
                 Some(phrase!("Agent commands cannot be sent as follow-ups to an active turn. Wait for the turn to finish.", "Команду агента нельзя отправить как уточнение к активному ходу. Дождитесь его завершения."))
             } else if !sub.attachments.is_empty() {
                 Some(phrase!("Agent commands do not accept attachments. Remove the files before running the command.", "Команды агента не принимают вложения. Уберите файлы перед запуском команды."))
-            } else if !syntra_core::command::confirmed_slash_invocation(session.meta.provider, &sub.text).is_some_and(|name| self.processes.get(&conn).is_some_and(|p| !p.signed_out && p.adapter.slash_revision() == revision && p.adapter.supports_slash(name))) {
+            } else if !syntra_core::command::confirmed_slash_invocation(session.meta.provider, &sub.text)
+                .is_some_and(|name| self.processes.get(&conn).is_some_and(|p| !p.signed_out && p.adapter.session_slash_revision(id) == revision && p.adapter.session_supports_slash(id, name)))
+            {
                 Some(phrase!("This command is unavailable in the current agent session. Check sign-in and select a command from the list.", "Команда недоступна в этой сессии агента. Проверьте вход в аккаунт и выберите команду из списка."))
             } else {
                 None

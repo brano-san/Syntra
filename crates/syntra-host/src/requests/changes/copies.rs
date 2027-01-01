@@ -28,7 +28,15 @@ fn conflicting(root: &str, name: &str, stop: &AtomicBool) -> Result<bool, HostEr
     Ok(String::from_utf8_lossy(&names).lines().map(fold).any(|existing| inside(&existing, &wanted) || inside(&wanted, &existing)))
 }
 
-fn left_behind(root: &str, path: &Path, branch: Option<&str>, filled: bool, error: HostError) -> HostError {
+fn mend(path: &Path) {
+    let Some(file) = linked_git_dir(path).filter(|dir| dir.parent().is_some_and(|parent| parent.ends_with("worktrees"))).map(|dir| dir.join("commondir")) else { return };
+    if file.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+        let _ = fs::write(file, "../..\n");
+    }
+}
+
+pub(super) fn left_behind(root: &str, path: &Path, branch: Option<&str>, filled: bool, error: HostError) -> HostError {
+    mend(path);
     if filled {
         return failure("Git worktree created with errors");
     }

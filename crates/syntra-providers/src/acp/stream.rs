@@ -16,7 +16,7 @@ pub(super) struct Turn {
 
 #[derive(Default)]
 pub(super) struct Stream {
-    text: Option<NativeId>,
+    pub(super) text: Option<NativeId>,
     thought: String,
     notices: warnings::Recent,
 }
@@ -38,14 +38,15 @@ impl Turn {
     }
 }
 
-fn command_names(v: &Value) -> Vec<String> {
-    let mut names: Vec<_> = items(&v["availableCommands"]).iter().filter_map(|c| identifier(field(c, "name"))).filter(|name| acp_slash_allowed(name)).take(256).map(str::to_owned).collect();
+fn command_names(agent: ProviderKind, v: &Value) -> Vec<String> {
+    let allowed = if agent == ProviderKind::Kimi { kimi_command_name } else { acp_slash_allowed };
+    let mut names: Vec<_> = items(&v["availableCommands"]).iter().filter_map(|c| identifier(field(c, "name"))).filter(|name| allowed(name)).take(256).map(str::to_owned).collect();
     names.sort_unstable();
     names.dedup();
     names
 }
 
-fn context(v: &Value) -> Option<ContextUsage> {
+pub(super) fn context(v: &Value) -> Option<ContextUsage> {
     Some(ContextUsage { used_tokens: v["used"].as_u64()?, window_tokens: v["size"].as_u64().filter(|n| *n > 0) })
 }
 
@@ -79,7 +80,7 @@ impl AcpAdapter {
                     self.opening_notices.push((id.into(), event));
                 }
             }
-            "available_commands_update" => self.opening_commands = Some((id.into(), command_names(v))),
+            "available_commands_update" => self.opening_commands = Some((id.into(), command_names(self.agent, v))),
             "usage_update" => {
                 if let Some(usage) = context(v) {
                     self.opening_context = Some((id.into(), usage));
@@ -134,6 +135,9 @@ impl AcpAdapter {
     }
 
     pub(super) fn update(&mut self, v: &Value, source: tools::Source, out: &mut Outbox) {
+        if self.kimi.is_some() && self.kimi_update(v, out) {
+            return;
+        }
         let kind = field(v, "sessionUpdate");
         let meta = &v["_meta"];
         if kind == "notice" {
@@ -170,7 +174,7 @@ impl AcpAdapter {
                     return;
                 }
                 "available_commands_update" => {
-                    self.set_commands(command_names(v), out);
+                    self.set_commands(command_names(self.agent, v), out);
                     return;
                 }
                 "config_option_update" => {
@@ -273,7 +277,7 @@ impl AcpAdapter {
             return;
         }
         active.cancelling = true;
-        self.deadline = None;
+        self.deadline = self.kimi.as_ref().and_then(kimi::State::stop_deadline);
         out.write_urgent(self.session, Some(turn), encode(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.external}})));
         self.cancel_requests(true, out)
     }
@@ -319,6 +323,7 @@ impl AcpAdapter {
         if !turn.started {
             return;
         }
+        self.kimi_settle(&turn.id, &outcome, out);
         if turn.retrying && !turn.cancelling && outcome == TurnOutcome::Completed {
             self.emit(out, crate::diagnostic::recovered());
         }

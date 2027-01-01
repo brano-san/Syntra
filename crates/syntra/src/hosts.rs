@@ -370,7 +370,9 @@ impl Hosts {
             Request::LocalModels { task, .. } => task.operation_timeout() + REPLY_WAIT,
             Request::Utility { operation: syntra_core::command::Utility::Cloud { .. }, .. } => Duration::from_secs(610),
             request if request.requires_npm_protection() || matches!(request, Request::ReviewedInstall { installer: syntra_core::maintenance::Installer::Npm, .. }) => syntra_core::maintenance::NPM_STAGE_TIMEOUT + Duration::from_secs(120),
-            Request::Maintenance { .. } | Request::ReviewedInstall { .. } | Request::Install { .. } => Duration::from_secs(240),
+            Request::ReviewedInstall { installer, provider, .. } => installer.limit(*provider) + Duration::from_secs(60),
+            Request::Maintenance { provider, install: Some(_), .. } => provider.update_limit() + Duration::from_secs(120),
+            Request::Maintenance { .. } | Request::Install { .. } => Duration::from_secs(240),
             _ => REPLY_WAIT,
         }
     }

@@ -13,6 +13,8 @@ pub enum ProviderKind {
 impl ProviderKind {
     #[allow(non_upper_case_globals)]
     pub const Qwen: Self = Self::Acp(AcpAgent::Qwen);
+    #[allow(non_upper_case_globals)]
+    pub const Kimi: Self = Self::Acp(AcpAgent::Kimi);
 
     pub fn is_opencode(self) -> bool {
         self == Self::Acp(AcpAgent::OpenCode)
@@ -23,7 +25,7 @@ impl ProviderKind {
     }
 
     pub fn managed_cli(self) -> bool {
-        self == Self::Qwen || self.is_opencode() || !matches!(self, Self::Acp(_))
+        matches!(self, Self::Qwen | Self::Kimi) || self.is_opencode() || !matches!(self, Self::Acp(_))
     }
 
     pub fn program(self) -> &'static str {
@@ -49,7 +51,43 @@ impl ProviderKind {
     }
 
     pub fn uses_acp(self) -> bool {
-        self.uses_cli_policy() && !self.is_opencode() && self != Self::Qwen
+        self.uses_cli_policy() && !self.is_opencode() && !matches!(self, Self::Qwen | Self::Kimi)
+    }
+
+    pub fn shares_process(self) -> bool {
+        matches!(self, Self::Codex | Self::Kimi) || self.is_opencode()
+    }
+
+    pub fn usage_in_history(self) -> bool {
+        self == Self::Kimi
+    }
+
+    pub fn account_model(self, model: &str) -> bool {
+        self == Self::Kimi && model.starts_with("kimi-code/")
+    }
+
+    pub fn device_login(self) -> bool {
+        self == Self::Kimi
+    }
+
+    pub fn loads_project_skills(self) -> bool {
+        self == Self::Kimi
+    }
+
+    pub fn starts_on_demand(self) -> bool {
+        self == Self::Kimi
+    }
+
+    pub fn inlines_media(self, media_type: &str) -> bool {
+        match self {
+            Self::Antigravity | Self::Qwen => true,
+            Self::Kimi => media_type.starts_with("image/"),
+            _ => false,
+        }
+    }
+
+    pub fn runs_commands_as_turns(self) -> bool {
+        self.uses_acp() || matches!(self, Self::Qwen | Self::Kimi)
     }
 }
 

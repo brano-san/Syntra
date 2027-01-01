@@ -175,16 +175,16 @@ fn background_network_failure_drops_the_old_offer_and_allows_the_next_check() {
     let first = check(&mut a, ProviderKind::Claude, &target, now);
     respond_version(&mut a, first, "2.1.347", "2.1.358", Some(ProviderKind::Claude));
     assert!(first_offer(&a).is_some());
-    a.settings.acp.insert(AcpAgent::Kimi);
+    a.settings.acp.insert(AcpAgent::Mimo);
     let tomorrow = now + Duration::from_secs(86401);
     let next = check(&mut a, ProviderKind::Claude, &target, tomorrow);
     let report = Report { executable: "claude".into(), installed: Some("2.1.347".into()), latest: None, method: Method::Npm, channel: Some("latest".into()), issue: Some(Issue::Network), ticket: None };
     a.update(Update::Maintenance { request: next, result: Ok(Box::new(report)) });
     apply_all(&mut a);
     assert!(first_offer(&a).is_none());
-    let provider = ProviderKind::Acp(AcpAgent::Kimi);
+    let provider = ProviderKind::Acp(AcpAgent::Mimo);
     let pending = check(&mut a, provider, &target, tomorrow);
-    a.update(Update::Setup { provider, target, login: None, setup: ProviderSetup::Missing { searched: "kimi".into(), tools: None } });
+    a.update(Update::Setup { provider, target, login: None, setup: ProviderSetup::Missing { searched: "mimo".into(), tools: None } });
     respond(&mut a, pending, "2.0.0", None);
     assert!(first_offer(&a).is_none());
 }

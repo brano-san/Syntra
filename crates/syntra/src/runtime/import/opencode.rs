@@ -3,9 +3,10 @@ use syntra_providers::opencode::{History, Query};
 
 impl Imported {
     pub(in crate::runtime) fn verify_opencode(&mut self, port: &dyn WorkPort, cancel: &Cancellation) -> Result<()> {
-        let row = &self.archive.preview;
+        let archive = &mut self.archive;
+        let row = &archive.preview;
         let roots = Roots { root: row.file.clone(), project: None, format: Format::OpenCode, launcher: None, profile: row.source.profile, legacy: Arc::default() }.for_project(Some(&self.workspace.root));
-        roots.filter_attachments(port, cancel, &mut self.archive, &mut 0)?;
+        archive.warnings += roots.filter_records(port, cancel, &row.source.directory, &mut archive.records, &mut 0)?;
         self.stamp.record_digest = Some(antigravity::record_digest(&self.archive.records)?);
         Ok(())
     }
@@ -91,7 +92,7 @@ impl Engine {
                         grouped: false,
                         account: None,
                     };
-                    if self.pool.queue_opencode(Imported { request, project, workspace, archive: *archive, stamp }).is_err() {
+                    if self.pool.queue_opencode(Imported { request, project, workspace, archive: (*archive).into(), stamp }).is_err() {
                         self.emit(fail)
                     }
                 }

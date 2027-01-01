@@ -9,10 +9,14 @@ mod source;
 #[cfg(test)]
 mod tests;
 
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const STAGED_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Debug, PartialEq, Eq)]
 enum Installation {
     Npm(PathBuf),
     Native,
+    WinGet,
     Other,
 }
 
@@ -20,7 +24,7 @@ impl Installation {
     fn method(&self) -> Method {
         match self {
             Self::Npm(_) => Method::Npm,
-            Self::Native => Method::Native,
+            Self::Native | Self::WinGet => Method::Native,
             Self::Other => Method::Other,
         }
     }
@@ -38,6 +42,15 @@ impl Installation {
             let standard = Some(home.join(".local/bin/agy"));
             return if standard.as_deref() == Some(path) && path.symlink_metadata().is_ok_and(|meta| meta.is_file() && !files::linked(&meta)) { Self::Native } else { Self::Other };
         }
+        if provider == ProviderKind::Kimi {
+            #[cfg(windows)]
+            if resolve::winget_owns("kimi", path) {
+                return Self::WinGet;
+            }
+            if kimi_native(home, path) {
+                return Self::Native;
+            }
+        }
         if provider == ProviderKind::Claude && version(installed).is_some() {
             let release = home.join(".local/share/claude/versions").join(installed);
             #[cfg(unix)]
@@ -50,6 +63,11 @@ impl Installation {
         }
         npm::prefix(provider, path, installed, launch).map_or(Self::Other, Self::Npm)
     }
+}
+
+fn kimi_native(home: &Path, path: &Path) -> bool {
+    let bin = home.join(".kimi-code/bin");
+    path == bin.join(if cfg!(windows) { "kimi.exe" } else { "kimi" }) && [bin.as_path(), path].iter().all(|item| item.symlink_metadata().is_ok_and(|meta| !files::linked(&meta)))
 }
 
 #[cfg(unix)]
@@ -77,6 +95,9 @@ fn prepare(mut launch: Launch, provider: ProviderKind, refresh: bool) -> Result<
     if provider == ProviderKind::ZCode {
         env.push(("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE".into(), variable(&launch, "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE")));
     }
+    if provider == ProviderKind::Kimi {
+        env.push(("KIMI_CODE_HOME".into(), variable(&launch, "KIMI_CODE_HOME")));
+    }
     if provider == ProviderKind::Claude {
         env.push(("CLAUDE_CONFIG_DIR".into(), variable(&launch, "CLAUDE_CONFIG_DIR")));
     }
@@ -87,6 +108,10 @@ fn prepare(mut launch: Launch, provider: ProviderKind, refresh: bool) -> Result<
 
 pub(crate) fn parse_version(provider: ProviderKind, output: &[u8]) -> Option<String> {
     let line = std::str::from_utf8(output).ok()?.trim();
+    if provider == ProviderKind::Kimi {
+        let base = line.split_once("-canary.").map_or(line, |(base, tag)| if tag.len() <= 64 && tag.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.')) { base } else { "" });
+        return version(base).map(|_| line.to_owned());
+    }
     let value = match provider {
         ProviderKind::Antigravity | ProviderKind::Qwen => line,
         ProviderKind::Acp(agent) => {
@@ -114,15 +139,18 @@ pub(crate) fn parse_version(provider: ProviderKind, output: &[u8]) -> Option<Str
     version(base).map(|_| value.to_owned())
 }
 
-fn probe_version(launch: Launch, provider: ProviderKind, refresh: bool, stop: &AtomicBool) -> Result<(String, Option<String>, Launch), HostError> {
+fn probe_version(launch: Launch, provider: ProviderKind, refresh: bool, timeout: Duration, stop: &AtomicBool) -> Result<(String, Option<String>, Launch), HostError> {
     let (executable, launch) = prepare(launch, provider, refresh)?;
     let mut probe = launch.clone();
     probe.args.push("--version".into());
     if provider == ProviderKind::Antigravity {
         probe.env.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), Some("true".into())));
     }
+    if provider == ProviderKind::Kimi {
+        probe.env.push((resolve::KIMI_MANUAL_UPDATES.into(), Some("1".into())));
+    }
     probe.env.push(("DISABLE_UPDATES".into(), Some("1".into())));
-    let installed = process::isolated(&executable, &probe, 1024, Duration::from_secs(8), stop).ok().and_then(|output| parse_version(provider, &output));
+    let installed = process::isolated(&executable, &probe, 1024, timeout, stop).ok().and_then(|output| parse_version(provider, &output));
     check(stop)?;
     Ok((executable, installed, launch))
 }
@@ -132,14 +160,14 @@ pub(super) fn local_version(launch: Launch, provider: ProviderKind, stop: &Atomi
     if !matches!(&launch.program, Program::Named(name) if name == program) {
         return Err(HostError::new(HostErrorKind::Unsupported, "unsupported installation"));
     }
-    let (executable, installed, launch) = probe_version(launch, provider, false, stop)?;
+    let (executable, installed, launch) = probe_version(launch, provider, false, PROBE_TIMEOUT, stop)?;
     let executable = resolve::launcher(&launch, &executable).to_owned();
     let issue = installed.is_none().then_some(Issue::Version);
     Ok(Reply::Maintenance(Box::new(Report { executable, installed, latest: None, method: Method::Other, channel: None, issue, ticket: None })))
 }
 
-fn inspect(launch: Launch, provider: ProviderKind, refresh: bool, stop: &AtomicBool) -> Result<(Report, Installation, Launch), HostError> {
-    let (executable, installed, launch) = probe_version(launch, provider, refresh, stop)?;
+fn inspect(launch: Launch, provider: ProviderKind, refresh: bool, timeout: Duration, stop: &AtomicBool) -> Result<(Report, Installation, Launch), HostError> {
+    let (executable, installed, launch) = probe_version(launch, provider, refresh, timeout, stop)?;
     let executable = resolve::launcher(&launch, &executable).to_owned();
     let installation = installed.as_deref().map_or(Installation::Other, |value| Installation::detect(provider, &executable, value, &launch));
     let method = installation.method();
@@ -152,6 +180,27 @@ fn inspect(launch: Launch, provider: ProviderKind, refresh: bool, stop: &AtomicB
         },
     }
     Ok((report, installation, launch))
+}
+
+fn native_update(provider: ProviderKind) -> &'static [&'static str] {
+    if provider == ProviderKind::Kimi {
+        &["upgrade", "-y"]
+    } else {
+        &["update"]
+    }
+}
+
+#[cfg(windows)]
+fn winget_update(mut launch: Launch, latest: &str) -> Option<(String, Launch, Option<Launch>)> {
+    let exe = resolve::winget_installer()?.into_os_string().into_string().ok()?;
+    launch.program = Program::Path(exe.clone());
+    launch.args = ["upgrade", "--id", "MoonshotAI.KimiCodeCLI", "--exact", "--source", "winget", "--version", latest, "--disable-interactivity"].map(str::to_owned).into();
+    Some((exe, launch, None))
+}
+
+#[cfg(unix)]
+fn winget_update(_: Launch, _: &str) -> Option<(String, Launch, Option<Launch>)> {
+    None
 }
 
 fn verify(mut report: Report, original: &Installation, current: &Installation, ticket: &Ticket, succeeded: bool) -> Report {
@@ -204,7 +253,7 @@ pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticke
         return Err(HostError::new(HostErrorKind::Unsupported, "unsupported installation"));
     }
     let reply = |report| Ok(Reply::Maintenance(Box::new(report)));
-    let (mut report, installation, prepared) = inspect(launch.clone(), provider, install.is_none(), stop)?;
+    let (mut report, installation, prepared) = inspect(launch.clone(), provider, install.is_none(), PROBE_TIMEOUT, stop)?;
     if install.is_some() && installation == Installation::Other {
         report.issue = Some(Issue::Changed);
         return reply(report);
@@ -212,7 +261,7 @@ pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticke
     let (Some(installed), Some(channel)) = (&report.installed, &report.channel) else {
         return reply(report);
     };
-    let Some(latest) = source::latest(provider, report.method, channel, stop) else {
+    let Some(latest) = (if installation == Installation::WinGet { source::winget_latest(stop) } else { source::latest(provider, report.method, channel, stop) }) else {
         report.issue = Some(Issue::Network);
         return reply(report);
     };
@@ -230,9 +279,10 @@ pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticke
         Installation::Npm(prefix) => npm::command(prefix, &ticket, &prepared, stop),
         Installation::Native => {
             let mut command = prepared;
-            command.args.push("update".into());
+            command.args.extend(native_update(provider).iter().map(|arg| (*arg).to_owned()));
             Some((ticket.executable.clone(), command, None))
         }
+        Installation::WinGet => winget_update(prepared, &ticket.latest),
         Installation::Other => None,
     };
     let Some((exe, command, cache)) = update else {
@@ -247,12 +297,12 @@ pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticke
         let (Some(cache), Installation::Npm(prefix)) = (cache, &installation) else { return Err(HostError::new(HostErrorKind::Unsupported, "unsupported download")) };
         return download_command(&exe, &cache, prefix, report, stop);
     }
-    let (mut current, target, _) = inspect(launch.clone(), provider, false, stop)?;
+    let (mut current, target, _) = inspect(launch.clone(), provider, false, PROBE_TIMEOUT, stop)?;
     if target != installation || current.executable != ticket.executable || current.installed.as_deref() != Some(&ticket.installed) || current.channel.as_deref() != Some(&ticket.channel) {
         current.issue = Some(Issue::Changed);
         return reply(current);
     }
-    let timeout = if ticket.method == Method::Npm { NPM_STAGE_TIMEOUT } else { Duration::from_secs(120) };
+    let timeout = if ticket.method == Method::Npm { NPM_STAGE_TIMEOUT } else { ticket.provider.update_limit() };
     let result = install_command(&exe, &command, &installation, stop, timeout);
     check(stop)?;
     if let Err(issue @ Issue::NpmTimeout { .. }) = result {
@@ -261,7 +311,8 @@ pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticke
         return reply(report);
     }
     let succeeded = result.is_ok();
-    match inspect(launch, provider, false, stop) {
+    let probe = if provider == ProviderKind::Kimi && installation == Installation::Native { STAGED_TIMEOUT } else { PROBE_TIMEOUT };
+    match inspect(launch, provider, false, probe, stop) {
         Ok((after, target, _)) => reply(verify(after, &installation, &target, &ticket, succeeded)),
         Err(error) if error.kind == HostErrorKind::Cancelled => Err(error),
         Err(_) => {

@@ -108,11 +108,38 @@ fn feedback_16_winget_shim_resolves_native_only_and_rejects_stale_files() {
     fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
     let resolved = check(&shim, &[], &root, 0).unwrap();
     assert_eq!(resolved, exe.canonicalize().unwrap());
-    assert_eq!(winget(&root, &root).unwrap(), resolved);
+    assert_eq!(winget("codex", &root, &root).unwrap(), resolved);
     let result = std::process::Command::new(&resolved).args(["--list", "feedback_16"]).output().unwrap();
     assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("feedback_16"));
-    assert!(winget(&root, &dir).is_none());
+    assert!(winget("codex", &root, &dir).is_none());
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn kimi_winget_package_and_npm_script_are_found_without_running_the_command_file() {
+    let root = env::temp_dir().join(format!("syntra-kimi-sources-{}", std::process::id()));
+    let folder = root.join("Microsoft/WinGet/Packages/MoonshotAI.KimiCodeCLI_Microsoft.Winget.Source_8wekyb3d8bbwe");
+    let package = root.join("npm/node_modules/@moonshot-ai/kimi-code");
+    let script = package.join("dist/main.mjs");
+    for dir in [&folder, script.parent().unwrap()] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    assert!(winget("kimi", &root, &root).is_none());
+    let exe = folder.join("kimi.exe");
+    fs::write(&exe, program(3)).unwrap();
+    assert_eq!(winget("kimi", &root, &root).unwrap(), exe.canonicalize().unwrap());
+    assert!(winget_owns("kimi", &exe) && !winget_owns("codex", &exe));
+    fs::write(&script, []).unwrap();
+    fs::write(root.join("npm/node.exe"), program(3)).unwrap();
+    fs::write(package.join("package.json"), br#"{"name":"@moonshot-ai/kimi-code","bin":{"kimi":"dist/main.mjs"}}"#).unwrap();
+    let shim = root.join("npm/kimi.cmd");
+    fs::write(&shim, r#""%dp0%\node_modules\@moonshot-ai\kimi-code\dist\main.mjs" %*"#).unwrap();
+    let mut launch = Launch { program: Program::Named("kimi".into()), cwd: root.to_str().unwrap().into(), args: vec!["login".into()], env: vec![("SYNTRA_KIMI_PATH".into(), Some(shim.to_str().unwrap().into()))] };
+    let node = prepare_with(&mut launch, &SearchPaths::default(), true, || Some(root.join("npm").to_str().unwrap().into()), &places(&root)).unwrap();
+    assert_eq!(Path::new(&node), root.join("npm/node.exe"));
+    assert_eq!(Path::new(launcher(&launch, &node)), script);
+    assert!(launch.kimi_login());
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

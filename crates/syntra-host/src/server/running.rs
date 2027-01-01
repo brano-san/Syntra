@@ -192,12 +192,14 @@ fn supervise(process: ProcessId, (mut launch, refresh_path): (Launch, bool), out
     let own_path = resolve::own_path(&launch.env);
     let executable = resolve::prepare_default(&mut launch, refresh_path).map_err(|mut error| {
         let provider = match &launch.program {
-            Program::Named(name) => Some(name.strip_suffix(".exe").unwrap_or(name)).filter(|name| matches!(*name, "claude" | "codex" | "zcode" | "agy" | "qwen" | "opencode")),
+            Program::Named(name) => Some(name.strip_suffix(".exe").unwrap_or(name)).filter(|name| matches!(*name, "claude" | "codex" | "zcode" | "agy" | "qwen" | "opencode" | "kimi")),
             Program::Path(_) => None,
         };
         if let Some(name) = provider.filter(|_| out.version >= 11) {
             error.kind = match error.kind {
-                HostErrorKind::NotFound if matches!(error.message.as_str(), "codex not found on PATH" | "claude not found on PATH" | "zcode not found on PATH" | "agy not found on PATH" | "qwen not found on PATH" | "opencode not found on PATH") => {
+                HostErrorKind::NotFound
+                    if matches!(error.message.as_str(), "codex not found on PATH" | "claude not found on PATH" | "zcode not found on PATH" | "agy not found on PATH" | "qwen not found on PATH" | "opencode not found on PATH" | "kimi not found on PATH") =>
+                {
                     HostErrorKind::CliMissing(resolve::install_tools(name, own_path))
                 }
                 HostErrorKind::ForeignExecutable => HostErrorKind::CliForeign(resolve::install_tools(name, own_path)),
@@ -237,7 +239,8 @@ fn supervise(process: ProcessId, (mut launch, refresh_path): (Launch, bool), out
     let (abort, stopped) = bounded(0);
     let (done, drain) = bounded(3);
     let (start, started) = bounded::<()>(3);
-    for (pipe, reader) in [(Pipe::Stdout, stdout), (Pipe::Stderr, stderr)] {
+    let pipes = if launch.kimi_login() { [(Pipe::Stderr, stdout), (Pipe::Stdout, stderr)] } else { [(Pipe::Stdout, stdout), (Pipe::Stderr, stderr)] };
+    for (pipe, reader) in pipes {
         let (tx, shared, stopped, done, started) = (out.bulk.clone(), shared.clone(), stopped.clone(), done.clone(), started.clone());
         thread::Builder::new().name("host-output".into()).spawn(move || {
             if started.recv().is_err() {

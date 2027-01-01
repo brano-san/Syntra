@@ -95,7 +95,7 @@ impl App {
         self.maintenance.provider_busy(provider) || self.sign_in.provider_busy(provider) || self.chats.values().any(|chat| chat.meta.provider == provider && chat.using_resources())
     }
 
-    pub(super) fn settings_target(&self) -> Target {
+    pub(in crate::app) fn settings_target(&self) -> Target {
         self.preferences.environment.clone().or_else(|| self.current().and_then(|id| self.chats.get(&id)).map(|c| c.meta.root.target.clone())).unwrap_or(Target::Local)
     }
 
@@ -290,6 +290,7 @@ impl App {
         if provider.uses_cli_policy() {
             self.setup.retain(|(p, _, _), _| *p != provider);
         }
+        self.forget_on_demand(provider);
         if self.settings.enabled(provider) && provider.managed_cli() {
             for target in self.targets.iter().filter(|t| t.is_local() || matches!(self.hosts.get(t), Some(HostStatus::Ready(_)))) {
                 self.effects.push(Effect::RefreshSetup { target: target.clone() });
@@ -327,6 +328,9 @@ impl App {
         let l = self.lang();
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
         let target = self.settings_target();
+        if let Route::SignOut(scope, switch) = &self.preferences.route {
+            return self.sign_out_rows(scope, *switch);
+        }
         let mut rows = Vec::new();
         let selected = match self.preferences.route {
             Route::Provider(p) => Some(p),
@@ -399,6 +403,7 @@ impl App {
                 ProviderKind::Qwen if cfg!(windows) && target.is_local() => "HTTP + SSE · qwen serve".to_owned(),
                 ProviderKind::Qwen => format!("HTTP + SSE · qwen serve · {}", say("Preview", "Пробная версия")),
                 ProviderKind::Antigravity => format!("{} · agy · {}", say("Native CLI", "Встроенная поддержка CLI"), say("Preview", "Пробная версия")),
+                ProviderKind::Kimi => "ACP · kimi acp".to_owned(),
                 ProviderKind::Acp(a) => format!("ACP · {} · {}", say("Preview", "Пробная версия"), a.program()),
                 _ => say("Native CLI", "Встроенная поддержка CLI").to_string(),
             };
@@ -426,6 +431,11 @@ impl App {
                     rows.push(Item::new(integration, A::Disabled).help(say("Enable to check the ZCode Agent CLI and its app-server. Desktop alone is insufficient.", "Включите для проверки ZCode Agent CLI и его app-server. Одной установки Desktop недостаточно.")));
                 } else if p == ProviderKind::Antigravity {
                     rows.push(Item::new(integration, A::Disabled).help(say("Enable to check the official agy CLI. The app and IDE alone do not provide ACP.", "Включите для проверки официального CLI agy. Для ACP недостаточно приложения или IDE.")));
+                } else if p == ProviderKind::Kimi {
+                    rows.push(Item::new(integration, A::Disabled).help(say(
+                        "Enable to use Kimi Code. Syntra starts it when you first choose Kimi. The CLI’s account, settings and billing apply.",
+                        "Включите, чтобы использовать Kimi Code. Syntra запустит его при первом выборе Kimi. Действуют аккаунт, настройки и тариф CLI.",
+                    )));
                 } else if p.uses_acp() {
                     rows.push(Item::new(integration, A::Disabled).help(say("Enable to check this CLI. Its provider settings and billing apply.", "Включите для проверки CLI. Действуют настройки и тарифы поставщика.")));
                 }
@@ -444,6 +454,7 @@ impl App {
                 rows.push(self.open_control_item(&target, None));
                 rows.push(Item::new(say("Model providers and sign-in methods", "Поставщики моделей и способы входа"), A::Open(Panel::Login(scope.clone()))).value(l.t(L::Accounts)));
             }
+            rows.extend(self.access_rows(p, &target));
             if p == ProviderKind::Antigravity {
                 rows.push(
                     Item::new(say("Antigravity CLI settings", "Настройки Antigravity CLI"), A::AuthGuide("https://antigravity.google/docs/cli/reference/"))

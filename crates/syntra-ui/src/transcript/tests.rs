@@ -2626,3 +2626,23 @@ fn six_permission_rows_scroll_into_view_without_activating_grants() {
     assert_eq!(reached, [0, 3, 4, 5, 1, 2]);
     assert!(t.out.is_empty());
 }
+
+#[test]
+fn a_plan_request_copies_as_text_and_opens_its_table() {
+    let text = "## Plan\n\n- First\n\n| Step | Owner |\n| --- | --- |\n| Tests | Agent |\n";
+    let request = ApprovalRequest {
+        id: ApprovalId { connection: ConnectionId::fresh(), serial: 1 },
+        operation: None,
+        blocking: true,
+        subject: ApprovalSubject::Tool { name: "ExitPlanMode".into(), input: text.into() },
+        reason: None,
+        options: vec![ApprovalOption { id: "a".into(), kind: ApprovalChoice::AllowOnce, detail: Some("Approve".into()) }],
+    };
+    let shown = block(0, Body::Approval { request, answers: None, worker: None, resolution: None });
+    let mut copied = String::new();
+    copy::copy_text(std::slice::from_ref(&shown), first(BlockId(0)), pos(BlockId(0), Leaf::Text, u64::MAX), &mut copied, false, "", None);
+    assert!(copied.contains("Plan") && copied.contains("First") && !copied.contains("ExitPlanMode") && !copied.contains("##"), "{copied}");
+    let t = Test::new(vec![shown.clone()]);
+    let table = text.find('|').unwrap()..text.len();
+    assert!(t.view.table_text(&shown, table, false).unwrap().contains("Tests"));
+}

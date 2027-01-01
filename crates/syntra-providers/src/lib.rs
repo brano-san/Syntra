@@ -7,6 +7,7 @@ mod images;
 mod instant;
 pub mod history;
 pub mod opencode;
+pub use acp::kimi;
 pub mod qwen;
 pub mod zcode;
 
@@ -82,7 +83,9 @@ pub struct Outbox {
     pub retrying: bool,
     pub version: Option<String>,
     pub title: Option<(SessionId, String)>,
+    pub command_help: Option<(SessionId, Vec<syntra_core::command::CommandHelp>)>,
     pub confirmed_input: Vec<(SessionId, ApprovalId)>,
+    pub numbered_turns: Vec<(SessionId, NativeId, u64)>,
     pub unmaterialized_session: Option<(SessionId, NativeId)>,
     pub events: Vec<Routed>,
     pub account: Vec<AgentEvent>,
@@ -209,6 +212,15 @@ pub trait Adapter: Send {
     }
     fn supports_slash(&self, _name: &str) -> bool {
         false
+    }
+    fn session_slash_revision(&self, _session: SessionId) -> u64 {
+        self.slash_revision()
+    }
+    fn session_supports_slash(&self, _session: SessionId, name: &str) -> bool {
+        self.supports_slash(name)
+    }
+    fn stage_session_media(&mut self, _session: SessionId, message: NativeId, media: Vec<(syntra_core::target::TargetPath, Vec<u8>)>) {
+        self.stage_media(message, media);
     }
     fn stage_media(&mut self, _message: NativeId, _media: Vec<(syntra_core::target::TargetPath, Vec<u8>)>) {}
     fn command(&mut self, now_ms: i64, session: SessionId, command: AgentCommand, out: &mut Outbox);

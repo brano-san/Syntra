@@ -76,6 +76,8 @@ impl Chat {
             vim_normal: false,
             effort_before_persistent: None,
             commands: None,
+            command_help: vec![],
+            continued: None,
             command_revision: 0,
             workers: s.workers,
             editor: Editor::from_draft(s.draft),
@@ -272,6 +274,7 @@ impl Chat {
                     }
                 }
                 Change::Question(event) => self.questions.receive(event),
+                Change::TurnUsage { .. } => {}
                 Change::Turn(turn) => ended = Some(turn.first..turn.end),
                 Change::Workers(w) => {
                     notify |= self.status.failure.is_none() && attention::worker_completed(&self.workers, w, prefs);
@@ -448,9 +451,15 @@ impl App {
                     self.worktree_result(request, data, reason);
                 }
             }
+            Update::SignInCode { request, url, code } => self.sign_in.code(request, url, code),
+            Update::ProviderAccess { provider, target, access } => self.sign_in.provider_access(provider, target, access),
             Update::LocalModels { request, result } => self.local_result(request, result),
             Update::OpenCodeControl { request, result } => self.server_result(request, result),
-            Update::Utility { request, result, .. } => self.utility_result(request, result),
+            Update::Utility { request, result, .. } => {
+                if !self.signed_out(request, &result) {
+                    self.utility_result(request, result);
+                }
+            }
             Update::Fonts { request, families } => self.receive_fonts(request, families),
             Update::FileSuggestions { request, paths, truncated } => self.file_results(request, paths, truncated),
             Update::ChatRoot { session, workspace, root } => {
@@ -558,7 +567,12 @@ impl App {
                 }
             }
             Update::ImportListing { request, listing } => self.import_listing(request, listing),
-            Update::DiscoveredHistory { request, groups } => self.discovered_history(request, groups),
+            Update::DiscoveredHistory { request, groups, cut } => self.discovered_history(request, groups, cut),
+            Update::DraftSkills { session, found } => self.skills.found(session, found),
+            Update::ProjectSkills(found) => {
+                self.settings.remember_skills(found);
+                self.save_settings();
+            }
             Update::Compared { request, result } => self.compared(request, result),
             Update::TurnDetails { request, preview } => self.turn_details(request, preview),
             Update::Statistics { request, report } => self.receive_stats(request, report),
@@ -608,7 +622,7 @@ impl App {
                 }
             }
             Update::Session(b) => {
-                if self.stats.open && b.changes.iter().any(|change| matches!(change, Change::Turn(_))) {
+                if self.stats.open && b.changes.iter().any(|change| matches!(change, Change::Turn(_) | Change::TurnUsage { .. })) {
                     self.stats.refresh = Some(Instant::now() + Duration::from_secs(1));
                 }
                 let id = b.session;
@@ -703,10 +717,11 @@ impl App {
                     self.codex_result(session, connection, request, rows);
                 }
             }
-            Update::ProviderCommands { session, connection, revision, names } => {
+            Update::ProviderCommands { session, connection, revision, names, help } => {
                 if let Some(chat) = self.chats.get_mut(&session).filter(|chat| chat.commands.as_ref().is_none_or(|(active, _)| (connection, revision) >= (*active, chat.command_revision))) {
                     chat.command_revision = revision;
                     chat.commands = Some((connection, names));
+                    chat.command_help = help;
                 }
             }
             Update::TuningRejected { session, connection, requested, accepted } => {
@@ -1472,6 +1487,7 @@ fn weight(u: &Update) -> usize {
         Update::TurnGit { git: Some(git), .. } => git.worktree.capacity() + git.head.capacity(),
         Update::SideReply { text, .. } | Update::PromptSuggestion { text, .. } => text.capacity(),
         Update::Compared { result: Ok(report), .. } => report.messages.iter().map(|message| message.text.capacity() + 32).sum(),
+        Update::ProjectSkills(found) | Update::DraftSkills { found, .. } => found.names.iter().map(|name| name.capacity() + 24).sum(),
         Update::DiscoveredHistory { groups, .. } => groups.iter().flat_map(|group| &group.listing.rows).map(|row| preview_weight(row)).sum(),
         Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
         Update::GitData { data: Ok(data), .. } => data.weight(),
@@ -1483,7 +1499,9 @@ fn weight(u: &Update) -> usize {
         Update::OpenCodeControl { result, .. } => result.as_ref().map_or(0, |(_, s)| s.agents.iter().map(String::capacity).sum::<usize>() + s.mcp.iter().map(|(k, v)| k.capacity() + v.capacity() + 64).sum::<usize>() + 128),
         Update::Session(b) => b.weight(),
         Update::CommandResult { rows, .. } => rows.iter().flatten().map(|s| s.capacity() + 24).sum(),
-        Update::ProviderCommands { names, .. } => names.iter().map(|name| name.capacity() + 24).sum(),
+        Update::ProviderCommands { names, help, .. } => names.iter().map(|name| name.capacity() + 24).sum::<usize>() + help.iter().map(|c| c.name.capacity() + c.description.capacity() + c.hint.capacity() + 72).sum::<usize>(),
+        Update::SignInCode { url, code, .. } => url.capacity() + code.capacity(),
+        Update::ProviderAccess { access, .. } => access.iter().flat_map(|a| a.others.iter().chain(&a.overrides)).map(|name| name.capacity() + 24).sum(),
         Update::Blocks { blocks, .. } => blocks.iter().map(|b| b.weight()).sum(),
         Update::GalleryIndex { entries: Some(entries), .. } => entries.capacity() * size_of::<ImageLocation>(),
         Update::GalleryPage { pictures, .. } => pictures.iter().map(GalleryImage::bytes).sum(),

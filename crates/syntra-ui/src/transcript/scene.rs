@@ -286,7 +286,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
         self.scene.height = self.y + self.px(gap(&self.block.body, self.before_work));
     }
 
-    pub(super) fn markdown(&mut self, md: &Markdown, text: &'d str) {
+    pub(super) fn markdown(&mut self, md: &Markdown, text: &str) {
         let p = self.ui.palette;
         let mut i = 0;
         while i < md.parts.len() {

@@ -3,11 +3,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use syntra_core::target::TargetPath;
 
 pub(super) mod forms;
-mod modes;
 #[cfg(test)]
 mod tests;
-
-pub(super) use modes::Modes;
 
 pub(super) const WRONG_CLI: &str = phrase!("The selected CLI did not identify itself as Antigravity ACP Server. Check its path and version.", "Выбранный CLI не представился как Antigravity ACP Server. Проверьте путь и версию.");
 pub(super) const NO_PROBE: &str = phrase!("This Antigravity version cannot check sessions without opening a new chat. Update the CLI.", "Эта версия Antigravity не может проверить сессии без создания чата. Обновите CLI.");
@@ -73,6 +70,10 @@ pub(super) struct Media {
 }
 
 impl Media {
+    pub(super) fn new(message: NativeId, files: Vec<(TargetPath, Vec<u8>)>) -> Self {
+        Self { message, files }
+    }
+
     pub(super) fn take(self, message: &NativeId) -> Option<Vec<(TargetPath, Vec<u8>)>> {
         (self.message == *message).then_some(self.files)
     }
@@ -96,6 +97,7 @@ impl AntigravityAdapter {
     pub fn new(connection: ConnectionId, id: SessionId, spec: SessionSpec) -> Self {
         let mut acp = AcpAdapter::with_provider(ProviderKind::Antigravity, &["acp"], connection, id, spec);
         acp.google = Some(Features::default());
+        acp.dialect = Some(&modes::ANTIGRAVITY);
         Self { acp, steering: HashMap::new() }
     }
 

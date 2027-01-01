@@ -9,6 +9,8 @@ mod draw;
 pub(super) struct Discovered {
     request: Option<u64>,
     groups: Vec<CliHistory>,
+    cut: Vec<(ProviderKind, Target)>,
+    opened: HashSet<(ProviderKind, Target)>,
 }
 
 impl Discovered {
@@ -288,7 +290,7 @@ impl App {
         }
         let workspaces: Vec<_> = self.projects.iter().filter(|p| !p.archived).flat_map(|p| &p.workspaces).filter(|w| w.root.target.is_local() || matches!(self.hosts.get(&w.root.target), Some(HostStatus::Ready(_)))).cloned().collect();
         if workspaces.is_empty() {
-            self.discovered = Default::default();
+            self.discovered = Discovered { opened: std::mem::take(&mut self.discovered.opened), ..Default::default() };
             return;
         }
         let request = self.discovered.request.unwrap_or_else(token);
@@ -305,12 +307,14 @@ impl App {
         self.projects.iter().find(|p| !p.archived && p.workspaces.contains(&group.workspace)).map(|p| p.id)
     }
 
-    pub(super) fn discovered_history(&mut self, request: u64, mut groups: Vec<CliHistory>) {
+    pub(super) fn discovered_history(&mut self, request: u64, mut groups: Vec<CliHistory>, mut cut: Vec<(ProviderKind, Target)>) {
         if self.discovered.request != Some(request) {
             return;
         }
         groups.retain(|g| !g.listing.rows.is_empty() && self.discovery_project(g).is_some());
-        self.discovered = Discovered { request: None, groups };
+        let opened = std::mem::take(&mut self.discovered.opened);
+        cut.retain(|(provider, target)| self.settings.discover_cli_history && self.settings.enabled(*provider) && self.targets.contains(target) && !opened.contains(&(*provider, target.clone())));
+        self.discovered = Discovered { request: None, groups, cut, opened };
     }
 
     pub(super) fn prune_discovered(&mut self) {
@@ -321,12 +325,16 @@ impl App {
 
     pub(super) fn discovery_label(&self) -> Option<String> {
         let n: usize = self.discovered.groups.iter().map(|g| g.listing.rows.len()).sum();
-        if n == 0 || !self.settings.discover_cli_history {
+        let l = self.lang();
+        let cut = !self.discovered.cut.is_empty();
+        if !self.settings.discover_cli_history || n == 0 && !cut {
             return None;
         }
-        let l = self.lang();
+        if n == 0 {
+            return Some(if l.0 { "История CLI проверена не полностью" } else { "CLI history only partly checked" }.to_owned());
+        }
         let forms: &[&str] = if l.0 { &["новый чат в CLI", "новых чата в CLI", "новых чатов в CLI"] } else { &["new CLI chat", "new CLI chats"] };
-        Some(format!("{n} {}", forms[l.plural(n)]))
+        Some(format!("{n}{} {}", if cut { "+" } else { "" }, forms[l.plural(n)]))
     }
 
     fn other_discovered(&self) -> bool {
@@ -335,6 +343,13 @@ impl App {
 
     pub(super) fn open_discovered(&mut self, index: usize) {
         if self.importing.blocks_restart() {
+            return;
+        }
+        if self.discovered.groups.is_empty() {
+            let Some((provider, target)) = self.discovered.cut.pop() else { return };
+            self.discovered.opened.insert((provider, target.clone()));
+            self.open_import(None);
+            self.load_source(target, Some(provider), false);
             return;
         }
         let Some(group) = self.discovered.groups.get(index) else { return };
@@ -667,7 +682,7 @@ impl App {
         let mut known = HashMap::new();
         let mut native = HashSet::<&syntra_core::ids::NativeId>::new();
         for meta in self.chats.values().map(|c| &c.meta).filter(|m| Some(m.provider) == s.provider && &m.root.target == s.target()) {
-            if meta.provider == ProviderKind::Qwen {
+            if matches!(meta.provider, ProviderKind::Qwen | ProviderKind::Kimi) {
                 native.extend(meta.external_id.iter().chain(meta.history.previous.iter().map(|(id, _)| id)));
             }
             if let Some(source) = &meta.history.source {

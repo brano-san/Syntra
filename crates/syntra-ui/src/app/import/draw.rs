@@ -461,6 +461,11 @@ impl App {
                 "Read-only copies from connected Qwen Code workspaces and local CLI history. Import never starts a session or sends a prompt.",
                 "Копии для чтения из подключённых папок Qwen Code и локальной истории CLI. Импорт не запускает сеансы и не отправляет сообщения.",
             )
+        } else if self.importing.provider == Some(ProviderKind::Kimi) {
+            say(
+                "Read-only copies of local sessions from Kimi Code, Kimi Desktop and IDE clients. Import never sends a prompt. Continue a copy from its chat.",
+                "Копии локальных сессий Kimi Code, Kimi Desktop и редакторов для чтения. Импорт не отправляет сообщения. Продолжить копию можно из её чата.",
+            )
         } else if self.importing.provider.is_some_and(ProviderKind::uses_acp) {
             say("Only local CLI messages are available, without tools or attachments.", "Только локальные реплики CLI, без инструментов и вложений.")
         } else {
@@ -821,6 +826,12 @@ impl App {
             } else {
                 None
             };
+            let origin = [e.lineage.client.as_deref(), e.lineage.archived.then(|| say("Archived", "В архиве"))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            let hint = match hint {
+                _ if origin.is_empty() => hint,
+                Some(hint) => Some(format!("{hint} · {origin}")),
+                None => Some(origin),
+            };
             let hint = if s.duplicates.contains(&i) {
                 let folder = e.source.directory.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
                 let id = e.source.session.as_str();
@@ -908,6 +919,12 @@ impl App {
             wrap(&e.file.path, p.secondary);
         }
         wrap(&format!("{} · {} {}", e.source.session.as_str(), e.count.map_or_else(|| "—".into(), |n| n.to_string()), say("messages", "сообщений")), p.secondary);
+        if let Some(client) = &e.lineage.client {
+            wrap(&format!("{} · {client}", say("Created in", "Создано в")), p.secondary);
+        }
+        if e.lineage.archived {
+            wrap(say("Archived in the source app", "В архиве исходного приложения"), p.secondary);
+        }
         if let Some(parent) = &e.lineage.parent {
             wrap(&format!("{} · {}", say("Parent conversation", "Родительский чат"), parent.as_str()), p.secondary);
         }

@@ -611,9 +611,47 @@ pub struct Settings {
     pub restore_workspace: bool,
     pub continue_in_background: bool,
     pub background_notice_shown: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_skills: Vec<ProjectSkills>,
     #[serde(default)]
     pub provider_paths: Vec<(ProviderKind, crate::target::Target, String)>,
     pub shortcuts: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectSkills {
+    pub root: TargetPath,
+    pub names: Vec<String>,
+}
+
+impl ProjectSkills {
+    pub const NAMES: usize = 64;
+    pub const PROJECTS: usize = 64;
+    pub const FOLDERS: [&str; 2] = [".kimi-code/skills", ".agents/skills"];
+    const SHOWN: usize = 5;
+
+    pub fn warning(names: &[String], provider: &str, sent: bool, russian: bool) -> String {
+        let mut list = names[..names.len().min(Self::SHOWN)].join(", ");
+        if names.len() > Self::SHOWN {
+            let more = names.len() - Self::SHOWN;
+            list.push_str(&if russian { format!(" и ещё {more}") } else { format!(" and {more} more") });
+        }
+        let advice = match (sent, russian) {
+            (false, false) => "If you do not trust this folder, check them before sending a message.",
+            (false, true) => "Если не доверяете этой папке, проверьте их перед отправкой сообщения.",
+            (true, false) => "Check them if you do not trust this folder.",
+            (true, true) => "Проверьте их, если не доверяете этой папке.",
+        };
+        if russian {
+            format!("В проекте есть собственные навыки: {list}. {provider} подключает их без подтверждения. {advice}")
+        } else {
+            format!("This project adds its own skills: {list}. {provider} loads them without asking. {advice}")
+        }
+    }
+
+    pub fn places(&self) -> String {
+        Self::FOLDERS.map(|folder| format!("{}/{folder}", self.root.path)).join("\n")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -722,6 +760,7 @@ impl Default for Settings {
             always_close: false,
             restore_workspace: true,
             background_notice_shown: false,
+            project_skills: Vec::new(),
             continue_in_background: cfg!(any(windows, target_os = "linux")),
             shortcuts: Default::default(),
         }
@@ -823,6 +862,18 @@ impl Settings {
         } else {
             15
         }
+    }
+
+    pub fn unknown_skills(&self, found: &ProjectSkills) -> Vec<String> {
+        let known = self.project_skills.iter().find(|known| known.root == found.root);
+        found.names.iter().filter(|name| known.is_none_or(|known| !known.names.contains(name))).cloned().collect()
+    }
+
+    pub fn remember_skills(&mut self, found: ProjectSkills) {
+        self.project_skills.retain(|known| known.root != found.root);
+        let excess = (self.project_skills.len() + 1).saturating_sub(ProjectSkills::PROJECTS);
+        self.project_skills.drain(..excess);
+        self.project_skills.push(found);
     }
 
     pub fn enabled(&self, provider: ProviderKind) -> bool {

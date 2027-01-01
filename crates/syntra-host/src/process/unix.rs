@@ -130,7 +130,7 @@ fn cleanup(deadline: Instant) -> Cleanup {
     }
 }
 
-fn supervise(mut child: Child, control: &mut UnixStream) -> io::Result<Exit> {
+fn supervise(mut child: Child, control: &mut UnixStream, mut release: bool) -> io::Result<Exit> {
     let pid = child.id() as i32;
     let mut forced = None;
     let mut message = [0u8; 1];
@@ -153,6 +153,7 @@ fn supervise(mut child: Child, control: &mut UnixStream) -> io::Result<Exit> {
                 continue;
             }
             if ready > 0 && matches!(control.read(&mut message), Ok(1)) && message[0] == 1 {
+                release = false;
                 kill(-pid, libc::SIGTERM);
                 continue;
             }
@@ -161,6 +162,9 @@ fn supervise(mut child: Child, control: &mut UnixStream) -> io::Result<Exit> {
         kill(pid, libc::SIGKILL);
         forced = Some(Instant::now() + Duration::from_millis(400));
     };
+    if release && forced.is_none() {
+        return Ok(Exit { code: status.and_then(|s| s.code()), signal: status.and_then(|s| s.signal()), cleanup: Cleanup::Complete });
+    }
     let cleanup = cleanup(forced.unwrap_or_else(|| Instant::now() + Duration::from_millis(400)));
     Ok(Exit { code: status.and_then(|s| s.code()), signal: status.and_then(|s| s.signal()), cleanup })
 }
@@ -206,7 +210,7 @@ pub fn reap() -> io::Result<()> {
     if frame::write_frame(&mut control, &Result::<u32, i32>::Ok(child.id()), &mut buf).is_err() {
         LOST.store(true, Ordering::Relaxed)
     }
-    let result = supervise(child, &mut control);
+    let result = supervise(child, &mut control, launch.kimi_login());
     if result.is_err() {
         cleanup(Instant::now() + Duration::from_millis(400));
     }

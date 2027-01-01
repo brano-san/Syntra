@@ -19,7 +19,7 @@ pub(crate) struct Check {
     launcher: Option<String>,
 }
 
-fn read_problem(error: Error) -> Problem {
+pub(super) fn read_problem(error: Error) -> Problem {
     match error {
         Error::Host(e) => match e.kind {
             HostErrorKind::NotFound => Problem::Missing,
@@ -170,7 +170,7 @@ impl Roots {
                 }
                 self.antigravity_replay(port, cancel, row, exe, account).map_err(read_problem)?
             } else {
-                self.load(port, cancel, row).map_err(read_problem)?
+                self.load_other(port, cancel, row).map_err(read_problem)?
             };
             return comparison(port, cancel, session, stamp, (archive, current.size, current.modified_ms, current.digest));
         }
@@ -183,13 +183,17 @@ impl Roots {
         }
         let (directory, _) = relative.rsplit_once('/').ok_or(Problem::IdentityChanged)?;
         self.verify(port, cancel, directory, true).map_err(read_problem)?;
+        if self.format == Format::Kimi {
+            let (archive, stat, difference, first) = self.kimi_compared(port, cancel, &relative, source, stamp)?;
+            return Ok(compared(stamp, &archive, (stat.size, stat.modified_ms), difference, first));
+        }
         let (archive, size, modified_ms, digest) = if stamp.is_some_and(|s| s.grouped) {
             let listing = self.scan(port, cancel).map_err(read_problem)?;
             if listing.truncated {
                 return Err(Problem::Incomplete);
             }
             let row = listing.rows.iter().find(|r| r.source.session == source.session).ok_or(Problem::Missing)?;
-            let (archive, current) = self.load(port, cancel, row).map_err(read_problem)?;
+            let (archive, current) = self.load_other(port, cancel, row).map_err(read_problem)?;
             if archive.preview.source.directory != source.directory {
                 return Err(Problem::IdentityChanged);
             }
@@ -226,6 +230,10 @@ fn comparison(port: &dyn WorkPort, cancel: &Cancellation, session: SessionId, st
         Some(s) if s.records > archive.records.len() || s.record_digest.is_some_and(|expected| lineage::record_digest(&archive.records[..s.records]) != expected) => (Difference::Diverged, 0),
         Some(s) => (Difference::Appended, s.records),
     };
+    Ok(compared(stamp, &archive, (size, modified_ms), difference, first))
+}
+
+fn compared(stamp: Option<&ImportStamp>, archive: &Archive, (size, modified_ms): (u64, i64), difference: Difference, first: usize) -> Comparison {
     let mut messages = Vec::new();
     let mut left = MESSAGE_BYTES;
     let mut truncated = false;
@@ -253,5 +261,5 @@ fn comparison(port: &dyn WorkPort, cancel: &Cancellation, session: SessionId, st
         }
     }
     messages.reverse();
-    Ok(Comparison { difference, size, modified_ms, account_verified: stamp.is_some_and(|s| s.account.is_some()), messages, warnings: archive.warnings, truncated })
+    Comparison { difference, size, modified_ms, account_verified: stamp.is_some_and(|s| s.account.is_some()), messages, warnings: archive.warnings, truncated }
 }

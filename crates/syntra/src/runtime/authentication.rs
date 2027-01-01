@@ -14,6 +14,7 @@ enum Phase {
     Verify,
     Terminal,
     Status(bool),
+    Device { url: String, code: String, failure: Option<Status> },
 }
 
 pub(super) struct Login {
@@ -43,6 +44,32 @@ fn login_failure(value: &Value) -> Status {
 
 fn login_url(s: &str) -> bool {
     s.len() <= 8192 && syntra_ui::effect::web_link(s) && ["https://auth.openai.com/", "https://chatgpt.com/"].iter().any(|prefix| s.starts_with(prefix))
+}
+
+fn device_url(link: &str) -> bool {
+    let host = link.strip_prefix("https://").and_then(|rest| rest.split(['/', '?', '#']).next()).unwrap_or_default();
+    link.len() <= 2048 && syntra_ui::effect::web_link(link) && ["kimi.com", "kimi.ai"].iter().any(|domain| host == *domain || host.strip_suffix(domain).is_some_and(|sub| sub.ends_with('.') && !sub.contains(['@', ':', '\\'])))
+}
+
+fn device_code(code: &str) -> bool {
+    (4..=32).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn device_failure(line: &str) -> Option<Status> {
+    let text = line.to_ascii_lowercase();
+    if !text.starts_with("login cancelled") && !text.starts_with("login failed") {
+        return None;
+    }
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    Some(if has(&["denied"]) {
+        Status::Denied
+    } else if has(&["expired", "timed out waiting", "timeout waiting"]) {
+        Status::Expired
+    } else if has(&["fetch failed", "network", "econn", "enotfound", "timed out", "timeout", "proxy"]) {
+        Status::Offline
+    } else {
+        Status::Failed
+    })
 }
 
 pub(super) const LOGIN_PENDING: &str = syntra_core::phrase!("Sign-in is in progress for this profile. Wait for it to finish or cancel it before sending.", "Для этого профиля выполняется вход. Дождитесь завершения или отмените вход перед отправкой.");
@@ -124,6 +151,7 @@ impl Engine {
             (AuthMethod::Browser, ProviderKind::Qwen) if self.settings.qwen_daemon != syntra_core::records::QwenDaemonMode::Existing => Phase::QwenStart,
             (AuthMethod::OpenCode(id), provider) if provider.is_opencode() && syntra_core::opencode::integration_id(id) => Phase::Terminal,
             (AuthMethod::Agent(_), provider) if provider.uses_acp() => Phase::Initialize,
+            (AuthMethod::Device, provider) if provider.device_login() => Phase::Device { url: String::new(), code: String::new(), failure: None },
             (AuthMethod::Terminal, ProviderKind::Claude) | (AuthMethod::Device, ProviderKind::Codex) => Phase::Status(false),
             (AuthMethod::Terminal, ProviderKind::ZCode | ProviderKind::Antigravity) => Phase::Terminal,
             (AuthMethod::Terminal, ProviderKind::Acp(agent)) if !matches!(agent, AcpAgent::DeepSeek | AcpAgent::Vibe) => Phase::Terminal,
@@ -132,12 +160,13 @@ impl Engine {
                 return;
             }
         };
-        let login = Login { request, override_path: self.settings.provider_path(scope.provider, &scope.target).map(str::to_owned), scope, method, executable, generation, deadline: self.now + Duration::from_secs(300), phase };
+        let limit = Duration::from_secs(if matches!(phase, Phase::Device { .. }) { 930 } else { 300 });
+        let login = Login { request, override_path: self.settings.provider_path(scope.provider, &scope.target).map(str::to_owned), scope, method, executable, generation, deadline: self.now + limit, phase };
         if !self.auth_valid(&login) || login.executable.is_empty() {
             self.emit(Update::Authentication { request, result: Status::Changed });
             return;
         }
-        if login.scope.provider.is_opencode() || matches!(login.scope.provider, ProviderKind::Antigravity | ProviderKind::Qwen) {
+        if login.scope.provider.is_opencode() || matches!(login.scope.provider, ProviderKind::Antigravity | ProviderKind::Qwen | ProviderKind::Kimi) {
             let connections: Vec<_> = self.processes.iter().filter_map(|(&id, p)| (p.scope == login.scope).then_some(id)).collect();
             for id in connections {
                 self.stop(id, DisconnectReason::Requested, String::new());
@@ -167,6 +196,9 @@ impl Engine {
         if let Phase::Status(_) = login.phase {
             login.deadline = self.now + Duration::from_secs(30);
             plan.args = if provider == ProviderKind::Codex { vec!["login".into(), "status".into()] } else { vec!["auth".into(), "status".into()] };
+        }
+        if matches!(login.phase, Phase::Device { .. }) {
+            plan.args = vec!["login".into()];
         }
         let result = if login.phase == Phase::Terminal {
             login.deadline = self.now + Duration::from_secs(300);
@@ -269,6 +301,15 @@ impl Engine {
                 }
                 Spawned { .. } | Written { .. } => None,
                 Line { .. } if matches!(a.phase, Phase::Status(_)) => None,
+                Line { bytes, .. } if matches!(a.phase, Phase::Device { .. }) => {
+                    self.device_line(id, &String::from_utf8_lossy(bytes));
+                    None
+                }
+                Exited { code: Some(0), .. } if matches!(a.phase, Phase::Device { .. }) => Some(Status::Recheck),
+                Exited { .. } if matches!(a.phase, Phase::Device { .. }) => match &a.phase {
+                    Phase::Device { failure: Some(failure), .. } => Some(*failure),
+                    _ => Some(Status::Failed),
+                },
                 Line { bytes, .. } if bytes.len() <= 256 * 1024 => match serde_json::from_slice(bytes) {
                     Ok(v) => self.login_frame(id, v),
                     Err(_) => Some(Status::Failed),
@@ -288,6 +329,28 @@ impl Engine {
             self.finish_auth(id, status);
         }
         true
+    }
+
+    fn device_line(&mut self, id: ConnectionId, line: &str) {
+        let Some(login) = self.auth.get_mut(&id) else { return };
+        let Phase::Device { url, code, failure } = &mut login.phase else { return };
+        let line = line.trim();
+        if let Some(reason) = device_failure(line) {
+            *failure = Some(reason);
+            return;
+        }
+        if let Some(link) = line.find("https://").and_then(|at| line[at..].split_whitespace().next()).filter(|link| device_url(link)) {
+            link.clone_into(url);
+            code.clear();
+        } else if let Some(value) = line.rsplit_once("enter code:").map(|(_, value)| value.trim()).filter(|value| device_code(value)) {
+            value.clone_into(code);
+        } else {
+            return;
+        }
+        if !url.is_empty() && !code.is_empty() {
+            let update = Update::SignInCode { request: login.request, url: url.clone(), code: code.clone() };
+            self.emit(update);
+        }
     }
 
     fn login_frame(&mut self, id: ConnectionId, v: Value) -> Option<Status> {

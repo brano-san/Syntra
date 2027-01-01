@@ -10,7 +10,7 @@ fn unavailable() -> HostError {
 }
 
 fn command(launch: &Launch, provider: ProviderKind, installer: Installer, stop: &AtomicBool) -> Result<(String, Launch), HostError> {
-    if provider == ProviderKind::Antigravity && source::agy_platform().is_none() {
+    if matches!(provider, ProviderKind::Antigravity | ProviderKind::Kimi) && installer == Installer::Official && source::agy_platform().is_none() {
         return Err(unavailable());
     }
     let text = installer.command(provider, cfg!(windows)).ok_or_else(unavailable)?;
@@ -25,7 +25,7 @@ fn command(launch: &Launch, provider: ProviderKind, installer: Installer, stop: 
             command.program = Program::Path(path.to_str().ok_or_else(missing)?.into());
             command.args = text.split_whitespace().skip(1).map(str::to_owned).collect();
         } else {
-            if provider == ProviderKind::Antigravity {
+            if matches!(provider, ProviderKind::Antigravity | ProviderKind::Kimi) {
                 for key in ["PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"] {
                     if let Ok(value) = std::env::var(key) {
                         command.env.push((key.into(), Some(value)));
@@ -53,7 +53,7 @@ fn command(launch: &Launch, provider: ProviderKind, installer: Installer, stop: 
 fn absent(launch: &mut Launch) -> Result<(), HostError> {
     match resolve::prepare_default(launch, true) {
         Ok(_) => Err(HostError::new(HostErrorKind::AlreadyExists, "provider already installed")),
-        Err(e) if matches!(e.kind, HostErrorKind::NotFound | HostErrorKind::ForeignExecutable) => Ok(()),
+        Err(e) if matches!(e.kind, HostErrorKind::NotFound | HostErrorKind::ForeignExecutable) || e.message == resolve::KIMI_LEGACY => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -112,6 +112,7 @@ pub(in crate::requests) fn install(provider: ProviderKind, installer: Installer,
         ProviderKind::Codex => "codex",
         ProviderKind::Claude => "claude",
         ProviderKind::Antigravity if expected.is_some() => "agy",
+        ProviderKind::Kimi if expected.is_some() => "kimi",
         ProviderKind::Qwen if expected.is_some() && installer == Installer::Npm => "qwen",
         ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Acp(_) => return Err(unavailable()),
     };
@@ -124,13 +125,13 @@ pub(in crate::requests) fn install(provider: ProviderKind, installer: Installer,
     if expected.is_some_and(|text| text != preview(&exe, &operation)) {
         return Ok(Reply::InstallFailed(InstallError::Changed));
     }
-    let timeout = if installer == Installer::Npm { NPM_STAGE_TIMEOUT } else { Duration::from_secs(180) };
+    let timeout = if installer == Installer::Npm { NPM_STAGE_TIMEOUT } else { installer.limit(provider) };
     if let Err(failure) = process::installer(&exe, &operation, timeout, stop, progress) {
         check(stop)?;
         return Ok(Reply::InstallFailed(failure));
     }
     check(stop)?;
-    let (report, _, _) = inspect(launch, provider, true, stop).map_err(|e| if e.kind == HostErrorKind::Cancelled { e } else { HostError::new(HostErrorKind::Io, "CLI not found after install") })?;
+    let (report, _, _) = inspect(launch, provider, true, PROBE_TIMEOUT, stop).map_err(|e| if e.kind == HostErrorKind::Cancelled { e } else { HostError::new(HostErrorKind::Io, "CLI not found after install") })?;
     Ok(Reply::Maintenance(Box::new(verified(report)?)))
 }
 

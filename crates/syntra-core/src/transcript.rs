@@ -966,6 +966,17 @@ impl Transcript {
         }
     }
 
+    pub(crate) fn late_usage(&mut self, first: u32, end: u32, usage: crate::event::TurnUsage) {
+        let reply = self.live.range(first..end).rev().find_map(|(_, block)| matches!(&block.body, Body::Assistant { summary: Some(summary), .. } if summary.usage.is_none()).then_some(block.id));
+        if let Some(id) = reply {
+            self.change(id, |body| {
+                let Body::Assistant { summary: Some(summary), .. } = body else { return false };
+                Arc::make_mut(summary).usage = Some(usage);
+                true
+            });
+        }
+    }
+
     pub fn text_delta(&mut self, at_ms: i64, key: &NativeId, chunk: &str) {
         if let Some(id) = self.known(Domain::Message, key) {
             let Some(block) = self.live.get_mut(&id.0) else { return };

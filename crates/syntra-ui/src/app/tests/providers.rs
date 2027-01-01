@@ -968,7 +968,7 @@ fn review_acp_popup_separates_command_details() {
 
 #[test]
 fn acp_permissions_explain_cli_policy_before_and_during_turns() {
-    let agent = syntra_core::event::AcpAgent::Kimi;
+    let agent = syntra_core::event::AcpAgent::Mimo;
     for (language, label, warning) in [(Language::Russian, "По правилам CLI", "CLI может действовать без запроса"), (Language::English, "CLI policy", "The CLI may act without asking")] {
         for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::ZCode, ProviderKind::Acp(agent)] {
             for (scene_id, width) in [(0, 360.), (1, 960.)] {

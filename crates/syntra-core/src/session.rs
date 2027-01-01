@@ -219,6 +219,7 @@ pub enum QuestionChange {
 pub enum Change {
     Question(QuestionChange),
     Turn(TurnRecord),
+    TurnUsage { end: u32, usage: TurnUsage },
     Block { stream: Scope, patch: Patch },
     Workers(Workers),
     Status(Box<SessionStatus>),
@@ -239,7 +240,7 @@ impl Batch {
             .map(|change| match change {
                 Change::Block { patch, .. } => patch.weight(),
                 Change::Question(QuestionChange::Asked { items, .. }) => items.iter().map(|q| q.text.len() + q.header.len() + q.id.len() + q.choices.iter().map(|o| o.label.len() + o.description.len()).sum::<usize>()).sum(),
-                Change::Question(_) => size_of::<Change>(),
+                Change::Question(_) | Change::TurnUsage { .. } => size_of::<Change>(),
                 Change::Workers(_) => size_of::<Change>(),
                 Change::Turn(turn) => size_of::<Change>() + turn.summary.as_ref().map_or(0, |summary| summary.weight()) + turn.git.as_ref().map_or(0, |git| git.head.capacity() + git.worktree.capacity()),
                 Change::Status(s) => size_of::<SessionStatus>() + s.turn_files.as_ref().map_or(0, |files| files.bytes + (files.files.len() + files.review.len()) * 64),
@@ -248,6 +249,7 @@ impl Batch {
     }
 }
 
+const UNMETERED: usize = 16;
 const LIVE_BLOCKS: usize = 16;
 const LIVE_BYTES: usize = 512 << 10;
 const UNFINISHED_BYTES: usize = 8 << 20;
@@ -295,6 +297,8 @@ pub struct SessionState {
     recorded_end: u32,
     questions: Vec<QuestionChange>,
     finished: Vec<TurnRecord>,
+    unmetered: std::collections::VecDeque<(NativeId, u32, u32)>,
+    metered: Vec<(u32, TurnUsage)>,
     usage: Option<TurnUsage>,
     turn_settings: Option<ProviderSettings>,
     reported_model: Option<String>,
@@ -333,6 +337,8 @@ impl SessionState {
             recorded_end: resume.next_block,
             questions: Vec::new(),
             finished: vec![],
+            unmetered: std::collections::VecDeque::new(),
+            metered: Vec::new(),
             usage: None,
             turn_settings: None,
             reported_model: None,
@@ -953,6 +959,12 @@ impl SessionState {
                     TurnOrigin::Worker { .. } => Some(false),
                     TurnOrigin::Unknown => None,
                 });
+                if self.usage.is_none() {
+                    if self.unmetered.len() == UNMETERED {
+                        self.unmetered.pop_front();
+                    }
+                    self.unmetered.push_back((turn.clone(), self.turn_start, end));
+                }
                 self.finished.push(TurnRecord {
                     git: self.edits.start.take(),
                     usage: self.usage.take(),
@@ -1045,6 +1057,14 @@ impl SessionState {
             self.questions.push(QuestionChange::Confirmed(id));
             self.revision += 1;
         }
+    }
+
+    pub fn late_usage(&mut self, turn: &NativeId, usage: TurnUsage) -> bool {
+        let Some((_, first, end)) = self.unmetered.iter().position(|(id, ..)| id == turn).and_then(|at| self.unmetered.remove(at)) else { return false };
+        self.main.transcript.late_usage(first, end, usage);
+        self.metered.push((end, usage));
+        self.revision += 1;
+        true
     }
 
     pub fn approval_written(&mut self, id: ApprovalId) {
@@ -1158,7 +1178,7 @@ impl SessionState {
     }
 
     pub fn has_changes(&self) -> bool {
-        !self.questions.is_empty() || self.workers_dirty || self.status_dirty || self.main.transcript.is_dirty() || self.streams.values().any(|stream| stream.transcript.is_dirty())
+        !self.questions.is_empty() || !self.metered.is_empty() || self.workers_dirty || self.status_dirty || self.main.transcript.is_dirty() || self.streams.values().any(|stream| stream.transcript.is_dirty())
     }
 
     pub fn take_batch(&mut self) -> Option<Batch> {
@@ -1176,6 +1196,7 @@ impl SessionState {
         }
         changes.extend(self.questions.drain(..).map(Change::Question));
         changes.extend(self.finished.drain(..).map(Change::Turn));
+        changes.extend(self.metered.drain(..).map(|(end, usage)| Change::TurnUsage { end, usage }));
         if std::mem::take(&mut self.workers_dirty) {
             changes.push(Change::Workers(self.workers.clone()));
         }

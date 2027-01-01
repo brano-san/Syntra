@@ -15,6 +15,8 @@ mod connections;
 mod files;
 mod routing;
 mod usage;
+mod spend;
+mod skills;
 mod continuation;
 mod work;
 mod image;
@@ -276,6 +278,8 @@ struct Session {
     streams: HashMap<NativeId, u32>,
     messages: VecDeque<NativeId>,
     published: u64,
+    meter: Option<spend::Attached>,
+    skills: Option<ConnectionId>,
     bound: bool,
     binding: Option<NativeId>,
     failed: bool,
@@ -312,6 +316,8 @@ impl Session {
             next_frame: now,
             text_only: false,
             published: through,
+            meter: None,
+            skills: None,
             bound,
             binding: None,
             failed: false,
@@ -721,6 +727,7 @@ impl Engine {
             Effect::Update(_) => self.failure(None, syntra_core::phrase!("The update service is unavailable. Restart Syntra to check for updates.", "Служба обновлений недоступна. Перезапустите Syntra для проверки обновлений.")),
             Effect::Shutdown => self.shutdown(),
             Effect::BrowseImport { .. } | Effect::ImportOne { .. } | Effect::CompareHistory { .. } | Effect::DiscoverHistory { .. } => self.job(effect),
+            Effect::ContinueImport { session, original } => self.continue_import(session, original),
             Effect::CancelImport { request } => {
                 self.pool.cancel_import(Some(request));
                 self.cancel_opencode_import(Some(request));
@@ -760,7 +767,7 @@ impl Engine {
             Effect::RecheckProvider { provider, target } => self.recheck_provider(QuotaScope { provider, target, login: None }),
             Effect::Authenticate { request, scope, method, executable } => self.authenticate(request, scope, method, executable),
             Effect::CancelAuthentication { request } => self.cancel_authentication(request),
-            Effect::LocalModels { .. } => self.job(effect),
+            Effect::LocalModels { .. } | Effect::InspectAccess { .. } | Effect::ProjectSkills { .. } => self.job(effect),
             Effect::OpenCodeControl { request, target, expected, action } => self.opencode_control(request, target, expected, action),
             Effect::CheckProfile(scope) => self.check_profile(scope),
             Effect::RefreshQuota { login, target, provider, profile, request } => self.check_usage(QuotaScope { login, provider, target }, profile, request),

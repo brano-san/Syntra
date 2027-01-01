@@ -7,6 +7,7 @@ const PROBE: Duration = Duration::from_secs(20);
 const PROBE_LIMIT: Duration = Duration::from_secs(50);
 const CONNECT: Duration = Duration::from_secs(25);
 const IDLE: Duration = Duration::from_secs(600);
+const KEEP: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StartMode {
@@ -86,6 +87,7 @@ impl Process {
             let command = match self.scope.provider {
                 ProviderKind::ZCode => "zcode login".into(),
                 ProviderKind::Antigravity => "agy login".into(),
+                ProviderKind::Kimi => "kimi login".into(),
                 ProviderKind::Acp(a) => a.login_command(),
                 ProviderKind::Claude => "claude auth login".into(),
                 ProviderKind::Codex => "codex login".into(),
@@ -215,6 +217,7 @@ impl Engine {
 
     pub(super) fn save_resume(&mut self, id: SessionId) {
         if let Some(s) = self.sessions.remove(&id) {
+            self.pool.cancel_spend(id);
             let resume = Resume { failure: s.state.status().failure, last_outcome: s.state.status().last_outcome.clone(), through: s.published, next_block: s.state.transcript().len() as u32, workers: s.state.workers().clone(), streams: s.streams.into_iter().collect() };
             self.saved.insert(id, (s.meta, resume));
         }
@@ -297,7 +300,7 @@ impl Engine {
     pub(super) fn setup_providers(&mut self, target: Target, refresh_path: bool) {
         syntra_gfx::diagnostics::event(if target.is_local() { "provider.check" } else { "wsl.provider_check" }, 0);
         for provider in ProviderKind::ALL {
-            if !self.settings.enabled(provider) {
+            if !self.settings.enabled(provider) || !refresh_path && provider.starts_on_demand() {
                 continue;
             }
             let scope = QuotaScope { login: None, provider, target: target.clone() };
@@ -339,7 +342,7 @@ impl Engine {
             return;
         }
         let scope = QuotaScope { login: None, provider: ProviderKind::Codex, target };
-        if let Some(p) = self.processes.values_mut().find(|p| p.prepared_until.is_some()) {
+        if let Some(p) = self.processes.values_mut().find(|p| p.scope.provider == ProviderKind::Codex && p.prepared_until.is_some()) {
             if p.scope == scope && !p.signed_out {
                 p.prepared_until = Some(self.now + PREPARE);
             }
@@ -355,9 +358,24 @@ impl Engine {
     }
 
     pub(super) fn release_prepared_codex(&mut self, target: &Target) {
-        let Some((&conn, p)) = self.processes.iter_mut().find(|(_, p)| p.prepared_until.is_some() && p.members.is_empty() && &p.scope.target == target) else { return };
+        let Some((&conn, p)) = self.processes.iter_mut().find(|(_, p)| p.scope.provider == ProviderKind::Codex && p.prepared_until.is_some() && p.members.is_empty() && &p.scope.target == target) else { return };
         p.prepared_until = None;
         if p.probe_until.is_none() {
+            self.stop(conn, DisconnectReason::Requested, String::new());
+        }
+    }
+
+    pub(super) fn keep_probe(&mut self, conn: ConnectionId) {
+        let now = self.now;
+        if let Some(p) = self.processes.get_mut(&conn).filter(|p| p.scope.provider.starts_on_demand() && p.catalog_owner) {
+            p.prepared_until = Some(now + KEEP);
+        }
+        self.finish_probe(conn);
+    }
+
+    pub(super) fn stop_unused(&mut self, scope: &QuotaScope) {
+        let unused: Vec<_> = self.processes.iter().filter(|(_, p)| p.scope == *scope && p.scope.provider.starts_on_demand() && p.members.is_empty()).map(|(id, _)| *id).collect();
+        for conn in unused {
             self.stop(conn, DisconnectReason::Requested, String::new());
         }
     }
@@ -439,8 +457,10 @@ impl Engine {
             }
         }
         let isolated = session.and_then(|id| self.sessions.get(&id)).is_some_and(|s| s.meta.history.issue == Some(DisconnectReason::StopUnconfirmed));
-        let shared = self.processes.iter().find(|(_, p)| (scope.provider.is_opencode() || !isolated && !fresh && scope.provider == ProviderKind::Codex) && !p.retired && p.scope == scope && p.catalog_owner).map(|(c, _)| *c);
-        if scope.provider.is_opencode() && session.is_none() {
+        let path = self.settings.provider_path(scope.provider, &scope.target);
+        let joins = |p: &Process| scope.provider.is_opencode() || !isolated && !fresh && p.reusable() && (scope.provider == ProviderKind::Codex || p.opencode_path.as_deref() == path);
+        let shared = self.processes.iter().find(|(_, p)| scope.provider.shares_process() && joins(p) && !p.retired && p.scope == scope && p.catalog_owner).map(|(c, _)| *c);
+        if scope.provider.shares_process() && scope.provider != ProviderKind::Codex && session.is_none() {
             if let Some(conn) = shared {
                 self.call(conn, |adapter, out| adapter.refresh_models(out));
                 return;
@@ -589,7 +609,7 @@ impl Engine {
         }
         let Some(p) = self.processes.get_mut(&conn) else { return };
         p.launched = true;
-        if p.probe_until.is_some() || p.scope.provider.is_opencode() {
+        if p.probe_until.is_some() || p.scope.provider.shares_process() {
             if let Some(facts) = self.facts.get(&p.scope.target) {
                 p.adapter.set_probe_cwd(&facts.home);
             }
@@ -769,7 +789,7 @@ impl Engine {
     pub(super) fn stop(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
         if !matches!(reason, DisconnectReason::Requested | DisconnectReason::SignedOut) && !detail.is_empty() {
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && (p.probe_until.is_some() || p.account_until.is_some())) {
-                let setup = if reason == DisconnectReason::ProtocolError && (p.scope.provider.uses_acp() || p.scope.provider == ProviderKind::ZCode) && !p.initialized {
+                let setup = if reason == DisconnectReason::ProtocolError && (p.scope.provider.uses_acp() || matches!(p.scope.provider, ProviderKind::ZCode | ProviderKind::Kimi)) && !p.initialized {
                     ProviderSetup::Incompatible { reason: detail.clone() }
                 } else {
                     ProviderSetup::Failed { reason: detail.clone() }
@@ -803,7 +823,7 @@ impl Engine {
             }
         }
         if process.catalog_owner
-            && (process.scope.provider.uses_acp() || process.scope.provider == ProviderKind::ZCode)
+            && (process.scope.provider.uses_acp() || matches!(process.scope.provider, ProviderKind::ZCode | ProviderKind::Kimi))
             && !process.initialized
             && !process.signed_out
             && process.executable.is_some()
@@ -968,7 +988,10 @@ impl Engine {
                 let (reason, setup) = match error.kind {
                     HostErrorKind::NotFound if matches!(error.message.as_str(), "claude desktop only" | "codex desktop only" | "zcode desktop only" | "agy desktop only") => (DisconnectReason::ExecutableMissing, ProviderSetup::Desktop { reason: error.to_string() }),
                     HostErrorKind::Unsupported
-                        if matches!(error.message.as_str(), "opencode protocol" | "opencode probe" | "incompatible provider executable" | "zcode incompatible" | "invalid provider override" | "missing native program" | "expected ELF or interpreter directive") =>
+                        if matches!(
+                            error.message.as_str(),
+                            "opencode protocol" | "opencode probe" | "incompatible provider executable" | "zcode incompatible" | "kimi incompatible" | "kimi legacy" | "invalid provider override" | "missing native program" | "expected ELF or interpreter directive"
+                        ) =>
                     {
                         (DisconnectReason::ExecutableMissing, ProviderSetup::Incompatible { reason: error.to_string() })
                     }

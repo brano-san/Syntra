@@ -42,6 +42,68 @@ fn agy(args: &[String], workers: bool) -> io::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn kimi(args: &[String]) -> io::Result<ExitCode> {
+    let executable = std::env::current_exe()?;
+    let mode = std::env::var("SYNTRA_KIMI_FIXTURE").unwrap_or_default();
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["--version"] => println!("{}", std::fs::read_to_string(executable.with_file_name("kimi-version")).unwrap_or_else(|_| "2.12.0".into())),
+        ["upgrade", "-y"] => {
+            if let Ok(next) = std::fs::read_to_string(executable.with_file_name("kimi-next")) {
+                std::fs::write(executable.with_file_name("kimi-version"), next)?;
+            }
+        }
+        ["login"] | ["login", "--region", _] => {
+            if !mode.is_empty() {
+                Command::new(&executable).args(["grandchild", &mode]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            }
+            println!("plain output");
+            eprintln!("Open https://kimi.invalid/device?code=AB12");
+            io::stdin().read_exact(&mut [0])?;
+            eprintln!("Signed in");
+        }
+        ["provider", "list"] => {
+            println!("managed:kimi-code  type=kimi  models=2  source=oauth");
+            println!("local  type=openai  models=1  source=inline");
+            println!("\nDefault model: kimi-code/fixture");
+        }
+        ["acp"] if !mode.is_empty() => {
+            Command::new(&executable).args(["grandchild", &mode]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+        ["acp"] => {
+            for line in io::stdin().lines() {
+                let request: serde_json::Value = serde_json::from_str(&line?)?;
+                let mut reply = serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{}});
+                if request["method"] == "initialize" {
+                    reply["result"] = serde_json::json!({"protocolVersion":1,"agentInfo":{"name":"Kimi Code CLI","version":"2.12.0"},"agentCapabilities":{"auth":{"logout":{}}}});
+                } else if request["method"] == "logout" {
+                    std::fs::write(executable.with_file_name("signed-out"), b"")?;
+                }
+                println!("{reply}");
+            }
+        }
+        _ => return Err(io::Error::other("unknown kimi mode")),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn winget(args: &[String]) -> io::Result<ExitCode> {
+    let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+    let folder = local.join("Microsoft/WinGet/Packages/MoonshotAI.KimiCodeCLI_Microsoft.Winget.Source_8wekyb3d8bbwe");
+    if let ["upgrade", "--id", "MoonshotAI.KimiCodeCLI", "--exact", "--source", "winget", "--version", version, "--disable-interactivity"] = args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        std::fs::write(folder.join("kimi-version"), version)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !args.iter().map(String::as_str).eq("install --id MoonshotAI.KimiCodeCLI --exact --source winget --no-upgrade --disable-interactivity".split(' ')) {
+        return Err(io::Error::other("unknown package"));
+    }
+    println!("Downloading https://code.kimi.invalid/kimi.exe");
+    std::fs::create_dir_all(&folder)?;
+    std::fs::copy(std::env::current_exe()?, folder.join("kimi.exe"))?;
+    println!("Successfully installed");
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> io::Result<ExitCode> {
     #[cfg(unix)]
     if let Some(code) = syntra_host::program::run_if_asked() {
@@ -51,7 +113,13 @@ fn main() -> io::Result<ExitCode> {
     if let Some(stem @ ("agy" | "agy-legacy")) = executable.file_stem().and_then(|s| s.to_str()) {
         return agy(&std::env::args().skip(1).collect::<Vec<_>>(), stem == "agy");
     }
-    let mut args = std::env::args().skip(1);
+    let all = std::env::args().skip(1).collect::<Vec<_>>();
+    match executable.file_stem().and_then(|s| s.to_str()) {
+        Some("kimi") if all.first().is_none_or(|arg| arg != "grandchild") => return kimi(&all),
+        Some("winget") => return winget(&all),
+        _ => {}
+    }
+    let mut args = all.into_iter();
     match args.next().as_deref() {
         #[cfg(unix)]
         Some("local-after-replacement") => {

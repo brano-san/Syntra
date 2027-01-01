@@ -1,11 +1,11 @@
 use super::*;
 use serde_json::{Value, json};
 
-fn reply(e: &mut Engine, connection: ConnectionId, value: Value) {
+pub(super) fn reply(e: &mut Engine, connection: ConnectionId, value: Value) {
     e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&value).unwrap() });
 }
 
-fn last_status(log: &Log, provider: ProviderKind, target: &Target) -> ProviderSetup {
+pub(super) fn last_status(log: &Log, provider: ProviderKind, target: &Target) -> ProviderSetup {
     log.ui
         .lock()
         .unwrap()
@@ -405,7 +405,7 @@ fn a_manual_refresh_does_not_cancel_the_read_of_a_new_process() {
 
 use syntra_ui::effect::{AuthResult, AuthMethod};
 
-fn auth_engine(target: Target, provider: ProviderKind) -> (Engine, Arc<Log>, QuotaScope) {
+pub(super) fn auth_engine(target: Target, provider: ProviderKind) -> (Engine, Arc<Log>, QuotaScope) {
     let (mut e, log) = engine();
     e.ports.adapters = Box::new(crate::boot::Adapters);
     if !e.settings.enabled(provider) {
@@ -418,7 +418,7 @@ fn auth_engine(target: Target, provider: ProviderKind) -> (Engine, Arc<Log>, Quo
     (e, log, QuotaScope { provider, target, login: None })
 }
 
-fn begin(e: &mut Engine, scope: &QuotaScope, method: AuthMethod) -> ConnectionId {
+pub(super) fn begin(e: &mut Engine, scope: &QuotaScope, method: AuthMethod) -> ConnectionId {
     e.authenticate(90, scope.clone(), method, "/opt/cli".into());
     let id = *e.auth.keys().next().unwrap();
     e.host_event(HostEvent::Spawned { connection: id, executable: "/opt/cli".into() });

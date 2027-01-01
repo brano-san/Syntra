@@ -30,6 +30,43 @@ fn qwen_uses_the_official_npm_package_and_checks_the_cli_version() {
 }
 
 #[test]
+fn kimi_updates_through_the_manager_that_installed_it() {
+    let home = std::env::temp_dir().join(format!("syntra-kimi-method-{}", std::process::id()));
+    let bin = home.join(".kimi-code/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let name = if cfg!(windows) { "kimi.exe" } else { "kimi" };
+    let launch = Launch { program: Program::Named("kimi".into()), args: vec![], cwd: home.to_str().unwrap().into(), env: vec![("PATH".into(), Some(String::new()))] };
+    let detect = |path: &Path| Installation::detect(ProviderKind::Kimi, path.to_str().unwrap(), "2.12.0", &launch);
+    for path in [bin.join(name), home.join(name)] {
+        fs::write(path, []).unwrap();
+    }
+    let modules = if cfg!(windows) { "node_modules" } else { "lib/node_modules" };
+    let package = home.join("npm").join(modules).join("@moonshot-ai/kimi-code");
+    let entry = package.join("dist/main.mjs");
+    fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    fs::write(&entry, []).unwrap();
+    fs::write(package.join("package.json"), br#"{"name":"@moonshot-ai/kimi-code","version":"2.12.0","bin":{"kimi":"dist/main.mjs"}}"#).unwrap();
+    let results = [detect(&bin.join(name)), detect(&home.join(name)), detect(&entry)];
+    #[cfg(windows)]
+    let winget = {
+        let folder = home.join("Microsoft/WinGet/Packages/MoonshotAI.KimiCodeCLI_Microsoft.Winget.Source_8wekyb3d8bbwe");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("kimi.exe"), []).unwrap();
+        detect(&folder.join("kimi.exe"))
+    };
+    fs::remove_dir_all(&home).unwrap();
+    assert_eq!(results, [Installation::Native, Installation::Other, Installation::Other]);
+    #[cfg(windows)]
+    assert_eq!(winget, Installation::WinGet);
+    assert_eq!(native_update(ProviderKind::Kimi), ["upgrade", "-y"]);
+    assert_eq!(native_update(Claude), ["update"]);
+    let ticket = Ticket { provider: ProviderKind::Kimi, executable: "kimi".into(), method: Method::Native, installed: "2.12.0".into(), latest: "2.13.0".into(), channel: "latest".into() };
+    let after = |installed: &str| verify(Report { installed: Some(installed.into()), method: Method::Native, ..report() }, &Installation::Native, &Installation::Native, &ticket, true).issue;
+    assert_eq!(after("2.12.0"), Some(Issue::Verification));
+    assert_eq!(after("2.13.0"), None);
+}
+
+#[test]
 fn accepts_only_identifiable_versions_without_command_output() {
     assert_eq!(parse_version(ProviderKind::Antigravity, b"1.6.7\n").as_deref(), Some("1.6.7"));
     assert_eq!(parse_version(ProviderKind::Antigravity, b"1.6.7\nadditional output"), None);

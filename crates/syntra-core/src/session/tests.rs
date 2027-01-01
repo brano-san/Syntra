@@ -71,6 +71,26 @@ fn metrics_count_overlapping_requests_once_and_keep_parent_usage_on_replay() {
 }
 
 #[test]
+fn usage_found_after_a_turn_is_attached_once_even_when_the_next_turn_is_running() {
+    let mut s = state();
+    turn(&mut s, "first");
+    feed(&mut s, AgentEvent::TextFinished { key: "a".into(), text: "done".into() });
+    feed(&mut s, AgentEvent::TurnEnded { turn: "first".into(), outcome: TurnOutcome::Completed });
+    turn(&mut s, "second");
+    s.take_batch();
+    let usage = TurnUsage { input: Some(50), output: Some(15), total: Some(65), ..Default::default() };
+    assert!(!s.late_usage(&"second".into(), usage));
+    assert!(!s.late_usage(&"unknown".into(), usage));
+    assert!(!s.has_changes());
+    assert!(s.late_usage(&"first".into(), usage));
+    assert!(!s.late_usage(&"first".into(), usage));
+    let batch = s.take_batch().unwrap();
+    assert_eq!(batch.changes.iter().filter(|change| matches!(change, Change::TurnUsage { end: 1, usage: found } if *found == usage)).count(), 1);
+    assert!(batch.changes.iter().any(|change| matches!(change, Change::Block { patch: Patch::Put { block, .. }, .. } if matches!(&block.body, Body::Assistant { summary: Some(summary), .. } if summary.usage == Some(usage)))));
+    assert!(s.usage.is_none());
+}
+
+#[test]
 fn failed_command_preserves_the_completed_turn_and_its_diagnostics() {
     let mut s = state();
     turn(&mut s, "turn");

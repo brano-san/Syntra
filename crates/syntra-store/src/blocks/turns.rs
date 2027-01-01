@@ -48,6 +48,17 @@ pub(crate) fn insert(db: &Connection, session: SessionId, turn: &TurnRecord) -> 
     Ok(())
 }
 
+pub(crate) fn meter(db: &Connection, session: SessionId, end: u32, usage: syntra_core::event::TurnUsage) -> Result<Option<TurnRecord>> {
+    let data: Option<Vec<u8>> = db.prepare_cached("SELECT data FROM finished_turns WHERE session=? AND next_block=?")?.query_row((session.0, end), |r| r.get(0)).optional()?;
+    let Some(mut turn) = data.map(|data| from_record::<TurnRecord>(&data)).transpose()?.filter(|turn| turn.usage.is_none()) else { return Ok(None) };
+    turn.usage = Some(usage);
+    if let Some(summary) = &mut turn.summary {
+        Arc::make_mut(summary).usage = Some(usage);
+    }
+    db.prepare_cached("UPDATE finished_turns SET data=? WHERE session=? AND next_block=?")?.execute((to_record(&turn)?, session.0, end))?;
+    Ok(Some(turn))
+}
+
 pub(crate) fn at(db: &Connection, session: SessionId, block: BlockId) -> Result<Option<TurnRecord>> {
     let found =
         db.prepare_cached("SELECT first_block,next_block,data FROM finished_turns WHERE session=? AND next_block>? ORDER BY next_block LIMIT 1")?.query_row((session.0, block.0), |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?, r.get::<_, Vec<u8>>(2)?))).optional()?;

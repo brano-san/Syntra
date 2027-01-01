@@ -1,4 +1,4 @@
-use syntra_core::event::{ApprovalChoice, ApprovalOption, WorkerKind};
+use syntra_core::event::{ApprovalChoice, ApprovalOption, ApprovalRequest, ApprovalSubject, ProviderKind, WorkerKind};
 use syntra_core::phrase;
 use syntra_core::command::PermissionMode;
 use syntra_core::target::Target;
@@ -594,8 +594,8 @@ impl Lang {
         };
         self.pick(&label).into_owned()
     }
-    pub fn provider_permission(self, acp: bool, mode: PermissionMode) -> &'static str {
-        if acp && mode == PermissionMode::Ask {
+    pub fn provider_permission(self, provider: ProviderKind, mode: PermissionMode) -> &'static str {
+        if provider.uses_cli_policy() && provider != ProviderKind::Kimi && mode == PermissionMode::Ask {
             if self.0 {
                 "По правилам CLI"
             } else {
@@ -615,6 +615,33 @@ impl Lang {
             PermissionMode::Plan => Plan,
         })
     }
+    pub fn offer_button(self, provider: Option<ProviderKind>, request: &ApprovalRequest, option: &ApprovalOption) -> String {
+        if provider != Some(ProviderKind::Kimi) {
+            return self.approval_button(option);
+        }
+        let own = option.detail.as_deref().map(str::trim).filter(|name| !name.is_empty());
+        if let Some(name) = own.filter(|_| plan(&request.subject).is_some()) {
+            let known = match name.to_ascii_lowercase().as_str() {
+                "approve" => phrase!("Approve", "Одобрить"),
+                "revise" => phrase!("Revise", "Доработать"),
+                "reject and exit" => phrase!("Reject and exit", "Отклонить и выйти"),
+                _ => return name.to_owned(),
+            };
+            return self.pick(known).into_owned();
+        }
+        if option.kind == ApprovalChoice::AllowSession {
+            let exact = match request.subject {
+                ApprovalSubject::Command { .. } => phrase!("Allow this exact command in this chat", "Разрешить именно эту команду в этом чате"),
+                ApprovalSubject::Edit { .. } => phrase!("Allow changes to this exact path in this chat", "Разрешить правки именно по этому пути в этом чате"),
+                _ => phrase!("Allow this exact action in this chat", "Разрешить именно это действие в этом чате"),
+            };
+            return self.pick(exact).into_owned();
+        }
+        let label = self.approval_button(option);
+        let repeated = request.options.iter().filter(|other| self.approval_button(other) == label).count() > 1;
+        own.filter(|_| repeated).map_or(label, str::to_owned)
+    }
+
     pub fn approval_button(self, option: &ApprovalOption) -> String {
         let label = match &option.kind {
             ApprovalChoice::AllowOnce => phrase!("Allow once", "Разрешить один раз"),
@@ -655,6 +682,24 @@ impl Lang {
             en
         }
     }
+    pub fn provider_permission_help(self, provider: ProviderKind, mode: PermissionMode) -> &'static str {
+        if provider != ProviderKind::Kimi {
+            return self.permission_help(mode);
+        }
+        let (en, ru) = match mode {
+            PermissionMode::Ask => ("Reads files and runs read-only commands. Asks before edits and other commands.", "Читает файлы и выполняет команды только для чтения. Спрашивает перед правками и другими командами."),
+            PermissionMode::Plan => ("Explores and proposes a plan. After you approve it, Kimi switches to Ask for approval.", "Изучает проект и предлагает план. После одобрения Kimi перейдёт в режим запроса разрешений."),
+            PermissionMode::Auto => ("Runs tools and edits without asking. Still asks questions, shows plans and confirms dangerous deletions.", "Запускает инструменты и правит файлы без запроса. Задаёт вопросы, показывает планы и подтверждает опасное удаление."),
+            PermissionMode::Full => ("Runs unattended. Kimi never asks, not even questions or plan approval.", "Работает без участия человека. Kimi ни о чём не спрашивает, даже вопросы и план."),
+            _ => return self.permission_help(mode),
+        };
+        if self.0 {
+            ru
+        } else {
+            en
+        }
+    }
+
     pub fn option(self, option: &ApprovalOption) -> String {
         let say = |text: &str| self.pick(text).into_owned();
         let detail = option.detail.as_deref();
@@ -682,6 +727,13 @@ impl Lang {
             Some(detail) => format!("{name} · {}", say(detail)),
             None => name,
         }
+    }
+}
+
+pub(crate) fn plan(subject: &ApprovalSubject) -> Option<&str> {
+    match subject {
+        ApprovalSubject::Tool { name, input } if name == "ExitPlanMode" && !input.trim().is_empty() && !input.trim_start().starts_with('{') => Some(input),
+        _ => None,
     }
 }
 

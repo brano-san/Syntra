@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 pub(super) const LINE_LIMIT: usize = 32 << 20;
 const POOL_LIMIT: usize = 64 << 20;
+const GROWTH: usize = 4 << 20;
 
 #[derive(Default)]
 struct LineAssembler {
@@ -14,12 +15,20 @@ struct LineAssembler {
 #[derive(Default)]
 pub(super) struct Lines {
     pipes: BTreeMap<ProcessId, LineAssembler>,
-    used: usize,
+    pub(super) used: usize,
 }
 
 impl Lines {
     pub fn open(&mut self, process: ProcessId) {
         self.pipes.entry(process).or_default();
+    }
+
+    fn trim(&mut self) {
+        for line in self.pipes.values_mut() {
+            let before = line.bytes.capacity();
+            line.bytes.shrink_to_fit();
+            self.used -= before - line.bytes.capacity();
+        }
     }
 
     fn reject(&mut self, process: ProcessId, shared: bool, emit: &mut impl FnMut(HostEvent)) {
@@ -57,7 +66,11 @@ impl Lines {
                 self.reject(process, false, &mut emit);
                 return;
             }
-            let extra = len.saturating_sub(line.capacity());
+            let mut extra = len.saturating_sub(line.capacity());
+            if self.used + extra > POOL_LIMIT {
+                self.trim();
+                extra = len.saturating_sub(self.pipes[&process].bytes.capacity());
+            }
             while self.used + extra > POOL_LIMIT {
                 let Some((&largest, _)) = self.pipes.iter().max_by_key(|(_, p)| p.bytes.len()) else { return };
                 self.reject(largest, true, &mut emit);
@@ -68,7 +81,9 @@ impl Lines {
             let Some(line) = self.pipes.get_mut(&process) else { return };
             let before = line.bytes.capacity();
             if extra > 0 {
-                let capacity = if final_part { len } else { len.next_multiple_of(4096).min(before + POOL_LIMIT - self.used) };
+                let free = POOL_LIMIT - self.used;
+                let spare = before.min(GROWTH).min(free / 8);
+                let capacity = if final_part { len } else { len.next_multiple_of(4096).max(before + spare).min(before + free) };
                 line.bytes.reserve_exact(capacity - line.bytes.len());
             }
             line.bytes.extend_from_slice(fragment);

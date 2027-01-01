@@ -112,6 +112,15 @@ fn copy_cells(cells: &[crate::markdown::Part], as_tsv: bool) -> String {
     result
 }
 
+fn document(body: &Body) -> Option<&str> {
+    match body {
+        Body::Assistant { text, .. } => Some(text.as_str()),
+        Body::Plan { proposal: Some(text), .. } => Some(text.as_ref()),
+        Body::Approval { request, .. } => crate::strings::plan(&request.subject),
+        _ => None,
+    }
+}
+
 impl TranscriptView {
     fn parsed(&self, block: &Block, text: &str) -> Rc<Markdown> {
         cache::parsed(self.id, block).unwrap_or_else(|| {
@@ -130,11 +139,7 @@ impl TranscriptView {
     }
 
     pub(super) fn table_text(&self, block: &Block, range: Range<usize>, tsv: bool) -> Option<String> {
-        let text = match &block.body {
-            Body::Assistant { text, .. } => text.as_str(),
-            Body::Plan { proposal: Some(text), .. } => text.as_ref(),
-            _ => return None,
-        };
+        let text = document(&block.body)?;
         let raw = text.get(range.clone())?;
         let doc = self.parsed(block, text);
         let belongs = |p: &crate::markdown::Part| matches!(p.kind, Kind::Cell { table, .. } if table == range.start);
@@ -167,18 +172,14 @@ impl Source {
         let russian = view.russian;
         let state = &view.interact;
         match &block.body {
-            Body::Assistant { .. } | Body::Plan { proposal: Some(_), .. } => {
+            Body::Assistant { .. } | Body::Plan { proposal: Some(_), .. } | Body::Approval { .. } => {
                 let (kind, range) = match self {
                     Self::Table(range) => return Some(Content::new(ContentType::Table, view.table_text(block, range, false)?.into())),
                     Self::Formula(range) => (ContentType::Formula, range),
                     Self::Code(range, language) => (ContentType::Code(language), range),
                     _ => return None,
                 };
-                let text = match &block.body {
-                    Body::Assistant { text, .. } => text.as_str(),
-                    Body::Plan { proposal: Some(text), .. } => text.as_ref(),
-                    _ => return None,
-                };
+                let text = document(&block.body)?;
                 let mapped = matches!(kind, ContentType::Code(_)).then(|| view.mapped_code(block, text, &range)).flatten();
                 let source = mapped.or_else(|| text.get(range).map(Arc::from))?;
                 Some(Content::new(kind, source))

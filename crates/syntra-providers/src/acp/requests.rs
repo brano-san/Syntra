@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 struct Pending {
     rpc: Value,
@@ -8,14 +9,27 @@ struct Pending {
     operation: Option<NativeId>,
     form: bool,
     options: Vec<ApprovalOption>,
+    turn: Option<NativeId>,
+    detached: bool,
+}
+
+pub(super) struct Offer {
+    pub scope: Scope,
+    pub subject: ApprovalSubject,
+    pub options: Vec<ApprovalOption>,
+    pub operation: Option<NativeId>,
+    pub shown: bool,
+    pub reason: Option<String>,
+    pub turn: Option<NativeId>,
+    pub detached: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Approvals {
     seen: Recent<Value>,
-    serial: u32,
+    pub(super) serial: Arc<AtomicU32>,
     active: HashMap<ApprovalId, Pending>,
-    queued: HashMap<Value, Option<NativeId>>,
+    queued: HashMap<Value, (Option<NativeId>, bool)>,
 }
 
 impl Approvals {
@@ -24,7 +38,7 @@ impl Approvals {
     }
 }
 
-fn invalid(id: &Value, code: i64) -> Vec<u8> {
+pub(super) fn invalid(id: &Value, code: i64) -> Vec<u8> {
     let message = match code {
         -32601 => "Method not found",
         -32800 => "Request cancelled",
@@ -33,7 +47,7 @@ fn invalid(id: &Value, code: i64) -> Vec<u8> {
     encode(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
 }
 
-fn cancelled(rpc: &Value, form: bool) -> Vec<u8> {
+pub(super) fn cancelled(rpc: &Value, form: bool) -> Vec<u8> {
     let result = if form { json!({"action":"cancel"}) } else { json!({"outcome":{"outcome":"cancelled"}}) };
     encode(json!({"jsonrpc":"2.0","id":rpc,"result":result}))
 }
@@ -63,7 +77,7 @@ fn options(params: &Value) -> Option<Vec<ApprovalOption>> {
     (choices.len() <= 8 && choices.iter().any(|o| matches!(o.kind, ApprovalChoice::Deny | ApprovalChoice::DenyAlways))).then_some(choices)
 }
 
-fn declined(rpc: &Value, params: &Value, form: bool) -> Vec<u8> {
+pub(super) fn declined(rpc: &Value, params: &Value, form: bool) -> Vec<u8> {
     if !form {
         let options = items(&params["options"]);
         if let Some(id) = options.iter().find(|o| o["kind"] == "reject_once").and_then(|o| identifier(field(o, "optionId"))).filter(|id| options.iter().filter(|o| field(o, "optionId") == *id).count() == 1) {
@@ -334,7 +348,7 @@ fn form_result(params: &Value, answers: Answers, extended: bool) -> Option<Value
 }
 
 impl AcpAdapter {
-    fn decline_request(&self, rpc: &Value, params: &Value, form: bool, out: &mut Outbox) {
+    pub(super) fn decline_request(&self, rpc: &Value, params: &Value, form: bool, out: &mut Outbox) {
         out.write_urgent(self.session, None, declined(rpc, params, form));
         self.emit(out, AgentEvent::Notice { severity: Severity::Warning, text: phrase!("Unsupported ACP request declined.", "Неподдерживаемый запрос ACP отклонён.").into(), detail: None });
     }
@@ -366,6 +380,10 @@ impl AcpAdapter {
             return;
         }
         self.remember_rpc(rpc, out);
+        if self.kimi.is_some() {
+            self.kimi_request(rpc, params, is_form, out);
+            return;
+        }
         if self.probe || !self.same_session(params) || self.turn.as_ref().is_none_or(|t| t.cancelling) {
             out.write_urgent(self.session, None, cancelled(rpc, is_form));
             return;
@@ -406,12 +424,7 @@ impl AcpAdapter {
             out.emit(self.session, scope, AgentEvent::Notice { severity: Severity::Warning, text, detail: None });
             return;
         };
-        let Some(serial) = self.approvals.serial.checked_add(1) else {
-            self.disconnect(DisconnectReason::ProtocolError, LIMIT, out);
-            return;
-        };
-        self.approvals.serial = serial;
-        let id = ApprovalId { connection: self.connection, serial };
+        let Some(id) = self.next_approval(out) else { return };
         let reason = if is_form {
             params["message"].as_str().map(str::to_owned)
         } else {
@@ -419,7 +432,25 @@ impl AcpAdapter {
             self.turn.as_ref().and_then(|turn| turn.tools.get(raw)).and_then(|current| reason(current, &subject))
         };
         let request = ApprovalRequest { id, subject, operation: operation.clone(), blocking: true, options: options.clone(), reason };
-        self.approvals.active.insert(id, Pending { rpc: rpc.clone(), scope: scope.clone(), digest: tools::digest(params), params: if is_form { params.clone() } else { Value::Null }, operation, form: is_form, options });
+        self.approvals
+            .active
+            .insert(id, Pending { rpc: rpc.clone(), scope: scope.clone(), digest: tools::digest(params), params: if is_form { params.clone() } else { Value::Null }, operation, form: is_form, options, turn: self.turn.as_ref().map(|t| t.id.clone()), detached: false });
+        out.emit(self.session, scope, AgentEvent::ApprovalRequested(request))
+    }
+
+    fn next_approval(&mut self, out: &mut Outbox) -> Option<ApprovalId> {
+        let Ok(last) = self.approvals.serial.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |serial| serial.checked_add(1)) else {
+            self.disconnect(DisconnectReason::ProtocolError, LIMIT, out);
+            return None;
+        };
+        Some(ApprovalId { connection: self.connection, serial: last + 1 })
+    }
+
+    pub(super) fn offer(&mut self, rpc: &Value, params: &Value, form: bool, offer: Offer, out: &mut Outbox) {
+        let Some(id) = self.next_approval(out) else { return };
+        let Offer { scope, subject, options, operation, shown, reason, turn, detached } = offer;
+        let request = ApprovalRequest { id, subject, operation: operation.clone().filter(|_| shown), blocking: true, options: options.clone(), reason };
+        self.approvals.active.insert(id, Pending { rpc: rpc.clone(), scope: scope.clone(), digest: tools::digest(params), params: if form { params.clone() } else { Value::Null }, operation, form, options, turn, detached });
         out.emit(self.session, scope, AgentEvent::ApprovalRequested(request))
     }
 
@@ -458,7 +489,8 @@ impl AcpAdapter {
         };
         let (resolution, result) = match &choice.kind {
             ApprovalChoice::Answer => {
-                let Some(content) = form_result(&p.params, answers, self.google.is_some()) else {
+                let content = if self.kimi.is_some() { kimi::forms::reply(&p.params, &answers) } else { form_result(&p.params, answers, self.google.is_some()) };
+                let Some(content) = content else {
                     self.reject(out, None, RejectReason::Refused, Some(phrase!("Check the answers. Do not send secrets.", "Проверьте ответы. Не отправляйте секреты.")));
                     self.emit(out, AgentEvent::ApprovalReplyFailed { id, retryable: true });
                     return;
@@ -467,7 +499,7 @@ impl AcpAdapter {
             }
             ApprovalChoice::Deny if p.form => (ApprovalResolution::Denied, json!({"action":"decline"})),
             kind => {
-                let resolution = if *kind == ApprovalChoice::AllowOnce { ApprovalResolution::Allowed } else { ApprovalResolution::Denied };
+                let resolution = if matches!(kind, ApprovalChoice::AllowOnce | ApprovalChoice::AllowSession) { ApprovalResolution::Allowed } else { ApprovalResolution::Denied };
                 (resolution, json!({"outcome":{"outcome":"selected","optionId":option}}))
             }
         };
@@ -476,12 +508,15 @@ impl AcpAdapter {
             if let Some(tool) = self.turn.as_mut().and_then(|turn| turn.tools.values_mut().find(|tool| Some(&tool.key) == p.operation.as_ref())) {
                 tool.denied = true
             }
+            if let (Some(kimi), Some(key)) = (self.kimi.as_mut(), &p.operation) {
+                kimi.denied(key);
+            }
         }
         let bytes = encode(json!({"jsonrpc":"2.0","id":p.rpc,"result":result}));
         self.remember_rpc(&p.rpc, out);
-        self.approvals.queued.insert(p.rpc.clone(), p.operation);
+        self.approvals.queued.insert(p.rpc.clone(), (p.operation, p.detached));
         out.emit(self.session, p.scope.clone(), AgentEvent::ApprovalResolved { id, resolution });
-        out.write_scoped(self.session, p.scope, self.turn.as_ref().map(|t| t.id.clone()), Some((id, ReplyKey::Acp(p.rpc))), bytes)
+        out.write_scoped(self.session, p.scope, p.turn, Some((id, ReplyKey::Acp(p.rpc))), bytes)
     }
 
     pub(super) fn withdraw(&mut self, rpc: &Value, out: &mut Outbox) {
@@ -499,15 +534,15 @@ impl AcpAdapter {
     }
 
     pub(super) fn tool_closed(&mut self, key: &NativeId, out: &mut Outbox) {
-        let ids = self.approvals.active.values().filter(|p| p.operation.as_ref() == Some(key)).map(|p| &p.rpc).chain(self.approvals.queued.iter().filter_map(|(rpc, op)| (op.as_ref() == Some(key)).then_some(rpc))).cloned().collect::<Vec<_>>();
+        let ids = self.approvals.active.values().filter(|p| p.operation.as_ref() == Some(key)).map(|p| &p.rpc).chain(self.approvals.queued.iter().filter_map(|(rpc, (op, _))| (op.as_ref() == Some(key)).then_some(rpc))).cloned().collect::<Vec<_>>();
         for id in ids {
             self.withdraw(&id, out)
         }
     }
 
     pub(super) fn cancel_requests(&mut self, notify: bool, out: &mut Outbox) {
-        out.withdrawn.extend(self.approvals.queued.drain().map(|(rpc, _)| ReplyKey::Acp(rpc)));
-        for (id, p) in self.approvals.active.drain() {
+        out.withdrawn.extend(self.approvals.queued.extract_if(|_, (_, detached)| self.closed || !*detached).map(|(rpc, _)| ReplyKey::Acp(rpc)));
+        for (id, p) in self.approvals.active.extract_if(|_, p| self.closed || !p.detached) {
             out.emit(self.session, p.scope, AgentEvent::ApprovalResolved { id, resolution: ApprovalResolution::Withdrawn });
             if notify {
                 out.write_urgent(self.session, None, cancelled(&p.rpc, p.form));

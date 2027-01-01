@@ -98,7 +98,7 @@ impl Roots {
         Self::at(home, format, &base, port, cancel)
     }
 
-    fn slice(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, range: std::ops::Range<u64>, size: u64) -> Result<Vec<u8>> {
+    pub(super) fn slice(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, range: std::ops::Range<u64>, size: u64) -> Result<Vec<u8>> {
         let file = self.file(relative);
         let mut data = Vec::new();
         while range.start + (data.len() as u64) < range.end {
@@ -117,7 +117,7 @@ impl Roots {
         Ok(data)
     }
 
-    fn session_files(&self, port: &dyn WorkPort, cancel: &Cancellation, session: &NativeId) -> Result<(Vec<String>, bool)> {
+    pub(super) fn session_files(&self, port: &dyn WorkPort, cancel: &Cancellation, session: &NativeId) -> Result<(Vec<String>, bool)> {
         let suffix = self.format.suffix(session.as_str());
         let mut folders: Vec<String> = self.format.location().2.iter().map(|s| s.to_string()).collect();
         let mut found = Vec::new();
@@ -155,7 +155,15 @@ impl Roots {
                     if !self.format.discover(&relative, entry.directory) {
                         continue;
                     }
-                    if entry.directory {
+                    if self.format == Format::Kimi && entry.directory {
+                        let journal = format!("{relative}/{suffix}");
+                        match self.verify(port, cancel, &journal, false) {
+                            Ok(_) => found.push(journal),
+                            Err(Error::Host(e)) if e.kind == HostErrorKind::NotFound => {}
+                            Err(error) if interrupted(&error) => return Err(error),
+                            Err(_) => complete = false,
+                        }
+                    } else if entry.directory {
                         folders.push(relative);
                     } else if relative.ends_with(&suffix) {
                         found.push(relative);

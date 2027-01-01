@@ -22,6 +22,24 @@ fn continuously_changed_roots_take_turns() {
 }
 
 #[test]
+fn a_cancel_inside_git_does_not_hide_every_copy_of_the_repository() {
+    let sandbox = std::env::temp_dir().join(format!("syntra-copies-{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
+    let (root, copy) = (sandbox.join("main"), sandbox.join("main-copy"));
+    fs::create_dir_all(&root).unwrap();
+    let git = |args: &[&str]| std::process::Command::new("git").current_dir(&root).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).output().unwrap().status.success();
+    assert!(git(&["init", "--quiet"]) && git(&["commit", "--quiet", "--allow-empty", "-m", "base"]));
+    assert!(git(&["worktree", "add", "--quiet", "--no-checkout", "-b", "copy", "../main-copy"]));
+    let admin = root.join(".git/worktrees/main-copy");
+    fs::write(admin.join("commondir"), "").unwrap();
+    assert!(!git(&["worktree", "list"]));
+    let error = copies::left_behind(root.to_str().unwrap(), &copy, Some("copy"), false, HostError::cancelled());
+    assert_eq!(error.message, "Git worktree unfinished");
+    assert!(git(&["worktree", "list"]));
+    assert!(worktrees::unwritten(&copy) && !worktrees::unwritten(&root));
+    fs::remove_dir_all(&sandbox).unwrap();
+}
+
+#[test]
 fn slow_scans_and_errors_throttle_dirty_notifications() {
     let cost = Duration::from_secs(2);
     let schedule = Schedule::after(cost, true, false, None);

@@ -187,6 +187,12 @@ The Windows text provider uses the same unicode-segmentation package (MIT OR Apa
 
 [Process ownership decision](providers/antigravity-server.md) and [coverage matrix](providers/antigravity.md). Keep the existing identity for serialized settings and store keys. The dedicated adapter uses the existing ACP implementation. The lab adds the workspace's own `syntra-providers` as a development dependency solely to run the real adapter against isolated subprocesses. No third-party package or new license is introduced.
 
+## Kimi Code · 2027-01-01
+
+[Process model, rejected interfaces and account rules](providers/kimi.md). Keep the serialized ACP identity so existing settings and chats still load. Use only `kimi acp`: it is the interface Kimi documents for embedding, it owns the sign-in and it needs no server. Share one process per environment because a process per chat costs about 275 MB each. Start it on first use and keep it for two minutes after an account check.
+
+Do not show subscription limits. The CLI exposes them only through a local route it calls unstable. Do not resume Kimi chats automatically after a limit, because the subscription covers personal interactive use. No new dependency.
+
 ## Notification gallery · 2027-01-01
 
 The Windows-only tests of `syntra-ui` use the workspace's MIT-licensed `syntra-windows` as a development dependency. Its offscreen Direct3D renderer exercises the production UI with synthetic events without exposing a gallery or test hooks in the shipping app. This adds no third-party package.

@@ -23,6 +23,11 @@ impl Command {
             format!("/{name}")
         }
     }
+    pub fn help<'a>(&self, chat: &'a Chat) -> Option<&'a CommandHelp> {
+        let Self::Provider(_, name) = self else { return None };
+        chat.command_help.iter().find(|help| help.name == *name && !(help.description.trim().is_empty() && help.hint.trim().is_empty()))
+    }
+
     pub fn detail(&self, l: Lang, provider: ProviderKind) -> &'static str {
         match self {
             Self::Local(_, label, _) | Self::Claude(_, label) => l.t(*label),
@@ -58,22 +63,24 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
     let codex = chat.meta.provider == ProviderKind::Codex;
     let zcode = chat.meta.provider == ProviderKind::ZCode;
     let qwen = chat.meta.provider == ProviderKind::Qwen;
+    let kimi = chat.meta.provider == ProviderKind::Kimi;
+    let full = codex || chat.meta.provider == ProviderKind::Claude;
     if qwen && chat.status.link == Link::Ready && chat.status.ready.as_ref().is_some_and(|r| r.capabilities.fork_at_turn) && chat.status.turn.is_none() && chat.blocks > 0 {
         add("branch", L::ForkAt, Action::Disabled);
         add("rewind", L::RewindAt, Action::Disabled);
     }
     add("new", L::New, Action::New(pane));
     add("model", L::Model, Action::Open(Panel::Select(session, Selector::Effort)));
-    if !acp && (!qwen || chat.applied().effort.is_some()) {
+    if !acp && (!(qwen || kimi) || chat.applied().effort.is_some()) {
         add("effort", L::Effort, Action::Open(Panel::Select(session, Selector::Effort)));
     }
     add("permissions", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
-    if !acp && !zcode && !qwen && !opencode {
+    if full {
         add("btw", L::SideQuestion, Action::Side(session, side::Op::Open));
         add("usage", L::Quota, Action::Open(Panel::Quota));
     }
     add("config", L::Settings, Action::Open(Panel::Settings));
-    if !acp && !zcode && !qwen && !opencode {
+    if full {
         add("fast", L::FastUsage, Action::Open(Panel::Select(session, Selector::Effort)));
     }
     add("theme", L::Theme, Action::OpenSettings(preferences::Page::Appearance));
@@ -129,7 +136,7 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
             }
             add("mention", L::MentionFiles, Action::Prefill(session, "@".into()));
             add("pwd", L::SlashPath, Action::Open(Panel::Commands(session, Listing::Path)));
-        } else if zcode || qwen {
+        } else if zcode || qwen || kimi {
             add("agents", L::SlashAgents, super::native::Report::Agents.open(session));
             add("mention", L::MentionFiles, Action::Prefill(session, "@".into()));
         } else {
@@ -160,7 +167,7 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
     }
     if !acp {
         super::native::extend(chat, pane, l, query, &mut list);
-        if !zcode && !qwen && !opencode {
+        if full {
             super::external::extend(chat, l, query, &mut list);
         }
     }
@@ -168,7 +175,8 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
         list.push(Command::Provider(conn, "compact".into()));
     }
     if let Some((conn, names)) = chat.commands.as_ref().filter(|(conn, _)| chat.status.connection == Some(*conn) && chat.status.link == Link::Ready) {
-        for name in names.iter().filter(|name| name.to_lowercase().starts_with(query)) {
+        let described = |name: &str| !query.is_empty() && chat.command_help.iter().any(|help| help.name == name && help.description.to_lowercase().contains(query));
+        for name in names.iter().filter(|name| name.to_lowercase().starts_with(query) || name.split([':', '.']).skip(1).any(|part| part.to_lowercase().starts_with(query)) || described(name)) {
             if !list.iter().any(|cmd| cmd.name() == name)
                 && (if codex {
                     name.starts_with('$')
@@ -178,6 +186,8 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
                     name == "compact"
                 } else if opencode {
                     name == "compact" || syntra_core::command::opencode_command_name(name)
+                } else if kimi {
+                    syntra_core::command::kimi_command_name(name)
                 } else if acp {
                     syntra_core::command::acp_slash_allowed(name)
                 } else {
