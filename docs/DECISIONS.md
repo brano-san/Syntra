@@ -218,3 +218,9 @@ All scrollable areas share the critically damped spring in `crates/syntra-ui/src
 A draft that does not fit the message field no longer wraps around the expand button. The cutout followed the scroll offset and changed the line breaks of visible text on every animated frame, so the column under the button now stays free for the full height.
 
 Touchpad movement, scrollbar dragging and jumps stay immediate. No dependency and no new setting were added, "Reduce motion" also covers scrolling. [Parameters, comparison and rules](design/scrolling.md).
+
+## Debug symbols in local builds · 2027-01-02
+
+The dev profile no longer writes line tables. Every integration test is a separate program with its own symbol file, and about 220 of them took 37 GB in one working copy. The same set now takes 19 GB. Dropping symbols only for dependencies saved 17% of a symbol file, dropping all of them saved 70%.
+
+Panic messages still name the file and line. Backtraces lose line numbers. Set `CARGO_PROFILE_DEV_DEBUG=line-tables-only` for a debugging session. Release builds are unchanged.
