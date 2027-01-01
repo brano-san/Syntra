@@ -3,6 +3,8 @@ use syntra_ui::effect::CliHistory;
 #[cfg(test)]
 mod tests;
 
+const RECENT: Duration = Duration::from_secs(120);
+
 struct Cached {
     profile: u64,
     format: Format,
@@ -17,7 +19,7 @@ struct Cached {
 #[derive(Default)]
 pub(crate) struct PreviewCache {
     entries: HashMap<TargetPath, Cached>,
-    zcode: HashMap<TargetPath, RecentListing>,
+    recent: HashMap<TargetPath, RecentListing>,
     bytes: usize,
 }
 
@@ -26,25 +28,38 @@ pub(super) fn weight(row: &Preview) -> usize {
 }
 
 struct RecentListing {
+    format: Format,
     launcher: Option<String>,
     profile: u64,
     at: Instant,
-    listing: Listing,
+    listing: Result<Listing>,
     bytes: usize,
 }
 
 impl PreviewCache {
-    pub(super) fn zcode_scan(&mut self, roots: &Roots, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Listing> {
-        self.zcode.retain(|_, entry| entry.at.elapsed() < Duration::from_secs(30));
-        if let Some(entry) = self.zcode.get(&roots.root).filter(|entry| entry.launcher == roots.launcher && entry.profile == roots.profile) {
-            return Ok(entry.listing.clone());
+    pub(super) fn recent_listing(&mut self, roots: &Roots, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Listing> {
+        self.recent.retain(|_, entry| entry.at.elapsed() < RECENT);
+        if let Some(entry) = self.recent.get(&roots.root).filter(|entry| entry.format == roots.format && entry.launcher == roots.launcher && entry.profile == roots.profile) {
+            return entry.listing.clone();
         }
-        let listing = roots.zcode_listing(port, cancel, None)?;
-        let bytes = listing.rows.iter().map(|row| weight(row)).sum::<usize>() + 512;
-        if self.zcode.len() < 16 && self.zcode.values().map(|entry| entry.bytes).sum::<usize>() + bytes <= MAX_LIST_BYTES / 4 {
-            self.zcode.insert(roots.root.clone(), RecentListing { launcher: roots.launcher.clone(), profile: roots.profile, at: Instant::now(), listing: listing.clone(), bytes });
+        let listing = match roots.format {
+            Format::Antigravity => roots.antigravity_listing(port, cancel, &mut ScanBudget::default()),
+            _ => roots.zcode_listing(port, cancel, None),
+        };
+        if listing.as_ref().is_err_and(interrupted) {
+            return listing;
         }
-        Ok(listing)
+        self.recent.remove(&roots.root);
+        let bytes = listing.iter().flat_map(|listing| &listing.rows).map(|row| weight(row)).sum::<usize>() + 512;
+        if self.recent.len() < 16 && self.recent.values().map(|entry| entry.bytes).sum::<usize>() + bytes <= MAX_LIST_BYTES / 4 {
+            self.recent.insert(roots.root.clone(), RecentListing { format: roots.format, launcher: roots.launcher.clone(), profile: roots.profile, at: Instant::now(), listing: listing.clone(), bytes });
+        }
+        listing
+    }
+
+    fn known_failure(&self, target: &Target, provider: ProviderKind) -> bool {
+        let Capability::Local { format, .. } = capability(provider) else { return false };
+        self.recent.iter().any(|(root, entry)| &root.target == target && entry.format == format && entry.at.elapsed() < RECENT && entry.listing.is_err())
     }
 
     fn retain_seen(&mut self) {
@@ -152,6 +167,7 @@ impl Discovery {
         let mut groups = Vec::new();
         let mut seen = HashSet::new();
         let mut failure = None;
+        let mut failed = Vec::new();
         for home in &self.homes {
             let target = &home.target;
             let folders: HashMap<_, _> = workspaces.iter().filter(|w| &w.root.target == target).map(|w| (normalized(target, &w.root.path), w)).collect();
@@ -160,6 +176,7 @@ impl Discovery {
                 if budget.exhausted() {
                     break;
                 }
+                let repeated = budget.cache.as_ref().is_some_and(|cache| cache.known_failure(target, provider));
                 let result = Roots::new(home.clone(), provider, port, cancel).and_then(|roots| roots.with_launcher(self.launchers.get(&(target.clone(), provider)).cloned()).scan_matching(port, cancel, None, &mut budget));
                 let listing = match result {
                     Ok(listing) => listing,
@@ -170,7 +187,11 @@ impl Discovery {
                     }
                     Err(Error::Host(e)) if e.kind == HostErrorKind::NotFound => continue,
                     Err(error) => {
-                        failure = Some(error);
+                        failed.extend(folders.values().min_by_key(|w| w.id).map(|&workspace| CliHistory { workspace: workspace.clone(), provider, listing: Listing { unreadable: 1, unavailable: 1, ..Default::default() } }));
+                        let signed_out = provider == ProviderKind::ANTIGRAVITY && matches!(&error, Error::Host(e) if e.kind == HostErrorKind::PermissionDenied);
+                        if !repeated && !signed_out {
+                            failure = Some(if matches!(provider, ProviderKind::ZCode | ProviderKind::ANTIGRAVITY) { error.context(&format!("{}:", provider.label())) } else { error });
+                        }
                         continue;
                     }
                 };
@@ -196,9 +217,9 @@ impl Discovery {
             }
         }
         for group in &mut groups {
-            group.listing.unreadable += u32::from(failure.is_some());
             group.listing.truncated |= budget.exhausted();
         }
+        groups.extend(failed);
         cache.retain_seen();
         groups.sort_by_key(|g| (std::cmp::Reverse(g.listing.rows.first().map(|row| row.at_ms)), g.workspace.id, g.provider));
         Ok(groups)

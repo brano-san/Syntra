@@ -388,7 +388,7 @@ fn zcode_history_stays_on_target_and_rechecks_source_before_import() {
     files.files.lock().unwrap().extend([("/home/dev/.zcode/cli".into(), String::new()), ("listing".into(), listing(2)), ("messages".into(), messages.to_string())]);
     let roots = Roots::new(home, ProviderKind::ZCode, &files, &cancel).unwrap().with_launcher(Some("/opt/zcode.cjs".into()));
     let mut cache = PreviewCache::default();
-    let first = cache.zcode_scan(&roots, &files, &cancel).unwrap();
+    let first = cache.recent_listing(&roots, &files, &cancel).unwrap();
     let row = roots.scan(&files, &cancel).unwrap().rows.remove(0);
     let (archive, stamp) = roots.load(&files, &cancel, &row).unwrap();
     assert_eq!(stamp.relative, format!("session/{SESSION}"));
@@ -397,7 +397,7 @@ fn zcode_history_stays_on_target_and_rechecks_source_before_import() {
     let comparison = roots.compare(&files, &cancel, SessionId(1), &archive.preview.source, Some(&stamp)).unwrap();
     assert_eq!(comparison.difference, syntra_core::history::Difference::Identical);
     files.files.lock().unwrap().insert("listing".into(), listing(3));
-    assert_eq!(cache.zcode_scan(&roots, &files, &cancel).unwrap(), first);
+    assert_eq!(cache.recent_listing(&roots, &files, &cancel).unwrap(), first);
     assert_ne!(roots.scan(&files, &cancel).unwrap(), first);
     assert!(matches!(roots.load(&files, &cancel, &row), Err(Error::Busy)));
 }
