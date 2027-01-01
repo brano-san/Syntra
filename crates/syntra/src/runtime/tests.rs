@@ -53,6 +53,7 @@ struct Log {
     history_blocks: Mutex<Vec<Arc<Block>>>,
     history_growing: AtomicBool,
     session_file: Mutex<Option<String>>,
+    usage_unsupported: AtomicBool,
     session_copies: AtomicUsize,
     session_modified: AtomicUsize,
 }
@@ -239,7 +240,7 @@ impl Adapter for Fake {
                 cwd: "/".into(),
                 executable: None,
                 provider_version: None,
-                capabilities: Capabilities { steer: true, interrupt: true, fork: true, resume: self.account_tag().is_some(), ..Default::default() },
+                capabilities: Capabilities { steer: true, interrupt: true, fork: true, resume: self.account_tag().is_some(), quota_read: !self.log.usage_unsupported.load(Ordering::Acquire), ..Default::default() },
             }),
         );
     }

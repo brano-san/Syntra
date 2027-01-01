@@ -41,6 +41,7 @@ impl Features {
         self.audio = capabilities["promptCapabilities"]["audio"] == true;
         self.embedded = capabilities["promptCapabilities"]["embeddedContext"] == true;
         caps.images = capabilities["promptCapabilities"]["image"] == true;
+        caps.quota_read = true;
         caps.steer = agent["version"] == "1.6.7";
         out.version = agent["version"].as_str().map(str::to_string);
         true

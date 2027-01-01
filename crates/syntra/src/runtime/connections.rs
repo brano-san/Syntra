@@ -109,6 +109,10 @@ impl Process {
         }
     }
 
+    pub(super) fn reports_usage(&self) -> bool {
+        matches!(&self.setup, ProviderSetup::Ready { capabilities, .. } if capabilities.quota_read)
+    }
+
     pub(super) fn can_refresh(&self) -> bool {
         self.reusable() && self.executable.is_some() && (self.initialized || self.scope.provider == ProviderKind::Codex)
     }
