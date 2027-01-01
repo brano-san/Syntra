@@ -508,7 +508,7 @@ impl App {
                 } else {
                     Selection { old: line.after.is_none(), first, last: first }
                 };
-                view.position = Some((i, p.scroll));
+                view.position = Some((i, p.scroll.offset()));
                 view.stage = Stage::Confirm(diff.clone(), selection);
             }
             (Stage::Confirm(diff, selection), Step::Extend) => view.stage = Stage::Lines(diff.clone(), Some(*selection)),
@@ -568,7 +568,7 @@ impl App {
                     self.show(Panel::Diff(Arc::new(next)), Rect::default());
                     if let (Some(popup), Some((line, scroll))) = (&mut self.popup, position) {
                         popup.selected = popup.entries.iter().position(|row| row.action == Action::Diff(popup.field, Step::Line(line))).unwrap_or(popup.selected);
-                        popup.scroll = scroll;
+                        popup.scroll.jump(scroll);
                         popup.reveal = false;
                     }
                     return;

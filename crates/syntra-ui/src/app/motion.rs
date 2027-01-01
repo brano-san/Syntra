@@ -386,7 +386,6 @@ impl WorkingRows {
 #[derive(Default)]
 pub(super) struct StripMotion {
     slots: Vec<Slot>,
-    offset: Tween,
     selection: Tween,
     active: Option<TabId>,
     viewport: f32,
@@ -423,7 +422,7 @@ impl Rail {
         let animate = ui.animate && !dragging && motion.viewport == self.strip.w;
         motion.viewport = self.strip.w;
         motion.sync_slots(pane, width, animate, k);
-        let offset = motion.offset.step(ui, self.offset, SELECTION, animate);
+        let offset = self.scroll.offset();
         let mut x = viewport.x - offset;
         let mut selected = None;
         let mut moving = false;

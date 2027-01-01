@@ -112,7 +112,7 @@ fn expand_table_and_restore_document_without_losing_draft() {
     s.ctrl('0');
     s.resize(980, 740, 1.25);
     s.shot("expanded-table-125");
-    s.wheel(syntra_gfx::render::Rect::new(300., 200., 400., 400.), -220.);
+    s.wheel(syntra_gfx::render::Rect::new(300., 200., 400., 400.), -220. / 82.5);
     s.shot("expanded-table-sticky");
     s.resize(1366, 768, 1.);
     s.key(Key::Escape, Mods::NONE);
@@ -291,7 +291,7 @@ fn oversized_table_scrolls_inside_the_modal() {
     s.wait_text("v1095");
     s.shot("table-oversized-find");
     s.key(Key::Escape, Mods::NONE);
-    s.wheel(panel, 240.);
+    s.wheel(panel, 240. / 66.);
     assert_eq!(panel, s.node(Role::Dialog, "Table").bounds);
     s.key(Key::Escape, Mods::NONE);
     s.node(Role::Button, "Expand table");

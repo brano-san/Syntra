@@ -117,7 +117,7 @@ fn operation_overlay_uses_exact_stream_ranges_and_preserves_sibling_diffs() {
     let first = Arc::make_mut(&mut group.operations[0]);
     first.result.changes = ["one.rs", "two.rs"].map(|file| FileChange { path: file.into(), moved_to: None, kind: ChangeKind::Modify, added: 1, removed: 1, diff: Some("@@ -1 +1 @@\n-a\n+b\n".into()) }).into();
     let t = Test::new(vec![block(0, Body::Work(group))]);
-    let context = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: "", images: &[], leaves: &[] };
+    let context = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: "", images: &[], leaves: &[], wheel: Default::default() };
     let block = t.doc.block(BlockId(0)).unwrap();
     let stream = expanded::Source::Field(operation(0, OperationField::Output, 0), Some(14..30));
     assert_eq!(&*stream.resolve(block, &context, &t.view).unwrap().source, "all tests passed");

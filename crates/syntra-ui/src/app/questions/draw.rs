@@ -148,8 +148,8 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
     ui.gfx.dl.round_rect(area, p.raised.alpha(255), 12. * k);
     ui.gfx.dl.outline(area, p.outline, 12. * k, k);
     let body = Rect::new(area.x + 12. * k, area.y + head, w, (height - head - foot - 4. * k).max(1.));
-    let max_scroll = (content - body.h).max(0.);
-    panel.max_scroll = max_scroll;
+    card.scroll.layout(content, body.h);
+    let max_scroll = card.scroll.max();
     panel.step = body.h * 0.75;
     let mut top = 0.;
     let mut active = None;
@@ -158,14 +158,15 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
             let cursor = card.fields[row.index].editor.draft.cursor;
             active = Some((block, row.index, cursor, top, row.h, body.h));
             if panel.active_field != active {
-                card.scroll = card.scroll.max(top + row.h - body.h).min(top);
+                card.scroll.reveal(top, top + row.h);
             }
             break;
         }
         top += row.h;
     }
     panel.active_field = active;
-    card.scroll = card.scroll.clamp(0., max_scroll);
+    card.scroll.advance(ui);
+    let scrolled = card.scroll.offset();
     let mut right = area.right() - 5. * k;
     for (op, label, symbol, visible) in [
         (Op::Dismiss, ui.say("Dismiss question", "Скрыть вопрос"), "×", true),
@@ -212,7 +213,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
     sf.clip(Some(old.map_or(body, |prev| overlap(prev, body))));
     let start = ui.gfx.dl.instances.len();
     let line = ui.line_height(Style::Control);
-    let mut y = body.y - card.scroll;
+    let mut y = body.y - scrolled;
     for row in rows {
         let r = Rect::new(body.x, y, w, row.h);
         y += row.h;
@@ -299,7 +300,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface,
     sf.clip(old);
     if max_scroll > 0. {
         let h = (body.h * body.h / content).max(12. * k).min(body.h);
-        ui.gfx.dl.round_rect(Rect::new(area.right() - 9. * k, body.y + (body.h - h) * card.scroll / max_scroll, 3. * k, h), p.decoration, 2. * k);
+        ui.gfx.dl.round_rect(Rect::new(area.right() - 9. * k, body.y + (body.h - h) * scrolled / max_scroll, 3. * k, h), p.decoration, 2. * k);
     }
     let mut right = area.right() - 10. * k;
     let short = area.w < 352. * k;

@@ -151,7 +151,7 @@ impl App {
             editor,
             entries: vec![],
             selected: 0,
-            scroll: 0.,
+            scroll: Scroller::default(),
             reveal: true,
             shown: None,
             drawn: 0..usize::MAX,
@@ -168,7 +168,7 @@ impl App {
             self.effects.push(Effect::LoadTurnUsage { session, block, request: popup.field });
         }
         if let Panel::Turn(review) = &popup.kind {
-            self.effects.push(Effect::InspectTurn { session: review.id, block: review.block, request: popup.field, native: review.native, russian: self.lang().0, rewind: review.rewind });
+            self.effects.push(Effect::InspectTurn { session: review.id, block: review.block, request: popup.field, native: review.native, russian: self.lang().0, rewind: review.rewind, latest: review.latest });
         }
         if matches!(popup.kind, Panel::Compare(..)) {
             self.begin_comparison(&mut popup);
@@ -1440,19 +1440,21 @@ impl App {
         if let Some(chat) = providers {
             let p = chat.meta.provider;
             if models::chat_catalogue(&self.setup, chat).is_empty() {
-                pop.provider_scroll.entry(p).or_insert(pop.scroll);
+                pop.provider_scroll.entry(p).or_insert(pop.scroll.offset());
             } else if let Some(saved) = pop.provider_scroll.remove(&p) {
-                pop.scroll = saved;
+                pop.scroll.jump(saved);
             }
         }
+        pop.scroll.layout(rows_h, viewport.h);
         if let Some(row) = pop.row_to_show() {
             let at = pop.row_index(row).saturating_sub(pinned) as f32 * line;
-            pop.scroll = pop.scroll.min(at).max(at + line - viewport.h);
+            pop.scroll.reveal(at, at + line);
         }
-        pop.scroll = pop.scroll.clamp(0., (rows_h - viewport.h).max(0.));
+        pop.scroll.advance(ui);
+        let scrolled = pop.scroll.offset();
         sf.clip(Some(viewport));
         let first = ui.gfx.dl.instances.len();
-        let mut y = viewport.y - pop.scroll;
+        let mut y = viewport.y - scrolled;
         let mut drawn = 0..0;
         let secondary = |item: &Item| matches!(item.decor, Decor::Secondary) || matches!(item.action, A::Disabled | A::Open(Panel::Settings) | A::OpenSettings(_) | A::Dismiss | A::CopyCommand(_) | A::Diff(_, diff::Step::Continue));
         let main_button = if matches!(pop.kind, Panel::Setup(_)) { pop.entries.iter().position(|item| !secondary(item)) } else { None };
@@ -1612,7 +1614,7 @@ impl App {
         sf.clip(None);
         if rows_h > viewport.h {
             let h = viewport.h * viewport.h / rows_h;
-            let thumb_bounds = Rect::new(r.right() - 5. * k, viewport.y + pop.scroll * viewport.h / rows_h, 3. * k, h);
+            let thumb_bounds = Rect::new(r.right() - 5. * k, viewport.y + scrolled * viewport.h / rows_h, 3. * k, h);
             ui.gfx.dl.round_rect(thumb_bounds, p.track, 2. * k);
             sf.feedback.scroll_thumb(ui, thumb_bounds, viewport.h, rows_h - viewport.h, Some(pop.field));
         }

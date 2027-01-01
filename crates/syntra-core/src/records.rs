@@ -56,7 +56,7 @@ pub struct HistoryBackup {
 
 impl SessionMeta {
     pub fn bind_external(&mut self, external: NativeId) {
-        if self.provider == ProviderKind::Qwen && self.external_id.is_none() && self.history.source.is_none() {
+        if self.provider == ProviderKind::Qwen && self.external_id.is_none() {
             Arc::make_mut(&mut self.history).qwen_native = true;
         }
         if self.external_id.is_none() && matches!(self.provider, ProviderKind::Claude | ProviderKind::ZCode) && self.history.source.is_none() && (self.history.forked_from.is_none() || self.history.branch.as_ref().is_some_and(|point| !point.native)) {

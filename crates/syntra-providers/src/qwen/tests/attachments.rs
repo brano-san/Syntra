@@ -33,9 +33,11 @@ fn project_references_use_cli_paths_with_raw_spaces_and_unicode() {
 
 #[test]
 fn model_media_requires_exact_capabilities_and_validates_actual_switch() {
-    for (path, mime) in [("/work/doc.pdf", "application/pdf"), ("/work/movie.mp4", "video/mp4"), ("/work/clip.wav", "audio/wav")] {
-        assert!(submit(&mut ready(), &[file(path, mime)], None).lines.is_empty());
-    }
+    let mut text_only = opening(spec());
+    let mut h = hello();
+    h["session"]["models"]["availableModels"][0]["_meta"]["modalities"] = json!({});
+    line(&mut text_only, h);
+    assert!(submit(&mut text_only, &[file("/work/a.png", "image/png")], None).lines.is_empty());
     let mut a = opening(spec());
     let mut h = hello();
     h["session"]["models"]["availableModels"][1]["_meta"] = json!({"modalities":{"audio":true}});
@@ -96,4 +98,29 @@ fn probe_reports_transport_while_session_validates_the_model() {
     let out = line(&mut a, h);
     assert!(out.events.iter().any(|e| matches!(&e.event,AgentEvent::Ready(r) if !r.capabilities.images)));
     assert!(submit(&mut a, &[file("/work/a.png", "image/png")], None).lines.is_empty());
+}
+
+#[test]
+fn project_media_the_model_cannot_take_is_sent_as_a_link_and_reported() {
+    let noted = |out: &Outbox| out.events.iter().any(|e| matches!(&e.event, AgentEvent::Notice { severity: Severity::Info, text, .. } if text == media::LINKED));
+    for (path, mime) in [("/work/doc.pdf", "application/pdf"), ("/work/movie.mp4", "video/mp4"), ("/work/clip.wav", "audio/wav")] {
+        let mut a = ready();
+        let out = submit(&mut a, &[file(path, mime)], None);
+        assert!(noted(&out));
+        let name = path.rsplit('/').next().unwrap();
+        assert_eq!(wire(&out)["body"]["prompt"][1], json!({"type":"resource_link","name":name,"mimeType":mime,"uri":format!("file://{path}")}));
+        assert!(submit(&mut ready(), &[file(&format!("/outside/{name}"), mime)], None).lines.is_empty());
+        let mut a = running();
+        a.stage_media("mid".into(), vec![(file(path, mime).source, vec![1])]);
+        assert!(cmd(&mut a, AgentCommand::Steer { turn: PROMPT.into(), message: "mid".into(), text: "see".into(), attachments: vec![file(path, mime)] }).lines.is_empty());
+    }
+    let pdf = file("/work/large.pdf", "application/pdf");
+    for (bytes, kind) in [(Some(6 << 20), "resource_link"), (None, "resource_link"), (Some(1 << 10), "resource")] {
+        let mut a = media_chat();
+        a.stage_media(PROMPT.into(), bytes.map(|n| (pdf.source.clone(), vec![1; n])).into_iter().collect());
+        let out = cmd(&mut a, AgentCommand::Send { message: PROMPT.into(), text: "caption".into(), attachments: vec![pdf.clone()], settings: ProviderSettings::default() });
+        assert_eq!(wire(&out)["body"]["prompt"][1]["type"], kind);
+        assert_eq!(noted(&out), kind == "resource_link");
+    }
+    assert!(!noted(&submit(&mut ready(), &[file("/work/a.rs", "application/octet-stream")], None)));
 }

@@ -318,7 +318,7 @@ impl Shell {
     fn startup_event(&self, event: &Event) -> bool {
         match event {
             Event::MouseDown { x, y, .. } | Event::MouseUp { x, y, .. } => matches!(self.app.hit_area(*x, *y), HitArea::Close | HitArea::Minimize | HitArea::Maximize),
-            Event::CloseRequested | Event::SessionEnding | Event::Visible(_) | Event::ThemeChanged { .. } | Event::ScaleChanged(_) | Event::Resized { .. } | Event::Contrast(_) | Event::ReducedMotion(_) | Event::Focus(_) => true,
+            Event::CloseRequested | Event::SessionEnding | Event::Visible(_) | Event::ThemeChanged { .. } | Event::ScaleChanged(_) | Event::Resized { .. } | Event::Contrast(_) | Event::ReducedMotion(_) | Event::WheelStep(_) | Event::Focus(_) => true,
             _ => false,
         }
     }

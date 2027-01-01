@@ -315,7 +315,8 @@ impl Engine {
         if let Some(pending) = s.pending.as_mut().filter(|p| matches!(s.meta.provider, ProviderKind::Antigravity | ProviderKind::Qwen) && !p.submission.attachments.is_empty()) {
             match pending.media {
                 MediaPreparation::Initial => {
-                    match self.pool.prepare_media(id, conn, &s.meta.root.target, &pending.submission.attachments) {
+                    let oversized = if s.meta.provider == ProviderKind::Qwen { work::Oversized::Link } else { work::Oversized::Reject };
+                    match self.pool.prepare_media(id, conn, &s.meta.root.target, &pending.submission.attachments, oversized) {
                         Ok(job) => pending.media = MediaPreparation::Reading(job),
                         Err(_) => self.cancel_unwritten_because(id, syntra_core::phrase!("Attachment checks are busy. Retry when file operations finish.", "Проверка вложений занята. Повторите после завершения операций с файлами.")),
                     }
@@ -904,6 +905,12 @@ impl Engine {
         }
     }
 
+    fn reopen_discarded(&mut self, conn: ConnectionId) {
+        if self.processes.get(&conn).is_some_and(|p| p.scope.provider == ProviderKind::Qwen) {
+            self.call(conn, |adapter, out| adapter.reopen_discarded(out));
+        }
+    }
+
     fn reject_unsent(&mut self, line: Line, reason: RejectReason, detail: &str) {
         let Some(id) = line.session else { return };
         if line.slash.as_deref() == Some("compact") && line.message.is_none() {
@@ -938,6 +945,7 @@ impl Engine {
                         s.state.approval_withdrawn(*approval);
                     }
                     self.decision(session, *approval, DecisionStep::Withdrawn);
+                    self.reopen_discarded(conn);
                     continue;
                 }
             }
@@ -983,6 +991,7 @@ impl Engine {
                             session.state.approval_withdrawn(approval);
                         }
                         self.decision(id, approval, DecisionStep::Withdrawn);
+                        self.reopen_discarded(conn);
                     }
                     self.reject(id, line.message, RejectReason::StaleTurn);
                     continue;

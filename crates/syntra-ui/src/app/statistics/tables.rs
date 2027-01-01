@@ -96,8 +96,7 @@ impl App {
         let name_w = (w * 0.32).min(if self.stats.query.split_models && !projects { 335. } else { 248. } * k).max((124. * k).min(w * 0.52));
         let cell = ((w - name_w) / fields.len().max(1) as f32).clamp(99. * k, 142. * k);
         let max = (99. * k * fields.len() as f32 + name_w - w).max(0.);
-        self.stats.pan_max[id] = max;
-        self.stats.pan[id] = self.stats.pan[id].min(max);
+        let pan = self.stats.pan[id].frame(ui, max + w - name_w, w - name_w);
         let title = if projects { ui.say("Projects", "Проекты") } else { ui.say("Model comparison", "Сравнение моделей") };
         let needed = ui.measure(title, Style::Strong) + if projects { 80. } else { 320. } * k;
         self.stats_heading(ui, Rect::new(x, y, w, 28. * k), title);
@@ -196,7 +195,7 @@ impl App {
             self.surface.clip(Some(clip));
             let first = ui.gfx.dl.instances.len();
             for (col, &(idx, title)) in fields.iter().enumerate() {
-                let left = x + name_w + col as f32 * cell - self.stats.pan[id];
+                let left = x + name_w + col as f32 * cell - pan;
                 if left + cell <= clip.x || left >= clip.right() {
                     continue;
                 }

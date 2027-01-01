@@ -501,7 +501,7 @@ fn line_keys_find_a_caret_scrolled_out_of_view() {
         let id = a.current().unwrap();
         a.event(Event::Text(body.clone()), &mut cx);
         frame(&mut a, 1280.);
-        a.chats.get_mut(&id).unwrap().editor.scroll(-100000.);
+        a.chats.get_mut(&id).unwrap().editor.push(-100000., Feel::Direct);
         frame(&mut a, 1280.);
         (a, cx, id)
     };
@@ -522,7 +522,7 @@ fn line_keys_find_a_caret_scrolled_out_of_view() {
     assert_eq!(caret(&mut a, &mut cx, id, Key::Home, Mods::NONE), last);
     assert_eq!(caret(&mut a, &mut cx, id, Key::End, Mods::NONE), body.len() + 1);
     assert_eq!(caret(&mut a, &mut cx, id, Key::Home, Mods::CTRL), 0);
-    a.chats.get_mut(&id).unwrap().editor.scroll(100000.);
+    a.chats.get_mut(&id).unwrap().editor.push(100000., Feel::Direct);
     frame(&mut a, 1280.);
     assert_eq!(caret(&mut a, &mut cx, id, Key::Down, Mods::NONE), 9);
     assert_eq!(caret(&mut a, &mut cx, id, Key::End, Mods::NONE), 17);
@@ -602,8 +602,8 @@ fn arrow_up_works_at_every_scroll_position() {
             a.event(Event::Text(body.clone()), &mut cx);
             a.chats.get_mut(&id).unwrap().editor.select(75, false);
             frame(&mut a, 1280.);
-            a.chats.get_mut(&id).unwrap().editor.scroll(-100000.);
-            a.chats.get_mut(&id).unwrap().editor.scroll(offset as f32);
+            a.chats.get_mut(&id).unwrap().editor.push(-100000., Feel::Direct);
+            a.chats.get_mut(&id).unwrap().editor.push(offset as f64, Feel::Direct);
             frame(&mut a, 1280.);
             key(&mut a, &mut cx, k, Mods::NONE);
             frame(&mut a, 1280.);
@@ -750,9 +750,9 @@ fn approval_menu_hides_answers_when_its_rows_do_not_fit() {
         assert_eq!(popup.entries.iter().any(|r| matches!(r.action, Action::Answer(..))), visible, "{h}");
         assert!(popup.entries.iter().any(|r| matches!(r.action, Action::Reveal(..))));
         if visible {
-            a.popup.as_mut().unwrap().scroll = 1000.;
+            a.popup.as_mut().unwrap().scroll.jump(1000.);
             sized(&mut a, 1280., h);
-            assert_eq!(a.popup.as_ref().unwrap().scroll, 0.);
+            assert_eq!(a.popup.as_ref().unwrap().scroll.offset(), 0.);
             assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains("cargo test") && n.role == Role::MenuItem));
         }
     }

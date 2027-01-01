@@ -691,7 +691,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         if let Some(graph) = graph.filter(|_| !source) {
             let viewport = Rect::new(0., self.y, self.w, graph.height);
             let max = (graph.width - viewport.w).max(0.);
-            let pan = self.interact.pan.get(&region).map_or(0., |p| p.0.min(max));
+            let pan = self.interact.pan.get(&region).map_or(0., |p| p.0.min(max).round());
             let rect = Rect::new((self.w - graph.width).max(0.) * 0.5 - pan, self.y, graph.width, graph.height);
             self.item(viewport, Draw::Fill(p.code, 0.), None);
             self.scene.items.push(Item { rect, draw: Draw::Diagram(graph), action: None, clip: Some(viewport) });
@@ -781,6 +781,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let height = full_h.min(max_height.unwrap_or(f32::MAX));
         let max_y = full_h - height;
         let (sx, sy) = self.interact.pan.get(&region).copied().unwrap_or((0., if tail { max_y } else { 0. }));
+        let sx = sx.round();
         let mut sy = sy.min(max_y);
         if let Some(output) = output.filter(|_| self.interact.pan.contains_key(&region)) {
             if let Some(old) = self.interact.outputs.get(&(self.block.id, leaf)).filter(|old| old.base != base && old.generation == output.generation) {
@@ -797,6 +798,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 self.scene.outputs.push((leaf, position, sy));
             }
         }
+        let sy = sy.round();
         let area = Rect::new(0., self.y, self.w, height);
         self.item(area, Draw::Fill(p.code, 0.), None);
         self.y += height;

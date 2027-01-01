@@ -90,10 +90,7 @@ fn qwen_failed_registration_neither_retries_nor_exhausts_workspace_capacity() {
         assert!(can_add_workspace(&routes, Path::new(&route.cwd)));
         routes.push(route.clone());
         assert_eq!(route.verify(&stop, |_| Err("untrusted_workspace")), Err("untrusted_workspace"));
-        assert_eq!(route.verify(&stop, |_| unreachable!()), Err("workspace_mismatch"));
-        prune_unconfirmed(&mut routes);
-        assert_eq!(routes.len(), 2);
-        drop(route);
+        assert_eq!(route.verify(&stop, |_| unreachable!()), Err("untrusted_workspace"));
         prune_unconfirmed(&mut routes);
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].confirmed(), Some("primary"));
@@ -273,4 +270,41 @@ fn qwen_isolated_live_worker() {
     assert_eq!(second.release(), Cleanup::Complete);
     println!("qwen start={duration:?}, CPU (2 s, one core)={idle_cpu:.2}%, processes={}, resident={} KiB, shutdown={:?}", counters.members.len(), counters.members.iter().filter_map(|(_, counter)| counter.resident).sum::<u64>() / 1024, close.elapsed());
     assert!(std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], endpoint.port).into(), Duration::from_secs(1)).is_err());
+}
+
+#[test]
+fn qwen_waiting_chat_takes_over_a_cancelled_registration_and_sees_the_original_error() {
+    let (_keep, stop) = bounded(0);
+    let waiting = |first: Result<String, &'static str>, second: fn(bool) -> Result<String, &'static str>| {
+        let route = WorkspaceRoute::from("/project");
+        let (started, ready) = bounded(1);
+        let (resume, next) = bounded(1);
+        let writer = route.clone();
+        let alive = stop.clone();
+        let task = thread::spawn(move || {
+            writer.verify(&alive, |_| {
+                started.send(()).unwrap();
+                next.recv_timeout(Duration::from_secs(5)).unwrap();
+                first
+            })
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut routes = vec![route.clone()];
+        prune_unconfirmed(&mut routes);
+        assert_eq!(routes.len(), 1);
+        let reader = route.clone();
+        let alive = stop.clone();
+        let waiter = thread::spawn(move || reader.verify(&alive, second));
+        resume.send(()).unwrap();
+        task.join().unwrap().unwrap_err();
+        (waiter.join().unwrap(), route)
+    };
+    let (result, route) = waiting(Err("closed"), |can_register| {
+        assert!(can_register);
+        Ok("workspace".into())
+    });
+    assert_eq!(result.as_deref(), Ok("workspace"));
+    assert_eq!(route.confirmed(), Some("workspace"));
+    let (result, _) = waiting(Err("daemon_lost"), |_| unreachable!());
+    assert_eq!(result, Err("daemon_lost"));
 }

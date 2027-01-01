@@ -69,6 +69,7 @@ fn refused_queue_add_leaves_composer_and_attachments() {
 #[test]
 fn keyboard_reaches_last_page_and_edits_by_id() {
     let mut a = scene(3);
+    a.motion = false;
     let id = a.current().unwrap();
     let mut cx = Window::default();
     let state = QueueView { items: (0..5).map(|i| Arc::new(QueueItem { answers: None, message: i.to_string().into(), draft: Draft { text: format!("visible {i}\nhidden line"), ..Draft::default() } })).collect(), ..Default::default() };

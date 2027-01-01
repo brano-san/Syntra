@@ -65,3 +65,21 @@ fn qwen_jsonl_links_preserve_local_references_without_promoting_remote_uris_or_a
         matches!(&archive.records[0].1,Record::User{text,attachments,..} if text.starts_with("Read this") && !text.contains("example.test") && attachments.len()==1 && attachments[0].source.path.as_ref()=="/work/a.txt" && attachments[0].source.target==archive.preview.file.target)
     );
 }
+
+#[test]
+fn qwen_links_decode_encoded_folders_and_keep_hashes_in_literal_paths() {
+    for (uri, style, name, expected) in [
+        ("file:///home/dev/My%20Project/notes.md", PathStyle::Posix, "notes.md", Some("/home/dev/My Project/notes.md")),
+        ("file:///home/%D0%A2%D0%B5%D1%81%D1%82/notes.md", PathStyle::Posix, "notes.md", Some("/home/Тест/notes.md")),
+        ("file:///home/dev/100%/notes.md", PathStyle::Posix, "notes.md", Some("/home/dev/100%/notes.md")),
+        ("file:///home/My Project/a%20b/notes.md", PathStyle::Posix, "notes.md", Some("/home/My Project/a%20b/notes.md")),
+        ("file:///home/dev/C#/What?/App.cs", PathStyle::Posix, "App.cs", Some("/home/dev/C#/What?/App.cs")),
+        ("file:///home/dev/notes.md#L10", PathStyle::Posix, "notes.md", None),
+        ("file://E:/C#/App.cs", PathStyle::Windows, "App.cs", Some(r"E:\C#\App.cs")),
+        ("file://E:/work/notes.md#L10", PathStyle::Windows, "notes.md", None),
+        ("file://E:/work/what?/a.md", PathStyle::Windows, "a.md", None),
+        ("file:///E:/C#/App.cs", PathStyle::Windows, "App.cs", None),
+    ] {
+        assert_eq!(resource_path(uri, style, Some(name)).as_deref(), expected, "{uri}");
+    }
+}

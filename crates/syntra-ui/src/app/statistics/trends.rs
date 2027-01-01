@@ -81,14 +81,16 @@ impl App {
         ui.gfx.dl.outline(r, p.border, 10. * k, k);
         sf.clip(Some(view));
         ui.gfx.dl.set_clip(Some(view));
+        pop.scroll.layout(total, view.h);
         if pop.reveal {
             let at = row(pop.selected) as f32 * line;
-            pop.scroll = pop.scroll.min(at).max(at + line - view.h);
+            pop.scroll.reveal(at, at + line);
             pop.reveal = false;
         }
-        pop.scroll = pop.scroll.clamp(0., (total - view.h).max(0.));
+        pop.scroll.advance(ui);
+        let scrolled = pop.scroll.offset();
         for (i, item) in pop.entries.iter().enumerate() {
-            let mut bounds = Rect::new(view.x, view.y + row(i) as f32 * line - pop.scroll, view.w, line);
+            let mut bounds = Rect::new(view.x, view.y + row(i) as f32 * line - scrolled, view.w, line);
             if bounds.bottom() <= view.y || bounds.y >= view.bottom() {
                 continue;
             }
@@ -132,7 +134,7 @@ impl App {
             }
         }
         if total > view.h {
-            ui.gfx.dl.round_rect(Rect::new(r.right() - 4. * k, view.y + pop.scroll * view.h / total, 3. * k, view.h * view.h / total), p.track, 1.5 * k);
+            ui.gfx.dl.round_rect(Rect::new(r.right() - 4. * k, view.y + scrolled * view.h / total, 3. * k, view.h * view.h / total), p.track, 1.5 * k);
         }
         sf.clip(None);
         ui.gfx.dl.set_clip(None);

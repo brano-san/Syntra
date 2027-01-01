@@ -90,15 +90,13 @@ pub(super) struct Dashboard {
     error: bool,
     pub refresh: Option<Instant>,
     saved: Option<(Region, Option<Action>)>,
-    scroll: f32,
-    max: f32,
+    scroll: Scroller,
     pub(super) area: Rect,
     track: Rect,
     drag: Option<(usize, f32)>,
     tables: [Rect; 3],
     tracks: [Rect; 3],
-    pan: [f32; 3],
-    pan_max: [f32; 3],
+    pan: [Scroller; 3],
     project_sort: usize,
     project_asc: bool,
     back: (usize, f32),
@@ -322,7 +320,7 @@ impl App {
                 return;
             }
             Op::Pan(i, n) => {
-                d.pan[i] = (d.pan[i] + n as f32 * 112. * self.scale).clamp(0., d.pan_max[i]);
+                d.pan[i].nudge(n as f32 * 112. * self.scale);
                 return;
             }
             Op::Clear => {
@@ -436,11 +434,12 @@ impl App {
             }
             Op::History(chat) => {
                 if chat.is_some() {
-                    d.back = (d.query.page, d.scroll);
+                    d.back = (d.query.page, d.scroll.offset());
                     d.query.page = 0;
                     d.reveal_page = true;
                 } else {
-                    (d.query.page, d.scroll) = d.back;
+                    d.query.page = d.back.0;
+                    d.scroll.jump(d.back.1);
                 }
                 d.query.history_chat = chat;
                 self.stats_request(Task::Load);
@@ -462,7 +461,7 @@ impl App {
             d.query.page = 0;
             d.query.history_chat = None;
             d.reveal_page = false;
-            d.scroll = 0.;
+            d.scroll.jump(0.);
         }
         if setting {
             self.save_settings();

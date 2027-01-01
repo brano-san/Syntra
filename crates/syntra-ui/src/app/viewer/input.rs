@@ -225,16 +225,17 @@ impl App {
                     return false;
                 }
                 if !v.page.rendered {
-                    let delta = v.body.h * 0.9;
-                    v.page.offset = match k {
-                        Key::Home => 0.,
-                        Key::End => f32::MAX,
-                        Key::Up => (v.page.offset - v.step).max(0.),
-                        Key::Down => v.page.offset + v.step,
-                        Key::PageDown => v.page.offset + delta,
-                        Key::PageUp => (v.page.offset - delta).max(0.),
+                    match k {
+                        Key::Home => v.page.scroll.jump(0.),
+                        Key::End => v.page.scroll.jump_to_end(),
+                        Key::Up | Key::Down => {
+                            v.page.scroll.nudge(if k == Key::Up { -v.step } else { v.step });
+                        }
+                        Key::PageDown | Key::PageUp => {
+                            v.page.scroll.page(k == Key::PageDown);
+                        }
                         _ => return false,
-                    };
+                    }
                     return true;
                 }
                 if matches!(k, Key::Up | Key::Down) {
@@ -252,10 +253,11 @@ impl App {
                 }
                 return true;
             }
-            Event::Wheel { x, y, dx, dy, precise, .. } => {
+            Event::Wheel { x, y, dx, dy, precise, mods } => {
                 if !v.page.rendered {
-                    let delta = (if dy != 0. { dy } else { dx }) * if precise { 1. } else { 34. * self.scale };
-                    v.page.offset = (v.page.offset - delta).max(0.);
+                    if let Some(wheel) = Wheel::new((dx, dy), precise, mods, self.wheel_step, self.scale) {
+                        v.page.scroll.wheel(wheel);
+                    }
                     return true;
                 }
                 if !v.body.contains(x, y) {
@@ -285,7 +287,7 @@ impl App {
             _ => return false,
         }
         let Some(rich) = v.rich.as_mut() else { return false };
-        let context = doc::DocContext { root: &v.page.source, status: &SessionStatus::default(), budget: &self.layout_budget, find: "", images: &self.image_info, leaves: &[] };
+        let context = doc::DocContext { root: &v.page.source, status: &SessionStatus::default(), budget: &self.layout_budget, find: "", images: &self.image_info, leaves: &[], wheel: if wheel.is_some() { WheelStep::default() } else { self.wheel_step } };
         let mut effects = vec![];
         let response = rich.event(wheel.as_ref().unwrap_or(e), v.body, &context, &mut effects);
         if matches!(e, Event::MouseDown { .. } | Event::MouseMove { .. }) {

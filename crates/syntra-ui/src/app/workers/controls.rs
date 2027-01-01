@@ -103,11 +103,11 @@ impl App {
             p.worker_list.filtered_closed.fill(false);
             p.worker_list.initialized = false;
             p.worker_list.anchor = None;
-            p.worker_list.glide = None;
+            p.scroll.halt();
         }
         if p.workers_changed {
-            if !reset && p.scroll > 0. && !p.reveal {
-                p.worker_list.anchor = p.worker_list.anchor_at(&p.entries, p.scroll);
+            if !reset && p.scroll.offset() > 0. && !p.reveal {
+                p.worker_list.anchor = p.worker_list.anchor_at(&p.entries, p.scroll.offset());
             }
             if !p.worker_list.active() && !p.worker_list.explicit {
                 let before = p.kind.clone();
@@ -130,7 +130,7 @@ impl App {
         );
         let first = || rows.iter().position(|r| matches!(r.action, A::Stream(..)));
         let index = if reset {
-            p.scroll = 0.;
+            p.scroll.jump(0.);
             p.reveal = false;
             first()
         } else {
@@ -222,7 +222,7 @@ impl App {
                     Op::Filter | Op::Dismiss => {
                         list.focus = Some(Op::Filter);
                         list.menu = if *op == Op::Filter && list.menu.is_none() { Some(Op::Type(list.kind)) } else { None };
-                        list.menu_scroll = 0.;
+                        list.menu_scroll.jump(0.);
                         list.menu_reveal = true;
                     }
                     Op::Clear | Op::Reset => {

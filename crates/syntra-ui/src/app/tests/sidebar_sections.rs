@@ -363,7 +363,7 @@ fn chat_move_waits_for_commit_keeps_live_context_and_scrolling_and_rolls_back_pr
     a.event(Event::MouseDown { x: from.x + 60., y: from.y + 5., button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
     a.event(Event::MouseMove { x: view.x + 100., y: view.bottom() - 1., mods: Mods::NONE }, &mut cx);
     a.frame(&mut g, info(1200., 420.));
-    assert!(a.side_scroll > 0.);
+    assert!(a.side_scroll.offset() > 0.);
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     assert!(a.capture.is_none());
 }
@@ -428,7 +428,7 @@ fn long_delete_scrolls_with_keyboard_and_disappearing_target_cannot_receive_inpu
         key(&mut a, &mut cx, k, Mods::NONE);
         a.frame(&mut gfx, info(1100., 320.));
         let p = a.popup.as_ref().unwrap();
-        assert_eq!(p.scroll > 0., scrolled);
+        assert_eq!(p.scroll.offset() > 0., scrolled);
         assert_eq!(p.entries[p.selected].action, Action::Dismiss);
     }
     a.chats.remove(&id);

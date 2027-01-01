@@ -112,12 +112,12 @@ struct Page {
     result: Option<FilePreview>,
     rendered: bool,
     position: Scroll,
-    offset: f32,
+    scroll: Scroller,
 }
 
 impl Page {
     fn new(key: u64, source: TargetPath, line: Option<u32>) -> Self {
-        Self { key, source, line, result: None, rendered: false, position: at(0), offset: 0. }
+        Self { key, source, line, result: None, rendered: false, position: at(0), scroll: Scroller::default() }
     }
 }
 
@@ -176,13 +176,13 @@ impl Viewer {
         }
     }
 
-    pub(super) fn source_offset(&self) -> f32 {
-        self.page.offset
+    pub(super) fn source_scroll(&self) -> Scroller {
+        self.page.scroll
     }
 
     pub(super) fn scroll_source(&mut self, offset: f32) {
         self.reveal = None;
-        self.page.offset = offset;
+        self.page.scroll.jump(offset);
     }
 
     fn panel(&self) -> Panel {
@@ -288,16 +288,16 @@ impl Viewer {
         }
         self.source = source::Selection::default();
         if rendered {
-            let index = (self.page.offset / self.step) as usize;
+            let index = (self.page.scroll.offset() / self.step) as usize;
             let byte = self.lines.get(index).copied().unwrap_or_default();
             self.page.rendered = true;
             self.seek(byte as usize);
         } else {
             self.page.rendered = false;
-            self.page.offset = match self.page.position {
-                Scroll::Reading { at, .. } => self.line_for(at.byte as usize) as f32 * self.step,
-                Scroll::Follow => f32::MAX,
-            };
+            match self.page.position {
+                Scroll::Reading { at, .. } => self.page.scroll.jump(self.line_for(at.byte as usize) as f32 * self.step),
+                Scroll::Follow => self.page.scroll.jump(f32::MAX),
+            }
         }
     }
 

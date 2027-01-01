@@ -125,7 +125,7 @@ fn continue_collects_ordered_quotes_across_files_and_stops_at_eight() {
             assert_eq!(path, "second.rs");
             reply(&mut a, *request, Some(GitData::Diff(Box::new(snapshot.clone()))));
         }
-        a.popup.as_mut().unwrap().scroll = 30.;
+        a.popup.as_mut().unwrap().scroll.jump(30.);
         choose(&mut a, Step::Line(line));
         choose(&mut a, Step::Continue);
         let effects = a.take_effects();
@@ -133,7 +133,7 @@ fn continue_collects_ordered_quotes_across_files_and_stops_at_eight() {
         assert_eq!(path, &snapshot.path);
         reply(&mut a, *request, Some(GitData::Diff(Box::new(snapshot.clone()))));
         let p = a.popup.as_ref().unwrap();
-        assert_eq!(p.scroll, 30.);
+        assert_eq!(p.scroll.offset(), 30.);
         assert_eq!(p.entries[p.selected].action, Action::Diff(p.field, Step::Line(line)));
         assert!(p.entries.iter().any(|i| i.name.contains(&format!("{}/8", n + 1))));
         if n == 2 {

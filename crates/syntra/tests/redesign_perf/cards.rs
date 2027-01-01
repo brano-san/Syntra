@@ -17,7 +17,7 @@ fn dashboard(language: Language, theme: ThemeChoice, all_states: bool) -> Scene 
     workspace_scene(language, theme, all_states, false).0
 }
 
-fn workspace_scene(language: Language, theme: ThemeChoice, all_states: bool, stream: bool) -> (Scene, Vec<(SessionId, ConnectionId, SessionState)>) {
+pub(super) fn workspace_scene(language: Language, theme: ThemeChoice, all_states: bool, stream: bool) -> (Scene, Vec<(SessionId, ConnectionId, SessionState)>) {
     let count = if all_states { 6 } else { 4 };
     let tabs = (1..=count).map(|i| Tab { id: TabId(i), session: Some(SessionId(i)), pinned: false }).collect();
     let node = Node::Pane(Pane { id: PaneId(1), active: Some(TabId(1)), tabs });

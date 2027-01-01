@@ -240,7 +240,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         view.scroll.end_visible = next == self.doc.len() && view.scroll.top >= view.scroll.end_visible_from;
         view.scroll.returned_to_end &= view.scroll.end_visible;
         for b in &mut list {
-            b.offset += wanted - view.scroll.top
+            b.offset += wanted - view.scroll.painted_top
         }
         list.sort_unstable_by_key(|b| b.index);
         self.stats.keep = prev as u32..next as u32;
@@ -1009,8 +1009,8 @@ impl TranscriptView {
                 && !pending_hint
                 && self.interact.metrics.is_none()
                 && !self.navigator.changing()
-                && self.scroll.horizontal.is_none()
-                && self.scroll.motion == 0.
+                && self.scroll.pan.is_none()
+                && !self.scroll.glide.moving()
                 && self.scroll.settling.is_none()
                 && self.interact.drag.is_none()
                 && self.interact.missing.is_empty()

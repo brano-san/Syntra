@@ -851,7 +851,7 @@ impl Cx<'_> {
             WindowEvent::MouseWheel { delta, .. } => {
                 let (x, y) = self.state.pointer;
                 let (dx, dy, precise) = match delta {
-                    MouseScrollDelta::LineDelta(dx, dy) => (-dx, dy, dx.fract() != 0. || dy.fract() != 0.),
+                    MouseScrollDelta::LineDelta(dx, dy) => (-dx, dy, false),
                     MouseScrollDelta::PixelDelta(p) => {
                         let notch = 40. * self.state.window.scale_factor() as f32;
                         (-p.x as f32 / notch, p.y as f32 / notch, true)

@@ -115,10 +115,9 @@ pub(in crate::app) struct List {
 
     pub(super) focus: Option<Op>,
     pub(in crate::app) menu: Option<Op>,
-    pub(in crate::app) menu_scroll: f32,
+    pub(in crate::app) menu_scroll: Scroller,
     pub(in crate::app) menu_reveal: bool,
     pub(super) height: f32,
-    pub(super) glide: Option<(f32, Instant)>,
     pub(super) layout: overlay::Layout,
     pub(super) anchor: Option<(WorkerRun, bool, f32)>,
     pub(super) bounds: Rect,

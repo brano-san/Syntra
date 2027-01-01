@@ -18,15 +18,16 @@ fn direct_page_entry_and_report_clamping() {
 
 #[test]
 fn scrollbars_reach_both_ends_even_with_short_thumbs() {
-    let mut state = Dashboard { track: Rect::new(920., 140., 14., 530.), max: 18000., ..Default::default() };
+    let mut state = Dashboard { track: Rect::new(920., 140., 14., 530.), ..Default::default() };
+    state.scroll.layout(18530., 530.);
     let first = state.thumb(0, 1.25);
     assert_eq!(first.y, 140.);
     assert_eq!(first.h, 40.);
-    state.scroll = state.max;
+    state.scroll.jump_to_end();
     assert_eq!(state.thumb(0, 1.25).bottom(), 670.);
     state.tracks[0] = Rect::new(400., 55., 800., 14.);
-    state.pan_max[0] = 240.;
-    state.pan[0] = 240.;
+    state.pan[0].layout(1040., 800.);
+    state.pan[0].jump_to_end();
     assert_eq!(state.thumb(1, 1.).right(), 1200.);
 }
 

@@ -39,7 +39,7 @@ fn qwen_rewind_requires_the_original_connection_and_never_sends_slash_arguments(
         assert_eq!(a.chats[&parent].editor.draft.text, command);
     }
     let effects = invoke(&mut a, "/rewind");
-    assert!(effects.iter().any(|effect| matches!(effect, Effect::InspectTurn { block: BlockId(1), rewind: true, .. })));
+    assert!(effects.iter().any(|effect| matches!(effect, Effect::InspectTurn { block: BlockId(1), rewind: true, latest: true, .. })));
     let field = a.popup.as_ref().unwrap().field;
     let point = BranchPoint { parent, turn: "t1".into(), through: 0, messages: 0, native: false };
     let preview = TurnPreview { point, ordinal: 1, label: "first".into(), context: "first".into(), included: 0, completed: true };
@@ -183,4 +183,33 @@ fn claude_stop_carries_the_exact_turn_and_restart_requires_an_idle_session() {
     let id = a.current().unwrap();
     let connection = a.chats[&id].status.connection.unwrap();
     assert_eq!(invoke(&mut a, "/restart"), [Effect::RestartClaude { session: id, connection }]);
+}
+
+#[test]
+fn qwen_branch_command_accepts_the_latest_turn_when_a_notice_follows_it() {
+    let mut a = idle(ProviderKind::Qwen);
+    a.settings.acp.insert(AcpAgent::Qwen);
+    let parent = a.current().unwrap();
+    let c = a.chats.get_mut(&parent).unwrap();
+    Arc::make_mut(&mut c.meta.history).qwen_native = true;
+    c.blocks = 3;
+    let ready = c.status.ready.as_mut().unwrap();
+    ready.external_id = "test".into();
+    ready.capabilities.fork_at_turn = true;
+    let point = BranchPoint { parent, turn: "t1".into(), through: 2, messages: 2, native: true };
+    let preview = TurnPreview { point, ordinal: 1, label: "answer".into(), context: String::new(), included: 0, completed: true };
+    for latest in [true, false] {
+        if latest {
+            let effects = invoke(&mut a, "/branch");
+            assert!(effects.iter().any(|effect| matches!(effect, Effect::InspectTurn { rewind: false, latest: true, .. })));
+        } else {
+            let review = a.review_turn(parent, BlockId(2)).unwrap();
+            a.show(Panel::Turn(Arc::new(review)), Rect::default());
+        }
+        let field = a.popup.as_ref().unwrap().field;
+        a.update(Update::TurnDetails { request: field, preview: Some(Box::new(preview.clone())) });
+        a.drain();
+        a.refresh_choices();
+        assert_eq!(a.popup.as_ref().unwrap().entries.iter().any(|i| matches!(i.action, Action::CreateBranch(..))), latest);
+    }
 }

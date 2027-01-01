@@ -331,8 +331,18 @@ impl App {
         let r = Rect::new(a.x.min(view.right() - w).max(view.x), if above { a.y - h - 4. * k } else { a.bottom() + 4. * k }, w, h);
         let s = &mut self.importing;
         s.cursor = s.cursor.min(options.len().saturating_sub(1));
-        s.offset = s.offset.min(s.cursor).max((s.cursor + 1).saturating_sub(n));
-        let (cursor, offset) = (s.cursor, s.offset);
+        s.choices.layout(options.len() as f32 * step, n as f32 * step);
+        if s.shown.is_none() {
+            s.choices.jump(0.);
+        }
+        if s.shown.replace(s.cursor) != Some(s.cursor) {
+            s.choices.reveal(s.cursor as f32 * step, (s.cursor + 1) as f32 * step);
+        }
+        s.choices.advance(ui);
+        let scrolled = s.choices.offset();
+        s.cursor = s.choices.within(s.cursor, step);
+        s.shown = Some(s.cursor);
+        let cursor = s.cursor;
         self.surface.put(view, A::Import(C::Close), Role::Pane, ui.say("Dismiss list", "Закрыть список"));
         ui.gfx.dl.shadow(r, p.shadow, 9. * k, 12. * k);
         ui.gfx.dl.round_rect(r, p.raised, 9. * k);
@@ -343,8 +353,14 @@ impl App {
         if options.is_empty() {
             center(ui, Rect::new(r.x, r.y + head, w, step), ui.say("No matches", "Ничего не найдено"), Style::Control, p.secondary);
         }
-        for (i, OptionRow(name, detail, c)) in options.into_iter().enumerate().skip(offset).take(n) {
-            let row = Rect::new(r.x + 6. * k, r.y + head + 6. * k + (i - offset) as f32 * step, w - 12. * k, step);
+        let list = Rect::new(r.x + 6. * k, r.y + head + 6. * k, w - 12. * k, n as f32 * step);
+        self.surface.clip(Some(list));
+        let start = ui.gfx.dl.instances.len();
+        for (i, OptionRow(name, detail, c)) in options.into_iter().enumerate().skip((scrolled / step) as usize) {
+            let row = Rect::new(list.x, list.y + i as f32 * step - scrolled, list.w, step);
+            if row.y >= list.bottom() {
+                break;
+            }
             if i == cursor || ui.hovered(row) {
                 ui.gfx.dl.round_rect(row, if ui.hovered(row) { p.hover } else { p.selected }, 6. * k);
             }
@@ -371,6 +387,8 @@ impl App {
                 node.selected = Some(i == cursor);
             }
         }
+        self.surface.clip(None);
+        ui.gfx.dl.confine(start, list);
     }
 }
 
@@ -789,14 +807,16 @@ impl App {
         let extra = details.as_ref().map_or(0., |d| d.height);
         let total = rows.len() as f32 * height + extra;
         let s = &mut self.importing;
+        s.scroll.layout(total, area.h);
         if let Some(i) = s.reveal.take() {
             if let Some(idx) = rows.iter().position(|&id| id == i) {
                 let y = idx as f32 * height + if rows[..idx].iter().any(|&v| Some(v) == s.expanded) { extra } else { 0. };
-                s.scroll = s.scroll.max(y + height + if s.expanded == Some(i) { extra } else { 0. } - area.h).min(y);
+                s.scroll.reveal(y, y + height + if s.expanded == Some(i) { extra } else { 0. });
             }
         }
-        s.scroll = s.scroll.clamp(0., (total - area.h).max(0.));
-        let mut y = area.y - s.scroll;
+        s.scroll.advance(ui);
+        let scrolled = s.scroll.offset();
+        let mut y = area.y - scrolled;
         self.surface.clip(Some(area));
         let start = ui.gfx.dl.instances.len();
         for i in rows {
@@ -881,7 +901,7 @@ impl App {
         ui.gfx.dl.confine(start, area);
         if total > area.h {
             let h = (area.h * area.h / total).max(14. * k).min(area.h);
-            ui.gfx.dl.round_rect(Rect::new(r.right() + 4. * k, area.y + (area.h - h) * self.importing.scroll / (total - area.h), 3. * k, h), p.outline, 2. * k);
+            ui.gfx.dl.round_rect(Rect::new(r.right() + 4. * k, area.y + (area.h - h) * scrolled / self.importing.scroll.max(), 3. * k, h), p.outline, 2. * k);
         }
     }
     fn import_details<B: TextBackend>(&self, ui: &mut Ui<'_, B>, i: usize, width: f32) -> Details {

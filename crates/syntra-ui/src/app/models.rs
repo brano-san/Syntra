@@ -452,7 +452,7 @@ impl App {
         let anchor = p.anchor;
         let Some(chat) = self.chats.get(&id) else { return };
         let mut scroll = p.provider_scroll.clone();
-        scroll.entry(chat.meta.provider).or_insert(p.scroll);
+        scroll.entry(chat.meta.provider).or_insert(p.scroll.offset());
         self.focus_field(Field::Composer(id));
         self.choose(id, Choice::Model(provider, None));
         if let Some(id) = self.current() {
@@ -460,7 +460,7 @@ impl App {
             if let Some(p) = &mut self.popup {
                 p.provider_scroll = scroll;
                 if let Some(offset) = p.provider_scroll.get(&provider) {
-                    p.scroll = *offset;
+                    p.scroll.jump(*offset);
                     p.reveal = false;
                 }
             }

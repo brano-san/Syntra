@@ -207,6 +207,7 @@ pub trait Adapter: Send {
     fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox);
     fn detach(&mut self, session: SessionId, out: &mut Outbox);
     fn discard(&mut self, _line: &Line) {}
+    fn reopen_discarded(&mut self, _out: &mut Outbox) {}
     fn slash_revision(&self) -> u64 {
         0
     }

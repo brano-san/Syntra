@@ -210,3 +210,11 @@ Require stable CLI 2.7.0 or later. Check the target process and the authenticate
 [Release contract and lifecycle](providers/opencode-server.md) and [coverage](providers/opencode.md). Keep the serialized `open_code` identity. The built-in adapter uses the target host for a private HTTP client and SSE reader, including inside WSL. An installed SDK, Node and the upstream repository are unnecessary at runtime.
 
 The host uses getrandom 0.4 (MIT OR Apache-2.0) directly for an unpredictable per-process password and reconnect jitter, and the workspace base64 crate (MIT OR Apache-2.0) for Basic authentication. Reuse ureq 3.6 (MIT OR Apache-2.0) on musl without default features for the same loopback-only transport. All three packages already occur in the workspace lockfile. No new TLS stack or async runtime is needed.
+
+## Scrolling · 2027-01-01
+
+All scrollable areas share the critically damped spring in `crates/syntra-ui/src/scroll.rs`. Exponential approach and restarted easing were compared with it: the first starts every notch with a kick, the second loses speed between events. One notch is 66 logical pixels everywhere and follows the Windows wheel settings, so Settings now moves about twice as far per notch as before. Lists that used to move by whole rows now move by pixels. Painted offsets are whole physical pixels to keep text and backgrounds together.
+
+A draft that does not fit the message field no longer wraps around the expand button. The cutout followed the scroll offset and changed the line breaks of visible text on every animated frame, so the column under the button now stays free for the full height.
+
+Touchpad movement, scrollbar dragging and jumps stay immediate. No dependency and no new setting were added, "Reduce motion" also covers scrolling. [Parameters, comparison and rules](design/scrolling.md).

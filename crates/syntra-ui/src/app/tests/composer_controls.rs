@@ -441,7 +441,7 @@ fn fast_twenty_toggles_keep_the_same_anchor_focus_and_effort() {
         a.update(Update::Setup { login: None, provider: ProviderKind::Codex, target: Target::Local, setup: setup.clone() });
         frame(&mut a, 1100.);
         let pop = a.popup.as_ref().unwrap();
-        assert_eq!((pop.field, pop.anchor, pop.scroll, pop.selected), (field, anchor, 0., 0));
+        assert_eq!((pop.field, pop.anchor, pop.scroll.offset(), pop.selected), (field, anchor, 0., 0));
         assert_eq!(a.chats[&id].meta.settings.fast, i % 2 == 0);
         assert_eq!(a.chats[&id].meta.settings.effort.as_deref(), Some("low"));
         assert_eq!(button(&a, &low), stop);
@@ -483,21 +483,21 @@ fn model_picker_roundtrip_retains_scroll_and_restores_saved_defaults_without_cha
     a.run(open.clone(), Rect::default(), &mut cx);
     frame(&mut a, 1100.);
     let header = button(&a, &Action::Provider(id, ProviderKind::Codex));
-    a.popup.as_mut().unwrap().scroll = 154.;
+    a.popup.as_mut().unwrap().scroll.jump(154.);
     a.switch_provider(id, ProviderKind::Codex);
     frame(&mut a, 1100.);
     assert_eq!(button(&a, &Action::Provider(id, ProviderKind::Claude)).y, header.y);
-    a.popup.as_mut().unwrap().scroll = 110.;
+    a.popup.as_mut().unwrap().scroll.jump(110.);
     a.switch_provider(id, ProviderKind::Claude);
     frame(&mut a, 1100.);
-    assert_eq!(a.popup.as_ref().unwrap().scroll, 154.);
+    assert_eq!(a.popup.as_ref().unwrap().scroll.offset(), 154.);
     assert_eq!(button(&a, &Action::Provider(id, ProviderKind::Codex)), header);
     a.run(Action::Pick(id, Choice::Model(ProviderKind::Claude, Some("id5".into()))), Rect::default(), &mut cx);
     let p = a.popup.as_ref().unwrap();
     assert_eq!(p.entries[p.selected].action, open);
     a.run(open, Rect::default(), &mut cx);
     frame(&mut a, 1100.);
-    assert_eq!(a.popup.as_ref().unwrap().scroll, 154.);
+    assert_eq!(a.popup.as_ref().unwrap().scroll.offset(), 154.);
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     a.choose(id, Choice::Permission(PermissionMode::Plan));
     a.run(Action::Pick(id, Choice::ResetModel), Rect::default(), &mut cx);
@@ -844,14 +844,15 @@ fn wrapped_and_scrolled_cyrillic_paste_keeps_symmetric_insets() {
             if expanded {
                 editor.toggle_expansion();
             }
-            editor.scroll(-72.);
+            editor.push(-72., Feel::Direct);
             frame(&mut a, width);
             let area = button(&a, &Action::Field(Field::Composer(id)));
             let view = a.chats[&id].editor.viewport;
             assert_eq!(view.x - area.x, 12.);
             assert_eq!(area.right() - view.right(), 12.);
             assert!(view.bottom() <= button(&a, &Action::Attach(id)).y);
-            assert!(a.chats[&id].editor.can_scroll(72.) || a.chats[&id].editor.can_scroll(-72.));
+            let editor = &mut a.chats.get_mut(&id).unwrap().editor;
+            assert!(editor.push(72., Feel::Direct) || editor.push(-72., Feel::Direct));
         }
     }
 }

@@ -751,7 +751,7 @@ impl App {
                 }
                 self.found.clear();
                 self.history.clear();
-                p.scroll = 0.;
+                p.scroll.jump(0.);
                 p.selected = 0;
                 p.filters.open = None;
                 if p.kind == Panel::Palette {
@@ -1124,12 +1124,13 @@ impl App {
             }
             if matches!(p.kind, Panel::Compare(..)) && matches!(k, Up | Down | Home | End | PageUp | PageDown) {
                 let step = if matches!(k, PageUp | PageDown) { self.size.h * 0.4 } else { 28. * self.scale };
-                p.editor.scroll(match k {
-                    Home => -f32::MAX,
-                    End => f32::MAX,
-                    Up | PageUp => -step,
-                    _ => step,
-                });
+                match k {
+                    Home => p.editor.scroll_to(0, true),
+                    End => p.editor.scroll_to(p.editor.draft.text.len(), false),
+                    _ => {
+                        p.editor.nudge(if matches!(k, Up | PageUp) { -step } else { step });
+                    }
+                }
                 return;
             }
             if p.kind == Panel::Shortcuts && matches!(k, Up | Down | Home | End | PageUp | PageDown | Tab) {
@@ -1165,10 +1166,11 @@ impl App {
                 let step = (self.size.h * 0.25).min(76. * self.scale);
                 match k {
                     Tab if m.alt || m.ctrl => return,
-                    Home => p.scroll = 0.,
-                    End => p.scroll = f32::MAX,
-                    PageUp => p.scroll = (p.scroll - step).max(0.),
-                    PageDown => p.scroll += step,
+                    Home => p.scroll.jump(0.),
+                    End => p.scroll.jump_to_end(),
+                    PageUp | PageDown => {
+                        p.scroll.nudge(if k == PageUp { -step } else { step });
+                    }
                     _ => {}
                 }
                 if matches!(k, Home | End | PageUp | PageDown) {
@@ -1497,7 +1499,7 @@ impl App {
         let Some(c) = self.chats.get_mut(&id) else { return false };
         let Some(s) = c.streams.get_mut(&c.scope) else { return false };
         let mut effects = vec![];
-        let context = doc::DocContext { root: &c.meta.root, status: &c.status, find: "", budget: &self.layout_budget, leaves: &s.leaves, images: &self.image_info };
+        let context = doc::DocContext { root: &c.meta.root, status: &c.status, find: "", budget: &self.layout_budget, leaves: &s.leaves, images: &self.image_info, wheel: self.wheel_step };
         let local = motion::document_event(e, s.shift);
         let hit = s.view.invocation(local.as_ref().unwrap_or(e)).map(|(key, mut rect)| {
             rect.x += s.shift;
@@ -1713,7 +1715,7 @@ impl App {
             return;
         }
         if let Some(ratio) = self.surface.feedback.grab(x, y, owner).filter(|_| button == MouseButton::Left) {
-            let offset = self.popup.as_ref().map_or(self.side_scroll, |p| p.viewer.as_ref().map_or(p.scroll, |v| v.source_offset()));
+            let offset = self.popup.as_ref().map_or(self.side_scroll, |p| p.viewer.as_ref().map_or(p.scroll, |v| v.source_scroll())).offset();
             self.capture = Some(Capture::Scroll { owner, start: y, offset, ratio });
             cx.capture_pointer(true);
             return;
@@ -1914,6 +1916,84 @@ impl App {
     pub(super) fn on_side(&self, x: f32, y: f32) -> bool {
         y >= 36. * self.scale && x < self.transitions.side_width()
     }
+    fn wheel(&mut self, e: &Event, at: (f32, f32), wheel: Wheel, cx: &mut dyn WindowCx) -> bool {
+        let (hovered, copied) = (std::mem::replace(&mut self.hover_since, Instant::now()), self.copied.take());
+        let moved = self.scroll_at(e, at, wheel, hovered, cx);
+        if !moved {
+            (self.hover_since, self.copied) = (hovered, copied);
+        }
+        moved
+    }
+    fn scroll_at(&mut self, e: &Event, (x, y): (f32, f32), wheel: Wheel, hovered: Instant, cx: &mut dyn WindowCx) -> bool {
+        if let Some(Capture::Doc(id)) = self.capture {
+            return self.doc_event(id, e, cx);
+        }
+        if let Some((Action::Side(id, side::Op::Body), ..)) = self.surface.at(x, y) {
+            self.side_event(id, e, cx);
+            return true;
+        }
+        if let Some(moved) = self.import_wheel(wheel).or_else(|| self.settings_wheel(x, y, wheel)).or_else(|| self.suggestion_wheel(x, y, wheel)) {
+            return moved;
+        }
+        if let Some(p) = &mut self.popup {
+            if p.worker_list.menu.is_some() {
+                p.worker_list.menu_reveal = false;
+                return p.worker_list.menu_scroll.wheel(wheel);
+            }
+            if matches!(p.kind, Panel::Workers(..)) {
+                self.hover = None;
+                self.hover_id = None;
+                self.tabbed = false;
+                p.worker_wheel(wheel);
+                return true;
+            }
+            if p.follow_check {
+                p.follow_check = false;
+                p.reveal = false;
+            }
+            let over_field = matches!(self.surface.at(x, y), Some((Action::Field(Field::Dialog(token)), ..)) if token == p.field);
+            let writing = matches!(p.kind, Panel::Compare(..)) || over_field && matches!(p.kind, Panel::Context(_) | Panel::Transfer(..) | Panel::Turn(_));
+            return if writing { p.editor.wheel(wheel) } else { p.scroll.wheel(wheel) };
+        }
+        if self.on_side(x, y) {
+            return self.side_scroll.wheel(wheel);
+        }
+        let Some(pane) = self.pane_at(x, y) else { return false };
+        if self.rails.get(&pane).is_some_and(|r| r.strip.contains(Point { x, y })) {
+            if wheel.feel == Feel::Notch && wheel.down() != 0. && self.layout.pane(pane).is_ok_and(|pane| pane.tabs.len() > 1) {
+                let old = self.active();
+                if self.layout.focus(pane).is_ok() && self.layout.cycle_tabs(if wheel.down() < 0. { -1 } else { 1 }).is_ok() {
+                    self.changed_layout(old)
+                }
+                return true;
+            }
+            return self.rails.get_mut(&pane).is_some_and(|rail| rail.scroll.wheel_along(wheel));
+        }
+        let Some(id) = self.layout.pane(pane).ok().and_then(|p| p.active).and_then(|t| self.session(t)) else { return false };
+        let target = self.surface.at(x, y).map(|(action, ..)| action);
+        let Some(c) = self.chats.get_mut(&id) else { return false };
+        let asked = if c.scope == Scope::Foreground { c.questions.wheel(x, y, wheel) } else { None };
+        if let Some(moved) = asked {
+            return moved;
+        }
+        if let Some(Action::Field(f @ (Field::Queue(..) | Field::AutoCompact(..)))) = target {
+            return self.editor(f).is_some_and(|editor| editor.wheel(wheel));
+        }
+        if c.outbox.wheel_preview(x, y, wheel) {
+            self.hover_since = hovered;
+            return true;
+        }
+        if let Some(moved) = c.limit_text.wheel(x, y, wheel) {
+            return moved;
+        }
+        if c.outbox.contains(x, y) {
+            return c.outbox.scroll.wheel(wheel);
+        }
+        if matches!(target, Some(Action::Field(_))) {
+            return c.editor.wheel(wheel);
+        }
+        self.doc_event(id, e, cx)
+    }
     fn moved(&mut self, e: &Event, cx: &mut dyn WindowCx) -> bool {
         let Event::MouseMove { x, y, .. } = *e else { return false };
         let (ox, oy) = self.pointer.replace((x, y)).unwrap_or((x, y));
@@ -1932,13 +2012,13 @@ impl App {
                         if let Some(viewer) = &mut p.viewer {
                             viewer.scroll_source(value);
                         } else {
-                            p.scroll = value;
+                            p.scroll.jump(value);
                         }
                         p.reveal = false;
                         p.follow_check = false;
                     }
                 } else {
-                    self.side_scroll = value.min(self.side_max)
+                    self.side_scroll.jump(value.min(self.side_scroll.max()))
                 }
             }
             Some(Capture::SideResize(id)) => {
@@ -2186,6 +2266,7 @@ impl App {
             if let Some((_, PendingLink::Preview(request, _))) = self.pending_link.take() {
                 if let Some(v) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()).filter(|v| v.resolving == Some(request)) {
                     v.resolving = None;
+                    cx.request_frame();
                 }
             }
         }
@@ -2249,9 +2330,9 @@ impl App {
             if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Link(..)) && !self.surface.tree.nodes.iter().any(|n| n.id == p.field && n.bounds.contains(x, y))) {
                 let from_viewer = self.popup.as_ref().is_some_and(|p| p.link_parent.is_some());
                 self.close_link();
+                cx.request_frame();
                 if from_viewer {
                     self.viewer_event(&e, cx);
-                    cx.request_frame();
                     return;
                 }
                 if matches!(e, Event::MouseDown { .. }) {
@@ -2294,7 +2375,7 @@ impl App {
             cx.request_frame();
             return;
         }
-        self.refresh_docs |= !matches!(&e, Event::Wake | Event::Timer | Event::MouseMove { .. } | Event::MouseLeave);
+        self.refresh_docs |= !matches!(&e, Event::Wake | Event::Timer | Event::MouseMove { .. } | Event::MouseLeave | Event::Wheel { .. });
         let mut redraw = true;
         let checking = self.popup.as_ref().filter(|p| matches!(p.kind, Panel::Compare(..)) && p.editor.draft.text.is_empty()).map(|p| p.field);
         match e {
@@ -2309,75 +2390,9 @@ impl App {
                 self.hover_id = None;
                 self.hover = None;
             }
-            Event::Wheel { x, y, dx, dy, precise, .. } => {
-                self.hover_since = Instant::now();
-                self.copied = None;
-                if let Some(Capture::Doc(id)) = self.capture {
-                    self.doc_event(id, &e, cx);
-                    cx.request_frame();
-                    return;
-                }
-                let by = -(if dy != 0. { dy } else { dx }) * if precise { 1. } else { 34. * self.scale };
-                if let Some((Action::Side(id, side::Op::Body), ..)) = self.surface.at(x, y) {
-                    self.side_event(id, &e, cx);
-                } else if self.import_wheel(by) || self.settings_wheel(x, y, by) || self.suggestion_wheel(x, y, by) {
-                    cx.request_frame();
-                } else if let Some(p) = &mut self.popup {
-                    if p.worker_list.menu.is_some() {
-                        p.worker_list.menu_scroll = (p.worker_list.menu_scroll + by).max(0.);
-                        p.worker_list.menu_reveal = false;
-                        cx.request_frame();
-                        return;
-                    }
-                    if matches!(p.kind, Panel::Workers(..)) {
-                        self.hover = None;
-                        self.hover_id = None;
-                        self.tabbed = false;
-                        p.worker_wheel(by, !precise && self.motion && !self.settings.reduce_motion);
-                        cx.request_frame();
-                        return;
-                    }
-                    if p.follow_check {
-                        p.follow_check = false;
-                        p.reveal = false;
-                    }
-                    if matches!(p.kind, Panel::Compare(..)) || matches!(p.kind, Panel::Context(_) | Panel::Transfer(..) | Panel::Turn(_)) && matches!(self.surface.at(x, y), Some((Action::Field(Field::Dialog(token)), ..)) if token == p.field) {
-                        p.editor.scroll(by)
-                    } else {
-                        p.scroll = (p.scroll + by).max(0.)
-                    }
-                } else if self.on_side(x, y) {
-                    self.side_scroll = (self.side_scroll + by).clamp(0., self.side_max)
-                } else if let Some(p) = self.pane_at(x, y) {
-                    if self.rails.get(&p).is_some_and(|r| r.strip.contains(Point { x, y })) {
-                        if !precise && dy != 0. && self.layout.pane(p).is_ok_and(|pane| pane.tabs.len() > 1) {
-                            let old = self.active();
-                            if self.layout.focus(p).is_ok() && self.layout.cycle_tabs(if dy > 0. { -1 } else { 1 }).is_ok() {
-                                self.changed_layout(old)
-                            }
-                        } else {
-                            self.scroll_tabs(p, by)
-                        }
-                    } else if let Some(id) = self.layout.pane(p).ok().and_then(|p| p.active).and_then(|t| self.session(t)) {
-                        if self.chats.get_mut(&id).is_some_and(|c| c.scope == Scope::Foreground && c.questions.wheel(x, y, by)) {
-                            cx.request_frame();
-                        } else if let Some((Action::Field(f @ (Field::Queue(..) | Field::AutoCompact(..))), ..)) = self.surface.at(x, y) {
-                            if let Some(editor) = self.editor(f) {
-                                editor.scroll(by);
-                            }
-                        } else if self.chats.get_mut(&id).is_some_and(|c| c.outbox.scroll_preview(x, y, by > 0.) || c.limit_text.scroll(x, y, by > 0.)) {
-                            cx.request_frame();
-                        } else if let Some(c) = self.chats.get_mut(&id).filter(|c| c.outbox.contains(x, y)) {
-                            c.outbox.scroll(by > 0.);
-                        } else if matches!(self.surface.at(x, y), Some((Action::Field(_), ..))) {
-                            if let Some(c) = self.chats.get_mut(&id) {
-                                c.editor.scroll(by)
-                            }
-                        } else {
-                            self.doc_event(id, &e, cx);
-                        }
-                    }
-                }
+            Event::Wheel { x, y, dx, dy, precise, mods } => {
+                let Some(wheel) = Wheel::new((dx, dy), precise, mods, self.wheel_step, self.scale) else { return };
+                redraw = self.wheel(&e, (x, y), wheel, cx)
             }
             Event::Focus(true) => self.prepare_composer |= matches!(self.field(), Some(Field::Composer(_))),
             Event::CaptureLost | Event::Focus(false) | Event::Visible(false) => {
@@ -2566,6 +2581,7 @@ impl App {
             Event::SessionEnding => self.finish_shutdown(),
             Event::ThemeChanged { dark } => self.dark = dark,
             Event::ReducedMotion(value) => self.motion = !value,
+            Event::WheelStep(step) => self.wheel_step = step,
             Event::DeviceLost => {
                 if let Some(Popup { kind: Panel::ProjectIcons(project), icon_choices, .. }) = &mut self.popup {
                     *icon_choices = None;

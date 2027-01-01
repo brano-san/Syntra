@@ -1,9 +1,13 @@
 use super::*;
 use crate::proto::QwenPage;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
+use std::time::Instant;
 use syntra_core::session::QwenCursor;
 
 const INVALID: &str = "history_unverified";
+const RECENT_PAGES: usize = 4096;
+const RECENT_TIME: Duration = Duration::from_secs(20);
 
 #[cfg(test)]
 mod tests;
@@ -28,32 +32,61 @@ impl Http {
     }
 
     pub(super) fn transcript(&self, id: &str) -> Result<Value> {
+        let mut events = Vec::new();
+        let mut budget = MAX_BODY;
+        let mut page = self.pages(id, 128, None, |size, rows| {
+            budget = budget.checked_sub(size).ok_or("history_limit")?;
+            events.extend(rows);
+            Ok(())
+        })?;
+        page["events"] = Value::Array(events);
+        Ok(page)
+    }
+
+    pub(super) fn recent(&self, id: &str) -> Result<Value> {
+        let mut window = VecDeque::new();
+        let mut total = 0;
+        let mut page = self.pages(id, RECENT_PAGES, Some(Instant::now() + RECENT_TIME), |size, rows| {
+            total += size;
+            window.push_back((size, rows));
+            while total > MAX_BODY && window.len() > 1 {
+                total -= window.pop_front().map_or(0, |(size, _)| size);
+            }
+            Ok(())
+        })?;
+        page["events"] = window.into_iter().flat_map(|(_, rows)| rows).collect();
+        Ok(page)
+    }
+
+    fn pages(&self, id: &str, limit: usize, deadline: Option<Instant>, mut keep: impl FnMut(usize, Vec<Value>) -> Result<()>) -> Result<Value> {
         if !key(id) || !self.has("workspace_persisted_transcript") || !self.has("session_transcript_pagination") {
             return Err(INVALID);
         }
-        let mut events = Vec::new();
         let mut cursor = None;
+        let hasher = RandomState::new();
         let mut seen = HashSet::new();
-        let mut budget = MAX_BODY;
-        for _ in 0..128 {
+        for _ in 0..limit {
             let path = history::route(&self.workspace, &QwenPage::Transcript { id: id.into(), cursor }).map_err(|_| INVALID)?;
             let mut page = self.get(&path)?;
             if page["v"] != 1 || page["sessionId"] != id || page["partial"] == true || !page["replayError"].is_null() {
                 return Err(INVALID);
             }
-            budget = budget.checked_sub(serde_json::to_vec(&page).map_err(|_| INVALID)?.len()).ok_or("history_limit")?;
+            let size = serde_json::to_vec(&page).map_err(|_| INVALID)?.len();
             let rows = page["events"].as_array_mut().ok_or(INVALID)?;
             if rows.iter().any(|e| [e.get("sessionId"), e["data"].get("sessionId")].into_iter().flatten().any(|s| s != id)) {
                 return Err(INVALID);
             }
-            events.append(rows);
+            let rows = std::mem::take(rows);
+            keep(size, rows)?;
             if !page["hasMore"].as_bool().ok_or(INVALID)? {
-                page["events"] = Value::Array(events);
                 return Ok(page);
             }
             let next = page["nextCursor"].as_str().filter(|s| s.len() <= 65536 && !s.is_empty()).ok_or(INVALID)?;
-            if !seen.insert(next.to_owned()) {
+            if !seen.insert(hasher.hash_one(next)) {
                 return Err(INVALID);
+            }
+            if deadline.is_some_and(|at| Instant::now() >= at) {
+                break;
             }
             cursor = Some(next.to_owned());
         }

@@ -88,16 +88,18 @@ impl List {
         ui.gfx.dl.shadow(r, p.shadow, 9. * k, 11. * k);
         ui.gfx.dl.round_rect(r, p.raised.alpha(255), 9. * k);
         ui.gfx.dl.outline(r, p.outline, 9. * k, k);
+        self.menu_scroll.layout(content, view.h);
         if self.menu_reveal {
             let pos = offset(choices.iter().position(|op| op == cursor).unwrap_or_default());
-            self.menu_scroll = self.menu_scroll.min(pos).max(pos + step - view.h);
+            self.menu_scroll.reveal(pos, pos + step);
             self.menu_reveal = false;
         }
-        self.menu_scroll = self.menu_scroll.clamp(0., (content - view.h).max(0.));
+        self.menu_scroll.advance(ui);
+        let scrolled = self.menu_scroll.offset();
         sf.clip(Some(view));
         let first = ui.gfx.dl.instances.len();
         for (i, op) in choices.iter().enumerate() {
-            let row = Rect::new(view.x, view.y + offset(i) - self.menu_scroll, view.w, step);
+            let row = Rect::new(view.x, view.y + offset(i) - scrolled, view.w, step);
             if row.bottom() <= view.y || row.y >= view.bottom() + gap {
                 continue;
             }
@@ -151,7 +153,7 @@ impl List {
         ui.gfx.dl.confine(first, view);
         sf.clip(None);
         if content > view.h {
-            ui.gfx.dl.round_rect(Rect::new(r.right() - 4. * k, view.y + self.menu_scroll * view.h / content, 3. * k, view.h * view.h / content), p.track, 1.5 * k);
+            ui.gfx.dl.round_rect(Rect::new(r.right() - 4. * k, view.y + scrolled * view.h / content, 3. * k, view.h * view.h / content), p.track, 1.5 * k);
         }
     }
 }

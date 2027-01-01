@@ -151,7 +151,7 @@ impl Surface {
 impl App {
     pub(in crate::app) fn worker_tip<B: TextBackend>(&self, ui: &mut Ui<'_, B>) {
         let Some(pop) = &self.popup else { return };
-        if pop.worker_list.menu.is_some() || pop.worker_list.glide.is_some() || self.capture.is_some() {
+        if pop.worker_list.menu.is_some() || pop.scroll.moving() || self.capture.is_some() {
             return;
         }
         let keyboard = self.tabbed && pop.worker_list.focus.is_none();
