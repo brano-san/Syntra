@@ -85,6 +85,7 @@ impl App {
         let show_prompt = self.prompt_suggestion_visible(id);
         let shared = self.shared_folder(c);
         let queue_steer = self.queue_steer(c);
+        let queue_now = self.queue_now(c);
         let Some(c) = self.chats.get_mut(&id) else { return };
         c.footer_mode = toolbar.mode;
         let chip = c.strip.height(ui, &c.editor.draft.attachments);
@@ -453,7 +454,7 @@ impl App {
         }
         let room = Rect::new(x, r.y, w, top - r.y);
         let edge = questions::draw(ui, &mut self.surface, c, room, self.focused.as_ref().filter(|_| focused && self.popup.is_none()), ime);
-        let queue = queue::Context { enabled: self.settings.enabled(c.meta.provider), steer: queue_steer, focus: self.focused.as_ref().filter(|_| focused && self.popup.is_none()), capture: self.capture.as_ref(), ime };
+        let queue = queue::Context { enabled: self.settings.enabled(c.meta.provider), steer: queue_steer, now: queue_now, focus: self.focused.as_ref().filter(|_| focused && self.popup.is_none()), capture: self.capture.as_ref(), ime };
         let mut y = queue::draw(ui, &mut self.surface, c, queue, Rect::new(x, r.y, w, edge - r.y));
         if new || expansion >= 1. || y - r.y < 18. * k {
             if !new {

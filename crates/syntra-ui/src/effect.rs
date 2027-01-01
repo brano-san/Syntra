@@ -526,6 +526,7 @@ pub enum QueueAction {
     SaveDraft(Arc<str>, usize),
     Finish(Option<(Arc<str>, usize)>),
     Steer(ConnectionId, NativeId),
+    Now(ConnectionId, NativeId),
     Remove,
     Take(u64),
     Continue,

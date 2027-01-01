@@ -200,7 +200,7 @@ impl ZCode {
             "cancelled" if !failed => TurnOutcome::Interrupted,
             _ => {
                 let error = &payload["error"];
-                if syntra_core::failure::FailureKind::classify(field(error, "message")) == syntra_core::failure::FailureKind::Quota {
+                if super::kind(error) == syntra_core::failure::FailureKind::Quota {
                     out.emit(self.session, Scope::Foreground, AgentEvent::UsageLimit(UsageLimit { turn: id, account: None, limit_id: "zcode".into(), resets_at_ms: None, resumable: false, windows: vec![], blocking_ids: vec![] }));
                 }
                 TurnOutcome::Failed { message: if turn.kind == Kind::Compaction { compaction_failure(error) } else { failure(error) }.into() }
@@ -284,6 +284,28 @@ impl ZCode {
         self.emit(out, warnings::retry("ZCode", payload["statusCode"].as_u64(), Some(reason), payload["attempt"].as_u64(), payload["delayMs"].as_u64()));
     }
 
+    fn guidance_queued(&mut self, payload: &Value) {
+        if let Some(waiting) = self.waiting.as_mut().filter(|waiting| payload["inputId"] == waiting.key.as_str()) {
+            if let Some(input) = &mut waiting.guidance {
+                *input = field(payload, "pendingInputId").to_owned();
+            }
+        }
+    }
+
+    fn guidance_read(&mut self, payload: &Value, out: &mut Outbox) {
+        let read = self.waiting.take_if(|waiting| {
+            let Some(input) = &waiting.guidance else { return false };
+            let named = !input.is_empty() && items(&payload["pendingInputIds"]).iter().any(|id| id == input.as_str());
+            named || items(&payload["drainedInputs"]).iter().any(|entry| entry["intent"]["sourceCommandId"] == waiting.key.as_str())
+        });
+        if let Some(waiting) = read {
+            if let Some(turn) = &mut self.turn {
+                turn.close_text(self.session, out);
+            }
+            self.emit(out, AgentEvent::MessageAccepted { key: waiting.key });
+        }
+    }
+
     pub(super) fn event(&mut self, event: &Value, out: &mut Outbox) {
         if !self.ready || !self.same_session(event) {
             return;
@@ -324,6 +346,8 @@ impl ZCode {
         match kind {
             "model.streaming" => self.model_stream(payload, out),
             "tool.updated" => self.tool(payload, out),
+            "turn.steerQueued" => self.guidance_queued(payload),
+            "turn.steerDrained" => self.guidance_read(payload, out),
             "permission.resolved" | "userInput.resolved" => {
                 self.withdraw(field(payload, "requestId"), out);
                 if payload["decision"] == "deny" {

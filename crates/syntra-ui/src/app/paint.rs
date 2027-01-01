@@ -122,7 +122,7 @@ impl Surface {
             Action::Doc(id) | Action::Attach(id) | Action::Working(id) | Action::LimitText(id) => id.hash(&mut hasher),
             Action::Queue(id, message, action) => {
                 (id, message, std::mem::discriminant(action)).hash(&mut hasher);
-                if let QueueAction::Steer(conn, turn) = action {
+                if let QueueAction::Steer(conn, turn) | QueueAction::Now(conn, turn) = action {
                     (conn, turn).hash(&mut hasher);
                 }
             }

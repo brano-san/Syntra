@@ -313,11 +313,16 @@ impl App {
             }
             return;
         }
-        if matches!(action, QueueAction::Steer(..) | QueueAction::Continue) && self.refuse_paste_commit(PasteTarget::Chat(id)) {
+        if matches!(action, QueueAction::Steer(..) | QueueAction::Now(..) | QueueAction::Continue) && self.refuse_paste_commit(PasteTarget::Chat(id)) {
             return;
         }
-        if let QueueAction::Steer(conn, turn) = &action {
-            if self.chats.get(&id).and_then(|c| self.queue_steer(c)).as_ref() != Some(&(*conn, turn.clone())) {
+        let live = match &action {
+            QueueAction::Steer(conn, turn) => Some((self.chats.get(&id).and_then(|c| self.queue_steer(c)), (*conn, turn.clone()))),
+            QueueAction::Now(conn, turn) => Some((self.chats.get(&id).and_then(|c| self.queue_now(c)), (*conn, turn.clone()))),
+            _ => None,
+        };
+        if let Some((current, expected)) = live {
+            if current.as_ref() != Some(&expected) {
                 self.error(if self.lang().0 { "Ход изменился. Проверьте очередь." } else { "The turn changed. Check the queue." });
                 return;
             }
@@ -352,7 +357,7 @@ impl App {
             self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open });
             c.opened = true;
         }
-        if matches!(action, QueueAction::Continue | QueueAction::Steer(..)) {
+        if matches!(action, QueueAction::Continue | QueueAction::Steer(..) | QueueAction::Now(..)) {
             c.follow_on_submit();
         }
         let settings = c.meta.settings.clone();
@@ -363,6 +368,15 @@ impl App {
     }
 
     pub(super) fn queue_steer(&self, c: &Chat) -> Option<(ConnectionId, NativeId)> {
+        self.queue_turn(c).filter(|_| c.can_steer())
+    }
+
+    pub(super) fn queue_now(&self, c: &Chat) -> Option<(ConnectionId, NativeId)> {
+        let answering = c.status.turn.as_ref().is_some_and(|t| matches!(t.origin, TurnOrigin::User { .. }));
+        self.queue_turn(c).filter(|_| answering && c.status.ready.as_ref().is_some_and(|r| r.capabilities.interrupt))
+    }
+
+    fn queue_turn(&self, c: &Chat) -> Option<(ConnectionId, NativeId)> {
         if c.outbox.state.items.is_empty() || c.status.turn.is_none() {
             return None;
         }
@@ -378,7 +392,6 @@ impl App {
             || c.meta.settings.awaiting_catalog
             || c.save_failed
             || c.saving_settings > 0
-            || !c.can_steer()
             || !ready
             || !c.status.approvals.is_empty()
             || c.status.turn.as_ref().is_none_or(|t| t.interrupting)

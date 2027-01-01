@@ -1897,7 +1897,7 @@ impl App {
                 self.focused = Some(Action::Doc(id));
                 self.doc_event(id, e, cx);
             }
-            Action::Queue(_, _, QueueAction::Steer(..) | QueueAction::Edit | QueueAction::Remove) | Action::QueueUndo(..) => {
+            Action::Queue(_, _, QueueAction::Steer(..) | QueueAction::Now(..) | QueueAction::Edit | QueueAction::Remove) | Action::QueueUndo(..) => {
                 if clicks == 1 {
                     self.capture = Some(Capture::OverlayButton(Box::new(a)));
                 }

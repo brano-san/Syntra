@@ -719,6 +719,79 @@ fn steer_from_queue_is_targeted_and_committed_before_dispatch() {
     }
 }
 
+fn sent_prompt(log: &Log) -> bool {
+    log.lines().iter().any(|(_, line)| line == b"send")
+}
+
+fn stop_and_send(provider: ProviderKind) -> (Engine, Arc<Log>, ConnectionId) {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, provider);
+    begin(&mut e, A, "turn", "request");
+    committed(&mut e, &log, A, "first");
+    committed(&mut e, &log, A, "second");
+    e.queue_action(A, "first".into(), QueueAction::Now(connection, "turn".into()));
+    assert_eq!(log.commands.lock().unwrap().len(), 1);
+    assert!(e.sessions[&A].state.status().turn.as_ref().unwrap().interrupting);
+    assert_eq!(view(&log, A).pause, None);
+    assert_eq!(view(&log, A).items.len(), 2);
+    assert!(!sent_prompt(&log) && e.sessions[&A].pending.is_none());
+    (e, log, connection)
+}
+
+#[test]
+fn stop_and_send_sends_only_the_first_message_once_the_stopped_turn_ends() {
+    for provider in [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::ZCode] {
+        for outcome in [TurnOutcome::Interrupted, TurnOutcome::Completed] {
+            let (mut e, log, connection) = stop_and_send(provider);
+            e.queue_action(A, "first".into(), QueueAction::Now(connection, "turn".into()));
+            assert_eq!(log.commands.lock().unwrap().len(), 1);
+            finish_other_writes(&mut e, connection);
+            finish(&mut e, A, "turn", outcome);
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+            finish_other_writes(&mut e, connection);
+            assert_eq!(log.lines().iter().filter(|(_, line)| line == b"send").count(), 1, "{provider:?}");
+            let queue = view(&log, A);
+            assert_eq!((queue.pause, queue.items.iter().map(|i| i.message.as_str()).collect::<Vec<_>>()), (None, vec!["second"]));
+        }
+    }
+}
+
+#[test]
+fn stop_and_send_keeps_the_queue_paused_when_the_stop_does_not_succeed() {
+    let rejected = || AgentEvent::InterruptRejected { turn: "turn".into(), detail: "rejected".into() };
+    for (case, pause) in [("failed", QueuePause::Error), ("unknown", QueuePause::Error), ("rejected", QueuePause::Stop), ("silent", QueuePause::Stop)] {
+        let (mut e, log, _) = stop_and_send(ProviderKind::Codex);
+        match case {
+            "failed" => finish(&mut e, A, "turn", TurnOutcome::Failed { message: "broken".into() }),
+            "unknown" => finish(&mut e, A, "turn", TurnOutcome::Unknown),
+            "rejected" => event(&mut e, A, rejected()),
+            _ => advance(&mut e, 16_000),
+        }
+        assert_eq!(view(&log, A).pause, Some(pause), "{case}");
+        if matches!(case, "rejected" | "silent") {
+            finish(&mut e, A, "turn", TurnOutcome::Interrupted);
+        }
+        advance(&mut e, 1000);
+        assert_eq!(view(&log, A).items.len(), 2, "{case}");
+        assert!(!sent_prompt(&log) && e.sessions[&A].pending.is_none(), "{case}");
+    }
+}
+
+#[test]
+fn stop_and_send_refuses_another_turn_or_a_later_message() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    begin(&mut e, A, "turn", "request");
+    committed(&mut e, &log, A, "first");
+    committed(&mut e, &log, A, "second");
+    for (message, connection, turn) in [("first", ConnectionId::fresh(), "turn"), ("first", connection, "prior"), ("second", connection, "turn")] {
+        e.queue_action(A, message.into(), QueueAction::Now(connection, turn.into()));
+    }
+    assert!(log.commands.lock().unwrap().is_empty());
+    assert!(!e.sessions[&A].state.status().turn.as_ref().unwrap().interrupting);
+    assert_eq!(view(&log, A).pause, None);
+}
+
 #[test]
 fn editing_holds_delivery_until_save_and_keeps_position() {
     let (mut e, log) = engine();

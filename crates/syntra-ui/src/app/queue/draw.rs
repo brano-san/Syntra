@@ -3,6 +3,7 @@ use super::*;
 pub(in crate::app) struct Context<'a> {
     pub enabled: bool,
     pub steer: Option<(ConnectionId, NativeId)>,
+    pub now: Option<(ConnectionId, NativeId)>,
     pub focus: Option<&'a Action>,
     pub capture: Option<&'a Capture>,
     pub ime: &'a mut Option<Rect>,
@@ -127,7 +128,7 @@ fn editor<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Cha
     bounds.y
 }
 
-fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Chat, enabled: bool, r: Rect, controls: Controls<'_>) {
+fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Chat, ctx: &Context<'_>, r: Rect, controls: Controls<'_>) {
     let q = &c.outbox;
     let count = q.state.items.len();
     let (p, k, l) = (ui.palette, ui.scale, Lang(ui.russian));
@@ -158,7 +159,7 @@ fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Ch
         ui.gfx.dl.round_rect(b.inset(0., 2. * k), p.input, 6. * k);
         surface.button(ui, b, Action::Queue(id, q.state.items[0].message.clone(), QueueAction::Stop), name, short);
     }
-    if enabled && q.state.pause.is_some() && !c.meta.archived && c.status.turn.is_none() && c.status.approvals.is_empty() && !q.state.busy {
+    if ctx.enabled && q.state.pause.is_some() && !c.meta.archived && c.status.turn.is_none() && c.status.approvals.is_empty() && !q.state.busy {
         let name = l.t(L::QueueContinue);
         let compact = r.w < 290. * k;
         let width = if compact { 25. * k } else { ui.measure(name, Style::Control) + 14. * k };
@@ -166,6 +167,20 @@ fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Ch
         let b = Rect::new(end, r.y, width, r.h);
         ui.gfx.dl.round_rect(b.inset(0., 2. * k), p.input, 6. * k);
         surface.button(ui, b, Action::Queue(id, q.state.items[0].message.clone(), QueueAction::Continue), name, if compact { "▶" } else { name });
+    }
+    if let Some((conn, turn)) = &ctx.now {
+        let name = ui.say("Stop and send", "Прервать и отправить");
+        let short = if r.w < 420. * k { "■↑" } else { name };
+        let width = ui.measure(short, Style::Control) + 14. * k;
+        end -= width;
+        let b = Rect::new(end, r.y, width, r.h);
+        let action = Action::Queue(id, q.state.items[0].message.clone(), QueueAction::Now(*conn, turn.clone()));
+        controls.highlight(ui, b, &action, ui.hovered(b));
+        surface.button(ui, b, action, name, short);
+        if let Some(node) = surface.tree.nodes.last_mut().filter(|node| node.name == name) {
+            node.show_help = true;
+            node.help = Some(ui.say("Stop the current turn and send the first queued message", "Остановить текущий ход и отправить первое сообщение из очереди").into());
+        }
     }
     if !q.collapsed {
         for (down, visible, label, glyph) in [(true, q.offset + q.visible < count, L::QueueLater, "⌄"), (false, q.offset > 0, L::QueueEarlier, "⌃")] {
@@ -415,7 +430,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
         focus: ctx.focus,
     };
     if shown {
-        heading_row(ui, surface, c, ctx.enabled, Rect::new(r.x, y, r.w, header), controls)
+        heading_row(ui, surface, c, &ctx, Rect::new(r.x, y, r.w, header), controls)
     }
     let q = &mut c.outbox;
     let drop = ui.pointer.and_then(|(x, y)| q.drop_index(x, y)).filter(|_| dragging.is_some());

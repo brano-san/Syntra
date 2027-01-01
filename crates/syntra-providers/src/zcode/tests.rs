@@ -77,7 +77,7 @@ fn ready() -> ZCode {
     assert_eq!(frame(&out)["params"]["deliveryKind"], "desktop-continuous");
     assert!(matches!(out.account.as_slice(),[AgentEvent::ModelsListed{models}] if models.len()==2 && models[0].default_effort.as_deref()==Some("max")));
     let out = reply(&mut a, 3, json!({"sessionId":"session","eventSeq":0,"events":[]}));
-    assert!(matches!(&out.events[0].event,AgentEvent::Ready(r) if r.capabilities.images && !r.capabilities.steer));
+    assert!(matches!(&out.events[0].event,AgentEvent::Ready(r) if r.capabilities.images && r.capabilities.steer));
     a
 }
 
@@ -727,6 +727,85 @@ fn compaction_can_be_stopped() {
     let out = state(&mut a, "session_compact_cancelled");
     assert!(matches!(kinds(&out)[..], [AgentEvent::TurnEnded { outcome: TurnOutcome::Interrupted, .. }, AgentEvent::Compacting(false)]));
     assert!(a.is_idle());
+}
+
+fn guidance(turn: &str) -> AgentCommand {
+    AgentCommand::Steer { turn: turn.into(), message: "advice".into(), text: "use tabs".into(), attachments: vec![] }
+}
+
+fn steered() -> ZCode {
+    let mut a = active();
+    let out = command(&mut a, guidance("turn"));
+    let wire = frame(&out);
+    assert_eq!(out.lines[0].only_during.as_ref().map(NativeId::as_str), Some("turn"));
+    assert_eq!((&wire["params"]["type"], &wire["params"]["commandId"]), (&json!("sendText"), &json!("advice")));
+    assert_eq!(wire["params"]["payload"], json!({"text":"use tabs","requestedDelivery":"guide"}));
+    assert!(event(&mut a, 3, "turn.steerQueued", json!({"inputId":"advice","pendingInputId":"input_1","targetTurnId":"turn"})).events.is_empty());
+    let id = wire["id"].as_u64().unwrap();
+    let ack = reply(&mut a, id, json!({"status":"accepted","commandId":"advice","result":{"type":"inputAccepted","delivery":"queue","inputId":"advice"}}));
+    assert!(ack.events.is_empty(), "{ack:?}");
+    a
+}
+
+#[test]
+fn guidance_is_confirmed_only_when_the_running_turn_reads_it() {
+    let mut a = steered();
+    event(&mut a, 4, "model.streaming", json!({"kind":"text_delta","delta":"Before"}));
+    let other = event(&mut a, 5, "turn.steerDrained", json!({"pendingInputIds":["input_9"],"drainedInputs":[{"pendingInputId":"input_9","intent":{"sourceCommandId":"other"}}]}));
+    assert!(other.events.is_empty());
+    let read = event(&mut a, 6, "turn.steerDrained", json!({"pendingInputIds":["input_1"]}));
+    assert!(matches!(kinds(&read)[..], [AgentEvent::TextClosed { .. }, AgentEvent::MessageAccepted { key }] if key.as_str() == "advice"), "{read:?}");
+    let done = event(&mut a, 7, "turn.completed", json!({"resultType":"success","response":"Done","inputId":"message"}));
+    assert!(!kinds(&done).iter().any(|e| matches!(e, AgentEvent::CommandRejected { .. })));
+    assert!(matches!(kinds(&state(&mut a, "prompt_completed"))[..], [AgentEvent::TurnEnded { outcome: TurnOutcome::Completed, .. }]));
+    assert!(a.is_idle());
+}
+
+#[test]
+fn guidance_missed_by_a_finished_turn_starts_the_next_one() {
+    let mut a = steered();
+    event(&mut a, 4, "turn.completed", json!({"resultType":"success","response":"Done","inputId":"message"}));
+    state(&mut a, "prompt_completed");
+    let next = event_in(&mut a, "next", 5, "turn.started", json!({"inputId":"advice","foregroundExecutionId":"runtime_command_2"}));
+    assert!(next.events.iter().any(|r| matches!(&r.event, AgentEvent::TurnStarted { origin: TurnOrigin::User { message }, .. } if message.as_str() == "advice")), "{next:?}");
+}
+
+#[test]
+fn guidance_left_in_a_stopped_turn_is_reported_as_not_run() {
+    let mut a = steered();
+    event(&mut a, 4, "turn.completed", json!({"resultType":"cancelled","inputId":"message"}));
+    state(&mut a, "prompt_completed");
+    let mut out = Outbox::default();
+    a.expire_response(Instant::now() + HOLD, &mut out);
+    assert!(kinds(&out).iter().any(|e| matches!(e, AgentEvent::CommandRejected { message: Some(key), detail: Some(detail), .. } if key.as_str() == "advice" && detail == HELD)), "{out:?}");
+    assert!(!a.closed && a.is_idle());
+}
+
+#[test]
+fn guidance_is_refused_for_another_turn_a_second_message_or_attachments() {
+    let refused = |out: &Outbox, expected: RejectReason| out.lines.is_empty() && matches!(kinds(out)[..], [AgentEvent::CommandRejected { message: Some(_), reason, .. }] if *reason == expected);
+    assert!(refused(&command(&mut ready(), guidance("turn")), RejectReason::StaleTurn));
+    assert!(refused(&command(&mut active(), guidance("old")), RejectReason::StaleTurn));
+    assert!(refused(&command(&mut steered(), guidance("turn")), RejectReason::Busy));
+    let mut a = active();
+    command(&mut a, AgentCommand::Interrupt { turn: "turn".into() });
+    assert!(refused(&command(&mut a, guidance("turn")), RejectReason::StaleTurn));
+    let source = TargetPath { path: "/project/a.png".into(), target: Target::Local };
+    let attachments = vec![Attachment { source, media_type: "image/png".into(), image: true }];
+    assert!(refused(&command(&mut active(), AgentCommand::Steer { turn: "turn".into(), message: "advice".into(), text: "look".into(), attachments }), RejectReason::Unsupported));
+}
+
+#[test]
+fn provider_status_and_underlying_text_explain_a_failed_turn() {
+    let quota = failure(&json!({"message":"usage limit reached"}));
+    for (error, expected) in [
+        (json!({"type":"x","message":"Model request failed","attribution":{"source":"provider","statusCode":401}}), AUTH),
+        (json!({"type":"x","message":"Model request failed","attribution":{"source":"tool","statusCode":401}}), REJECTED),
+        (json!({"type":"x","message":"Model request failed","underlyingErrorMessage":"usage limit reached"}), quota),
+    ] {
+        assert_eq!(failure(&error), expected, "{error}");
+    }
+    assert_ne!(failure(&json!({"message":"Model request failed","attribution":{"source":"provider","statusCode":503}})), REJECTED);
 }
 
 #[test]

@@ -13,7 +13,7 @@ use syntra_core::event::ProviderKind;
 use syntra_core::records::{DefaultModel, ProviderDefaults};
 use syntra_core::target::Target;
 use syntra_gfx::a11y::{Role, Tree};
-use syntra_gfx::input::Event;
+use syntra_gfx::input::{Event, Key, Mods};
 use syntra_store::Store;
 
 const LOST: [&str; 2] = ["connection lost", "Delivery is uncertain"];
@@ -49,6 +49,44 @@ fn launch_job(s: &mut Stage, job: u32) {
     wait(s, "launched job", |t| text(t, &format!("Started number {job}")) && !running(t));
     wait(s, "approval inside the background turn", |t| has(t, Role::Button, "Allow once"));
     assert!(running(&s.tree()));
+}
+
+fn advise(s: &mut Stage, advice: &str) {
+    wait(s, "running turn", running);
+    s.event(Event::Text(advice.into()));
+    wait(s, "guidance button", |t| has(t, Role::Button, "Steer"));
+    s.click(Role::Button, "Steer");
+    wait(s, "sent guidance", |t| text(t, advice) && !has(t, Role::Button, "Steer"));
+}
+
+fn guided_turns(s: &mut Stage) {
+    s.say(0, "long task");
+    advise(s, "advice tabs");
+    assert!(!text(&s.tree(), "Long task finished"));
+    wait(s, "guided tool turn", |t| text(t, "Followed advice tabs") && !running(t));
+    assert!(!text(&s.tree(), "Long task finished"));
+    s.shot("zcode-guided-turn");
+    s.say(0, "long answer");
+    advise(s, "advice spaces");
+    wait(s, "guided answer", |t| text(t, "Long answer finished") && text(t, "Followed advice spaces") && !running(t));
+    s.say(0, "long task");
+    advise(s, "advice nothing");
+    s.click(Role::Button, "Stop");
+    wait(s, "guidance left unread", |t| text(t, "so it was not run") && !running(t));
+    s.shot("zcode-guidance-unread");
+    s.ctrl('a');
+    s.text("question fourth");
+    s.key(Key::Enter, Mods::NONE);
+    wait(s, "answer after unread guidance", |t| text(t, "Answer to fourth") && !running(t));
+    assert!(!text(&s.tree(), "Followed advice nothing"));
+    s.say(0, "long task");
+    wait(s, "turn to stop", running);
+    s.say(0, "question sixth");
+    wait(s, "stop and send", |t| has(t, Role::Button, "Stop and send"));
+    s.shot("zcode-stop-and-send");
+    s.click(Role::Button, "Stop and send");
+    wait(s, "answer after the stopped turn", |t| text(t, "Answer to sixth") && !running(t));
+    assert!(!text(&s.tree(), "Long task finished"));
 }
 
 #[test]
@@ -113,6 +151,17 @@ fn background_turns_are_visible_stoppable_and_keep_sent_messages() {
     shop.add(&mut s, "Orchard");
     wait(&mut s, "model catalog", |t| nodes(t, Role::Button).iter().any(|n| n.name.contains("glm-test") && n.name.contains("Max")));
     let project = shop.0.join("Orchard");
+
+    if std::env::var_os("SYNTRA_TEST_BACKGROUND_ONLY").is_none() {
+        guided_turns(&mut s);
+    }
+    if std::env::var_os("SYNTRA_TEST_GUIDANCE_ONLY").is_some() {
+        s.event(Event::SessionEnding);
+        s.close();
+        drop(server.stdin.take());
+        assert!(server.wait().unwrap().success());
+        return;
+    }
 
     launch_job(&mut s, 1);
     s.shot("zcode-background-approval");

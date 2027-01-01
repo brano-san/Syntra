@@ -97,12 +97,13 @@ pub(super) struct Queue {
     editing: bool,
     waiting: bool,
     sending: Option<NativeId>,
+    resume: Option<NativeId>,
     pub(super) hold: Option<NativeId>,
 }
 
 impl Queue {
     pub fn restored(items: Vec<Arc<QueueItem>>) -> Self {
-        Self { items, settings: ProviderSettings::default(), gate: Gate::Paused(QueuePause::Restart), editing: false, waiting: false, sending: None, hold: None }
+        Self { items, settings: ProviderSettings::default(), gate: Gate::Paused(QueuePause::Restart), editing: false, waiting: false, sending: None, resume: None, hold: None }
     }
 
     pub fn validating(&self) -> bool {
@@ -131,7 +132,7 @@ impl Engine {
         let Some(q) = self.queues.get_mut(&id) else { return };
         q.waiting = waiting;
         let pause = match q.gate {
-            Gate::Paused(reason) => Some(reason),
+            Gate::Paused(reason) => Some(reason).filter(|_| q.resume.is_none()),
             Gate::Unconfirmed(..) => Some(QueuePause::ChangedTurn),
             _ => None,
         };
@@ -224,6 +225,13 @@ impl Engine {
                 return;
             }
             q.gate = Gate::Paused(why);
+            q.resume = None;
+            self.show_queue(id);
+        }
+    }
+
+    pub(super) fn forget_resume(&mut self, id: SessionId) {
+        if self.queues.get_mut(&id).is_some_and(|q| q.resume.take().is_some()) {
             self.show_queue(id);
         }
     }
@@ -527,6 +535,32 @@ impl Engine {
                 self.submit(sub);
                 return;
             }
+            QueueAction::Now(connection, turn) => {
+                let ready = self.sessions.get(&id).is_some_and(|s| {
+                    let status = s.state.status();
+                    s.connection() == Some(connection)
+                        && status.link == Link::Ready
+                        && status.turn.as_ref().is_some_and(|t| t.id == turn && !t.interrupting)
+                        && status.approvals.is_empty()
+                        && status.ready.as_ref().is_some_and(|r| r.capabilities.interrupt)
+                        && settings_applied(s)
+                        && self.settings.enabled(s.meta.provider)
+                        && !(s.meta.archived || s.failed || s.replacing)
+                        && s.pending.is_none()
+                        && s.waiting.is_none()
+                });
+                if !ready || index != 0 || !matches!(&q.gate, Gate::Turn(conn, key) if *conn == connection && key == &turn) {
+                    self.failure(Some(id), phrase!("Cannot stop this turn to send the message. Check the chat and queue.", "Нельзя прервать этот ход и отправить сообщение. Проверьте чат и очередь."));
+                    return;
+                }
+                self.command(CommandEnvelope { session: id, connection, command: AgentCommand::Interrupt { turn: turn.clone() } });
+                let stopping = self.sessions.get(&id).is_some_and(|s| s.state.status().turn.as_ref().is_some_and(|t| t.id == turn && t.interrupting));
+                if let Some(q) = self.queues.get_mut(&id).filter(|_| stopping) {
+                    q.resume = Some(turn);
+                    self.show_queue(id);
+                }
+                return;
+            }
             QueueAction::Reorder(target) => {
                 if target == message || !q.items.iter().any(|i| i.message == target) {
                     return;
@@ -700,6 +734,15 @@ impl Engine {
         let Some(q) = self.queues.get_mut(&id) else { return };
         let Some(s) = self.sessions.get(&id) else { return };
         let Some(conn) = s.connection() else { return };
+        let resumed = match event {
+            AgentEvent::InterruptRejected { turn, .. } if q.resume.as_ref() == Some(turn) => return self.forget_resume(id),
+            AgentEvent::TurnEnded { turn, .. } if q.resume.as_ref() == Some(turn) => {
+                q.resume = None;
+                q.gate = Gate::Turn(conn, turn.clone());
+                true
+            }
+            _ => false,
+        };
         if let Gate::Paused(pause) = q.gate {
             if pause == QueuePause::Unanswered && matches!(event, AgentEvent::TurnStarted { turn, .. } if !s.during(turn)) {
                 self.pause_queue(id, QueuePause::ChangedTurn);
@@ -762,9 +805,9 @@ impl Engine {
                 let unconfirmed = matches!(q.gate, Gate::Unconfirmed(c, _) if c == conn);
                 if !unconfirmed && !matches!(&q.gate, Gate::Turn(c,t) | Gate::Confirming { connection: c, turn: t, .. } if *c==conn && t==turn) {
                     QueuePause::ChangedTurn
-                } else if status.turn.as_ref().is_some_and(|t| t.interrupting) || *outcome == TurnOutcome::Interrupted {
+                } else if !resumed && (status.turn.as_ref().is_some_and(|t| t.interrupting) || *outcome == TurnOutcome::Interrupted) {
                     QueuePause::Stop
-                } else if *outcome != TurnOutcome::Completed {
+                } else if *outcome != TurnOutcome::Completed && !(resumed && *outcome == TurnOutcome::Interrupted) {
                     QueuePause::Error
                 } else if !settings_applied(s) {
                     QueuePause::Settings

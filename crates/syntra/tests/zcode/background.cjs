@@ -1,5 +1,5 @@
 const http = require("node:http");
-const marker = /launch job \d|launch agent|child task|question [a-z]+|<task-notification>/;
+const marker = /launch job \d|launch agent|child task|question [a-z]+|long task|long answer|advice [a-z]+|<task-notification>/;
 let sequence = 0;
 const server = http.createServer((request, response) => {
     let input = "";
@@ -49,6 +49,12 @@ const server = http.createServer((request, response) => {
             if (!answered) return setTimeout(() => call("Write", {file_path: "child.txt", content: "child"}), 5000);
             return say("Child finished");
         }
+        if (prompt.includes("advice ")) return say("Followed advice " + prompt.match(/advice ([a-z]+)/)[1]);
+        if (prompt.includes("long task")) {
+            if (!answered) return call("Bash", {command: "sleep 6; echo finished", description: "long task"});
+            return say("Long task finished");
+        }
+        if (prompt.includes("long answer")) return setTimeout(() => say("Long answer finished"), 6000);
         say("Answer to " + (prompt.match(/question ([a-z]+)/)?.[1] ?? "nothing"));
     });
 });
