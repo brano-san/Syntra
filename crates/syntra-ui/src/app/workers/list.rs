@@ -310,7 +310,10 @@ fn index(c: &Chat, l: Lang, ops: &HashMap<Scope, HashMap<NativeId, Option<Operat
                 spans: vec![],
                 started: w.started_ms,
                 ended: w.ended_ms,
-                indent: (path.len() - 1).min(8),
+                indent: match w.kind {
+                    WorkerKind::Task => 1,
+                    WorkerKind::Agent => (path.len() - 1).min(8),
+                },
             }
         })
         .collect()

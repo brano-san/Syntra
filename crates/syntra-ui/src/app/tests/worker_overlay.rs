@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn background_tasks_share_one_indent_across_agent_depths() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let workers = &mut a.chats.get_mut(&id).unwrap().workers;
+    workers.upsert(worker("build", "cargo build", WorkerKind::Task, Some("builder")));
+    workers.upsert(worker("suite", "cargo test --workspace", WorkerKind::Task, Some("linux")));
+    let rows = a.workers(id, None);
+    for key in ["test", "build", "suite"] {
+        let task = rows.iter().find(|row| row.action == Action::Stream(id, Some(key.into()))).unwrap();
+        assert_eq!(task.indent, 1, "{key}");
+    }
+}
+
+#[test]
 fn workers_finish_in_place_and_reopen_above_the_composer() {
     let mut a = scene(1);
     let id = a.current().unwrap();
