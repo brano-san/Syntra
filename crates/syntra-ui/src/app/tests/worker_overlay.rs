@@ -337,6 +337,26 @@ fn task_preview_is_one_line_but_search_and_copy_use_the_original_command() {
 }
 
 #[test]
+fn a_task_sent_as_json_is_listed_by_its_command() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let raw = r#"{"command":"cargo test --locked","cwd":".","timeout":30}"#;
+    let mut t = syntra_core::transcript::Transcript::default();
+    t.operation_started(1, &"op".into(), Operation { kind: OperationKind::Command, invocation: Some(Invocation::CommandLine), input: Some(raw.into()), title: "Run tests".into(), cwd: None, paths: vec![], background: true });
+    let mut doc = syntra_core::document::Document::default();
+    for patch in t.take_patches() {
+        doc.apply(patch);
+    }
+    let c = a.chats.get_mut(&id).unwrap();
+    c.streams.get_mut(&Scope::Foreground).unwrap().document = doc;
+    c.workers = Workers::restore(vec![Worker { operation: Some("op".into()), ..worker("w", "", WorkerKind::Task, None) }]);
+    a.show(Panel::Workers(id, None), Rect::default());
+    let p = a.popup.as_ref().unwrap();
+    assert!(p.entries.iter().any(|entry| entry.name.contains("cargo test --locked")));
+    assert!(!p.entries.iter().any(|entry| entry.name.contains("timeout")));
+}
+
+#[test]
 fn worker_chevron_reverses_at_current_angle_and_respects_reduced_motion() {
     let mut a = scene(3);
     let id = a.current().unwrap();
