@@ -560,6 +560,18 @@ fn a_mode_the_cli_lacks_stops_the_first_message() {
     }
 }
 
+#[test]
+fn a_new_message_id_starts_a_new_block() {
+    let mut a = active();
+    let key = |out: &Outbox| out.events.iter().find_map(|e| if let AgentEvent::TextDelta { key, .. } = &e.event { Some(key.clone()) } else { None }).unwrap();
+    let first = key(&say(&mut a, Some("m1"), "Looking"));
+    assert_eq!(key(&say(&mut a, Some("m1"), ".")), first);
+    assert_eq!(key(&say(&mut a, None, " ")), first);
+    let next = say(&mut a, Some("m2"), "Done.");
+    assert!(matches!(&next.events[0].event, AgentEvent::TextClosed { key } if *key == first));
+    assert_ne!(key(&next), first);
+}
+
 fn ask_form(message: &str, properties: Value) -> (AntigravityAdapter, Outbox) {
     let mut a = active();
     let required = properties.as_object().unwrap().keys().cloned().collect::<Vec<_>>();

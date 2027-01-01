@@ -19,6 +19,7 @@ pub(super) struct Turn {
 #[derive(Default)]
 pub(super) struct Stream {
     text: Option<NativeId>,
+    message: Option<String>,
     thought: String,
     notices: warnings::Recent,
 }
@@ -202,28 +203,7 @@ impl AcpAdapter {
         let content = &v["content"];
         match kind {
             "agent_message_chunk" | "agent_thought_chunk" if content["type"] == "text" => {
-                let text = field(content, "text");
-                if text.is_empty() {
-                    return;
-                }
-                if scope == Scope::Foreground && !turn.cancelling && std::mem::take(&mut turn.retrying) {
-                    out.emit(self.session, scope.clone(), crate::diagnostic::recovered());
-                }
-                if kind == "agent_message_chunk" {
-                    if !stream.thought.is_empty() {
-                        stream.close(self.session, &scope, out)
-                    }
-                    let key = stream.text.get_or_insert_with(NativeId::unique).clone();
-                    out.emit(self.session, scope, AgentEvent::TextDelta { key, text: text.into() })
-                } else {
-                    if stream.text.is_some() || stream.thought.len() + text.len() > 64 << 10 {
-                        stream.close(self.session, &scope, out)
-                    }
-                    stream.thought.push_str(text);
-                    if stream.thought.len() >= 64 << 10 {
-                        stream.close(self.session, &scope, out)
-                    }
-                }
+                self.text_chunk(scope, kind == "agent_thought_chunk", v["messageId"].as_str(), field(content, "text"), out);
             }
             "agent_message_chunk" => {
                 if let Some(image) = crate::images::part(content) {
@@ -268,6 +248,34 @@ impl AcpAdapter {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn text_chunk(&mut self, scope: Scope, thought: bool, message: Option<&str>, text: &str, out: &mut Outbox) {
+        let Some(turn) = self.turn.as_mut().filter(|_| !text.is_empty()) else { return };
+        if scope == Scope::Foreground && !turn.cancelling && std::mem::take(&mut turn.retrying) {
+            out.emit(self.session, scope.clone(), crate::diagnostic::recovered());
+        }
+        let stream = turn.streams.entry(scope.clone()).or_default();
+        if let Some(message) = message.filter(|id| stream.message.as_deref() != Some(*id)).and_then(identifier) {
+            if stream.message.replace(message.to_owned()).is_some() {
+                stream.close(self.session, &scope, out);
+            }
+        }
+        if !thought {
+            if !stream.thought.is_empty() {
+                stream.close(self.session, &scope, out)
+            }
+            let key = stream.text.get_or_insert_with(NativeId::unique).clone();
+            out.emit(self.session, scope, AgentEvent::TextDelta { key, text: text.into() })
+        } else {
+            if stream.text.is_some() || stream.thought.len() + text.len() > 64 << 10 {
+                stream.close(self.session, &scope, out)
+            }
+            stream.thought.push_str(text);
+            if stream.thought.len() >= 64 << 10 {
+                stream.close(self.session, &scope, out)
+            }
         }
     }
 
