@@ -404,7 +404,7 @@ pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
         interrupted,
     })
 }
-fn readable<T>(value: Result<T>) -> Result<Option<T>> {
+pub(crate) fn readable<T>(value: Result<T>) -> Result<Option<T>> {
     match value {
         Ok(record) => Ok(Some(record)),
         Err(Error::Record(_) | Error::Codec(_) | Error::InvalidData | Error::TooLarge | Error::Layout(_)) => Ok(None),

@@ -209,6 +209,26 @@ fn independent_year_range_includes_leap_day_and_keeps_scope() {
 }
 
 #[test]
+fn unreadable_turns_are_skipped_and_counted() {
+    let now = "2027-01-01T14:16:00+00:00[UTC]".parse::<Zoned>().unwrap();
+    let db = make_at(8, &now);
+    db.execute("UPDATE statistics SET data=x'02ffffff' WHERE session=2", []).unwrap();
+    db.execute("UPDATE statistics SET data='text' WHERE session=3", []).unwrap();
+    db.execute("UPDATE statistics SET data=x'09' WHERE session=4", []).unwrap();
+    let report = |range| query_at(&db, &Query { range, ..Default::default() }, &Task::Load, now.clone(), || false).unwrap();
+    let all = report(Range::All);
+    assert_eq!((all.total.turns, all.unreadable), (5, 3));
+    let today = report(Range::Today);
+    assert_eq!((today.total.turns, today.previous.turns, today.unreadable), (0, 5, 0));
+    db.execute("INSERT INTO statistics(session,block,stamp,data) VALUES(1,900,?,x'ff')", [dates::day(&now)]).unwrap();
+    let path = std::env::temp_dir().join(format!("syntra-statistics-{}.json", SessionId::fresh().0));
+    query_at(&db, &Query { range: Range::All, ..Default::default() }, &Task::Export(path.clone(), Dataset::Turns), now.clone(), || false).unwrap();
+    let exported: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!((exported["rows"].as_array().unwrap().len(), &exported["unreadable_turns"]), (5, &serde_json::json!(4)));
+}
+
+#[test]
 fn chat_history_has_bounded_stable_pages_and_filtered_drill_down() {
     let db = make(2100);
     let mut q = Query { range: Range::All, page: 49, page_size: 8, ..Default::default() };

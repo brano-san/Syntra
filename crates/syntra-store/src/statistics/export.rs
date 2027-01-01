@@ -107,7 +107,7 @@ impl Output {
             write!(self.file, "metadata,rows\r\n{},0\r\n", csv_value(&self.metadata))?;
         }
         if !self.csv {
-            self.file.write_all(b"]}\n")?;
+            writeln!(self.file, "],\"unreadable_turns\":{}}}", r.unreadable)?;
         }
         self.file.flush()?;
         self.done = true;
