@@ -2531,3 +2531,12 @@ fn resumed_children_require_confirmed_work_and_reject_late_completions() {
     assert_eq!(state.workers().all().len(), 1);
     assert_eq!(state.workers().all()[0].title, "Research");
 }
+
+#[test]
+fn exit_during_a_turn_leaves_one_unknown_record() {
+    let (mut a, mut began) = ready();
+    feed(&mut a, &mut began, turn("main", "a", "inProgress"));
+    let mut exited = Outbox::default();
+    a.exited(Some(1), "", &mut exited);
+    crate::tests::assert_exit_closes_the_turn_once(SID, CONN, vec![began, exited]);
+}

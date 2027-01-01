@@ -225,3 +225,6 @@ pub trait Adapter: Send {
         Unread::default()
     }
 }
+
+#[cfg(test)]
+mod tests;

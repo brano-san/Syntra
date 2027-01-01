@@ -175,7 +175,9 @@ impl ZCode {
         self.pending.retain(|_, (request, _)| !matches!(request,Request::Stop(id) if *id==turn.id));
         turn.edits.flush(self.session, out);
         turn.close_text(self.session, out);
-        self.emit(out, AgentEvent::TurnEnded { turn: turn.id, outcome });
+        if !self.closed {
+            self.emit(out, AgentEvent::TurnEnded { turn: turn.id, outcome });
+        }
     }
 
     pub(super) fn event(&mut self, event: &Value, out: &mut Outbox) {

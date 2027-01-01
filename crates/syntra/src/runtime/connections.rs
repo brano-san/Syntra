@@ -683,6 +683,9 @@ impl Engine {
             detail.push_str(&notice);
         }
         let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
+        if slot.state.status().turn.is_some() {
+            self.pool.git_activity(&slot.meta.root);
+        }
         let uncertain_first_write = slot.meta.history.deferred_creation && writes.in_flight == Some(id);
         if uncertain_first_write {
             Arc::make_mut(&mut slot.meta.history).deferred_creation = false;
