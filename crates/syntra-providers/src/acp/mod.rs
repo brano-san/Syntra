@@ -592,6 +592,9 @@ impl Adapter for AcpAdapter {
     }
     fn refresh_account(&mut self, _: i64, _: &mut Outbox) {}
     fn line(&mut self, _: i64, line: &[u8], out: &mut Outbox) {
+        if self.text_delta(line, out) {
+            return;
+        }
         if let Some(frame) = self.decode(line, out) {
             self.receive(frame, out);
         }

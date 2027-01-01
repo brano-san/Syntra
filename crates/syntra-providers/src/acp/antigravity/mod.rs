@@ -277,6 +277,9 @@ impl Adapter for AntigravityAdapter {
     fn refresh_account(&mut self, _: i64, _: &mut Outbox) {}
 
     fn line(&mut self, _: i64, line: &[u8], out: &mut Outbox) {
+        if self.acp.text_delta(line, out) {
+            return;
+        }
         if let Some(frame) = self.acp.decode(line, out) {
             if !self.steer_result(&frame, out) {
                 self.acp.receive(frame, out);

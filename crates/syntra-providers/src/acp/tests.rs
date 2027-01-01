@@ -1915,6 +1915,55 @@ fn late_subagent_output_of_a_finished_parent_opens_no_turn() {
 }
 
 #[test]
+fn text_fast_path_matches_the_full_parser() {
+    let base = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":told("plain")}});
+    let with = |path: &str, value: Value| {
+        let mut frame = base.clone();
+        *frame.pointer_mut(path).unwrap() = value;
+        frame
+    };
+    let mut meta = base.clone();
+    meta["params"]["update"]["_meta"] = json!({"agent":{"kind":"subagent"}});
+    let mut named = base.clone();
+    named["params"]["update"]["messageId"] = json!("m1");
+    let mut odd = base.clone();
+    odd["params"]["update"]["messageId"] = json!(7);
+    let frames = [
+        (base.clone(), true),
+        (named, true),
+        (with("/params/update/content/text", json!("quote \" slash \\ line\nпривет 🙂")), true),
+        (with("/params/update/content/text", json!("")), true),
+        (with("/params/update/content/text", json!("a\u{1e}b\u{1f}c")), false),
+        (with("/params/sessionId", json!("other")), false),
+        (with("/params/update/content", json!({"type":"image"})), false),
+        (with("/params/update/sessionUpdate", json!("agent_thought_chunk")), false),
+        (with("/jsonrpc", json!("1.0")), false),
+        (meta, false),
+        (odd, false),
+    ];
+    let seen = |out: &Outbox| out.events.iter().map(|e| if let AgentEvent::TextDelta { text, .. } = &e.event { format!("{:?} {text}", e.scope) } else { format!("{:?}", std::mem::discriminant(&e.event)) }).collect::<Vec<_>>();
+    for (frame, quick) in frames {
+        let line = encode(frame.clone());
+        let (mut fast, mut full, mut whole) = (active(), active(), active());
+        let (mut a, mut b, mut c) = (Outbox::default(), Outbox::default(), Outbox::default());
+        assert_eq!(fast.text_delta(&line, &mut a), quick, "{frame}");
+        let parsed = full.decode(&line, &mut b).unwrap();
+        full.receive(parsed, &mut b);
+        whole.line(1, &line, &mut c);
+        assert_eq!(seen(&b), seen(&c), "{frame}");
+        if quick {
+            assert_eq!(seen(&a), seen(&b), "{frame}");
+        }
+        assert_eq!(full.closed, whole.closed);
+    }
+    let mut broken = encode(base);
+    broken.extend_from_slice(b"}");
+    let mut a = active();
+    a.line(1, &broken, &mut Outbox::default());
+    assert!(a.closed);
+}
+
+#[test]
 fn approval_labels_repeat_only_when_they_add_information() {
     for (kind, name, shown) in [
         ("allow_once", "Allow once", false),

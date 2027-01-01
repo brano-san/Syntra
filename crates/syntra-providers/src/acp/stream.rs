@@ -1,5 +1,7 @@
 use super::*;
 use crate::diagnostic::warnings;
+use serde::Deserialize;
+use std::borrow::Cow;
 
 pub(super) struct Turn {
     pub id: NativeId,
@@ -38,6 +40,60 @@ impl Stream {
 impl Turn {
     pub(super) fn new(message: NativeId, access: PermissionMode) -> Self {
         Self { id: NativeId::unique(), message, slash: None, started: false, cancelling: false, activity: None, access, tools: HashMap::new(), streams: HashMap::new(), children: HashMap::new(), compactions: HashSet::new(), retrying: false }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextFrame<'a> {
+    #[serde(borrow)]
+    jsonrpc: Cow<'a, str>,
+    #[serde(borrow)]
+    method: Cow<'a, str>,
+    #[serde(borrow)]
+    params: TextParams<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextParams<'a> {
+    #[serde(borrow, rename = "sessionId")]
+    session: Cow<'a, str>,
+    #[serde(borrow)]
+    update: TextUpdate<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextUpdate<'a> {
+    #[serde(borrow, rename = "sessionUpdate")]
+    kind: Cow<'a, str>,
+    #[serde(borrow, default, rename = "messageId")]
+    message: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    content: TextContent<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextContent<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    text: Cow<'a, str>,
+}
+
+impl<'a> TextFrame<'a> {
+    fn parse(line: &'a [u8]) -> Option<Self> {
+        const KIND: &[u8] = b"agent_message_chunk";
+        if !line[..line.len().min(1024)].windows(KIND.len()).any(|part| part == KIND) {
+            return None;
+        }
+        let frame: Self = serde_json::from_slice(line).ok()?;
+        let update = &frame.params.update;
+        let plain = |text: &str| !text.contains(['\u{1e}', '\u{1f}']);
+        let known = frame.jsonrpc == "2.0" && frame.method == "session/update" && update.kind == "agent_message_chunk" && update.content.kind == "text";
+        (known && plain(&frame.params.session) && update.message.as_deref().is_none_or(plain) && plain(&update.content.text)).then_some(frame)
     }
 }
 
@@ -277,6 +333,18 @@ impl AcpAdapter {
                 stream.close(self.session, &scope, out)
             }
         }
+    }
+
+    pub(super) fn text_delta(&mut self, line: &[u8], out: &mut Outbox) -> bool {
+        if self.closed || self.probe || line.len() > 64 << 10 || !self.turn.as_ref().is_some_and(|turn| turn.started) {
+            return false;
+        }
+        let Some(delta) = TextFrame::parse(line).filter(|delta| self.external.as_ref().is_some_and(|id| id.as_str() == delta.params.session)) else { return false };
+        self.release(out);
+        self.touch();
+        let update = &delta.params.update;
+        self.text_chunk(Scope::Foreground, false, update.message.as_deref(), &update.content.text, out);
+        true
     }
 
     pub(super) fn interrupt(&mut self, turn: NativeId, out: &mut Outbox) {
