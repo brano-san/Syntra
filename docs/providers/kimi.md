@@ -89,4 +89,3 @@ Not checked: a completed sign-in, a subscription, real quota errors, and install
 ## Icon
 
 The provider mark is redrawn as vector strokes from `apps/desktop/src/renderer/ui/icons/kimi/kimi.svg` in the [Kimi Code repository](https://github.com/MoonshotAI/kimi-code) at commit `fb9d7e33f5c6e99e42efe91226c3baefe047495a`, MIT. The licence covers the file. It grants no trademark rights, and the mark only identifies the provider.
-
