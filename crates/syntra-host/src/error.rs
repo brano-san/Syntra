@@ -3,6 +3,8 @@ use crate::proto::{HostError, HostErrorKind};
 use std::{fmt, io};
 use syntra_core::{git, phrase};
 
+pub(crate) const AGY_WITHOUT_ACP: &str = "agy without acp ";
+
 impl From<io::Error> for HostError {
     fn from(error: io::Error) -> Self {
         use io::ErrorKind::*;
@@ -39,6 +41,9 @@ impl From<FrameError> for HostError {
 
 impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(version) = self.message.strip_prefix(AGY_WITHOUT_ACP) {
+            return write!(f, phrase!("Antigravity CLI {0} has no ACP mode (agy acp), which Syntra needs. Update agy, then check again.", "В Antigravity CLI {0} нет режима ACP (agy acp), который нужен Syntra. Обновите agy и проверьте снова."), version);
+        }
         f.write_str(match self.message.as_str() {
             "opencode not found on PATH" => phrase!("Install OpenCode or select its executable in this environment.", "Установите OpenCode или выберите исполняемый файл в этой среде."),
             "opencode profile busy" => phrase!("Another Syntra server is using this OpenCode profile. Finish its work and check again.", "Этот профиль OpenCode уже использует другой сервер Syntra. Дождитесь завершения работы и повторите проверку."),

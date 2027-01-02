@@ -314,7 +314,7 @@ fn obstacle_paths_are_drawn_completely_in_a_narrow_window() {
                 a.updates.obstacle = Some(obstacle(path(tail)));
                 let mut gfx = Gfx::new(TestText, 1024);
                 a.frame(&mut gfx, info(740., 1400.));
-                a.popup.as_mut().unwrap().scroll = 10_000.;
+                a.popup.as_mut().unwrap().scroll.jump(10_000.);
                 a.frame(&mut gfx, info(740., 1400.));
                 gfx.dl.instances.len()
             };

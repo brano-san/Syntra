@@ -86,7 +86,16 @@ fn variable(launch: &Launch, key: &str) -> Option<String> {
 
 fn prepare(mut launch: Launch, provider: ProviderKind, refresh: bool) -> Result<(String, Launch), HostError> {
     launch.args.clear();
-    let exe = resolve::prepare_default(&mut launch, refresh)?;
+    let original = launch.clone();
+    let exe = match resolve::prepare_default(&mut launch, refresh) {
+        Err(error) if provider == ProviderKind::Antigravity && error.message.starts_with(crate::error::AGY_WITHOUT_ACP) => {
+            launch = Launch { args: vec!["--version".into()], ..original };
+            let exe = resolve::prepare_default(&mut launch, refresh)?;
+            launch.args.clear();
+            exe
+        }
+        result => result?,
+    };
     let home = resolve::facts().home;
     if !Path::new(&home).is_absolute() || exe.len() > 32768 || exe.chars().any(char::is_control) {
         return Err(HostError::new(HostErrorKind::Unsupported, "invalid home folder"));

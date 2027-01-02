@@ -408,6 +408,13 @@ CliForeign:"Windows CLI found in WSL","В WSL найден CLI Windows";
 LoginRequired:"Sign-in required","Требуется вход";
 CheckFailed:"CLI check failed","Сбой проверки CLI";
 UnavailableModel:"Model unavailable","Модель недоступна";
+ModelProviderNeeded:"No ZCode models yet","Модели ZCode не подключены";
+ModelProviderHelp:"Sign in with Z.ai, or add a model provider with an API key in ZCode and check again.","Войдите через Z.ai или добавьте в ZCode провайдера моделей с ключом API и проверьте снова.";
+ModelProviderHelpWsl:"In this environment, ZCode needs a model provider with an API key. Add one in ZCode here, then check again. A Z.ai account works only outside WSL.","В этой среде для ZCode нужен провайдер моделей с ключом API. Добавьте его в ZCode здесь и проверьте снова. Аккаунт Z.ai работает только вне WSL.";
+ModelProviderGuide:"How to add a provider in ZCode…","Как добавить провайдера в ZCode…";
+CheckAgain:"Check again","Проверить снова";
+PickModel:"Choose model","Выбрать модель";
+LastKnown:"last known","последняя";
 UnverifiedModel:"Model not verified","Модель не проверена";
 Login:"Sign in on this target, then reconnect","Войдите в этой среде и переподключитесь";
 LoginThenCheck:"Sign in on this target, then check sign-in","Войдите в этой среде и проверьте вход";
@@ -594,8 +601,11 @@ impl Lang {
         };
         self.pick(&label).into_owned()
     }
+    pub fn asks_by_policy(provider: ProviderKind) -> bool {
+        provider.uses_cli_policy() && provider != ProviderKind::Kimi
+    }
     pub fn provider_permission(self, provider: ProviderKind, mode: PermissionMode) -> &'static str {
-        if provider.uses_cli_policy() && provider != ProviderKind::Kimi && mode == PermissionMode::Ask {
+        if Self::asks_by_policy(provider) && mode == PermissionMode::Ask {
             if self.0 {
                 "По правилам CLI"
             } else {

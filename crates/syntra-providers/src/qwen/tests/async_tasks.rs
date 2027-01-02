@@ -310,3 +310,67 @@ fn round_identity_and_missing_usage_preserve_reported_zeroes_only() {
     let out = line(&mut a, done());
     assert!(out.events.iter().any(|e| matches!(&e.event,AgentEvent::TurnUsage{usage,..} if usage.input.is_none() && usage.output==Some(0) && usage.total.is_none() && usage.reasoning==Some(4) && usage.partial)));
 }
+
+fn own_resolution(name: &str, voter: Option<&str>) -> Value {
+    let mut data = json!({"requestId":"ask","outcome":{"outcome":"selected","optionId":"proceed_once"}});
+    if let Some(voter) = voter {
+        data["voterClientId"] = json!(voter);
+    }
+    event("own", name, data)
+}
+
+#[test]
+fn own_resolution_after_a_lost_vote_response_keeps_the_decision() {
+    for (name, voter, expected) in [("permission_resolved", Some("local"), ApprovalResolution::Answered), ("permission_resolved", None, ApprovalResolution::Withdrawn), ("permission_already_resolved", Some("local"), ApprovalResolution::Withdrawn)] {
+        let mut a = running();
+        let (approval, check) = uncertain_vote(&mut a, 0);
+        let out = line(&mut a, own_resolution(name, voter));
+        assert!(matches!(out.events[0].event, AgentEvent::ApprovalResolved { id, resolution } if id == approval && resolution == expected));
+        assert_eq!(out.confirmed_input.len(), usize::from(expected == ApprovalResolution::Answered));
+        let out = response(&mut a, &check, 200, json!({"sessionId":ID,"hasActivePrompt":true,"pendingInteractions":[]}));
+        assert!(out.events.is_empty() && out.lines.is_empty());
+    }
+    for (option, expected) in [("proceed_once", ApprovalResolution::Allowed), ("cancel", ApprovalResolution::Denied)] {
+        let mut a = running();
+        let ask = decision(line(&mut a, permission("ask", json!({"toolCallId":"sh","kind":"execute","rawInput":{"command":"ls","cwd":"/work"}}))));
+        let req = wire(&cmd(&mut a, vote(ask.id, option, Answers::default())));
+        let resolved = event("own", "permission_resolved", json!({"requestId":"ask","voterClientId":"local","outcome":{"outcome":"selected","optionId":option}}));
+        response(&mut a, &req, 0, Value::Null);
+        assert!(matches!(line(&mut a, resolved).events[0].event, AgentEvent::ApprovalResolved { resolution, .. } if resolution == expected));
+    }
+}
+
+#[test]
+fn discarded_vote_reopens_the_request_and_cannot_hold_the_turn() {
+    let ask = |a: &mut QwenAdapter| decision(line(a, permission("ask", json!({"toolCallId":"sh","kind":"execute","rawInput":{"command":"ls","cwd":"/work"}})))).id;
+    let reopen = |a: &mut QwenAdapter| {
+        let mut out = Outbox::default();
+        a.reopen_discarded(&mut out);
+        out
+    };
+    let mut a = running();
+    let id = ask(&mut a);
+    let first = cmd(&mut a, vote(id, "proceed_once", Answers::default()));
+    a.discard(&first.lines[0]);
+    let out = reopen(&mut a);
+    assert!(out.lines.is_empty() && matches!(out.events[..], [crate::Routed { event: AgentEvent::ApprovalReplyFailed { id: failed, retryable: true }, .. }] if failed == id));
+    assert!(reopen(&mut a).events.is_empty());
+    let second = cmd(&mut a, vote(id, "cancel", Answers::default()));
+    assert_ne!(second.lines[0].approval.as_ref().unwrap().0, first.lines[0].approval.as_ref().unwrap().0);
+    a.discard(&second.lines[0]);
+    line(&mut a, done());
+    let out = reopen(&mut a);
+    assert!(out.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalResolved { resolution: ApprovalResolution::Withdrawn, .. })));
+    assert!(out.events.iter().any(|e| matches!(e.event, AgentEvent::TurnEnded { .. })));
+}
+
+#[test]
+fn permission_with_separator_characters_is_shown_and_only_offers_refusal() {
+    for separator in ['\u{1e}', '\u{1f}'] {
+        let mut a = running();
+        let request = decision(line(&mut a, permission("ask", json!({"toolCallId":"sh","kind":"execute","rawInput":{"command":format!("echo a{separator}b"),"cwd":"/work"}}))));
+        assert!(request.options.iter().all(|o| o.kind == ApprovalChoice::Deny) && !request.options.is_empty());
+        assert!(!format!("{:?}", request.subject).contains("echo"));
+        assert_eq!(wire(&cmd(&mut a, vote(request.id, "cancel", Answers::default())))["path"], "/permission/ask");
+    }
+}

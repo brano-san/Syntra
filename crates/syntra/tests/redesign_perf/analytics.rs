@@ -215,7 +215,7 @@ fn interactive_dashboard() {
             scene.0.update(Update::Statistics { request, report: Some(Arc::new(sparse)) });
             frame(&mut scene, &mut screen);
             if matches!(w, 900 | 1120) {
-                scene.event(Event::Wheel { x: 620., y: 370., dx: 0., dy: if w == 900 { -7.5 } else { -6. }, precise: false, mods: Mods::NONE }, &mut desk);
+                scene.event(Event::Wheel { x: 620., y: 370., dx: 0., dy: if w == 900 { -255. } else { -204. } / 66., precise: true, mods: Mods::NONE }, &mut desk);
                 frame(&mut scene, &mut screen);
             }
             let zoom = scene.accessibility().unwrap().nodes.iter().find(|n| matches!(n.name.as_str(), "Tracked dates" | "Дни наблюдения")).unwrap().id;
@@ -233,9 +233,9 @@ fn interactive_dashboard() {
             scene.0.update(Update::Statistics { request, report: Some(report.clone()) });
             frame(&mut scene, &mut screen);
         }
-        for (i, dy) in [0., -7.5, -8., -6., -6.].into_iter().enumerate() {
+        for (i, dy) in [0., -255., -272., -204., -204.].into_iter().enumerate() {
             if dy != 0. {
-                scene.event(Event::Wheel { x: w as f32 * 0.7, y: 370., dx: 0., dy, precise: false, mods: Mods::NONE }, &mut desk);
+                scene.event(Event::Wheel { x: w as f32 * 0.7, y: 370., dx: 0., dy: dy / 66., precise: true, mods: Mods::NONE }, &mut desk);
             }
             frame(&mut scene, &mut screen);
             capture(&mut screen, &format!("dashboard-{w}-{i}"), w, h);
@@ -248,7 +248,7 @@ fn interactive_dashboard() {
                 if scene.accessibility().unwrap().nodes.iter().any(|n| n.name.contains("Объём")) {
                     break;
                 }
-                scene.event(Event::Wheel { x: 600., y: 390., dx: 0., dy: 2., precise: false, mods: Mods::NONE }, &mut desk);
+                scene.event(Event::Wheel { x: 600., y: 390., dx: 0., dy: 68. / 66., precise: true, mods: Mods::NONE }, &mut desk);
                 frame(&mut scene, &mut screen);
             }
             assert!(scene.accessibility().unwrap().nodes.iter().any(|n| n.name.contains("Объём")));
@@ -266,7 +266,7 @@ fn interactive_dashboard() {
             scene.event(Event::MouseUp { x: x + 260., y: h as f32 + 180., button, mods }, &mut desk);
             frame(&mut scene, &mut screen);
             assert!(scene.accessibility().unwrap().nodes.iter().any(|n| n.name.contains("Объём")));
-            scene.event(Event::Wheel { x: 900., y: 390., dx: 0., dy: 50., precise: true, mods }, &mut desk);
+            scene.event(Event::Wheel { x: 900., y: 390., dx: 0., dy: 50. / 66., precise: true, mods }, &mut desk);
             frame(&mut scene, &mut screen);
             let time = start + Duration::from_secs(2);
             for i in 0..45 {
@@ -435,7 +435,7 @@ fn december_trends_and_cache_views() {
         };
         render(&mut scene, &mut screen);
         let scroll = |s: &mut Scene, dy: f32, desk: &mut stage::Desk| {
-            s.event(Event::Wheel { x: w as f32 * 0.75, y: 400., dx: 0., dy, precise: true, mods: Mods::NONE }, desk);
+            s.event(Event::Wheel { x: w as f32 * 0.75, y: 400., dx: 0., dy: dy / (66. * dpi), precise: true, mods: Mods::NONE }, desk);
         };
         let mut zoom = None;
         for _ in 0..15 {

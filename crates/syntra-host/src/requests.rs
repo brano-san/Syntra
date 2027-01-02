@@ -24,6 +24,7 @@ pub(crate) use maintenance::parse_version;
 
 const RESPONSE: usize = MAX_FRAME - 4096;
 const MAX_ENTRIES: usize = 8192;
+const PROTECTED_NAMES: [&str; 12] = [".git", ".ssh", ".aws", ".gnupg", ".netrc", ".npmrc", ".pypirc", ".codex", ".claude", ".zcode", ".gemini", "auth.json"];
 
 mod files;
 mod image;

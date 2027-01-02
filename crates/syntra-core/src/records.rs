@@ -56,7 +56,7 @@ pub struct HistoryBackup {
 
 impl SessionMeta {
     pub fn bind_external(&mut self, external: NativeId) {
-        if self.provider == ProviderKind::Qwen && self.external_id.is_none() && self.history.source.is_none() {
+        if self.provider == ProviderKind::Qwen && self.external_id.is_none() {
             Arc::make_mut(&mut self.history).qwen_native = true;
         }
         if self.external_id.is_none() && matches!(self.provider, ProviderKind::Claude | ProviderKind::ZCode) && self.history.source.is_none() && (self.history.forked_from.is_none() || self.history.branch.as_ref().is_some_and(|point| !point.native)) {
@@ -963,8 +963,6 @@ pub struct SessionHistory {
     pub qwen_native: bool,
     #[serde(rename = "claude_unwritten", skip_serializing_if = "std::ops::Not::not")]
     pub deferred_creation: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub zcode_turn: Option<NativeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<u64>,
     pub review: Option<ReviewOrigin>,

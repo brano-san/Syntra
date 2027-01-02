@@ -975,7 +975,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let line = self.ui.line_height(TextRole::Code).max(1.);
             let height = full.min((max_height / line).floor().max(1.) * line);
             let max = full - height;
-            let y = self.interact.pan.get(&region).map_or(0., |p| p.1.min(max));
+            let y = self.interact.pan.get(&region).map_or(0., |p| p.1.min(max).round());
             let area = Rect::new(gap, self.y, width, height + 2. * pad);
             self.item(area, Draw::Fill(p.code, self.px(5.)), None);
             let clip = Rect::new(gap + pad, self.y + pad, room, height);
@@ -1021,7 +1021,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         }
         let region = (self.block.id, Leaf::Text, usize::MAX);
         let area = Rect::new(0., top, self.w, h);
-        let shift = self.interact.pan.get(&region).map_or(0., |p| p.1.min(max));
+        let shift = self.interact.pan.get(&region).map_or(0., |p| p.1.min(max).round());
         for item in &mut self.scene.items[start..] {
             item.rect.y -= shift;
             let mut clip = item.clip.unwrap_or(Rect { y: top + shift, ..area });

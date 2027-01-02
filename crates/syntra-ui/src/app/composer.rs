@@ -89,6 +89,7 @@ impl App {
         let show_prompt = self.prompt_suggestion_visible(id);
         let shared = self.shared_folder(c);
         let queue_steer = self.queue_steer(c);
+        let queue_now = self.queue_now(c);
         let Some(c) = self.chats.get_mut(&id) else { return };
         c.footer_mode = toolbar.mode;
         let chip = c.strip.height(ui, &c.editor.draft.attachments);
@@ -468,7 +469,7 @@ impl App {
         }
         let room = Rect::new(x, r.y, w, top - r.y);
         let edge = questions::draw(ui, &mut self.surface, c, room, self.focused.as_ref().filter(|_| focused && self.popup.is_none()), ime);
-        let queue = queue::Context { enabled: self.settings.enabled(c.meta.provider), steer: queue_steer, focus: self.focused.as_ref().filter(|_| focused && self.popup.is_none()), capture: self.capture.as_ref(), ime };
+        let queue = queue::Context { enabled: self.settings.enabled(c.meta.provider), steer: queue_steer, now: queue_now, focus: self.focused.as_ref().filter(|_| focused && self.popup.is_none()), capture: self.capture.as_ref(), ime };
         let mut y = queue::draw(ui, &mut self.surface, c, queue, Rect::new(x, r.y, w, edge - r.y));
         if new || expansion >= 1. || y - r.y < 18. * k {
             if !new {
@@ -637,7 +638,7 @@ impl App {
                 ui.gfx.dl.instances.extend_from_slice(&s.draw);
             } else {
                 let find = self.popup.as_ref().filter(|p| p.kind == Panel::Find(id)).map_or("", |p| p.editor.draft.text.as_str());
-                let context = doc::DocContext { root: &c.meta.root, status: &c.status, find, budget: &self.layout_budget, leaves: &s.leaves, images: &self.image_info };
+                let context = doc::DocContext { root: &c.meta.root, status: &c.status, find, budget: &self.layout_budget, leaves: &s.leaves, images: &self.image_info, wheel: self.wheel_step };
                 let previous = ui.next_frame.take();
                 let pointer = ui.pointer;
                 ui.pointer = pointer.filter(|&(x, y)| viewport.contains(x, y)).map(|(x, y)| (x - shift, y));

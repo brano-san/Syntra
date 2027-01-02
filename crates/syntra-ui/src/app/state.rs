@@ -34,9 +34,9 @@ impl Chat {
         let clear_failed = s.draft.requires_fresh_context && (s.blocks != 0 || s.meta.external_id.is_some() || s.meta.history.forked_from.is_some());
         s.draft.requires_fresh_context = clear_failed;
         let mut status = SessionStatus::default();
-        if let Some(saved) = s.meta.history.context.as_ref().filter(|c| s.meta.history.issue.is_none() && s.meta.external_id.as_ref() == Some(&c.external) && s.meta.settings.model == c.model) {
+        if let Some(saved) = s.meta.history.context.as_ref().filter(|c| s.meta.history.issue.is_none() && s.meta.external_id.as_ref() == Some(&c.external) && (s.meta.settings.model == c.model || s.meta.settings.model.is_none() && s.meta.provider.uses_cli_policy())) {
             status.context = Some(saved.usage);
-            status.applied = Some(s.meta.settings.clone());
+            status.applied = Some(ProviderSettings { model: saved.model.clone(), ..s.meta.settings.clone() });
             status.effective_model = saved.effective_model.clone();
             status.measured_model = saved.effective_model.clone();
         }
@@ -300,7 +300,7 @@ impl Chat {
                             Some(TurnOutcome::Interrupted) if st.failure.is_none() => WorkResult::Stopped,
                             _ => WorkResult::Failed,
                         });
-                    } else if !replay && st.failure.is_some() && self.status.failure != st.failure {
+                    } else if !replay && st.failure.is_some() && self.status.failure != st.failure || replay && attention::connection_lost(&self.status, st) {
                         self.work_result = Some(WorkResult::Failed);
                     }
                     if st.turn.is_none() {

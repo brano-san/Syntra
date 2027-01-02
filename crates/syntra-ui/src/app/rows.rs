@@ -66,7 +66,7 @@ impl Surface {
                 ui.gfx.dl.chevron((r.x + 13. * k, r.y + r.h / 2.), 8. * k, 0., 1.3 * k, p.secondary);
                 ui.label(Rect::new(r.x + 26. * k, r.y, r.w - 32. * k, r.h), name, Style::Control, p.secondary);
             }
-            Decor::Plain | Decor::InstallRadio | Decor::InstallCommand | Decor::InstallLog | Decor::ProviderStatus(_) | Decor::Warning | Decor::SignInCode => return false,
+            Decor::Plain | Decor::InstallRadio | Decor::InstallCommand | Decor::InstallLog | Decor::ProviderStatus(_) | Decor::Secondary | Decor::Warning | Decor::SignInCode => return false,
             Decor::Process(resources) => process_usage::row(ui, r, name, *resources, item.value.is_none(), item.indent),
             Decor::Header(title) | Decor::Usage(_, title) => {
                 let icon = matches!(item.decor, Decor::Usage(..));

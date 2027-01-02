@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-pub(super) const HIDDEN: &str = syntra_core::phrase!("[Sensitive field omitted]", "[Конфиденциальное поле скрыто]");
+pub(crate) const HIDDEN: &str = syntra_core::phrase!("[Sensitive field omitted]", "[Конфиденциальное поле скрыто]");
 
 fn quoted_end(s: &str, quote: u8) -> usize {
     let mut escaped = false;
@@ -173,7 +173,88 @@ fn secret(s: &str, original: &str, xml: bool) -> Option<(usize, usize)> {
     (a < b).then_some((a, b))
 }
 
-pub(super) fn visible(input: &str, warnings: &mut u32) -> String {
+#[derive(Default)]
+struct Shell {
+    at: usize,
+    escape: u8,
+    quote: Option<u8>,
+    escaped: bool,
+}
+
+impl Shell {
+    fn advance(&mut self, text: &str, to: usize) -> Option<u8> {
+        for &b in text.as_bytes().get(self.at..to).unwrap_or_default() {
+            if self.escaped {
+                self.escaped = false;
+            } else if b == self.escape && self.quote != Some(b'\'') {
+                self.escaped = true;
+            } else if self.quote == Some(b) {
+                self.quote = None;
+            } else if self.quote.is_none() && matches!(b, b'\'' | b'"') {
+                self.quote = Some(b);
+            }
+        }
+        self.at = self.at.max(to);
+        self.quote
+    }
+
+    fn end(&mut self, text: &str, from: usize, to: usize) -> usize {
+        let value = &text[from..to];
+        let opener = from.checked_sub(1).map(|i| text.as_bytes()[i]).filter(|b| matches!(b, b'\'' | b'"'));
+        let outer = self.advance(text, from - usize::from(opener.is_some()));
+        let escaped = if value.starts_with("\\\"") { 2 } else { 0 };
+        let stop = |separators: &str| {
+            let rest = &value[escaped..];
+            let end = rest.find(|c: char| separators.contains(c)).unwrap_or(rest.len());
+            escaped + rest.find("$(").map_or(end, |i| i.min(end))
+        };
+        match opener {
+            Some(quote) if outer == Some(quote) => from,
+            Some(b'\'') if outer.is_none() => to,
+            Some(_) if outer.is_none() => from + stop("\x60"),
+            Some(_) => from + stop("'\"\x60\r\n|&;<>"),
+            None => from + shell_words(&value[..stop("'\"\x60\r\n|&<>()")]),
+        }
+    }
+}
+
+fn shell_words(value: &str) -> usize {
+    let mut end = 0;
+    let mut at = 0;
+    let mut continues = true;
+    let mut pair = false;
+    for token in value.split_inclusive(|c: char| c.is_whitespace() || c == ';') {
+        let word = token.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+        let start = at;
+        at += token.len();
+        if word.is_empty() {
+            continue;
+        }
+        if !continues && !(pair && word.contains('=')) {
+            break;
+        }
+        end = start + word.len();
+        continues = matches!(word.to_ascii_lowercase().as_str(), "basic" | "bearer" | "digest" | "negotiate" | "token");
+        pair = token.ends_with(';');
+    }
+    end
+}
+
+fn spoken(s: &str, original: &str) -> Option<(usize, usize)> {
+    let start = original.len() + " is ".len();
+    let value = s[original.len()..].strip_prefix(" is ").filter(|_| sensitive_field(&s[..original.len()], original))?;
+    Some((start, start + value.find(char::is_whitespace).unwrap_or(value.len())))
+}
+
+pub(crate) fn command(input: &str, powershell: bool) -> String {
+    masked(input, &mut 0, Some(Shell { escape: if powershell { b'\x60' } else { b'\\' }, ..Shell::default() }))
+}
+
+pub(crate) fn visible(input: &str, warnings: &mut u32) -> String {
+    masked(input, warnings, None)
+}
+
+fn masked(input: &str, warnings: &mut u32, mut shell: Option<Shell>) -> String {
     let input = input.replace(['\u{1e}', '\u{1f}'], "");
     let lower = input.to_ascii_lowercase();
     let mut out = String::new();
@@ -202,7 +283,11 @@ pub(super) fn visible(input: &str, warnings: &mut u32) -> String {
                 _ => None,
             }
         } else {
-            secret(&lower[start..], word, start > 0 && lower.as_bytes()[start - 1] == b'<')
+            secret(&lower[start..], word, start > 0 && lower.as_bytes()[start - 1] == b'<').or_else(|| shell.as_ref().and_then(|_| spoken(&lower[start..], word)))
+        };
+        let span = match &mut shell {
+            Some(shell) => span.map(|(a, b)| (a, shell.end(&input, start + a, start + b) - start)).filter(|(a, b)| a < b),
+            None => span,
         };
         if let Some((a, b)) = span {
             *warnings = warnings.saturating_add(1);
@@ -329,7 +414,7 @@ fn redact(value: &mut Value, warnings: &mut u32, key_end: &mut Option<String>) {
     }
 }
 
-pub(super) fn input(mut value: Value, warnings: &mut u32) -> String {
+pub(crate) fn input(mut value: Value, warnings: &mut u32) -> String {
     redact(&mut value, warnings, &mut None);
     let escaped = Value::String(HIDDEN.into()).to_string();
     value.to_string().replace(escaped.trim_matches('"'), HIDDEN)

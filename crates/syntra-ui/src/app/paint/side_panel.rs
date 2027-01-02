@@ -68,11 +68,10 @@ impl App {
         let mut view = Rect::new(side.x, side.y + offset, side.w, (side.h - offset - 72. * k).max(0.));
         let h = (if self.settings.appearance.compact { 26. } else { 30. } * k).max(ui.line_height(Style::Control) + 4. * k);
         view.h -= self.working_section(ui, view, h);
-        self.side_max = (self.sidebar_rows.len() as f32 * h - view.h).max(0.);
-        self.side_scroll = self.side_scroll.min(self.side_max);
+        let scrolled = self.side_scroll.frame(ui, self.sidebar_rows.len() as f32 * h, view.h);
         self.surface.clip(Some(overlap(view, interactive)));
         let first = ui.gfx.dl.instances.len();
-        let start = (self.side_scroll / h) as usize;
+        let start = (scrolled / h) as usize;
         let end = (start + (view.h / h).ceil() as usize + 1).min(self.sidebar_rows.len());
         if open {
             self.watch_projects(start..end);
@@ -87,7 +86,7 @@ impl App {
         for i in start..end {
             let row = self.sidebar_rows[i];
             let session = row.session();
-            let hit = Rect::new(side.x + 8. * k, view.y + i as f32 * h - self.side_scroll, side.w - 16. * k, h);
+            let hit = Rect::new(side.x + 8. * k, view.y + i as f32 * h - scrolled, side.w - 16. * k, h);
             let r = Rect { y: self.row_y(ui, i, gap), ..hit };
             let sel = session.is_some() && session == current && !(primary && matches!(row, Row::Shortcut(Section::Recent, _)));
             let context = matches!(self.popup.as_ref().map(|popup|&popup.kind), Some(Panel::Chat(id)) if session==Some(*id));
@@ -225,11 +224,12 @@ impl App {
         self.insertion_line(ui);
         ui.gfx.dl.confine(first, view);
         self.surface.clip(None);
-        if self.side_max > 0. {
-            let h = (view.h * view.h / (view.h + self.side_max)).max(20. * k).min(view.h);
-            let thumb_bounds = Rect::new(side.right() - 10. * k, view.y + (view.h - h) * self.side_scroll / self.side_max, 3. * k, h);
+        let side_max = self.side_scroll.max();
+        if side_max > 0. {
+            let h = (view.h * view.h / (view.h + side_max)).max(20. * k).min(view.h);
+            let thumb_bounds = Rect::new(side.right() - 10. * k, view.y + (view.h - h) * scrolled.min(side_max) / side_max, 3. * k, h);
             ui.gfx.dl.round_rect(thumb_bounds, p.track, 2. * k);
-            self.surface.feedback.scroll_thumb(ui, thumb_bounds, view.h, self.side_max, None);
+            self.surface.feedback.scroll_thumb(ui, thumb_bounds, view.h, side_max, None);
         }
         if open && side.x == 0. {
             self.surface.put(Rect::new(side.right() - 4. * k, side.y, 7. * k, side.h), Action::Resize, Role::Splitter, l.t(L::Resize));
@@ -335,10 +335,12 @@ impl App {
             }
             match row {
                 WorkRow::More(count) => {
-                    let label = navigation::more_chats(self.lang(), count);
+                    let requests = self.navigation.hidden_requests(&self.chats);
+                    let label = navigation::more_work(self.lang(), count, requests);
+                    let ink = if requests == [0; 2] { p.accent } else { p.amber };
                     let text = Rect::new(r.x + 34. * k, r.y, r.w - 56. * k, r.h);
-                    let width = ui.label(text, &label, Style::Caption, tinted_text(p, p.accent));
-                    ui.gfx.dl.chevron((text.x + width.min(text.w) + 10. * k, r.y + r.h / 2.), 7. * k, 0., 1.3 * k, p.accent);
+                    let width = ui.label(text, &label, Style::Caption, tinted_text(p, ink));
+                    ui.gfx.dl.chevron((text.x + width.min(text.w) + 10. * k, r.y + r.h / 2.), 7. * k, 0., 1.3 * k, ink);
                     self.surface.put(r, Action::Open(Panel::Working(0)), Role::Button, &label);
                 }
                 WorkRow::Chat(id) => self.working_card(ui, r, id, enabled),

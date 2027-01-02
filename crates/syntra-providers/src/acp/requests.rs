@@ -66,13 +66,22 @@ fn options(params: &Value) -> Option<Vec<ApprovalOption>> {
             "reject_always" => ApprovalChoice::DenyAlways,
             _ => continue,
         };
+        let repeats = |name: &str| {
+            let words = name.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase();
+            match kind {
+                ApprovalChoice::AllowOnce => matches!(words.as_str(), "allow" | "allow once" | "once" | "yes" | "approve" | "approve once"),
+                ApprovalChoice::Deny => matches!(words.as_str(), "deny" | "deny once" | "reject" | "reject once" | "no" | "decline"),
+                _ => matches!(words.as_str(), "always deny" | "deny always" | "always reject" | "reject always"),
+            }
+        };
         let Some(name) = identifier(field(option, "name")) else {
             if kind == ApprovalChoice::DenyAlways {
                 continue;
             }
             return None;
         };
-        choices.push(ApprovalOption { id: id.into(), kind, detail: Some(name.into()) });
+        let detail = (!repeats(name)).then(|| name.to_owned());
+        choices.push(ApprovalOption { id: id.into(), kind, detail });
     }
     (choices.len() <= 8 && choices.iter().any(|o| matches!(o.kind, ApprovalChoice::Deny | ApprovalChoice::DenyAlways))).then_some(choices)
 }
@@ -182,6 +191,17 @@ fn sensitive(s: &str) -> bool {
     crate::credential(&lower) || ["api key", "api_key", "api-key", "access token", "private key", "passphrase", "secret", "пароль", "токен", "ключ api"].iter().any(|name| lower.contains(name))
 }
 
+fn open_field(property: &Value) -> bool {
+    let value = if property["type"] == "array" { &property["items"] } else { property };
+    value["type"] != "boolean" && !["enum", "oneOf", "anyOf"].iter().any(|key| value[*key].as_array().is_some_and(|choices| !choices.is_empty()))
+}
+
+fn asks_secret(message: &str, schema: &Value, extended: bool) -> bool {
+    let secret = |text: &str| sensitive(text) || extended && antigravity::forms::sensitive(text);
+    let mut open = schema["properties"].as_object().into_iter().flatten().filter(|(_, property)| open_field(property)).peekable();
+    open.peek().is_some() && (secret(message) || secret(field(schema, "title")) || secret(field(schema, "description")) || open.any(|(name, property)| secret(name) || secret(&property.to_string())))
+}
+
 fn choices(schema: &Value) -> Option<Vec<(String, String)>> {
     let mut choices = vec![];
     let mut labels = HashSet::new();
@@ -211,10 +231,10 @@ const OMIT_OPTIONAL: &str = phrase!("Continue without optional fields", "Про�
 fn form(params: &Value, extended: bool) -> Option<ApprovalSubject> {
     let message = params["message"].as_str()?;
     let schema = &params["requestedSchema"];
-    if params["mode"] != "form" || schema["type"] != "object" || message.trim().is_empty() || sensitive(message) || sensitive(&schema.to_string()) {
+    if params["mode"] != "form" || schema["type"] != "object" || message.trim().is_empty() || tools::credentials(message) || asks_secret(message, schema, extended) {
         return None;
     }
-    if extended && (antigravity::forms::sensitive(&params.to_string()) || params.get("requestId").is_some()) {
+    if extended && params.get("requestId").is_some() {
         return None;
     }
     let properties = schema["properties"].as_object()?;
@@ -312,7 +332,7 @@ fn form_result(params: &Value, answers: Answers, extended: bool) -> Option<Value
             return None;
         }
         if extended {
-            if selected.iter().any(|text| antigravity::forms::sensitive(text) || text.len() > 16 << 10) {
+            if selected.iter().any(|text| open_field(property) && antigravity::forms::sensitive(text) || text.len() > 16 << 10) {
                 return None;
             }
             if matches!(field(property, "type"), "number" | "integer") {
@@ -330,7 +350,7 @@ fn form_result(params: &Value, answers: Answers, extended: bool) -> Option<Value
         let mut seen = HashSet::new();
         let mut result = vec![];
         for s in selected {
-            if s.trim().is_empty() || s.len() > 16 << 10 || !seen.insert(s) || sensitive(s) {
+            if s.trim().is_empty() || s.len() > 16 << 10 || !seen.insert(s) || choices.is_empty() && sensitive(s) {
                 return None;
             }
             if choices.is_empty() {
@@ -384,7 +404,7 @@ impl AcpAdapter {
             self.kimi_request(rpc, params, is_form, out);
             return;
         }
-        if self.probe || !self.same_session(params) || self.turn.as_ref().is_none_or(|t| t.cancelling) {
+        if self.probe || !self.same_session(params) || !self.accepts_requests() {
             out.write_urgent(self.session, None, cancelled(rpc, is_form));
             return;
         }
@@ -396,6 +416,8 @@ impl AcpAdapter {
             out.write_urgent(self.session, None, invalid(rpc, -32602));
             return;
         }
+        self.open_background();
+        self.touch();
         self.begin(out);
         let tool = &params["toolCall"];
         let Some(scope) = self.scope(if is_form { params } else { tool }, out) else {
@@ -512,6 +534,7 @@ impl AcpAdapter {
                 kimi.denied(key);
             }
         }
+        self.touch();
         let bytes = encode(json!({"jsonrpc":"2.0","id":p.rpc,"result":result}));
         self.remember_rpc(&p.rpc, out);
         self.approvals.queued.insert(p.rpc.clone(), (p.operation, p.detached));
@@ -528,6 +551,7 @@ impl AcpAdapter {
         }
         let Some(id) = self.approvals.active.iter().find_map(|(&id, p)| (p.rpc == *rpc).then_some(id)) else { return };
         if let Some(p) = self.approvals.active.remove(&id) {
+            self.touch();
             out.emit(self.session, p.scope, AgentEvent::ApprovalResolved { id, resolution: ApprovalResolution::Withdrawn });
             out.write_urgent(self.session, None, invalid(rpc, -32800));
         }

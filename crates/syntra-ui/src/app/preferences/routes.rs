@@ -31,7 +31,7 @@ pub(super) struct Visit {
     editor: Editor,
     focus: Option<Action>,
     selected: usize,
-    scroll: f32,
+    scroll: Scroller,
     query: bool,
     environment: Option<Target>,
     detail: Option<usize>,
@@ -40,7 +40,7 @@ pub(super) struct Visit {
 
 impl Visit {
     fn new(page: Page, route: Route, environment: Option<Target>) -> Self {
-        Self { query: matches!(route, Route::Catalog), page, route, environment, editor: Editor::from_draft(Draft::default()), focus: None, selected: 0, scroll: 0., detail: None, notes: 0 }
+        Self { query: matches!(route, Route::Catalog), page, route, environment, editor: Editor::from_draft(Draft::default()), focus: None, selected: 0, scroll: Scroller::default(), detail: None, notes: 0 }
     }
 
     fn exchange(mut self, state: &mut State, p: &mut Popup) -> Self {
@@ -51,6 +51,7 @@ impl Visit {
         swap(&mut self.editor, &mut p.editor);
         swap(&mut self.selected, &mut p.selected);
         swap(&mut self.scroll, &mut p.scroll);
+        p.scroll.halt();
         swap(&mut self.query, &mut state.query);
         swap(&mut self.environment, &mut state.environment);
         swap(&mut self.detail, &mut state.detail);

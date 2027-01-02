@@ -12,6 +12,7 @@ const PREVIEW_LIMIT: usize = 1 << 20;
 mod git;
 mod maintenance;
 mod antigravity;
+pub(super) use antigravity::Oversized;
 pub(super) use maintenance::maintenance_message;
 mod capture;
 pub(super) use capture::read_source;
@@ -139,7 +140,7 @@ enum Check {
     HistoryLauncher(String),
     Access(Box<syntra_host::proto::Launch>),
     Antigravity(ConnectionId, Box<Request>),
-    Media(SessionId, ConnectionId, Vec<Attachment>),
+    Media(SessionId, ConnectionId, Vec<Attachment>, Oversized),
     Session(Box<import::Probe>),
     Edit(Box<AgentEdit>),
 }
@@ -436,7 +437,7 @@ impl Pool {
             (_, Some(Check::TurnStart(id, connection))) => Key::TurnStart(*id, *connection),
             (_, Some(Check::Antigravity(conn, request))) if matches!(**request, Request::AntigravityIdentity { .. }) => Key::AntigravityIdentity(*conn),
             (_, Some(Check::Antigravity(conn, ..))) => Key::Antigravity(*conn),
-            (_, Some(Check::Media(id, conn, _))) => Key::Media(*id, *conn),
+            (_, Some(Check::Media(id, conn, ..))) => Key::Media(*id, *conn),
             (Effect::RefreshIcon(project), Some(Check::Icon(task))) if task.automatic => Key::AutoIcon(*project),
             (_, Some(Check::Session(probe))) => Key::Session(probe.session),
             _ => Key::of(&effect),
@@ -1858,8 +1859,8 @@ impl Job {
                 Update::Attached { session, attachments }
             }
             Effect::CheckAttachments { request, target, files } => {
-                if let Some(Check::Media(_, _, attachments)) = self.check {
-                    return Ok(Output { media: antigravity::read_media(port, c, &target, attachments)?, ..Output::default() });
+                if let Some(Check::Media(_, _, attachments, oversized)) = self.check {
+                    return Ok(Output { media: antigravity::read_media(port, c, &target, attachments, oversized)?, ..Output::default() });
                 }
                 if files.len() > 64 {
                     return Err(Error::TooLarge);

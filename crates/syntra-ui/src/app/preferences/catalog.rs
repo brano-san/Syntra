@@ -362,6 +362,7 @@ impl App {
             }
         }
         match self.setup.get(&(provider, target.clone(), self.provider_login(provider, target))) {
+            _ if self.needs_model_provider(&QuotaScope { provider, target: target.clone(), login: self.provider_login(provider, target) }) => (t(L::ModelProviderNeeded).into(), Some(self.model_provider_help(target).into())),
             Some(ProviderSetup::Ready { version, executable, .. }) => (version.as_ref().map_or_else(|| t(L::Ready).into(), |v| format!("{} · {v}", t(L::Ready))), Some(executable.clone())),
             Some(ProviderSetup::SignedOut { executable, .. }) => (t(L::SignedOut).into(), Some(executable.clone())),
             Some(ProviderSetup::Desktop { reason }) => (t(L::DesktopDetected).into(), Some(l.pick(reason).into_owned())),
@@ -399,7 +400,7 @@ impl App {
                     more.push(Item::new(provider.label(), A::Setting(Setting::InspectHost(provider, i))).help(diag).value(&summary));
                 }
                 match self.setup.get(&(provider, target.clone(), self.provider_login(provider, target))) {
-                    Some(ProviderSetup::SignedOut { executable, command, .. }) => {
+                    Some(ProviderSetup::SignedOut { executable, command, .. }) if provider != ProviderKind::ZCode => {
                         if open {
                             more.push(self.login_item(target, provider, executable, command));
                         }

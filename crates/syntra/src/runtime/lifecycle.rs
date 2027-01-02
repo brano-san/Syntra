@@ -28,6 +28,7 @@ impl Engine {
     pub(super) fn tick_lifecycle(&mut self) {
         let mut probes = Vec::new();
         let mut refresh = Vec::new();
+        let mut unconfirmed = Vec::new();
         for (&id, slot) in &mut self.sessions {
             if std::mem::take(&mut slot.refresh_context) {
                 if let Some(conn) = slot.connection().filter(|_| slot.state.status().turn.is_none()) {
@@ -40,10 +41,14 @@ impl Engine {
             } else if self.now >= stop.timeout {
                 slot.state.stop_unconfirmed(&stop.turn);
                 slot.stop = None;
+                unconfirmed.push(id);
             } else if let Some(stop) = slot.stop.as_mut() {
                 stop.probe = None;
                 probes.push((id, stop.connection, stop.turn.clone()));
             }
+        }
+        for id in unconfirmed {
+            self.forget_resume(id);
         }
         for (id, conn, turn) in probes {
             if self.processes.get(&conn).is_some_and(|p| p.launched && p.adapter.connection() == conn && p.members.contains(&id)) {

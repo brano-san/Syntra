@@ -48,7 +48,7 @@ pub(super) struct Search {
     pub(super) field: u64,
     selected: usize,
     pub(super) query_focus: bool,
-    scroll: f32,
+    scroll: Scroller,
     query: String,
 }
 
@@ -119,6 +119,7 @@ impl App {
             p.editor = search.editor;
             p.selected = search.selected;
             p.scroll = search.scroll;
+            p.scroll.halt();
             p.reveal = false;
         }
     }

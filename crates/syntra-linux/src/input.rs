@@ -1,7 +1,7 @@
-use syntra_gfx::input::{CursorIcon, Key, Mods, MouseButton};
+use syntra_gfx::input::{CursorIcon, Key, Mods, MouseButton, WheelStep};
 use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicU32, Ordering};
-use winit::event::{MouseButton as WinitButton};
+use winit::event::{MouseButton as WinitButton, MouseScrollDelta};
 use winit::keyboard::{Key as WinitKey, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 use winit::cursor::CursorIcon as WinitCursor;
 use winit::window::ResizeDirection;
@@ -9,6 +9,15 @@ use winit::window::ResizeDirection;
 static DOUBLE_CLICK_MS: AtomicU32 = AtomicU32::new(500);
 static DOUBLE_CLICK_SLOP: AtomicU32 = AtomicU32::new(4);
 const RESIZE_CORNER_FACTOR: f32 = 3.0;
+
+pub(crate) fn wheel(delta: MouseScrollDelta, scale: f32) -> Option<(f32, f32, bool)> {
+    let step = WheelStep::default();
+    match delta {
+        MouseScrollDelta::LineDelta(dx, dy) => Some((-dx, dy, false)),
+        MouseScrollDelta::PixelDelta(p) => Some((-p.x as f32 / (step.across() * scale), p.y as f32 / (step.down() * scale), true)),
+        _ => None,
+    }
+}
 
 const FUNCTION_KEYS: [NamedKey; 24] = [
     NamedKey::F1,

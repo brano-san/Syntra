@@ -726,3 +726,136 @@ fn chats_interrupted_by_a_shutdown_are_listed_directly_until_viewed() {
     assert!(!a.chats[&first].interrupted);
     let _ = draft;
 }
+
+fn permission(serial: u32, questions: bool) -> PendingApproval {
+    let subject = if questions { ApprovalSubject::Questions(vec![]) } else { ApprovalSubject::Command { command: "cargo test".into(), cwd: None, kind: CommandRequest::Run, extra: vec![] } };
+    let request = ApprovalRequest { id: ApprovalId { connection: ConnectionId(12), serial }, operation: None, blocking: true, subject, reason: None, options: vec![ApprovalOption { id: "allow".into(), kind: ApprovalChoice::AllowOnce, detail: None }] };
+    PendingApproval { request, block: BlockId(1), worker: None, answered: false, failures: 0 }
+}
+
+fn ask(a: &mut App, session: SessionId, questions: bool) {
+    update(a, session, vec![Change::Status(Box::new(SessionStatus { connection: Some(ConnectionId(12)), approvals: vec![permission(1, questions)], ..Default::default() }))]);
+}
+
+#[test]
+fn chats_waiting_for_the_user_come_first_among_kept_results() {
+    use navigation::WorkRow::{Chat as Row, More};
+    use syntra_core::records::WorkResult;
+    for interrupted in [true, false] {
+        let (mut a, [_, first, second, waiting]) = panes();
+        for id in [first, second] {
+            let view = ViewState { interrupted, work_result: Some(if interrupted { WorkResult::Dismissed } else { WorkResult::Done }), ..Default::default() };
+            let chat = Chat::stored(StoredSession { meta: a.chats[&id].meta.clone(), revision: 3, blocks: 0, workers: Default::default(), draft: Default::default(), view });
+            a.chats.insert(id, chat);
+        }
+        a.rebuild_sidebar();
+        let kept = a.navigation.work_preview(620., 26., 65., None);
+        assert_eq!(kept.len(), 2);
+        ask(&mut a, waiting, false);
+        a.rebuild_sidebar();
+        let nav = &a.navigation;
+        assert_eq!(nav.work_preview(620., 26., 65., None).as_slice(), [Row(waiting), kept[0], kept[1]]);
+        assert_eq!(nav.work_preview(620., 26., 65., Some(2)).as_slice(), [Row(waiting), kept[0], More(1)]);
+        assert_eq!(nav.work_preview(91., 26., 65., None).as_slice(), [Row(waiting), More(2)]);
+        update(&mut a, waiting, vec![Change::Status(Box::default())]);
+        a.rebuild_sidebar();
+        assert_eq!(a.navigation.work_preview(620., 26., 65., Some(2)), kept);
+    }
+}
+
+#[test]
+fn the_remainder_names_requests_that_do_not_fit() {
+    for (language, approval, both) in [(Language::English, "2 more · 1 needs approval", "3 more · 2 waiting for you"), (Language::Russian, "Ещё 2 · 1 ждёт разрешения", "Ещё 3 · 2 ждут вас")] {
+        let (mut a, [_, first, second, third]) = panes();
+        a.settings.language = language;
+        a.settings.working_limit = WorkingLimit::Count(1);
+        for id in [first, second] {
+            ask(&mut a, id, false);
+        }
+        update(&mut a, third, vec![result(TurnOutcome::Completed)]);
+        frame(&mut a, 1280.);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.name == approval), "{:?}", a.navigation.work_rows);
+        let shown = a.navigation.work_lines[0];
+        let card = button(&a, &Action::Working(shown));
+        a.pointer = Some((card.x + 10., card.y + 10.));
+        ask(&mut a, third, true);
+        let fourth = a.current().unwrap();
+        update(&mut a, fourth, vec![Change::Workers(Workers::restore(vec![worker("agent", "Build", WorkerKind::Agent, None)]))]);
+        a.pointer = None;
+        frame(&mut a, 1280.);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.name == both), "{:?}", a.navigation.working);
+    }
+    let text = |russian, n, requests| navigation::more_work(Lang(russian), n, requests);
+    assert_eq!(text(false, 3, [0, 0]), "3 more chats");
+    assert_eq!(text(true, 3, [0, 0]), "Ещё 3 чата");
+    assert_eq!(text(false, 9, [2, 0]), "9 more · 2 need approval");
+    assert_eq!(text(false, 9, [0, 1]), "9 more · 1 needs input");
+    assert_eq!(text(true, 9, [5, 0]), "Ещё 9 · 5 ждут разрешения");
+    assert_eq!(text(true, 30, [21, 0]), "Ещё 30 · 21 ждёт разрешения");
+    assert_eq!(text(true, 9, [0, 3]), "Ещё 9 · 3 ждут ответа");
+}
+
+#[test]
+fn a_viewed_stop_leaves_working_unless_messages_are_still_queued() {
+    use crate::effect::{QueuePause, QueueView};
+    use syntra_core::records::{QueueItem, WorkResult};
+    for queued in [false, true] {
+        let (mut a, [active, inactive, ..]) = panes();
+        frame(&mut a, 1280.);
+        let stopped = || Change::Status(Box::new(SessionStatus { finished_turns: 1, last_finished_turn: Some("turn".into()), last_outcome: Some(TurnOutcome::Interrupted), ..Default::default() }));
+        let queue = |items| QueueView { items, pause: Some(QueuePause::Stop), ..Default::default() };
+        let item = Arc::new(QueueItem { message: "next".into(), draft: Draft { text: "Continue".into(), ..Default::default() }, answers: None });
+        for id in [active, inactive] {
+            if queued {
+                a.update(Update::Queue { session: id, state: queue(vec![item.clone()]) });
+            }
+            update(&mut a, id, vec![stopped()]);
+        }
+        frame(&mut a, 1280.);
+        assert_eq!(a.chats[&inactive].work_result, Some(WorkResult::Stopped));
+        assert!(a.navigation.working.contains(&inactive));
+        assert_eq!(a.navigation.working.contains(&active), queued);
+        let tab = a.layout.session_tab(inactive).unwrap();
+        click(&mut a, &mut Window::default(), Action::Close(tab));
+        frame(&mut a, 1280.);
+        assert_eq!(a.navigation.working.contains(&inactive), queued);
+        for id in [active, inactive] {
+            a.update(Update::Queue { session: id, state: queue(vec![]) });
+        }
+        a.drain();
+        a.run(Action::Working(inactive), Rect::default(), &mut Window::default());
+        frame(&mut a, 1280.);
+        frame(&mut a, 1280.);
+        assert!(!a.navigation.working.contains(&inactive));
+        assert_eq!(a.chats[&inactive].saved.work_result, Some(WorkResult::Dismissed));
+    }
+}
+
+#[test]
+fn a_failure_below_the_visible_text_stays_in_working_until_it_is_reached() {
+    use syntra_core::failure::FailureKind;
+    let (mut a, [active, ..]) = panes();
+    let blocks = (0..40).map(|i| {
+        let body = Body::Assistant { key: format!("answer-{i}").as_str().into(), text: "A line of the answer.\n\nAnother line.".into(), complete: true, summary: None, duration_ms: None };
+        let block = Arc::new(Block { id: BlockId(i), at_ms: 20, revision: 1, body });
+        Change::Block { stream: Scope::Foreground, patch: Patch::Put { meta: BlockMeta::of(&block), block } }
+    });
+    update(&mut a, active, blocks.collect());
+    frame(&mut a, 1280.);
+    a.chats.get_mut(&active).unwrap().current_mut().unwrap().view.reveal(BlockId(0));
+    frame(&mut a, 1280.);
+    assert!(!a.chats[&active].current().unwrap().view.following());
+    let failed = SessionStatus { finished_turns: 1, failure: Some(FailureKind::Provider), last_outcome: Some(TurnOutcome::Failed { message: "private".into() }), ..Default::default() };
+    update(&mut a, active, vec![Change::Status(Box::new(failed))]);
+    for _ in 0..3 {
+        frame(&mut a, 1280.);
+    }
+    assert_eq!(a.current(), Some(active));
+    assert_eq!(a.navigation.working, vec![active]);
+    assert_eq!(a.chats[&active].notice.mark(), Some(attention::Mark::Failed));
+    a.run(Action::Latest(active), Rect::default(), &mut Window::default());
+    frame(&mut a, 1280.);
+    frame(&mut a, 1280.);
+    assert!(a.navigation.working.is_empty());
+    assert!(a.chats[&active].notice.mark().is_none());
+}

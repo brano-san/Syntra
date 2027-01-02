@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::data_transfer::TypeHint;
 use winit::dpi::{LogicalSize, PhysicalSize, PhysicalPosition};
-use winit::event::{WindowEvent, ElementState, Ime, MouseScrollDelta};
+use winit::event::{WindowEvent, ElementState, Ime};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::icon::RgbaIcon;
 use winit::platform::wayland::{ActiveEventLoopExtWayland, WindowAttributesWayland};
@@ -850,14 +850,7 @@ impl Cx<'_> {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (x, y) = self.state.pointer;
-                let (dx, dy, precise) = match delta {
-                    MouseScrollDelta::LineDelta(dx, dy) => (-dx, dy, dx.fract() != 0. || dy.fract() != 0.),
-                    MouseScrollDelta::PixelDelta(p) => {
-                        let notch = 40. * self.state.window.scale_factor() as f32;
-                        (-p.x as f32 / notch, p.y as f32 / notch, true)
-                    }
-                    _ => return Ok(()),
-                };
+                let Some((dx, dy, precise)) = input::wheel(delta, self.state.window.scale_factor() as f32) else { return Ok(()) };
                 self.emit(app, Event::Wheel { x, y, dx, dy, precise, mods });
             }
             WindowEvent::DragEntered { id, position, .. } => {

@@ -69,6 +69,7 @@ fn refused_queue_add_leaves_composer_and_attachments() {
 #[test]
 fn keyboard_reaches_last_page_and_edits_by_id() {
     let mut a = scene(3);
+    a.motion = false;
     let id = a.current().unwrap();
     let mut cx = Window::default();
     let state = QueueView { items: (0..5).map(|i| Arc::new(QueueItem { answers: None, message: i.to_string().into(), draft: Draft { text: format!("visible {i}\nhidden line"), ..Draft::default() } })).collect(), ..Default::default() };
@@ -484,4 +485,36 @@ fn live_queue_follows_the_bound_session_during_catalog_refresh() {
     assert_eq!(a.queue_steer(&a.chats[&id]), Some(live));
     a.hosts.remove(&Target::Local);
     assert!(a.queue_steer(&a.chats[&id]).is_none());
+}
+
+#[test]
+fn stop_and_send_is_offered_only_for_an_answer_that_can_be_stopped() {
+    for (index, label) in [(1, "Прервать и отправить"), (0, "Stop and send")] {
+        let mut a = scene(1);
+        a.settings.language = if index == 1 { Language::Russian } else { Language::English };
+        let id = a.current().unwrap();
+        let c = a.chats.get_mut(&id).unwrap();
+        c.outbox.state.items.push(Arc::new(QueueItem { answers: None, message: "queued".into(), draft: Draft { text: "next".into(), ..Default::default() } }));
+        c.status.applied = Some(c.meta.settings.clone());
+        let live = c.live().unwrap();
+        c.status.turn.as_mut().unwrap().origin = TurnOrigin::User { message: "request".into() };
+        let facts = syntra_core::target::TargetFacts { os: "linux".into(), registration: None, distro: None, user: "dev".into(), uid: Some(1000), home: "/home/dev".into(), helper_version: "1".into() };
+        a.hosts.insert(Target::Local, HostStatus::Ready(facts));
+        let offered = |a: &App| a.surface.tree.nodes.iter().any(|n| n.name == label);
+        frame(&mut a, 1280.);
+        assert!(offered(&a), "{label}");
+        a.take_effects();
+        a.queue_action(id, "queued".into(), QueueAction::Now(live.0, live.1.clone()));
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Queue { action: QueueAction::Now(conn, turn), .. } if (*conn, turn.clone()) == live)));
+        let change = |a: &mut App, edit: &dyn Fn(&mut Chat)| edit(a.chats.get_mut(&id).unwrap());
+        change(&mut a, &|c| c.status.turn.as_mut().unwrap().interrupting = true);
+        frame(&mut a, 1280.);
+        assert!(!offered(&a));
+        a.queue_action(id, "queued".into(), QueueAction::Now(live.0, live.1.clone()));
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Queue { .. })));
+        change(&mut a, &|c| c.status.turn.as_mut().unwrap().interrupting = false);
+        change(&mut a, &|c| c.status.turn.as_mut().unwrap().origin = TurnOrigin::Worker { id: "worker".into() });
+        frame(&mut a, 1280.);
+        assert!(!offered(&a));
+    }
 }

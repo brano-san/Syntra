@@ -22,6 +22,7 @@ pub(super) struct State {
     agents: HashMap<QuotaScope, Vec<String>>,
     health: HashMap<QuotaScope, syntra_core::maintenance::AntigravityHealth>,
     device: device::Device,
+    changing: HashSet<QuotaScope>,
 }
 
 impl State {
@@ -97,6 +98,9 @@ impl State {
 
     pub(super) fn observe(&mut self, scope: &QuotaScope, setup: &ProviderSetup) {
         self.device.observe(scope, setup);
+        if !matches!(setup, ProviderSetup::Ready { .. } | ProviderSetup::Checking) {
+            self.changing.remove(scope);
+        }
         if !matches!(setup, ProviderSetup::Ready { .. }) {
             self.agents.remove(scope);
             self.inventory.remove(scope);
@@ -110,6 +114,17 @@ impl State {
         if !matches!(setup, ProviderSetup::SignedOut { .. } | ProviderSetup::Ready { .. }) {
             self.methods.remove(scope);
         }
+    }
+
+    pub(super) fn toggle_change(&mut self, scope: QuotaScope) {
+        if !self.changing.remove(&scope) && self.changing.len() < 128 {
+            self.changing.insert(scope);
+        }
+    }
+
+    fn lapsed(&self, scope: &QuotaScope) -> bool {
+        use syntra_core::maintenance::AntigravityHealth as Health;
+        matches!(self.health.get(scope), Some(Health::SignedOut | Health::Expired)) || self.failures.get(scope) == Some(&AuthResult::Expired)
     }
 
     pub(super) fn finish(&mut self, request: u64, result: AuthResult) {
@@ -169,6 +184,8 @@ impl State {
             Offline => say("Offline. Reconnect and check again.", "Нет сети. Подключитесь и повторите проверку."),
             Changed => say("CLI or profile changed. Check again.", "CLI или профиль изменился. Проверьте снова."),
             TimedOut => say("Sign-in timed out. Check again.", "Время входа истекло. Проверьте снова."),
+            Unsupported if scope.provider == ProviderKind::ZCode => say("Sign-in needs ZCode Desktop installed on this computer.", "Для входа нужен ZCode Desktop, установленный на этом компьютере."),
+            BrowserFailed if scope.provider == ProviderKind::ZCode => say("The browser did not open. Try again.", "Браузер не открылся. Повторите попытку."),
             Unsupported => say("Login method unavailable. Check for CLI updates.", "Способ входа недоступен. Проверьте обновления CLI."),
             BrowserFailed => say("Browser unavailable. Try device sign-in.", "Браузер недоступен. Войдите по коду устройства."),
             Expired => say("Authorization expired.", "Срок авторизации истёк."),
@@ -236,6 +253,7 @@ impl App {
             self.sign_in.terminals.insert(request);
         }
         self.sign_in.failures.remove(&scope);
+        self.sign_in.changing.remove(&scope);
         self.effects.push(Effect::Authenticate { request, scope, method, executable: executable.clone() });
     }
 
@@ -244,6 +262,12 @@ impl App {
             self.effects.push(Effect::CancelAuthentication { request });
             self.sign_in.finish(request, AuthResult::Cancelled);
         }
+    }
+
+    pub(super) fn sign_in_title(&self, id: SessionId) -> Option<String> {
+        let scope = self.chats.get(&id)?.meta.quota_scope();
+        let signed_out = scope.provider != ProviderKind::ZCode && matches!(self.setup.get(&(scope.provider, scope.target, scope.login)), Some(ProviderSetup::SignedOut { .. }));
+        signed_out.then(|| format!("{} {}", if self.lang().0 { "Вход в" } else { "Sign in to" }, scope.provider.display_name()))
     }
 
     pub(super) fn sign_in_rows(&self, scope: &QuotaScope) -> Vec<Item> {
@@ -267,11 +291,23 @@ impl App {
             rows.push(Item::new(status, Action::Disabled).decor(Decor::Footnote));
         }
         let setup = self.setup.get(&(scope.provider, scope.target.clone(), scope.login));
-        let executable = match setup {
-            Some(ProviderSetup::SignedOut { executable, .. }) => executable,
-            Some(ProviderSetup::Ready { executable, .. }) if scope.provider.uses_cli_policy() || scope.provider == ProviderKind::ZCode => executable,
+        let (executable, signed_in) = match setup {
+            _ if scope.provider == ProviderKind::ZCode && !scope.target.is_local() => return rows,
+            Some(ProviderSetup::SignedOut { executable, .. }) => (executable, false),
+            Some(ProviderSetup::Ready { executable, .. }) if scope.provider == ProviderKind::ZCode => (executable, self.zcode_account(scope)),
+            Some(ProviderSetup::Ready { executable, .. }) if scope.provider.uses_acp() => (executable, !self.sign_in.lapsed(scope)),
+            Some(ProviderSetup::Ready { executable, .. }) if scope.provider.uses_cli_policy() => (executable, false),
             _ => return rows,
         };
+        if signed_in {
+            let changing = self.sign_in.changing.contains(scope);
+            let name = if matches!(scope.provider, ProviderKind::ZCode | ProviderKind::Antigravity) { say("Signed in", "Вход выполнен") } else { say("ACP connected", "ACP подключён") };
+            let value = if changing { say("Hide", "Скрыть") } else { say("Change sign-in…", "Сменить вход…") };
+            rows.push(Item::new(name, Action::Account(accounts::Edit::ChangeSignIn(scope.clone()))).value(value));
+            if !changing {
+                return rows;
+            }
+        }
         let busy = self.chats.values().any(|c| c.meta.quota_scope() == *scope && c.using_resources());
         if scope.provider.is_opencode() {
             if busy {
@@ -301,7 +337,15 @@ impl App {
                 }
                 rows.push(Item::new(say("Set up model access", "Доступ к модели"), action(AuthMethod::Terminal)).help(say("Run /auth in Qwen Code, then exit to recheck.", "Выполните /auth в Qwen Code и выйдите для проверки.")));
             }
-            ProviderKind::ZCode => rows.push(Item::new(title(say("Sign in to ZCode", "Войти в ZCode")), action(AuthMethod::Terminal)).help(terminal)),
+            ProviderKind::ZCode => {
+                rows.push(
+                    Item::new(title(say("Sign in with Z.ai", "Войти через Z.ai")), action(AuthMethod::Browser))
+                        .help(say("Start Plan or Coding Plan. Finish in your browser. ZCode Desktop keeps its own sign-in.", "Start Plan или Coding Plan. Завершите вход в браузере. Вход в ZCode Desktop не изменится.")),
+                );
+                if signed_in && scope.login.is_none() {
+                    rows.push(Item::new(say("To sign out, enter /logout in a ZCode chat.", "Чтобы выйти из аккаунта, введите /logout в чате ZCode."), Action::Disabled).decor(Decor::Footnote));
+                }
+            }
             ProviderKind::Codex => {
                 rows.push(Item::new(title(say("Sign in with ChatGPT", "Войти через ChatGPT")), action(AuthMethod::Browser)));
                 rows.push(Item::new(say("Sign in with device code", "Войти по коду устройства"), action(AuthMethod::Device)).help(say("Requires device login enabled in the CLI and workspace.", "Вход по коду должен быть разрешён в CLI и рабочей области.")));
@@ -338,6 +382,9 @@ impl App {
                 };
                 rows.push(fallback);
             }
+        }
+        for row in rows.iter_mut().filter(|row| matches!(row.action, Action::Authenticate(..))).skip(usize::from(!signed_in)) {
+            row.decor = Decor::Secondary;
         }
         rows
     }

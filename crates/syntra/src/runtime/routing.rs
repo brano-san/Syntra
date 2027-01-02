@@ -125,10 +125,6 @@ impl Engine {
                     _ => {}
                 }
             }
-            let record_turn = slot.meta.provider == ProviderKind::ZCode
-                && slot.bound
-                && scope == Scope::Foreground
-                && matches!(&event, AgentEvent::TurnStarted { .. } | AgentEvent::TurnEnded { outcome: TurnOutcome::Completed | TurnOutcome::Failed { .. } | TurnOutcome::Interrupted, .. });
             metrics::event(&event);
             slot.state.apply(SessionEvent { connection, session: id, scope, event, at_ms: self.ms });
             if !slot.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
@@ -150,13 +146,6 @@ impl Engine {
                 slot.edit_preview = None;
                 if let Some(base) = self.pool.git_base(&slot.meta.root) {
                     slot.state.capture_git(base);
-                }
-            }
-            if record_turn {
-                let active = slot.state.status().turn.as_ref().map(|t| t.id.clone());
-                if active != slot.meta.history.zcode_turn {
-                    Arc::make_mut(&mut slot.meta.history).zcode_turn = active;
-                    self.save_history(id);
                 }
             }
         }
@@ -327,7 +316,8 @@ impl Engine {
             match pending.media {
                 MediaPreparation::Initial => {
                     let files = pending.submission.attachments.iter().filter(|file| s.meta.provider.inlines_media(&file.media_type)).cloned().collect();
-                    match self.pool.prepare_media(id, conn, &s.meta.root.target, files) {
+                    let oversized = if s.meta.provider == ProviderKind::Qwen { work::Oversized::Link } else { work::Oversized::Reject };
+                    match self.pool.prepare_media(id, conn, &s.meta.root.target, files, oversized) {
                         Ok(job) => pending.media = MediaPreparation::Reading(job),
                         Err(_) => self.cancel_unwritten_because(id, syntra_core::phrase!("Attachment checks are busy. Retry when file operations finish.", "Проверка вложений занята. Повторите после завершения операций с файлами.")),
                     }
@@ -423,8 +413,8 @@ impl Engine {
             self.reject_with(id, None, RejectReason::Refused, DISABLED);
             return;
         }
-        if !matches!(command, AgentCommand::Interrupt { .. }) && self.processes.get(&connection).is_some_and(|p| p.agy_changed) {
-            self.disconnect(id, DisconnectReason::AccountMismatch, String::new());
+        if let Some(reason) = self.processes.get(&connection).and_then(Process::agy_refusal).filter(|_| !matches!(command, AgentCommand::Interrupt { .. })) {
+            self.disconnect(id, reason, String::new());
             return;
         }
         let reason = match &command {
@@ -924,6 +914,12 @@ impl Engine {
         }
     }
 
+    fn reopen_discarded(&mut self, conn: ConnectionId) {
+        if self.processes.get(&conn).is_some_and(|p| p.scope.provider == ProviderKind::Qwen) {
+            self.call(conn, |adapter, out| adapter.reopen_discarded(out));
+        }
+    }
+
     fn reject_unsent(&mut self, line: Line, reason: RejectReason, detail: &str) {
         let Some(id) = line.session else { return };
         if line.slash.as_deref() == Some("compact") && line.message.is_none() {
@@ -944,7 +940,7 @@ impl Engine {
             if p.urgent.front().is_some_and(|line| line.session.zip(line.approval.as_ref()).is_some_and(|(session, (id, _))| self.storage.awaiting_decisions.contains(&(session, *id)))) {
                 return;
             }
-            if let Some(id) = p.urgent.front().or_else(|| p.normal.front()).filter(|line| line.message.is_some() || p.agy_changed && (line.approval.is_some() || line.slash.is_some())).and_then(|line| line.session) {
+            if let Some(id) = p.urgent.front().or_else(|| p.normal.front()).filter(|line| line.message.is_some() || p.agy_refusal().is_some() && (line.approval.is_some() || line.slash.is_some())).and_then(|line| line.session) {
                 if let Some(reason) = self.sessions.get(&id).filter(|s| s.connection() == Some(conn)).and_then(|s| p.account_error(s.meta.history.account)) {
                     self.disconnect(id, reason, String::new());
                     continue;
@@ -958,6 +954,7 @@ impl Engine {
                         s.state.approval_withdrawn(*approval);
                     }
                     self.decision(session, *approval, DecisionStep::Withdrawn);
+                    self.reopen_discarded(conn);
                     continue;
                 }
             }
@@ -1003,6 +1000,7 @@ impl Engine {
                             session.state.approval_withdrawn(approval);
                         }
                         self.decision(id, approval, DecisionStep::Withdrawn);
+                        self.reopen_discarded(conn);
                     }
                     self.reject(id, line.message, RejectReason::StaleTurn);
                     continue;

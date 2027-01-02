@@ -111,7 +111,7 @@ pub(super) struct State {
     total: usize,
     cancelled: bool,
     page: usize,
-    scroll: f32,
+    scroll: Scroller,
     reveal: Option<usize>,
     expanded: Option<usize>,
     details: bool,
@@ -123,7 +123,8 @@ pub(super) struct State {
     pub(super) order: Vec<Action>,
     menu: Option<Menu>,
     cursor: usize,
-    offset: usize,
+    choices: Scroller,
+    shown: Option<usize>,
     batch: Destination,
     manual: HashMap<usize, Destination>,
     frozen: HashMap<usize, Destination>,
@@ -198,7 +199,7 @@ impl State {
     }
     fn position(&mut self, n: usize) {
         self.page = n.min(self.last());
-        self.scroll = 0.;
+        self.scroll.jump(0.);
         self.reveal = None;
         self.jump = Input::default();
     }
@@ -419,21 +420,19 @@ impl App {
         }
         if id == s.filter.id {
             s.cursor = 0;
-            s.offset = 0;
+            s.shown = None;
         }
     }
-    pub(super) fn import_wheel(&mut self, by: f32) -> bool {
+    pub(super) fn import_wheel(&mut self, wheel: Wheel) -> Option<bool> {
         if !self.import_active() {
-            return false;
+            return None;
         }
         let s = &mut self.importing;
         if s.menu.is_some() {
-            s.cursor = s.cursor.saturating_add_signed(by.signum() as isize);
-        } else {
-            s.scroll = (s.scroll + by).max(0.);
-            s.reveal = None;
+            return Some(s.choices.wheel(wheel));
         }
-        true
+        s.reveal = None;
+        Some(s.scroll.wheel(wheel))
     }
     pub(super) fn choose_import(&mut self, choice: Choice) {
         if !self.import_active() {
@@ -464,7 +463,7 @@ impl App {
                 if previous != Some(menu) {
                     s.menu = Some(menu);
                     s.cursor = 0;
-                    s.offset = 0;
+                    s.shown = None;
                     if matches!(menu, Menu::Destination(_)) {
                         s.filter = Input::default();
                         s.focus_field(s.filter.id);

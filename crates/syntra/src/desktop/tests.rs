@@ -19,6 +19,12 @@ fn only_documents_open_directly() {
     }
     std::fs::write(&path, b"plain text").unwrap();
     assert!(open_document(&path));
+    let video = path.with_extension("mp4");
+    for (bytes, opens) in [(&b"\0\0\0\x20ftypisom"[..], true), (b"MZ00", false), (b"#!/bin/sh", false)] {
+        std::fs::write(&video, bytes).unwrap();
+        assert_eq!(open_document(&video), opens);
+    }
+    std::fs::remove_file(video).unwrap();
     for extension in ["exe", "EXE", "msc", "cpl", "desktop", "cmd", "js", "lnk", "py", ""] {
         let other = path.with_extension(extension);
         std::fs::rename(&path, &other).unwrap();

@@ -205,3 +205,26 @@ fn pinned_forms_name_their_fields_and_show_direction_controls() {
     frame(&mut a, 1200.);
     assert!(a.surface.tree.nodes.iter().any(|n| n.name == "destination\nCopy files"));
 }
+
+#[test]
+fn a_question_without_choices_is_a_plain_field() {
+    for (language, name, head) in [(Language::English, "Your answer", "Type an answer"), (Language::Russian, "Ваш ответ", "Введите ответ")] {
+        let (mut a, id) = quiet();
+        a.settings.language = language;
+        let optional = Question { optional: true, ..question("note", "Note?") };
+        let picked = Question { choices: vec![QuestionChoice { label: "Stable".into(), description: String::new() }], ..question("pick", "Which?") };
+        ask(&mut a, id, 1, vec![question("count", "How many?"), optional, picked], true);
+        let edit = |a: &App| a.surface.tree.nodes.iter().find(|n| n.role == Role::Edit && n.name.starts_with(name)).map(|n| (n.name.clone(), n.selected)).unwrap();
+        frame(&mut a, 1200.);
+        assert_eq!(edit(&a), (name.to_owned(), None));
+        a.chats.get_mut(&id).unwrap().questions.focus_editor(BlockId(1), 0);
+        frame(&mut a, 1200.);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Heading && n.name.starts_with(head)));
+        answer(&mut a, id, 1, "3");
+        a.question_action(id, BlockId(1), Op::Next(0));
+        a.chats.get_mut(&id).unwrap().questions.focus_editor(BlockId(1), 1);
+        a.question_action(id, BlockId(1), Op::Next(1));
+        frame(&mut a, 1200.);
+        assert!(edit(&a).0.contains(" · ") && edit(&a).1.is_some());
+    }
+}

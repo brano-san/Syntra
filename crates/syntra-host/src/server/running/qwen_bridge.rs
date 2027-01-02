@@ -60,6 +60,7 @@ pub(super) fn supervise(process: ProcessId, (mut launch, executable, existing_on
     let (cancel, stop) = bounded(0);
     let (send, commands) = bounded(0);
     let (output, events) = bounded(0);
+    let settling = bounded(0).1;
     let (done, completed) = bounded(1);
     let (closed, drained) = bounded(1);
     let (start, started) = bounded::<()>(2);
@@ -67,7 +68,7 @@ pub(super) fn supervise(process: ProcessId, (mut launch, executable, existing_on
     let (writer, control, ready) = (shared.clone(), out.clone(), started.clone());
     thread::Builder::new().name("qwen-commands".into()).spawn(move || {
         if ready.recv().is_ok() {
-            pump(process, input, &writer, wake, &control);
+            pump(process, input, &writer, (wake, settling), &control);
             let _ = closed.send(());
         }
     })?;

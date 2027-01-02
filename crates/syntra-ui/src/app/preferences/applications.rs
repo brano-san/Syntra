@@ -418,7 +418,7 @@ impl App {
         }
         if website {
             let Some(url) = desktop_url(provider) else { return };
-            let Some(entry) = self.maintenance.0.get_mut(&(provider, target)).filter(|e| e.expanded && e.website && !e.opening) else { return };
+            let Some(entry) = self.maintenance.0.get_mut(&(provider, target)).filter(|e| (provider == ProviderKind::ZCode || e.expanded && e.website) && !e.opening) else { return };
             entry.opening = true;
             entry.browser = true;
             entry.waiting = true;
@@ -613,10 +613,10 @@ impl App {
             }
             Some(ProviderSetup::Ready { .. }) if self.maintenance.limited(provider, target) => (say("Limited support", "Ограниченная поддержка"), say("Connected. Update the CLI for full support.", "Подключено. Для полной поддержки обновите CLI.").into()),
             Some(ProviderSetup::Ready { .. }) if self.sign_in.not_required(&QuotaScope { provider, target: target.clone(), login }) => (l.t(L::Ready), say("No sign-in required", "Вход не требуется").into()),
+            _ if self.needs_model_provider(&QuotaScope { provider, target: target.clone(), login }) => (l.t(L::ModelProviderNeeded), self.model_provider_help(target).into()),
+            Some(ProviderSetup::Ready { .. }) if provider == ProviderKind::ZCode => (l.t(L::Ready), say("Protocol ready · Preview", "Протокол готов · Пробная версия").into()),
             Some(ProviderSetup::Ready { models, .. })
-                if provider.uses_acp()
-                    || provider == ProviderKind::ZCode
-                    || provider.device_login() && !(self.sign_in.access(provider, target).is_some_and(|access| access.subscription) && models.iter().any(|model| model.is_default && provider.account_model(&model.id))) =>
+                if provider.uses_acp() || provider.device_login() && !(self.sign_in.access(provider, target).is_some_and(|access| access.subscription) && models.iter().any(|model| model.is_default && provider.account_model(&model.id))) =>
             {
                 (l.t(L::Ready), say("Protocol ready", "Протокол готов").into())
             }
@@ -637,7 +637,7 @@ impl App {
         if provider == ProviderKind::Antigravity && !busy {
             if let Some(status) = self.sign_in.status(&QuotaScope { provider, target: target.clone(), login }, l) {
                 title = status;
-                reason = "Antigravity CLI · ACP · Preview".into();
+                reason = say("Antigravity CLI · ACP · Preview", "Antigravity CLI · ACP · Пробная версия").into();
             }
         }
         if let Some(ProviderSetup::Ready { version, executable, .. }) = result.filter(|_| entry.updated && entry.installer.is_some() && !busy) {
@@ -661,7 +661,7 @@ impl App {
             }
             (ProviderKind::Antigravity, None | Some(ProviderSetup::Unknown)) if self.settings.enabled(provider) => {
                 reason = say("Checks the CLI, ACP, sign-in and usage without sending a prompt.", "Проверка CLI, ACP, входа и лимитов без отправки сообщения.").into();
-                format!("{} · agy", l.t(L::Setup))
+                format!("{} · Antigravity CLI", l.t(L::Setup))
             }
             (ProviderKind::Kimi, None | Some(ProviderSetup::Unknown)) if self.settings.enabled(provider) => {
                 reason = say("Checks the CLI, sign-in and models without sending a prompt.", "Проверка CLI, входа и моделей без отправки сообщения.").into();
@@ -734,11 +734,13 @@ impl App {
                 rows.push(item);
             }
             if target.is_local() {
-                rows.push(Item::new(say("Choose executable…", "Выбрать исполняемый файл…"), A::ConfigureProvider(provider, false)).value(say("Browse…", "Обзор…")));
+                if installed || provider != ProviderKind::ZCode {
+                    rows.push(self.executable_row(provider));
+                }
             } else if matches!(provider, ProviderKind::ZCode | ProviderKind::Antigravity | ProviderKind::Qwen | ProviderKind::Kimi | ProviderKind::Acp(AcpAgent::OpenCode)) {
                 rows.push(Item::new(l.t(L::WslProgram), A::Open(Panel::WslProgram(provider, target.clone()))).value(say("Edit…", "Изменить…")));
             }
-            if let Some(ProviderSetup::SignedOut { executable, command, .. }) = result.filter(|_| !provider.device_login()) {
+            if let Some(ProviderSetup::SignedOut { executable, command, .. }) = result.filter(|_| provider != ProviderKind::ZCode && !provider.device_login()) {
                 rows.push(self.login_item(target, provider, executable, command));
             }
             if provider.is_opencode() {
@@ -755,6 +757,11 @@ impl App {
         rows
     }
 
+    fn executable_row(&self, provider: ProviderKind) -> Item {
+        let (name, value) = if self.lang().0 { ("Выбрать исполняемый файл…", "Обзор…") } else { ("Choose executable…", "Browse…") };
+        Item::new(name, A::ConfigureProvider(provider, false)).value(value)
+    }
+
     pub(super) fn installation_rows(&self, provider: ProviderKind, target: &Target) -> Vec<Item> {
         let l = self.lang();
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
@@ -766,9 +773,19 @@ impl App {
         let recovering = recovery.is_some();
         let current = self.setup.get(&(provider, target.clone(), None));
         if !entry.expanded && entry.installer.is_none() || entry.updating() {
-            let fresh = self.can_install(provider, target) && (provider != ProviderKind::ZCode || target.is_local());
+            let fresh = self.can_install(provider, target) && provider != ProviderKind::ZCode;
             if (provider == ProviderKind::ZCode || provider.is_opencode()) && !matches!(current, Some(ProviderSetup::Ready { .. } | ProviderSetup::SignedOut { .. })) {
                 self.install_rows(&mut rows, provider, target, None);
+                if entry.waiting {
+                    rows.push(Item::new(say("Waiting for installation", "Ожидание установки"), A::Disabled).help(say("Return here after installation to check the CLI.", "После установки вернитесь для проверки CLI.")));
+                }
+                let absent = matches!(current, Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Foreign { .. }));
+                if let Some(url) = desktop_url(provider).filter(|_| target.is_local() && absent) {
+                    rows.push(Item::new(say("Get ZCode…", "Скачать ZCode…"), A::ConfigureProvider(provider, true)).value(say("Open website ↗", "Открыть сайт ↗")).help(url));
+                }
+                if target.is_local() {
+                    rows.push(self.executable_row(provider));
+                }
             }
             if fresh {
                 rows.push(Item::new(format!("{} {}", say("Install", "Установить"), provider.display_name()), A::Setting(Setting::ExpandInstall)).value(say("Install", "Установить")));
@@ -787,7 +804,7 @@ impl App {
                     continue;
                 }
                 let (name, requirement) = match method {
-                    Installer::Official if provider == ProviderKind::Antigravity => (say("Official agy installer", "Официальный установщик agy"), if windows { r"PowerShell · %LOCALAPPDATA%\agy\bin\agy.exe" } else { "bash + curl · ~/.local/bin/agy" }),
+                    Installer::Official if provider == ProviderKind::Antigravity => (say("Official installer", "Официальный установщик"), if windows { r"PowerShell · %LOCALAPPDATA%\agy\bin\agy.exe" } else { "bash + curl · ~/.local/bin/agy" }),
                     Installer::Official if windows => (say("Official installer", "Официальный установщик"), say("PowerShell · Download and run the vendor’s CLI installer", "PowerShell · Загрузить и запустить установщик CLI разработчика")),
                     Installer::Official => (say("Official installer", "Официальный установщик"), say("bash + curl · Install the vendor’s CLI for this user", "bash и curl · Установить CLI разработчика для текущего пользователя")),
                     Installer::WinGet => ("WinGet", say("App Installer · Install the CLI package from WinGet", "Установщик приложений · Получить пакет CLI из WinGet")),
@@ -801,7 +818,8 @@ impl App {
                     selected = preview;
                 }
                 let action = if preview.is_some() && !busy && !entry.inspecting { A::Setting(Setting::SelectInstaller(Some(method))) } else { A::Disabled };
-                let description = if preview.is_none() { format!("{} · {requirement}", say("Unavailable", "Недоступно")) } else { requirement.to_owned() };
+                let state = if entry.inventory.is_none() && entry.failure.is_none() { l.t(L::Checking) } else { say("Unavailable", "Недоступно") };
+                let description = if preview.is_none() { format!("{state} · {requirement}") } else { requirement.to_owned() };
                 let mut row = Item::new(name, action).help(description).decor(Decor::InstallRadio);
                 row.checked = Some(checked);
                 rows.push(row);

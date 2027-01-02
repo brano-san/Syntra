@@ -1,10 +1,16 @@
 use super::*;
 use syntra_host::proto::{Launch, Program};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum Oversized {
+    Reject,
+    Link,
+}
+
 impl Pool {
-    pub(in crate::runtime) fn prepare_media(&mut self, id: SessionId, conn: ConnectionId, target: &Target, attachments: Vec<Attachment>) -> Result<u64> {
+    pub(in crate::runtime) fn prepare_media(&mut self, id: SessionId, conn: ConnectionId, target: &Target, attachments: Vec<Attachment>, oversized: Oversized) -> Result<u64> {
         let effect = Effect::CheckAttachments { request: 0, target: target.clone(), files: Vec::new() };
-        self.queue_with_check(effect, None, &[], Some(Check::Media(id, conn, attachments)))?;
+        self.queue_with_check(effect, None, &[], Some(Check::Media(id, conn, attachments, oversized)))?;
         Ok(self.next)
     }
 
@@ -79,11 +85,11 @@ fn matches_media(kind: &str, data: &[u8]) -> bool {
     }
 }
 
-pub(super) fn read_media(port: &dyn WorkPort, cancel: &Cancellation, target: &Target, files: Vec<Attachment>) -> Result<Vec<(TargetPath, Vec<u8>)>> {
+pub(super) fn read_media(port: &dyn WorkPort, cancel: &Cancellation, target: &Target, files: Vec<Attachment>, oversized: Oversized) -> Result<Vec<(TargetPath, Vec<u8>)>> {
     if files.len() > 64 {
         return Err(Error::TooLarge);
     }
-    let mut budget = 30 << 20;
+    let mut budget = if oversized == Oversized::Link { 6 << 20 } else { 30 << 20 };
     let mut media = Vec::new();
     for file in files {
         cancel.check()?;
@@ -101,11 +107,18 @@ pub(super) fn read_media(port: &dyn WorkPort, cancel: &Cancellation, target: &Ta
             continue;
         }
         let limit = budget.min(20 << 20);
+        let link = oversized == Oversized::Link && !file.image;
         if info.size > limit as u64 {
+            if link {
+                continue;
+            }
             return Err(Error::TooLarge);
         }
         let data = read(port, &source, limit, cancel)?;
         if data.len() as u64 != info.size || !matches_media(kind, &data) {
+            if link {
+                continue;
+            }
             return Err(Error::InvalidData);
         }
         budget -= data.len();

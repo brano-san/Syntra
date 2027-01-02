@@ -18,10 +18,7 @@ impl App {
             return None;
         }
         let lower = executable.to_ascii_lowercase();
-        if provider == ProviderKind::ZCode && matches!(lower.rsplit('/').next(), Some("node" | "nodejs" | "zcode.cjs" | "zcode.mjs")) {
-            return None;
-        }
-        if [".exe", ".cmd", ".bat", ".ps1"].iter().any(|ext| lower.ends_with(ext)) {
+        if provider == ProviderKind::ZCode || [".exe", ".cmd", ".bat", ".ps1"].iter().any(|ext| lower.ends_with(ext)) {
             return None;
         }
         let distro = powershell_literal(&wsl.distro)?;
@@ -34,7 +31,7 @@ impl App {
     pub(super) fn login_item(&self, target: &Target, provider: ProviderKind, executable: &str, command: &str) -> Item {
         let l = self.lang();
         if provider == ProviderKind::ZCode {
-            Item::new(if l.0 { "После входа проверьте список моделей." } else { "Check the model list after signing in." }, A::Disabled).decor(Decor::Footnote)
+            Item::new(self.model_provider_help(target), A::Disabled).decor(Decor::Footnote)
         } else if target.is_local() {
             Item::new(command, A::CopyCommand(command.into())).value(l.t(L::Copy)).decor(Decor::Command)
         } else if !provider.managed_cli() {
@@ -154,7 +151,7 @@ impl App {
             editor,
             entries: vec![],
             selected: 0,
-            scroll: 0.,
+            scroll: Scroller::default(),
             reveal: true,
             shown: None,
             drawn: 0..usize::MAX,
@@ -171,7 +168,7 @@ impl App {
             self.effects.push(Effect::LoadTurnUsage { session, block, request: popup.field });
         }
         if let Panel::Turn(review) = &popup.kind {
-            self.effects.push(Effect::InspectTurn { session: review.id, block: review.block, request: popup.field, native: review.native, russian: self.lang().0, rewind: review.rewind });
+            self.effects.push(Effect::InspectTurn { session: review.id, block: review.block, request: popup.field, native: review.native, russian: self.lang().0, rewind: review.rewind, latest: review.latest });
         }
         if matches!(popup.kind, Panel::Compare(..)) {
             self.begin_comparison(&mut popup);
@@ -830,7 +827,7 @@ impl App {
                                     ProviderKind::Acp(_) => "The CLI may act without asking",
                                 };
                                 rows.push(Item::new(scope, A::Disabled).decor(Decor::Diagnostic));
-                                if let Some(mode) = c.status.acp_mode.as_deref().filter(|_| m.provider.uses_acp()) {
+                                if let Some(mode) = c.status.acp_mode.as_deref().filter(|mode| m.provider.uses_acp() && (m.provider != ProviderKind::Antigravity || *mode != "default")) {
                                     let label = if l.0 { "Режим агента" } else { "Agent mode" };
                                     rows.push(Item::new(format!("{label} · {mode}"), A::Disabled).decor(Decor::Diagnostic));
                                 }
@@ -848,11 +845,16 @@ impl App {
                                 rows.push(Item::new(format!("{} · {}", t(L::Applied), l.provider_permission(m.provider, applied)), A::Disabled).decor(Decor::Diagnostic));
                             }
                             if m.provider == ProviderKind::Antigravity && c.status.acp_modes.is_empty() {
-                                let hint = if l.0 { "Действует политика CLI. Доступные режимы появятся после подключения." } else { "CLI policy applies. Available modes appear after connecting." };
+                                let hint = if l.0 { "Остальные режимы — после подключения." } else { "More modes after connecting." };
                                 rows.push(Item::new(hint, A::Disabled).decor(Decor::Footnote));
                             }
                             for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Auto, PermissionMode::Plan, PermissionMode::ReadOnly, PermissionMode::Full] {
-                                if !m.provider.supports_permission(mode) || (m.provider == ProviderKind::Antigravity || m.provider == ProviderKind::Qwen && mode == PermissionMode::Plan) && !c.status.acp_modes.contains(&mode) {
+                                let unlisted = match m.provider {
+                                    ProviderKind::Antigravity => mode != PermissionMode::Ask && mode != m.settings.permissions,
+                                    ProviderKind::Qwen => mode == PermissionMode::Plan,
+                                    _ => false,
+                                };
+                                if !m.provider.supports_permission(mode) || unlisted && !c.status.acp_modes.contains(&mode) {
                                     continue;
                                 }
                                 let active = mode == effective;
@@ -862,11 +864,16 @@ impl App {
                                     PermissionMode::Full => A::Dismiss,
                                     _ => live.clone().map_or(A::Pick(id, Choice::Permission(mode)), |(conn, turn)| A::LiveMode(id, conn, turn, mode)),
                                 };
-                                let mut item = if m.provider == ProviderKind::Antigravity && mode == PermissionMode::Ask {
-                                    Item::new(if l.0 { "По умолчанию" } else { "Default" }, action).tip(if l.0 { "Действуют правила и ограничения Antigravity CLI." } else { "Antigravity CLI policy and sandbox restrictions apply." })
+                                let tip = if m.provider == ProviderKind::Antigravity && mode == PermissionMode::Ask {
+                                    if l.0 {
+                                        "Действуют правила и ограничения Antigravity CLI."
+                                    } else {
+                                        "Antigravity CLI policy and sandbox restrictions apply."
+                                    }
                                 } else {
-                                    Item::new(l.provider_permission(m.provider, mode), action).tip(l.provider_permission_help(m.provider, mode))
+                                    l.provider_permission_help(m.provider, mode)
                                 };
+                                let mut item = Item::new(l.provider_permission(m.provider, mode), action).tip(tip);
                                 item.checked = Some(active);
                                 rows.push(item);
                             }
@@ -1329,9 +1336,11 @@ impl App {
         let r = Rect::new(x.clamp(6. * k, (self.size.w - width - 6. * k).max(6. * k)), y.min(self.size.h - h - 6. * k).max(top), width, h);
         self.surface.disclosures.place(ui, r.y < pop.anchor.y);
         let direct_model = providers.is_some_and(|c| self.direct_model(c));
+        let sign_in = if let Panel::Setup(id) = pop.kind { self.sign_in_title(id) } else { None };
         let sf = &mut self.surface;
         sf.hits.set_layer(3);
-        let name = if let Panel::Stats(menu) = &pop.kind { statistics::menu_title(menu, l.0) } else { l.t(title) };
+        let heading = sign_in.as_deref().unwrap_or_else(|| l.t(title));
+        let name = if let Panel::Stats(menu) = &pop.kind { statistics::menu_title(menu, l.0) } else { heading };
         sf.group(if center { Role::Dialog } else { Role::Menu }, name, r, Region::Menu, pop.field);
         sf.put(self.size, A::Dismiss, Role::Pane, l.t(L::Close));
         let first = ui.gfx.dl.instances.len();
@@ -1440,27 +1449,31 @@ impl App {
             process_usage::header(ui, sf, Rect { h: header, ..r }, pop.process_info);
         } else if header > 10. * k {
             phone::draw(ui, &self.phone, Rect::new(r.x + (r.w - qr_size) * 0.5, r.y + 42. * k, qr_size, qr_size));
-            ui.label(Rect::new(r.x + 16. * k, r.y, r.w - 52. * k, header - qr_size), l.t(title), Style::Strong, p.text);
+            ui.label(Rect::new(r.x + 16. * k, r.y, r.w - 52. * k, header - qr_size), heading, Style::Strong, p.text);
             sf.button(ui, Rect::new(r.right() - 36. * k, r.y + 6. * k, 30. * k, 30. * k), A::Dismiss, l.t(L::Close), "×")
         }
         let viewport = Rect::new(r.x + 6. * k, r.y + header, r.w - 12. * k, h - header - 6. * k);
         if let Some(chat) = providers {
             let p = chat.meta.provider;
             if models::chat_catalogue(&self.setup, chat).is_empty() {
-                pop.provider_scroll.entry(p).or_insert(pop.scroll);
+                pop.provider_scroll.entry(p).or_insert(pop.scroll.offset());
             } else if let Some(saved) = pop.provider_scroll.remove(&p) {
-                pop.scroll = saved;
+                pop.scroll.jump(saved);
             }
         }
+        pop.scroll.layout(rows_h, viewport.h);
         if let Some(row) = pop.row_to_show() {
             let at = pop.row_index(row).saturating_sub(pinned) as f32 * line;
-            pop.scroll = pop.scroll.min(at).max(at + line - viewport.h);
+            pop.scroll.reveal(at, at + line);
         }
-        pop.scroll = pop.scroll.clamp(0., (rows_h - viewport.h).max(0.));
+        pop.scroll.advance(ui);
+        let scrolled = pop.scroll.offset();
         sf.clip(Some(viewport));
         let first = ui.gfx.dl.instances.len();
-        let mut y = viewport.y - pop.scroll;
+        let mut y = viewport.y - scrolled;
         let mut drawn = 0..0;
+        let secondary = |item: &Item| matches!(item.decor, Decor::Secondary) || matches!(item.action, A::Disabled | A::Open(Panel::Settings) | A::OpenSettings(_) | A::Dismiss | A::CopyCommand(_) | A::Diff(_, diff::Step::Continue));
+        let main_button = if matches!(pop.kind, Panel::Setup(_)) { pop.entries.iter().position(|item| !secondary(item)) } else { None };
         for (i, item) in pop.entries.iter().enumerate().skip(pinned) {
             if matches!(item.decor, Decor::Stop) {
                 y -= line
@@ -1500,7 +1513,7 @@ impl App {
                 let button = if setup_button { button.inset(10. * k, 0.) } else { Rect::new(button.x, button.y, width, button.h) };
                 let tone = if !enabled {
                     paint::ButtonTone::Busy
-                } else if matches!(item.action, A::Open(Panel::Settings) | A::OpenSettings(_) | A::Dismiss | A::CopyCommand(_) | A::Diff(_, diff::Step::Continue)) {
+                } else if secondary(item) || main_button.is_some_and(|first| first != i) {
                     paint::ButtonTone::Secondary
                 } else {
                     paint::ButtonTone::Primary
@@ -1621,7 +1634,7 @@ impl App {
         sf.clip(None);
         if rows_h > viewport.h {
             let h = viewport.h * viewport.h / rows_h;
-            let thumb_bounds = Rect::new(r.right() - 5. * k, viewport.y + pop.scroll * viewport.h / rows_h, 3. * k, h);
+            let thumb_bounds = Rect::new(r.right() - 5. * k, viewport.y + scrolled * viewport.h / rows_h, 3. * k, h);
             ui.gfx.dl.round_rect(thumb_bounds, p.track, 2. * k);
             sf.feedback.scroll_thumb(ui, thumb_bounds, viewport.h, rows_h - viewport.h, Some(pop.field));
         }

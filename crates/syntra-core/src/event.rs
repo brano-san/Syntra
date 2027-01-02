@@ -85,6 +85,14 @@ pub enum AgentEvent {
         key: NativeId,
         result: OperationResult,
     },
+    EditFinished {
+        key: NativeId,
+        result: OperationResult,
+    },
+    EditChanges {
+        key: NativeId,
+        changes: Vec<FileChange>,
+    },
     Plan {
         key: NativeId,
         steps: Vec<PlanStep>,

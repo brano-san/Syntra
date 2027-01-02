@@ -53,17 +53,17 @@ fn numbered_shortcuts_preserve_drafts_and_reveal_visual_positions_in_the_focused
     assert_eq!(a.chats[&id].editor.draft.text, "draft");
     assert_eq!(a.chats[&id].editor.selection(), 0..5);
     frame(&mut a, 1280.);
-    assert_eq!(a.rails[&pane].offset, 0.);
+    assert_eq!(a.rails[&pane].scroll.offset(), 0.);
     let mut gfx = Gfx::new(TestText, 65536);
     a.frame(&mut gfx, FrameInfo { scale: 2., ..info(1480., 1080.) });
-    assert_eq!(a.rails[&pane].offset, 0.);
+    assert_eq!(a.rails[&pane].scroll.offset(), 0.);
     frame(&mut a, 1280.);
     let first = initial.unwrap();
     a.layout.move_tab(first, Destination::Strip { pane, index: 9 }).unwrap();
     key(&mut a, &mut w, Key::Char('9'), Mods::CTRL);
     assert_eq!(a.active(), initial);
     frame(&mut a, 1280.);
-    assert!(a.rails[&pane].offset > 0.);
+    assert!(a.rails[&pane].scroll.offset() > 0.);
     assert!(button(&a, &Action::Tab(first)).w > 60.);
     a.settings.shortcuts.insert("tab_1".into(), "F4".into());
     key(&mut a, &mut w, Key::Char('1'), Mods::CTRL);
@@ -108,7 +108,7 @@ fn settings_history_restores_search_and_selection_without_replaying_edits() {
         a.event(Event::Text("Codex".into()), &mut w);
         frame(&mut a, 1280.);
         let p = a.popup.as_mut().unwrap();
-        p.scroll = 28.;
+        p.scroll.jump(28.);
         p.selected = p.entries.iter().rposition(|i| i.action != Action::Disabled).unwrap();
         let focused = p.entries[p.selected].action.clone();
         a.category(Page::Shortcuts);
@@ -116,7 +116,7 @@ fn settings_history_restores_search_and_selection_without_replaying_edits() {
         let p = a.popup.as_ref().unwrap();
         assert_eq!(p.editor.draft.text, "Codex");
         assert_eq!(p.entries[p.selected].action, focused);
-        assert_eq!(p.scroll, 28.);
+        assert_eq!(p.scroll.offset(), 28.);
         assert!(a.preferences.query);
         assert_eq!(a.active(), original);
         assert!(a.past.is_empty() && a.future.is_empty());
@@ -208,7 +208,7 @@ fn font_popup_only_fades_the_list_and_owns_its_scrollbar() {
     draw(&mut a, &mut gfx, 1400);
     assert_eq!(button(&a, &Action::Setting(Setting::Pick(Select::Font, 0))), first);
     for _ in 0..4 {
-        a.event(Event::Wheel { x, y: track.y, dx: 0., dy: -9., precise: true, mods: Mods::NONE }, &mut w);
+        a.event(Event::Wheel { x, y: track.y, dx: 0., dy: -34. / 264., precise: true, mods: Mods::NONE }, &mut w);
     }
     draw(&mut a, &mut gfx, 1500);
     assert_eq!(button(&a, &Action::Setting(Setting::Pick(Select::Font, 1))), first);
@@ -245,7 +245,7 @@ fn settings_retains_focus_selection_query_and_scroll_while_switching_apps() {
     let agent = ProviderKind::Acp(AcpAgent::Mimo);
     let p = a.popup.as_mut().unwrap();
     let field = p.field;
-    p.scroll = 14.;
+    p.scroll.jump(14.);
     a.setting(Setting::Inspect(agent));
     a.event(Event::Focus(false), &mut cx);
     a.event(Event::Focus(true), &mut cx);
@@ -255,7 +255,7 @@ fn settings_retains_focus_selection_query_and_scroll_while_switching_apps() {
     assert_eq!(p.field, field);
     assert_eq!(p.editor.draft.text, "code");
     assert_eq!(p.entries[p.selected].action, Action::Setting(Setting::Inspect(agent)));
-    assert_eq!(p.scroll, 14.);
+    assert_eq!(p.scroll.offset(), 14.);
     a.event(Event::Text("x".into()), &mut cx);
     assert_eq!(a.popup.as_ref().unwrap().editor.draft.text, "codex");
     a.category(Page::Appearance);
@@ -287,7 +287,7 @@ fn provider_catalog_reveals_the_last_of_many_long_rows_at_high_dpi() {
     a.size = Rect::new(0., 0., 1280., 960.);
     let mut ui = Ui { reading_width: 760., activity_detail: Default::default(), gfx: &mut gfx, palette: DARK, scale: 2., text_scale: 1., now: Instant::now(), now_ms: now_ms(), pointer: None, russian: true, animate: false, next_frame: None };
     a.draw_settings(&mut ui, &mut p, &mut None);
-    assert!(p.scroll > 0.);
+    assert!(p.scroll.offset() > 0.);
     assert!(a.surface.tree.nodes.iter().any(|n| n.name.ends_with("провайдера 63") && n.bounds.bottom() <= 960.));
 }
 

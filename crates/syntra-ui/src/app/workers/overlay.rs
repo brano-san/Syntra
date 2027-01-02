@@ -86,40 +86,14 @@ pub(super) struct Layout {
     key: Option<(f32, f32, BySection<f32>)>,
 }
 impl Popup {
-    pub(in crate::app) fn worker_wheel(&mut self, by: f32, animate: bool) {
-        let list = &mut self.worker_list;
+    pub(in crate::app) fn worker_wheel(&mut self, wheel: Wheel) {
         self.reveal = false;
-        list.anchor = None;
-        if !animate {
-            list.glide = None;
-            self.scroll = (self.scroll + by).max(0.);
-            return;
-        }
-        let (remaining, tick) = list.glide.take().filter(|(left, _)| left * by > 0.).unwrap_or_else(|| (0., Instant::now()));
-        let span = list.bounds.h.max(by.abs());
-        let delta = (remaining + by).clamp(-span, span);
-        self.scroll = (self.scroll + delta * 0.12).max(0.);
-        list.glide = Some((delta * 0.88, tick));
+        self.worker_list.anchor = None;
+        self.scroll.wheel(wheel);
     }
 }
 
 impl List {
-    fn scroll_step<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, pos: &mut f32, max: f32) {
-        let Some((remaining, since)) = self.glide.take() else {
-            return;
-        };
-        let dt = ui.now.saturating_duration_since(since).as_secs_f32();
-        let delta = remaining.clamp(-*pos, max - *pos);
-        if !ui.animate || delta.abs() < 0.45 || dt > 0.14 {
-            *pos += delta;
-        } else {
-            let rest = delta * (-dt * 32.).exp();
-            *pos += delta - rest;
-            self.glide = Some((rest, ui.now));
-            ui.animate();
-        }
-    }
-
     pub(super) fn anchor_at(&self, rows: &[Item], scroll: f32) -> Option<(WorkerRun, bool, f32)> {
         let start = self.layout.positions.partition_point(|y| *y < scroll);
         rows.iter().zip(&self.layout.positions).skip(start).find_map(|(row, y)| {
@@ -258,7 +232,7 @@ impl App {
         if let Some((run, active, dy)) = list.anchor.take() {
             if !pop.reveal && list.get(&run.id).is_some_and(|e| e.run == run && e.active == active && e.matched) {
                 if let Some(at) = pop.entries.iter().position(|row| matches!(&row.action,A::Stream(_,Some(key)) if key==&run.id)) {
-                    pop.scroll = list.layout.positions[at] - dy;
+                    pop.scroll.carry(list.layout.positions[at] - dy);
                 }
             }
         }
@@ -312,17 +286,17 @@ impl App {
         let view = Rect::new(r.x + outer, r.y + pad + header + search, (width - 2. * outer).max(0.), (body - (shift - pad).max(0.)).max(0.));
         let shown = pop.row_to_show();
         if shown.is_some() || self.capture.is_some() {
-            pop.worker_list.glide = None;
+            pop.scroll.halt();
         }
+        pop.scroll.layout(rows_h, body);
         if let Some(at) = shown.and_then(|row| pop.worker_list.layout.positions.get(row)) {
-            pop.scroll = pop.scroll.min(*at).max(at + line - body);
+            pop.scroll.reveal(*at, at + line);
         }
+        pop.scroll.advance(ui);
+        let scrolled = pop.scroll.offset();
         let list = &mut pop.worker_list;
-        let max = (rows_h - body).max(0.);
-        pop.scroll = pop.scroll.clamp(0., max);
-        list.scroll_step(ui, &mut pop.scroll, max);
         let positions = &list.layout.positions;
-        let base = view.y - pop.scroll;
+        let base = view.y - scrolled;
         sf.clip(Some(view));
         let first = ui.gfx.dl.instances.len();
         if empty {
@@ -360,7 +334,7 @@ impl App {
             ui.gfx.dl.fade(from, amount[slot]);
             sf.clip(Some(view));
         }
-        let begin = positions.partition_point(|pos| *pos + line <= pop.scroll);
+        let begin = positions.partition_point(|pos| *pos + line <= scrolled);
         let mut drawn = 0..0;
         for (i, item) in pop.entries.iter().enumerate().skip(begin) {
             let row = Rect::new(view.x, base + positions[i], view.w, line);
@@ -441,7 +415,7 @@ impl App {
         ui.gfx.dl.confine(first, view);
         sf.clip(None);
         if rows_h > body && body > 0. {
-            let thumb = Rect::new(r.right() - 5. * k, view.y + pop.scroll * body / rows_h, 3. * k, body * body / rows_h);
+            let thumb = Rect::new(r.right() - 5. * k, view.y + scrolled * body / rows_h, 3. * k, body * body / rows_h);
             ui.gfx.dl.round_rect(thumb, p.track, 2. * k);
             sf.feedback.scroll_thumb(ui, thumb, body, rows_h - body, Some(pop.field));
         }

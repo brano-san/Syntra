@@ -70,6 +70,28 @@ pub(crate) fn at(db: &Connection, session: SessionId, block: BlockId) -> Result<
     Ok((block.0 >= first).then_some(record))
 }
 
+fn unrecorded(db: &Connection, session: SessionId, range: Range<u32>) -> Result<bool> {
+    let mut query = db.prepare_cached("SELECT block FROM blocks WHERE session=? AND stream=? AND block>=? AND block<? AND kind IN (0,1) ORDER BY block")?;
+    let mut rows = query.query((session.0, encode(&Scope::Foreground)?, range.start, range.end))?;
+    while let Some(row) = rows.next()? {
+        let n = row.get::<_, u32>(0)?;
+        let page = read(db, session, &Scope::Foreground, n..n + 1)?;
+        if !matches!(page.blocks.first().map(|b| &b.body), Some(Body::User { delivery: Delivery::Rejected, .. })) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn latest(db: &Connection, session: SessionId) -> Result<Option<BlockId>> {
+    let end: Option<u32> = db.query_row("SELECT max(next_block) FROM finished_turns WHERE session=?", [session.0], |r| r.get(0))?;
+    let Some(end) = end else { return Ok(None) };
+    if unrecorded(db, session, end..u32::MAX)? {
+        return Ok(None);
+    }
+    Ok(end.checked_sub(1).map(BlockId))
+}
+
 pub(crate) fn preview(db: &Connection, parent: SessionId, block: BlockId, native: bool, russian: bool) -> Result<Option<TurnPreview>> {
     let Some(record) = at(db, parent, block)? else { return Ok(None) };
     let meta = catalog::metadata(db, parent)?;
@@ -121,6 +143,9 @@ pub(crate) fn rewind(db: &Connection, parent: SessionId, block: BlockId) -> Resu
         return Ok(None);
     }
     let previous: Option<u32> = db.query_row("SELECT max(next_block) FROM finished_turns WHERE session=? AND next_block<=?", (parent.0, record.first), |r| r.get(0))?;
+    if unrecorded(db, parent, previous.unwrap_or(0)..record.first)? {
+        return Ok(None);
+    }
     let (point, ordinal) = if let Some(end) = previous {
         let Some(end) = end.checked_sub(1) else { return Ok(None) };
         let Some(prior) = preview(db, parent, BlockId(end), true, false)? else { return Ok(None) };

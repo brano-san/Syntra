@@ -5,6 +5,7 @@ mod lifecycle;
 mod claude_slash;
 mod kimi;
 mod login;
+mod antigravity;
 mod owner;
 mod profiles;
 mod usage;
@@ -54,6 +55,7 @@ struct Log {
     history_blocks: Mutex<Vec<Arc<Block>>>,
     history_growing: AtomicBool,
     session_file: Mutex<Option<String>>,
+    usage_unsupported: AtomicBool,
     session_copies: AtomicUsize,
     session_modified: AtomicUsize,
 }
@@ -241,7 +243,7 @@ impl Adapter for Fake {
                 cwd: "/".into(),
                 executable: None,
                 provider_version: None,
-                capabilities: Capabilities { steer: true, interrupt: true, fork: true, resume: self.account_tag().is_some(), ..Default::default() },
+                capabilities: Capabilities { steer: true, interrupt: true, fork: true, resume: self.account_tag().is_some(), quota_read: !self.log.usage_unsupported.load(Ordering::Acquire), ..Default::default() },
             }),
         );
     }
@@ -1564,10 +1566,6 @@ fn approval_delivery_ignores_stale_writes_retries_and_competing_decisions_on_dis
                 e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
             }
             let request = approval_request(&mut e, connection, provider);
-            if provider == ProviderKind::ZCode {
-                let ticket = log.ticket(|w| matches!(w, Write::History { meta, .. } if meta.history.zcode_turn.is_some()));
-                ack(&mut e, ticket);
-            }
             let block = e.sessions[&A].state.status().approvals[0].block;
             let response = |id, choice| {
                 let option = request.options.iter().find(|o| o.kind == choice).unwrap().id.clone();
@@ -2229,4 +2227,51 @@ pub(crate) fn checkpoint_watcher(source: &std::path::Path, stage: impl FnOnce())
     assert_eq!(events.first(), Some(&WorkerStatus::Running));
     assert_eq!(events.last(), Some(&WorkerStatus::Completed));
     assert!(log.commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn qwen_vote_dropped_before_sending_can_be_answered_again_and_never_holds_the_turn() {
+    const CHAT: &str = "12345678-1000-4000-8000-000000000001";
+    const PROMPT: &str = "12345678-1000-4000-8000-000000000002";
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Qwen);
+    let mut adapter = syntra_providers::qwen::QwenAdapter::new(conn, A, SessionSpec { open: Open::New { wanted: "local".into() }, ..e.sessions[&A].spec() });
+    let cwd = e.sessions[&A].meta.root.path.to_string();
+    let feed = |adapter: &mut syntra_providers::qwen::QwenAdapter, value: serde_json::Value| {
+        let mut out = Outbox::default();
+        adapter.line(1, value.to_string().as_bytes(), &mut out);
+        out
+    };
+    adapter.started(0, &mut Outbox::default());
+    feed(
+        &mut adapter,
+        serde_json::json!({"type":"ready","version":"0.36.0","capabilities":{"features":["non_blocking_prompt","session_events","session_prompt","session_context","caller_prompt_id","session_permission_vote","session_approval_mode_control","session_cancel","session_turn_status","session_status"]},"session":{
+            "sessionId":CHAT,"workspaceCwd":cwd,"attached":false,"clientId":"local","models":{"currentModelId":"test","availableModels":[{"modelId":"test","name":"Example"}]},
+            "modes":{"currentModeId":"default","availableModes":[{"id":"default"}]}}}),
+    );
+    let mut sent = Outbox::default();
+    adapter.command(1, A, AgentCommand::Send { message: PROMPT.into(), text: "hello".into(), attachments: vec![], settings: ProviderSettings::default() }, &mut sent);
+    let prompt: serde_json::Value = serde_json::from_slice(&sent.lines[0].bytes).unwrap();
+    e.processes.get_mut(&conn).unwrap().adapter = Box::new(adapter);
+    let frame = |e: &mut Engine, value: serde_json::Value| e.call(conn, |a, out| a.line(2, value.to_string().as_bytes(), out));
+    let event = |id: &str, name: &str, data: serde_json::Value| serde_json::json!({"type":"event","generation":"one","workspace":"work","id":id,"event":name,"data":{"type":name,"promptId":PROMPT,"data":data}});
+    frame(&mut e, serde_json::json!({"type":"response","id":prompt["id"],"status":202,"body":{"promptId":PROMPT}}));
+    frame(
+        &mut e,
+        event(
+            "ask",
+            "permission_request",
+            serde_json::json!({"sessionId":CHAT,"requestId":"run","toolCall":{"toolCallId":"t","title":"ls","kind":"execute","rawInput":{"command":"ls","cwd":cwd}},"options":[{"optionId":"proceed_once","kind":"allow_once"},{"optionId":"cancel","kind":"reject_once"}]}),
+        ),
+    );
+    let id = e.sessions[&A].state.status().approvals[0].request.id;
+    let before = log.lines().len();
+    e.command(CommandEnvelope { session: A, connection: conn, command: AgentCommand::ResolveApproval { id, option: "proceed_once".into(), answers: Answers::default(), note: None } });
+    assert!(e.sessions[&A].state.status().approvals[0].answered);
+    e.settings.toggle_provider(ProviderKind::Qwen);
+    ack(&mut e, receipt_ticket(&log));
+    assert!(log.lines()[before..].iter().all(|(_, bytes)| !String::from_utf8_lossy(bytes).contains("/permission/")));
+    assert!(!e.sessions[&A].state.status().approvals[0].answered);
+    frame(&mut e, event("end", "turn_complete", serde_json::json!({"promptId":PROMPT,"sessionId":CHAT,"stopReason":"cancelled"})));
+    assert!(e.sessions[&A].state.status().turn.is_none() && e.sessions[&A].state.status().approvals.is_empty());
 }

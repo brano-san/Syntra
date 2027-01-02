@@ -82,10 +82,14 @@ impl Process {
         }
     }
 
+    pub(super) fn agy_refusal(&self) -> Option<DisconnectReason> {
+        self.account_error(None).filter(|_| self.scope.provider == ProviderKind::Antigravity)
+    }
+
     pub(super) fn setup_status(&self) -> ProviderSetup {
         if self.signed_out {
             let command = match self.scope.provider {
-                ProviderKind::ZCode => "zcode login".into(),
+                ProviderKind::ZCode => String::new(),
                 ProviderKind::Antigravity => "agy login".into(),
                 ProviderKind::Kimi => "kimi login".into(),
                 ProviderKind::Acp(a) => a.login_command(),
@@ -113,6 +117,10 @@ impl Process {
         if self.probe_until.is_some() {
             self.probe_until = Some(until.clamp(self.probe_since + PROBE, self.probe_since + PROBE_LIMIT));
         }
+    }
+
+    pub(super) fn reports_usage(&self) -> bool {
+        matches!(&self.setup, ProviderSetup::Ready { capabilities, .. } if capabilities.quota_read)
     }
 
     pub(super) fn can_refresh(&self) -> bool {
@@ -755,6 +763,9 @@ impl Engine {
             detail.push_str(&notice);
         }
         let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
+        if slot.state.status().turn.is_some() {
+            self.pool.git_activity(&slot.meta.root);
+        }
         let uncertain_first_write = slot.meta.history.deferred_creation && writes.in_flight == Some(id);
         if uncertain_first_write {
             Arc::make_mut(&mut slot.meta.history).deferred_creation = false;
@@ -1186,12 +1197,12 @@ impl Engine {
             }
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && p.probe_until.is_some()) {
                 syntra_gfx::diagnostics::warn_about("provider.probe.timeout", conn.0);
-                let reason = format!(
-                    "{} {} {}",
-                    phrase!("The provider did not respond within", "Провайдер не ответил за"),
-                    self.now.saturating_duration_since(p.probe_since).as_secs(),
+                let advice = if p.scope.provider == ProviderKind::ZCode {
+                    phrase!("s. Check network access and the provider settings in ZCode, then retry.", "с. Проверьте сеть и настройки провайдера в ZCode, затем повторите попытку.")
+                } else {
                     phrase!("s. Check network access and CLI sign-in, then retry.", "с. Проверьте сеть и вход в CLI, затем повторите попытку.")
-                );
+                };
+                let reason = format!("{} {} {advice}", phrase!("The provider did not respond within", "Провайдер не ответил за"), self.now.saturating_duration_since(p.probe_since).as_secs());
                 self.emit(Update::Setup { login: p.scope.login, target: p.scope.target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason } });
             }
             self.stop(conn, DisconnectReason::Requested, String::new());

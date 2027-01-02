@@ -261,15 +261,31 @@ impl Engine {
                 buckets: Vec::new(),
                 coverage: QuotaCoverage::Full { asked_ms },
                 blocked: None,
-                availability: QuotaAvailability::Failed { reason: self.local(syntra_core::phrase!("Could not verify agy usage.", "Не удалось проверить лимиты agy.")) },
+                availability: QuotaAvailability::Failed { reason: self.local(syntra_core::phrase!("Could not verify Antigravity usage.", "Не удалось проверить лимиты Antigravity.")) },
             }
         };
+        let known = self.quota.entry(&scope).and_then(|entry| entry.account.clone());
+        let mut signed_out = matches!(health, Health::SignedOut | Health::Expired);
+        if signed_out && known.is_none() && self.processes.get(&conn).is_some_and(|p| p.initialized) && self.processes.values().all(|p| p.scope != scope || p.agy_account.is_none()) {
+            signed_out = false;
+            health = Health::Unknown;
+            seen.availability = QuotaAvailability::Failed { reason: String::new() };
+        } else if seen.account.is_none() && seen.availability == QuotaAvailability::Reported {
+            seen.account = known;
+        }
         if let QuotaAvailability::Failed { reason } = &mut seen.availability {
-            *reason = self.local(syntra_core::phrase!("Could not verify agy usage.", "Не удалось проверить лимиты agy."));
+            *reason = self.local(syntra_core::phrase!("Could not verify Antigravity usage.", "Не удалось проверить лимиты Antigravity."));
         }
         let tag = seen.account.as_deref().and_then(|s| s.strip_prefix("agy:")).and_then(|s| u64::from_str_radix(s, 16).ok());
         for other in self.processes.values_mut().filter(|other| other.scope == scope && other.probe_until.is_none()) {
-            other.agy_changed |= matches!(health, Health::SignedOut | Health::Expired | Health::AccountChanged) || (tag.is_some() || matches!(health, Health::Ready | Health::QuotaExhausted)) && other.account_until.is_none() && other.agy_account != tag;
+            match other.agy_account {
+                Some(account) => {
+                    other.signed_out |= signed_out;
+                    other.agy_changed |= tag.is_some_and(|tag| tag != account);
+                }
+                None if other.initialized && other.account_until.is_none() && health != Health::AccountChanged => other.agy_account = tag,
+                None => {}
+            }
         }
         self.observe_usage(conn, scope.clone(), seen);
         if owner {
@@ -298,7 +314,7 @@ impl Engine {
             || !self.window
             || !self.settings.auto_refresh
             || !self.usage_available(scope)
-            || !self.processes.values().any(|p| p.scope == *scope && self.usage_launcher(p) && !p.members.is_empty() && !p.signed_out && p.probe_until.is_none() && p.can_refresh())
+            || !self.processes.values().any(|p| p.scope == *scope && self.usage_launcher(p) && !p.members.is_empty() && !p.signed_out && p.probe_until.is_none() && p.can_refresh() && p.reports_usage())
         {
             return None;
         }

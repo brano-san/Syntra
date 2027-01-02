@@ -1971,7 +1971,7 @@ dependencies = [
 
 [[package]]
 name = "syntra"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "block2",
@@ -2017,7 +2017,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "hashbrown 0.17.2",
  "serde",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-gfx"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytemuck",
  "hashbrown 0.17.2",
@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-host"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
@@ -2049,6 +2049,7 @@ dependencies = [
  "libc",
  "memchr",
  "postcard",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -2059,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-lab"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -2071,7 +2072,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-linux"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytemuck",
  "crossbeam-channel",
@@ -2093,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-providers"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -2103,7 +2104,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-store"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "crossbeam-channel",
  "jiff",
@@ -2117,7 +2118,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-ui"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "memchr",
  "png",
@@ -2134,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-windows"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "png",
  "syntra-gfx",

@@ -990,7 +990,12 @@ impl App {
                     self.changed_layout(old)
                 }
             }
-            A::ScrollTabs(p, d) => self.scroll_tabs(p, d as f32 * 120. * self.scale),
+            A::ScrollTabs(p, d) => {
+                let step = d as f32 * 120. * self.scale;
+                if let Some(rail) = self.rails.get_mut(&p) {
+                    rail.scroll.nudge(step);
+                }
+            }
             A::Focus(p) => {
                 if self.layout.focus(p).is_ok() {
                     self.changed_layout(old)
@@ -1029,7 +1034,7 @@ impl App {
             }
             A::Archive => {
                 self.archive = !self.archive;
-                self.side_scroll = 0.;
+                self.side_scroll.jump(0.);
                 self.sidebar_dirty = true
             }
             A::MoveChat(session, project) => self.place_chat(session, project, None),
@@ -1286,7 +1291,7 @@ impl App {
             }
             A::ScrollQueue(id, down) => {
                 if let Some(c) = self.chats.get_mut(&id) {
-                    c.outbox.scroll(down);
+                    c.outbox.step(down);
                 }
             }
             A::CreateBranch(..) | A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunSlash(_) | A::RunRemote(_) | A::Worktree(..) | A::Diff(..) => {}
@@ -1385,11 +1390,6 @@ impl App {
             edit(p);
             self.effects.push(Effect::SaveProject(p.clone()));
             self.sidebar_dirty = true
-        }
-    }
-    pub(super) fn scroll_tabs(&mut self, p: PaneId, d: f32) {
-        if let Some(r) = self.rails.get_mut(&p) {
-            r.offset = (r.offset + d).clamp(0., r.max)
         }
     }
 }

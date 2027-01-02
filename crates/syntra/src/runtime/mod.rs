@@ -774,7 +774,7 @@ impl Engine {
             Effect::Submit(sub) => self.direct_submit(sub, None),
             Effect::ConfirmedSlash { connection, revision, submission } => self.direct_submit(submission, Some((connection, revision))),
             Effect::Enqueue { session, item, during, settings } => self.enqueue(session, item, during, &settings),
-            Effect::Queue { session, action: QueueAction::Continue | QueueAction::Steer(..), settings, .. } if self.sessions.get(&session).is_some_and(|s| routing::settings_changed(&s.meta.settings, &settings)) => {
+            Effect::Queue { session, action: QueueAction::Continue | QueueAction::Steer(..) | QueueAction::Now(..), settings, .. } if self.sessions.get(&session).is_some_and(|s| routing::settings_changed(&s.meta.settings, &settings)) => {
                 self.failure(Some(session), routing::SETTINGS_CHANGED);
             }
             Effect::Queue { session, message, action, .. } => self.queue_action(session, message, action),

@@ -56,6 +56,10 @@ impl Parser {
         }
         let page: Value = serde_json::from_slice(bytes).map_err(|_| Issue::Invalid)?;
         let messages = page["messages"].as_array().filter(|v| v.len() <= usize::from(limit)).ok_or(Issue::Invalid)?;
+        let more = page["more"] == true;
+        if more && messages.is_empty() {
+            return Err(Issue::Invalid);
+        }
         let mut last = None;
         for message in messages {
             let info = &message["info"];
@@ -118,7 +122,7 @@ impl Parser {
             }
         }
         self.preview.size += bytes.len() as u64;
-        Ok(last.filter(|_| messages.len() == usize::from(limit)))
+        Ok(last.filter(|_| more))
     }
 
     fn zcode_tool(&mut self, at: i64, part: &Value) -> Result<(), Issue> {

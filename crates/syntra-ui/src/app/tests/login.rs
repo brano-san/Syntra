@@ -9,7 +9,6 @@ fn ready_host(app: &mut App, target: &Target, distro: &str) {
 fn signed_out(app: &mut App, target: &Target, provider: ProviderKind, executable: &str) {
     let command = match provider {
         ProviderKind::Claude => "claude auth login",
-        ProviderKind::ZCode => "zcode login",
         _ => "codex login",
     };
     app.update(Update::Setup { login: None, provider, target: target.clone(), setup: ProviderSetup::SignedOut { version: None, executable: executable.into(), command: command.into() } });
@@ -114,12 +113,12 @@ fn settings_follow_the_active_wsl_check_until_the_user_scrolls() {
     let row = a.surface.tree.nodes.iter().find(|n| n.name == "Check sign-in").unwrap();
     assert_eq!(row.selected, Some(true));
     assert!(row.bounds.h >= 32.);
-    assert!(a.popup.as_ref().unwrap().scroll > 0.);
+    assert!(a.popup.as_ref().unwrap().scroll.offset() > 0.);
     a.event(Event::Wheel { x: 600., y: 680., dx: 0., dy: 20., precise: false, mods: Mods::NONE }, &mut cx);
     for setup in [ProviderSetup::Checking, ProviderSetup::SignedOut { version: None, executable: "/bin/codex".into(), command: "codex login".into() }] {
         a.update(Update::Setup { login: None, provider: ProviderKind::Codex, target: target.clone(), setup });
         draw(&mut a, &mut gfx);
-        assert_eq!(a.popup.as_ref().unwrap().scroll, 0.);
+        assert_eq!(a.popup.as_ref().unwrap().scroll.offset(), 0.);
     }
 }
 
@@ -159,10 +158,8 @@ fn wsl_sign_in_rejects_stale_destinations_and_unsafe_powershell_fragments() {
 
 #[test]
 fn providers_and_accounts_share_one_pending_sign_in_across_navigation() {
-    for (provider, method) in [(ProviderKind::Claude, AuthMethod::Terminal), (ProviderKind::Codex, AuthMethod::Browser), (ProviderKind::Codex, AuthMethod::Device), (ProviderKind::ZCode, AuthMethod::Terminal)] {
+    for (provider, method) in [(ProviderKind::Claude, AuthMethod::Terminal), (ProviderKind::Codex, AuthMethod::Browser), (ProviderKind::Codex, AuthMethod::Device)] {
         let mut a = scene(0);
-        a.settings.zcode = provider == ProviderKind::ZCode;
-        a.settings.antigravity = provider == ProviderKind::Antigravity;
         let scope = QuotaScope { provider, login: None, target: Target::Local };
         signed_out(&mut a, &Target::Local, provider, "fixture");
         a.drain();
@@ -201,5 +198,94 @@ fn a_sign_in_without_a_window_ends_with_its_page_and_a_terminal_one_continues() 
         a.popup = None;
         assert_eq!(a.take_effects().iter().any(|effect| matches!(effect, Effect::CancelAuthentication { .. })), ends, "{provider:?} {method:?}");
         assert_ne!(a.sign_in.running(&scope), ends);
+    }
+}
+
+fn antigravity(language: Language, setup: ProviderSetup) -> (App, QuotaScope) {
+    let provider = ProviderKind::Antigravity;
+    let mut a = scene(0);
+    a.settings.language = language;
+    a.settings.antigravity = true;
+    let scope = QuotaScope { provider, login: None, target: Target::Local };
+    a.update(Update::Setup { login: None, provider, target: Target::Local, setup });
+    let methods = ["gemini-api-key", "oauth-personal", "agent-platform"].map(|id| (id.to_owned(), id.to_owned())).to_vec();
+    a.update(Update::AuthMethods { scope: scope.clone(), executable: "agy".into(), methods });
+    a.drain();
+    (a, scope)
+}
+
+fn methods(rows: &[Item]) -> Vec<&Item> {
+    rows.iter().filter(|r| matches!(r.action, Action::Authenticate(..))).collect()
+}
+
+#[test]
+fn a_ready_account_hides_sign_in_methods_until_the_user_asks_to_change_them() {
+    for (language, signed_in, change) in [(Language::Russian, "Вход выполнен", "Сменить вход…"), (Language::English, "Signed in", "Change sign-in…")] {
+        let ready = || ProviderSetup::Ready { executable: "agy".into(), version: None, models: vec![], capabilities: Default::default() };
+        let (mut a, scope) = antigravity(language, ready());
+        a.show(Panel::Settings, Rect::default());
+        a.category(preferences::Page::Providers);
+        a.setting(Setting::Inspect(scope.provider));
+        frame(&mut a, 1120.);
+        let rows = a.popup.as_ref().unwrap().entries.clone();
+        assert!(methods(&rows).is_empty());
+        let toggle = rows.iter().find(|r| r.name == signed_in).unwrap();
+        assert_eq!(toggle.value.as_deref(), Some(change));
+        a.take_effects();
+        a.authenticate(scope.clone(), AuthMethod::Terminal);
+        assert!(a.take_effects().is_empty());
+        a.run(toggle.action.clone(), Rect::default(), &mut Window::default());
+        let rows = a.popup.as_ref().unwrap().entries.clone();
+        assert!(rows.iter().any(|r| matches!(r.decor, Decor::ProviderStatus(_))));
+        assert!(methods(&rows).len() == 4 && methods(&rows).iter().all(|r| matches!(r.decor, Decor::Secondary)));
+        a.authenticate(scope.clone(), AuthMethod::Terminal);
+        assert!(matches!(a.take_effects().as_slice(), [Effect::Authenticate { .. }]));
+        let request = a.sign_in_rows(&scope).iter().find_map(|r| if let Action::CancelAuthentication(id) = r.action { Some(id) } else { None }).unwrap();
+        a.update(Update::Authentication { request, result: AuthResult::Recheck });
+        a.update(Update::Setup { login: None, provider: scope.provider, target: Target::Local, setup: ready() });
+        a.drain();
+        assert!(methods(&a.sign_in_rows(&scope)).is_empty());
+    }
+}
+
+#[test]
+fn a_signed_out_account_has_one_accented_sign_in_method_and_a_titled_dialog() {
+    use syntra_core::maintenance::AntigravityHealth as Health;
+    for (language, title) in [(Language::Russian, "Вход в Antigravity"), (Language::English, "Sign in to Antigravity")] {
+        let signed_out = ProviderSetup::SignedOut { version: None, executable: "agy".into(), command: "agy login".into() };
+        let (mut a, scope) = antigravity(language, signed_out);
+        let rows = a.sign_in_rows(&scope);
+        let accents: Vec<_> = methods(&rows).iter().map(|r| !matches!(r.decor, Decor::Secondary)).collect();
+        assert_eq!(accents, [true, false, false, false]);
+        let id = a.current().unwrap();
+        a.chats.get_mut(&id).unwrap().meta.provider = scope.provider;
+        a.show(Panel::Setup(id), Rect::default());
+        frame(&mut a, 1120.);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Dialog && n.name == title));
+        for (health, shown) in [(Health::Expired, 4), (Health::Ready, 0)] {
+            let ready = ProviderSetup::Ready { executable: "agy".into(), version: None, models: vec![], capabilities: Default::default() };
+            a.update(Update::Setup { login: None, provider: scope.provider, target: Target::Local, setup: ready });
+            a.update(Update::AntigravityHealth { scope: scope.clone(), health });
+            a.drain();
+            assert_eq!(methods(&a.sign_in_rows(&scope)).len(), shown);
+        }
+    }
+}
+
+#[test]
+fn antigravity_has_one_name_in_the_provider_list_and_its_page() {
+    let missing = ProviderSetup::Missing { searched: "PATH".into(), tools: None };
+    let (mut a, scope) = antigravity(Language::English, missing);
+    a.show(Panel::Settings, Rect::default());
+    a.category(preferences::Page::Providers);
+    for inspect in [false, true] {
+        if inspect {
+            a.setting(Setting::Inspect(scope.provider));
+            a.setting(Setting::ExpandInstall);
+        }
+        frame(&mut a, 1120.);
+        let rows = &a.popup.as_ref().unwrap().entries;
+        assert!(rows.iter().any(|r| r.name == "Antigravity"));
+        assert!(rows.iter().all(|r| !format!("{} {}", r.name, r.detail).contains("Google Antigravity") && !r.name.contains("agy") && !r.detail.contains("agy ·")));
     }
 }

@@ -67,6 +67,32 @@ pub struct ClipboardContent {
     pub files: Vec<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WheelStep {
+    pub lines: f32,
+    pub chars: f32,
+}
+
+impl WheelStep {
+    pub const PAGE: f32 = f32::INFINITY;
+    pub const LINE: f32 = 22.;
+    pub const CHAR: f32 = 19.;
+
+    pub fn across(self) -> f32 {
+        self.chars * Self::CHAR
+    }
+
+    pub fn down(self) -> f32 {
+        self.lines * Self::LINE
+    }
+}
+
+impl Default for WheelStep {
+    fn default() -> Self {
+        Self { lines: 3., chars: 3. }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Resized { width: u32, height: u32 },
@@ -88,6 +114,7 @@ pub enum Event {
     ThemeChanged { dark: bool },
     Contrast(bool),
     ReducedMotion(bool),
+    WheelStep(WheelStep),
     A11yInvoke(u64),
     A11yFocus(u64),
     A11ySetValue { id: u64, value: String },

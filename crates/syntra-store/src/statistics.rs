@@ -99,7 +99,7 @@ pub(crate) fn backfill(db: &mut Connection) -> Result<bool> {
         let mut rows = stmt.query(cursor)?;
         while let Some(row) = rows.next()? {
             next = (row.get(0)?, row.get(1)?);
-            let record: TurnRecord = from_record(row.get_ref(2)?.as_blob().map_err(|_| Error::InvalidData)?)?;
+            let Some(record) = row.get_ref(2)?.as_blob().ok().and_then(|data| from_record::<TurnRecord>(data).ok()) else { continue };
             match index(&tx, SessionId(next.0), &record, true) {
                 Ok(()) | Err(Error::Trashed) => {}
                 Err(e) => return Err(e),
@@ -126,7 +126,10 @@ pub(crate) fn clear(db: &Connection) -> Result<()> {
 }
 
 pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn() -> bool) -> Result<Report> {
-    let now = Zoned::now();
+    query_at(db, q, task, Zoned::now(), cancelled)
+}
+
+fn query_at(db: &Connection, q: &Query, task: &Task, now: Zoned, cancelled: impl Fn() -> bool) -> Result<Report> {
     let first: Option<i64> = db.query_row("SELECT started FROM statistics_coverage WHERE id=1", [], |row| row.get(0)).optional()?;
     let window = dates::window(q, now.clone(), first.unwrap_or(dates::day(&now)))?;
     let zone = &window.zone;
@@ -166,7 +169,7 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
     let mut agg = aggregate::Rollup::default();
     let mut out = export::Output::open(task, q, &r, &window)?;
     let mut stmt =
-        db.prepare("SELECT a.data,s.title,coalesce(p.name,''),coalesce(s.project,0) FROM statistics a INDEXED BY statistics_date JOIN sessions s ON s.id=a.session LEFT JOIN projects p ON p.id=s.project WHERE ((a.stamp>=? AND a.stamp<?) OR (a.stamp>=? AND a.stamp<?)) AND s.deleted_ms IS NULL ORDER BY a.stamp DESC,a.session,a.block DESC")?;
+        db.prepare("SELECT a.data,s.title,coalesce(p.name,''),coalesce(s.project,0),a.stamp FROM statistics a INDEXED BY statistics_date JOIN sessions s ON s.id=a.session LEFT JOIN projects p ON p.id=s.project WHERE ((a.stamp>=? AND a.stamp<?) OR (a.stamp>=? AND a.stamp<?)) AND s.deleted_ms IS NULL ORDER BY a.stamp DESC,a.session,a.block DESC")?;
     let mut rows = stmt.query((window.prior, window.end, year_start, year_end))?;
     let search = q.search.trim().to_lowercase();
     let mut n = 0usize;
@@ -184,7 +187,15 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
             return Err(Error::Cancelled);
         }
         n += 1;
-        let mut e = read_entry(row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidData)?)?;
+        let read = || {
+            let e = read_entry(row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidData)?)?;
+            let at = Timestamp::from_millisecond(e.at).map_err(|_| Error::InvalidData)?.to_zoned(zone.clone());
+            Ok((e, at))
+        };
+        let Some((mut e, at)) = catalog::readable(read())? else {
+            r.unreadable += usize::from((window.start..window.end).contains(&row.get(4)?));
+            continue;
+        };
         e.project = row.get(3)?;
         e.summary.model = e.summary.model.as_deref().map(str::trim).filter(|m| !matches!(*m, "" | "—" | "-")).map(str::to_owned);
         let current = (window.start..window.end).contains(&e.at);
@@ -202,7 +213,6 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
         if !search.is_empty() && ![row.get::<_, String>(1)?, row.get(2)?, e.key(Dimension::Provider), e.key(Dimension::Model), e.key(Dimension::Effort)].iter().any(|v| v.to_lowercase().contains(&search)) {
             continue;
         }
-        let at = Timestamp::from_millisecond(e.at).map_err(|_| Error::InvalidData)?.to_zoned(zone.clone());
         if (year_start..year_end).contains(&e.at) {
             if let Some(day) = r.days.get_mut(&at.date().to_string()) {
                 aggregate::record(day, &e);

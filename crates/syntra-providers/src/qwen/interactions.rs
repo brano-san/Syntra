@@ -19,6 +19,8 @@ pub(super) struct Pending {
     request: ApprovalRequest,
     pub vote: Option<(String, ApprovalResolution)>,
     awaiting_snapshot: bool,
+    unconfirmed: bool,
+    pub discarded: bool,
 }
 
 fn question(i: usize, v: &Value) -> Option<Question> {
@@ -164,7 +166,7 @@ impl QwenAdapter {
         self.decisions.serial += 1;
         let id = ApprovalId { connection: self.connection, serial: self.decisions.serial };
         let request = ApprovalRequest { id, operation, blocking: !key.starts_with("async:"), subject, reason: Some(format!("Qwen Code · {}", self.spec.cwd.path)), options };
-        self.decisions.pending.insert(key.into(), Pending { id, attempt: id, scope: scope.clone(), request: request.clone(), vote: None, awaiting_snapshot: false });
+        self.decisions.pending.insert(key.into(), Pending { id, attempt: id, scope: scope.clone(), request: request.clone(), vote: None, awaiting_snapshot: false, unconfirmed: false, discarded: false });
         out.emit(self.session, scope, AgentEvent::ApprovalRequested(request))
     }
 
@@ -238,17 +240,26 @@ impl QwenAdapter {
         }
     }
 
-    pub(super) fn resolved(&mut self, v: &Value, out: &mut Outbox) {
+    pub(super) fn resolved(&mut self, v: &Value, first: bool, out: &mut Outbox) {
         let key = field(v, "requestId");
         if !route_id(key) {
             return;
         }
         let selected = field(&v["outcome"], "optionId");
-        let external = v["voterClientId"].as_str().is_some_and(|voter| self.client.as_deref() != Some(voter));
-        if !external && self.decisions.pending.get(key).and_then(|p| p.vote.as_ref()).is_some_and(|(option, _)| option == selected) {
-            return;
+        let voter = v["voterClientId"].as_str();
+        let external = voter.is_some_and(|voter| self.client.as_deref() != Some(voter));
+        let mut resolution = ApprovalResolution::Withdrawn;
+        if let Some(p) = self.decisions.pending.get(key).filter(|_| !external) {
+            if let Some((_, decision)) = p.vote.as_ref().filter(|(option, _)| option == selected) {
+                if !p.unconfirmed {
+                    return;
+                }
+                if *decision != ApprovalResolution::Answered || first && voter.is_some() {
+                    resolution = *decision;
+                }
+            }
         }
-        self.withdraw(key, ApprovalResolution::Withdrawn, out);
+        self.withdraw(key, resolution, out);
     }
 
     pub(super) fn vote_result(&mut self, key: String, status: u16, body: &Value, out: &mut Outbox) {
@@ -268,6 +279,8 @@ impl QwenAdapter {
             let verify = status != 404 && !key.starts_with("async:") && self.turn.as_ref().is_some_and(|t| t.accepts_decisions());
             if !verify {
                 self.withdraw(&key, ApprovalResolution::Withdrawn, out);
+            } else if let Some(p) = self.decisions.pending.get_mut(&key) {
+                p.unconfirmed = true;
             }
             if let Some(t) = self.turn.as_ref().filter(|_| self.has("session_status")) {
                 self.request(Request::Status(t.id.clone(), verify.then_some(key)), "/status", Value::Null, out);
@@ -313,6 +326,22 @@ impl QwenAdapter {
             self.withdraw(key, ApprovalResolution::Withdrawn, out);
             return;
         }
+        self.reopen(key, out);
+    }
+
+    pub(super) fn reopen_votes(&mut self, out: &mut Outbox) {
+        let keys = self.decisions.pending.iter().filter(|(_, p)| p.discarded).map(|(key, _)| key.clone()).collect::<Vec<_>>();
+        for key in keys {
+            if self.turn.as_ref().is_some_and(|t| t.accepts_decisions()) {
+                self.reopen(&key, out);
+            } else {
+                self.withdraw(&key, ApprovalResolution::Withdrawn, out);
+            }
+        }
+        self.finish_after_vote(out);
+    }
+
+    fn reopen(&mut self, key: &str, out: &mut Outbox) {
         if let Some(p) = self.decisions.pending.get_mut(key) {
             let Some(serial) = self.decisions.serial.checked_add(1) else {
                 self.disconnect(DisconnectReason::ProtocolError, LIMIT, out);
@@ -321,6 +350,8 @@ impl QwenAdapter {
             self.decisions.serial = serial;
             p.attempt = ApprovalId { connection: self.connection, serial };
             p.awaiting_snapshot = false;
+            p.unconfirmed = false;
+            p.discarded = false;
             p.vote = None;
             out.emit(self.session, p.scope.clone(), AgentEvent::ApprovalReplyFailed { id: p.id, retryable: true });
         }

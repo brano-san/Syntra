@@ -6,7 +6,7 @@
 
 [Kimi Code](providers/kimi.md) uses the official CLI over ACP with the user's Kimi account. One process serves every Kimi chat in an environment. See the document for payment sources, known CLI gaps and what remains unverified.
 
-[ZCode (GLM)](providers/zcode.md) is an opt-in native app-server integration. See the compatibility matrix for setup, tested versions and remaining gaps.
+[ZCode (GLM)](providers/zcode.md) is an opt-in native app-server integration in Preview. It needs a Z.ai account sign-in in Syntra or an API-key provider in ZCode's own configuration. See the compatibility matrix for setup, tested versions and remaining gaps.
 
 [Русская версия](PROJECT.ru.md)
 

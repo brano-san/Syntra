@@ -1,7 +1,7 @@
 use crate::{Adapter, LaunchPlan, Outbox, ReplyKey, Sharing, Unread};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use syntra_core::command::*;
 use syntra_core::event::*;
@@ -10,6 +10,7 @@ use syntra_core::phrase;
 use syntra_core::target::{Target, TargetPath};
 
 mod interactions;
+mod shown;
 mod stream;
 mod tools;
 #[cfg(test)]
@@ -18,10 +19,30 @@ mod tests;
 const PROTOCOL: &str = phrase!("Incompatible ZCode app-server. Check the Agent CLI path and version.", "Несовместимый ZCode app-server. Проверьте путь и версию Agent CLI.");
 const HISTORY: &str = phrase!("Cannot resume this ZCode session. The local transcript is still available.", "Не удалось возобновить эту сессию ZCode. Локальная переписка сохранена.");
 const LOST: &str = phrase!("ZCode connection lost. Delivery is uncertain. Check the session before retrying.", "Связь с ZCode потеряна. Доставка не подтверждена. Проверьте сессию перед повтором.");
-const MODEL: &str = phrase!("Choose a configured ZCode model and check sign-in in this environment.", "Выберите настроенную модель ZCode и проверьте вход в этой среде.");
+const MODEL: &str = phrase!(
+    "Choose an available ZCode model. Sign in with Z.ai in provider settings, or add a provider with an API key in ZCode in this environment.",
+    "Выберите доступную модель ZCode. Войдите через Z.ai в настройках провайдера или добавьте в ZCode в этой среде провайдера с ключом API."
+);
 const ACCESS: &str = phrase!("ZCode did not confirm the requested permission mode.", "ZCode не подтвердил выбранный режим доступа.");
-const AUTH: &str = phrase!("Sign in using ZCode in this environment and reconnect.", "Войдите в ZCode в этой среде и подключитесь заново.");
+const AUTH: &str = phrase!(
+    "The model provider rejected the request. Sign in with Z.ai again in provider settings, or check the API key in ZCode, then reconnect.",
+    "Поставщик модели отклонил запрос. Войдите через Z.ai заново в настройках провайдера или проверьте ключ API в ZCode и подключитесь снова."
+);
+const VERIFICATION: &str = phrase!(
+    "ZCode asks for a security check that Syntra cannot complete. Send a message in ZCode Desktop to pass it, then try again here.",
+    "ZCode запросил проверку безопасности, которую нельзя пройти в Syntra. Отправьте сообщение в ZCode Desktop, пройдите её там и повторите попытку здесь."
+);
+const REJECTED: &str = phrase!("ZCode rejected the request. Check the Agent CLI and model configuration.", "ZCode отклонил запрос. Проверьте Agent CLI и настройки модели.");
+const WORKER: &str = phrase!("ZCode did not stop this background work. Check the refreshed list.", "ZCode не остановил эту фоновую работу. Проверьте обновлённый список.");
+const COMPACT: &str = phrase!("ZCode could not compact the conversation. The history is unchanged. Retry or start a new chat.", "Не удалось сжать переписку в ZCode. История не изменилась. Повторите попытку или начните новый чат.");
+const HELD: &str = phrase!(
+    "This message was waiting in ZCode behind work that was stopped or failed, so it was not run. Send it again if you still need it.",
+    "Сообщение ожидало в ZCode завершения работы, но она была остановлена или завершилась ошибкой, поэтому оно не выполнено. Отправьте его снова, если оно ещё нужно."
+);
 const VERSION: &str = "ZCode Protocol 1";
+const DELIVERY: Duration = Duration::from_secs(45);
+const ACKNOWLEDGED: Duration = Duration::from_secs(300);
+const HOLD: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
 struct Frame {
@@ -34,6 +55,40 @@ struct Frame {
     error: Option<Value>,
 }
 
+#[derive(Deserialize)]
+struct TextFrame<'a> {
+    id: Option<serde::de::IgnoredAny>,
+    method: &'a str,
+    #[serde(borrow)]
+    params: TextEvent<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TextEvent<'a> {
+    session_id: &'a str,
+    turn_id: &'a str,
+    seq: u64,
+    r#type: &'a str,
+    #[serde(borrow)]
+    payload: TextDelta<'a>,
+}
+
+#[derive(Deserialize)]
+struct TextDelta<'a> {
+    kind: &'a str,
+    #[serde(borrow)]
+    delta: std::borrow::Cow<'a, str>,
+}
+
+struct Waiting {
+    key: NativeId,
+    deadline: Instant,
+    queued: bool,
+    held: bool,
+    guidance: Option<String>,
+}
+
 enum Request {
     Capabilities,
     Open,
@@ -43,6 +98,13 @@ enum Request {
     Stop(NativeId),
     Compact,
     Context,
+    StopWorker(WorkerRun),
+}
+
+impl Request {
+    fn optional(&self) -> bool {
+        matches!(self, Self::Context | Self::StopWorker(_))
+    }
 }
 
 struct Model {
@@ -63,12 +125,14 @@ pub struct ZCode {
     external: Option<NativeId>,
     models: Vec<Model>,
     started_ms: i64,
-    waiting: Option<(NativeId, Instant)>,
+    waiting: Option<Waiting>,
     turn: Option<stream::Turn>,
+    stopped: VecDeque<NativeId>,
     supports_compact: bool,
-    compact_until: Option<Instant>,
+    compaction: Option<(NativeId, Instant)>,
     last_seq: u64,
     workers: tools::Workers,
+    agents: HashMap<NativeId, stream::Agent>,
     approvals: interactions::Approvals,
     unread: Unread,
 }
@@ -90,7 +154,17 @@ fn valid(value: &str) -> bool {
 }
 
 fn encode(v: Value) -> Vec<u8> {
-    let mut bytes = v.to_string().into_bytes();
+    let text = v.to_string();
+    let mut bytes = Vec::with_capacity(text.len() + 1);
+    for c in text.chars() {
+        if c.is_ascii() {
+            bytes.push(c as u8);
+            continue;
+        }
+        for unit in c.encode_utf16(&mut [0; 2]) {
+            bytes.extend_from_slice(format!("\\u{unit:04x}").as_bytes());
+        }
+    }
     bytes.push(b'\n');
     bytes
 }
@@ -144,13 +218,28 @@ fn catalog(settings: &Value) -> Vec<Model> {
         .collect()
 }
 
+fn status(error: &Value) -> Option<u64> {
+    let attribution = &error["attribution"];
+    error["data"]["status"].as_u64().or_else(|| attribution["statusCode"].as_u64().filter(|_| attribution["source"] == "provider"))
+}
+
+fn kind(error: &Value) -> syntra_core::failure::FailureKind {
+    use syntra_core::failure::FailureKind::{self, Auth, Billing, Quota};
+    let found = ["message", "underlyingErrorMessage"].map(|key| FailureKind::classify(field(error, key)));
+    found.into_iter().find(|kind| matches!(kind, Auth | Billing | Quota)).unwrap_or(found[0])
+}
+
 fn failure(error: &Value) -> &'static str {
     let code = field(&error["data"], "code");
     let msg = field(error, "message");
-    if error["data"]["status"] == 401 || code.contains("Auth") || msg.to_ascii_lowercase().contains("sign in") {
+    let status = status(error);
+    if msg.contains("security verification") {
+        return VERIFICATION;
+    }
+    if status == Some(401) || code.contains("Auth") || [code, field(error, "code")].contains(&"provider_not_configured") || msg.contains("missing an API key") || msg.to_ascii_lowercase().contains("sign in") {
         return AUTH;
     }
-    match syntra_core::failure::FailureKind::classify(msg) {
+    match kind(error) {
         syntra_core::failure::FailureKind::Auth => return AUTH,
         syntra_core::failure::FailureKind::Quota => return phrase!("Usage limit reached. Check the reset time in ZCode before retrying manually.", "Лимит использования исчерпан. Проверьте время сброса в ZCode перед повторной отправкой вручную."),
         syntra_core::failure::FailureKind::Billing => return phrase!("Check billing and the available API balance in ZCode.", "Проверьте оплату и остаток средств API в ZCode."),
@@ -159,11 +248,14 @@ fn failure(error: &Value) -> &'static str {
     if code.contains("Model") || error["reasonCode"] == "modelUnavailable" {
         return MODEL;
     }
-    error["data"]["status"]
-        .as_u64()
-        .and_then(crate::diagnostic::http)
-        .or_else(|| crate::diagnostic::cause(msg))
-        .unwrap_or(phrase!("ZCode rejected the request. Check the Agent CLI and model configuration.", "ZCode отклонил запрос. Проверьте Agent CLI и настройки модели."))
+    status.and_then(crate::diagnostic::http).or_else(|| crate::diagnostic::cause(msg)).or_else(|| crate::diagnostic::cause(field(error, "underlyingErrorMessage"))).unwrap_or(REJECTED)
+}
+
+fn compaction_failure(error: &Value) -> &'static str {
+    match failure(error) {
+        REJECTED => COMPACT,
+        detail => detail,
+    }
 }
 
 impl ZCode {
@@ -182,10 +274,12 @@ impl ZCode {
             started_ms: 0,
             waiting: None,
             turn: None,
+            stopped: VecDeque::new(),
             supports_compact: false,
-            compact_until: None,
+            compaction: None,
             last_seq: 0,
             workers: Default::default(),
+            agents: HashMap::new(),
             approvals: Default::default(),
             unread: Unread::default(),
         }
@@ -214,13 +308,15 @@ impl ZCode {
         self.closed = true;
         self.pending.clear();
         self.workers.refresh = None;
-        if self.compact_until.take().is_some() {
+        if self.compaction.take().is_some() {
             self.emit(out, AgentEvent::Compacting(false));
         }
-        if let Some((key, _)) = self.waiting.take() {
-            self.emit(out, AgentEvent::MessageUnconfirmed { key });
+        if let Some(waiting) = self.waiting.take() {
+            self.emit(out, AgentEvent::MessageUnconfirmed { key: waiting.key });
         }
         self.finish(TurnOutcome::Unknown, out);
+        self.agents.clear();
+        self.clear_requests(|_| true, out);
         self.emit(
             out,
             AgentEvent::Disconnected { reason, detail: detail.into(), resumable: !self.probe && (self.external.is_some() || matches!(self.spec.open, Open::Resume(_))) && !matches!(reason, DisconnectReason::MissingHistory | DisconnectReason::TargetMismatch) },
@@ -231,8 +327,12 @@ impl ZCode {
         self.serial += 1;
         let bytes = encode(json!({"id":self.serial,"method":method,"params":params}));
         match &request {
-            Request::Send(message) => out.write_message(self.session, message.clone(), None, bytes),
+            Request::Send(message) => {
+                let guided = self.turn.as_ref().filter(|_| self.waiting.as_ref().is_some_and(|waiting| waiting.guidance.is_some()));
+                out.write_message(self.session, message.clone(), guided.map(|turn| turn.id.clone()), bytes)
+            }
             Request::Stop(turn) => out.write_urgent(self.session, Some(turn.clone()), bytes),
+            Request::StopWorker(run) => out.write_stop(self.session, run.clone(), bytes),
             _ => out.write((!self.probe).then_some(self.session), bytes),
         }
         self.pending.insert(self.serial, (request, Instant::now() + Duration::from_secs(30)));
@@ -308,7 +408,7 @@ impl ZCode {
                 cwd: self.spec.cwd.path.to_string(),
                 executable: None,
                 provider_version: Some(VERSION.into()),
-                capabilities: Capabilities { interrupt: true, resume: true, approvals: true, images: self.models.iter().any(|m| m.vision && !m.info.unavailable), ..Default::default() },
+                capabilities: Capabilities { interrupt: true, steer: true, stop_worker: true, resume: true, approvals: true, images: self.models.iter().any(|m| m.vision && !m.info.unavailable), ..Default::default() },
             }),
         );
     }
@@ -316,18 +416,7 @@ impl ZCode {
     fn probe_result(&mut self, out: &mut Outbox) {
         self.refresh_models(out);
         self.announce(out);
-        let configured = self.models.iter().any(|m| !m.info.unavailable);
-        self.emit(
-            out,
-            AgentEvent::Quota(QuotaObservation {
-                account: None,
-                plan: None,
-                availability: if configured { QuotaAvailability::Unsupported } else { QuotaAvailability::SignedOut },
-                buckets: vec![],
-                coverage: QuotaCoverage::Full { asked_ms: self.started_ms },
-                blocked: None,
-            }),
-        );
+        self.emit(out, AgentEvent::Quota(QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Unsupported, buckets: vec![], coverage: QuotaCoverage::Full { asked_ms: self.started_ms }, blocked: None }));
     }
 
     fn selection(&self, settings: &ProviderSettings) -> Option<(&Model, Value)> {
@@ -344,11 +433,7 @@ impl ZCode {
         Some((model, selection))
     }
 
-    fn submit(&mut self, now: i64, request: Request, kind: &str, payload: Value, out: &mut Outbox) {
-        let command = match &request {
-            Request::Send(key) => key.clone(),
-            _ => NativeId::unique(),
-        };
+    fn submit(&mut self, now: i64, command: NativeId, request: Request, kind: &str, payload: Value, out: &mut Outbox) {
         let params = json!({"clientId":"syntra","commandId":command,"issuedAt":now.max(0),"sessionId":self.external,"type":kind,"payload":payload});
         self.call(request, "v4/command", params, out);
     }
@@ -381,23 +466,49 @@ impl ZCode {
             files.push(json!({"ref":path,"fileName":path.rsplit(['\\','/']).next(),"mime":mime,"bytes":0}));
         }
         let plan = settings.permissions == PermissionMode::Plan;
-        let payload = json!({"text":text,"mode":if plan{"build"}else{access},"planEnabled":plan,"modelSelection":selection,"attachments":files});
+        let payload = json!({"text":text,"mode":if plan{"build"}else{access},"planEnabled":plan,"modelSelection":selection,"attachments":files,"heldQueueDisposition":"clearQueueAndSend"});
         self.spec.settings = settings;
-        self.waiting = Some((message.clone(), Instant::now() + Duration::from_secs(45)));
-        self.submit(now, Request::Send(message), "sendText", payload, out);
+        self.waiting = Some(Waiting { key: message.clone(), deadline: Instant::now() + DELIVERY, queued: false, held: false, guidance: None });
+        self.submit(now, message.clone(), Request::Send(message), "sendText", payload, out);
+    }
+
+    fn steer(&mut self, now: i64, turn: &NativeId, message: NativeId, text: &str, attachments: &[Attachment], out: &mut Outbox) {
+        let stopping = self.pending.values().any(|(request, _)| matches!(request, Request::Stop(id) if id == turn));
+        if stopping || !self.turn.as_ref().is_some_and(|active| active.id == *turn && active.terminal.is_none() && active.kind != stream::Kind::Compaction) {
+            return self.reject(Some(message), RejectReason::StaleTurn, None, out);
+        }
+        if self.waiting.is_some() || self.compaction.is_some() {
+            return self.reject(Some(message), RejectReason::Busy, None, out);
+        }
+        if !attachments.is_empty() {
+            let detail = phrase!("ZCode accepts attachments only in a new turn. Send this message after the current turn.", "ZCode принимает вложения только в новом ходе. Отправьте это сообщение после текущего.");
+            return self.reject(Some(message), RejectReason::Unsupported, Some(detail), out);
+        }
+        if claude_slash_name(text.trim_start()).is_some() || !valid(message.as_str()) {
+            return self.reject(Some(message), RejectReason::Unsupported, None, out);
+        }
+        self.waiting = Some(Waiting { key: message.clone(), deadline: Instant::now() + DELIVERY, queued: false, held: false, guidance: Some(String::new()) });
+        self.submit(now, message.clone(), Request::Send(message), "sendText", json!({"text":text,"requestedDelivery":"guide"}), out);
     }
 
     fn interrupt(&mut self, now: i64, turn: NativeId, out: &mut Outbox) {
-        let Some(active) = self.turn.as_ref().filter(|t| t.id == turn && t.terminal.is_none()) else { return self.reject(None, RejectReason::StaleTurn, None, out) };
-        if self.pending.values().any(|(r, _)| matches!(r,Request::Stop(id) if *id==turn)) {
+        let Some(active) = self.turn.as_ref().filter(|t| t.id == turn) else { return self.reject(None, RejectReason::StaleTurn, None, out) };
+        if active.terminal.is_some() || self.pending.values().any(|(r, _)| matches!(r,Request::Stop(id) if *id==turn)) {
             return;
         }
-        let Some(execution) = active.execution.as_ref() else {
-            self.emit(out, AgentEvent::InterruptRejected { turn, detail: phrase!("ZCode did not identify this execution. Check its state.", "ZCode не указал идентификатор выполнения. Проверьте состояние хода.").into() });
-            return;
+        let payload = match &active.execution {
+            Some(execution) => json!({"expectedForegroundExecutionId":execution}),
+            None if active.kind == stream::Kind::Compaction => json!({}),
+            None => {
+                self.emit(out, AgentEvent::InterruptRejected { turn, detail: phrase!("ZCode did not identify this execution. Check its state.", "ZCode не указал идентификатор выполнения. Проверьте состояние хода.").into() });
+                return;
+            }
         };
-        let payload = json!({"expectedForegroundExecutionId":execution});
-        self.submit(now, Request::Stop(turn), "stop", payload, out);
+        if self.stopped.len() == 32 {
+            self.stopped.pop_front();
+        }
+        self.stopped.push_back(turn.clone());
+        self.submit(now, NativeId::unique(), Request::Stop(turn), "stop", payload, out);
     }
 
     fn compact(&mut self, now: i64, out: &mut Outbox) {
@@ -408,9 +519,10 @@ impl ZCode {
             return self.reject(None, RejectReason::Busy, None, out);
         }
         let Some((_, selection)) = self.selection(&self.spec.settings) else { return self.reject(None, RejectReason::Refused, Some(MODEL), out) };
-        self.compact_until = Some(Instant::now() + Duration::from_secs(300));
+        let command = NativeId::unique();
+        self.compaction = Some((command.clone(), Instant::now() + ACKNOWLEDGED));
         self.emit(out, AgentEvent::Compacting(true));
-        self.submit(now, Request::Compact, "compact", json!({"modelSelection":selection}), out);
+        self.submit(now, command, Request::Compact, "compact", json!({"modelSelection":selection}), out);
     }
 
     fn materialized(&mut self) {
@@ -426,9 +538,13 @@ impl ZCode {
             Request::ProbeClose if result["closed"] == true => self.probe_result(out),
             Request::Subscribe => self.subscribed(result, out),
             Request::Send(message) if result["commandId"] == message.as_str() => {
-                if result["status"] == "accepted" && result["result"]["type"] == "inputAccepted" && result["result"]["delivery"] == "startNow" && result["result"]["inputId"] == message.as_str() {
+                let delivery = field(&result["result"], "delivery");
+                if result["status"] == "accepted" && result["result"]["type"] == "inputAccepted" && matches!(delivery, "startNow" | "queue" | "guide") && result["result"]["inputId"] == message.as_str() {
                     self.materialized();
-                    if self.waiting.as_ref().is_some_and(|(key, _)| key == &message) {
+                    let Some(waiting) = self.waiting.as_mut().filter(|waiting| waiting.key == message) else { return };
+                    waiting.queued = delivery != "startNow";
+                    waiting.deadline = Instant::now() + if waiting.queued && waiting.held { HOLD } else { ACKNOWLEDGED };
+                    if !waiting.queued {
                         self.emit(out, AgentEvent::MessageAccepted { key: message });
                     }
                 } else if matches!(field(result, "status"), "rejected" | "failed" | "stale" | "noop") {
@@ -441,6 +557,12 @@ impl ZCode {
             Request::Compact if result["status"] != "accepted" => self.failed(Request::Compact, result, out),
             Request::Stop(_) | Request::Compact => {}
             Request::Context if self.valid_snapshot(result) => self.context(result, out),
+            Request::StopWorker(_) => {
+                if result["cancelled"] != true && result["status"] == "running" {
+                    self.reject(None, RejectReason::Refused, Some(WORKER), out);
+                }
+                self.workers.soon();
+            }
             _ => self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out),
         }
     }
@@ -449,12 +571,12 @@ impl ZCode {
         let detail = failure(error);
         match request {
             Request::Stop(turn) => {
-                if self.turn.as_ref().is_some_and(|active| active.id == turn) {
+                if error["reasonCode"] != "guard.stopTargetChanged" && self.turn.as_ref().is_some_and(|active| active.id == turn && active.terminal.is_none()) {
                     self.emit(out, AgentEvent::InterruptRejected { turn, detail: detail.into() });
                 }
             }
             Request::Send(message) => {
-                if self.waiting.as_ref().is_some_and(|(key, _)| key == &message) {
+                if self.waiting.as_ref().is_some_and(|waiting| waiting.key == message) {
                     if error["status"] == "rejected" && error["reasonCode"] == "modelUnavailable" {
                         if let Open::New { wanted } = &self.spec.open {
                             out.unmaterialized_session = Some((self.session, wanted.clone()));
@@ -469,18 +591,44 @@ impl ZCode {
                 }
             }
             Request::Compact => {
-                self.compact_until = None;
-                self.emit(out, AgentEvent::Compacting(false));
-                self.reject(None, RejectReason::Refused, Some(detail), out);
+                if self.turn.as_ref().is_none_or(|turn| turn.kind != stream::Kind::Compaction) && self.compaction.take().is_some() {
+                    self.emit(out, AgentEvent::Compacting(false));
+                    self.reject(None, RejectReason::Refused, Some(compaction_failure(error)), out);
+                }
             }
             Request::Context => {
                 self.jobs_unavailable(out);
                 self.emit(out, AgentEvent::ContextUnavailable);
             }
-            _ if detail == AUTH => self.disconnect(DisconnectReason::SignedOut, AUTH, out),
+            Request::StopWorker(_) => {
+                self.reject(None, RejectReason::Refused, Some(WORKER), out);
+                self.workers.soon();
+            }
+            _ if detail == AUTH => self.disconnect(DisconnectReason::PermissionDenied, AUTH, out),
             Request::Open if matches!(self.spec.open, Open::Resume(_)) && error["code"] == -32004 => self.disconnect(DisconnectReason::MissingHistory, HISTORY, out),
             _ => self.disconnect(DisconnectReason::ProtocolError, detail, out),
         }
+    }
+
+    fn required_deadline(&self) -> Option<Instant> {
+        let replies = self.pending.values().filter(|(request, _)| !request.optional()).map(|(_, deadline)| *deadline);
+        let next = self.waiting.as_ref().map(|waiting| waiting.deadline).into_iter().chain(self.compaction.as_ref().map(|(_, deadline)| *deadline));
+        replies.chain(next.filter(|_| self.turn.is_none())).min()
+    }
+
+    fn text_frame(&mut self, line: &[u8], out: &mut Outbox) -> bool {
+        const MARK: &[u8] = b"\"text_delta\"";
+        if !self.ready || line.len() > 4096 || !line.windows(MARK.len()).any(|part| part == MARK) {
+            return false;
+        }
+        let Ok(TextFrame { id: None, method: "session/event", params }) = serde_json::from_slice::<TextFrame>(line) else { return false };
+        if params.r#type != "model.streaming" || params.payload.kind != "text_delta" || self.external.as_ref().is_none_or(|id| id.as_str() != params.session_id) {
+            return false;
+        }
+        if self.advance(params.seq) && self.streaming(params.turn_id) {
+            self.text_delta(&params.payload.delta, out);
+        }
+        true
     }
 
     fn receive(&mut self, frame: Frame, out: &mut Outbox) {
@@ -570,20 +718,28 @@ impl Adapter for ZCode {
         }
         match command {
             AgentCommand::Send { message, text, attachments, settings } => self.send(now, message, &text, &attachments, settings, out),
+            AgentCommand::Steer { turn, message, text, attachments } => self.steer(now, &turn, message, &text, &attachments, out),
             AgentCommand::Interrupt { turn } => self.interrupt(now, turn, out),
             AgentCommand::ResolveApproval { id, option, answers, note: None } => self.resolve(now, id, &option, answers, out),
             AgentCommand::Compact => self.compact(now, out),
+            AgentCommand::StopWorkers { kind, confirmed } => self.stop_workers(kind, confirmed, out),
             _ => self.reject(message, RejectReason::Unsupported, None, out),
         }
     }
     fn discard(&mut self, line: &crate::Line) {
-        if self.waiting.as_ref().is_some_and(|(key, _)| line.message.as_ref() == Some(key)) {
+        if let Some(stop) = &line.stop {
+            self.pending.retain(|_, (request, _)| !matches!(request, Request::StopWorker(run) if run == stop));
+        }
+        if self.waiting.as_ref().is_some_and(|waiting| line.message.as_ref() == Some(&waiting.key)) {
             self.waiting = None;
             self.pending.retain(|_, (request, _)| !matches!(request, Request::Send(_)));
         }
     }
     fn line(&mut self, _: i64, line: &[u8], out: &mut Outbox) {
         if self.closed || line.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        if self.text_frame(line, out) {
             return;
         }
         if line.len() <= 32 << 20 {
@@ -603,6 +759,7 @@ impl Adapter for ZCode {
         if self.session != id || self.closed || !self.ready || self.pending.values().any(|(r, _)| matches!(r, Request::Context)) {
             return false;
         }
+        self.workers.stale = false;
         self.call(Request::Context, "session/read", json!({"sessionId":self.external,"messageLimit":1,"contentProfile":"index"}), out);
         true
     }
@@ -613,22 +770,33 @@ impl Adapter for ZCode {
     }
     fn refresh_account(&mut self, _: i64, _: &mut Outbox) {}
     fn is_idle(&self) -> bool {
-        self.turn.is_none() && self.waiting.is_none() && self.compact_until.is_none()
+        self.turn.is_none() && self.waiting.is_none() && self.compaction.is_none()
     }
     fn response_deadline(&self) -> Option<Instant> {
-        self.pending.values().map(|(_, deadline)| *deadline).chain(self.workers.refresh).chain(self.compact_until).chain(self.waiting.as_ref().map(|(_, deadline)| *deadline)).chain(self.turn.as_ref().and_then(|turn| turn.terminal.as_ref().map(|(_, time)| *time))).min()
+        let optional = self.pending.values().filter(|(request, _)| request.optional()).map(|(_, deadline)| *deadline);
+        self.required_deadline().into_iter().chain(optional).chain(self.workers.refresh).chain(self.turn.as_ref().and_then(|turn| turn.terminal.as_ref().map(|(_, time)| *time))).min()
     }
     fn expire_response(&mut self, now: Instant, out: &mut Outbox) {
         if self.turn.as_ref().and_then(|turn| turn.terminal.as_ref()).is_some_and(|(_, deadline)| now >= *deadline) {
-            if let Some((outcome, _)) = self.turn.as_mut().and_then(|turn| turn.terminal.take()) {
-                self.finish(outcome, out);
+            let background = self.turn.as_ref().is_some_and(|turn| turn.kind == stream::Kind::Background);
+            self.settle(out);
+            if background {
+                self.refresh_context(self.session, out);
             }
+        }
+        let late: Vec<_> = self.pending.iter().filter(|(_, (request, deadline))| request.optional() && now >= *deadline).map(|(&id, _)| id).collect();
+        for (request, _) in late.into_iter().filter_map(|id| self.pending.remove(&id)).collect::<Vec<_>>() {
+            self.failed(request, &Value::Null, out);
         }
         if self.workers.refresh.is_some_and(|deadline| now >= deadline) {
             self.workers.refresh = None;
             self.refresh_context(self.session, out);
         }
-        if self.response_deadline().is_some_and(|deadline| now >= deadline) {
+        if self.turn.is_none() && self.waiting.as_ref().is_some_and(|waiting| waiting.queued && waiting.held && now >= waiting.deadline) {
+            let message = self.waiting.take().map(|waiting| waiting.key);
+            self.reject(message, RejectReason::Busy, Some(HELD), out);
+        }
+        if self.required_deadline().is_some_and(|deadline| now >= deadline) {
             self.disconnect(DisconnectReason::ProtocolError, if self.ready { LOST } else { PROTOCOL }, out);
         }
     }

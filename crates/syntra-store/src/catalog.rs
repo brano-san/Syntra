@@ -6,7 +6,7 @@ use syntra_core::{
     event::Scope,
 };
 use rusqlite::params;
-use syntra_core::quota::QuotaCache;
+use syntra_core::quota::{Interruption, QuotaCache, QuotaEntry};
 
 fn identity(target: &Target) -> Result<Vec<u8>> {
     match target {
@@ -326,6 +326,22 @@ pub fn quota(db: &Connection, quota: QuotaCache) -> Result<()> {
     Ok(())
 }
 
+fn quota_cache(data: &[u8]) -> Result<(QuotaCache, usize)> {
+    if let Ok(quota) = from_record(data) {
+        return Ok((quota, 0));
+    }
+    let mut fields = from_record::<serde_json::Map<String, serde_json::Value>>(data)?;
+    let skipped = retain_readable::<QuotaEntry>(&mut fields, "entries") + retain_readable::<Interruption>(&mut fields, "continuations");
+    Ok((serde_json::from_value(serde_json::Value::Object(fields))?, skipped))
+}
+
+fn retain_readable<T: DeserializeOwned>(fields: &mut serde_json::Map<String, serde_json::Value>, name: &str) -> usize {
+    let Some(items) = fields.get_mut(name).and_then(serde_json::Value::as_array_mut) else { return 0 };
+    let count = items.len();
+    items.retain(|item| T::deserialize(item).is_ok());
+    count - items.len()
+}
+
 fn optional(db: &Connection, sql: &str, id: u64) -> Result<Option<Vec<u8>>> {
     Ok(db.prepare_cached(sql)?.query_row([id], |r| r.get(0)).optional()?)
 }
@@ -478,7 +494,7 @@ pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
         interrupted,
     })
 }
-fn readable<T>(value: Result<T>) -> Result<Option<T>> {
+pub(crate) fn readable<T>(value: Result<T>) -> Result<Option<T>> {
     match value {
         Ok(record) => Ok(Some(record)),
         Err(Error::Record(_) | Error::Codec(_) | Error::InvalidData | Error::TooLarge | Error::Layout(_)) => Ok(None),
@@ -496,7 +512,9 @@ fn entry<T>(snapshot: &mut Snapshot, read: impl FnOnce() -> Result<T>) -> Result
 pub fn snapshot(db: &Connection) -> Result<Snapshot> {
     let (settings, recovered_settings) = settings(db)?;
     let mut out = Snapshot { settings, recovered_settings, ..Snapshot::default() };
-    out.quota = entry(&mut out, || optional(db, "SELECT data FROM quota_observations WHERE id=?", 1)?.as_deref().map(from_record).transpose())?.flatten().unwrap_or_default();
+    let (quota, skipped) = entry(&mut out, || optional(db, "SELECT data FROM quota_observations WHERE id=?", 1)?.as_deref().map(quota_cache).transpose())?.flatten().unwrap_or_default();
+    out.quota = quota;
+    out.unreadable_entries += skipped;
     let mut workspaces = std::collections::HashMap::<ProjectId, Vec<Workspace>>::new();
     let mut roots = db.prepare("SELECT w.project,w.id,w.root FROM workspaces w JOIN projects p ON p.id=w.project WHERE p.id NOT IN removed_projects AND p.ordinal != -9223372036854775808 ORDER BY w.id")?;
     let mut ws = roots.query([])?;

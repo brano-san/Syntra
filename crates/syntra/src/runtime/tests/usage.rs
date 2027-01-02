@@ -101,6 +101,22 @@ fn timer_prefers_push_and_merges_manual_refresh_on_resume() {
 }
 
 #[test]
+fn usage_is_not_polled_when_the_cli_does_not_offer_it() {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        for unsupported in [false, true] {
+            let (mut e, log) = engine();
+            log.usage_unsupported.store(unsupported, Ordering::Release);
+            start(&mut e, &log, A, provider);
+            e.window = true;
+            let before = log.refresh.load(Ordering::Acquire);
+            assert_eq!(e.quota_deadline().is_none(), unsupported, "{provider:?}");
+            advance(&mut e, 3_600_000);
+            assert_eq!(log.refresh.load(Ordering::Acquire) == before, unsupported, "{provider:?}");
+        }
+    }
+}
+
+#[test]
 fn switched_profile_disabled_provider_and_signed_out_never_accept_old_replies() {
     let (mut e, log) = engine();
     start(&mut e, &log, A, ProviderKind::Codex);

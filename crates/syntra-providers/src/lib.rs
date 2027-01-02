@@ -141,6 +141,9 @@ impl fmt::Debug for Line {
 
 impl Outbox {
     pub fn emit(&mut self, session: SessionId, scope: Scope, event: AgentEvent) {
+        if self.events.capacity() == 0 {
+            self.events.reserve_exact(1);
+        }
         self.events.push(Routed { session, scope, event });
     }
 
@@ -207,6 +210,7 @@ pub trait Adapter: Send {
     fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox);
     fn detach(&mut self, session: SessionId, out: &mut Outbox);
     fn discard(&mut self, _line: &Line) {}
+    fn reopen_discarded(&mut self, _out: &mut Outbox) {}
     fn slash_revision(&self) -> u64 {
         0
     }
@@ -253,3 +257,6 @@ pub trait Adapter: Send {
         Unread::default()
     }
 }
+
+#[cfg(test)]
+mod tests;

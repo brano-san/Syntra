@@ -39,7 +39,7 @@ impl App {
                 pop.entries = self.entries(&pop);
                 pop.selected = pop.entries.iter().position(|i| i.checked == Some(true)).unwrap_or(1);
                 pop.reveal = true;
-                pop.scroll = 0.;
+                pop.scroll.jump(0.);
                 self.popup = Some(pop);
                 true
             }
@@ -142,17 +142,19 @@ impl App {
         sf.hits.set_layer(4);
         sf.put(child, A::Disabled, Role::Pane, "");
         let view = child.inset(gap, gap);
+        pop.scroll.layout(rows_h, view.h);
         if let Some(row) = pop.row_to_show() {
             let top = row as f32 * item_h;
-            pop.scroll = pop.scroll.min(top).max(top + item_h - view.h);
+            pop.scroll.reveal(top, top + item_h);
         }
+        pop.scroll.advance(ui);
+        let scrolled = pop.scroll.offset();
         let limit = (rows_h - view.h).max(0.);
-        pop.scroll = pop.scroll.clamp(0., limit);
         let first = ui.gfx.dl.instances.len();
         sf.clip(Some(view));
         let mut drawn = 0..0;
         for (i, item) in pop.entries.iter().enumerate() {
-            let row = Rect::new(view.x, view.y + item_h * i as f32 - pop.scroll, view.w, item_h);
+            let row = Rect::new(view.x, view.y + item_h * i as f32 - scrolled, view.w, item_h);
             if row.bottom() <= view.y || row.y >= view.bottom() {
                 continue;
             }
@@ -173,7 +175,7 @@ impl App {
         ui.gfx.dl.confine(first, view);
         sf.clip(None);
         if limit > 0. {
-            let thumb = Rect::new(child.right() - 4. * k, view.y + pop.scroll * view.h / rows_h, 3. * k, view.h * view.h / rows_h);
+            let thumb = Rect::new(child.right() - 4. * k, view.y + scrolled * view.h / rows_h, 3. * k, view.h * view.h / rows_h);
             ui.gfx.dl.round_rect(thumb, p.track, 2. * k);
             sf.feedback.scroll_thumb(ui, thumb, view.h, limit, Some(pop.field));
         }

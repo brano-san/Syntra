@@ -9,6 +9,7 @@ use syntra_core::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use syntra_core::phrase;
 
 pub mod antigravity;
+mod background;
 mod config;
 mod delegation;
 pub mod kimi;
@@ -176,6 +177,9 @@ pub struct AcpAdapter {
     turn: Option<stream::Turn>,
     approvals: requests::Approvals,
     completed_tools: Recent<String>,
+    detached_tools: HashSet<String>,
+    prompted: bool,
+    deferred: background::Deferred,
 }
 
 impl AcpAdapter {
@@ -213,6 +217,9 @@ impl AcpAdapter {
             turn: None,
             approvals: requests::Approvals::default(),
             completed_tools: Recent::default(),
+            detached_tools: HashSet::new(),
+            prompted: false,
+            deferred: background::Deferred::default(),
         }
     }
 
@@ -439,7 +446,7 @@ impl AcpAdapter {
         serde_json::from_slice(line).map_err(|_| self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out)).ok()
     }
 
-    fn receive(&mut self, mut v: Value, out: &mut Outbox) {
+    fn handle(&mut self, mut v: Value, out: &mut Outbox) {
         if v["jsonrpc"] != "2.0" {
             self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out);
             return;
@@ -513,8 +520,8 @@ impl AcpAdapter {
         }
     }
 
-    fn modes_locked(&self) -> bool {
-        self.dialect.is_some_and(|dialect| !dialect.changes_during_turn()) && self.turn.is_some()
+    fn escalates(&self, mode: PermissionMode) -> bool {
+        self.dialect.is_some_and(|dialect| !dialect.changes_during_turn()) && self.turn.as_ref().is_some_and(|turn| !modes::within(mode, turn.access))
     }
 
     fn same_session(&self, params: &Value) -> bool {
@@ -555,6 +562,7 @@ impl Adapter for AcpAdapter {
     fn written(&mut self, message: &NativeId, out: &mut Outbox) {
         if self.turn.as_ref().is_some_and(|t| t.message == *message) {
             self.begin(out);
+            self.release(out);
         }
     }
     fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox) {
@@ -620,6 +628,9 @@ impl Adapter for AcpAdapter {
     }
     fn refresh_account(&mut self, _: i64, _: &mut Outbox) {}
     fn line(&mut self, _: i64, line: &[u8], out: &mut Outbox) {
+        if self.text_delta(line, out) {
+            return;
+        }
         if let Some(frame) = self.decode(line, out) {
             self.receive(frame, out);
         }
@@ -635,9 +646,10 @@ impl Adapter for AcpAdapter {
     }
 
     fn response_deadline(&self) -> Option<Instant> {
-        self.deadline
+        self.deadline.or_else(|| self.background_deadline())
     }
     fn expire_response(&mut self, now: Instant, out: &mut Outbox) {
+        self.settle_background(now, out);
         if self.deadline.is_some_and(|end| now >= end) {
             if self.kimi_stop_expired(out) {
                 return;

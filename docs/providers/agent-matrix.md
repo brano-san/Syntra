@@ -2,7 +2,7 @@
 
 Обновление от 1 января 2027 года. Данные об ACP для Qwen ниже относятся к прежней реализации. Текущая [матрица Qwen Code](qwen.md) описывает отдельный адаптер HTTP и SSE для CLI 0.36.0.
 
-Обновление от 1 января 2027 года. Для [Google Antigravity](antigravity.md) действует отдельная матрица с проверкой agy 1.6.7. [Исследование общего сервера](antigravity-server.md) описывает выбор фонового процесса и измерения в WSL.
+Обновление от 1 января 2027 года. Для [Antigravity](antigravity.md) действует отдельная матрица с проверкой agy 1.6.7. [Исследование общего сервера](antigravity-server.md) описывает выбор фонового процесса и измерения в WSL.
 
 Обновление от 1 января 2027 года. Для [Kimi Code](kimi.md) действует отдельный документ с проверкой CLI 2.12.0. Строки Kimi ниже относятся к прежней общей реализации ACP.
 
@@ -45,7 +45,7 @@ The checks use the lab's stand-in CLI. An isolated run with a real CLI is still 
 
 | Агент и поставка | Команда и версия | Вход в той же среде | Решение |
 | --- | --- | --- | --- |
-| [Google Antigravity](https://antigravity.google/docs/getting-started/?tab=cli) · W L M | [`agy acp`](https://antigravity.google/docs/ide/extensions/acp/) · каталог `antigravity-acp` 1.6.2 | Вход в интерактивном `agy`, в том числе через Google. Кэш общий с CLI. | ACP. Реестр добавляет `--process-per-session`. Syntra сама запускает отдельный процесс на беседу. |
+| [Antigravity](https://antigravity.google/docs/getting-started/?tab=cli) · W L M | [`agy acp`](https://antigravity.google/docs/ide/extensions/acp/) · каталог `antigravity-acp` 1.6.2 | Вход в интерактивном `agy`, в том числе через Google. Кэш общий с CLI. | ACP. Реестр добавляет `--process-per-session`. Syntra сама запускает отдельный процесс на беседу. |
 | [Kimi Code](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started) · W L M | [`kimi acp`](https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-acp) · каталог `kimi-code` 2.11.1 | `/login` в Kimi, OAuth с кодом устройства. | ACP. Исключить путаницу с устаревшим `kimi` 1.52.0 с тем же именем команды. |
 | [Devin CLI](https://docs.devin.ai/work-with-devin/devin-cli) · W L M WSL | [`devin acp`](https://docs.devin.ai/cli/reference/commands) · каталог `devin` 3000.18.13 | `devin auth login`. У CLI переменная `WINDSURF_API_KEY` имеет приоритет над сохранённым входом. | Только локальный ACP. Не подключать Devin Cloud и Local Hands. |
 | [Grok Build](https://docs.grok.com/build/overview) · W L M WSL | [`grok agent stdio`](https://docs.grok.com/build/cli/headless-scripting) · каталог `grok-build` 1.0.122 | Локальный вход Grok Build, у CLI есть также путь через `XAI_API_KEY`. | ACP. Сверить подкоманду установленного `grok` и условия тарификации. |
@@ -56,7 +56,7 @@ The checks use the lab's stand-in CLI. An isolated run with a real CLI is still 
 | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/README.md) · Node.js, ОС профиля требуют проверки | [`dsh --profile acp`](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/bundle/acp-app/README.md) · исходники 0.4.0-rc.1 | [Настройки поставщика DSH](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/docs/user/guide/providers.md), в `initialize` пустой `authMethods`. | Только экспериментальный профиль автоматизации. Не считать готовым по успешному созданию сессии. |
 | [OpenCode](https://opencode.ai/docs/cli/) · W L M | [`opencode acp`](https://opencode.ai/docs/cli/acp/) · стенд 1.19.6, каталог `opencode` 2.6.7 | `opencode auth login` у поставщика, локальная модель может обходиться без входа. | ACP с обязательным выбором маршрута. Результаты 1.x не распространяются на 2.x. |
 | [Meta Muse Code](https://dev.meta.ai/docs/muse-code) · W L M | [`muse acp`](https://dev.meta.ai/docs/muse-code/changelog) · каталог `muse-code` 1.5.5 | Вход через браузер из Muse, `/login`, отдельное доверие рабочей папке. | Экспериментальный ACP. При недостаточном покрытии рассмотреть MSP. |
-| [Z.ai ZCode](zcode.md) · W L M | `zcode app-server --stdio` · CLI 0.18.4 | Вход через CLI в выбранной среде. Право на Coding Plan не проверено. | Нативная интеграция по выбору пользователя. [Матрица и проверки](zcode.md#feature-matrix). |
+| [Z.ai ZCode](zcode.md) · W L M | `zcode app-server --stdio` · CLI 0.18.4 | Вход через Z.ai в Syntra (кроме WSL) или провайдер с ключом API в настройках ZCode. | Нативная интеграция по выбору пользователя (Preview). [Матрица и проверки](zcode.md#feature-matrix). |
 | [Perplexity Computer](https://www.perplexity.ai/help-center/en/articles/2026121102-use-computer-from-your-terminal-with-the-perplexity-cli) · W L M | `perplexity computer exec --json` · версия неизвестна | Учётная запись с доступом к CLI, полный вход через браузер может привязать устройство. | Исключён из выбора агента, нет подтверждённого двустороннего канала. |
 
 Входом управляет CLI. Syntra обрабатывает запрос входа, но не собирает ключи, не создаёт профили новых агентов и не должна заменять подписку платным API. До проверки конкретной сборки важно убедиться, что её окружение и пользовательская конфигурация выбирают ожидаемый способ оплаты. Один успешный обмен `initialize` не подтверждает личность, баланс или сетевую доступность модели.

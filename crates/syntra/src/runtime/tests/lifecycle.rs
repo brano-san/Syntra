@@ -613,3 +613,25 @@ fn a_failed_reload_ends_every_read_that_waited_for_it() {
     assert!(ui.iter().any(|u| matches!(u, Update::LeafFailed { session: A, block: BlockId(3), from: 7, .. })));
     assert!(ui.iter().any(|u| matches!(u, Update::TurnGit { request: 42, git: None })));
 }
+
+#[test]
+fn losing_the_host_records_every_open_turn_once() {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Acp(AcpAgent::Qwen), ProviderKind::ZCode] {
+        let (mut e, log) = engine();
+        e.settings.acp.insert(AcpAgent::Qwen);
+        start(&mut e, &log, A, provider);
+        turn(&mut e, A, "turn");
+        event(&mut e, A, AgentEvent::TextDelta { key: "reply".into(), text: "partial".into() });
+        e.publish(true);
+        let generation = e.hosts[&Target::Local].generation;
+        e.lost(generation, DisconnectReason::TargetLost, "offline".into());
+        e.publish(true);
+        let updates = log.ui.lock().unwrap();
+        let turns: Vec<_> = updates.iter().filter_map(|update| if let Update::Session(batch) = update { Some(batch) } else { None }).flat_map(|batch| batch.changes.iter()).filter_map(|change| if let Change::Turn(turn) = change { Some(turn) } else { None }).collect();
+        assert_eq!(turns.len(), 1, "{provider:?}");
+        assert!(!turns[0].completed && !turns[0].failed && !turns[0].interrupted);
+        let status = e.sessions[&A].state.status();
+        assert!(status.turn.is_none() && matches!(status.link, Link::Lost { .. }));
+        assert_eq!(status.last_outcome, Some(TurnOutcome::Unknown));
+    }
+}

@@ -15,7 +15,7 @@ pub use activity::{Activity, Entry, EntryKind, Turn};
 mod agents;
 mod chain;
 pub mod kimi;
-mod redaction;
+pub(crate) mod redaction;
 pub mod antigravity;
 pub mod qwen;
 pub mod zcode;

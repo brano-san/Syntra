@@ -21,6 +21,19 @@ fn edge_resizing_has_larger_corner_hit_targets() {
 }
 
 #[test]
+fn touchpad_pixels_survive_the_trip_through_wheel_notches() {
+    let step = WheelStep::default();
+    for scale in [1., 1.5, 2.] {
+        let pixels = |x, y| MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(x, y));
+        let (dx, dy, precise) = wheel(pixels(-30., 45.), scale).unwrap();
+        assert!(precise);
+        assert!((dx * step.across() * scale - 30.).abs() < 0.001, "{dx}");
+        assert!((dy * step.down() * scale - 45.).abs() < 0.001, "{dy}");
+    }
+    assert_eq!(wheel(MouseScrollDelta::LineDelta(1., -2.), 2.), Some((-1., -2., false)));
+}
+
+#[test]
 fn double_click_is_time_distance_and_button_sensitive() {
     let mut clicks = Clicks::default();
     let now = Instant::now();

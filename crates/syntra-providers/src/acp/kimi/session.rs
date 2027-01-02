@@ -75,7 +75,7 @@ impl AcpAdapter {
             kimi.current = None;
             kimi.spoken = None;
             let origin = kimi.woken.take().map_or(TurnOrigin::Unknown, |id| TurnOrigin::Worker { id });
-            let mut turn = stream::Turn::new(NativeId::unique());
+            let mut turn = stream::Turn::new(NativeId::unique(), self.config.settings.permissions);
             turn.started = true;
             let id = turn.id.clone();
             self.turn = Some(turn);

@@ -87,7 +87,8 @@ pub(super) struct Suggestions {
     pending: bool,
     rows: Vec<String>,
     selected: usize,
-    first: usize,
+    scroll: Scroller,
+    shown: Option<usize>,
     status: Option<L>,
     bounds: Rect,
     commands: Vec<slash::Command>,
@@ -108,7 +109,8 @@ impl Suggestions {
             pending: false,
             rows: Vec::new(),
             selected: 0,
-            first: 0,
+            scroll: Scroller::default(),
+            shown: None,
             status: None,
             bounds: Rect::default(),
             commands: Vec::new(),
@@ -265,6 +267,7 @@ impl App {
                 c.editor.insert("", false);
             }
             self.suggestions = None;
+            let review = review.latest();
             self.show(Panel::Turn(Arc::new(if rewind { review.before() } else { review })), Rect::default());
             return true;
         }
@@ -490,7 +493,8 @@ impl App {
         popup.revision = draft.revision;
         popup.end = end;
         popup.rows.clear();
-        popup.first = 0;
+        popup.scroll = Scroller::default();
+        popup.shown = None;
         popup.selected = 0;
         if root.path.is_empty() {
             popup.status = Some(L::Choose);
@@ -600,10 +604,8 @@ impl App {
         true
     }
 
-    pub(super) fn suggestion_wheel(&mut self, x: f32, y: f32, by: f32) -> bool {
-        let Some(p) = self.suggestions.as_mut().filter(|s| s.bounds.contains(x, y)) else { return false };
-        p.step(by.signum() as isize);
-        true
+    pub(super) fn suggestion_wheel(&mut self, x: f32, y: f32, wheel: Wheel) -> Option<bool> {
+        self.suggestions.as_mut().filter(|s| s.bounds.contains(x, y)).map(|s| s.scroll.wheel(wheel))
     }
 
     pub(super) fn select_suggestion(&mut self, id: u64, row: usize) {
@@ -689,9 +691,27 @@ impl App {
         let title = if review.is_none() { l.t(label) } else { ui.say("Review target", "Что проверить") };
         self.surface.group(Role::List, title, rect, Region::Composer, s.request);
         self.surface.put(rect, Action::Disabled, Role::Status, status);
-        s.first = s.first.min(s.selected).max((s.selected + 1).saturating_sub(count)).min(s.rows.len().saturating_sub(count));
-        for (i, path) in s.rows.iter().enumerate().skip(s.first).take(count) {
-            let r = Rect::new(rect.x + 4. * k, rect.y + 4. * k + row * (i - s.first) as f32, rect.w - 8. * k, row);
+        let list = Rect::new(rect.x + 4. * k, rect.y + 4. * k, rect.w - 8. * k, row * count as f32);
+        s.scroll.layout(row * s.rows.len() as f32, list.h);
+        if s.shown != Some(s.selected) {
+            s.scroll.reveal(row * s.selected as f32, row * (s.selected + 1) as f32);
+        }
+        s.scroll.advance(ui);
+        let scrolled = s.scroll.offset();
+        if count > 0 {
+            let kept = s.scroll.within(s.selected, row);
+            s.navigated |= kept != s.selected;
+            s.selected = kept;
+        }
+        s.shown = Some(s.selected);
+        let start = ui.gfx.dl.instances.len();
+        let clip = self.surface.clip;
+        self.surface.clip(Some(clip.map_or(list, |clip| overlap(clip, list))));
+        for (i, path) in s.rows.iter().enumerate().skip((scrolled / row) as usize) {
+            let r = Rect::new(list.x, list.y + row * i as f32 - scrolled, list.w, row);
+            if r.y >= list.bottom() {
+                break;
+            }
             let selected = i == s.selected && s.highlighted();
             if selected || ui.hovered(r) {
                 ui.gfx.dl.round_rect(r, if selected { p.selection } else { p.hover }, 6. * k)
@@ -716,6 +736,8 @@ impl App {
                 n.position = Some(syntra_gfx::a11y::SetPosition { index: i as u32, size: s.rows.len() as u32 });
             }
         }
+        self.surface.clip(clip);
+        ui.gfx.dl.confine(start, list);
         if footer || count == 0 {
             let r = Rect::new(rect.x + 12. * k, rect.bottom() - row - 4. * k, rect.w - 24. * k, row);
             let mut width = r.w;

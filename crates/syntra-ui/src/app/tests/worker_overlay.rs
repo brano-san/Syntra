@@ -82,7 +82,7 @@ fn workers_short_split_scrolls_without_covering_multiline_input() {
                 pop.selected = pop.entries.len() - 1;
                 pop.reveal = true;
                 a.frame(&mut gfx, frame);
-                assert!(a.popup.as_ref().unwrap().scroll > 0.);
+                assert!(a.popup.as_ref().unwrap().scroll.offset() > 0.);
             }
         }
     }
@@ -337,6 +337,26 @@ fn task_preview_is_one_line_but_search_and_copy_use_the_original_command() {
 }
 
 #[test]
+fn a_task_sent_as_json_is_listed_by_its_command() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let raw = r#"{"command":"cargo test --locked","cwd":".","timeout":30}"#;
+    let mut t = syntra_core::transcript::Transcript::default();
+    t.operation_started(1, &"op".into(), Operation { kind: OperationKind::Command, invocation: Some(Invocation::CommandLine), input: Some(raw.into()), title: "Run tests".into(), cwd: None, paths: vec![], background: true });
+    let mut doc = syntra_core::document::Document::default();
+    for patch in t.take_patches() {
+        doc.apply(patch);
+    }
+    let c = a.chats.get_mut(&id).unwrap();
+    c.streams.get_mut(&Scope::Foreground).unwrap().document = doc;
+    c.workers = Workers::restore(vec![Worker { operation: Some("op".into()), ..worker("w", "", WorkerKind::Task, None) }]);
+    a.show(Panel::Workers(id, None), Rect::default());
+    let p = a.popup.as_ref().unwrap();
+    assert!(p.entries.iter().any(|entry| entry.name.contains("cargo test --locked")));
+    assert!(!p.entries.iter().any(|entry| entry.name.contains("timeout")));
+}
+
+#[test]
 fn worker_chevron_reverses_at_current_angle_and_respects_reduced_motion() {
     let mut a = scene(3);
     let id = a.current().unwrap();
@@ -412,7 +432,7 @@ fn scrolled_search_anchors_visible_runs_and_never_redirects_selection() {
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     key(&mut a, &mut cx, Key::Down, Mods::NONE);
     a.frame(&mut gfx, f);
-    a.popup.as_mut().unwrap().scroll = 607.;
+    a.popup.as_mut().unwrap().scroll.jump(607.);
     a.frame(&mut gfx, f);
     let visible = Action::Stream(id, Some("W020".into()));
     let before = button(&a, &visible);
@@ -467,25 +487,30 @@ fn popup_wheel_settles_and_precision_input_cancels_the_glide() {
     let f = info(1200., 760.);
     a.frame(&mut gfx, f);
     let wheel = |dy, precise| Event::Wheel { x: 400., y: 390., dx: 0., dy, precise, mods: Mods::NONE };
-    a.event(wheel(-3., false), &mut cx);
-    let start = a.popup.as_ref().unwrap().scroll;
-    assert!(start > 0. && start < 102.);
     let now = Instant::now();
-    for ms in [30, 200, 400] {
+    let mut at = |a: &mut App, ms| {
         a.frame(&mut gfx, FrameInfo { now: now + Duration::from_millis(ms), ..f });
-        let y = a.popup.as_ref().unwrap().scroll;
-        if ms == 30 {
-            assert!(y > start && y < 102.);
-        } else {
-            assert!((y - 102.).abs() < 0.1);
-        }
+        a.popup.as_ref().unwrap().scroll.offset()
+    };
+    a.event(wheel(-3., false), &mut cx);
+    let mut previous = at(&mut a, 0);
+    assert!(previous > 0. && previous < 198.);
+    for ms in (10..=150).step_by(10) {
+        let y = at(&mut a, ms);
+        assert!(y >= previous && y <= 198.);
+        previous = y;
     }
-    a.event(wheel(1., false), &mut cx);
-    let y = a.popup.as_ref().unwrap().scroll;
-    assert!(y < 102.);
-    a.event(wheel(13., true), &mut cx);
-    a.frame(&mut gfx, FrameInfo { now: now + Duration::from_secs(1), ..f });
-    assert_eq!(a.popup.as_ref().unwrap().scroll, y - 13.);
+    for ms in (160..=400).step_by(20) {
+        at(&mut a, ms);
+    }
+    assert_eq!(a.popup.as_ref().unwrap().scroll.offset(), 198.);
+    assert!(!a.popup.as_ref().unwrap().scroll.moving());
+    a.event(wheel(-1., false), &mut cx);
+    let y = at(&mut a, 500);
+    assert!(y > 198.);
+    a.event(wheel(0.5, true), &mut cx);
+    assert!(!a.popup.as_ref().unwrap().scroll.moving());
+    assert!((at(&mut a, 1000) - y + 33.).abs() <= 1.);
 }
 
 #[test]

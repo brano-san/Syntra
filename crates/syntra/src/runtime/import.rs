@@ -326,12 +326,10 @@ impl Roots {
     }
 
     fn scan_matching(&self, port: &dyn WorkPort, cancel: &Cancellation, suffix: Option<&str>, budget: &mut ScanBudget<'_>) -> Result<Listing> {
-        if self.format == Format::Antigravity {
-            return self.antigravity_listing(port, cancel, budget);
-        }
-        if self.format == Format::ZCode {
+        if matches!(self.format, Format::Antigravity | Format::ZCode) {
             let listing = match budget.cache.as_deref_mut() {
-                Some(cache) => cache.zcode_scan(self, port, cancel)?,
+                Some(cache) => cache.recent_listing(self, port, cancel)?,
+                None if self.format == Format::Antigravity => return self.antigravity_listing(port, cancel, budget),
                 None => self.zcode_listing(port, cancel, None)?,
             };
             budget.visited += listing.rows.len();

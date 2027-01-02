@@ -88,13 +88,13 @@ fn stable_model_tabs_scroll_and_async_status() {
     };
     frame(&mut a, 1280.);
     let original = bounds(&a);
-    a.popup.as_mut().unwrap().scroll = 66.;
+    a.popup.as_mut().unwrap().scroll.jump(66.);
     a.update(Update::Setup { login: None, provider: ProviderKind::Claude, target: Target::Local, setup: ProviderSetup::Checking });
     frame(&mut a, 1280.);
     assert_eq!(bounds(&a), original);
     a.update(Update::Setup { login: None, provider: ProviderKind::Claude, target: Target::Local, setup: model_setup("Opus") });
     frame(&mut a, 1280.);
-    assert_eq!(a.popup.as_ref().unwrap().scroll, 66.);
+    assert_eq!(a.popup.as_ref().unwrap().scroll.offset(), 66.);
     for i in 0..20 {
         let setup = match i % 3 {
             0 => ProviderSetup::Checking,
@@ -105,7 +105,7 @@ fn stable_model_tabs_scroll_and_async_status() {
         key(&mut a, &mut cx, if i % 2 == 0 { Key::Right } else { Key::Left }, Mods::NONE);
         frame(&mut a, 1280.);
         assert_eq!(bounds(&a), original);
-        assert_eq!(a.popup.as_ref().unwrap().scroll, if i % 2 == 0 { 0. } else { 66. });
+        assert_eq!(a.popup.as_ref().unwrap().scroll.offset(), if i % 2 == 0 { 0. } else { 66. });
     }
 }
 
@@ -1001,6 +1001,28 @@ fn acp_permissions_explain_cli_policy_before_and_during_turns() {
 }
 
 #[test]
+fn antigravity_permissions_use_one_name_for_the_cli_policy() {
+    for (language, label, other) in [(Language::Russian, "По правилам CLI", "По умолчанию"), (Language::English, "CLI policy", "Default")] {
+        for mode in ["default", "plan"] {
+            let mut a = scene(0);
+            a.settings.language = language;
+            a.settings.antigravity = true;
+            let id = a.current().unwrap();
+            let chat = a.chats.get_mut(&id).unwrap();
+            chat.meta.provider = ProviderKind::Antigravity;
+            chat.status.acp_mode = Some(mode.into());
+            chat.status.acp_modes = vec![PermissionMode::Ask, PermissionMode::Plan];
+            a.show(Panel::Select(id, Selector::Permission), Rect::default());
+            frame(&mut a, 960.);
+            let entries = &a.popup.as_ref().unwrap().entries;
+            assert!(entries.iter().any(|e| e.name == label && e.checked.is_some()));
+            assert!(!entries.iter().any(|e| e.name == other || e.name.ends_with("· default")));
+            assert_eq!(entries.iter().any(|e| e.name.ends_with("· plan")), mode == "plan");
+        }
+    }
+}
+
+#[test]
 fn disabling_acp_releases_pending_check_and_rebinds_blank_chat() {
     let mut a = scene(0);
     let p = ProviderKind::Acp(syntra_core::event::AcpAgent::Qwen);
@@ -1186,6 +1208,101 @@ fn the_official_site_opens_in_the_background_and_a_return_checks_the_cli() {
     a.event(Event::Focus(false), &mut Window::default());
     a.event(Event::Focus(true), &mut Window::default());
     assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::RecheckProvider { target: Target::Local, provider: ProviderKind::Claude })).count(), 1);
+}
+
+#[test]
+fn antigravity_keeps_plan_and_offers_a_way_back_before_it_connects() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    a.settings.default_access = DefaultAccess::Plan;
+    a.settings.toggle_provider(ProviderKind::Antigravity);
+    let id = new_chat(&mut a, &mut cx, ProviderKind::Claude);
+    a.choose(id, Choice::Model(ProviderKind::Antigravity, None));
+    assert_eq!(a.chats[&id].meta.settings.permissions, PermissionMode::Plan);
+    a.show(Panel::Select(id, Selector::Permission), Rect::default());
+    frame(&mut a, 1280.);
+    let offered = |a: &App| a.popup.as_ref().unwrap().entries.iter().filter_map(|i| if let Action::Pick(_, Choice::Permission(mode)) = i.action { Some((mode, i.checked)) } else { None }).collect::<Vec<_>>();
+    assert_eq!(offered(&a), [(PermissionMode::Ask, Some(false)), (PermissionMode::Plan, Some(true))]);
+    a.choose(id, Choice::Permission(PermissionMode::Ask));
+    assert_eq!(a.chats[&id].meta.settings.permissions, PermissionMode::Ask);
+}
+
+#[test]
+fn enabling_a_provider_inspects_its_installers_and_reads_checking_until_they_answer() {
+    use syntra_core::maintenance::{Installer, Inventory, Operation};
+    for (language, checking, unavailable) in [(Language::Russian, "Проверка…", "Недоступно"), (Language::English, "Checking…", "Unavailable")] {
+        let mut a = scene(0);
+        a.settings.language = language;
+        let provider = ProviderKind::Antigravity;
+        a.show(Panel::Settings, Rect::default());
+        a.category(Page::Providers);
+        a.setting(Setting::Inspect(provider));
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Maintain { .. })));
+        a.setting(Setting::Provider(provider));
+        let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, provider: ProviderKind::Antigravity, install: Some(Operation::Inspect), .. } = e { Some(request) } else { None }).unwrap();
+        a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into(), tools: None } });
+        a.setting(Setting::ExpandInstall);
+        frame(&mut a, 1120.);
+        let detail = |a: &App| a.popup.as_ref().unwrap().entries.iter().find(|r| matches!(r.decor, Decor::InstallRadio)).unwrap().detail.clone();
+        assert!(detail(&a).starts_with(checking) && !detail(&a).contains(unavailable));
+        a.update(Update::Inventory { request, inventory: Inventory { commands: vec![(Installer::Npm, "npm".into())], ..Default::default() } });
+        frame(&mut a, 1120.);
+        assert!(detail(&a).starts_with(unavailable));
+    }
+}
+
+#[test]
+fn an_old_antigravity_page_offers_a_version_check_and_an_update() {
+    use syntra_core::maintenance::{Method, Report, Ticket};
+    let mut a = scene(0);
+    a.settings.language = Language::English;
+    let provider = ProviderKind::Antigravity;
+    a.settings.antigravity = true;
+    a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Incompatible { reason: "Antigravity CLI 1.0.3 has no ACP mode".into() } });
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Providers);
+    a.setting(Setting::Inspect(provider));
+    let inspect = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, .. } = e { Some(request) } else { None }).unwrap();
+    a.update(Update::Inventory { request: inspect, inventory: Default::default() });
+    frame(&mut a, 1120.);
+    let rows = &a.popup.as_ref().unwrap().entries;
+    assert!(rows.iter().any(|r| r.detail.contains("1.0.3 has no ACP mode")));
+    let check = Action::Setting(Setting::CheckVersion(provider));
+    assert!(rows.iter().any(|r| r.action == check));
+    a.setting(Setting::CheckVersion(provider));
+    let request = a.take_effects().into_iter().find_map(|e| if let Effect::Maintain { request, install: None, .. } = e { Some(request) } else { None }).unwrap();
+    let ticket = Ticket { executable: "agy".into(), provider, method: Method::Native, installed: "1.0.3".into(), latest: "1.6.7".into(), channel: "latest".into() };
+    let report = Report { executable: "agy".into(), installed: Some("1.0.3".into()), latest: Some("1.6.7".into()), method: Method::Native, channel: Some("latest".into()), ticket: Some(ticket), issue: None };
+    a.update(Update::Maintenance { request, result: Ok(Box::new(report)) });
+    frame(&mut a, 1120.);
+    let rows = &a.popup.as_ref().unwrap().entries;
+    assert!(rows.iter().any(|r| r.detail.contains("1.0.3") && r.value.as_deref().is_some_and(|v| v.starts_with("Update"))), "{:?}", rows.iter().map(|r| (&r.name, &r.detail, &r.value)).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_reopened_antigravity_chat_shows_its_last_known_model_and_context() {
+    use syntra_core::event::ContextUsage;
+    use syntra_core::records::SavedContext;
+    for (provider, shown) in [(ProviderKind::Antigravity, true), (ProviderKind::Claude, false)] {
+        for (language, mark) in [(Language::Russian, "последняя"), (Language::English, "last known")] {
+            let mut a = scene(0);
+            a.settings.language = language;
+            let mut meta = a.chats[&a.current().unwrap()].meta.clone();
+            let external = NativeId::unique();
+            let usage = ContextUsage { used_tokens: 9000, window_tokens: Some(10_000) };
+            meta.provider = provider;
+            meta.settings = ProviderSettings::default();
+            meta.external_id = Some(external.clone());
+            Arc::make_mut(&mut meta.history).context = Some(SavedContext { external, model: Some("gemini-3-flash".into()), effective_model: None, usage });
+            let chat = Chat::stored(StoredSession { meta, revision: 1, blocks: 2, workers: Default::default(), draft: Default::default(), view: Default::default() });
+            assert_eq!(chat.context_usage(&[]), shown.then_some(usage));
+            assert_eq!(a.model_names(&chat).0 == format!("gemini-3-flash · {mark}"), shown);
+            let listed = [ModelInfo { id: "gemini-3-flash".into(), label: "Gemini 3 Flash".into(), description: String::new(), aliases: Vec::new(), unavailable: false, efforts: Vec::new(), default_effort: None, supports_fast: false, is_default: false }];
+            assert_eq!(chat.context_usage(&listed), shown.then_some(usage));
+            assert_eq!(a.model_names_for(&chat, &listed, &chat.next_settings(&listed)).0 == format!("Gemini 3 Flash · {mark}"), shown);
+            assert_eq!(chat.meta.settings.model, None);
+        }
+    }
 }
 
 #[test]

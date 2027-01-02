@@ -753,6 +753,28 @@ fn turn_files_require_matching_successful_writes_and_ignore_background_operation
 }
 
 #[test]
+fn a_finished_edit_closes_at_once_and_accepts_its_changes_later_only_once() {
+    let change = |path: &str| FileChange { path: path.into(), moved_to: None, kind: ChangeKind::Modify, added: 2, removed: 1, diff: Some("@@ -1 +1 @@\n-a\n+b\n".into()) };
+    let edit = |s: &SessionState| {
+        let Body::Work(group) = &s.transcript().block(BlockId(0)).unwrap().body else { unreachable!() };
+        group.operations[0].result.clone()
+    };
+    let mut s = state();
+    turn(&mut s, "turn");
+    feed(&mut s, edit_start("edit", OperationKind::Edit, false));
+    feed(&mut s, AgentEvent::EditChanges { key: "edit".into(), changes: vec![change("early")] });
+    assert!(edit(&s).changes.is_empty() && s.status().turn_files.is_none());
+    feed(&mut s, AgentEvent::EditFinished { key: "edit".into(), result: OperationResult { status: OperationStatus::Succeeded, duration_ms: Some(4), ..OperationResult::running() } });
+    assert_eq!(edit(&s).status, OperationStatus::Succeeded);
+    assert!(s.status().turn_files.is_none());
+    feed(&mut s, AgentEvent::EditChanges { key: "edit".into(), changes: vec![change("file")] });
+    feed(&mut s, AgentEvent::EditChanges { key: "edit".into(), changes: vec![change("again")] });
+    assert_eq!((edit(&s).changes, edit(&s).duration_ms), (vec![change("file")], Some(4)));
+    let files = s.status().turn_files.as_ref().unwrap();
+    assert!(!files.partial && files.files.keys().map(AsRef::as_ref).eq(["file"]));
+}
+
+#[test]
 fn turn_files_are_bounded_and_do_not_hold_diffs_or_accept_empty_paths() {
     let mut s = state();
     turn(&mut s, "turn");
@@ -977,6 +999,38 @@ fn unfinished_worker_blocks_are_released_once_saved_without_a_connection() {
         assert_eq!(held(&s, "agent").is_empty(), saved_before);
         s.release_saved(through);
         assert!(held(&s, "agent").is_empty());
+    }
+}
+
+#[test]
+fn a_disconnect_records_an_open_turn_once_with_its_usage() {
+    for reason in [DisconnectReason::ProcessExited, DisconnectReason::TargetLost, DisconnectReason::StopUnconfirmed, DisconnectReason::Requested] {
+        for ended in [false, true] {
+            let mut s = state();
+            turn(&mut s, "t1");
+            let usage = TurnUsage { input: Some(70), output: Some(7), ..Default::default() };
+            feed(&mut s, AgentEvent::TurnUsage { turn: "t1".into(), usage });
+            feed(&mut s, AgentEvent::OperationStarted { key: "op".into(), operation: command(false) });
+            if ended {
+                feed(&mut s, AgentEvent::TurnEnded { turn: "t1".into(), outcome: TurnOutcome::Completed });
+            }
+            let gone = AgentEvent::Disconnected { reason, detail: "CLI exited".into(), resumable: true };
+            feed(&mut s, gone.clone());
+            assert!(!s.apply(event_on(LINK, Scope::Foreground, gone)));
+            assert!(!s.apply(event_on(LINK, Scope::Foreground, AgentEvent::TurnEnded { turn: "t1".into(), outcome: TurnOutcome::Unknown })));
+            let batch = s.take_batch().unwrap();
+            let turns: Vec<_> = batch.changes.iter().filter_map(|change| if let Change::Turn(turn) = change { Some(turn) } else { None }).collect();
+            assert_eq!(turns.len(), 1);
+            assert_eq!((turns[0].usage, turns[0].completed, turns[0].failed, turns[0].interrupted), (Some(usage), ended, false, false));
+            assert_eq!(turns[0].summary.as_ref().unwrap().commands, 1);
+            let notes: Vec<_> = s.transcript().live().filter(|block| matches!(&block.body, Body::Notice { .. })).map(|block| block.id.0).collect();
+            assert_eq!(notes, if ended { Vec::new() } else { vec![turns[0].end - 1] });
+            assert_eq!(s.status().last_outcome, Some(if ended { TurnOutcome::Completed } else { TurnOutcome::Unknown }));
+            assert_eq!(s.status().finished_turns, u32::from(ended));
+            assert_eq!(s.status().failure.is_none(), reason == DisconnectReason::Requested);
+            s.connecting(ConnectionId(8));
+            assert!(s.take_batch().unwrap().changes.iter().all(|change| !matches!(change, Change::Turn(_))));
+        }
     }
 }
 

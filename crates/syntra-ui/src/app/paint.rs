@@ -122,7 +122,7 @@ impl Surface {
             Action::Doc(id) | Action::Attach(id) | Action::Working(id) | Action::LimitText(id) => id.hash(&mut hasher),
             Action::Queue(id, message, action) => {
                 (id, message, std::mem::discriminant(action)).hash(&mut hasher);
-                if let QueueAction::Steer(conn, turn) = action {
+                if let QueueAction::Steer(conn, turn) | QueueAction::Now(conn, turn) = action {
                     (conn, turn).hash(&mut hasher);
                 }
             }
@@ -847,18 +847,23 @@ impl App {
         };
         let tw = if over { (128. * k).min(room) } else { (room / count).min(cap) };
         let rail = self.rails.entry(id).or_default();
-        rail.max = (count * tw - room).max(0.);
+        rail.scroll.layout(count * tw, room);
         if pane.active != rail.shown || rail.strip.w != strip.w {
             if let Some(i) = pane.tabs.iter().position(|t| Some(t.id) == pane.active) {
                 let x = i as f32 * tw;
-                rail.offset = rail.offset.min(x).max(x + tw - room)
+                let target = rail.scroll.offset().min(x).max(x + tw - room);
+                if rail.strip.w == strip.w {
+                    rail.scroll.approach(target);
+                } else {
+                    rail.scroll.jump(target);
+                }
             }
             rail.shown = pane.active;
         }
-        rail.offset = rail.offset.clamp(0., rail.max);
+        rail.scroll.advance(ui);
         rail.strip = area(strip);
         rail.body = area(Rect::new(r.x, r.y + h, r.w, (r.h - h).max(0.)));
-        let offset = rail.offset;
+        let offset = rail.scroll.offset();
         let viewport = Rect::new(r.x, r.y, room, h);
         self.surface.clip(Some(viewport));
         let first = ui.gfx.dl.instances.len();
@@ -1011,9 +1016,7 @@ impl App {
                         }
                         let pos = rail.tabs.get(index).map(|a| a.x).or_else(|| rail.tabs.last().map(|a| a.x + a.w)).unwrap_or(rail.strip.x);
                         target.get_or_insert(Rect::new(pos, rail.strip.y, 2. * k, rail.strip.h));
-                        let before = rail.offset;
-                        rail.offset = (rail.offset + speed * k * dt).clamp(0., rail.max);
-                        if before != rail.offset || dt == 0. && speed != 0. {
+                        if rail.scroll.push(f64::from(speed * k * dt), Feel::Direct) || dt == 0. && speed != 0. {
                             ui.animate()
                         }
                     }

@@ -153,6 +153,38 @@ fn malformed_catalog_entries_leave_chats_and_original_bytes_intact() {
 }
 
 #[test]
+fn one_unreadable_quota_record_keeps_the_other_providers_and_the_original() {
+    use syntra_core::quota::{QuotaCache, QuotaScope};
+    let temp = Temp::new();
+    let store = temp.setup();
+    let mut quota = QuotaCache::default();
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        let seen = QuotaObservation { account: Some("owner".into()), plan: None, availability: QuotaAvailability::Reported, blocked: None, buckets: Vec::new(), coverage: QuotaCoverage::Full { asked_ms: 1 } };
+        quota.observe(QuotaScope { login: None, provider, target: Target::Local }, 2, seen);
+    }
+    run(store.save_quota(quota.clone()));
+    drop(store);
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    let mut data: serde_json::Value = serde_json::from_slice(&sql.query_row("SELECT data FROM quota_observations", [], |row| row.get::<_, Vec<u8>>(0)).unwrap()).unwrap();
+    let mut unknown = data["entries"][1].clone();
+    unknown["scope"]["provider"] = "future_agent".into();
+    data["entries"].as_array_mut().unwrap().insert(1, unknown);
+    data["continuations"] = serde_json::json!([{"from": "the future"}]);
+    let original = serde_json::to_vec(&data).unwrap();
+    sql.execute("UPDATE quota_observations SET data=?", [&original]).unwrap();
+    drop(sql);
+    let (store, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+    assert_eq!(snapshot.unreadable_entries, 2);
+    assert_eq!(snapshot.quota, quota);
+    run(store.save_quota(snapshot.quota));
+    drop(store);
+    let copy = rusqlite::Connection::open(temp.0.join("db.catalog.0")).unwrap();
+    assert_eq!(copy.query_row("SELECT data FROM quota_observations", [], |row| row.get::<_, Vec<u8>>(0)).unwrap(), original);
+    let (_, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+    assert_eq!((snapshot.unreadable_entries, snapshot.quota), (0, quota));
+}
+
+#[test]
 fn damaged_catalog_rows_are_copied_once_before_replacement() {
     let temp = Temp::new();
     drop(temp.setup());
@@ -529,6 +561,20 @@ fn a_late_confirmation_accepts_the_answers_of_an_evicted_prompt() {
     drop(db);
     let blocks = run(temp.open().blocks(S, MAIN, 1..2)).blocks;
     assert!(matches!(&blocks[0].body, Body::User { answers: Some(reply), delivery: Delivery::Accepted, .. } if reply.delivery == Delivery::Accepted));
+}
+
+#[test]
+fn the_previous_release_refuses_an_upgraded_database_and_a_backup_is_kept() {
+    const PREVIOUS: i64 = 13;
+    let temp = Temp::new();
+    drop(temp.setup());
+    let version = |path: PathBuf| rusqlite::Connection::open(path).unwrap().query_row("SELECT version FROM schema_version", [], |row| row.get::<_, i64>(0)).unwrap();
+    rusqlite::Connection::open(temp.path()).unwrap().execute("UPDATE schema_version SET version=?", [PREVIOUS]).unwrap();
+    drop(temp.open());
+    assert_eq!(version(temp.path()), SCHEMA_VERSION);
+    let copies = backups(&temp.path()).unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(version(copies[0].path.clone().into()), PREVIOUS);
 }
 
 #[test]
@@ -2230,6 +2276,7 @@ fn statistics_backfill_skips_inherited_turns_and_clear_only_removes_index() {
         if pass == 0 {
             c.execute("DELETE FROM statistics", []).unwrap();
             c.execute("UPDATE finished_turns SET data=CAST(json_set(data,'$.source','original') AS BLOB)", []).unwrap();
+            assert_eq!(c.execute("INSERT INTO finished_turns SELECT session,0,1,x'ff' FROM finished_turns WHERE session=?", [S.0]).unwrap(), 1);
         }
         c.execute("INSERT OR REPLACE INTO statistics_cursor VALUES(1,0,0)", []).unwrap();
         drop(c);
@@ -2615,4 +2662,74 @@ fn only_finished_kimi_turns_are_imported_and_they_stay_out_of_the_totals() {
     }
     linked(None, Some("session_a")).unwrap();
     assert!(linked(Some("session_a"), None).is_err());
+}
+
+#[test]
+fn qwen_rewind_refuses_to_skip_messages_of_a_lost_turn_and_finds_the_latest_turn() {
+    let build = |lost: Option<usize>, rejected: bool| {
+        let tmp = Temp::new();
+        let db = tmp.open();
+        run(db.create_project(project()));
+        run(db.create_session(SessionMeta { provider: ProviderKind::Qwen, ..meta() }));
+        run(db.bind_external(S, "origin".into(), None));
+        let mut s = state();
+        let ready = || AgentEvent::Ready(SessionReady { external_id: "origin".into(), settings: Default::default(), cwd: "/".into(), executable: None, provider_version: None, capabilities: Default::default() });
+        event(&mut s, MAIN, ready());
+        for n in 0..3 {
+            let key: NativeId = format!("u-{n}").into();
+            let turn: NativeId = format!("turn-{n}").into();
+            s.queue_message(3, key.clone(), format!("question {n}").into(), vec![], false);
+            event(&mut s, MAIN, AgentEvent::MessageSent { key: key.clone() });
+            if rejected && n == 1 {
+                event(&mut s, MAIN, AgentEvent::CommandRejected { message: Some(key), reason: syntra_core::command::RejectReason::Refused, detail: None });
+                continue;
+            }
+            event(&mut s, MAIN, AgentEvent::MessageAccepted { key: key.clone() });
+            event(&mut s, MAIN, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message: key } });
+            event(&mut s, MAIN, AgentEvent::TextFinished { key: format!("a-{n}").into(), text: format!("answer {n}").into() });
+            if lost == Some(n) {
+                event(&mut s, MAIN, AgentEvent::Disconnected { reason: DisconnectReason::ProcessExited, detail: "lost".into(), resumable: true });
+                s.connecting(C);
+                event(&mut s, MAIN, ready());
+            } else {
+                event(&mut s, MAIN, AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed });
+            }
+        }
+        event(&mut s, MAIN, AgentEvent::Notice { severity: Severity::Warning, text: "could not switch".into(), detail: None });
+        commit(&db, &mut s);
+        let blocks = run(db.load(S)).blocks;
+        let page = run(db.blocks(S, MAIN, 0..blocks));
+        let found: Vec<_> = (0..3)
+            .map(|n| {
+                let block = page.blocks.iter().find(|b| matches!(&b.body, Body::User { text, .. } if text.as_ref() == format!("question {n}"))).unwrap().id;
+                run(db.rewind_preview(S, block)).map(|p| (p.point.through, p.point.messages))
+            })
+            .collect();
+        let latest = run(db.latest_turn(S)).map(|block| {
+            assert!(run(db.rewind_preview(S, BlockId(blocks - 1))).is_none());
+            let turn = run(db.turn(S, block, true, false)).unwrap();
+            (turn.ordinal, turn.completed)
+        });
+        (found, latest)
+    };
+    assert_eq!(build(None, false), (vec![Some((0, 0)), Some((2, 2)), Some((4, 4))], Some((3, true))));
+    assert_eq!(build(Some(0), false), (vec![None, None, Some((5, 4))], Some((3, true))));
+    assert_eq!(build(Some(1), false), (vec![Some((0, 0)), None, None], Some((3, true))));
+    assert_eq!(build(Some(2), false), (vec![Some((0, 0)), Some((2, 2)), None], Some((3, false))));
+    let (found, latest) = build(None, true);
+    assert!(found[0].is_some() && found[2].is_some() && latest == Some((2, true)));
+}
+
+#[test]
+fn continued_qwen_import_records_its_own_native_thread() {
+    let tmp = Temp::new();
+    let db = tmp.open();
+    run(db.create_project(project()));
+    let source = HistorySource { session: "archive".into(), directory: "/".into(), profile: 1, agent: None };
+    run(db.create_session(SessionMeta { provider: ProviderKind::Qwen, history: Arc::new(SessionHistory { source: Some(source), ..Default::default() }), ..meta() }));
+    assert!(!run(db.load(S)).meta.history.qwen_native);
+    run(db.bind_external(S, "fresh".into(), None));
+    drop(db);
+    let saved = run(tmp.open().load(S)).meta;
+    assert!(saved.history.qwen_native && saved.history.source.is_some() && saved.external_id == Some("fresh".into()));
 }

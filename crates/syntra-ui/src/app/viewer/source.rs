@@ -43,13 +43,11 @@ impl Selection {
         self.range.replace(selection) != Some(selection)
     }
 
-    pub fn scroll<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, body: Rect, offset: &mut f32, max: f32) {
+    pub fn scroll<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, body: Rect, scroll: &mut Scroller) {
         let Some(drag) = self.drag else { return };
         let speed = drag.speed(body.y, body.h, ui.scale);
         let dt = self.tick.replace(ui.now).map_or(0.016, |t| ui.now.saturating_duration_since(t).as_secs_f32().min(0.04));
-        let next = (*offset + dt * speed * ui.scale).clamp(0., max);
-        if next != *offset {
-            *offset = next;
+        if scroll.push(f64::from(dt * speed * ui.scale), Feel::Direct) {
             ui.animate();
         }
     }

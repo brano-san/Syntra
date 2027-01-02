@@ -6,6 +6,7 @@ pub mod server;
 pub mod local;
 pub mod usage;
 pub mod wsl;
+mod account;
 mod process;
 mod requests;
 mod resolve;

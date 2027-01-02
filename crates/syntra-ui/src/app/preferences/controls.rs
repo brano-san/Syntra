@@ -2,6 +2,9 @@ use super::*;
 use crate::app::paint::wrap_line;
 use syntra_core::update::{Phase, Request as UpdateRequest};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cursor {
     Away,
@@ -16,6 +19,7 @@ struct Card<'a> {
     top: f32,
     height: f32,
     stack: bool,
+    lead: f32,
 }
 fn wrap<'a, B: TextBackend>(ui: &mut Ui<'_, B>, mut value: &'a str, w: f32, style: Style, limit: usize) -> Vec<&'a str> {
     let mut result = Vec::new();
@@ -37,10 +41,18 @@ fn name_style(item: &Item) -> Style {
 fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, top: f32) -> Card<'a> {
     let k = ui.scale;
     let large = ui.text_scale.max(1.);
-    let login = matches!(&item.action, A::Authenticate(scope, _) if scope.provider.is_opencode() || scope.provider == ProviderKind::Qwen || scope.provider.device_login());
-    let control = if login {
-        (ui.measure(&item.name, Style::Control) + 32. * k) / (k * large)
-    } else if matches!(item.decor, Decor::InstallCommand | Decor::InstallLog) {
+    if matches!(item.action, A::Authenticate(..)) {
+        let inner = (width - 32. * k - item.indent as f32 * 14. * k).max(40. * k);
+        let control = (ui.measure(&item.name, Style::Control) + 32. * k).min(inner);
+        let beside = inner - control - 14. * k;
+        let stack = !item.detail.is_empty() && beside < 240. * k * large;
+        let hint = wrap(ui, &item.detail, if stack { inner } else { beside }, Style::Caption, 6);
+        let text = ui.line_height(Style::Caption) * hint.len() as f32;
+        let button = 32. * k * large;
+        let height = if stack { text + button + 28. * k } else { text.max(button) + 16. * k };
+        return Card { name: Vec::new(), hint, control, top, height: height.round(), stack, lead: 0. };
+    }
+    let control = if matches!(item.decor, Decor::InstallCommand | Decor::InstallLog) {
         96.
     } else if item.checked.is_some() {
         60.
@@ -51,23 +63,11 @@ fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, 
     } else {
         0.
     };
-    let stack = (width < 420. * k * large || (login || matches!(item.action, A::Setting(Setting::Menu(Select::LimitPolicy)))) && control * k * large > width * 0.45) && control > 90.;
+    let stack = (width < 420. * k * large || matches!(item.action, A::Setting(Setting::Menu(Select::LimitPolicy))) && control * k * large > width * 0.45) && control > 90.;
     let control = (control * k * large).min(width * if stack { 0.94 } else { 0.45 }).round();
     let w = (width - 32. * k - item.indent as f32 * 14. * k - if !stack && control > 0. { control + 18. * k } else { 0. }).max(40. * k);
     let w = if matches!(item.decor, Decor::ProviderStatus(_)) { (w - 16. * k).max(k) } else { w };
-    let name = wrap(
-        ui,
-        if login {
-            ""
-        } else if matches!(item.action, A::Connect(_) | A::Check(_)) {
-            item.value.as_deref().unwrap_or_default()
-        } else {
-            &item.name
-        },
-        w,
-        name_style(item),
-        4,
-    );
+    let name = wrap(ui, if matches!(item.action, A::Connect(_) | A::Check(_)) { item.value.as_deref().unwrap_or_default() } else { &item.name }, w, name_style(item), 4);
     let detail = if item.tip && matches!(item.action, A::Setting(Setting::Provider(_)) | A::Disabled) && item.checked.is_some() { "" } else { &item.detail };
     let hint = wrap(ui, detail, w, fonts::preview_style(item), if matches!(item.decor, Decor::Footnote | Decor::Warning | Decor::InstallCommand | Decor::InstallLog) { 640 } else { 4 });
     let lines = if matches!(item.decor, Decor::InstallLog) { hint.len().min(LOG_LINES) } else { hint.len() };
@@ -81,7 +81,7 @@ fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, 
     } else {
         (content + 24. * k).max(64. * k)
     };
-    Card { name, hint, control, top, height: height.round() + if stack { 40. * k * large } else { 0. }, stack }
+    Card { name, hint, control, top, height: height.round() + if stack { 40. * k * large } else { 0. }, stack, lead: 0. }
 }
 
 const LOG_LINES: usize = 6;
@@ -89,8 +89,7 @@ const LOG_LINES: usize = 6;
 #[derive(Default)]
 pub(super) struct LogScroll {
     bounds: Option<Rect>,
-    offset: f32,
-    limit: f32,
+    scroll: Scroller,
 }
 
 #[derive(Clone, Copy)]
@@ -98,31 +97,23 @@ pub(super) struct ChoiceScroll {
     kind: Select,
     track: Rect,
     thumb: Rect,
-    step: f32,
-    start: usize,
+    length: usize,
     count: usize,
-    max: usize,
-    fractional: f32,
+    cursor: usize,
+    scroll: Scroller,
 }
 
 impl ChoiceScroll {
-    fn position(&mut self, start: f32, cursor: &mut usize) {
-        self.start = (start.round() as usize).min(self.max);
-        *cursor = (*cursor).clamp(self.start, self.start + self.count.saturating_sub(1));
-    }
-
     fn pointer_position(&self, y: f32, grip: f32) -> f32 {
-        (y - self.track.y - grip) * self.max as f32 / (self.track.h - self.thumb.h).max(1.)
+        (y - self.track.y - grip).max(0.) * self.scroll.max() / (self.track.h - self.thumb.h).max(1.)
     }
 }
 
 impl State {
     pub(in crate::app) fn move_choice_scrollbar(&mut self, y: f32, grip: f32) {
-        if let (Some(scroll), Some((kind, cursor))) = (&mut self.choice_scroll, &mut self.menu) {
-            if *kind == scroll.kind {
-                scroll.position(scroll.pointer_position(y, grip), cursor);
-                scroll.fractional = 0.;
-            }
+        if let Some(list) = self.choice_scroll.as_mut().filter(|list| self.menu.is_some_and(|(kind, _)| kind == list.kind)) {
+            let position = list.pointer_position(y, grip);
+            list.scroll.jump(position);
         }
     }
 }
@@ -139,27 +130,17 @@ impl App {
         true
     }
 
-    pub(in crate::app) fn settings_wheel(&mut self, x: f32, y: f32, by: f32) -> bool {
+    pub(in crate::app) fn settings_wheel(&mut self, x: f32, y: f32, wheel: Wheel) -> Option<bool> {
         if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
-            return false;
+            return None;
         }
-        let Some((kind, cursor)) = self.preferences.menu.as_mut() else {
+        let Some((kind, _)) = self.preferences.menu else {
             let log = &mut self.preferences.log_scroll;
-            if log.bounds.is_some_and(|rect| rect.contains(x, y)) {
-                let old = log.offset;
-                log.offset = (old - by).clamp(0., log.limit);
-                return old != log.offset;
-            }
-            return false;
+            let inside = log.bounds.is_some_and(|rect| rect.contains(x, y));
+            return (inside && log.scroll.wheel(wheel)).then_some(true);
         };
-        if let Some(scroll) = self.preferences.choice_scroll.as_mut().filter(|s| s.kind == *kind) {
-            let delta = scroll.fractional + by / scroll.step;
-            scroll.fractional = delta.fract();
-            scroll.position(scroll.start as f32 + delta.trunc(), cursor);
-        } else if self.preferences.font_search.is_none() && by != 0. && (*cursor > 0 || by > 0.) {
-            self.settings_key(if by < 0. { Key::Up } else { Key::Down }, Mods::NONE, false);
-        }
-        true
+        let list = self.preferences.choice_scroll.as_mut().filter(|list| list.kind == kind);
+        Some(list.is_some_and(|list| list.scroll.wheel(wheel)))
     }
 
     pub(in crate::app) fn draw_settings<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, pop: &mut Popup, ime: &mut Option<Rect>) {
@@ -296,14 +277,14 @@ impl App {
             let art = inset.min(192. * k);
             let hint = wrap(ui, ui.say("A native workspace for coding agents", "Нативное рабочее пространство для ИИ-агентов"), inset, Style::Caption, 8);
             let height = art + 64. * k + ui.line_height(Style::Heading(0)) + ui.line_height(Style::Caption) * (1 + hint.len()) as f32 + 34. * k * large;
-            cards.push(Card { name: vec![], hint, control: art, top: 0., height, stack: false });
+            cards.push(Card { name: vec![], hint, control: art, top: 0., height, stack: false, lead: 0. });
             let mut action_height = if split { (height - 20. * k) / 3. } else { 82. * k };
             for item in &pop.entries[1..4] {
                 let width = (right - 92. * k).max(10. * k);
                 let name = wrap(ui, &item.name, width, Style::Heading(3), 8);
                 let hint = wrap(ui, &item.detail, width, Style::Caption, 12);
                 action_height = action_height.max(36. * k + ui.line_height(Style::Heading(3)) * name.len() as f32 + ui.line_height(Style::Caption) * hint.len() as f32);
-                cards.push(Card { name, hint, control: 0., top: 0., height: 0., stack: false });
+                cards.push(Card { name, hint, control: 0., top: 0., height: 0., stack: false, lead: 0. });
             }
             if split {
                 cards[0].height = action_height * 3. + 20. * k;
@@ -317,7 +298,7 @@ impl App {
             }
         }
         if !pop.entries.iter().any(|e| matches!(e.decor, Decor::InstallLog)) {
-            self.preferences.log_scroll.offset = 0.;
+            self.preferences.log_scroll.scroll = Scroller::default();
         }
         let provider_page = matches!(self.preferences.route, Route::Provider(_)) && !filter;
         let group_end = if provider_page { pop.entries.iter().position(|i| matches!(i.decor, Decor::Heading)).unwrap_or(pop.entries.len()) } else { 0 };
@@ -345,22 +326,24 @@ impl App {
             }
             cards.push(card)
         }
+        pop.scroll.layout(total, view.h);
         if let Some(card) = shown.and_then(|row| cards.get(row)) {
-            pop.scroll = pop.scroll.min(card.top).max(card.top + card.height - view.h)
+            pop.scroll.reveal(card.top, card.top + card.height);
         }
-        pop.scroll = pop.scroll.clamp(0., (total - view.h).max(0.));
+        pop.scroll.advance(ui);
+        let scrolled = pop.scroll.offset();
         sf.clip(Some(view));
         let start = ui.gfx.dl.instances.len();
         let mut drawn = 0..0;
         if group_end > 1 {
             let last = &cards[group_end - 1];
             let top = cards[1].top - 16. * k;
-            let surface = Rect::new(view.x, view.y + top - pop.scroll, view.w, last.top + last.height + 16. * k - top);
+            let surface = Rect::new(view.x, view.y + top - scrolled, view.w, last.top + last.height + 16. * k - top);
             ui.gfx.dl.round_rect(surface, if p.dark { p.sidebar } else { p.input }, 10. * k);
             ui.gfx.dl.outline(surface, p.border, 10. * k, k);
         }
         for (i, (card, item)) in cards.iter_mut().zip(&pop.entries).enumerate() {
-            let row = Rect::new(view.x, view.y + card.top - pop.scroll, view.w, card.height);
+            let row = Rect::new(view.x, view.y + card.top - scrolled, view.w, card.height);
             if row.bottom() <= view.y || row.y >= view.bottom() {
                 continue;
             }
@@ -405,17 +388,23 @@ impl App {
                 let step = ui.line_height(fonts::preview_style(item));
                 let log = &mut self.preferences.log_scroll;
                 let count = card.hint.len();
-                log.limit = step * (count - LOG_LINES) as f32;
-                log.offset = log.offset.min(log.limit);
-                let first = count - LOG_LINES - (log.offset / step).round() as usize;
-                card.hint.truncate(first + LOG_LINES);
+                let latest = log.scroll.at_end();
+                log.scroll.layout(step * count as f32, step * LOG_LINES as f32);
+                if latest {
+                    log.scroll.jump_to_end();
+                }
+                log.scroll.advance(ui);
+                let offset = log.scroll.offset();
+                let first = (offset / step) as usize;
+                card.hint.truncate(first + LOG_LINES + 1);
                 card.hint.drain(..first);
+                card.lead = offset - first as f32 * step;
                 let top = row.y.max(view.y);
                 log.bounds = Some(Rect::new(row.x, top, row.w, view.bottom().min(row.bottom()) - top));
                 let track = LOG_LINES as f32 * step;
                 let h = track * LOG_LINES as f32 / count as f32;
                 let y = row.y + 12. * k + ui.line_height(Style::Control) * card.name.len() as f32;
-                thumb = Some(Rect::new(row.x + 5. * k, y + track * first as f32 / count as f32, 4. * k, h));
+                thumb = Some(Rect::new(row.x + 5. * k, y + offset * LOG_LINES as f32 / count as f32, 4. * k, h));
             }
             let open = matches!(item.action, A::Setting(Setting::Menu(kind)) if self.preferences.menu.is_some_and(|(key, _)| key == kind));
             let anchor = draw_card(ui, sf, row, card, item, cursor, open, &self.settings, &mut pop.provider_text, view);
@@ -457,7 +446,7 @@ impl App {
         sf.clip(None);
         if total > view.h {
             let thumb = (view.h * view.h / total).max(20. * k).min(view.h);
-            let top = (view.h - thumb) * pop.scroll / (total - view.h);
+            let top = (view.h - thumb) * scrolled / pop.scroll.max();
             let thumb_bounds = Rect::new(view.right() + 5. * k, view.y + top, 4. * k, thumb);
             ui.gfx.dl.round_rect(thumb_bounds, p.outline, 2. * k);
             sf.feedback.scroll_thumb(ui, thumb_bounds, view.h, total - view.h, Some(pop.field));
@@ -506,8 +495,20 @@ impl App {
         let space = if fonts.is_some() { above.max(below) } else { self.size.h };
         let count = (((space - head - 16. * k) / step).max(1.) as usize).min(length + usize::from(hint)).min(14);
         let max = length.saturating_sub(count);
-        let old_scroll = self.preferences.choice_scroll.take().filter(|s| s.kind == kind && s.max == max && s.count == count);
-        let start = old_scroll.map_or_else(|| selected.saturating_sub(count / 2), |s| s.start.min(selected).max((selected + 1).saturating_sub(count))).min(max);
+        let kept = self.preferences.choice_scroll.take().filter(|list| list.kind == kind && list.length == length && list.count == count);
+        let mut scroll = kept.map_or_else(Scroller::default, |list| list.scroll);
+        scroll.layout(step * length as f32, step * count as f32);
+        match kept {
+            None => scroll.jump(step * selected.saturating_sub(count / 2).min(max) as f32),
+            Some(list) if list.cursor != selected => scroll.reveal(step * selected as f32, step * (selected + 1) as f32),
+            Some(_) => {}
+        }
+        scroll.advance(ui);
+        let scrolled = scroll.offset();
+        let selected = if kept.is_some() && max > 0 { scroll.within(selected, step) } else { selected };
+        if let Some((_, cursor)) = &mut self.preferences.menu {
+            *cursor = selected;
+        }
         let h = step * count as f32 + 8. * k + head;
         let upwards = if fonts.is_some() { above > below } else { below < h + 8. * k };
         sf.disclosures.place(ui, upwards);
@@ -558,19 +559,22 @@ impl App {
         if max > 0 {
             let track = Rect::new(b.right() - gutter - 2. * k, rows_y, gutter, step * count as f32);
             let height = (track.h * count as f32 / length as f32).max(22. * k).min(track.h);
-            let top = track.y + start as f32 / max as f32 * (track.h - height);
+            let top = track.y + scrolled / scroll.max() * (track.h - height);
             let hot = ui.hovered(track) || matches!(self.capture, Some(Capture::ChoiceScroll(_)));
             let width = if hot { 6. * k } else { 4. * k };
             let thumb = Rect::new(track.x + (track.w - width) * 0.5, top, width, height);
             ui.gfx.dl.round_rect(thumb, if hot { p.secondary } else { p.outline }, width * 0.5);
             sf.put(track, A::Disabled, Role::Pane, ui.say("Scroll list", "Прокрутить список"));
-            self.preferences.choice_scroll = Some(ChoiceScroll { kind, track, thumb, step, start, count, max, fractional: old_scroll.map_or(0., |s| s.fractional) });
+            self.preferences.choice_scroll = Some(ChoiceScroll { kind, track, thumb, length, count, cursor: selected, scroll });
         }
         let option = |i: usize| if let Some(search) = fonts { search.matches[i].checked_sub(1).map_or(default, |n| self.preferences.font_names[n].as_str()) } else { options[i] };
-        for i in start..(start + count).min(length) {
+        let list = Rect::new(b.x + 4. * k, rows_y, (b.w - 8. * k - gutter).max(k), step * count as f32);
+        sf.clip(Some(list));
+        let clipped = ui.gfx.dl.instances.len();
+        for i in (scrolled / step) as usize..(((scrolled + list.h) / step).ceil() as usize).min(length) {
             let value = option(i);
             let unavailable = kind == Select::Provider(FieldKind::OpenCodeServer) && self.preferences.choices.get(i).is_some_and(|(_, v)| matches!(v, Value::NoAction));
-            let row = Rect::new(b.x + 4. * k, rows_y + step * (i - start) as f32, (b.w - 8. * k - gutter).max(k), step);
+            let row = Rect::new(list.x, list.y + step * i as f32 - scrolled, list.w, step);
             if i == selected && !unavailable {
                 ui.gfx.dl.round_rect(row, p.selected, 5. * k)
             } else if let Some(color) = sf.feedback.hover(ui, row, !unavailable && ui.hovered(row)) {
@@ -621,6 +625,8 @@ impl App {
                 }
             }
         }
+        sf.clip(None);
+        ui.gfx.dl.confine(clipped, list);
     }
 }
 
@@ -662,26 +668,20 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     at.w -= inset;
     let height = 32. * k * ui.text_scale.max(1.);
     if matches!(item.action, A::Authenticate(..)) {
-        let w = (ui.measure(&item.name, Style::Control) + 32. * k).min(at.w);
-        let area = if card.stack { Rect::new(at.x, row.bottom() - 10. * k - height, at.w, height) } else { Rect::new(at.right() - w, row.y + (row.h - height) * 0.5, w, height) };
-        let secondary = matches!(&item.action, A::Authenticate(scope, AuthMethod::Device) if !scope.provider.device_login()) || matches!(&item.action, A::Authenticate(scope, AuthMethod::Terminal) if scope.provider == ProviderKind::Qwen);
-        let tone = if secondary { paint::ButtonTone::Secondary } else { paint::ButtonTone::Primary };
+        let w = card.control;
+        let area = Rect::new(at.right() - w, if card.stack { row.bottom() - 8. * k - height } else { row.y + (row.h - height) * 0.5 }, w, height);
+        let tone = if matches!(item.decor, Decor::Secondary) { paint::ButtonTone::Secondary } else { paint::ButtonTone::Primary };
         paint::dialog_button(ui, area, &item.name, tone, active);
         if let Some(node) = sf.put(area, item.action.clone(), Role::MenuItem, &item.name) {
             node.help = Some(item.detail.clone());
             node.show_help = !item.detail.is_empty();
         }
-        if card.control > 0. {
-            let width = if card.stack { at.w } else { area.x - at.x - 10. * k };
-            let bottom = if card.stack { area.y - 5. * k } else { row.bottom() };
-            let line = ui.line_height(Style::Caption);
-            let mut y = (row.y + bottom - line * card.hint.len() as f32) * 0.5;
-            for hint in &card.hint {
-                ui.label(Rect::new(at.x, y, width, line), hint, Style::Caption, p.secondary);
-                y += line;
-            }
-        } else if area.x > at.x + 100. * k {
-            ui.label(Rect { w: area.x - at.x - 10. * k, ..at }, &item.detail, Style::Caption, p.secondary);
+        let line = ui.line_height(Style::Caption);
+        let width = if card.stack { at.w } else { area.x - at.x - 10. * k };
+        let mut y = if card.stack { row.y + 8. * k } else { row.y + (row.h - line * card.hint.len() as f32) * 0.5 };
+        for hint in &card.hint {
+            ui.label(Rect::new(at.x, y, width, line), hint, Style::Caption, p.secondary);
+            y += line;
         }
         return area;
     }
@@ -697,7 +697,8 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     let text_h = if card.stack { button.y - row.y - 5. * k } else { row.h };
     let heading = ui.line_height(name_style(item));
     let sub = ui.line_height(fonts::preview_style(item));
-    let mut y = row.y + (text_h - heading * card.name.len() as f32 - sub * card.hint.len() as f32) * 0.5;
+    let shown = if matches!(item.decor, Decor::InstallLog) { card.hint.len().min(LOG_LINES) } else { card.hint.len() };
+    let mut y = row.y + (text_h - heading * card.name.len() as f32 - sub * shown as f32) * 0.5;
     ui.gfx.dl.round_rect(row, if p.dark { p.sidebar } else { p.input }, 7. * k);
     if let Some(color) = sf.feedback.hover(ui, row, hovered) {
         ui.gfx.dl.round_rect(row, color, 7. * k);
@@ -721,9 +722,15 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     if matches!(item.decor, Decor::InstallCommand) {
         text.draw(ui, Rect::new(at.x, y, width, sub), clip, &item.detail, &card.hint, Style::Code);
     }
+    let lines = Rect::new(at.x, y, width, sub * shown as f32);
+    let first = ui.gfx.dl.instances.len();
+    y -= card.lead;
     for hint in &card.hint {
         ui.label(Rect::new(at.x, y, width, sub), hint, fonts::preview_style(item), p.secondary);
         y += sub;
+    }
+    if matches!(item.decor, Decor::InstallLog) {
+        ui.gfx.dl.confine(first, lines);
     }
     let value = if matches!(item.action, A::Connect(_) | A::Check(_)) { &item.name } else { item.value.as_deref().unwrap_or_default() };
     let slider = matches!(item.action, A::Setting(Setting::Slider(_)));

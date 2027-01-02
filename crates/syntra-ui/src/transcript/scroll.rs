@@ -1,4 +1,5 @@
 use super::*;
+use crate::scroll::{Feel, Glide, Wheel};
 use input::Drag;
 use scene::Bar;
 use syntra_gfx::diagnostics;
@@ -7,16 +8,16 @@ use syntra_gfx::diagnostics;
 pub(super) struct Controller {
     pub top: f64,
     pub max: f64,
-    pub motion: f64,
+    pub glide: Glide,
     pub middle_tick: bool,
-    pub(super) horizontal: Option<(Bar, f64, Option<Instant>)>,
+    pub(super) pan: Option<(Bar, Glide)>,
     pub last_tick: Option<Instant>,
     pub pinned: bool,
     pub end_visible_from: f64,
     pub returned_to_end: bool,
     pub end_visible: bool,
     dirty: HashSet<u32>,
-    painted_top: f64,
+    pub(super) painted_top: f64,
     area: Rect,
     scale: f32,
     pub sequence: u64,
@@ -45,9 +46,13 @@ impl Controller {
         }
     }
 
+    pub fn halt(&mut self) {
+        self.glide.stop();
+        self.pan = None;
+    }
+
     pub fn clear_layout(&mut self) {
-        self.motion = 0.;
-        self.horizontal = None;
+        self.halt();
         self.direction = 0.;
         self.last_tick = None;
         self.end_visible_from = self.max;
@@ -258,7 +263,8 @@ impl TranscriptView {
                 }
             }
         }
-        self.scroll.painted_top = self.scroll.top;
+        let scale = f64::from(self.scroll.scale.max(0.01));
+        self.scroll.painted_top = (self.scroll.top * scale).round() / scale;
         self.scroll.direction = 0.;
     }
 
@@ -268,7 +274,7 @@ impl TranscriptView {
         let scale = self.scroll.scale.max(0.01) as f64;
         let y = self.scroll.area.y as f64 + (top - self.scroll.painted_top) * scale;
         let fallback = Scroll::Reading { at: first(block), offset: top - self.heights.top(i) };
-        if self.interact.expanded_content.as_ref().is_some_and(|layout| layout.kind == ContentType::Table) || top == 0. || y < self.scroll.area.y as f64 || y >= self.scroll.area.bottom() as f64 {
+        if self.interact.expanded_content.as_ref().is_some_and(|layout| layout.kind == ContentType::Table) || top == 0. || y < self.scroll.area.y as f64 - 1. || y >= self.scroll.area.bottom() as f64 {
             return fallback;
         }
         for hit in &self.interact.hits {
@@ -324,8 +330,8 @@ impl TranscriptView {
             return;
         }
         self.scroll.pinned = false;
-        let anchor = if follow && requested >= self.scroll.max {
-            self.scroll.motion = 0.;
+        let anchor = if follow && requested >= self.scroll.max - 0.01 {
+            self.scroll.glide.stop();
             self.state.read_until = self.count.checked_sub(1).map(|i| BlockId(i as u32));
             Scroll::Follow
         } else {
@@ -336,27 +342,27 @@ impl TranscriptView {
     }
 
     pub(crate) fn follow_on_submit(&mut self) {
-        if (self.following() || self.scroll.returned_to_end) && self.scroll.motion >= 0. && !matches!(self.state.scroll, Scroll::Follow) {
+        if (self.following() || self.scroll.returned_to_end) && self.scroll.glide.rest() >= 0. && !matches!(self.state.scroll, Scroll::Follow) {
             self.jump_to_latest();
         }
     }
 
     pub fn jump_to_latest(&mut self) {
-        self.scroll.motion = 0.;
+        self.scroll.halt();
         self.scroll.pinned = false;
         self.state.read_until = self.count.checked_sub(1).map(|i| BlockId(i as u32));
         self.commit(Scroll::Follow, self.scroll.max, Input::new("action", "jump_to_latest", self.scroll.max - self.scroll.top))
     }
 
     pub fn reveal(&mut self, block: BlockId) {
-        self.scroll.motion = 0.;
+        self.scroll.halt();
         self.scroll.pinned = false;
         let target = self.heights.top(block.0 as usize);
         self.commit(Scroll::Reading { at: first(block), offset: 0. }, target, Input::new("action", "reveal", target - self.scroll.top))
     }
 
     pub(super) fn pin_header(&mut self, block: BlockId) {
-        self.scroll.motion = 0.;
+        self.scroll.halt();
         self.scroll.pinned = true;
         let anchor = Scroll::Reading { at: first(block), offset: self.scroll.top - self.heights.top(block.0 as usize) };
         self.commit(anchor, self.scroll.top, Input::new("action", "pin_header", 0.))
@@ -475,24 +481,24 @@ impl TranscriptView {
         moved
     }
 
+    fn position_of(&self, bar: Bar) -> f64 {
+        bar.region.and_then(|key| self.interact.pan.get(&key)).map_or(bar.position, |&(x, y)| f64::from(if bar.horizontal { x } else { y }))
+    }
+
     pub(super) fn advance_pan<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
-        let Some((last, target, tick)) = self.scroll.horizontal.take() else { return };
-        let Some(bar) = self.interact.bars.iter().find(|b| b.horizontal && b.region == last.region).copied() else { return };
-        let to = target.clamp(0., bar.max);
-        let dt = tick.map_or(0., |start| ui.now.saturating_duration_since(start).as_secs_f64());
-        let pos = bar.region.and_then(|key| self.interact.pan.get(&key)).map_or(bar.position, |&(px, _)| f64::from(px));
-        let delta = to - pos;
-        let step = if !ui.animate || delta.abs() < 0.45 || dt > 0.14 { delta } else { delta * (1. - (-dt * 32.).exp()) };
-        self.pan(bar, pos + step, Input::new("wheel", "tick.horizontal", step));
-        if step != delta {
-            self.scroll.horizontal = Some((bar, to, Some(ui.now)));
+        let Some((last, mut glide)) = self.scroll.pan.take() else { return };
+        let Some(bar) = self.interact.bars.iter().find(|b| b.horizontal == last.horizontal && b.region == last.region).copied() else { return };
+        let position = self.position_of(bar);
+        let step = glide.step(ui.now, ui.animate, position, bar.max - position);
+        self.pan(bar, position + step, Input { units: "physical_px", ..Input::new("wheel", "tick.nested", step) });
+        if glide.moving() {
+            self.scroll.pan = Some((bar, glide));
             ui.animate();
         }
     }
 
     pub(crate) fn zoom_at(&mut self, x: f32, y: f32, ratio: f32) {
-        self.scroll.motion = 0.;
-        self.scroll.horizontal = None;
+        self.scroll.halt();
         for horizontal in [false, true] {
             if let Some(bar) = self.interact.bars.iter().rev().find(|b| b.region.is_some() && b.horizontal == horizontal && b.area.contains(x, y)).copied() {
                 let local = if horizontal { x - bar.area.x } else { y - bar.area.y };
@@ -505,49 +511,80 @@ impl TranscriptView {
         }
     }
 
-    pub(super) fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, precise: bool) {
-        let source = if precise { "precision_wheel" } else { "wheel" };
-        let pending = self.scroll.horizontal.take();
-        if !dx.is_finite() || !dy.is_finite() {
-            return;
-        }
-        let horizontal = dx != 0. && dx.abs() >= dy.abs();
-        if let Some(bar) = self.interact.bars.iter().rev().find(|bar| bar.region.is_some() && bar.area.contains(x, y) && (if bar.horizontal { horizontal } else { !horizontal && dy != 0. })).copied() {
-            let delta = if bar.horizontal { dx } else { -dy };
-            let input = Input { source, reason: "nested.wheel", delta: delta as f64, units: "notches" };
-            let pos = bar.region.and_then(|key| self.interact.pan.get(&key)).map_or(bar.position, |&(px, py)| if bar.horizontal { px as f64 } else { py as f64 });
-            let amount = delta as f64 * 57. * self.metrics[1] as f64;
-            if bar.horizontal && !precise {
-                let (base, tick) = pending.filter(|(b, to, _)| b.region == bar.region && (to - pos) * amount > 0.).map_or((pos, None), |(_, to, t)| (to, t));
-                let reach = f64::from(bar.area.w.max(120.));
-                let to = (base + amount).clamp(pos - reach, pos + reach).clamp(0., bar.max);
-                let first = if tick.is_none() { (to - pos) * 0.12 } else { 0. };
-                self.pan(bar, pos + first, input);
-                self.scroll.motion = 0.;
-                if to != pos {
-                    self.scroll.horizontal = Some((bar, to, tick));
-                }
-                return;
-            }
-            if self.pan(bar, pos + amount, input) || bar.horizontal {
-                self.scroll.motion = 0.;
-                return;
+    pub(super) fn wheel(&mut self, x: f32, y: f32, wheel: Wheel) -> bool {
+        let direct = wheel.feel == Feel::Direct;
+        let source = if direct { "precision_wheel" } else { "wheel" };
+        let sideways = wheel.sideways();
+        let notches = f64::from(if sideways { wheel.across() } else { wheel.down() });
+        let nested = (sideways || !self.scroll.glide.moving()).then(|| self.interact.bars.iter().rev().find(|bar| bar.region.is_some() && bar.horizontal == sideways && bar.area.contains(x, y)).copied()).flatten();
+        if let Some(bar) = nested {
+            let panned = self.pan_wheel(bar, wheel, Input { source, reason: "nested.wheel", delta: notches, units: "notches" });
+            if panned || sideways {
+                let gliding = self.scroll.glide.moving();
+                self.scroll.glide.stop();
+                return panned || gliding;
             }
         }
-        if horizontal || dy == 0. {
+        if sideways {
+            return false;
+        }
+        let view = f64::from(self.scroll.area.h) / f64::from(self.scroll.scale.max(0.01));
+        let delta = wheel.scaled(1.).vertical(view as f32);
+        let input = Input { source, reason: if direct { "wheel.direct" } else { "wheel.queue" }, delta: notches, units: "notches" };
+        if direct {
+            let held = self.scroll.pan.take().is_some();
+            let moved = self.can_autoscroll(delta);
+            let opposed = self.scroll.glide.oppose(delta);
+            self.seek(self.scroll.top + delta, delta > 0., input);
+            return moved || opposed || held;
+        }
+        let moved = self.glide(delta, wheel.feel);
+        self.record(input, self.scroll.top, self.scroll.top + self.scroll.glide.rest(), self.scroll.top, None);
+        moved
+    }
+
+    pub(super) fn glide(&mut self, delta: f64, feel: Feel) -> bool {
+        let held = self.scroll.pan.take().is_some();
+        let moved = self.can_autoscroll(delta);
+        if moved {
+            self.scroll.glide.push(delta, feel);
+        }
+        moved || self.scroll.glide.oppose(delta) || held
+    }
+
+    fn pan_wheel(&mut self, bar: Bar, wheel: Wheel, input: Input) -> bool {
+        let amount = if bar.horizontal { wheel.horizontal(bar.area.w) } else { wheel.vertical(bar.area.h) };
+        self.glide_pan(bar, amount, wheel.feel, input)
+    }
+
+    pub(super) fn glide_pan(&mut self, bar: Bar, amount: f64, feel: Feel, input: Input) -> bool {
+        let position = self.position_of(bar);
+        let mut glide = self.scroll.pan.take().filter(|(last, _)| last.region == bar.region && last.horizontal == bar.horizontal).map(|(_, glide)| glide).unwrap_or_default();
+        if amount == 0. || (if amount < 0. { position <= 0. } else { position >= bar.max }) {
+            return glide.oppose(amount);
+        }
+        if feel == Feel::Direct {
+            glide.oppose(amount);
+            self.scroll.pan = glide.moving().then_some((bar, glide));
+            return self.pan(bar, position + amount, input);
+        }
+        glide.push(amount, feel);
+        self.record(input, position, (position + glide.rest()).clamp(0., bar.max), position, Some(bar));
+        self.scroll.pan = Some((bar, glide));
+        true
+    }
+
+    pub(super) fn advance<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
+        self.advance_pan(ui);
+        if !self.scroll.glide.moving() {
             return;
         }
-        let delta = -dy as f64 * 66.;
-        let input = Input { source, reason: if precise { "wheel.direct" } else { "wheel.queue" }, delta: dy as f64, units: "notches" };
-        if delta * self.scroll.motion < 0. {
-            self.scroll.motion = 0.
-        }
-        if precise {
-            let pending = std::mem::take(&mut self.scroll.motion);
-            self.seek(self.scroll.top + pending + delta, dy < 0., input);
-        } else {
-            self.scroll.motion += delta;
-            self.record(input, self.scroll.top, self.scroll.top + self.scroll.motion, self.scroll.top, None)
+        let Controller { top, max, .. } = self.scroll;
+        let down = self.scroll.glide.rest() > 0.;
+        let step = self.scroll.glide.step(ui.now, ui.animate, top, max - top);
+        self.seek(top + step, down, Input::new("wheel", "tick.wheel", step));
+        if self.scroll.glide.moving() {
+            ui.animate();
         }
     }
 }

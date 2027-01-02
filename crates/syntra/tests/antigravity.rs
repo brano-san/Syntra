@@ -59,10 +59,13 @@ fn antigravity_setup_approval_steering_queue_stop_and_reopen() {
     shop.add(&mut s, "Orchard");
     s.click(Role::Button, "Settings");
     s.click(Role::Tab, "Providers");
-    s.wait("native setup", |t| nodes(t, Role::MenuItem).iter().any(|n| n.name == "Google Antigravity" && n.value.as_deref() == Some("Ready")));
+    s.wait("native setup", |t| nodes(t, Role::MenuItem).iter().any(|n| n.name == "Antigravity" && n.value.as_deref() == Some("Ready")));
     capture(&mut s, 8);
     s.shot("agy-providers");
-    s.click(Role::MenuItem, "Google Antigravity");
+    s.click(Role::MenuItem, "Antigravity");
+    s.wait_text("Signed in");
+    assert!(!has(&s.tree(), Role::MenuItem, "Continue with Google"));
+    s.click(Role::MenuItem, "Signed in");
     s.wait_text("Continue with Google");
     capture(&mut s, 10);
     s.shot("agy-setup");

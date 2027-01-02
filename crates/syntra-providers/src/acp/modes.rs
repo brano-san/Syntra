@@ -9,6 +9,20 @@ pub(super) static ANTIGRAVITY: Dialect = Dialect { names: &[("default", Permissi
 
 pub(super) static KIMI: Dialect = Dialect { names: &[("default", PermissionMode::Ask), ("plan", PermissionMode::Plan), ("yolo", PermissionMode::Auto), ("auto", PermissionMode::Full)], agent_plans: true };
 
+fn freedom(mode: PermissionMode) -> Option<u8> {
+    match mode {
+        PermissionMode::Plan => Some(0),
+        PermissionMode::Ask => Some(1),
+        PermissionMode::AcceptEdits => Some(2),
+        PermissionMode::Auto => Some(3),
+        PermissionMode::ReadOnly | PermissionMode::Full => None,
+    }
+}
+
+pub(super) fn within(mode: PermissionMode, granted: PermissionMode) -> bool {
+    mode == granted || matches!((freedom(mode), freedom(granted)), (Some(mode), Some(granted)) if mode < granted)
+}
+
 impl Dialect {
     fn parse(&self, id: &str) -> Option<PermissionMode> {
         self.names.iter().find_map(|(name, mode)| (*name == id).then_some(*mode))

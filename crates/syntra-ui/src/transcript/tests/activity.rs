@@ -354,3 +354,26 @@ fn services_edits_and_repeated_commands_share_a_summary() {
     test.ru = true;
     assert_eq!(work::summary(&mut test.ui(), &g, 1200.), "Использовал Search Service × 2 · Выполнил 2 команды · Изменил 2 файла");
 }
+
+#[test]
+fn a_command_sent_as_json_shows_its_text_and_keeps_the_raw_input() {
+    let raw = r#"{"command":"cargo test --locked","cwd":".","timeout":30}"#;
+    let mut work = group(1);
+    let op = Arc::make_mut(&mut work.operations[0]);
+    op.operation.invocation = Some(Invocation::CommandLine);
+    op.operation.input = Some(raw.into());
+    op.operation.title = "Run tests".into();
+    assert_eq!(work::title(&op.operation, "/work", false), "cargo test --locked");
+    let mut plain = op.operation.clone();
+    for command in ["{ echo one; }", "cargo test"] {
+        plain.input = Some(command.into());
+        assert_eq!(work::input(&plain, "/work", false), command);
+    }
+    let mut test = Test::new(vec![block(0, Body::Work(work))]);
+    test.area.h = 800.;
+    test.view.state.expanded = [None, Some(0)].map(|operation| Expanded::new(BlockId(0), operation)).to_vec();
+    test.frame();
+    assert!(test.contains("cargo test --locked") && !test.contains("timeout"));
+    let copy = test.action(|a| matches!(a, Action::RawInput(..)));
+    assert_eq!(test.event(Event::A11yInvoke(copy)).clipboard.as_deref(), Some(raw));
+}

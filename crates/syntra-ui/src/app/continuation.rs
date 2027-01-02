@@ -24,22 +24,20 @@ pub(super) fn stage(phase: LimitPhase, l: Lang) -> &'static str {
 pub(super) struct CardText {
     pub(super) area: Rect,
     shown: Option<(NativeId, LimitPhase)>,
-    pub(super) first: usize,
-    pub(super) last: usize,
-    page: usize,
+    pub(super) scroll: Scroller,
 }
 
 impl CardText {
-    pub(super) fn scroll(&mut self, x: f32, y: f32, down: bool) -> bool {
-        let inside = self.last > 0 && self.area.contains(x, y);
-        if inside {
-            self.first = if down { (self.first + 1).min(self.last) } else { self.first.saturating_sub(1) };
-        }
-        inside
+    pub(super) fn wheel(&mut self, x: f32, y: f32, wheel: Wheel) -> Option<bool> {
+        (self.scroll.max() > 0. && self.area.contains(x, y)).then(|| self.scroll.wheel(wheel))
     }
 
     pub(super) fn turn(&mut self) {
-        self.first = if self.first >= self.last { 0 } else { (self.first + self.page).min(self.last) };
+        if self.scroll.at_end() {
+            self.scroll.nudge(-self.scroll.max());
+        } else {
+            self.scroll.page(true);
+        }
     }
 }
 
@@ -204,37 +202,29 @@ impl App {
         let items = actions.len() as f32;
         let view = Rect::new(inner.x, card.y + edge, width, (card.bottom() - edge - block - card.y - edge).max(0.));
         let rows_of_text = || lines[..count].iter().map(|line| (*line, Style::Strong, line_h)).chain(details[..n].iter().chain(&message[..m]).map(|line| (*line, Style::Caption, sub_h)));
-        let total = count + n + m;
-        let fits = |rows: &mut dyn Iterator<Item = f32>| {
-            let mut used = 0.;
-            rows.take_while(|h| {
-                used += h;
-                used <= view.h + 0.5
-            })
-            .count()
-        };
-        let heights: Vec<_> = rows_of_text().map(|(_, _, h)| h).collect();
-        text.last = total - fits(&mut heights.iter().rev().copied()).min(total);
+        let total = rows_of_text().map(|(_, _, h)| h).sum::<f32>();
         let shown = Some((key.clone(), phase));
         if text.shown != shown {
             text.shown = shown;
-            text.first = 0;
+            text.scroll.jump(0.);
         }
-        text.first = text.first.min(text.last);
-        let page = fits(&mut heights[text.first..].iter().copied());
-        text.page = page.max(1);
-        let mut y = view.y;
-        for (line, style, h) in rows_of_text().skip(text.first).take(page) {
-            ui.label(Rect::new(inner.x, y, width, h), line, style, if style == Style::Strong { p.text } else { p.secondary });
+        let scrolled = text.scroll.frame(ui, if total <= view.h + 0.5 { view.h } else { total }, view.h);
+        let mut y = view.y - scrolled;
+        let first = ui.gfx.dl.instances.len();
+        for (line, style, h) in rows_of_text() {
+            if y + h > view.y && y < view.bottom() {
+                ui.label(Rect::new(inner.x, y, width, h), line, style, if style == Style::Strong { p.text } else { p.secondary });
+            }
             y += h;
         }
-        if text.last > 0 {
+        ui.gfx.dl.confine(first, view);
+        if text.scroll.max() > 0. {
             text.area = view;
             let label = ui.say("Show more text", "Показать остальной текст");
             self.surface.put(view, Action::LimitText(id), Role::Button, label);
             let track = Rect::new(card.right() - 7. * k, view.y, 3. * k, view.h);
-            let length = (track.h * page as f32 / total as f32).max(12. * k).min(track.h);
-            let offset = (track.h - length) * text.first as f32 / text.last as f32;
+            let length = (track.h * view.h / total).max(12. * k).min(track.h);
+            let offset = (track.h - length) * scrolled / text.scroll.max();
             ui.gfx.dl.round_rect(Rect::new(track.x, track.y + offset, track.w, length), p.secondary.alpha(140), 1.5 * k);
         }
         for (i, (choice, label)) in actions.into_iter().enumerate() {

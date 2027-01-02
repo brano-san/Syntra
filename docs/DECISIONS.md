@@ -183,7 +183,7 @@ The Windows text provider uses the same unicode-segmentation package (MIT OR Apa
 
 В Wayland окно нельзя вывести вперёд без протокола `xdg-activation-v1`, а winit 0.31.0-beta.5 не позволяет применить чужое разрешение к своему окну. Поэтому `syntra-linux` напрямую использует `wayland-client` 0.31 и `wayland-protocols` 0.32 (обе MIT). Они уже входили в Cargo.lock через winit, новых пакетов нет.
 
-## Google Antigravity · 2027-01-01
+## Antigravity · 2027-01-01
 
 [Process ownership decision](providers/antigravity-server.md) and [coverage matrix](providers/antigravity.md). Keep the existing identity for serialized settings and store keys. The dedicated adapter uses the existing ACP implementation. The lab adds the workspace's own `syntra-providers` as a development dependency solely to run the real adapter against isolated subprocesses. No third-party package or new license is introduced.
 
@@ -192,6 +192,18 @@ The Windows text provider uses the same unicode-segmentation package (MIT OR Apa
 [Process model, rejected interfaces and account rules](providers/kimi.md). Keep the serialized ACP identity so existing settings and chats still load. Use only `kimi acp`: it is the interface Kimi documents for embedding, it owns the sign-in and it needs no server. Share one process per environment because a process per chat costs about 275 MB each. Start it on first use and keep it for two minutes after an account check.
 
 Do not show subscription limits. The CLI exposes them only through a local route it calls unstable. Do not resume Kimi chats automatically after a limit, because the subscription covers personal interactive use. No new dependency.
+
+## Вход в аккаунт ZCode · 2027-01-01
+
+Владелец разрешил узкое исключение из запрета читать учётные данные. Без него тарифы аккаунта недоступны: app-server не читает сохранённый вход и просит токен у программы, которая его запустила.
+
+- Syntra хранит собственный вход в `~/.syntra/zcode`, отдельно от ZCode Desktop. Файл создаёт и шифрует официальный CLI, ключ лежит рядом. Это защищает от случайного копирования одного файла, но не от программ с доступом к папке пользователя.
+- Токены читает только локальный хост-процесс. Он передаёт их ZCode и службе `https://api.z.ai`, которая выдаёт токены проекта. В окно, базу и журналы они не попадают.
+- Хост сообщает ZCode версию установленного приложения. Без неё сервер возвращает пустой ответ. Для сервера запросы выглядят как запросы этой версии ZCode.
+- Проверку безопасности Syntra не решает и не обходит.
+- В WSL вход недоступен: статический помощник musl собирается без криптографии на C.
+
+`syntra-host` напрямую использует `ring` (Apache-2.0 AND ISC) для AES-256-GCM и SHA-256 и `base64` (MIT OR Apache-2.0). Оба пакета уже входили в рабочую область, новых в lock-файле нет.
 
 ## Notification gallery · 2027-01-01
 
@@ -204,3 +216,11 @@ Require stable CLI 2.7.0 or later. Check the target process and the authenticate
 [Release contract and lifecycle](providers/opencode-server.md) and [coverage](providers/opencode.md). Keep the serialized `open_code` identity. The built-in adapter uses the target host for a private HTTP client and SSE reader, including inside WSL. An installed SDK, Node and the upstream repository are unnecessary at runtime.
 
 The host uses getrandom 0.4 (MIT OR Apache-2.0) directly for an unpredictable per-process password and reconnect jitter, and the workspace base64 crate (MIT OR Apache-2.0) for Basic authentication. Reuse ureq 3.6 (MIT OR Apache-2.0) on musl without default features for the same loopback-only transport. All three packages already occur in the workspace lockfile. No new TLS stack or async runtime is needed.
+
+## Scrolling · 2027-01-01
+
+All scrollable areas share the critically damped spring in `crates/syntra-ui/src/scroll.rs`. Exponential approach and restarted easing were compared with it: the first starts every notch with a kick, the second loses speed between events. One notch is 66 logical pixels everywhere and follows the Windows wheel settings, so Settings now moves about twice as far per notch as before. Lists that used to move by whole rows now move by pixels. Painted offsets are whole physical pixels to keep text and backgrounds together.
+
+A draft that does not fit the message field no longer wraps around the expand button. The cutout followed the scroll offset and changed the line breaks of visible text on every animated frame, so the column under the button now stays free for the full height.
+
+Touchpad movement, scrollbar dragging and jumps stay immediate. No dependency and no new setting were added, "Reduce motion" also covers scrolling. [Parameters, comparison and rules](design/scrolling.md).

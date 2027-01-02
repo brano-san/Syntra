@@ -16,10 +16,34 @@ pub(super) enum WorkGroup {
     Finished,
 }
 
+impl WorkGroup {
+    fn waits_for_user(self) -> bool {
+        matches!(self, Self::Permission | Self::Answer)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum WorkRow {
     Chat(SessionId),
     More(usize),
+}
+
+pub(super) fn more_work(lang: Lang, n: usize, [approvals, answers]: [usize; 2]) -> String {
+    let waiting = approvals + answers;
+    if waiting == 0 {
+        return more_chats(lang, n);
+    }
+    let one = lang.plural(waiting) == 0;
+    let (verb, need) = match (lang.0, approvals, answers) {
+        (false, _, 0) => (if one { "needs" } else { "need" }, "approval"),
+        (false, 0, _) => (if one { "needs" } else { "need" }, "input"),
+        (false, ..) => ("waiting", "for you"),
+        (true, _, 0) => (if one { "ждёт" } else { "ждут" }, "разрешения"),
+        (true, 0, _) => (if one { "ждёт" } else { "ждут" }, "ответа"),
+        (true, ..) => (if one { "ждёт" } else { "ждут" }, "вас"),
+    };
+    let hidden = if lang.0 { format!("Ещё {n}") } else { format!("{n} more") };
+    format!("{hidden} · {waiting} {verb} {need}")
 }
 
 pub(super) fn more_chats(lang: Lang, n: usize) -> String {
@@ -43,6 +67,7 @@ pub(super) struct Navigation {
     pub hidden: bool,
     pub working: Vec<SessionId>,
     order: Vec<SessionId>,
+    requests: usize,
     retained: bool,
     pub stats: HashMap<TargetPath, Arc<GitStats>>,
     pub counts: HashMap<ProjectId, usize>,
@@ -169,6 +194,7 @@ impl Navigation {
             self.work_rows.clear();
         }
         self.working.sort_unstable_by_key(|s| (chats[s].work_group(), *s));
+        self.requests = self.working.iter().take_while(|s| chats[*s].work_group().waits_for_user()).count();
         let mut current: std::collections::HashSet<_> = self.working.iter().copied().collect();
         self.order.retain(|id| current.remove(id));
         self.order.extend(self.working.iter().copied().filter(|id| current.contains(id)));
@@ -183,12 +209,21 @@ impl Navigation {
         let limit = maximum.unwrap_or(total).min(total);
         let more = total > limit || total as f32 * card > height;
         let visible = limit.min(((height - if more { heading } else { 0. }) / card) as usize);
-        let chats = if self.retained { &self.order } else { &self.working };
-        rows.extend(chats.iter().copied().take(visible).map(WorkRow::Chat));
+        let (requests, others) = self.working.split_at(self.requests);
+        let others = if self.retained { &self.order } else { others };
+        rows.extend(requests.iter().chain(others.iter().filter(|id| !requests.contains(id))).copied().take(visible).map(WorkRow::Chat));
         if total > visible {
             rows.push(WorkRow::More(total - visible));
         }
         rows
+    }
+
+    pub(super) fn hidden_requests(&self, chats: &HashMap<SessionId, Chat>) -> [usize; 2] {
+        let mut hidden = [0; 2];
+        for id in self.working.iter().take(self.requests).filter(|id| !self.work_lines.contains(id)) {
+            hidden[usize::from(chats.get(id).is_some_and(|c| c.work_group() == WorkGroup::Answer))] += 1;
+        }
+        hidden
     }
 }
 
@@ -403,7 +438,7 @@ impl App {
 
     pub(super) fn working_detail(&self, c: &Chat, location: &str, now: i64) -> String {
         let l = self.lang();
-        let (model, effort) = models::names(l, models::catalogue(&self.setup, &c.meta), c.applied());
+        let (model, effort) = models::names(l, c.meta.provider, models::catalogue(&self.setup, &c.meta), c.applied());
         let model = c.status.effective_model.as_deref().filter(|s| !s.is_empty()).unwrap_or(&model);
         let provider = c.meta.provider.label();
         let state = self.limit_for(c.meta.id).map(|w| format!("{} · {}", continuation::stage(w.phase, l), self.reset_time(w, now))).unwrap_or_else(|| c.failure_label(l).filter(|_| c.work_state() == L::ChatFailed).unwrap_or_else(|| l.t(c.work_state()).to_owned()));

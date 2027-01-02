@@ -115,10 +115,9 @@ pub(in crate::app) struct List {
 
     pub(super) focus: Option<Op>,
     pub(in crate::app) menu: Option<Op>,
-    pub(in crate::app) menu_scroll: f32,
+    pub(in crate::app) menu_scroll: Scroller,
     pub(in crate::app) menu_reveal: bool,
     pub(super) height: f32,
-    pub(super) glide: Option<(f32, Instant)>,
     pub(super) layout: overlay::Layout,
     pub(super) anchor: Option<(WorkerRun, bool, f32)>,
     pub(super) bounds: Rect,
@@ -247,7 +246,10 @@ fn index(c: &Chat, l: Lang, ops: &HashMap<Scope, HashMap<NativeId, Option<Operat
         .map(|(_, path, w)| {
             let op = w.operation.as_ref().and_then(|key| ops.get(&owner(w))?.get(key)?.as_ref());
             let raw = l.pick(if w.title.trim().is_empty() { w.role.as_deref().unwrap_or(w.id.as_str()) } else { &w.title });
-            let command = op.filter(|o| o.kind == OperationKind::Command).and_then(|o| if o.invocation == Some(Invocation::CommandLine) { o.input.clone() } else { Some(Arc::<str>::from(crate::transcript::operation_input(o, "", l.0))) }).filter(|s| !s.trim().is_empty());
+            let command = op
+                .filter(|o| o.kind == OperationKind::Command)
+                .and_then(|o| if o.invocation == Some(Invocation::CommandLine) && !o.input.as_deref().is_some_and(|input| input.starts_with('{')) { o.input.clone() } else { Some(Arc::<str>::from(crate::transcript::operation_input(o, "", l.0))) })
+                .filter(|s| !s.trim().is_empty());
             let source = raw.trim();
             let descriptive = source.strip_prefix("Running ").or_else(|| source.strip_prefix("Выполняется ")).filter(|s| !s.trim().is_empty()).unwrap_or(source);
             let title = if w.kind == WorkerKind::Task {

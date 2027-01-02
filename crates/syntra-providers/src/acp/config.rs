@@ -2,6 +2,7 @@ use super::*;
 use std::fmt::Write;
 
 const MISMATCH: &str = phrase!("The agent did not confirm the selected model or settings. No prompt was sent.", "Агент не подтвердил выбранную модель или параметры. Сообщение не отправлено.");
+const MODE_MISSING: &str = phrase!("The agent does not offer the selected access mode. No message was sent. Choose another mode.", "Агент не предлагает выбранный режим доступа. Сообщение не отправлено. Выберите другой режим.");
 const MODEL_CHANGED: &str = phrase!("The agent changed the active model. The connection was closed. Check the inference endpoint.", "Агент сменил модель во время ответа. Соединение закрыто. Проверьте адрес сервера модели.");
 
 #[derive(Default)]
@@ -163,7 +164,7 @@ impl Catalog {
         }
         if self.settings.permissions != want.permissions {
             if !self.modes.choices.contains(&want.permissions) {
-                return Err(ACCESS);
+                return Err(MODE_MISSING);
             }
             let value = dialect.ok_or(ACCESS)?.wire(want.permissions)?;
             if let Some(config) = &self.modes.config {
@@ -208,7 +209,7 @@ impl AcpAdapter {
                     self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
                     return;
                 }
-                if self.modes_locked() && self.config.settings.permissions != catalog.settings.permissions {
+                if self.escalates(catalog.settings.permissions) {
                     self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
                     return;
                 }
@@ -228,7 +229,7 @@ impl AcpAdapter {
 
     pub(super) fn changed_mode(&mut self, mode: &str, out: &mut Outbox) {
         if let Some(dialect) = self.dialect {
-            let Some(chosen) = dialect.changed(&self.config.modes, mode).filter(|chosen| !self.modes_locked() || self.config.settings.permissions == *chosen) else {
+            let Some(chosen) = dialect.changed(&self.config.modes, mode).filter(|chosen| !self.escalates(*chosen)) else {
                 self.disconnect(DisconnectReason::PermissionDenied, ACCESS, out);
                 return;
             };
@@ -358,9 +359,10 @@ impl AcpAdapter {
                 }
                 let mut params = json!({"sessionId":self.external});
                 params["prompt"] = Value::Array(prompt.content);
-                let mut turn = stream::Turn::new(prompt.message);
+                let mut turn = stream::Turn::new(prompt.message, self.config.settings.permissions);
                 turn.slash = prompt.slash;
                 self.turn = Some(turn);
+                self.prompted = true;
                 self.call(Request::Prompt, "session/prompt", params, out)
             }
             other => self.reject(out, Some(prompt.message), RejectReason::Refused, Some(other.err().unwrap_or(MISMATCH))),

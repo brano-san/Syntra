@@ -187,3 +187,38 @@ fn closed_background_chat_is_reachable_without_flashing_the_focused_window() {
     assert!(app.navigation.counts.is_empty());
     assert!(app.chats[&id].notice.mark().is_none());
 }
+
+#[test]
+fn a_connection_lost_together_with_a_replayed_result_is_reported_once() {
+    for errors in [true, false] {
+        let mut app = crate::app::tests::scene(0);
+        app.settings.notifications.errors = errors;
+        let session = app.chats.values().find(|c| Some(c.meta.id) != app.current()).unwrap().meta.id;
+        let finished = SessionStatus { finished_turns: 1, last_finished_turn: Some("first".into()), last_outcome: Some(TurnOutcome::Completed), ..Default::default() };
+        let send = |app: &mut App, status: SessionStatus| {
+            let from = app.chats[&session].revision;
+            app.update(Update::Session(Batch { session, from, through: from + 1, changes: Arc::new(vec![Change::Status(Box::new(status))]) }));
+            app.drain();
+        };
+        send(&mut app, finished.clone());
+        app.chats.get_mut(&session).unwrap().dismiss_work(true);
+        let chat = &app.chats[&session];
+        let mut view = chat.saved.clone();
+        (view.work_result, view.completed_turn, view.unread_result) = (chat.work_result, chat.completed_turn.clone(), chat.notice.unread());
+        assert_eq!((view.work_result, view.unread_result), (Some(WorkResult::Dismissed), None));
+        let stored = StoredSession { meta: chat.meta.clone(), revision: chat.revision, blocks: chat.blocks, workers: Default::default(), draft: Default::default(), view };
+        app.chats.insert(session, Chat::stored(stored));
+        app.event(Event::Focus(false), &mut Counter::default());
+        app.attention.pending = false;
+        assert!(app.chats[&session].replays_completion(&finished));
+        let lost = SessionStatus { link: Link::Lost { reason: DisconnectReason::ProcessExited, detail: "exit".into(), resumable: true }, failure: Some(syntra_core::failure::FailureKind::Other), ..finished };
+        send(&mut app, lost.clone());
+        let chat = &app.chats[&session];
+        assert_eq!(chat.notice.mark(), Some(Mark::Failed));
+        assert_eq!(chat.work_result, Some(WorkResult::Failed));
+        assert_eq!(app.attention.pending, errors);
+        app.attention.pending = false;
+        send(&mut app, lost);
+        assert!(!app.attention.pending);
+    }
+}

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 mod wire;
 mod control;
 mod approval;
-mod tools;
+pub(crate) mod tools;
 mod workers;
 mod quota;
 #[cfg(test)]

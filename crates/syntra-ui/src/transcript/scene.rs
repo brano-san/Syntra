@@ -380,7 +380,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
         let region = (self.block.id, Leaf::Text, start);
         let total = formula.width();
         let max = (total - width).max(0.);
-        let scroll = self.interact.pan.get(&region).map_or(0., |p| p.0.min(max));
+        let scroll = self.interact.pan.get(&region).map_or(0., |p| p.0.min(max).round());
         let height = laid.layout.height().max(button);
         let view = Rect::new(x + button, self.y, width, height);
         let rect = Rect::new(view.x + (width - total).max(0.) * 0.5 - scroll, view.y, total, height);

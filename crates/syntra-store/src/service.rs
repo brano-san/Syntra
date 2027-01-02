@@ -830,6 +830,9 @@ impl Reads {
     pub fn turn(&self, s: SessionId, block: BlockId, native: bool, russian: bool) -> Result<Ticket<Option<TurnPreview>>> {
         self.request(Kind::Export, move |db| blocks::turns::preview(db, s, block, native, russian))
     }
+    pub fn latest_turn(&self, session: SessionId) -> Result<Ticket<Option<BlockId>>> {
+        self.request(Kind::Export, move |db| blocks::turns::latest(db, session))
+    }
     pub fn rewind_preview(&self, session: SessionId, block: BlockId) -> Result<Ticket<Option<TurnPreview>>> {
         self.request(Kind::Export, move |db| blocks::turns::rewind(db, session, block))
     }

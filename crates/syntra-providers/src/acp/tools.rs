@@ -339,10 +339,10 @@ impl AcpAdapter {
     pub(super) fn tool(&mut self, scope: Scope, v: &Value, source: Source, out: &mut Outbox) -> Option<NativeId> {
         let permission = matches!(source, Source::Permission);
         let raw = tool_id(field(v, "toolCallId"))?;
-        if self.completed_tools.keys.contains(raw) {
+        let turn = self.turn.as_mut()?;
+        if self.completed_tools.keys.contains(raw) && !turn.tools.contains_key(raw) && !(permission && self.detached_tools.remove(raw)) {
             return None;
         }
-        let turn = self.turn.as_mut()?;
         let session = self.session;
         let emit = |out: &mut Outbox, event| out.emit(session, scope.clone(), event);
         if !turn.tools.contains_key(raw) {

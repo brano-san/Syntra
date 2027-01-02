@@ -1,16 +1,25 @@
 use std::io::{self, Read, Write};
 use std::process::{Command, ExitCode, Stdio};
 
-fn agy(args: &[String], workers: bool) -> io::Result<ExitCode> {
+fn agy(args: &[String], stem: &str) -> io::Result<ExitCode> {
     if std::env::var("AGY_CLI_DISABLE_AUTO_UPDATE").as_deref() != Ok("true") {
         return Ok(ExitCode::FAILURE);
     }
     let mode = std::env::var("SYNTRA_AGY_FIXTURE").unwrap_or_default();
+    let beside = |name: &str| std::env::current_exe().map(|path| path.with_file_name(name));
+    if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(beside("launches")?) {
+        writeln!(log, "{}", args.join(" "))?;
+    }
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["--version"] => println!("1.6.7"),
+        ["--version"] if stem == "agy-old" => println!("1.0.3"),
+        ["--version"] => println!("{}", std::fs::read_to_string(beside("version")?).unwrap_or_else(|_| "1.6.7".into())),
+        ["acp", ..] if stem == "agy-old" => {
+            eprintln!("Error: unknown command \"acp\" for \"agy\"");
+            return Ok(ExitCode::FAILURE);
+        }
         ["acp", "--help"] => {
             eprintln!("Usage: agy acp [flags]");
-            if workers {
+            if stem == "agy" {
                 eprintln!("      --process-per-session  Enable workers");
             }
         }
@@ -21,6 +30,10 @@ fn agy(args: &[String], workers: bool) -> io::Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
             let changed = std::env::var_os("SYNTRA_AGY_FIXTURE_CHANGE").is_some_and(|p| std::path::Path::new(&p).is_file());
+            if changed && mode == "no-email" {
+                println!("Signed in.");
+                return Ok(ExitCode::SUCCESS);
+            }
             println!("Signed in as {}@example.invalid (Google OAuth).", if changed { "other" } else { "test" });
         }
         ["models"] if mode == "denied" => {
@@ -110,8 +123,8 @@ fn main() -> io::Result<ExitCode> {
         return Ok(code);
     }
     let executable = std::env::current_exe()?;
-    if let Some(stem @ ("agy" | "agy-legacy")) = executable.file_stem().and_then(|s| s.to_str()) {
-        return agy(&std::env::args().skip(1).collect::<Vec<_>>(), stem == "agy");
+    if let Some(stem @ ("agy" | "agy-legacy" | "agy-old")) = executable.file_stem().and_then(|s| s.to_str()) {
+        return agy(&std::env::args().skip(1).collect::<Vec<_>>(), stem);
     }
     let all = std::env::args().skip(1).collect::<Vec<_>>();
     match executable.file_stem().and_then(|s| s.to_str()) {

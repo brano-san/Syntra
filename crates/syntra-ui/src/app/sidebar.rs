@@ -453,7 +453,7 @@ impl App {
     pub(super) fn sidebar_row_visible(&self, action: &Action) -> bool {
         let (view, h) = self.navigation.sidebar_view;
         self.sidebar_rows.iter().position(|row| row.action() == *action).is_some_and(|i| {
-            let y = i as f32 * h - self.side_scroll;
+            let y = i as f32 * h - self.side_scroll.offset();
             y + h > 0. && y < view.h
         })
     }
@@ -465,9 +465,9 @@ impl App {
     }
 
     fn scroll_to_row(&mut self, index: usize) {
-        let (view, h) = self.navigation.sidebar_view;
+        let h = self.navigation.sidebar_view.1;
         let y = index as f32 * h;
-        self.side_scroll = self.side_scroll.min(y).max(y + h - view.h).clamp(0., self.side_max);
+        self.side_scroll.reveal(y, y + h);
     }
 
     pub(super) fn sidebar_key(&mut self, k: Key, mods: Mods, repeat: bool, cx: &mut dyn WindowCx) -> bool {
@@ -527,7 +527,7 @@ impl App {
         if !view.contains(x, y) || self.archive || h <= 0. {
             return None;
         }
-        let position = (y - view.y + self.side_scroll) / h;
+        let position = (y - view.y + self.side_scroll.offset()) / h;
         let index = position.floor() as usize;
         let row = *self.sidebar_rows.get(index)?;
         let (target, after, boundary) = match (source, row) {
@@ -551,7 +551,7 @@ impl App {
             }
             _ => return None,
         };
-        Some(Insertion { target, after, y: view.y + boundary as f32 * h - self.side_scroll })
+        Some(Insertion { target, after, y: view.y + boundary as f32 * h - self.side_scroll.offset() })
     }
 
     pub(super) fn drop_sidebar(&mut self, source: Entry, x: f32, y: f32) {
@@ -578,7 +578,7 @@ impl App {
     pub(super) fn row_y<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, index: usize, gap: Option<f32>) -> f32 {
         let (view, h) = self.navigation.sidebar_view;
         let y = index as f32 * h;
-        let base = view.y - self.side_scroll;
+        let base = view.y - self.side_scroll.offset();
         let distance = gap.map_or(0., |at| if y + base + h * 0.5 < at { -4. } else { 4. });
         let active = self.dragging_sidebar().is_some() || self.placement.settling.is_some_and(|until| ui.now < until);
         let tween = self.placement.rows.entry(self.sidebar_rows[index]).or_insert_with(|| Tween::at(y));
@@ -614,7 +614,7 @@ impl App {
                 *state = None;
                 return;
             };
-            (view.x + 32. * k, view.y + i as f32 * h - self.side_scroll, 0.)
+            (view.x + 32. * k, view.y + i as f32 * h - self.side_scroll.offset(), 0.)
         } else {
             return;
         };
@@ -656,13 +656,11 @@ impl App {
         let insertion = self.sidebar_target(entry, x, y);
         let Some(Capture::Drag(d)) = &mut self.capture else { return };
         let k = ui.scale;
-        if view.contains(x, y) && self.side_max > 0. {
+        if view.contains(x, y) && self.side_scroll.max() > 0. {
             let margin = 30. * k;
             let velocity = ((y - view.bottom() + margin).max(0.) - (view.y + margin - y).max(0.)) * 14.;
             let dt = d.last_frame.replace(ui.now).map_or(0.016, |old| ui.now.saturating_duration_since(old).as_secs_f32()).min(0.05);
-            let scroll = (self.side_scroll + dt * velocity).clamp(0., self.side_max);
-            if scroll != self.side_scroll {
-                self.side_scroll = scroll;
+            if self.side_scroll.push(f64::from(dt * velocity), Feel::Direct) {
                 ui.animate();
             }
         }

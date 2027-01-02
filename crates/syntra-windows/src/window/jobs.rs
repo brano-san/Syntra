@@ -151,7 +151,7 @@ fn may_submit(event: &Event) -> bool {
 }
 
 fn bypasses_paste(event: &Event) -> bool {
-    matches!(event, Event::Wake | Event::Timer | Event::Resized { .. } | Event::ScaleChanged(_) | Event::Visible(_) | Event::ThemeChanged { .. } | Event::Contrast(_) | Event::ReducedMotion(_) | Event::DeviceLost | Event::Clipboard { .. })
+    matches!(event, Event::Wake | Event::Timer | Event::Resized { .. } | Event::ScaleChanged(_) | Event::Visible(_) | Event::ThemeChanged { .. } | Event::Contrast(_) | Event::ReducedMotion(_) | Event::WheelStep(_) | Event::DeviceLost | Event::Clipboard { .. })
 }
 
 pub(super) struct Jobs {

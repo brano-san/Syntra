@@ -9,6 +9,7 @@ struct Heap;
 static HEAP: Heap = Heap;
 pub static LIVE: AtomicUsize = AtomicUsize::new(0);
 pub static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+pub static BYTES: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: All allocation operations forward the original pointer and layout to System.
 unsafe impl GlobalAlloc for Heap {
@@ -17,6 +18,7 @@ unsafe impl GlobalAlloc for Heap {
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             LIVE.fetch_add(layout.size(), Relaxed);
+            BYTES.fetch_add(layout.size(), Relaxed);
             ALLOCS.fetch_add(1, Relaxed);
         }
         ptr
@@ -33,6 +35,7 @@ unsafe impl GlobalAlloc for Heap {
         let new = unsafe { System.realloc(ptr, layout, size) };
         if !new.is_null() {
             LIVE.fetch_add(size.wrapping_sub(layout.size()), Relaxed);
+            BYTES.fetch_add(size, Relaxed);
             ALLOCS.fetch_add(1, Relaxed);
         }
         new

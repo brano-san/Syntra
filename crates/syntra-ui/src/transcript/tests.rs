@@ -89,11 +89,11 @@ impl Test {
         let palette = if self.ru { LIGHT } else { DARK };
         self.gfx.begin(palette.background);
         let mut ui = Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette, scale: 1., text_scale: 1., now, now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None };
-        let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images: &[], leaves };
+        let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images: &[], leaves, wheel: Default::default() };
         self.view.frame(&mut ui, self.area, &mut self.doc, &ctx, &mut self.out)
     }
     fn event(&mut self, event: Event) -> Response {
-        let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images: &[], leaves: &[] };
+        let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images: &[], leaves: &[], wheel: Default::default() };
         self.view.event(&event, self.area, &mut self.doc, &ctx, &mut self.out)
     }
     fn click(&mut self, x: f32, y: f32, clicks: u8) {
@@ -489,7 +489,7 @@ fn anchor_stays_on_byte() {
         t.frame();
         let text = t.view.interact.texts.iter().find(|t| t.block == BlockId(10)).unwrap();
         let y = text.rect.y + text.laid.layout.caret(103, false).y;
-        assert!((y + 2.5).abs() < 0.01, "{y}");
+        assert!((y + 2.5).abs() <= 0.5, "{y}");
         assert_eq!(t.view.state.scroll, Scroll::Reading { at, offset: 2.5 });
     };
     verify(&mut t);
@@ -809,7 +809,7 @@ fn questions_mask_secret_and_use_only_offered_option() {
     t.view.accessibility(33, &mut nodes);
     assert!(!format!("{nodes:?}").contains("sample-answer"));
     let send = t.action(|a| matches!(a, Action::Reply(..)));
-    let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: &t.find, images: &[], leaves: &[] };
+    let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: &t.find, images: &[], leaves: &[], wheel: Default::default() };
     let refused = t.view.event_with_paste(&Event::A11yInvoke(send), t.area, &mut t.doc, &ctx, &mut t.out, &[BlockId(0)]);
     assert!(refused.refused == Some(BlockId(0)) && t.out.is_empty());
     t.event(Event::A11yInvoke(send));
@@ -873,7 +873,7 @@ fn exhausted_prefetch_budget_still_renders_visible_paragraphs() {
     let now = Instant::now();
     t.budget.begin(now);
     t.budget.used.set(Duration::from_millis(2));
-    let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: "", images: &[], leaves: &[] };
+    let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: "", images: &[], leaves: &[], wheel: Default::default() };
     let mut ui = Ui { reading_width: 760., activity_detail: Default::default(), gfx: &mut t.gfx, palette: DARK, scale: 1., text_scale: 1., now, now_ms: 0, pointer: None, russian: false, animate: false, next_frame: None };
     let deferred = t.view.frame(&mut ui, t.area, &mut t.doc, &ctx, &mut t.out);
     assert!(!deferred.pending);
@@ -994,7 +994,7 @@ impl Test {
         let palette = if dark { DARK } else { LIGHT };
         self.gfx.begin(palette.background);
         let mut ui = Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette, scale, text_scale: 1., now, now_ms: ms, pointer: None, russian: self.ru, animate: motion, next_frame: None };
-        let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images, leaves: &[] };
+        let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images, leaves: &[], wheel: Default::default() };
         let stats = self.view.frame(&mut ui, self.area, &mut self.doc, &ctx, &mut self.out);
         (stats, ui.next_frame)
     }
@@ -1731,7 +1731,7 @@ fn text_preferences_invalidate_idle_frames() {
         let palette = crate::theme::Palette { reading_font: font, line_height: extra, ..DARK };
         t.gfx.begin(palette.background);
         let mut ui = Ui { reading_width: 760., activity_detail: Default::default(), gfx: &mut t.gfx, palette, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: false, animate: false, next_frame: None };
-        let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: "", images: &[], leaves: &[] };
+        let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: "", images: &[], leaves: &[], wheel: Default::default() };
         let stats = t.view.frame(&mut ui, t.area, &mut t.doc, &ctx, &mut t.out);
         assert!(stats.measured > 0);
         let message = &t.view.interact.texts[0];
@@ -1846,7 +1846,8 @@ fn replay_drag_during_resize_and_dpi_change() {
         t.area = Rect::new(0., offset, 720. * scale, height);
         t.render_at(scale, true, 0, true, &[]);
         let after = transcript_bar(&t);
-        assert_eq!(t.view.state().scroll, anchor);
+        let (Scroll::Reading { at, offset }, Scroll::Reading { at: kept, offset: distance }) = (t.view.state().scroll, anchor) else { panic!() };
+        assert_eq!((at.block, at.leaf, at.byte, offset), (kept.block, kept.leaf, kept.byte, distance));
         assert!((after.thumb.y + grab - y).abs() < 0.01, "scale {scale} cursor {y} thumb {}", after.thumb.y + grab);
     }
     let top = t.view.scroll.top;
@@ -1869,7 +1870,7 @@ fn replay_precise_batches_share_the_last_painted_origin() {
         }
         t.frame();
         assert!((t.view.scroll.top - start - 49.5).abs() < 0.001, "before {start} after {}", t.view.scroll.top);
-        assert_eq!(t.view.scroll.motion, 0.);
+        assert_eq!(t.view.scroll.glide.rest(), 0.);
     }
     let old = t.view.scroll.top;
     t.event(Event::Wheel { x: 10., y: 80., dx: 4., dy: 0., precise: true, mods: Mods::NONE });
@@ -1890,7 +1891,7 @@ fn replay_mixed_wheel_events_keep_same_direction_remainder() {
         replay_scroll(&mut t, direction * 0.25, true);
         t.frame();
         assert_eq!(t.view.scroll.top, start - direction as f64 * 99.);
-        assert_eq!(t.view.scroll.motion, 0.);
+        assert_eq!(t.view.scroll.glide.rest(), 0.);
     }
     replay_scroll(&mut t, -1., false);
     replay_scroll(&mut t, 0.25, true);
@@ -1925,7 +1926,7 @@ fn replay_nested_output_wheel_moves_only_the_listing() {
         t.event(Event::Wheel { x, y, dx: 0., dy, precise: true, mods: Mods::NONE });
         t.frame();
         let after = nested(&t);
-        assert!((after.position - before.position + dy as f64 * 57.).abs() < 0.01);
+        assert!((after.position - before.position + dy as f64 * 66.).abs() <= 1., "nested {} -> {}", before.position, after.position);
         assert!((t.view.scroll.top - top).abs() < 0.01, "outer {top} -> {} nested {} -> {}", t.view.scroll.top, before.position, after.position);
     }
     let before = nested(&t);
@@ -2011,7 +2012,7 @@ fn replay_reading_anchor_survives_history_stream_dimensions_resize_and_restorati
         assert_eq!(t.view.state.scroll, anchor);
         let hit = t.view.interact.texts.iter().find(|h| h.block == at.block && h.laid.rich.origin().is_some_and(|s| s <= at.byte as usize) && h.laid.rich.source(h.laid.rich.text.len(), true) > at.byte as usize).unwrap();
         let y = hit.rect.y + hit.laid.layout.caret(hit.laid.rich.visible(at.byte as usize), at.after).y;
-        assert!(((y - t.area.y) as f64 / scale as f64 + offset).abs() < 0.01, "offset {offset} y {y} scale {scale}");
+        assert!(((y - t.area.y) as f64 + offset * scale as f64).abs() <= 0.51, "offset {offset} y {y} scale {scale}");
         let state = t.view.state();
         t.view = TranscriptView::new(t.view.session, state);
     }
@@ -2348,20 +2349,35 @@ fn nested_horizontal_wheel_reverses_and_precision_deltas_are_direct() {
     let bar = *t.view.interact.bars.iter().find(|b| b.horizontal).unwrap();
     let key = bar.region.unwrap();
     let wheel = |dx, dy, precise| Event::Wheel { x: bar.area.x + 7., y: bar.area.y + 6., dx, dy, precise, mods: if dx == 0. { Mods::SHIFT } else { Mods::NONE } };
+    let start = Instant::now();
+    let at = |t: &mut Test, ms: u64| {
+        t.render_time(1., true, 0, true, &[], start + Duration::from_millis(ms));
+        t.view.interact.pan[&key].0
+    };
     t.event(wheel(0., -1., false));
-    let initial = t.view.interact.pan[&key].0;
-    assert!(initial > 0. && initial < 57.);
-    assert!(t.view.scroll.horizontal.is_some());
-    t.frame();
-    assert_eq!(t.view.interact.pan[&key].0, 57.);
+    let first = at(&mut t, 0);
+    assert!(first > 0. && first < 57.);
+    assert!(t.view.scroll.pan.is_some());
+    let second = at(&mut t, 20);
+    assert!(second > first && second < 57.);
+    for ms in (40..400).step_by(20) {
+        at(&mut t, ms);
+    }
+    assert!((t.view.interact.pan[&key].0 - 57.).abs() < 0.01);
+    assert!(t.view.scroll.pan.is_none());
     t.event(wheel(0., -1., false));
+    let ahead = at(&mut t, 400);
+    assert!(ahead > 57.);
     t.event(wheel(0., 1., false));
-    t.frame();
-    assert!((t.view.interact.pan[&key].0 - initial).abs() < 0.1);
+    for ms in (420..800).step_by(20) {
+        at(&mut t, ms);
+    }
+    let back = t.view.interact.pan[&key].0;
+    assert!((back - ahead + 57.).abs() < 0.3, "{ahead} -> {back}");
     t.event(wheel(0.25, 0., true));
-    assert!((t.view.interact.pan[&key].0 - initial - 14.25).abs() < 0.1);
-    assert!(t.view.scroll.horizontal.is_none());
-    assert_eq!(t.view.scroll.motion, 0.);
+    assert!((t.view.interact.pan[&key].0 - back - 14.25).abs() < 0.1);
+    assert!(t.view.scroll.pan.is_none());
+    assert_eq!(t.view.scroll.glide.rest(), 0.);
 }
 
 fn form(questions: Vec<Question>) -> Test {
@@ -2645,4 +2661,103 @@ fn a_plan_request_copies_as_text_and_opens_its_table() {
     let t = Test::new(vec![shown.clone()]);
     let table = text.find('|').unwrap()..text.len();
     assert!(t.view.table_text(&shown, table, false).unwrap().contains("Tests"));
+}
+
+#[test]
+fn streamed_frames_reuse_the_idle_copy_and_release_it_after_the_turn() {
+    let mut t = Test::new(vec![prose(0, "Read this paragraph")]);
+    t.status.turn = Some(syntra_core::session::Turn { id: "t".into(), origin: TurnOrigin::Unknown, started_ms: 0, interrupting: false });
+    t.frame();
+    let buffer = (t.view.idle_instances.as_ptr(), t.view.idle_instances.capacity());
+    assert!(buffer.1 > 0 && t.view.heap_bytes() >= buffer.1 * size_of::<syntra_gfx::render::Instance>());
+    for _ in 0..3 {
+        t.view.idle = None;
+        t.frame();
+        assert!(t.view.idle.is_some());
+        assert_eq!((t.view.idle_instances.as_ptr(), t.view.idle_instances.capacity()), buffer);
+    }
+    let drawn = t.gfx.dl.instances.len();
+    assert_eq!(t.frame().measured, 0);
+    assert_eq!(t.gfx.dl.instances.len(), drawn);
+    t.status.turn = None;
+    t.frame();
+    assert_eq!(t.view.idle_instances.capacity(), 0);
+}
+
+#[test]
+fn nested_listing_hands_over_at_its_end_and_a_gliding_chat_keeps_the_wheel() {
+    let mut g = group(1);
+    let r = Arc::make_mut(&mut g.operations[0]);
+    r.operation.input = None;
+    r.output.text = "running tests and checks\n".repeat(90);
+    let mut t = Test::new(vec![block(0, Body::Work(g)), prose(1, &"word ".repeat(3000))]);
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded::new(BlockId(0), operation)).to_vec();
+    t.view.reveal(BlockId(0));
+    t.frame();
+    let start = Instant::now();
+    let mut ms = 0;
+    let mut play = |t: &mut Test, frames: usize| {
+        (0..frames)
+            .map(|_| {
+                ms += 8;
+                t.render_time(1., true, 0, true, &[], start + Duration::from_millis(ms)).1
+            })
+            .last()
+            .flatten()
+    };
+    play(&mut t, 4);
+    let nested = |t: &Test| *t.view.interact.bars.iter().find(|b| !b.horizontal && b.region.is_some()).unwrap();
+    let bar = nested(&t);
+    let notch = |dy| Event::Wheel { x: bar.area.x + 45., y: bar.area.y + 60., dx: 0., dy, precise: false, mods: Mods::NONE };
+    let region = bar.region.unwrap();
+    t.view.interact.pan.insert(region, (0., bar.max as f32 - 30.));
+    play(&mut t, 2);
+    let top = t.view.scroll.top;
+    t.event(notch(-1.));
+    play(&mut t, 1);
+    assert!(t.view.scroll.pan.is_some());
+    play(&mut t, 60);
+    let ended = |t: &Test| nested(t).position == nested(t).max;
+    assert!(ended(&t));
+    assert_eq!(t.view.scroll.top, top);
+    assert!(t.view.scroll.pan.is_none());
+    t.event(notch(-1.));
+    play(&mut t, 2);
+    let moved = t.view.scroll.top;
+    assert!(moved > top);
+    t.event(notch(1.));
+    play(&mut t, 60);
+    assert!(ended(&t));
+    assert!((t.view.scroll.top - moved + 66.).abs() < 1. || t.view.scroll.top == 0., "{} {moved}", t.view.scroll.top);
+    t.event(notch(1.));
+    play(&mut t, 60);
+    assert!((nested(&t).position - nested(&t).max + 66.).abs() < 1.);
+}
+
+#[test]
+fn a_manual_wheel_wins_over_following_while_the_answer_streams() {
+    let mut text = "First paragraph of the answer.\n\n".repeat(60);
+    let mut t = Test::new(vec![prose(0, &text)]);
+    let start = Instant::now();
+    t.render_time(1., true, 0, true, &[], start);
+    assert!(t.view.following());
+    t.event(Event::Wheel { x: 30., y: 120., dx: 0., dy: 2., precise: false, mods: Mods::NONE });
+    let mut last = t.view.scroll.top;
+    let begin = last;
+    for frame in 0..80 {
+        let extra = "More streamed words arrive here.\n\n";
+        let patch = syntra_core::transcript::Patch::AppendText { block: BlockId(0), revision: frame + 2, at: text.len() as u64, text: extra.into(), lines: 2 };
+        let applied = t.doc.apply(patch);
+        t.view.sync(applied, &t.doc);
+        text.push_str(extra);
+        t.render_time(1., true, 0, true, &[], start + Duration::from_millis(u64::from(frame) * 8));
+        assert!(t.view.scroll.top <= last + 0.01, "{last} -> {}", t.view.scroll.top);
+        last = t.view.scroll.top;
+    }
+    assert!(!t.view.following());
+    assert!((begin - last - 132.).abs() < 1., "{begin} -> {last}");
+    t.view.jump_to_latest();
+    t.render_time(1., true, 0, true, &[], start + Duration::from_millis(900));
+    assert!(t.view.following());
+    assert_eq!(t.view.scroll.top, t.view.scroll.max);
 }

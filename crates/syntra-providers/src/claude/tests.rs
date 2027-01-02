@@ -1513,3 +1513,13 @@ fn api_retry_reports_status_attempt_and_delay_but_not_raw_diagnostic_fields() {
     assert!(matches!(&o.events[0].event, AgentEvent::Notice{severity:Severity::Warning,text,detail:Some(detail)} if text.contains("HTTP 529") && text.contains("перегружен") && detail.contains("4200") && detail.contains('3')));
     assert!(!format!("{o:?}").contains("synthetic-value"));
 }
+
+#[test]
+fn exit_during_a_turn_leaves_one_unknown_record() {
+    let mut a = initialized();
+    let sent = cmd(&mut a, AgentCommand::Compact);
+    let began = input(&mut a, json!({"type":"system","subtype":"init"}));
+    let mut exited = Outbox::default();
+    a.exited(Some(1), "", &mut exited);
+    crate::tests::assert_exit_closes_the_turn_once(SESSION, CONNECTION, vec![sent, began, exited]);
+}

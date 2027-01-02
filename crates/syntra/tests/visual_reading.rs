@@ -476,8 +476,15 @@ fn render(stage: &mut Stage, pages: Vec<Page>, ru: bool, dark: bool, name: &str,
         let label = if ru { "Показать лимиты" } else { "View usage limits" };
         assert_eq!(stage::count(&tree, Role::Button, label), 1);
         assert!(!stage::has(&tree, Role::Text, "Codex could not finish the turn"));
-        let tab = nodes(&tree, Role::Tab).into_iter().find(|n| n.selected == Some(true)).unwrap();
-        assert!(tab.help.as_ref().is_some_and(|s| s.contains(if ru { "Лимит использования исчерпан" } else { "Usage limit reached" })));
+        stage.screen.prepare(&mut reading);
+        let viewed = reading.accessibility().unwrap();
+        assert!(!nodes(&viewed, Role::Button).iter().any(|n| n.name.starts_with(if ru { "В работе  " } else { "Working  " })));
+        let tab = nodes(&viewed, Role::Tab).into_iter().find(|n| n.selected == Some(true)).unwrap();
+        let row = nodes(&viewed, Role::TreeItem).into_iter().find(|n| n.name.starts_with("Startup")).unwrap();
+        for node in [tab, row] {
+            assert!(node.name.ends_with(if ru { "· Ошибка" } else { "· Failed" }), "{}", node.name);
+            assert!(node.help.as_ref().is_some_and(|s| s.contains(if ru { "Лимит использования исчерпан" } else { "Usage limit reached" })));
+        }
         let button = nodes(&tree, Role::Button).into_iter().find(|n| n.name == label).unwrap();
         reading.event(Event::A11yInvoke(button.id), &mut stage.desk);
         stage.screen.prepare(&mut reading);
